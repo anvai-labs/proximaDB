@@ -1740,32 +1740,32 @@ impl UnifiedStorageFormat for HelixEngine {
             collection_data_dir
         );
 
-        // Try to get SSTables from cache first (per-collection)
-        let discovered_sstables = {
+        // URL searches need a fresh listing because flush may use another
+        // engine instance. Use it only for this query: a listing may still
+        // contain files retired from the compaction map but not yet deleted.
+        let discovered_sstables = if collection_data_dir.contains("://") {
+            self.discover_sstables_from_directory(&collection_data_dir)
+                .await?
+        } else {
             let levels_read = self.levels.read().await;
             let mut cached_sstables: Vec<SStableMetadata> = Vec::new();
             let mut seen_canonical = std::collections::HashSet::new();
 
-            // URL-backed searches refresh listings because the flush path
-            // may run on a different engine instance. Cached registrations
-            // can otherwise hide newer live files or tombstones.
-            if !collection_data_dir.contains("://") {
-                for sstable in levels_read.values().flatten() {
-                    let path = sstable.path.to_string_lossy();
-                    let path = path.strip_prefix("file://").unwrap_or(&path);
-                    if path.starts_with(&collection_data_dir)
-                        && compaction::owns_sstable(
-                            Path::new(&collection_data_dir),
-                            &sstable.path,
-                            &self.filesystem_factory,
-                        )
-                        && seen_canonical.insert(compaction::canonical_location(
-                            &sstable.path,
-                            &self.filesystem_factory,
-                        ))
-                    {
-                        cached_sstables.push(sstable.clone());
-                    }
+            for sstable in levels_read.values().flatten() {
+                let path = sstable.path.to_string_lossy();
+                let path = path.strip_prefix("file://").unwrap_or(&path);
+                if path.starts_with(&collection_data_dir)
+                    && compaction::owns_sstable(
+                        Path::new(&collection_data_dir),
+                        &sstable.path,
+                        &self.filesystem_factory,
+                    )
+                    && seen_canonical.insert(compaction::canonical_location(
+                        &sstable.path,
+                        &self.filesystem_factory,
+                    ))
+                {
+                    cached_sstables.push(sstable.clone());
                 }
             }
 

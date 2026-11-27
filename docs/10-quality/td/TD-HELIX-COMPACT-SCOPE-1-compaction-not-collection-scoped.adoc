@@ -86,7 +86,9 @@ moves or deletes B's files, plus the GC tests from the #2521 round-3 design.
   instance. An empirical probe (flush a new exact match after warming the query)
   found the new record, so staleness did not reproduce end to end.
 * **Search file-list freshness.** URL-backed searches refresh their listing
-  because the flush path can use a separate engine instance. Direct path
+  because the flush path can use a separate engine instance. These listings
+  stay query-local so a search cannot re-register files already retired by
+  compaction. Direct path
   ownership is checked on discovery, startup, point lookup and full reads.
   Bare-path search still uses its existing cache eligibility. A shared
   registry or invalidation on flush remains a follow-up for that shortcut.
