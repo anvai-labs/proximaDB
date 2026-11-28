@@ -302,9 +302,11 @@ For URI-backed ProximaDB Iceberg v2 publications with explicit generation
 files, stable schema and the unpartitioned spec, the persisted head advertises
 retained pins through Iceberg's standard `snapshots` and `snapshot-log`.
 Publication copies the contiguous descriptors from the parent already read for
-the commit. A clock regression leaves exact IDs discoverable and suppresses the
-optional timestamp log until timestamps in the window are ordered. An exact-pin
-reader resolves a retained or expired pin from one current metadata observation.
+the commit. When snapshot timestamps regress, the descriptors still carry the
+exact IDs and the writer suppresses the optional snapshot log until timestamps
+in the window are ordered. Consumers can separately reject regressions against
+the metadata-file log. Clock-skew interoperability is outside this qualification.
+An exact-pin reader resolves a retained or expired pin from one current metadata observation.
 It opens the selected manifest tree for a retained pin. The generation count
 governs data and metadata collection. An archived `metadata.json` can contain
 history that was live at its publication time. Each listed pin ages out on its

@@ -887,7 +887,9 @@ impl IcebergRestService {
                 .map(|value| value.parse::<u64>())
                 .transpose()
                 .context("invalid published Iceberg metadata generation in the catalog layout")?;
-            return engine_published_metadata(location, floor).await;
+            if let Some(published) = engine_published_metadata(location, floor).await? {
+                return Ok(published);
+            }
         }
         // The DataFusion bulk-append executor commits to the same engine metadata
         // log with a BRIDGE-RELATIVE key (its fallback prefixes carry no URL), so
@@ -1587,26 +1589,28 @@ fn uuid_from_name(name: &str) -> String {
     )
 }
 
-/// The most recent Parquet publication layout, when its location is an absolute URI.
+/// The most recent MATERIALIZE layout, when its location is an absolute URI.
 fn published_layout(schema: &CatalogTableSchema) -> Option<(&crate::CatalogStorageLayout, &str)> {
     schema
         .storage_layouts
         .iter()
         .rev()
         .filter(|layout| {
-            layout.authority == crate::CatalogAuthorityMode::ProjectionPublication
+            layout.name == "parquet-snapshot"
+                && layout.authority == crate::CatalogAuthorityMode::ProjectionPublication
                 && layout.physical_format == crate::CatalogPhysicalFormat::Parquet
         })
         .find_map(|layout| Some((layout, layout.location.as_deref()?)))
         .filter(|(_, location)| location.contains("://"))
 }
 
-/// An absolute published layout commits the REST read to the Iceberg log.
-/// Its head can advance independently of the local layout and WAL watermark.
+/// Read the engine head, which can advance independently of the catalog layout.
+/// Legacy MATERIALIZE could persist the layout before a best-effort Iceberg publish.
+/// Only an empty listing for one of those unacknowledged layouts permits fallback.
 async fn engine_published_metadata(
     location: &str,
     floor: Option<u64>,
-) -> Result<(IcebergTableMetadata, String)> {
+) -> Result<Option<(IcebergTableMetadata, String)>> {
     const METADATA_DIR: &str = "metadata";
     let table_root = location
         .trim_end_matches('/')
@@ -1614,11 +1618,17 @@ async fn engine_published_metadata(
         .context("published Iceberg layout must identify its data directory")?;
     let bridge = proximadb_iceberg_engine::IcebergObjectStoreBridge::from_url(table_root)
         .context("opening the published Iceberg metadata store")?;
-    let version = bridge
+    let Some(version) = bridge
         .latest_metadata_version(METADATA_DIR)
         .await
         .context("resolving the published Iceberg metadata version")?
-        .context("the published Iceberg layout has no committed metadata")?;
+    else {
+        anyhow::ensure!(
+            floor.is_none(),
+            "the acknowledged Iceberg layout has no committed metadata"
+        );
+        return Ok(None);
+    };
     if let Some(floor) = floor {
         anyhow::ensure!(
             version >= floor,
@@ -1629,9 +1639,24 @@ async fn engine_published_metadata(
         .read_table_metadata(METADATA_DIR, version)
         .await
         .with_context(|| format!("reading published Iceberg metadata version {version}"))?;
-    let metadata = serde_json::from_slice(&bytes)
+    let metadata: IcebergTableMetadata = serde_json::from_slice(&bytes)
         .with_context(|| format!("decoding published Iceberg metadata version {version}"))?;
-    Ok((metadata, bridge.metadata_file_uri(METADATA_DIR, version)))
+    let current_id = metadata
+        .current_snapshot_id
+        .context("published Iceberg metadata has no current snapshot ID")?;
+    anyhow::ensure!(
+        metadata
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.snapshot_id == current_id)
+            .count()
+            == 1,
+        "published Iceberg metadata must have exactly one descriptor for snapshot {current_id}"
+    );
+    Ok(Some((
+        metadata,
+        bridge.metadata_file_uri(METADATA_DIR, version),
+    )))
 }
 
 /// Engine-written Iceberg metadata for a table the bulk-append executor

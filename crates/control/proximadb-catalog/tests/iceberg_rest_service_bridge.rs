@@ -173,6 +173,22 @@ async fn load_table_serves_engine_published_metadata_verbatim() {
     }];
     let id = TableIdentifier::new(vec!["default".to_string()], "events".to_string());
 
+    let declared_projection = CatalogStorageLayout {
+        name: "open_table".to_string(),
+        authority: CatalogAuthorityMode::ProjectionPublication,
+        physical_format: CatalogPhysicalFormat::Parquet,
+        location: Some("proximadb://events/publications/open_table".to_string()),
+        ..Default::default()
+    };
+    let mut unmaterialized = schema.clone();
+    unmaterialized.storage_layouts = vec![declared_projection.clone()];
+    let (_, empty_location) = svc
+        .ensure_table_metadata(&id, &unmaterialized)
+        .await
+        .expect("a declared projection can exist before MATERIALIZE");
+    assert!(empty_location.ends_with("/tables/events/metadata/v1.metadata.json"));
+    schema.storage_layouts.push(declared_projection);
+
     let (md, location) = svc
         .ensure_table_metadata(&id, &schema)
         .await
@@ -201,6 +217,17 @@ async fn load_table_serves_engine_published_metadata_verbatim() {
         "name mapping is served for field-id-less Parquet"
     );
 
+    let mut legacy = schema.clone();
+    legacy.storage_layouts[0]
+        .properties
+        .remove(ICEBERG_METADATA_VERSION_PROPERTY);
+    let (legacy_md, legacy_location) = svc
+        .ensure_table_metadata(&id, &legacy)
+        .await
+        .expect("a legacy layout can have a published Iceberg head");
+    assert_eq!(legacy_md.current_snapshot_id, Some(42));
+    assert_eq!(legacy_location, location);
+
     // Serialized response round-trips the engine document (no fields dropped).
     let served = serde_json::to_value(&md).unwrap();
     let written: serde_json::Value = serde_json::from_slice(
@@ -219,6 +246,17 @@ async fn load_table_serves_engine_published_metadata_verbatim() {
     let head_path = location
         .strip_prefix("file://")
         .expect("local metadata URI");
+    let mut missing_snapshot = written.clone();
+    missing_snapshot["snapshots"] = serde_json::json!([]);
+    tokio::fs::write(head_path, serde_json::to_vec(&missing_snapshot).unwrap())
+        .await
+        .expect("remove the current snapshot descriptor");
+    let error = svc
+        .ensure_table_metadata(&id, &schema)
+        .await
+        .expect_err("a decodable head without the current snapshot must refuse the REST read");
+    assert!(error.to_string().contains("exactly one descriptor"));
+
     tokio::fs::write(head_path, b"invalid Iceberg metadata")
         .await
         .expect("corrupt the newest version");
@@ -260,5 +298,12 @@ async fn load_table_serves_engine_published_metadata_verbatim() {
         .ensure_table_metadata(&id, &schema)
         .await
         .expect_err("an unresolvable publication must refuse the REST read");
-    assert!(error.to_string().contains("published Iceberg"));
+    assert!(error.to_string().contains("no committed metadata"));
+
+    legacy.storage_layouts[0].location = schema.storage_layouts[0].location.clone();
+    let (_, legacy_location) = svc
+        .ensure_table_metadata(&id, &legacy)
+        .await
+        .expect("a legacy Parquet layout can exist without an Iceberg head");
+    assert_eq!(legacy_location, empty_location);
 }
