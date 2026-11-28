@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected three times after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so GB-month is not billed for it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is ordinary compaction and collection drop on a young Cool or Cold object, and not a tier change. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Five reshape fix steps 3 to 9; the sixth asks whether to change the publish protocol, which is outside this TD. The question on storage classes is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected three times after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is ordinary compaction and collection drop on a young Cool or Cold object, and not a tier change. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Five reshape fix steps 3 to 9; the sixth asks whether to change the publish protocol, which is outside this TD. The question on storage classes is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -300,10 +300,13 @@ call also runs:
 * a compaction check (`should_trigger_compaction`), which issues requests of its own.
 
 Both happen whether or not the double upload is fixed, so they sit on both sides of the
-comparison. Their counts have not been traced here. They matter to the comparison: the
-directory publish alone issues at least a LIST and a PUT. With both included on each side, the
-request count of a whole flush is not more than doubled by the double upload at any segment
-size.
+comparison. Their counts have not been traced here, and the comparison is sensitive to them.
+If the directory publish issues only its minimum of a LIST and a PUT, and the fixed commit
+drops its verification LIST, then a whole flush is still more than doubled for a one- or
+two-part segment (N+11 against N+4). So the honest statement is narrower than an earlier
+version of this TD made: for a large segment the double upload adds a fixed number of requests
+to a whole flush, and for a small one it may still double them. The request meter is what will
+settle it.
 
 These request figures are a hand count from the code, not a measurement, and they cover only
 the segment write and its commit. The request meter is what will give the real number for a
@@ -403,14 +406,18 @@ field's documentation:
   `CollectionOperation::CollectionUpdate` is matched and converted but has no production
   producer. The one REST route that reaches the manager's update passes the stored config
   through unchanged.
-* **The manager's update path is reachable, but not with a tier.** It is reached by
-  `PUT /collections/{id}/schema` and by two gRPC v2 schema RPCs, `CreateSchema` and
+* **The manager's update path is reachable, but no client decides the tier in it.** It is
+  reached by `PUT /collections/{id}/schema` and by the gRPC v2 schema RPCs `CreateSchema` and
   `EvolveSchema`. Each passes the stored collection config through and changes only schema
   fields. In that update code (`src/services/collection/manager.rs`) an explicit zero for the
-  tier clears the recorded tier back to the account default, a known number sets it after an
-  admission check that refuses unknown values, and omitting the field preserves it. The code
-  there calls clearing the current behaviour and set-once the old behaviour. No client can put
-  a tier into that update, so for a tenant none of those three branches can run.
+  tier clears it back to the account default, a known number sets it after an admission check
+  that refuses unknown values, and omitting the field preserves it. The code there calls
+  clearing the current behaviour and set-once the old behaviour.
+* **Those branches do run, with the stored value.** The stored config carries the collection's
+  recorded tier. So on a schema update of a tiered collection the set branch runs and re-applies
+  the tier it already had, and on one with no tier the preserve branch runs. The tier is
+  re-admitted and left as it was. No client supplies a tier, so for a tenant the result is the
+  same as if the branches could not run: the tier neither changes nor clears.
 
 **Two documents disagree with the code, in different ways.**
 
@@ -436,11 +443,14 @@ Two things are missing before retrieval cost can be passed on:
 * **A read does not know the tier of what it read.** The segment directory records each
   segment's size, etag and decode keys, and not its tier. The read trace records bytes and
   request counts, and not a tier. So the retrieval charge cannot be applied to a read.
-* **No warning is given when a tenant chooses a colder tier.** The minimum storage duration and
-  the early-deletion charge are mentioned only in a code comment. Each provider sets a minimum
-  storage duration per tier, of the order of 30 to 90 days; the exact figures come from each
-  provider's price list and are not recorded in this repository. A tenant is told none of this
-  when they make a choice they cannot undo.
+* **A tenant is told a colder tier has a minimum duration, and not what breaching it costs.**
+  The field's published description, and so the OpenAPI spec and the generated SDKs, says that
+  flush segments are compacted away "before a cool/cold tier's minimum storage duration". It
+  does not say that deleting an object sooner is charged, and nothing in the source mentions an
+  early-deletion charge. Each provider sets a minimum storage duration per tier, of the order of
+  30 to 90 days, and an early-deletion charge for breaching it; the exact figures come from each
+  provider's price list and are not recorded in this repository. So a tenant who makes a choice
+  they cannot undo is warned about the duration and not about the money.
 
 Work that follows, and where it belongs:
 
@@ -459,24 +469,53 @@ Work that follows, and where it belongs:
 It does not arise from a tenant changing a tier. No client can change a tier, as above, and
 existing objects are never re-tiered. An earlier version of this TD described the exposure that
 way, which cannot occur, and an implementer who gated the charge on a tier change would have
-missed every real case.
+missed every real case. A later version then overcorrected, and said that the objects compaction
+deletes are exactly the ones that can be in a cold tier. That is also wrong, in the other
+direction, as set out below.
 
 The charge arises when an object in a tier with a minimum storage duration is deleted before
-that duration has elapsed. The code deletes objects regardless of their tier, in at least these
-places:
+that duration has elapsed. Two facts decide where that can happen.
 
-* `retire_compaction_input` (`src/storage/engines/sst/compaction.rs`) deletes each compaction
-  input once its output is durable. Compaction output is the only place a collection's tier is
-  applied, so these inputs are exactly the objects that can sit in Cool or Cold.
-* Dropping a collection deletes its objects.
+**Which objects carry a tier.** Only compaction output. A collection's tier is passed to a write
+on the compaction paths only (`src/storage/engines/sst/compaction.rs`). A flush writes its
+segment with no tier, so flush output, which is level 0, keeps the account default.
 
-So the exposure is this: a collection whose tier is Cool or Cold, whose compaction inputs are
-deleted young, or which is dropped young. It is not metered anywhere today. Fix step 5 covers
-it through the per-object record of tier and age.
+**Which objects get deleted, and when.** Compaction deletes its inputs through
+`retire_compaction_input` (`src/storage/engines/sst/compaction.rs`), called only after the
+commit has returned, or by a reconciler. So an input is not deleted before the output that
+replaces it is published. The one exception is a spill merge that produces an empty output and
+writes nothing.
 
-What is not established here: how often compaction deletes an object younger than the minimum
-duration in practice. That depends on the compaction schedule against the duration, and it has
-not been measured. The request meter and the tier-and-age record together will show it.
+Put those together:
+
+* **The first compaction deletes default-tier objects.** Compaction selects its inputs from
+  level 0 first (`src/storage/common/compaction_utils.rs`), and level 0 holds flush output.
+  Deleting those incurs no early-deletion charge, whatever their age.
+* **A later compaction deletes tiered objects.** A compaction output carries the collection's
+  tier. When a later compaction takes it as an input, it is deleted. That is where the charge
+  can arise: a tiered output deleted before the minimum duration has elapsed.
+* **Dropping a collection deletes its objects**, whatever their tier. `delete_collection`
+  removes every storage root of the collection
+  (`src/services/collection/manager.rs`).
+
+So the exposure is this: a collection whose tier is Cool or Cold, whose tiered compaction
+outputs are deleted young by a later compaction, or which is dropped young. It is not metered
+anywhere today. Fix step 5 covers it through the per-object record of tier and age. That record
+has to know each object's actual tier and not the collection's, because one collection holds
+both default-tier and tiered objects at the same time.
+
+Two things bear on this that are not covered by the analysis above, because both are off by
+default and neither was traced:
+
+* a `tier_by_level` tag (`src/storage/engines/sst/compaction.rs`), which can also set a
+  compaction output's tier;
+* the tier-migration executor (`src/storage/tiering/executor.rs`), which moves segments by a
+  copy followed by a delete.
+
+What is not established here: how often a later compaction deletes a tiered object younger
+than the minimum duration in practice. That depends on the compaction schedule against the
+duration, and it has not been measured. The request meter and the tier-and-age record together
+will show it.
 
 [[decision]]
 == Direction (2026-11-28) and open questions
@@ -522,9 +561,10 @@ They are recorded here so the answers land next to the work. One is answered, an
 in <<tiers>>:
 
 . *WAL placement.* Is the WAL on EBS or on S3 by default, and is it per tenant? A WAL on S3
-  issues a PUT per commit, which makes it the most request-expensive path a write-heavy tenant
-  can drive. On EBS there is no per-request charge to pass on; its cost is the volume, which is
-  part of compute.
+  issues a PUT per commit (how the WAL batches its commits is not established here), which
+  would make it the most request-expensive path a write-heavy tenant
+  can drive. Under the owner's cost model an EBS volume has no per-request charge to pass on;
+  its cost is the volume, which is part of compute.
 . *At-rest source.* Now that the server's size counter is known not to move (<<atrest>>), should
   bytes at rest be measured from the bucket, or should the counter be fixed and kept as the
   source? Measuring from the bucket costs LIST and HEAD requests. A hybrid is to measure daily
@@ -629,7 +669,8 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   written to a colder tier can be priced with its retrieval charge. A request that spans
   several objects, a LIST, records no single tier: it covers every tier its results sit in,
   because freshly flushed segments keep the account default while compacted ones carry the
-  collection's tier. The price of a LIST is not tier-dependent, so it needs no tier.
+  collection's tier. By the owner's cost model a LIST is priced per request and not by the tier
+  of what it lists, so it needs no tier.
 * Bytes at rest are reported by tier.
 * The early-deletion charge can be computed: for each object the ledger holds its tier and
   when it was written to that tier.
