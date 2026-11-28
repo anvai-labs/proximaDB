@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<dropleak>> records a second defect: dropping a collection deletes none of its objects on an object store, and reports success. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Five reshape fix steps 3 to 9; the sixth asks whether to change the publish protocol, which is outside this TD. The question on storage classes is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<dropleak>> records a second defect: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it would destroy data: the legacy collection root is an undelimited string prefix, so removing the broken gate would delete sibling collections whose id shares the prefix. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Five reshape fix steps 3 to 9; a tenth step, the drop leak, depends on none of them; the sixth asks whether to change the publish protocol, which is outside this TD. The question on storage classes is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -312,8 +312,8 @@ Both happen whether or not the double upload is fixed, so they sit on both sides
 comparison, and the comparison depends on how many requests they make.
 
 * The directory publish issues a LIST, a conditional PUT, and reads. It loads the segment that
-  was just written, which takes at least two ranged GETs, so it is at least four requests, and
-  they occur on both sides of the comparison.
+  was just written, which takes at least two ranged GETs under the default gates, so it is at
+  least four requests under those gates, and they occur on both sides of the comparison.
 * The compaction check's requests have not been traced.
 
 With the publish counted at that minimum of four on each side, and with the fixed commit
@@ -332,9 +332,10 @@ So the accurate statement is: for a whole flush under the default gates, the dou
 never more than doubles the request count, and for a small segment it comes close.
 
 This figure has moved twice during review, in both directions. Each time a request that
-a flush really issues had been left out. The counts of the directory publish and of the
-compaction check should be treated as estimates until the request meter measures them, and the
-conclusion above should be read with that in mind.
+a flush really issues had been left out. The directory publish's count is a minimum from
+reading the code, and the compaction check has not been counted at all. Both should be treated
+as unknown until the request meter measures them, and the conclusion above should be read with
+that in mind.
 
 These request figures are a hand count from the code, not a measurement. The per-segment list
 covers only the segment write and its commit; the whole-flush figures below it add the
@@ -500,9 +501,11 @@ Work that follows, and where it belongs:
 
 It does not arise from a tenant changing a tier. No client can change a tier, as above, and no
 default-ON path re-tiers an existing object. The tier-migration executor, which is off by
-default, would; it is named below as a path that was not traced. An earlier version of this TD described the exposure that
-way, which cannot occur, and an implementer who gated the charge on a tier change would have
-missed every real case. A later version then overcorrected, and said that the objects compaction
+default, would; it is named below as a path that was not traced.
+
+An earlier version of this TD described the exposure as a tenant changing a tier back, which
+cannot occur, and an implementer who gated the charge on a tier change would have missed every
+real case. A later version then overcorrected, and said that the objects compaction
 deletes are exactly the ones that can be in a cold tier. That is also wrong, in the other
 direction, as set out below.
 
@@ -602,12 +605,51 @@ Consequences for billing:
 * Any early-deletion charge that a real drop would have incurred is not incurred, because
   nothing is deleted.
 
-The fix is not made here. The obvious one, to call `remove_dir_all` unconditionally, is not
-safe as it stands. The trait default ends with `delete(path)` on the prefix key itself, and on
-GCS a delete of a missing key returns `NotFound`. So on GCS that fix would delete the objects
-and then return an error on every drop, which would leave the root marked as failed and skip the
-purge of the collection's warm-tier entries. Any fix has to treat a missing prefix key as
-success on every backend, and needs a test per backend.
+[[dropfixwarn]]
+== Warning: the obvious fixes for the drop leak would destroy data
+
+The fix is not made here. Read this before fixing it. Two things look like the fix, and the
+first is dangerous.
+
+**Do not simply remove the `exists` gate.** That reaches the trait default `remove_dir_all`,
+which lists the root as a prefix and deletes every object it returns. No cloud backend
+delimits that prefix:
+
+* `list` on S3, Azure and GCS passes the root to the object store as a raw string prefix
+  (`src/storage/persistence/filesystem/aws_s3.rs`, `azure_blob.rs`, `gcs_store.rs`).
+* The object store strips a trailing slash from a path, so adding one does not help.
+
+The legacy root is `{base}/{collection_id}`, where the id is a plain decimal from
+`allocate_object_id`. So the root of collection `1` is a string prefix of the roots of `10`,
+`100` and every other id that starts with `1`. Removing the gate and dropping collection `1`
+would list and delete every one of those collections' objects. It would do the same to any
+other collection whose id shares that prefix.
+
+This is latent today only because the `exists` gate stops the branch from ever running. The
+leak is hiding a data-loss path. The typed root, `{base}/accounts/{account}/{namespace}/{collection}`,
+is safe: its segments are names, and the collection is the last one before `/data`.
+
+**Do not call `remove_dir_all` unconditionally either.** For the same reason, and a second one.
+The trait default ends with `delete(path)` on the prefix key itself. On GCS a delete of a
+missing key returns `NotFound`, and by the code Azure returns it for a 404 batch sub-response
+too. On those backends that fix would delete the objects and then return an error on every
+drop, which leaves the root marked as failed and skips the purge of the collection's warm-tier
+entries.
+
+What a safe fix needs, all of them:
+
+. Filter the listed keys to those that begin with `{root}/`. Do not rely on the object store's
+  prefix semantics.
+. Do not delete the prefix key itself, or treat its absence as success.
+. Override `remove_dir_all` on the cloud backends to do that, rather than changing the trait
+  default for every backend.
+. A test per backend, with a sibling collection whose id shares the prefix, asserting that the
+  sibling's objects survive.
+. Reproduce the leak first, by dropping a collection on an object store and counting the
+  objects left under the root.
+
+Why this was never caught: ADR-063's source guard for `exists()` on a prefix reads only one
+file. It does not cover `src/services/collection/manager.rs`.
 
 [[decision]]
 == Direction (2026-11-28) and open questions
@@ -719,6 +761,13 @@ design record, not in this TD.
   that are not skipped, namely the commit, the segment write and the deletion of superseded
   compaction inputs, are recorded against the operator account, once that rule is confirmed.
 
+. **Fix the drop leak, as its own PR and before the at-rest figure is billed.** Follow
+  <<dropfixwarn>> exactly. Reproduce the leak first. Then override `remove_dir_all` on the
+  three cloud backends to list with `{root}/` as a filtered prefix and to delete only the
+  objects returned, without deleting the prefix key and without gating on `exists`. Test per
+  backend, with a sibling collection whose id shares the prefix, asserting the sibling
+  survives. This is a data-safety change and gets its own adversarial review.
+
 Not in this TD, needing its own decision: the double upload (<<doubleupload>>).
 
 Lands on its own, not blocked on anything here: warn when a tenant sets a colder tier, naming
@@ -772,5 +821,12 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
      (the question on ownerless collections);
   ** a request with no resolvable tenant is recorded against the operator account (the question
      on unattributed cost).
+* The drop leak, once fixed: on each of S3, Azure and GCS, dropping a collection removes
+  every object under its roots and reports success. A sibling collection whose id shares the
+  dropped collection's prefix keeps all of its objects. A collection dropped twice succeeds the
+  second time. The root's warm-tier entries are purged.
+* Until the drop leak is fixed, the at-rest figure must not be treated as a billable number
+  for a tenant that has dropped a collection. Its dropped storage is in the bucket and in no
+  account's figure.
 * The existing directory tests (TD-PAXMETA-1 evidence) and the Azurite request-count harness
   (`sift-object-store-request-counts`) are unchanged.
