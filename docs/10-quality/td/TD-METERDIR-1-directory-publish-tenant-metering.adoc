@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two billing defects, a storage leak that hides a data-loss path, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it would destroy data: the legacy collection root is an undelimited string prefix, so removing the broken gate would delete sibling collections whose id shares the prefix. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Five reshape fix steps 3 to 10; the other two, plain SQL tables (step 4) and the drop leak (step 11), depend on none of them; the sixth asks whether to change the publish protocol, which is outside this TD. The question on storage classes is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two billing defects, a storage leak whose obvious fix would destroy data on GCS, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Steps 4 and 11 depend on none of them. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -607,8 +607,9 @@ What the drop does, in `delete_collection` (`src/services/collection/manager.rs`
 * It removes the collection's catalog entry. That part works. The collection is gone from the
   catalog and from `list_collections` afterwards.
 * It calls `cleanup_storage_directories` for each storage root, when a storage assignment is
-  recorded. The roots are `{base}/{uuid}` and `{base}/accounts/{account}/{namespace}/{collection}`.
-  The collection's objects sit below them.
+  recorded. There are up to two roots. One is always present, `{base}/{collection_id}`, with a plain
+  decimal id. The other, `{base}/accounts/{account}/{namespace}/{collection}`, is added when a
+  typed identity is recorded. The collection's objects sit below them.
 * For each root, that function calls `filesystem.exists(root)`, and calls `remove_dir_all(root)`
   only if the answer is true.
 * On the three cloud backends, `exists` tests the exact key. On S3 and Azure it is a HEAD; on
@@ -638,45 +639,75 @@ Consequences for billing:
   nothing is deleted.
 
 [[dropfixwarn]]
-== Warning: the obvious fixes for the drop leak would destroy data
+== Warning: the obvious fixes for the drop leak are unsafe on GCS
 
-The fix is not made here. Read this before fixing it. Two things look like the fix, and the
-first is dangerous.
+The fix is not made here. Read this before fixing it. An earlier version of this warning said
+that removing the broken gate would delete sibling collections on every cloud backend. That
+was wrong for S3 and Azure and is corrected below.
 
-**Do not simply remove the `exists` gate.** That reaches the trait default `remove_dir_all`,
-which lists the root as a prefix and deletes every object it returns. No cloud backend
-delimits that prefix:
+**The legacy root is an undelimited string prefix of other collections' roots.** It is
+`{base}/{collection_id}`, where the id is a plain decimal from `allocate_object_id`, minted
+with no fixed width and no separator (`generate_unique_collection_id`,
+`src/services/collection/manager.rs`). So the root of collection `1` is a string prefix of the
+roots of `10`, `100` and every other id that starts with `1`. With the default layout every
+collection writes under that root. Whether removing the `exists` gate is dangerous therefore
+depends entirely on whether the backend's listing delimits the prefix.
 
-* `list` on S3, Azure and GCS passes the root to the object store as a raw string prefix
-  (`src/storage/persistence/filesystem/aws_s3.rs`, `azure_blob.rs`, `gcs_store.rs`).
-* The object store strips a trailing slash from a path, so adding one does not help.
+**It depends on the backend, and the three differ.**
 
-The legacy root is `{base}/{collection_id}`, where the id is a plain decimal from
-`allocate_object_id`. So the root of collection `1` is a string prefix of the roots of `10`,
-`100` and every other id that starts with `1`. Removing the gate and dropping collection `1`
-would list and delete every one of those collections' objects. It would do the same to any
-other collection whose id shares that prefix.
+* **S3 and Azure are delimited.** Both backends list through the `object_store` crate, whose
+  `list_paginated` appends `/` to the prefix before the request
+  (`src/client/list.rs` in `object_store` 0.14.2). The request is for `{base}/1/`, which does
+  not match `{base}/10/`. Removing the gate there deletes only the dropped collection's own
+  objects.
+* **GCS is not delimited.** `GcsFileSystem` is the repository's own JSON client and does not go
+  through the crate. Its listing sends `?prefix={root}` with no delimiter and filters nothing
+  (`src/storage/persistence/filesystem/gcs_store.rs`). Removing the gate on GCS and dropping
+  collection `1` would list and delete every sibling collection whose id starts with `1`.
 
-This is latent today only because the `exists` gate stops the branch from ever running. The
-leak is hiding a data-loss path. The typed root, `{base}/accounts/{account}/{namespace}/{collection}`,
-is safe: its segments are names, and the collection is the last one before `/data`.
+That the crate's `Path` strips a trailing slash is true and does not matter: the crate adds
+one back when it builds the list request. Appending a slash by hand does not help on GCS
+either, because its client strips it.
 
-**Do not call `remove_dir_all` unconditionally either.** For the same reason, and a second one.
-The trait default ends with `delete(path)` on the prefix key itself. On GCS a delete of a
-missing key returns `NotFound`, and by the code Azure returns it for a 404 batch sub-response
-too. On those backends that fix would delete the objects and then return an error on every
-drop, which leaves the root marked as failed and skips the purge of the collection's warm-tier
-entries.
+**This is latent today only because the `exists` gate stops the branch from ever running.** On
+GCS the leak is hiding a data-loss path.
+
+**The typed root is safe.** `{base}/accounts/{account}/{namespace}/{collection}` is built from
+zero-padded base62 segments of a fixed width, 3 or 6 characters
+(`crates/foundation/proximadb-kernel/src/stable_id.rs`), so no two collections' roots can be
+prefixes of each other. The legacy root is always listed alongside it.
+
+**A second trap, on GCS and by the code on Azure.** The trait default `remove_dir_all` ends with
+`delete(path)` on the prefix key itself. On GCS a delete of a missing key returns `NotFound`,
+and the `object_store` Azure client returns `NotFound` for a 404 batch sub-response. On those
+backends a fix that only removed the gate would delete the objects and then return an error on
+every drop, leaving the root marked as failed and skipping the purge of the collection's
+warm-tier entries.
+
+**A third trap.** `CountingFileSystem` and `FaultInjectingFileSystem` do not forward
+`remove_dir_all`
+(`crates/storage/proximadb-storage-filesystem-types/src/counting.rs`, `faults.rs`). Under
+`PROXIMADB_COUNT_FS_IO` or a fault gate, `get_filesystem` returns one of those wrappers, which
+runs the trait default over raw `list` and `delete` and bypasses any backend override. An
+override on the cloud backends would be silently skipped in exactly the test configurations
+used to count requests and to inject faults.
+
+**A fourth trap.** On S3 and Azure the keys returned by a listing are `object_store`-encoded
+and carry a URL scheme prefix. A filter built from the raw root string matches nothing.
 
 What a safe fix needs, all of them:
 
-. Filter the listed keys to those that begin with `{root}/`. Do not rely on the object store's
-  prefix semantics.
+. Filter the listed keys to those under `{root}/` in the collection manager itself, inside
+  `cleanup_storage_directories`, rather than only in a backend override, so that no wrapper
+  can bypass it. Build the filter from the form the listing returns, not the raw root.
 . Do not delete the prefix key itself, or treat its absence as success.
-. Override `remove_dir_all` on the cloud backends to do that, rather than changing the trait
-  default for every backend.
-. A test per backend, with a sibling collection whose id shares the prefix, asserting that the
-  sibling's objects survive.
+. If `remove_dir_all` is also overridden on the cloud backends, forward it in
+  `CountingFileSystem` and `FaultInjectingFileSystem`, and test under those wrappers.
+. A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
+  must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
+  all, because the listing is delimited, so it proves nothing there; those backends need a
+  positive control that goes red when the fix is removed, such as asserting the objects under
+  the root are gone.
 . Reproduce the leak first, by dropping a collection on an object store and counting the
   objects left under the root.
 
@@ -818,11 +849,16 @@ design record, not in this TD.
   compaction inputs, are recorded against the operator account, once that rule is confirmed.
 
 . **Fix the drop leak, as its own PR and before the at-rest figure is billed.** Follow
-  <<dropfixwarn>> exactly. Reproduce the leak first. Then override `remove_dir_all` on the
-  three cloud backends to list with `{root}/` as a filtered prefix and to delete only the
-  objects returned, without deleting the prefix key and without gating on `exists`. Test per
-  backend, with a sibling collection whose id shares the prefix, asserting the sibling
-  survives. This is a data-safety change and gets its own adversarial review.
+  <<dropfixwarn>> exactly. Reproduce the leak first, on each backend. Then delete by listing
+  the root, filtering the returned keys to those under `{root}/`, and deleting only those
+  objects. Put the filter in `cleanup_storage_directories` in the collection manager, so that
+  no filesystem wrapper can bypass it. Do not delete the prefix key itself, and do not gate on
+  `exists`. If `remove_dir_all` is also overridden on the cloud backends, forward it in
+  `CountingFileSystem` and `FaultInjectingFileSystem`. Test per backend. On GCS the test must
+  have a sibling collection whose id shares the prefix and must assert the sibling survives.
+  On S3 and Azure that test passes with no fix, so there the test must assert that the
+  dropped collection's own objects are gone. This is a data-safety change and gets its own
+  adversarial review.
 
 Not in this TD, needing its own decision: the double upload (<<doubleupload>>).
 
@@ -884,9 +920,13 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   that is not materialized contributes zero rather than being absent. The size of the gap is
   measured before the fix is built.
 * The drop leak, once fixed: on each of S3, Azure and GCS, dropping a collection removes
-  every object under its roots and reports success. A sibling collection whose id shares the
-  dropped collection's prefix keeps all of its objects. A collection dropped twice succeeds the
-  second time. The root's warm-tier entries are purged.
+  every object under its roots and reports success. On GCS, a sibling collection whose id
+  shares the dropped collection's prefix keeps all of its objects. On S3 and Azure that
+  sibling test passes with no fix, so the test there must also show that the dropped
+  collection's own objects are gone. The root's warm-tier entries are purged. The fix behaves
+  the same under `CountingFileSystem` and `FaultInjectingFileSystem` as without them.
+* A second drop of the same collection is out of scope for that fix. It returns
+  `COLLECTION_NOT_FOUND` before any storage work, because the catalog entry is already gone.
 * Until the drop leak is fixed, the at-rest figure must not be treated as a billable number
   for a tenant that has dropped a collection. Its dropped storage is in the bucket and in no
   account's figure.
