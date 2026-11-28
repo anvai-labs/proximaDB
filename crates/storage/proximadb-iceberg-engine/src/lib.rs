@@ -549,6 +549,22 @@ impl IcebergObjectStoreBridge {
             ),
             None => None,
         };
+        // Bulk append keys the log by table-relative prefix. For an existing
+        // absolute publication of the same table, preserve its canonical location
+        // independently of that relative key.
+        let absolute_location = self.object_uri(table_location);
+        let table_location = if !table_location.contains("://")
+            && metadata_prefix.strip_suffix("/metadata") == Some(table_location)
+            && absolute_location.contains("://")
+            && parent_metadata
+                .as_ref()
+                .is_some_and(|doc: &serde_json::Value| {
+                    doc["table-uuid"] == table_uuid && doc["location"] == absolute_location.as_str()
+                }) {
+            absolute_location.as_str()
+        } else {
+            table_location
+        };
         let parent_location = parent.map(|v| self.object_uri(&committer.metadata_location(v)));
         let mut lineage = iceberg::Lineage::from_parent_metadata(
             parent_metadata.as_ref(),

@@ -89,6 +89,14 @@ pub(crate) fn retained_snapshots(
                 || id >= newer_id
                 || snapshot["schema-id"] != 0
                 || snapshot["timestamp-ms"].as_i64().is_none()
+                || snapshot["sequence-number"].as_i64().is_none()
+                || snapshot
+                    .get("parent-snapshot-id")
+                    .is_some_and(|parent| !parent.is_null() && parent.as_i64().is_none())
+                || !snapshot["summary"].as_object().is_some_and(|summary| {
+                    summary.get("operation").is_some_and(Value::is_string)
+                        && summary.values().all(Value::is_string)
+                })
                 || list_generation(commit.location, id, list) != Some(version)
             {
                 break;

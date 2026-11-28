@@ -4,14 +4,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use object_store::memory::InMemory;
 use proximadb_object_store::ProximaObjectStore;
 use proximadb_records::{ProximaRecord, ProximaTreeNode, ProximaValue};
-use proximadb_storage_common::object_store_bridge::ObjectStoreBridge;
+use proximadb_storage_common::object_store_bridge::{IcebergSnapshotField, ObjectStoreBridge};
 
 use super::*;
 use crate::deletion_vector::PositionDeletes;
+use crate::metadata::MetadataCommitter;
 
 const META: &str = "t/metadata";
 
@@ -183,6 +185,116 @@ async fn v2_head_discovers_only_the_retained_generation_window() {
             metadata_names(&b).await,
             generation_names(version.saturating_sub(2)..=version, u64::MAX)
         );
+    }
+}
+
+#[tokio::test]
+async fn v2_history_survives_bulk_append_to_the_materialize_log() {
+    let b = bridge().with_root_url("memory://warehouse");
+    let table_root = b.object_uri("t");
+    let base = part(&b, "t/data/base.parquet", &[1]).await;
+    let appended = part(&b, "t/data/append.parquet", &[2]).await;
+    let replacement = part(&b, "t/data/replacement.parquet", &[1, 2, 3]).await;
+    let fields: Vec<_> = fields()
+        .into_iter()
+        .map(|field| IcebergSnapshotField {
+            id: field.id,
+            name: field.name,
+            type_name: field.type_name,
+            required: field.required,
+        })
+        .collect();
+    for (version, location, files, expected_pins) in [
+        (0u64, table_root.as_str(), vec![base.clone()], vec![1000]),
+        (1, "t", vec![base, appended], vec![1000, 1001]),
+        (
+            2,
+            table_root.as_str(),
+            vec![replacement],
+            vec![1000, 1001, 1002],
+        ),
+    ] {
+        ObjectStoreBridge::publish_iceberg_files(
+            &b,
+            &files,
+            version.checked_sub(1),
+            META,
+            "uuid-gc",
+            location,
+            &fields,
+            1000 + version as i64,
+            1_700_000_000_000 + version as i64,
+            false,
+        )
+        .await
+        .unwrap();
+        let head: serde_json::Value =
+            serde_json::from_slice(&b.read_table_metadata(META, version).await.unwrap()).unwrap();
+        assert_eq!(head["location"], table_root);
+        let pins = head["snapshots"].as_array().unwrap();
+        assert_eq!(
+            pins.iter()
+                .map(|entry| entry["snapshot-id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            expected_pins
+        );
+        let oldest_list = pins[0]["manifest-list"].as_str().unwrap();
+        assert_eq!(
+            snapshot_history::list_generation(&table_root, 1000, oldest_list),
+            Some(0)
+        );
+        let list_key = b.resolve_recorded_path(oldest_list, Some(&table_root), "t");
+        let list_bytes = b.store.get(&list_key).await.unwrap();
+        let manifests = iceberg::read_manifest_list(&list_bytes).unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].added_snapshot_id, 1000);
+        assert_eq!(read_rows(&b, 0).await.unwrap(), 1);
+        assert_eq!(read_rows(&b, version).await.unwrap(), version as usize + 1);
+    }
+}
+
+#[tokio::test]
+async fn v2_history_does_not_copy_a_damaged_snapshot_descriptor() {
+    let b = bridge().with_root_url("memory://warehouse");
+    let table_root = b.object_uri("t");
+    let file = part(&b, "t/data/part.parquet", &[1]).await;
+    for version in 0u64..3 {
+        b.publish_iceberg_files(
+            std::slice::from_ref(&file),
+            version.checked_sub(1),
+            META,
+            "uuid-gc",
+            &table_root,
+            &fields(),
+            1000 + version as i64,
+            1_700_000_000_000 + version as i64,
+            iceberg::FormatVersion::V2,
+        )
+        .await
+        .unwrap();
+        let mut head: serde_json::Value =
+            serde_json::from_slice(&b.read_table_metadata(META, version).await.unwrap()).unwrap();
+        let snapshots = head["snapshots"].as_array_mut().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0]["snapshot-id"], 1000 + version as i64);
+        if version == 0 {
+            snapshots[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("sequence-number");
+        } else if version == 1 {
+            snapshots[0]["summary"]["operation"] = serde_json::json!(17);
+        } else {
+            assert_eq!(read_rows(&b, version).await.unwrap(), 1);
+            break;
+        }
+        let committer = MetadataCommitter::new(b.store.clone(), META);
+        let path = Path::from(committer.metadata_location(version));
+        b.store
+            .put(&path, Bytes::from(serde_json::to_vec(&head).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(read_rows(&b, version).await.unwrap(), 1);
     }
 }
 
