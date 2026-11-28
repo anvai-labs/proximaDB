@@ -238,11 +238,13 @@ The request list below has two limits:
 |===
 | Scope | What is left out
 | PAX only | An ArrowBlock flush also uploads an index sidecar when one is present
-  (`crates/storage/proximadb-sst-engine/src/staged_write.rs`), and the per-object requests then
-  repeat for that second object
+  (`crates/storage/proximadb-sst-engine/src/staged_write.rs`). The sidecar is copied and deleted
+  with the segment, but it gets no HEAD of its own, so the per-object requests do not simply
+  double
 | The publish only | After the commit, a performance grant covering the collection makes the new
-  segment resident with one more GET (`src/storage/engines/sst/flush/mod.rs`). Without a grant
-  that step is inert
+  segment resident. That step is not one request: it issues a HEAD for the size, then reads the
+  whole object in 64 MiB chunks (`warm_object`, `src/storage/engines/sst/segment_io.rs`), and
+  the directory publish warms the new generation again. Without a grant it is inert
 |===
 
 So a normal flush of a PAX segment issues, per segment:
@@ -264,13 +266,16 @@ And per flush call:
 . One LIST of the final prefix.
 . One DELETE of the staging prefix, best-effort.
 
-One SST flush writes one segment in one operation, so the six above are exact for one flush.
-A flush that wrote more than one segment would pay the two per-call requests once in total.
+One SST flush writes one segment in one operation, so the five per-segment requests are paid
+once, and the three per-call requests are paid once, which gives the N+9 below. A flush that
+wrote more than one segment would still pay the three per-call requests once in total.
 
 What the double upload costs, **for the segment write and its commit only**:
 
 * **Bytes: exactly doubled.** The segment's bytes are written to storage twice. A single upload
-  to the final key would halve the bytes written and remove the GET. Through the server the
+  to the final key would halve the bytes written and remove the GET. Whether that is cheaper in
+  money depends on the provider's price per GB stored and per GB returned to the caller, which
+  this repository does not record. Through the server the
   bytes pass three times: out to staging, back in from staging, and out to the final key.
 * **Requests: a fixed overhead, not a multiplier.** With no staging object there is no
   staging LIST and nothing to delete from staging, so a single upload to the final key removes
@@ -388,20 +393,37 @@ field's documentation:
   the update code notes that nothing is rewritten
   (`src/services/collection/manager.rs`).
 * Freshly flushed segments keep the account default.
-* A tier can be changed, and it can be cleared. On update, an explicit `default` clears the
-  recorded tier back to the account default, and omitting the field preserves it. The update
-  code calls this out: clearing on an explicit default is the current behaviour, and set-once
-  was the old behaviour (`src/services/collection/manager.rs`).
+* **After creation, a tier can be neither changed nor cleared from any client.** The field is
+  settable on the create request only (`CreateCollectionV2Request`,
+  `src/network/rest/v2/collections.rs`). REST v2 exposes GET and DELETE for collections and no
+  update route (`src/network/rest/v2/mod.rs`). gRPC v1, gRPC v2 and MCP offer no update either.
+  `CollectionOperation::CollectionUpdate` is matched and converted but has no production
+  producer. The one REST route that reaches the manager's update passes the stored config
+  through unchanged.
+* **The manager has an update path that no client can reach.** In
+  `src/services/collection/manager.rs`, an explicit zero for the tier clears the recorded tier
+  back to the account default, any other number sets it, and omitting the field preserves it.
+  The code there calls clearing the current behaviour and set-once the old behaviour. That is
+  true of the manager and of nothing a tenant can call.
 
-**The field's documentation is stale on the last point.** The doc comment on
-`default_access_tier` in `src/network/rest/v2/collections.rs` says that once set a tier can be
-changed but not cleared back to the default. The code says otherwise. That comment is the
-published description of the field in the OpenAPI spec, so a tenant is told they cannot undo a
-tier choice when they can. This TD records the mismatch and does not fix it; the comment should
-be corrected with the warning recommended below, since both describe the same choice.
+**Two documents disagree with the code, in opposite directions.**
 
-That is the safer design for a provider that bills per request. Re-tiering existing objects
-would be a copy of every object, which is a PUT each.
+* The doc comment on `default_access_tier` in `src/network/rest/v2/collections.rs` says a tier
+  can be changed once set but not cleared. That text is the published description of the field
+  in the OpenAPI spec. It is wrong in both halves: on today's surfaces a tier can be neither
+  changed nor cleared after creation.
+* The manager's update code says set-once is the old behaviour. That is true of the manager,
+  but the surface it serves is not reachable, so for a tenant set-once is the behaviour.
+
+This TD records both mismatches and fixes neither. Whichever way they are resolved is a
+product choice: either expose an update that accepts a new tier and `default`, or correct the
+published description to say the tier is fixed at creation. The warning recommended below
+depends on that choice, because a tier that cannot be undone makes the warning more important,
+not less.
+
+That is the safer design under per-request billing, which is the owner's stated cost model
+for this deployment: no egress charge, S3 API requests and GB-month only. Re-tiering existing
+objects would be a copy of every object, which is a PUT each.
 
 Two things are missing before retrieval cost can be passed on:
 
@@ -418,7 +440,7 @@ Two things are missing before retrieval cost can be passed on:
 Work that follows, and where it belongs:
 
 . Record each segment's tier when it is written, so a read can price itself. This belongs with
-  the per-request meter (fix step 4).
+  the per-request meter (fix step 5).
 . Report bytes at rest by tier. A single at-rest number cannot be priced when objects sit in
   different tiers. This belongs with the at-rest fix (fix step 3).
 . Warn when a tenant sets a colder tier, naming the retrieval charge and the minimum duration.
@@ -458,7 +480,7 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   is written in, so a price can be applied per provider later without re-measuring.
 . *Bytes at rest need the counter fixed before they can be billed.* See <<atrest>>.
 . *The double upload is a separate decision.* Fixing it would halve the bytes written by a
-  normal flush, remove its whole-object GET, and remove a fixed six requests per segment from
+  normal flush, remove its whole-object GET, and remove six or seven requests per segment from
   the write and its commit. For small segments that is a large share of those requests; for
   large ones the saving is mostly in bytes. The rest of the flush, the directory publish and
   the compaction check, is unaffected. It is a change to the publish protocol, not to metering, so it needs its
