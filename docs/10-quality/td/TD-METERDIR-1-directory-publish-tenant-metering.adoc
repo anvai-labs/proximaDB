@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected three times after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so GB-month is not billed for it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open and reshape fix steps 3 to 8; a seventh asks whether to change the publish protocol, which is outside this TD. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected three times after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so GB-month is not billed for it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Five questions there are open and reshape fix steps 3 to 8; a sixth asks whether to change the publish protocol, which is outside this TD; a seventh, on storage classes, is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-20), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that precedes it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2.2 (publish at flush and compaction) and Completion ledger G9.
@@ -317,6 +317,66 @@ Two further limits of the same snapshot:
   the bucket. Objects the engine does not count, such as the directory objects written by
   `centroid_directory_publisher.rs`, are stored and billed by the provider but absent from it.
 
+[[tiers]]
+== Storage classes (answered 2026-11-28)
+
+What the code does, below, was checked against develop @ `8a0d2ca27`. What each provider
+charges is from the providers' price lists, not from this repository, and should be confirmed
+against those price lists before it is quoted to a tenant.
+
+A tenant may set a collection's `default_access_tier` to `hot`, `cool` or `cold`. These are the
+three online tiers. For them the provider API is the same and reads are immediate; what changes
+is the price per GB at rest and a retrieval charge per GB read.
+
+`archive` is refused by `parse_access_tier` (`src/services/collection/storage_class.rs`), with
+the reason that archived objects cannot serve queries. That refusal is correct and stays:
+
+* An archived object cannot be read until it is restored. Restoration takes minutes to hours and
+  is a separate billable job.
+* Nothing in the storage layer can issue a restore, and no leaf backend handles a provider's
+  archived-object error. Allowing the tier would make every read of that collection fail.
+* Because Archive is refused, no restore meter is needed. That removes the one unbounded
+  retrieval cost from this design.
+
+What the tier setting does, from the field's own documentation
+(`src/network/rest/v2/collections.rs`):
+
+* It applies to the collection's future compacted segments. Existing objects are not rewritten,
+  so the tier takes effect as data is next compacted.
+* Freshly flushed segments keep the account default, because they are compacted away before any
+  minimum storage duration would elapse.
+* Once set, a tier can be changed but not cleared back to the default.
+
+That is the safer design for a provider that bills per request. Re-tiering existing objects
+would be a copy of every object, which is a PUT each.
+
+Two things are missing before retrieval cost can be passed on:
+
+* **A read does not know the tier of what it read.** The segment directory records each
+  segment's size, etag and decode keys, and not its tier. The read trace records bytes and
+  request counts, and not a tier. So the retrieval charge cannot be applied to a read.
+* **No warning is given when a tenant chooses a colder tier.** The minimum storage duration and
+  the early-deletion charge are mentioned only in a code comment. Each provider sets a minimum
+  storage duration per tier, of the order of 30 to 90 days; the exact figures come from each
+  provider's price list and are not recorded in this repository. A tenant who moves data to a
+  colder tier and changes it back within that duration pays an early-deletion charge on every
+  object, and nothing tells them so.
+
+Work that follows, and where it belongs:
+
+. Record each segment's tier when it is written, so a read can price itself. This belongs with
+  the per-request meter (fix step 4).
+. Report bytes at rest by tier. A single at-rest number cannot be priced when objects sit in
+  different tiers. This belongs with the at-rest fix (fix step 3).
+. Warn when a tenant sets a colder tier, naming the retrieval charge and the minimum duration.
+  This is a small API change and can land on its own.
+. Record each object's tier and age, so an early deletion can be charged for. This is the same
+  per-object ledger the at-rest fix needs, and should be built once.
+
+The early-deletion charge is the one item here that is not yet metered anywhere and that no
+other step in this TD covers. It is bounded: it applies only to a tenant who changes the tier
+back, and only within the minimum duration.
+
 [[decision]]
 == Direction (2026-11-28) and open questions
 
@@ -354,8 +414,9 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   skipped. Unattributed cost becomes a visible line rather than an absorbed one. This is the
   proposed rule and is listed below as still to be confirmed.
 
-Open questions, put to the owner on 2026-11-28 and not yet answered. They change the shape of
-the build and are recorded here so the answers land next to the work:
+Questions put to the owner on 2026-11-28. Those still open change the shape of the build.
+They are recorded here so the answers land next to the work. One is answered, and its answer is
+in <<tiers>>:
 
 . *WAL placement.* Is the WAL on EBS or on S3 by default, and is it per tenant? A WAL on S3
   issues a PUT per commit, which makes it the most request-expensive path a write-heavy tenant
@@ -364,9 +425,8 @@ the build and are recorded here so the answers land next to the work:
   bytes at rest be measured from the bucket, or should the counter be fixed and kept as the
   source? Measuring from the bucket costs LIST and HEAD requests. A hybrid is to measure daily
   and reconcile against the counter.
-. *Storage classes.* Can tenant data move to Infrequent Access or Archive? A restore from
-  Archive bills a per-GB retrieval fee and a per-request fee, far above a normal GET, and would
-  need its own meter.
+. *Storage classes: answered 2026-11-28.* A tenant may choose a colder online tier. Archive
+  stays refused, and no restore meter is needed. See <<tiers>>.
 . *Ownerless collections.* Is every collection guaranteed to have an owner? If not, should one
   with no owner be refused at creation?
 . *Freemium budget.* What hard S3 request budget does a freemium tenant get? Freemium tenants
@@ -390,14 +450,21 @@ design record, not in this TD.
   per tenant. Writes are billed as engine estimates. No provider request made outside a trace
   scope is counted.
 . **Fix the at-rest counter.** See <<atrest>>. Give the server a writer for the catalog record's
-  `stats.data_size_bytes`, so the per-tenant snapshot reflects server-ingested data. Then decide
-  the at-rest source (question 2 above) and add a reconciliation against the bucket. This comes
-  before any per-request meter, because GB-month is billed now and is wrong now.
-. **Count provider requests outside queries.** Record every PUT, conditional PUT and DELETE,
-  with bytes for each PUT, and every GET, LIST and HEAD issued outside a trace scope, against the tenant
-  that caused it, at the provider-facing boundary of both storage stacks. Include the atomic
-  commit's copy and delete. Feed the existing meters in
+  `stats.data_size_bytes`, so the per-tenant snapshot reflects server-ingested data. Report the
+  bytes by tier (<<tiers>>): a single at-rest number cannot be priced when a tenant's objects
+  sit in different tiers. Then decide the at-rest source (the question on it) and add a
+  reconciliation against the bucket. This comes before any per-request meter, because GB-month
+  is billed now and is wrong now.
+. **Count provider requests outside trace scopes.** Record every PUT, conditional PUT and DELETE,
+  with bytes for each PUT, and every GET, LIST and HEAD issued outside a trace scope, against
+  the tenant that caused it, at the provider-facing boundary of both storage stacks. Include
+  the atomic commit's copy and delete. Feed the existing meters in
   `src/metrics/consumption_metrics.rs`. Do not build a second ledger.
+. **Record the tier on every request and at rest.** A read does not know the tier of what it
+  read, and neither the read trace nor the segment directory carries one (<<tiers>>). Record
+  each segment's tier when it is written, so that a read can be priced with its retrieval
+  charge. Record bytes at rest by tier. Keep each object's tier and age, so that an early
+  deletion inside a tier's minimum duration can be charged for.
 . **Retire the engine estimates.** As the request count lands, remove `"flush_write"`,
   `"write_parquet"` and the cold-store write-byte estimates, or fold them into the request
   count, so that no write is billed twice.
@@ -416,6 +483,9 @@ design record, not in this TD.
   compaction inputs, are recorded against the operator account, once that rule is confirmed.
 
 Not in this TD, needing its own decision: the double upload (<<doubleupload>>).
+
+Lands on its own, not blocked on anything here: warn when a tenant sets a colder tier, naming
+the retrieval charge and the minimum storage duration (<<tiers>>).
 
 == Acceptance
 
@@ -446,10 +516,16 @@ Not in this TD, needing its own decision: the double upload (<<doubleupload>>).
 * The at-rest snapshot for a tenant grows after the server writes data to that tenant's
   collection. A test creates a collection, inserts through the server path, and asserts the
   snapshot is non-zero.
+* Each request records the tier of the object it touched. A read of a segment written to a
+  colder tier can be priced with its retrieval charge, which it cannot be today.
+* Bytes at rest are reported by tier.
+* The early-deletion charge can be computed: for each object the ledger holds its tier and
+  when it was written to that tier.
 * The rules below depend on answers to the open questions and are acceptance criteria only once
   those answers are given:
   ** a collection with no owner is visible on the operator account rather than on `"default"`
-     (question 4);
-  ** a request with no resolvable tenant is recorded against the operator account (question 6).
+     (the question on ownerless collections);
+  ** a request with no resolvable tenant is recorded against the operator account (the question
+     on unattributed cost).
 * The existing directory tests (TD-PAXMETA-1 evidence) and the Azurite request-count harness
   (`sift-object-store-request-counts`) are unchanged.
