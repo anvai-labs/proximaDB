@@ -10,9 +10,9 @@
 |===
 | Field | Value
 | Status | **Open. Priority raised: it carries a billing defect and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected three times after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so GB-month is not billed for it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Five questions there are open and reshape fix steps 3 to 8; a sixth asks whether to change the publish protocol, which is outside this TD; a seventh, on storage classes, is answered in <<tiers>>. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every provider-facing write, delete, GET, LIST and HEAD made outside a trace scope on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
-| Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-20), every PAX flush does this I/O.
-| Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that precedes it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
-| Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2.2 (publish at flush and compaction) and Completion ledger G9.
+| Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
+| Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
+| Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
 | Relates to | link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (F-tenant, F-ingest), TD-TIER-1 (directory residency for granted collections)
 |===
 
@@ -211,7 +211,9 @@ scope, replace the estimates with those counts, and touch nothing on the read pa
 Found while completing the census. It is not a metering gap. It is provider spend that no
 meter would create and no meter would remove, and it is larger than any gap in this TD. It
 applies to a normal flush and to in-memory compaction. It does not apply to spill compaction
-or to recovery-materialization flushes, as set out at the end of this section.
+or to recovery-materialization flushes. Spill compaction is covered at the end of this section;
+the recovery-materialization path publishes its segment once, through a create-only
+`write_if_absent`, and never copies it.
 
 How a normal flush publishes a segment:
 
@@ -230,37 +232,58 @@ How a normal flush publishes a segment:
 . The commit then deletes the staging prefix, best-effort, on every finalize, and issues a
   verification LIST of the final prefix.
 
-So for a normal flush the provider sees, per segment:
+So a normal flush issues, per segment:
 
-. An upload of the segment to its staging key. On S3 and Azure this is a multipart upload with
-  8 MiB parts: one request to begin, one per part, and one to complete. On GCS it is a
-  resumable upload.
-. One HEAD of the staged file.
+. An upload of the segment to its staging key. On S3 this is a multipart upload with 8 MiB
+  parts: one request to begin, one per part, and one to complete. On Azure it is also multipart
+  with 8 MiB parts, but there is no begin request: N block puts and one block-list put. On GCS
+  it is a resumable upload managed by the SDK, whose request count the SDK decides.
+. One HEAD of the staged file, after that upload and before the commit.
 . One GET of the whole segment from staging.
 . One PUT of the whole segment to its final key. This one is *not* multipart. The commit's
   copy calls `FileSystem::write`, which is a single `put` on S3 and a single `put_blob` on
   Azure. Only the first upload goes through `write_local_file`, which is the multipart path.
 . One DELETE of the staging key.
 
-And per flush, not per segment:
+And per flush call:
 
 . One LIST of the staging prefix.
 . One LIST of the final prefix.
 . One DELETE of the staging prefix, best-effort.
 
-What this costs:
+One SST flush writes one segment in one operation, so for a single-segment flush the per-call
+requests are paid once. A flush that writes more than one segment pays them once in total.
+
+What the double upload costs, **for the segment write and its commit only**:
 
 * **Bytes: exactly doubled.** The segment's bytes are written to storage twice. A single upload
   to the final key would halve the bytes written and remove the GET. Through the server the
   bytes pass three times: out to staging, back in from staging, and out to the final key.
-* **Requests: a fixed overhead per segment, not a multiplier.** With N parts of 8 MiB, a single
-  upload is about N+2 or N+3 requests. The flush as it stands is about N+9: the two uploads,
-  the GET, the HEAD and the DELETE. So the request count is more than doubled only while a
-  segment is small, up to about four parts (32 MiB). For larger segments the extra cost is a
-  constant six or seven requests per segment, plus three per flush.
+* **Requests: a fixed overhead, not a multiplier.** With no staging object there is no
+  staging LIST and nothing to delete from staging, so a single upload to the final key removes
+  the staging LIST and both staging DELETEs as well as the HEAD, the GET and the second PUT.
 
-These request figures are a hand count from the code, not a measurement. The request meter is
-what will give the real number, and until it exists they should be read as an estimate.
+To see how that compares, take S3 and a single-segment flush. With N parts, a single upload to
+the final key plus the commit's verification LIST is about N+3 requests. The flush as it stands
+is about N+9. The difference is a constant six requests per segment, whatever its size. So for
+the segment write and its commit alone the count is more than doubled only while a segment is
+small, up to about two parts (16 MiB); above that the overhead is those six requests.
+
+**That comparison leaves out the rest of the flush, and the rest is not small.** The same flush
+call also runs:
+
+* the directory publish, which is on by default (`refresh_directory_after_flush`). It issues a
+  LIST, reads of the previous generation, a conditional PUT, and a DELETE when an older
+  generation exists;
+* a compaction check (`should_trigger_compaction`), which issues requests of its own.
+
+Both happen whether or not the double upload is fixed, so they sit on both sides of the
+comparison. Their counts have not been traced here. With them included, the request count of a
+whole flush is not more than doubled by the double upload at any segment size.
+
+These request figures are a hand count from the code, not a measurement, and they cover only
+the segment write and its commit. The request meter is what will give the real number for a
+whole flush, and until it exists they should be read as an estimate.
 
 This commit goes through the `FileSystem` stack. It does not go through the methods of
 `ProximaObjectStore`, so a meter placed only there would not see it.
@@ -269,10 +292,12 @@ Why it is not fixed here:
 
 * It is a change to the publish protocol, not to metering.
 * Any replacement has to preserve crash safety, and this TD does not analyse what the
-  staging-then-copy sequence guarantees. The one relevant statement in the code concerns the
-  recovery-materialization path. A comment there says the deterministic segment object is the
-  recovery commit record, and that create-only publication closes the crash window between
-  flush and commit (`src/storage/engines/sst/flush/mod.rs`). Whether that reasoning carries over
+  staging-then-copy sequence guarantees. The code's relevant statements are a comment on the
+  recovery-materialization path, described next; a comment at the commit that calls it durable
+  (`src/storage/transaction_coordinator.rs`); and the comment at the zero-copy path in
+  compaction that this section cites as a lead. The recovery-path comment says the deterministic
+  segment object is the recovery commit record, and that create-only publication closes the
+  crash window between flush and commit (`src/storage/engines/sst/flush/mod.rs`). Whether that reasoning carries over
   to a normal flush has not been established.
 * There is a lead. The coordinator already has a zero-copy operation,
   `begin_zero_copy_managed_operation`, and spill compaction uses it: when the output is a
@@ -405,9 +430,10 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   is written in, so a price can be applied per provider later without re-measuring.
 . *Bytes at rest need the counter fixed before they can be billed.* See <<atrest>>.
 . *The double upload is a separate decision.* Fixing it would halve the bytes written by a
-  normal flush, remove its whole-object GET, and remove a fixed six or seven requests per
-  segment. For small segments that is a large share of the requests; for large ones the saving
-  is mostly in bytes. It is a change to the publish protocol, not to metering, so it needs its
+  normal flush, remove its whole-object GET, and remove a fixed six requests per segment from
+  the write and its commit. For small segments that is a large share of those requests; for
+  large ones the saving is mostly in bytes. The rest of the flush, the directory publish and
+  the compaction check, is unaffected. It is a change to the publish protocol, not to metering, so it needs its
   own decision. Metering comes first either way: the meter shows whether the fix delivered.
 . *When no tenant resolves*, the request is recorded against an explicit operator account. It
   is never dropped from the ledger, and it never fails the I/O: a segment write cannot be
@@ -499,16 +525,20 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   at all, and the test would pass vacuously. The test asserts that no scope is active.
 * Negative control, for the three paths that issue requests when no tenant resolves: the
   atomic commit, the segment write, and the deletion of superseded compaction inputs
-  (`retire_compaction_input`). Removing the tenant plumbing turns the test red, because those
-  requests land on the operator account instead of the tenant.
+  (`retire_compaction_input`). Removing the tenant plumbing turns the test red: those requests
+  are no longer recorded against the tenant. Where they land instead is the operator account
+  once the rule on unattributed cost is confirmed.
 * The negative control does not extend to the directory publish, at flush or at compaction.
   When no tenant resolves it is skipped, so it issues no requests to misattribute. That
   includes the deletion of superseded directory generations, which happens inside the publish
   (`publish_centroid_directory`), and is therefore not the same thing as the deletion of
   superseded compaction inputs.
-* No request is ever dropped from the ledger: a test with no resolvable tenant shows every
-  request from the commit, the segment write and the deletion of superseded compaction inputs
-  recorded against the operator account.
+* No request is ever dropped from the ledger. A test with no resolvable tenant shows that
+  every request from the commit, the segment write and the deletion of superseded compaction
+  inputs is recorded somewhere, and nowhere is it dropped. *Which* account it is recorded
+  against is the operator account only once the rule on unattributed cost is confirmed; until
+  then this criterion requires only that the count of recorded requests equals the count of
+  requests issued.
 * A read made inside a trace scope is billed exactly once. A test asserts the read count in the
   billing meters is unchanged by the new meter.
 * No write is billed twice. A test asserts the engine estimates are gone, or folded into the
