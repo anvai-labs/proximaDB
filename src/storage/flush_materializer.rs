@@ -1576,6 +1576,157 @@ mod tests {
         }
     }
 
+    /// TD-METERDIR-1: a WAL-driven PAX flush to an object store publishes
+    /// with ONE streaming upload to a key derived from the claim. Driven
+    /// through the production materializer, the only place a WAL claim is
+    /// retired, so "the WAL is not retired" is observed where it happens.
+    ///
+    /// Covers the `FileSystem` request surface through the in-memory
+    /// `TestObjectStore`; it says nothing about a provider's wire behaviour.
+    #[tokio::test]
+    async fn failed_segment_upload_keeps_the_wal_and_the_retry_publishes_one_segment() {
+        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+        async fn unflushed_batches(write_buffer: &WALBehaviorWrapper, collection: &str) -> usize {
+            write_buffer
+                .get_unflushed_batches(collection)
+                .await
+                .expect("unflushed batches")
+                .len()
+        }
+
+        fn segments(store: &TestObjectStore, directory: &str) -> Vec<String> {
+            let mut keys: Vec<String> = store
+                .keys_under(directory)
+                .into_iter()
+                .filter(|key| key.ends_with(".pax"))
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        let store = TestObjectStore::new();
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", store.clone());
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(1);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4242;
+        let collection = collection_object_id.to_string();
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://materializer-tests".to_string();
+        flush_plan.collection_identity = None;
+        let directory = format!("s3://materializer-tests/{collection}/data");
+
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+        assert_eq!(unflushed_batches(&write_buffer, &collection).await, 1);
+
+        // 1. The upload fails before it completes: nothing is published and
+        //    the WAL keeps its batch.
+        store.fail_uploads(true);
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("a failed upload must fail the flush");
+        assert!(
+            store.keys_under(&directory).is_empty(),
+            "no final object after a failed upload"
+        );
+        assert_eq!(
+            unflushed_batches(&write_buffer, &collection).await,
+            1,
+            "a failed flush must not retire the WAL"
+        );
+        assert_eq!(
+            write_buffer
+                .claimed_flush_batch_count(&collection)
+                .expect("claim count"),
+            0,
+            "the failed flush releases its claim"
+        );
+
+        // 2. The provider completes the upload but the acknowledgement is
+        //    lost: the flush fails WITH the segment published.
+        store.fail_uploads(false);
+        store.lose_upload_ack(true);
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("a lost acknowledgement must fail the flush");
+        let published = segments(&store, &directory);
+        assert_eq!(
+            published.len(),
+            1,
+            "the interrupted attempt left exactly one segment: {published:?}"
+        );
+        let first_bytes = store.object(&published[0]).expect("published bytes");
+        assert_eq!(
+            unflushed_batches(&write_buffer, &collection).await,
+            1,
+            "the batch is still in the WAL"
+        );
+
+        // 3. The same claim again lands on the same key with identical bytes:
+        //    still one segment, and the WAL is now retired.
+        store.lose_upload_ack(false);
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("the retry must succeed")
+        .expect("the retry must publish its batch");
+        assert_eq!(
+            segments(&store, &directory),
+            published,
+            "a retried flush lands on the same key"
+        );
+        assert_eq!(
+            store.object(&published[0]).expect("republished bytes"),
+            first_bytes,
+            "and overwrites identical bytes"
+        );
+        assert_eq!(
+            unflushed_batches(&write_buffer, &collection).await,
+            0,
+            "the successful retry retires the WAL"
+        );
+    }
+
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and
     /// survive the rebuilt minimal config DTO — the DTO-drop class this trio
     /// exists to catch (a flushed collection that drops its pool silently
