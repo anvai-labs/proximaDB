@@ -918,14 +918,17 @@ points the write buffer at the object store. Fix step 13.
   source? Measuring from the bucket costs LIST and HEAD requests. A hybrid is to measure daily
   and reconcile against the counter.
 +
-*Answer, 2026-11-28: the bill is computed from the bucket.* Once a day the server lists the
-configured roots. Reconcile ownership and storage classes before using the scan as the
-billing input, as described in step 12. The daily inventory estimates the provider charge: an object's class sets its price, some S3 classes bill each object at a minimum of
+*Answer, 2026-11-28, qualified 2026-11-29: the bill is computed from the bucket.* Once a day
+the server lists the configured roots. Reconcile ownership and storage classes before using
+the scan as the billing input, as described in step 12. Until then the daily inventory
+estimates the provider charge: an object's class sets its price, some S3 classes bill each
+object at a minimum of
 128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
 gauge and the quota check, and is compared with the listing daily. How the quota check also uses
-the listing is in step 15. Two limits were found while preparing it, and both belong to the work: a listing
-returns each object's size but not its storage class, through the APIs in use today, and not
-every object sits under a tenant prefix. Fix step 12 holds both, with the map of prefixes.
+the listing is in step 15. Two limits were found while preparing it, and both belong to the
+work: a listing returns each object's size but not its storage class, through the APIs in use
+today, and not every object sits under a tenant prefix. Fix step 12 holds both, with the map of
+prefixes.
 . *Storage classes: answered 2026-11-28.* A tenant may choose a colder online tier. Archive
   stays refused, and no restore meter is needed. See <<tiers>>.
 +
@@ -943,11 +946,11 @@ collections keep the backfill. Fix step 14.
 . *Freemium budget.* What hard S3 request budget does a freemium tenant get? Freemium tenants
   still generate request cost.
 +
-*Answer, 2026-11-28: 5 GB at rest, 1M read requests and 50k write and list requests a month,
-and 1 query a second.* At S3 list prices for US East that is about $0.77 a month if fully
-used: $0.12 for the storage, $0.40 for the reads and $0.25 for the writes and listings. The
-caps go into the tier config. Admission checks apply those caps, and step 15 separates
-those checks from the additional validation needed for hard limits.
+*Answer, 2026-11-28, qualified 2026-11-29: 5 GB at rest, 1M read requests and 50k write and
+list requests a month, and 1 query a second.* At S3 list prices for US East that is about
+$0.77 a month if fully used: $0.12 for the storage, $0.40 for the reads and $0.25 for the
+writes and listings. The caps go into the tier config. Admission checks apply those caps, and
+step 15 separates those checks from the additional validation needed for hard limits.
 . *Unattributed cost.* Confirm that recording it to a visible operator account is preferred
   over failing the request.
 +
@@ -1001,8 +1004,8 @@ design record, not in this TD.
 +
 This step comes before the per-request meter (step 5), because the live gauge is wrong now.
 The at-rest source was settled on 2026-11-28 (<<decision>>): the bill is the listing in
-step 12. Once that listing carries the storage class, it also supplies the split by class, so
-a tenant whose objects sit in different classes can be priced (<<tiers>>).
+step 12. Step 12 states what has to hold before that listing is used as the billing input, and
+before it prices a tenant whose objects sit in different classes (<<tiers>>).
 
 . **Bring plain SQL tables into the storage bill.** See <<sqltables>>. Settled for the bill by
   the answer of 2026-11-28: the listing in step 12 counts their Parquet when the warehouse
@@ -1072,18 +1075,22 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   or an incomplete inventory does not establish that a collection was dropped.
   This change gets its own adversarial review.
 
-. **Compute the storage bill from a daily listing.** Answer of 2026-11-28. Once a day, list the
-  configured roots and reconcile every object's size to exactly one tenant or to the
-  operator. Deduplicate physical keys across overlapping roots. Qualify coverage against
-  an independent inventory before using the totals for billing. An incomplete scan or
-  unresolved ownership prevents billing from that scan. One S3 listing request returns
-  up to 1,000 objects with their sizes.
+. **Compute the storage bill from a daily listing.** Answer of 2026-11-28, qualified
+  2026-11-29. Once a day, list the configured roots and reconcile every object's size to
+  exactly one tenant or to the operator. Deduplicate physical keys across overlapping roots.
+  Qualify coverage against an independent inventory before using the totals for billing. An
+  incomplete scan or unresolved ownership prevents billing from that scan. An independent
+  inventory is a count of the objects and bytes in a location that does not come from the
+  server's own listing, such as the provider's inventory report or its storage metrics for
+  the location. The comparison is of totals. Which provider offers which is part of the first
+  task below. Until one is configured, no storage bill is produced from the listing. One S3
+  listing request returns up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
   Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
-     far: collection WAL and data use tenant-scoped roots. Verify both the legacy
-     `{base}/tenants/{tenant}/{collection}/` shape and the typed data roots with
-     `accounts/{account}/{namespace}/{collection}` beneath the tenant base. The
+     far: collection WAL and data use tenant-scoped roots, by default
+     `{base}/tenants/{tenant}/{collection}/`, and with `PROXIMADB_TYPED_PATHS` set,
+     `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The
      catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
      `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
      under `{warehouse root}/data/{tenant}/`; the record store under `data/{tenant}/`, or
@@ -1102,12 +1109,16 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
      for reconciliation and the storage quota. Require independently verified class totals
      before pricing mixed-class storage.
   ** Classify confirmed drop leftovers on the operator's line until step 11 removes them.
-     Keep live legacy and shared-prefix objects attributed to their verified owner.
+     An object is a confirmed drop leftover when its root is a collection root, legacy or
+     typed, and the catalog holds no row for that collection id. A failed catalog read, or an
+     inventory that did not cover the root, leaves the object unattributed instead. Keep live
+     legacy and shared-prefix objects attributed to their verified owner.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than a stated share.
   ** How a storage quota uses the counter and the listing is set in step 15.
 . **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
-  Answer of 2026-11-28. The EC2, EKS and ECS-on-EC2 presets set `durability_mode = "local_volume"`,
+  Answer of 2026-11-28, qualified 2026-11-29. The EC2, EKS and ECS-on-EC2 presets set
+  `durability_mode = "local_volume"`,
   with the WAL on a mounted volume. A preset for a launch type that cannot mount a volume sets
   `object_store_serverless`. A check already refuses to start when a durable local root lies
   off the configured volume: `check_durable_roots_on_volume`, in
@@ -1122,7 +1133,11 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   one. With object-store data and explicit `local_volume` mode, refuse startup unless
   the configured volume is mounted and the WAL root resolves under it, subject to the
   named operator override. The override allows boot with a warning about the failed
-  mount check in explicit `local_volume` mode. A deployment that keeps everything on local storage, such as a developer machine or the test suite, resolves to
+  mount check in explicit `local_volume` mode. The override is an environment gate that does
+  not exist yet. Its proposed name is `PROXIMADB_WAL_MOUNT_CHECK_DISABLE`, to be registered in
+  the environment-gate registry (`docs/12-design/ENV_GATE_REGISTRY.adoc`) when it is built. A
+  deployment that keeps everything on local storage, such as a developer machine or the test
+  suite, resolves to
   `local_volume` as well and is not refused: there the WAL and the data share one disk, so the
   guard for the WAL alone does not apply. That scope is the author's choice. The owner chose EBS
   for the WAL and accepted the guard as recommended. Neither decision set the trigger.
@@ -1138,9 +1153,10 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
   System collections record the operator as owner. A single-tenant server is unchanged. Older
   unowned collections keep the backfill.
-. **Enforce the free-tier budget.** Answer of 2026-11-28. A tenant with no tier stamp is
-  `tier1`. Applying the free budget to `tier1` is the author's assumption: the owner set a free
-  budget and not which tier is free. This step gives `tier1` a budget of 5 GB at rest, 1M read
+. **Enforce the free-tier budget.** Answer of 2026-11-28, qualified 2026-11-29. A tenant with
+  no tier stamp is `tier1`. Applying the free budget to `tier1` is the author's assumption: the
+  owner set a free budget and not which tier is free. This step gives `tier1` a budget of 5 GB
+  at rest, 1M read
   requests and 50k write and list requests a month, and 1 query a second. The caps are hard
   limits only once enforcement is verified. Keep the limits in the tier config
   (`config/tier-config.json`). That file's header keeps prices and billing primitives for the
@@ -1265,7 +1281,8 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * Until the drop leak is fixed, a dropped collection's storage is reported on the operator's
   line as left behind. It is never added to a tenant's bill.
 * The daily listing (step 12) classifies every physical object once and reconciles the sum
-  of tenant and operator bytes to an independent inventory over all configured roots. Test
+  of tenant and operator bytes to an independent inventory, as step 12 defines it, over all
+  configured roots. Test
   overlapping roots, shared graph prefixes, live legacy objects, confirmed drop leftovers,
   and objects owned by the operator. A partial LIST or unavailable ownership record must
   prevent billing from the affected scan.
