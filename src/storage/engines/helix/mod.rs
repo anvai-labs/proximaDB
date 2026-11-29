@@ -122,7 +122,10 @@ use crate::proto::proximadb_v1::VectorRecord;
 use crate::services::EventLog;
 use crate::storage::common::compaction_orchestrator::FilenameCodec;
 use crate::storage::engines::constants::{ENGINE_HELIX, HELIX_FILE_EXT, HELIX_MAGIC};
-use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
+use crate::storage::persistence::filesystem::{
+    DirEntry, FileSystem, FilesystemError, FilesystemFactory, FilesystemScheme, FsResult,
+    extract_scheme,
+};
 use crate::storage::traits::{
     CompactionParameters, CompactionResult, FlushParameters, FlushResult, StorageFormatStrategy,
     StorageQueryContext, UnifiedStorageFormat,
@@ -1056,6 +1059,29 @@ impl HelixEngine {
         Ok(())
     }
 
+    async fn list_segment_directory(
+        filesystem: &dyn FileSystem,
+        data_dir: &str,
+    ) -> FsResult<Vec<DirEntry>> {
+        match filesystem.list(data_dir).await {
+            Ok(entries) => Ok(entries),
+            Err(error) => {
+                // Before the first local flush, the collection directory may not exist.
+                // A missing entry during the listing is a different error.
+                if matches!(&error, FilesystemError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+                    && matches!(extract_scheme(data_dir), Ok(FilesystemScheme::File))
+                    && matches!(
+                        filesystem.metadata(data_dir).await,
+                        Err(FilesystemError::NotFound(_))
+                    )
+                {
+                    return Ok(Vec::new());
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Discover SSTables from filesystem and read metadata including Hilbert ranges
     /// This enables proper pruning by reading footer metadata from each file
     async fn discover_sstables_from_directory(
@@ -1070,18 +1096,7 @@ impl HelixEngine {
         let filesystem = self.filesystem_for_url(data_dir, "helix-discovery")?;
         tracing::debug!("[HELIX] Got filesystem for data_dir: {}", data_dir);
 
-        // List all .helix files in the directory
-        let dir_entries = match filesystem.list(data_dir).await {
-            Ok(entries) => {
-                tracing::debug!("[HELIX] Found {} entries in {}", entries.len(), data_dir);
-                entries
-            }
-            Err(e) => {
-                tracing::warn!("[HELIX] Failed to list directory {}: {:?}", data_dir, e);
-                // Directory might not exist yet (first query before any flushes)
-                return Ok(Vec::new());
-            }
-        };
+        let dir_entries = Self::list_segment_directory(filesystem.as_ref(), data_dir).await?;
 
         let mut sstables = Vec::new();
 
@@ -2225,35 +2240,17 @@ impl UnifiedStorageFormat for HelixEngine {
             return Ok(Vec::new());
         };
         let fs = self.filesystem_for_url(storage_url, collection_id)?;
-        // Mirrors the SST engine: a listing failure is reported, not folded into an
-        // empty result that is indistinguishable from an empty collection.
         let mut files = Vec::new();
-        match fs.list(storage_url).await {
-            Ok(entries) => {
-                for entry in &entries {
-                    if !entry.metadata.is_directory
-                        && entry
-                            .url
-                            .ends_with(crate::storage::engines::constants::HELIX_FILE_EXT)
-                        && let Some(path) = compaction::discovered_sstable_path(
-                            Path::new(storage_url),
-                            Path::new(&entry.url),
-                            &self.filesystem_factory,
-                        )
-                    {
-                        files.push(path.to_string_lossy().into_owned());
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "helix.read_all_records: cannot list segment directory {} ({}); \
-                     reporting no stored records for collection {} — callers will see \
-                     an empty result that reflects the listing failure, not the data",
-                    storage_url,
-                    e,
-                    collection_id
-                );
+        for entry in Self::list_segment_directory(fs.as_ref(), storage_url).await? {
+            if !entry.metadata.is_directory
+                && entry.url.ends_with(HELIX_FILE_EXT)
+                && let Some(path) = compaction::discovered_sstable_path(
+                    Path::new(storage_url),
+                    Path::new(&entry.url),
+                    &self.filesystem_factory,
+                )
+            {
+                files.push(path.to_string_lossy().into_owned());
             }
         }
         if files.is_empty() {

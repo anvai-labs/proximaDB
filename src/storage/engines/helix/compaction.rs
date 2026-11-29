@@ -1683,6 +1683,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn segment_listing_only_treats_an_absent_local_directory_as_empty() -> Result<()> {
+        use crate::storage::persistence::filesystem::FilesystemConfig;
+
+        let root = tempfile::tempdir()?;
+        let data_path = root.path().join("data");
+        let data_url = format!("file://{}", data_path.display());
+        let factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
+        let filesystem = factory.get_filesystem(&data_url)?;
+        let entries =
+            super::super::HelixEngine::list_segment_directory(filesystem.as_ref(), &data_url)
+                .await?;
+        assert!(entries.is_empty());
+
+        tokio::fs::write(&data_path, b"not a directory").await?;
+        assert!(
+            super::super::HelixEngine::list_segment_directory(filesystem.as_ref(), &data_url)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ownership_matches_local_root_and_preserves_object_key_bytes() -> Result<()> {
         use crate::storage::persistence::filesystem::{FilesystemConfig, local::LocalConfig};
         let root = tempfile::tempdir()?;
