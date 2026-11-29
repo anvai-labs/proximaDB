@@ -1083,7 +1083,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   `src/core/config.rs`), the warehouse root (`PROXIMADB_WAREHOUSE_ROOT_URL`), and the queue
   root, the trace sink and the relational spill when their variables point at an object store
   (`PROXIMADB_QUEUE_ROOT`, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
-  `PROXIMADB_RELATIONAL_SPILL_URL`). Known and not yet named: the global WAL manifest's
+  `PROXIMADB_RELATIONAL_SPILL_URL`). Known, prefixes not yet mapped: the global WAL manifest's
   location (`global_manifest_url`), index persistence (`PROXIMADB_INDEX_PERSIST_URL`), MLflow
   artifacts (`PROXIMADB_MLFLOW_ARTIFACTS_URL`) and the writer-epoch control log (`control_url`).
   A root that is not named is not scanned, its bytes are billed to nobody, and under a
@@ -1106,17 +1106,17 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
      far: collection WAL and data use tenant-scoped roots, by default
-     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set and the
-     catalog minting a typed identity for the collection. It mints none when the creating request
-     resolved no account (`mint_typed_identity_for_collection` in
-     `src/services/collection/manager.rs`). Then the root is
-     `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The
+     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set,
+     `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The layout follows
+     that gate alone: the typed identity is always minted, and its account is the tenant, or
+     `default` when the request had none. The
      catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
      `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
      under `{warehouse root}/data/{tenant}/`; the record store under `data/{tenant}/`, or
      `data/default_tenant/` when no tenant was resolved; graph cold storage under
-     `graph-cold/` and `graph-cold-seg/`, keyed by graph or record id with no tenant in the
-     key; and the operator's own data under `_operator/` and, on the fallback catalog,
+     `graph-cold/` and `graph-cold-seg/`, keyed by graph or record id, which names a named
+     tenant and not the default one; and the operator's own data under `_operator/` and, on the
+     fallback catalog,
      `_syscat/`. A create with no tenant writes under the raw base. With the WAL on EBS it is
      not in the bucket, and its files carry no tenant in the key
      (`{wal_local_dir}/{collection}/wal/`). The first task is to
@@ -1142,12 +1142,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      instead. Keep live legacy objects attributed to their verified owner. An object's
      verified owner is the tenant the catalog records for the collection that claims its root.
      A shared-prefix object is one whose key lies under a prefix that belongs to no single
-     collection, such as graph cold storage, whose key names a graph and a node. The key names
-     what wrote it, and the registry of that store gives the graph but not a tenant:
-     `GraphCollectionMetadata` (`src/services/graph_collection.rs`) records none today. So such
-     an object cannot yet be given a tenant. It is counted on the operator's line and reported
-     as unattributed, apart from the operator's own data, until each such registry records the
-     tenant. Recording it there is part of this step.
+     collection root, such as graph cold storage. Its owner comes from its key, not from the
+     catalog. For a named tenant a graph's id is `{tenant}/{graph_id}`, so the key is
+     `graph-cold/graph/{tenant}/{graph_id}/node/{node_id}` and names the tenant
+     (`scoped_graph_id`, `src/graph/mod.rs`). A graph of the default tenant has a bare id, so its
+     key names no tenant. How the graph segment store's keys, under `graph-cold-seg/`, name
+     their tenant is part of the first task. An object whose key names no tenant, and which no
+     live collection claims, is counted on the operator's line as unattributed.
+     Unattributed and unresolved ownership are different states. Ownership is unresolved when a
+     record the scan needed was unavailable, so it cannot say who owns the object. That stops
+     billing from that scan. An object is unattributed when the scan established that no tenant
+     owns it, as a confirmed drop leftover or a graph of the default tenant. That is billed on
+     the operator's line.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than 5% of the larger. No setting for the 5% exists yet. It is added with
      the comparison.
