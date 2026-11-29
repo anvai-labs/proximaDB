@@ -590,8 +590,10 @@ This TD records both mismatches. Answered 2026-11-28: a class may be changed aft
 and fix step 16 builds that. The change applies to objects written from then on that carry the
 collection's class, which today are compaction outputs only. Flushed segments keep the account
 default, and <<earlydelete>> says why they should. So the first half of the published
-description of `default_access_tier` becomes true. Whether a tenant can clear the class back to
-the account default was not answered. Today it cannot.
+description of `default_access_tier` becomes true. Whether a tenant can clear the class back
+to the account default was answered on 2026-11-29: yes, on the same terms as a change, so the
+second half of that description is corrected too. Today a client can neither change nor clear
+it.
 
 The cost warning can land independently and applies whenever a tenant sets a colder tier.
 
@@ -1122,16 +1124,18 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   the three caps. The request caps need the per-request meter (step 5). For the storage cap, a
   tenant is refused when either the counter or the latest listing is over it. That is the
   conservative reading: the operator never carries usage above the cap. Its cost is a possible
-  refusal while real usage is under the cap, when the counter is high. The owner has not set
-  this rule and should confirm it. Recalibrate the numbers from the first month of metered
-  data.
+  refusal while real usage is under the cap, when the counter is high. The owner confirmed
+  this rule on 2026-11-29. Recalibrate the numbers from the first month of metered data.
 . **Let a storage class change after creation, for new writes only.** Answer of 2026-11-28. A
-  collection's class can be changed after creation. The change applies to objects written from
+  collection's class can be changed after creation, and cleared back to the account default.
+  A clear is a change on the same terms. The change applies to objects written from
   then on that carry the collection's class. Today those are compaction outputs only. Flushed
   segments keep the account default (<<tiers>>), and <<earlydelete>> says why tiering them would
   cost more than it saves, so this step leaves that as it is. Existing objects keep their
   class, so there is no bulk transition and no early-deletion charge. It needs step 6, which
-  records each object's class and age.
+  records each object's class and age. The published description of `default_access_tier` says
+  a tier can be changed once set but not cleared (<<tiers>>). This step makes both halves
+  true by allowing the clear, and corrects the sentence.
 
 The double upload (<<doubleupload>>) was answered on 2026-11-28: fix it. The fix is #2589.
 
@@ -1247,10 +1251,13 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   tenant, and the test enumerates the paths. A single-tenant server still creates. A system
   collection records the operator as owner.
 * Free-tier budget (step 15): a `tier1` tenant just under every cap is served. One over each
-  cap in turn is refused at admission with the upgrade error. The budget guard has a production
-  caller at admission; today it has none.
+  cap in turn is refused at admission with the upgrade error. For the storage cap, a tenant
+  over it on the counter and under it on the listing is refused, and so is one over it on the
+  listing and under it on the counter. The budget guard has a production caller at admission;
+  today it has none.
 * Storage-class change (step 16): after a change, a compaction output written before it
-  keeps its old class and one written after carries the new one. A flushed segment keeps the
-  account default before and after. No existing object is rewritten.
+  keeps its old class and one written after carries the new one. After a clear, a compaction
+  output written afterwards carries the account default. A flushed segment keeps the account
+  default before and after. No existing object is rewritten.
 * The existing directory tests (TD-PAXMETA-1 evidence) and the Azurite request-count harness
   (`sift-object-store-request-counts`) are unchanged.
