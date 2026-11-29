@@ -247,8 +247,9 @@ Both were verified in the code at develop `6f36fd851`.
 Why it matters for billing: the code documents GETs-total as the billing input for the
 physical part of the two-part KRU rate, with the rate card applied by the control plane.
 The rate card is outside this repository, so whether money moves on that counter today is
-not established here. A tenant's GETs-total includes GETs the provider did not serve, and
-any bill priced from it over-charges by that difference.
+not established here. When the object-store client coalesces ranges, GETs-total includes more GETs
+than the provider served. A bill priced per physical GET from that counter would include
+the excess.
 
 . **LIST is counted differently per provider.** S3 and Azure record one LIST operation per
   call, however many pages the provider returns (`list` in `aws_s3.rs` and `azure_blob.rs`
@@ -288,9 +289,10 @@ How a normal flush publishes a segment:
 . The copy is `copy_atomic_with_options`, a factory method. It calls `copy_with_options`, which
   no cloud backend overrides, so the trait default in `proximadb-storage-filesystem-types` runs:
   read the whole
-  object, then write the whole object. The local backend overrides `copy`, not
-  `copy_with_options`, and the default delegates to `copy` when no tier is set, so locally
-  it is a filesystem copy. That is why this finding is about object stores.
+  object, then write the whole object. With no access tier set, the default
+  `copy_with_options` delegates to `copy`. The plain local backend uses a filesystem
+  copy. If configured, `EncryptedFilesystem` overrides `copy` and reads and rewrites
+  the bytes.
 . The commit then deletes the staging prefix, best-effort, on every finalize, and issues a
   verification LIST of the final prefix.
 
@@ -1003,11 +1005,13 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   requests issued.
 * The ledger charges each physical read once. Tests cover a query with an active trace,
   a spawned DataFusion reader with only a captured trace, a multi-page LIST and a
-  multi-range read that issues multiple GETs. Each test compares ledger counts and bytes
-  with provider requests.
+  multi-range read with three requested ranges that coalesce into two provider GETs.
+  Compare ledger counts and bytes with provider requests in each test. For the coalesced
+  read, assert the ledger records both physical GETs and their bytes.
 ** A concurrent two-tenant case runs the two queries overlapping, on one location, with
-   each tenant's own cache entry warmed beforehand. Each tenant's ledger must total only
-   its own requests, including requests from a worker holding only a captured trace handle.
+   each tenant's own cache entry warmed beforehand. Use distinct provider request or byte
+   totals for the two tenants and check each tenant's exact ledger delta. Require at least
+   one provider read by a worker holding only a captured trace handle.
 *** The case needs two preconditions or it never reaches the cache: the table-open cache
     is on (`PROXIMADB_OLAP_TABLE_CACHE`, off by default), and the location has no table
     base, because manifest-managed bases bypass the cache. The test asserts the cache was
