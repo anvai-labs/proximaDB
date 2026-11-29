@@ -267,6 +267,18 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     if let Some(node_id) = serve.node_id {
         config.server.node_id = node_id;
     }
+    // TD-METERDIR-1 step 13: stamp the WAL durability resolution ONCE, before
+    // anything that records or checks WAL placement (the durable-locations
+    // record and the writer-epoch volume check below), so they read the same
+    // cached resolution the WAL writer's conversions read. `ProximaDB::new`
+    // repeats the call as a no-op; it is idempotent.
+    {
+        let data_dir = config.server.data_dir.clone();
+        config
+            .storage
+            .wal_config
+            .apply_durability_mode_resolution(&data_dir);
+    }
 
     // Initialize hardware capabilities detection early with configuration
     info!("🔧 Initializing hardware detection...");
@@ -372,6 +384,8 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     // on the volume and win the writer epoch BEFORE any storage is opened, so a
     // replaced machine never writes alongside a still-running previous owner.
     // The watchdog it starts exits the process (code 75) if fenced.
+    // This is also where the WAL-mode preflight runs (TD-METERDIR-1 step 13),
+    // before the volume is written to or bound to an identity.
     let _writer_epoch = writer_epoch::acquire(&config).await?;
     if let Some(guard) = &_writer_epoch {
         info!(
