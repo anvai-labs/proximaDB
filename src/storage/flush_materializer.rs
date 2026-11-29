@@ -768,11 +768,34 @@ async fn materialize_collection_with_coordinator_mode(
         );
     }
 
+    // Bytes at rest: the segment is published, so the collection's durable
+    // bytes grew by exactly what the engine wrote. Reported here, as soon as
+    // the engine acknowledges the publication, and not after the WAL claim is
+    // retired below. Retiring the claim can fail after the publication. When
+    // it does, the claim is released and the same batches are flushed again.
+    // On the staged path that retry publishes a second segment, with a name of
+    // its own, so the bytes are on disk twice until compaction retires one. The
+    // retry reports again, and the ledger matches the disk. A flush that keeps
+    // the WAL (`free_wal` false) reports for the same reason.
+    //
+    // A design in which a retry overwrites the same key must report after the
+    // retirement instead, or one segment is counted twice. #2589 was such a
+    // design. #2592 withdrew it and restored staging.
+    //
+    // Every server flush trigger (auto, inline, shutdown, operator) passes
+    // this funnel for every engine, so this is the one place a WAL-driven
+    // flush reports them. No-op with no sink registered (the embedded
+    // binding keeps its own `update_stats` call).
+    crate::storage::at_rest::record_collection_bytes(
+        plan.collection_object_id,
+        i64::try_from(bytes).unwrap_or(i64::MAX),
+    );
+
     // WAL cleanup after successful publication retires only the exact claim.
     // Batches appended while the segment encoded remain unflushed.
     if free_wal {
         let batch_id_strings = claim.batch_ids().to_vec();
-        if let Err(error) = retire_flush_claim(&write_buffer, &mut claim).await {
+        if let Err(error) = retire_flush_claim(write_buffer, &mut claim).await {
             return Err(error).with_context(|| {
                 format!(
                     "flush segment published but exact WAL retirement failed for '{}'",
@@ -782,25 +805,6 @@ async fn materialize_collection_with_coordinator_mode(
         }
         claim_ticket.complete();
 
-        // Bytes at rest: the segment is published and its claim retired, so the
-        // collection's durable bytes grew by exactly what the engine wrote.
-        // Reported here, after the last fallible step, and not at publication:
-        // a failed claim completion releases the claim, the same batches are
-        // flushed again, and on an object store that retry overwrites the same
-        // key (`deterministic_l0_name`). Reported at publication, one segment
-        // on disk would be counted twice. With `free_wal` false the claim is
-        // released when this function returns and the batches are flushed again
-        // by the next trigger, so that flush reports nothing either: the bytes
-        // are reported once, by the flush that retires the claim.
-        //
-        // Every server flush trigger (auto, inline, shutdown, operator) passes
-        // this funnel for every engine, so this is the one place a WAL-driven
-        // flush reports them. No-op with no sink registered (the embedded
-        // binding keeps its own `update_stats` call).
-        crate::storage::at_rest::record_collection_bytes(
-            plan.collection_object_id,
-            i64::try_from(bytes).unwrap_or(i64::MAX),
-        );
         if !batch_id_strings.is_empty()
             && let Err(e) = crate::storage::persistence::write_ahead_log::manifest::mark_flushed_and_delete_files(
                 &batch_id_strings,
@@ -3168,19 +3172,19 @@ mod tests {
         assert_eq!(sink.take_deltas(&[122, 123]), vec![(123, 32)]);
     }
 
-    /// Bytes at rest: a flush that publishes its segment but then fails to
-    /// retire its WAL claim reports nothing. The failure releases the claim, so
-    /// the same batches are flushed again, and on an object store that retry
-    /// overwrites the same key (`deterministic_l0_name`): one segment on disk.
-    /// So the report waits for the claim retirement, and the retry leaves
-    /// exactly one report in the ledger.
+    /// Bytes at rest: a flush that publishes its segment and then fails to
+    /// retire its WAL claim still reports the bytes. The publication is
+    /// acknowledged, so the segment is on disk whatever the claim does. The
+    /// failure releases the claim, and the retry publishes a second segment,
+    /// with a name of its own: the bytes are on disk twice until compaction
+    /// retires one, and the retry reports again. The ledger matches the disk.
     ///
     /// The completion failure is injected at the retirement call (the test seam
     /// above): no write-buffer operation fails a claim completion without also
     /// removing the batches.
     #[tokio::test]
     #[serial(at_rest_sink)]
-    async fn at_rest_funnel_reports_once_when_the_claim_completion_fails_and_is_retried() {
+    async fn at_rest_funnel_reports_each_publication_however_the_claim_retirement_goes() {
         let sink = AtRestSinkGuard::install();
         let coordinator = FlushExecutionCoordinator::new(1);
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
@@ -3215,9 +3219,10 @@ mod tests {
             1,
             "the segment was published all the same"
         );
-        assert!(
-            sink.take_deltas(&[124]).is_empty(),
-            "a flush that did not retire its claim reports nothing"
+        assert_eq!(
+            sink.take_deltas(&[124]),
+            vec![(124, 64)],
+            "a published segment is reported, whatever its claim did"
         );
         assert_eq!(
             write_buffer.unflushed_batch_count("124").await,
@@ -3225,7 +3230,7 @@ mod tests {
             "the failure released the claim: the same batches are flushed again"
         );
 
-        // The retry publishes and retires the claim: exactly one report.
+        // The retry publishes a second segment and reports again.
         materialize_collection_with_coordinator(
             &coordinator,
             &write_buffer,
@@ -3242,19 +3247,18 @@ mod tests {
         assert_eq!(
             sink.take_deltas(&[124]),
             vec![(124, 64)],
-            "one report for one segment on disk"
+            "two segments on disk, two reports, until compaction retires one"
         );
         assert_eq!(write_buffer.unflushed_batch_count("124").await, 0);
     }
 
     /// Bytes at rest: with `free_wal` false the funnel returns without
     /// retiring the claim, the claim is released, and the same batches are
-    /// flushed again by the next trigger. On an object store that retry
-    /// overwrites the same key, so a flush that keeps the WAL reports nothing.
-    /// The bytes are reported once, by the flush that retires the claim.
+    /// flushed again by the next trigger. Each of those flushes publishes a
+    /// segment, so each reports.
     #[tokio::test]
     #[serial(at_rest_sink)]
-    async fn at_rest_funnel_reports_only_the_flush_that_retires_the_claim() {
+    async fn at_rest_funnel_reports_each_publication_when_the_wal_is_kept() {
         let sink = AtRestSinkGuard::install();
         let coordinator = FlushExecutionCoordinator::new(1);
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
@@ -3264,7 +3268,7 @@ mod tests {
             .register_engine(ProtoStorageEngine::Sst, engine.clone())
             .await;
 
-        // Keeps the WAL: published, not reported, and flushable again.
+        // Keeps the WAL: published, reported, and flushable again.
         materialize_collection_with_coordinator(
             &coordinator,
             &write_buffer,
@@ -3278,9 +3282,10 @@ mod tests {
         .expect("the flush publishes")
         .expect("one vector batch must produce a segment");
         assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            sink.take_deltas(&[125]).is_empty(),
-            "a flush that keeps the WAL reports nothing"
+        assert_eq!(
+            sink.take_deltas(&[125]),
+            vec![(125, 64)],
+            "a published segment is reported"
         );
         assert_eq!(
             write_buffer.unflushed_batch_count("125").await,
@@ -3288,7 +3293,7 @@ mod tests {
             "the claim was released: the same batches can be flushed again"
         );
 
-        // Again with the WAL kept, then once retiring the claim.
+        // Again with the WAL kept: a second publication, a second report.
         materialize_collection_with_coordinator(
             &coordinator,
             &write_buffer,
@@ -3299,8 +3304,11 @@ mod tests {
             None,
         )
         .await
-        .expect("the second flush publishes");
-        assert!(sink.take_deltas(&[125]).is_empty());
+        .expect("the second flush publishes")
+        .expect("one vector batch must produce a segment");
+        assert_eq!(sink.take_deltas(&[125]), vec![(125, 64)]);
+
+        // Then once retiring the claim.
         materialize_collection_with_coordinator(
             &coordinator,
             &write_buffer,
