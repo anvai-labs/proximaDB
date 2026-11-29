@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two billing defects, a storage leak whose obvious fix would destroy data on GCS, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two billing defects in the read meters: the two read meters disagree for a multi-range read, and a LIST is billed per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter inconsistencies, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter inconsistencies: the two read meters disagree for a multi-range read, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -198,18 +198,13 @@ What is missing:
   (`src/datafusion/proxima_scan_exec.rs`). A fallback meter keyed only on task-local absence
   would charge those operations again. A flush acceptance test must exercise the unscoped path
   so it cannot pass using only the inherited legacy read counters.
-* **That rule is safe only while the wrapped store is built per query.** It is today: the
+* **Captured trace attribution depends on the wrapped store staying query-scoped.** Today the
   DataFusion Parquet reader builds a new `TracingObjectStore` for each query, the
-  table-open cache stores discovery only, the session context is per query, and nothing that
-  captures a trace handle is shared between queries. A process-wide filesystem factory is
-  shared, but it hands out plain backends and captures no trace. There is no cross-tenant case
-  at develop @
-  `6f36fd851`. It holds by convention, not by a type. The code already names a reusable
-  session template as a candidate (`src/query/execution/datafusion_engine.rs`). If one
-  lands, a
-  store wrapped during tenant A's query would send tenant B's reads into A's trace: billed
-  to A while A's scope is open, and to nobody after it closes. So fix step 5 must state
-  that precondition, and add a two-tenant test in which B reads while A's trace is open.
+  table-open cache stores discovery only, and the process-wide filesystem factory returns
+  plain backends. A future reusable session must bind a fresh wrapper to each query.
+  Sharing a previously wrapped store can send tenant B's reads to A's trace, including
+  after A's billing scope has closed. Fix step 5 verifies ownership across overlapping
+  tenant queries.
 * **The estimates diverge from the requests.** One `"flush_write"` is recorded per flush. The
   next section counts what such a flush really issues: per segment an upload, a HEAD, a GET, a
   second upload and a DELETE, and per flush two LISTs and a DELETE.
@@ -233,25 +228,23 @@ and test pagination and multi-range reads before changing how the counters feed 
 
 
 [[readmeters]]
-=== Two billing defects in the read meters
+=== Two inconsistencies in the read meters
 
-Found 2026-11-28 in a review of the commit that merged this TD. Both were verified in the
-code at develop @ `6f36fd851`. Neither is fixed.
+A follow-up review on 2026-11-28 verified both open issues in the code at develop
+`6f36fd851`.
 
 . **The two read meters already disagree for a multi-range read.** For one `get_ranges`
   call with N ranges, `TracingObjectStore` records one GET and adds N to the range counter
-  (`object_store_trace.rs`). The billing observer feeds the billed GETs-total from the range
-  counter, and the billed requests-total from GET plus LIST plus HEAD
-  (`src/metrics/consumption_metrics.rs`). So one logical read is billed as N GETs under one
-  meter and as one request under the other. N is counted before any coalescing: the wrapper
-  records first and then calls the inner store, and coalescing is the trait default inside
-  that store. So the billed GETs can exceed the physical requests the provider served. This
-  is a live inconsistency in what is billed, not only a gap.
+  (`object_store_trace.rs`). The billing observer feeds GETs-total from the range
+  counter and requests-total from GET plus LIST plus HEAD
+  (`src/metrics/consumption_metrics.rs`). One logical read contributes N GETs to one meter
+  and one request to the other. The wrapper records N before the underlying store can
+  coalesce the ranges, so GETs-total can exceed the physical requests the provider served.
 
-. **A LIST is billed differently depending on the provider.** S3 and Azure record one LIST
+. **LIST metering differs by provider.** S3 and Azure record one LIST
   operation per call, however many pages the provider returns. GCS records one per page
-  (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). The same listing
-  therefore bills differently by provider.
+  (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). A paginated
+  listing therefore contributes different totals to the provider request meter.
 
 Consequences for the per-request meter (fix step 5):
 
@@ -917,10 +910,10 @@ settle the at-rest source (the question on it) with a reconciliation against the
   active and captured traces so their logical read counters cannot duplicate provider entries.
   Two things this step has to settle first, see <<readmeters>>: replace the per-page LIST
   recording on GCS rather than adding to it, and bring the GETs-total and requests-total
-  meters onto one definition of a billed request before retiring either. And one precondition
-  it has to state: a meter keyed on the absence of a task-local trace is safe only while the
-  wrapped store is built per query, as it is today. It must add a two-tenant test in which
-  tenant B reads while tenant A's trace is open, and show that B's reads are billed to B.
+  meters onto one definition of a billed request before retiring either. A task-local
+  scope check cannot identify the accounting owner: a worker can still record through
+  a captured trace. Keep captured handles query-scoped, and verify that overlapping
+  queries with the discovery cache enabled each contribute only their own requests.
 . **Record the tier on every request and at rest.** A read does not know the tier of what it
   read, and neither the read trace nor the segment directory carries one (<<tiers>>). Record
   each segment's tier when it is written, so that a read can be priced with its retrieval
@@ -997,7 +990,10 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The ledger charges each physical read once. Tests cover a query with an active trace,
   a spawned DataFusion reader with only a captured trace, a multi-page LIST and a
   multi-range read that issues multiple GETs. Each test compares ledger counts and bytes
-  with provider requests.
+  with provider requests. A concurrent two-tenant case warms each tenant's own
+  cache entry for the same location. B must hit B's entry while A's trace is active.
+  Verify each tenant's ledger totals, including requests from a worker with only a
+  captured trace handle.
 * No write is billed twice. A test asserts the engine estimates are gone, or folded into the
   request count, once the request count lands.
 * The at-rest snapshot for a tenant grows after the server writes data to that tenant's
@@ -1024,10 +1020,6 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   table with materialized Parquet has that table's bytes in its at-rest figure, and a table
   that is not materialized contributes zero rather than being absent. The size of the gap is
   measured before the fix is built.
-* The per-request meter is shown not to double-bill. A test runs a query with an active trace
-  and a captured one, over a paginated LIST and a multi-range GET, and compares the ledger
-  entries with the requests actually issued. A two-tenant test has tenant B read while tenant
-  A's trace is open, and shows B's reads are billed to B.
 * The drop leak, once fixed: on each of S3, Azure and GCS, dropping a collection removes
   every object under its roots and reports success. On GCS, a sibling collection whose id
   shares the dropped collection's prefix keeps all of its objects. On S3 and Azure that
