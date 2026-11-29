@@ -30,7 +30,7 @@ use proximadb_catalog::schema::{apply_evolution, validate_schema};
 use proximadb_catalog::{
     Catalog, CatalogIndex, CatalogMlopsAssetExt, CatalogNamespace, CatalogPrimaryPod,
     CatalogSchemaEvolution, CatalogStorageLayout, CatalogTableSchema, CatalogTableStatistics,
-    TableIdentifier,
+    TableIdentifier, TablePropertyWrite,
 };
 
 use crate::services::record_store::TableWalAppender;
@@ -991,7 +991,8 @@ impl SystemCatalog {
                 CatalogDelta::UpsertNamespace { namespace } => Some(namespace.levels.clone()),
                 CatalogDelta::UpsertTable { identifier, .. }
                 | CatalogDelta::DropTable { identifier }
-                | CatalogDelta::UpsertStatistics { identifier, .. } => {
+                | CatalogDelta::UpsertStatistics { identifier, .. }
+                | CatalogDelta::SetTableProperty { identifier, .. } => {
                     Some(identifier.namespace.clone())
                 }
                 _ => None,
@@ -2348,6 +2349,59 @@ impl Catalog for SystemCatalog {
         .await
     }
 
+    /// Field-level write (see the trait): the batched write with one row.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.set_table_properties(&[TablePropertyWrite {
+            identifier: identifier.clone(),
+            key: key.to_string(),
+            value: value.to_string(),
+        }])
+        .await
+    }
+
+    /// Field-level writes, and ONE commit for the whole batch (see the trait).
+    /// Every table is checked under the writer lock before anything is
+    /// appended, so a missing table is an error that writes nothing, and a
+    /// table dropped in between cannot turn a write into a silent no-op. The
+    /// commit is `SetTableProperty` deltas only: no `DropTable` and no
+    /// `UpsertTable`, so the rows' statistics, object ids, columns and layouts
+    /// stay exactly as they are. The commit path marks each row's account shard
+    /// dirty, so the next checkpoint republishes it.
+    ///
+    /// One commit is the point. Each commit appends to the WAL and, on an
+    /// object-store catalog, publishes a snapshot before it returns; a metering
+    /// pass that wrote its rows one at a time would pay that once per active
+    /// collection per tick.
+    async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' is read-only (a follower replica or superseded by a \
+                 newer pod); route the write to the owning pod",
+                self.name
+            ));
+        }
+        let _guard = self.write_lock.lock().await;
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' became read-only; route the write to the owning pod",
+                self.name
+            ));
+        }
+        for write in writes {
+            self.require_table(&write.identifier)?;
+        }
+        self.commit_batch_locked(writes.iter().cloned().map(CatalogDelta::from).collect())
+            .await
+    }
+
     // ── Physical/publication attributes (override the error defaults) ─────
 
     async fn set_primary_pod(
@@ -3420,6 +3474,296 @@ mod tests {
             .await?;
         assert_eq!(users.name, "users");
         assert_eq!(users.primary_pod.unwrap().pod, "pod-x");
+        Ok(())
+    }
+
+    /// `set_table_property` is one commit that changes one property of the
+    /// stored row and nothing else, and it survives both recovery paths: WAL
+    /// replay and the snapshot (which the per-account shard is built from the
+    /// same rows as).
+    #[tokio::test]
+    async fn set_table_property_changes_one_field_and_survives_replay_and_snapshot() -> Result<()> {
+        use crate::services::system_catalog_state::DEFAULT_SHARD_KEY;
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+
+        let dir = tempfile::tempdir()?;
+        let users = TableIdentifier::new(nslevels(&["db"]), "users");
+        let delta_of = |entry: &CanonicalWalEntry| -> Result<CatalogDelta> {
+            match &entry.operation {
+                CanonicalOperation::CatalogMutation { bytes, .. } => {
+                    Ok(CatalogDelta::decode(bytes)?)
+                }
+                other => anyhow::bail!("not a catalog mutation: {other:?}"),
+            }
+        };
+        let column_ids = |schema: &CatalogTableSchema| {
+            schema
+                .columns
+                .iter()
+                .map(|column| (column.id, column.object_id))
+                .collect::<Vec<_>>()
+        };
+        {
+            let cat = catalog(dir.path()).await;
+            cat.create_namespace(&nslevels(&["db"]), HashMap::new())
+                .await?;
+            cat.create_table(&users, vec_schema("users")).await?;
+            cat.update_statistics(
+                &users,
+                CatalogTableStatistics {
+                    row_count: 42,
+                    size_bytes: 7,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let before = cat.get_table(&users).await?;
+            let entries_before =
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                    .await?
+                    .len();
+
+            cat.set_table_property(&users, "stats.data_size_bytes", "1234")
+                .await?;
+
+            let after = cat.get_table(&users).await?;
+            assert_eq!(
+                after
+                    .properties
+                    .get("stats.data_size_bytes")
+                    .map(String::as_str),
+                Some("1234")
+            );
+            assert_eq!(after.object_id, before.object_id);
+            assert_eq!(column_ids(&after), column_ids(&before));
+            assert_eq!(after.created_at_ms, before.created_at_ms);
+            assert_eq!(
+                cat.get_statistics(&users).await?.row_count,
+                42,
+                "the row's statistics are not touched"
+            );
+            let entries =
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path())).await?;
+            assert_eq!(entries.len(), entries_before + 1, "one commit");
+            assert!(matches!(
+                delta_of(entries.last().expect("the commit's entry"))?,
+                CatalogDelta::SetTableProperty { .. }
+            ));
+
+            // A missing table is an error, never a silent no-op.
+            let missing = TableIdentifier::new(nslevels(&["db"]), "nobody");
+            let error = cat
+                .set_table_property(&missing, "k", "v")
+                .await
+                .expect_err("a missing table must be refused");
+            assert!(error.to_string().contains("not found"), "{error}");
+            assert_eq!(
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                    .await?
+                    .len(),
+                entries.len(),
+                "the refused call appended nothing"
+            );
+
+            // The per-account shard is built from the stored rows, so it
+            // carries the property.
+            let shard = cat.state.to_shard_bytes(DEFAULT_SHARD_KEY)?;
+            let fresh = SystemCatalogState::new();
+            fresh.load_shard_bytes(DEFAULT_SHARD_KEY, &shard)?;
+            assert_eq!(
+                fresh
+                    .get_table(&users)
+                    .expect("the shard carries the row")
+                    .properties
+                    .get("stats.data_size_bytes")
+                    .map(String::as_str),
+                Some("1234")
+            );
+        }
+
+        // WAL replay: no snapshot has been taken.
+        let replayed = catalog(dir.path()).await;
+        let users_row = replayed.get_table(&users).await?;
+        assert_eq!(
+            users_row
+                .properties
+                .get("stats.data_size_bytes")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(replayed.get_statistics(&users).await?.row_count, 42);
+
+        // Snapshot round trip: a checkpoint, then a reopen that restores from
+        // the snapshot with an empty WAL tail.
+        replayed.checkpoint().await?;
+        assert!(snapshot_path(dir.path()).exists());
+        assert_eq!(wal_entry_count(dir.path()).await, 0);
+        let from_snapshot = catalog(dir.path()).await;
+        assert_eq!(
+            from_snapshot
+                .get_table(&users)
+                .await?
+                .properties
+                .get("stats.data_size_bytes")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(from_snapshot.get_statistics(&users).await?.row_count, 42);
+        Ok(())
+    }
+
+    /// `set_table_properties` is ONE commit for the whole batch: one WAL
+    /// append carrying every row's `SetTableProperty`. A missing table in the
+    /// batch is refused before anything is appended, so nothing is written.
+    #[tokio::test]
+    async fn set_table_properties_is_one_commit_for_the_whole_batch() -> Result<()> {
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+        use crate::services::system_catalog_state::CatalogDelta;
+        use proximadb_catalog::TablePropertyWrite;
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+
+        /// Counts its append calls and records what each carried.
+        struct CountingAppender {
+            inner: MemoryTableWalAppender,
+            calls: std::sync::atomic::AtomicUsize,
+            per_call: std::sync::Mutex<Vec<usize>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::services::record_store::TableWalAppender for CountingAppender {
+            async fn append_operations(
+                &self,
+                operations: Vec<CanonicalOperation>,
+                tenant_id: Option<String>,
+            ) -> Result<Vec<CanonicalWalEntry>> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.per_call.lock().expect("test").push(operations.len());
+                self.inner.append_operations(operations, tenant_id).await
+            }
+        }
+
+        let delta_of = |entry: &CanonicalWalEntry| -> Result<CatalogDelta> {
+            match &entry.operation {
+                CanonicalOperation::CatalogMutation { bytes, .. } => {
+                    Ok(CatalogDelta::decode(bytes)?)
+                }
+                other => anyhow::bail!("not a catalog mutation: {other:?}"),
+            }
+        };
+        let write = |name: &str, value: &str| TablePropertyWrite {
+            identifier: TableIdentifier::new(nslevels(&["db"]), name),
+            key: "stats.data_size_bytes".to_string(),
+            value: value.to_string(),
+        };
+        let names = ["t1", "t2", "t3"];
+
+        // Over an on-disk WAL: three rows, three WAL entries, each a property delta.
+        let dir = tempfile::tempdir()?;
+        {
+            let cat = catalog(dir.path()).await;
+            cat.create_namespace(&nslevels(&["db"]), HashMap::new())
+                .await?;
+            for name in names {
+                cat.create_table(
+                    &TableIdentifier::new(nslevels(&["db"]), name),
+                    vec_schema(name),
+                )
+                .await?;
+            }
+            let before = FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                .await?
+                .len();
+            cat.set_table_properties(&[write("t1", "100"), write("t2", "200"), write("t3", "300")])
+                .await?;
+            let entries =
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path())).await?;
+            assert_eq!(entries.len(), before + 3, "three rows, three WAL entries");
+            for entry in &entries[before..] {
+                assert!(matches!(
+                    delta_of(entry)?,
+                    CatalogDelta::SetTableProperty { .. }
+                ));
+            }
+            for (name, value) in names.into_iter().zip(["100", "200", "300"]) {
+                assert_eq!(
+                    cat.get_table(&TableIdentifier::new(nslevels(&["db"]), name))
+                        .await?
+                        .properties
+                        .get("stats.data_size_bytes")
+                        .map(String::as_str),
+                    Some(value)
+                );
+            }
+
+            // A missing table in the batch: refused, and nothing appended.
+            let before = entries.len();
+            let error = cat
+                .set_table_properties(&[write("t1", "999"), write("nobody", "999")])
+                .await
+                .expect_err("a missing table must be refused");
+            assert!(error.to_string().contains("not found"), "{error}");
+            assert_eq!(
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                    .await?
+                    .len(),
+                before,
+                "nothing was appended"
+            );
+            assert_eq!(
+                cat.get_table(&TableIdentifier::new(nslevels(&["db"]), "t1"))
+                    .await?
+                    .properties
+                    .get("stats.data_size_bytes")
+                    .map(String::as_str),
+                Some("100"),
+                "and no row of the batch was written"
+            );
+        }
+
+        // Over an injected appender, which sees the batch boundary: one append
+        // call for the whole batch, and none for the refused one.
+        let appender = Arc::new(CountingAppender {
+            inner: MemoryTableWalAppender::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            per_call: std::sync::Mutex::new(Vec::new()),
+        });
+        let cat = SystemCatalog::new("default", SystemCatalogState::new(), appender.clone());
+        cat.create_namespace(&nslevels(&["db"]), HashMap::new())
+            .await?;
+        for name in names {
+            cat.create_table(
+                &TableIdentifier::new(nslevels(&["db"]), name),
+                vec_schema(name),
+            )
+            .await?;
+        }
+        let calls_before = appender.calls.load(std::sync::atomic::Ordering::SeqCst);
+        cat.set_table_properties(&[write("t1", "1"), write("t2", "2"), write("t3", "3")])
+            .await?;
+        assert_eq!(
+            appender.calls.load(std::sync::atomic::Ordering::SeqCst) - calls_before,
+            1,
+            "the whole batch is one append call"
+        );
+        assert_eq!(
+            *appender
+                .per_call
+                .lock()
+                .expect("test")
+                .last()
+                .expect("the call"),
+            3,
+            "carrying all three rows"
+        );
+        assert!(
+            cat.set_table_properties(&[write("t1", "9"), write("nobody", "9")])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            appender.calls.load(std::sync::atomic::Ordering::SeqCst) - calls_before,
+            1,
+            "the refused batch appended nothing"
+        );
         Ok(())
     }
 

@@ -2360,6 +2360,15 @@ pub trait CatalogAuthority: Send + Sync {
     ) -> anyhow::Result<Option<Vec<String>>>;
 }
 
+/// One property write for [`Catalog::set_table_properties`]: the row, the
+/// property and the value it is set to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePropertyWrite {
+    pub identifier: TableIdentifier,
+    pub key: String,
+    pub value: String,
+}
+
 /// Core catalog trait — every ProximaDB catalog backend implements this.
 ///
 /// The trait uses only types from this crate (`proximadb-catalog`) so
@@ -2765,6 +2774,48 @@ pub trait Catalog: Send + Sync {
         identifier: &TableIdentifier,
         stats: CatalogTableStatistics,
     ) -> anyhow::Result<()>;
+
+    /// Set one property of a table's schema in place and touch nothing else on
+    /// the row: not its statistics, its object ids, its columns or its layouts.
+    ///
+    /// A field-level write, for a caller that maintains one property of a row
+    /// other writers update read-modify-write. [`Self::replace_table`] is not
+    /// that: a backend without an in-place replace implements it as
+    /// drop-then-create, which removes the row for a moment and discards its
+    /// statistics. A missing table is an error, never a silent no-op.
+    ///
+    /// The default refuses, so a backend without this write fails loudly. It
+    /// must never fall back to a whole-row write.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (identifier, key, value);
+        Err(anyhow::anyhow!(
+            "setting a single table property is not supported by catalog '{}' ({})",
+            self.name(),
+            self.catalog_type()
+        ))
+    }
+
+    /// [`Self::set_table_property`] for several rows. A backend that commits
+    /// atomically overrides this with ONE commit for the whole batch: the cost
+    /// of a commit is the commit, not the row (a WAL append and, on some
+    /// backends, a snapshot publish), and a metering pass writes one property
+    /// on many rows.
+    ///
+    /// The default writes the rows one by one, so a failure can leave the
+    /// earlier rows written. That is safe for a caller that writes absolute
+    /// values and retries the whole batch, which is what this is for.
+    async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> anyhow::Result<()> {
+        for write in writes {
+            self.set_table_property(&write.identifier, &write.key, &write.value)
+                .await?;
+        }
+        Ok(())
+    }
 
     // Partitioning (default: not supported)
     async fn get_partition_spec(

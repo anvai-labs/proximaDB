@@ -2434,6 +2434,37 @@ impl Catalog for NativeCatalog {
         Ok(())
     }
 
+    /// Field-level write (see the trait): load the row, set the property, save
+    /// the row. One object write, and no index or identity-high-water write,
+    /// because nothing on the row that either of them covers changes. The
+    /// saved row carries whatever the load returned, so a whole-row writer
+    /// whose own load came before this save and whose save comes after it
+    /// still reverts this.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        if !self.table_exists(identifier).await? {
+            return Err(anyhow!("Table '{}' not found", identifier));
+        }
+        let mut meta = self.load_table(identifier).await?;
+        meta.schema
+            .properties
+            .insert(key.to_string(), value.to_string());
+        self.save_table(&meta).await?;
+
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+
+        debug!(
+            "Set property {} on table {} of catalog {}",
+            key, identifier, self.name
+        );
+        Ok(())
+    }
+
     // ========================
     // Partitioning
     // ========================

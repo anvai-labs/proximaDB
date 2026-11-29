@@ -66,6 +66,27 @@ pub enum CatalogDelta {
         identifier: TableIdentifier,
         stats: Box<CatalogTableStatistics>,
     },
+    /// Set one property of a table's schema in place. Nothing else on the row
+    /// changes: not its statistics, its object ids, its columns or its
+    /// layouts. Appended last, which changes nothing for the variants before
+    /// it: MessagePack (rmp-serde) keys a variant by its NAME, so renaming one
+    /// is what breaks a WAL or snapshot written before, and adding one after
+    /// them does not.
+    SetTableProperty {
+        identifier: TableIdentifier,
+        key: String,
+        value: String,
+    },
+}
+
+impl From<proximadb_catalog::TablePropertyWrite> for CatalogDelta {
+    fn from(write: proximadb_catalog::TablePropertyWrite) -> Self {
+        CatalogDelta::SetTableProperty {
+            identifier: write.identifier,
+            key: write.key,
+            value: write.value,
+        }
+    }
 }
 
 impl CatalogDelta {
@@ -88,6 +109,11 @@ impl CatalogDelta {
             CatalogDelta::UpsertStatistics { identifier, .. } => {
                 format!("stats:{}", identifier.to_fqn())
             }
+            CatalogDelta::SetTableProperty {
+                identifier, key, ..
+            } => {
+                format!("table-property:{key}:{}", identifier.to_fqn())
+            }
         }
     }
 
@@ -101,9 +127,13 @@ impl CatalogDelta {
     /// not pay the sidecar round-trip (a read + tmp + fsync + rename on local
     /// stores; a GET+PUT pair on `requires_snapshot_on_commit` object stores).
     /// The checkpoint-time write stays unconditional — that one is
-    /// load-bearing for WAL compaction.
+    /// load-bearing for WAL compaction. `SetTableProperty` is the same kind
+    /// of commit: one property of a row, no id in sight.
     pub fn touches_ids_high_water(&self) -> bool {
-        !matches!(self, CatalogDelta::UpsertStatistics { .. })
+        !matches!(
+            self,
+            CatalogDelta::UpsertStatistics { .. } | CatalogDelta::SetTableProperty { .. }
+        )
     }
 
     /// Encode this delta as a `CanonicalOperation::CatalogMutation` ready for
@@ -397,6 +427,18 @@ impl CatalogInner {
             }
             CatalogDelta::UpsertStatistics { identifier, stats } => {
                 self.statistics.insert(identifier, *stats);
+            }
+            CatalogDelta::SetTableProperty {
+                identifier,
+                key,
+                value,
+            } => {
+                // The commit path refuses a missing table before appending, so
+                // a row is always here. `Arc::make_mut` copies before it
+                // writes, so a reader still holding the previous row keeps it.
+                if let Some(schema) = self.tables.get_mut(&identifier) {
+                    Arc::make_mut(schema).properties.insert(key, value);
+                }
             }
         }
     }
