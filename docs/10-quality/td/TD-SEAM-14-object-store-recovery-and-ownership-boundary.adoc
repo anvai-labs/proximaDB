@@ -381,3 +381,97 @@ I/O, migration/recovery evidence and remaining gates in the TD/tracker. Do not
 claim completion or enable placement by default until S0-S5 are proved. Do not
 merge or bypass required review without the repository's required authorization.
 ----
+
+== Shared publication contract for WAL-backed segment formats
+
+The merged direct SST/PAX publication in PR #2589 exposes the same boundary as spill.
+The WAL claim in `src/storage/flush_materializer.rs` selects batches in memory.
+A retry can claim more batches, startup replay can select different batches, and compaction
+can replace the uploaded segment while a retry is outstanding. A filename derived from batch
+IDs cannot by itself settle any of those cases. Reuse the versioned conditional head and
+local witness specified above for WAL-backed segment publication. The shared layer owns
+visibility, exact recovery receipts, and retirement permission. Each engine owns encoding,
+compatibility, physical validation, and the inventory edit for its segments and sidecars.
+
+=== First delivery
+
+. Bind the authority to the normalized tenant, collection and storage scope, including
+  collection incarnation. Provision explicitly through the same ownership path as spill.
+  Require a qualified backend and one active writer. Keep the current readers and writer
+  configuration available for legacy scopes.
+. Freeze the claim when preparing an attempt. Record its operation ID, exact source batch
+  identities and effects, owner/incarnation, expected head revision, and planned candidate
+  keys. Source identities must survive restart and be scoped to their qualified WAL
+  incarnation. Audit both local and object-store WAL placement before declaring either
+  certified. Use existing WAL recovery tokens where their identity guarantees apply.
+  Preserve a recovery floor wherever the available identities cannot establish exact
+  coverage. A process-local claim, timestamp, batch count, or maximum sequence is
+  insufficient. Include deletion and OID/version effects covered by the claim.
+. Create candidate objects conditionally outside every legacy discovery prefix. Use new
+  immutable keys for changed bytes, and validate size, digest, format and required sidecars
+  before proposing the inventory. Resolve an existing candidate only by validating its
+  expected bytes. Fsync the pending descriptor with finalized digests before the head CAS.
+. Commit the new inventory and the logical operation receipt together with the existing
+  versioned head's conditional update. The receipt binds scope, the exact covered set,
+  operation ID and immutable payload digest to the committed inventory. Identify one
+  generation with one owner and validate that binding on every transition. The backend's
+  response-reconciliation token is internal to a CAS invocation. A logical receipt remains
+  usable after process restart and compaction. The same logical operation ID with a
+  different digest fails closed.
+. Flush success and startup replay settle the same receipt. Read the authority incarnation,
+  revision, generation and payload through `ManifestCommitter::read_versioned_head`.
+  This is one current-head read after opening the authority, without an archive or LIST
+  probe. Verify the independent witness and inventory, durably record completion, then
+  release only the source batches proven covered by the receipt. An absent or ambiguous
+  receipt for an outstanding attempt retains the WAL and requires reconciliation before
+  republishing. A later flush handles new batches under a new attempt.
+. Compaction conditionally replaces the exact selected authoritative inputs, including their
+  sidecar references. It preserves still-needed receipts and WAL coverage after those
+  physical paths cease to be current. A stale or fenced edit must reload and reevaluate
+  its inputs. Keep physical deletion disabled in the first certified lane. Future deletion
+  must prove objects are unreachable from readable roots, active reader leases, pending
+  attempts and recovery obligations. Receipt GC requires a separate replay-floor proof.
+
+`flush_materializer` should be the normal ingress for this contract. It should receive a
+durable publication result before completing the WAL claim. A format's
+`FlushResult.success` or its optional reported batch IDs cannot confer retirement permission.
+`recovery_manager` must consume the same coverage before selecting replay output. Search,
+OID lookup, sidecar resolution and compaction must resolve the same committed inventory
+for opted-in scopes. Keep common head mechanics under TD-LEASE-INFRA-1. Keep receipt
+encoding and qualification out of the PAX encoder and the Iceberg envelope.
+
+=== Failure cases and release gates
+
+[cols="2,3",options="header"]
+|===
+| Failure schedule | Required outcome
+| Candidate PUT succeeds, then the writer crashes before CAS
+| Current inventory is unchanged. Legacy readers cannot see candidates. The WAL remains replayable.
+| CAS commits, reply is lost, and more WAL arrives
+| Restart recognizes the exact committed subset. Gaps, new batches and batches from a different WAL incarnation remain eligible.
+| Compaction commits before the original publisher recovers
+| Coverage survives input replacement. Retry cannot resurrect an old path or invalidate path-bound row ordinals and delete vectors.
+| Two writers or a delayed writer race for the same revision
+| Only the qualified owner can transition that revision. Failed validation leaves candidates unreachable. A read followed by an unconditional update is forbidden.
+| Data prefix or control head is restored, or the local witness is unavailable
+| Missing proofs keep WAL and fail closed. Follow the scope and restore rules in Sections 2 and 3.
+| Required head capability, identity, segment, sidecar, or digest check fails
+| Refuse the opted-in scope. Preserve evidence and WAL. Do not fall back to legacy LIST or an unconditional write.
+|===
+
+The manifest crate exercises conditional candidate creation, losing the reply to a
+committed CAS, conflicting edits, writer-generation checking, and a test receipt surviving
+a physical format replacement and historical revision pruning. Those tests use opaque
+fixture payloads and an in-memory backend. Production acceptance must add end-to-end
+crash injection at every persistence boundary, real PAX and at least one other format,
+the selected provider with native validators, cold reads/compaction and restart recovery
+with tombstones. Alternate WAL placement and storage-provider lanes require independent
+qualification. Test mixed-version readers, the cutover and a downgrade that preserves
+every outstanding receipt and every visible segment before enabling a scope.
+
+For already published legacy and direct-written #2589 segments, keep current discovery
+and investigate with the surviving WAL and inventory evidence. A truncated filename hash,
+object timestamp or matching record count cannot safely attribute a segment to a retired
+claim. Keep ambiguous data and WAL for reconciliation. Introducing the new authority
+must start from a validated inventory under a fenced cutover. No default enablement,
+historical data deletion or automated repair follows from this contract.

@@ -817,3 +817,211 @@ async fn versioned_migration_lost_head_response_reopens_without_reset() {
         Err(StorageError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn versioned_head_read_requires_authority_and_uses_one_get_after_open() {
+    use object_store::ObjectStoreExt;
+
+    let inner = Arc::new(InMemory::new());
+    let store = ProximaObjectStore::new(inner.clone());
+    let legacy = ManifestCommitter::new(store.clone(), "data/t/ns/legacy");
+    legacy.commit(None, Bytes::new()).await.unwrap();
+    assert!(matches!(
+        legacy.read_versioned_head().await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    let writer = ManifestCommitter::create_versioned(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    let empty = writer.read_versioned_head().await.unwrap();
+    assert_eq!(empty.snapshot, None);
+    let payload = Bytes::from_static(b"inventory and receipt");
+    assert_eq!(
+        writer
+            .commit_fenced(None, 5, payload.clone())
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(0)
+    );
+    let counted = ScheduledStore::new(inner.clone(), "unused", false, false);
+    let reader =
+        ManifestCommitter::open_versioned(ProximaObjectStore::new(counted.clone()), PREFIX)
+            .await
+            .unwrap();
+    let gets = counted.gets.load(Ordering::SeqCst);
+    assert_eq!(
+        reader.read_versioned_head().await.unwrap(),
+        VersionedManifestHead {
+            authority: empty.authority,
+            snapshot: Some(VersionedManifestSnapshot {
+                version: 0,
+                generation: 5,
+                payload,
+            }),
+        }
+    );
+    assert_eq!(counted.gets.load(Ordering::SeqCst) - gets, 1);
+    assert_eq!(counted.lists.load(Ordering::SeqCst), 0);
+    let head_path = Path::from(format!("{PREFIX}/_publication.head"));
+    let foreign_prefix = "data/t/ns/foreign-authority";
+    ManifestCommitter::create_versioned(store.clone(), foreign_prefix)
+        .await
+        .unwrap();
+    let foreign_head = store
+        .get(&Path::from(format!("{foreign_prefix}/_publication.head")))
+        .await
+        .unwrap();
+    inner.put(&head_path, foreign_head.into()).await.unwrap();
+    assert!(matches!(
+        reader.read_versioned_head().await,
+        Err(StorageError::Corruption(_))
+    ));
+    inner.delete(&head_path).await.unwrap();
+    assert!(reader.read_versioned_head().await.is_err());
+}
+
+/// A test manifest for two successive formats. The logical source identities
+/// and receipt survive replacing the physical segment and pruning CAS history.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WalPublicationFixture {
+    segment: String,
+    covered_batches: Vec<String>,
+}
+
+impl WalPublicationFixture {
+    fn payload(&self) -> Bytes {
+        serde_json::to_vec(self).unwrap().into()
+    }
+}
+
+#[tokio::test]
+async fn wal_publication_receipt_survives_crash_and_cross_format_compaction() {
+    let inner = Arc::new(InMemory::new());
+    let store = ProximaObjectStore::new(inner.clone());
+    let writer = ManifestCommitter::create_versioned(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    let authority = writer.read_versioned_head().await.unwrap().authority;
+    let pax = Path::from("prepared/t/ns/attempt-1.pax");
+    let first_bytes = Bytes::from_static(b"immutable pax candidate");
+    store
+        .put_if_absent(&pax, first_bytes.clone())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .put_if_absent(&pax, Bytes::from_static(b"changed retry"))
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get(&pax).await.unwrap(), first_bytes);
+    let reopened = ManifestCommitter::open_versioned(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert_eq!(reopened.read_versioned_head().await.unwrap().snapshot, None);
+    let original = WalPublicationFixture {
+        segment: pax.to_string(),
+        covered_batches: vec!["incarnation-a/1".into(), "incarnation-a/3".into()],
+    };
+
+    let scheduled = ScheduledStore::new(inner, "_publication.head", true, false);
+    let publisher =
+        ManifestCommitter::open_versioned(ProximaObjectStore::new(scheduled.clone()), PREFIX)
+            .await
+            .unwrap();
+    {
+        let commit = publisher.commit_fenced(None, 5, original.payload());
+        tokio::pin!(commit);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = scheduled.reached.notified() => {}
+                outcome = &mut commit => panic!("publication completed before crash: {outcome:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        // Drop the pending operation after the backend CAS but before its reply.
+    }
+    let live = writer
+        .read_versioned_head()
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(live.version, 0);
+    let first: WalPublicationFixture = serde_json::from_slice(&live.payload).unwrap();
+    assert_eq!(first.segment, pax.as_ref());
+
+    let replacement = Path::from("prepared/t/ns/compacted.arrow");
+    store
+        .put_if_absent(
+            &replacement,
+            Bytes::from_static(b"immutable compacted candidate"),
+        )
+        .await
+        .unwrap();
+    let compacted = WalPublicationFixture {
+        segment: replacement.to_string(),
+        ..first
+    }
+    .payload();
+    assert_eq!(
+        writer
+            .commit_fenced(Some(live.version), 5, compacted.clone())
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(1)
+    );
+    assert_eq!(
+        writer
+            .commit_fenced(Some(0), 5, original.payload())
+            .await
+            .unwrap(),
+        CommitOutcome::Conflict { latest: Some(1) }
+    );
+    assert_eq!(
+        writer
+            .commit_fenced(Some(1), 4, original.payload())
+            .await
+            .unwrap(),
+        CommitOutcome::Conflict { latest: Some(1) }
+    );
+    assert_eq!(
+        writer.commit_fenced(Some(1), 5, compacted).await.unwrap(),
+        CommitOutcome::Committed(2)
+    );
+    assert_eq!(writer.prune_retention(2, Duration::ZERO).await.unwrap(), 1);
+    assert!(writer.read_fenced(0).await.is_err());
+
+    let recovered = ManifestCommitter::open_versioned(store, PREFIX)
+        .await
+        .unwrap()
+        .read_versioned_head()
+        .await
+        .unwrap();
+    assert_eq!(recovered.authority, authority);
+    let receipt: WalPublicationFixture =
+        serde_json::from_slice(&recovered.snapshot.unwrap().payload).unwrap();
+    assert_eq!(receipt.segment, replacement.as_ref());
+    let restart_batches = [
+        "incarnation-a/1",
+        "incarnation-a/2",
+        "incarnation-a/3",
+        "incarnation-a/4",
+        "incarnation-b/1",
+    ];
+    let pending: Vec<_> = restart_batches
+        .into_iter()
+        .filter(|batch| {
+            !receipt
+                .covered_batches
+                .iter()
+                .any(|covered| covered == batch)
+        })
+        .collect();
+    assert_eq!(
+        pending,
+        ["incarnation-a/2", "incarnation-a/4", "incarnation-b/1"]
+    );
+}
