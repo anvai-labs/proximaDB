@@ -494,9 +494,10 @@ counter, and it is not fixed by fixing the counter. It predates this TD.
 
 _Decision 2026-11-28:_ the storage bill is computed from a daily listing of each tenant's
 prefixes (fix step 12, <<decision>>). That listing counts these tables' Parquet when the
-warehouse root is on object storage. On the default root, `file://{data_dir}/warehouse`
-(`resolve_warehouse_root`, `src/network/shared_services.rs`), they are not in the bucket, and
-the sentence below that places them there holds only for a root on object storage.
+warehouse root is on object storage. On the default root, the `warehouse` directory under the
+server's data directory (`resolve_warehouse_root`, `src/network/shared_services.rs`), they are
+not in the bucket. The sentence below that places them there holds only for a root on object
+storage.
 
 The at-rest snapshot is built from `list_collections()`. On the server that walks every table
 in every namespace of the catalog, reads each table's schema, and turns the schema into a
@@ -520,9 +521,10 @@ What is not established here:
   that point. The adoption path rewrites the table's properties, and it is not known here
   whether any size is carried over.
 
-The fix is not made here. It is a fix step of its own (fix step 4) and a follow-up PR, after
-the counter fix, because it changes what the snapshot is built from rather than the number it
-carries.
+The fix is not made here. It is a fix step of its own (fix step 4). As answered on 2026-11-28,
+the bill comes from the daily listing (step 12), which counts these tables' Parquet when the
+warehouse root is on object storage. What remains for step 4 is smaller: where Iceberg metadata
+lives, and whether the live gauge should include these tables.
 
 [[tiers]]
 == Storage classes (answered 2026-11-28)
@@ -584,10 +586,14 @@ field's documentation:
 * The manager's update code says set-once is the old behaviour. That is true of the manager.
   It is not true for a tenant, because no client can supply a tier to that update.
 
-This TD records both mismatches and fixes neither. Whichever way they are resolved is a
-product choice: either let the schema update, or a new update, accept a new tier and `default`,
-or correct the published description to say the tier is fixed at creation. The cost warning
-can land independently and applies whenever a tenant sets a colder tier.
+This TD records both mismatches. Answered 2026-11-28: a class may be changed after creation,
+and fix step 16 builds that. The change applies to objects written from then on that carry the
+collection's class, which today are compaction outputs only. Flushed segments keep the account
+default, and <<earlydelete>> says why they should. So the first half of the published
+description of `default_access_tier` becomes true. Whether a tenant can clear the class back to
+the account default was not answered. Today it cannot.
+
+The cost warning can land independently and applies whenever a tenant sets a colder tier.
 
 That is the safer design under per-request billing, which is the owner's stated cost model
 for this deployment: no egress charge, S3 API requests and GB-month only. Re-tiering existing
@@ -727,6 +733,8 @@ Consequences for billing:
 * No tenant is charged for them. The at-rest snapshot is built from `list_collections`, and a
   dropped collection is no longer listed, so its bytes appear in no account's figure today.
   Fixing the at-rest defect would not change that.
+* From the daily listing (fix step 12, answer of 2026-11-28) they appear on the operator's line
+  as left behind by a drop. The operator pays for them until the leak is fixed, and can see it.
 * Any early-deletion charge that a real drop would have incurred is not incurred, because
   nothing is deleted.
 
@@ -875,8 +883,8 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   from the write and its commit of a single-segment flush. For a small segment that is a large
   share of those requests; for a large one the saving is mostly in bytes. The rest of the
   flush, the directory publish and the compaction check, is unaffected. It is a change to the
-  publish protocol, not to metering, so it needs its own decision. Metering comes first either
-  way: the meter shows whether the fix delivered.
+  publish protocol, not to metering. It was answered on 2026-11-28: fix it, in #2589. Metering
+  comes first either way: the meter shows whether the fix delivered.
 . *When no tenant resolves*, the request is recorded against an explicit operator account. It
   is never dropped from the ledger, and it never fails the I/O: a segment write cannot be
   skipped. Unattributed cost becomes a visible line rather than an absorbed one. This rule was
@@ -895,7 +903,9 @@ are recorded here so that each answer sits next to its question:
 on EC2. The WAL goes to S3 only for a launch type that cannot mount a volume. A WAL batch is
 one file under its collection's tenant prefix, `{base}/tenants/{tenant}/{collection}/wal/`
 (`disk_manager.rs`). In S3 mode each batch is therefore one billed PUT, charged to that
-collection's tenant. How many batches a second a workload produces has not been measured. On
+collection's tenant. A shared manifest log is written on this path too, and it carries no
+tenant (`manifest/singleton.rs`). How many batches a second a workload produces has not been
+measured. On
 EBS the WAL is a fixed volume cost inside the compute fee. The presets have to declare the
 mode, because today's inference puts the WAL on S3 for S3-backed storage when no mode is
 declared (`resolve_durability_mode`, `src/core/config.rs`), and `config/cloud-object-store.toml`
@@ -907,9 +917,11 @@ points the write buffer at the object store. Fix step 13.
 +
 *Answer, 2026-11-28: the bill is computed from the bucket.* Once a day the server lists the
 prefixes that hold each tenant's objects. The total is the tenant's billed bytes at rest. The
-provider charges for what is in the bucket, so that figure cannot drift from the bill. The
-catalog counter stays as the live gauge and the quota check, and is compared with the listing
-daily. Two limits were found while preparing it, and both belong to the work: a listing
+provider charges for what is in the bucket, so that figure tracks the bill. It is not the bill
+to the cent: an object's class sets its price, some S3 classes bill each object at a minimum of
+128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
+gauge and drives the quota check, with the listing behind it (step 15), and is compared with the
+listing daily. Two limits were found while preparing it, and both belong to the work: a listing
 returns each object's size but not its storage class, through the APIs in use today, and not
 every object sits under a tenant prefix. Fix step 12 holds both, with the map of prefixes.
 . *Storage classes: answered 2026-11-28.* A tenant may choose a colder online tier. Archive
@@ -990,9 +1002,9 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
 
 . **Bring plain SQL tables into the storage bill.** See <<sqltables>>. Settled for the bill by
   the answer of 2026-11-28: the listing in step 12 counts their Parquet when the warehouse
-  root is on object storage. The root defaults to the server's own data directory,
-  `file://{data_dir}/warehouse`, and `PROXIMADB_WAREHOUSE_ROOT_URL` overrides it
-  (`resolve_warehouse_root`, `src/network/shared_services.rs`). On that default the tables
+  root is on object storage. The root defaults to the `warehouse` directory under the server's
+  own data directory, and `PROXIMADB_WAREHOUSE_ROOT_URL` overrides it (`resolve_warehouse_root`,
+  `src/network/shared_services.rs`). On that default the tables
   are not in the bucket at all. Their cost is part of compute, like the WAL on EBS. Two things
   remain for this step: where Iceberg metadata lives and whether it is attributed to the
   table's tenant, and whether the live gauge should include these tables for the quota check.
@@ -1033,10 +1045,12 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   projection, so the flush still succeeds and readers keep the footer path. That skip covers
   the whole publish, including its deletion of superseded directory generations. The requests
   that are not skipped, namely the commit, the segment write and the deletion of superseded
-  compaction inputs, are recorded against the operator account, once that rule is confirmed.
+  compaction inputs, are recorded against the collection's owner, by the answer of 2026-11-28.
+  They reach the operator account only when the collection has no owner. A request with no
+  tenant is refused at the surface. An alert fires when the operator account exceeds 2% of
+  requests over 15 minutes.
 
-. **Fix the drop leak, as its own PR and before the at-rest figure is billed.** Follow
-  <<dropfixwarn>> exactly. Reproduce the leak first, on each backend. Then delete by listing
+. **Fix the drop leak, as its own PR.** Follow <<dropfixwarn>> exactly. Reproduce the leak first, on each backend. Then delete by listing
   the root, filtering the returned keys to those under `{root}/`, and deleting only those
   objects. Put the filter in `cleanup_storage_directories` in the collection manager, so that
   no filesystem wrapper can bypass it. On an object store, do not delete the prefix key
@@ -1049,21 +1063,26 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   dropped collection's own objects are gone. Preserve the roots for retry if listing or
   deletion fails. The current code reports success and removes their catalog record
   even when storage cleanup reports an error. Keep that record until cleanup succeeds
-  or durably hand the roots off to an idempotent cleanup job. This change gets its own
-  adversarial review.
+  or durably hand the roots off to an idempotent cleanup job. Step 12 bills before this lands.
+  It reports the dropped collections' objects on the operator's line, so the operator pays for
+  the leak and sees it. This change gets its own adversarial review.
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28. Once a day, list the
   prefixes that hold each tenant's objects and sum their sizes. The total is the tenant's
   billed bytes at rest. One S3 listing request returns up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
+  Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
      far: a collection's WAL and data sit under `{base}/tenants/{tenant}/{collection}/`; the
-     catalog shards and the metering snapshots under `data/{tenant}/`; MATERIALIZEd tables
+     catalog shards and the metering snapshots under `data/{tenant}/`, or
+     `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
      under `{warehouse root}/data/{tenant}/`; the record store under `data/{tenant}/`, or
      `data/default_tenant/` when no tenant was resolved; graph cold storage under
      `graph-cold/` and `graph-cold-seg/`, keyed by graph or record id with no tenant in the
      key; and the operator's own data under `_operator/` and, on the fallback catalog,
-     `_syscat/`. A create with no tenant writes under the raw base. The first task is to
+     `_syscat/`. A create with no tenant writes under the raw base. With the WAL on EBS it is
+     not in the bucket, and its files carry no tenant in the key
+     (`{wal_local_dir}/{collection}/wal/`). The first task is to
      finish this map, including the global WAL manifest, the queue spool, index files and
      backups, and to mark every row that is not yet verified.
   ** A listing does not return an object's storage class through the APIs in use.
@@ -1075,15 +1094,19 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
      drop, on the operator's line, until step 11 removes them.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than a stated share.
-  ** A storage quota check uses the larger of the counter and the latest listing.
-. **Declare the WAL mode in the deployment presets, and refuse a local WAL on storage that does
-  not outlive the process.** Answer of 2026-11-28. The EC2, EKS and ECS-on-EC2 presets set
-  `durability_mode = "local_volume"`, with the WAL on a mounted volume. A preset for a launch
-  type that cannot mount a volume sets `object_store_serverless`. With `local_volume` declared,
-  the server checks where the WAL directory lives and refuses to start if it is on storage
-  that disappears with the process, unless the operator overrides by name. No such check
-  exists today. A wrong preset would put the WAL on a container's ephemeral disk and lose it
-  when the task stops.
+  ** How a storage quota uses the counter and the listing is set in step 15.
+. **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
+  Answer of 2026-11-28. The EC2, EKS and ECS-on-EC2 presets set `durability_mode = "local_volume"`,
+  with the WAL on a mounted volume. A preset for a launch type that cannot mount a volume sets
+  `object_store_serverless`. A check already refuses to start when a durable local root lies
+  off the configured volume: `check_durable_roots_on_volume`, in
+  `apps/proximadb-server/src/writer_epoch.rs`. It runs only when `[oltp.durable_volume]` is
+  configured, and nothing ties it to `local_volume`. So a server that declares `local_volume`
+  without the volume configured puts its WAL wherever `wal_local_dir` points, unchecked. A
+  wrong preset would then put the WAL on a container's ephemeral disk and lose it when the task
+  stops. Extend that check rather than add a second one: with `local_volume` declared, the
+  server refuses to start unless the durable volume is configured and the WAL root resolves
+  under it, unless the operator overrides by name.
 . **Refuse a collection created without a tenant on a multi-tenant server.** Answer of
   2026-11-28. First enumerate every path that creates a collection or a table and record which
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
@@ -1092,14 +1115,23 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
 . **Enforce the free-tier budget.** Answer of 2026-11-28. A tenant with no tier stamp is
   `tier1`. This step gives `tier1` a budget of 5 GB at rest, 1M read requests and 50k write and
   list requests a month, and 1 query a second. The caps are hard limits in the tier config
-  (`config/tier-config.json`), checked at admission with the error the budget guard already
-  returns. The request caps need the per-request meter (step 5). The storage cap uses the
-  larger of the counter and the listing. Recalibrate the numbers from the first month of
-  metered data.
+  (`config/tier-config.json`). That file's header keeps prices and billing primitives for the
+  operator's overlay, so the compiled file carries limits and no price. The budget guard
+  (`src/catalog/budget_guard.rs`) already returns an error that names the cap and suggests an
+  upgrade, but nothing calls it in production today. This step wires it at admission and adds
+  the three caps. The request caps need the per-request meter (step 5). For the storage cap, a
+  tenant is refused when either the counter or the latest listing is over it. That is the
+  conservative reading: the operator never carries usage above the cap. Its cost is a possible
+  refusal while real usage is under the cap, when the counter is high. The owner has not set
+  this rule and should confirm it. Recalibrate the numbers from the first month of metered
+  data.
 . **Let a storage class change after creation, for new writes only.** Answer of 2026-11-28. A
   collection's class can be changed after creation. The change applies to objects written from
-  then on. Existing objects keep their class, so there is no bulk transition and no
-  early-deletion charge. It needs step 6, which records each object's class and age.
+  then on that carry the collection's class. Today those are compaction outputs only. Flushed
+  segments keep the account default (<<tiers>>), and <<earlydelete>> says why tiering them would
+  cost more than it saves, so this step leaves that as it is. Existing objects keep their
+  class, so there is no bulk transition and no early-deletion charge. It needs step 6, which
+  records each object's class and age.
 
 The double upload (<<doubleupload>>) was answered on 2026-11-28: fix it. The fix is #2589.
 
@@ -1119,8 +1151,8 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * Negative control, for the three paths that issue requests when no tenant resolves: the
   atomic commit, the segment write, and the deletion of superseded compaction inputs
   (`retire_compaction_input`). Removing the tenant plumbing turns the test red: those requests
-  are no longer recorded against the tenant. Where they land instead is the operator account,
-  by the rule confirmed on 2026-11-28.
+  are no longer recorded against the tenant. When the plumbing cannot resolve an owner, they
+  land on the operator account (step 10).
 * The negative control does not extend to the directory publish, at flush or at compaction.
   When no tenant resolves it is skipped, so it issues no requests to misattribute. That
   includes the deletion of superseded directory generations, which happens inside the publish
@@ -1129,7 +1161,7 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * No request is ever dropped from the ledger. A test with no resolvable tenant shows that
   every request from the commit, the segment write and the deletion of superseded compaction
   inputs is recorded somewhere, and nowhere is it dropped. *Which* account it is recorded
-  against is the operator account, by the rule confirmed on 2026-11-28. The count of recorded
+  against, when no owner resolves, is the operator account (step 10). The count of recorded
   requests equals the count of requests issued.
 * The ledger charges each physical read once. Tests cover a query with an active trace,
   a spawned DataFusion reader with only a captured trace, a multi-page LIST and a
@@ -1173,9 +1205,14 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The early-deletion charge can be computed: for each object the ledger holds its tier and
   when it was written to that tier.
 * The owner's answers of 2026-11-28 make these criteria:
-  ** a collection created with no owner is refused on a multi-tenant server (step 14);
-  ** a request with no resolvable tenant is refused, and work that serves no tenant is recorded
-     against the operator account (step 10).
+  ** the commit, the segment write and the deletion of superseded compaction inputs are
+     recorded against the collection's owner, and reach the operator account only when the
+     collection has none (step 10);
+  ** a request with no resolvable tenant is refused on every surface, and the test enumerates
+     the surfaces (step 10);
+  ** the alert on the operator account fires just above 2% of requests over 15 minutes and does
+     not fire just below (step 10);
+  ** a collection created with no owner is refused on a multi-tenant server (step 14).
 * The at-rest counter fix does not make GB-month billing correct overall. Its PR names every
   path it does not cover, and says so in its body. The counter is the live gauge. Step 12 is the
   bill.
@@ -1202,15 +1239,18 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The class split (step 12): once the listing carries the storage class, a tenant whose
   objects sit in two classes has its total split between them. Until then the bill carries the
   total only.
-* WAL mode (step 13): with `local_volume` declared and the WAL directory on storage that does
-  not outlive the process, the server refuses to start and names the directory. With the WAL on
-  a mounted volume it starts. Every preset declares a mode.
+* WAL mode (step 13): with `local_volume` declared and no durable volume configured, the
+  server refuses to start and says so. With the volume configured and the WAL root outside it,
+  it refuses to start and names the root. With the WAL root on the volume it starts. Every
+  preset declares a mode.
 * Ownerless create (step 14): on a multi-tenant server every creation path fails without a
   tenant, and the test enumerates the paths. A single-tenant server still creates. A system
   collection records the operator as owner.
 * Free-tier budget (step 15): a `tier1` tenant just under every cap is served. One over each
-  cap in turn is refused at admission with the upgrade error.
-* Storage-class change (step 16): after a change, an object written before it keeps its old
-  class and one written after carries the new one. No existing object is rewritten.
+  cap in turn is refused at admission with the upgrade error. The budget guard has a production
+  caller at admission; today it has none.
+* Storage-class change (step 16): after a change, a compaction output written before it
+  keeps its old class and one written after carries the new one. A flushed segment keeps the
+  account default before and after. No existing object is rewritten.
 * The existing directory tests (TD-PAXMETA-1 evidence) and the Azurite request-count harness
   (`sift-object-store-request-counts`) are unchanged.
