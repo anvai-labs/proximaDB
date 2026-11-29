@@ -2637,6 +2637,107 @@ async fn at_rest_compaction_reports_output_minus_inputs_when_the_output_is_large
     Ok(())
 }
 
+/// Bytes at rest: a compaction whose input retirement partly fails and whose
+/// obligation cannot be recorded still reports what it retired. Before, that
+/// path reported nothing, and the inputs it had already deleted stayed in the
+/// figure for good.
+///
+/// Input `b` sits in a read-only directory, so it can be read as an input and
+/// not deleted; input `a` is retired. The retirement ledger's sidecar path is
+/// a directory, so recording the obligation for `b` fails.
+#[tokio::test]
+#[serial(at_rest_sink)]
+async fn at_rest_compaction_reports_what_it_retired_when_the_obligation_is_unrecordable()
+-> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::write_pax_segment;
+    use proximadb_block_format::VectorQuant;
+
+    let sink = AtRestSinkGuard::install();
+    let root = tempfile::tempdir()?;
+    let readonly = root.path().join("inputs_ro");
+    std::fs::create_dir(&readonly)?;
+    let input_a = root.path().join("L0_a.pax");
+    let input_b = readonly.join("L0_b.pax");
+    let output = root.path().join("L1_out.pax");
+    write_pax_segment(
+        &input_a,
+        &[at_rest_record("a", 1, 0), at_rest_record("b", 1, 1)],
+        "7",
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    write_pax_segment(
+        &input_b,
+        &[at_rest_record("c", 1, 2), at_rest_record("d", 1, 3)],
+        "7",
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    let size =
+        |path: &std::path::Path| -> anyhow::Result<u64> { Ok(std::fs::metadata(path)?.len()) };
+    let size_a = size(&input_a)?;
+    let size_b = i64::try_from(size(&input_b)?)?;
+    // Puts the directory back before the tempdir is removed.
+    struct WritableAgain(PathBuf);
+    impl Drop for WritableAgain {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(
+                &self.0,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            );
+        }
+    }
+    let _writable_again = WritableAgain(readonly.clone());
+    std::fs::set_permissions(
+        &readonly,
+        std::os::unix::fs::PermissionsExt::from_mode(0o555),
+    )?;
+    // `retirement_ledger::sidecar_path` names this file; as a directory it
+    // cannot be read as a ledger, so the obligation is unrecordable.
+    std::fs::create_dir(root.path().join("retire-pending.json"))?;
+
+    let input_bytes = size_a + u64::try_from(size_b)?;
+    let task = CompactionTask {
+        collection_object_id: AT_REST_COLLECTION,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files: vec![input_a.clone(), input_b.clone()],
+        input_bytes,
+        output_file: output.clone(),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: None,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+    };
+    let compaction = Compaction::new(SstConfig::default()).await?;
+    let config = SstConfig::default();
+    let error = compaction
+        .perform_compaction_enhanced(&task, &config, compaction.atomic_coordinator.clone(), None)
+        .await
+        .expect_err("an unrecordable obligation fails the compaction loudly");
+    assert!(format!("{error:#}").contains("retire-pending"), "{error:#}");
+
+    assert!(output.exists(), "the output is published all the same");
+    assert!(!input_a.exists(), "input a is retired");
+    assert!(input_b.exists(), "input b is still on storage");
+    // The report is the output minus what was actually retired: input a.
+    let expected = at_rest_delta(input_bytes, size(&output)?) + size_b;
+    assert_eq!(
+        sink.take_deltas(&[AT_REST_COLLECTION]),
+        vec![(AT_REST_COLLECTION, expected)],
+        "the figure follows what is on storage"
+    );
+    Ok(())
+}
+
 /// Bytes at rest: segments written before anything counted them are compacted.
 /// The compaction reports its (negative) net, and folding it in leaves the
 /// collection's figure at zero, not below it. The unpaid debt is not carried:

@@ -457,6 +457,16 @@ pub enum PassOutcome {
     Failed(String),
 }
 
+/// What retiring a compaction's inputs came to.
+struct InputRetirement {
+    /// Inputs still on storage after the bounded retries.
+    failed: Vec<PathBuf>,
+    /// Why `failed` could not be recorded as a durable obligation. `Some`
+    /// leaves them on storage with nobody to delete them, and fails the
+    /// compaction loudly after its bytes at rest were reported.
+    unrecorded: Option<anyhow::Error>,
+}
+
 /// Outcome of one FULL collapse request (TD-COMPACT-14).
 #[derive(Debug, Clone, Copy)]
 pub struct FullCompactionSummary {
@@ -2598,11 +2608,7 @@ impl Compaction {
     /// filtered from query discovery immediately. Returns the still-failed
     /// inputs (empty on full success); `Err` only when the obligation itself
     /// cannot be recorded.
-    async fn retire_inputs_with_retry(
-        &self,
-        output: &Path,
-        inputs: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
+    async fn retire_inputs_with_retry(&self, output: &Path, inputs: &[PathBuf]) -> InputRetirement {
         let mut failed = self.delete_inputs_attempt(inputs).await;
         for attempt in 1..3u32 {
             if failed.is_empty() {
@@ -2619,7 +2625,10 @@ impl Compaction {
             failed = self.delete_inputs_attempt(&failed).await;
         }
         if failed.is_empty() {
-            return Ok(Vec::new());
+            return InputRetirement {
+                failed,
+                unrecorded: None,
+            };
         }
         let collection_dir = output.parent().unwrap_or(Path::new(""));
         retirement_ledger::register_collection_dir(collection_dir);
@@ -2627,6 +2636,8 @@ impl Compaction {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        // Reported, not returned: the caller reports the bytes at rest first,
+        // with what this left on storage, and then fails on this error.
         if let Err(error) =
             retirement_ledger::record_pending(collection_dir, output, &failed_urls).await
         {
@@ -2635,7 +2646,10 @@ impl Compaction {
                 %error,
                 "retirement obligation UNRECORDABLE — failing the compaction loudly"
             );
-            return Err(error.into());
+            return InputRetirement {
+                failed,
+                unrecorded: Some(error),
+            };
         }
         error!(
             output = %output.display(),
@@ -2643,7 +2657,33 @@ impl Compaction {
             "compaction inputs pending retirement — obligation recorded; superseded \
              files are filtered from query discovery until the reconciler drains them"
         );
-        Ok(failed)
+        InputRetirement {
+            failed,
+            unrecorded: None,
+        }
+    }
+
+    /// Bytes of the compaction inputs whose retirement failed: still on
+    /// storage. One metadata request per input, so this runs only on that
+    /// failure path. An input that cannot be sized is left out, which reports
+    /// its bytes as retired and leaves the figure low by them.
+    async fn bytes_still_present(&self, inputs: &[PathBuf]) -> u64 {
+        let mut present = 0u64;
+        for input in inputs {
+            match self
+                .filesystem_factory
+                .metadata(&input.to_string_lossy())
+                .await
+            {
+                Ok(metadata) => present += metadata.size,
+                Err(error) => warn!(
+                    file = %input.display(),
+                    %error,
+                    "compaction input neither retired nor sizeable; its bytes are reported as retired"
+                ),
+            }
+        }
+        present
     }
 
     /// TD-PAXDIR-1 D3: the collection's shared cell space for an output in
@@ -2758,7 +2798,7 @@ impl Compaction {
     }
 
     /// Retire a compaction's inputs once its `output_bytes` replacement is
-    /// published, then report the net change to the collection's bytes at rest.
+    /// published, then report the change to the collection's bytes at rest.
     /// Both executors (in-memory and local-spill) and both spill outcomes
     /// (a published output, or an empty merge that retires its inputs and writes
     /// nothing, `output_bytes == 0`) come through here.
@@ -2767,34 +2807,42 @@ impl Compaction {
         // recorded as durable obligations and the task succeeds (the output is
         // published and correct — failing here only killed the follow-up chain
         // that re-drives retirement, the exact unrecoverable-defect mechanism).
-        let failed = self
+        let retirement = self
             .retire_inputs_with_retry(&task.output_file, &task.input_files)
-            .await?;
+            .await;
+        let failed = retirement.failed;
 
         // Bytes at rest, applied where the replacement is real: the output is
-        // durable (both executors call this only after their commit returned)
-        // and every input is deleted or a recorded obligation the reconciler
-        // will delete. Both sizes are final here — `output_bytes` is the upload
-        // count and `task.input_bytes` was fixed when the task was built.
-        // Inputs still pending are subtracted anyway: neither the task nor the
-        // retirement ledger carries per-input sizes, so an exact split is not
-        // available, and the figure converges when the reconciler drains them.
-        // An obligation that could not be recorded returned `Err` above, so that
-        // path reports nothing (and already fails the compaction loudly).
+        // durable (both executors call this only after their commit returned).
+        // Both sizes are final here — `output_bytes` is the upload count and
+        // `task.input_bytes` was fixed when the task was built.
+        //
+        // The report is of what is on storage when this returns, on every
+        // path. The output counts. Inputs whose retirement failed and whose
+        // obligation was recorded are subtracted as if gone: the reconciler
+        // deletes them later and reports nothing, so this is the one place
+        // they leave the figure. Inputs whose obligation could NOT be recorded
+        // stay on storage with nobody to delete them, so they are sized and
+        // kept. Before, the unrecordable path reported nothing at all, and
+        // the inputs it had already deleted stayed in the figure for good.
         let output_bytes = i64::try_from(output_bytes).unwrap_or(i64::MAX);
         let input_bytes = i64::try_from(task.input_bytes).unwrap_or(i64::MAX);
+        let retired_bytes = if retirement.unrecorded.is_some() {
+            let present = self.bytes_still_present(&failed).await;
+            input_bytes.saturating_sub(i64::try_from(present).unwrap_or(i64::MAX))
+        } else {
+            input_bytes
+        };
         crate::storage::at_rest::record_collection_bytes(
             task.collection_object_id,
-            output_bytes.saturating_sub(input_bytes),
+            output_bytes.saturating_sub(retired_bytes),
         );
 
         self.refresh_centroid_directory(&task.output_file).await;
-        if !failed.is_empty() {
-            warn!(
-                output = %task.output_file.display(),
-                pending = failed.len(),
-                "compaction inputs pending retirement (obligation recorded)"
-            );
+        // `retire_inputs_with_retry` already reported the pending inputs and,
+        // when it happened, the unrecordable obligation.
+        if let Some(error) = retirement.unrecorded {
+            return Err(error.into());
         }
         Ok(())
     }
