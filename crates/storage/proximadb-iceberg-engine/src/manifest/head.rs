@@ -324,6 +324,30 @@ impl ManifestCommitter {
         }
     }
 
+    /// Read the current versioned head without following archives or legacy LIST.
+    ///
+    /// An initialized empty head returns a head with no snapshot. A missing,
+    /// legacy, or unreadable authority returns an error. The version describes
+    /// the revision observed by this read, which may advance before a subsequent
+    /// conditional commit. Callers retain responsibility for binding scope and
+    /// verifying application-level ownership and durable witnesses.
+    pub async fn read_versioned_head(&self) -> Result<VersionedManifestHead, StorageError> {
+        let head = self.load_head().await?.ok_or_else(|| {
+            StorageError::NotFound("manifest: versioned publication authority required".into())
+        })?;
+        Ok(VersionedManifestHead {
+            authority: head.record.authority,
+            snapshot: head
+                .record
+                .snapshot
+                .map(|snapshot| VersionedManifestSnapshot {
+                    version: snapshot.version,
+                    generation: snapshot.generation,
+                    payload: snapshot.payload.into(),
+                }),
+        })
+    }
+
     pub(super) async fn read_versioned(
         &self,
         head: LoadedHead,

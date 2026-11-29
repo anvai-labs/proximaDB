@@ -54,6 +54,23 @@ pub enum LegacyEncoding {
     GenerationPrefixed,
 }
 
+/// One verified read of the versioned publication head, including an empty head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedManifestHead {
+    /// Persisted identity of this authority. Reopened callers can compare it with
+    /// an independent durable witness before trusting the snapshot.
+    pub authority: [u8; 16],
+    pub snapshot: Option<VersionedManifestSnapshot>,
+}
+
+/// Revision, writer generation, and opaque payload read from the same head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedManifestSnapshot {
+    pub version: u64,
+    pub generation: u64,
+    pub payload: Bytes,
+}
+
 /// Atomic, optimistic-concurrency manifest committer over a [`ProximaObjectStore`].
 ///
 /// One committer serves one manifest log (selected by `prefix`); construct another for
