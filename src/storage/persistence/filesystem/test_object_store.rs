@@ -19,7 +19,7 @@
 //! upload issues.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -61,22 +61,16 @@ struct State {
 
 pub(crate) struct TestObjectStore {
     state: Mutex<State>,
-    fail_uploads: AtomicBool,
-    /// Publish the next upload, then report it as failed: the provider
-    /// completed it but the acknowledgement never reached the caller.
-    lose_upload_ack: AtomicBool,
-    /// Runs once, inside the next upload, after its bytes are read and before
-    /// the object exists.
-    during_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    upload_count: AtomicUsize,
+    failing_upload: AtomicUsize,
 }
 
 impl TestObjectStore {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
-            fail_uploads: AtomicBool::new(false),
-            lose_upload_ack: AtomicBool::new(false),
-            during_upload: Mutex::new(None),
+            upload_count: AtomicUsize::new(0),
+            failing_upload: AtomicUsize::new(0),
         })
     }
 
@@ -111,23 +105,9 @@ impl TestObjectStore {
             .collect()
     }
 
-    /// Make every upload fail before it completes.
-    pub(crate) fn fail_uploads(&self, yes: bool) {
-        self.fail_uploads.store(yes, Ordering::SeqCst);
-    }
-
-    /// Make every upload publish its object and then report a failure.
-    pub(crate) fn lose_upload_ack(&self, yes: bool) {
-        self.lose_upload_ack.store(yes, Ordering::SeqCst);
-    }
-
-    /// Run `hook` inside the next upload, between reading its bytes and
-    /// publishing the object.
-    pub(crate) fn on_next_upload(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .during_upload
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    /// Reject one numbered bounded upload before any bytes become visible.
+    pub(crate) fn fail_upload_number(&self, number: usize) {
+        self.failing_upload.store(number, Ordering::SeqCst);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -214,31 +194,17 @@ impl FileSystem for TestObjectStore {
         local_path: &std::path::Path,
         _options: Option<FileOptions>,
     ) -> FsResult<u64> {
-        if self.fail_uploads.load(Ordering::SeqCst) {
+        let sequence = self.upload_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if sequence == self.failing_upload.load(Ordering::SeqCst) {
             self.record(RequestKind::FailedUpload, path, 0);
             return Err(FilesystemError::Network(format!(
                 "test object store: upload of {path} failed before it completed"
             )));
         }
         let data = tokio::fs::read(local_path).await?;
-        // The bytes are in flight here: on an object store the key does not
-        // exist yet.
-        if let Some(hook) = self
-            .during_upload
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            hook();
-        }
         let bytes = data.len() as u64;
         self.state().objects.insert(path.to_string(), data);
         self.record(RequestKind::Put, path, bytes);
-        if self.lose_upload_ack.load(Ordering::SeqCst) {
-            return Err(FilesystemError::Network(format!(
-                "test object store: upload of {path} completed but its acknowledgement was lost"
-            )));
-        }
         Ok(bytes)
     }
 

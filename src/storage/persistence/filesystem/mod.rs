@@ -2384,6 +2384,7 @@ mod access_tier_publish_tests {
     struct RecordingCloudFs {
         inner: Arc<dyn FileSystem>,
         calls: std::sync::Mutex<Vec<String>>,
+        fail_delete: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingCloudFs {
@@ -2396,6 +2397,7 @@ mod access_tier_publish_tests {
             Arc::new(Self {
                 inner,
                 calls: std::sync::Mutex::new(Vec::new()),
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
             })
         }
         fn record(&self, call: String) {
@@ -2435,8 +2437,24 @@ mod access_tier_publish_tests {
                 self.record(format!("write {path} tier={tier:?}"));
                 Ok(())
             }
+            fn supports_bounded_local_file_write(&self) -> bool {
+                true
+            }
+            async fn write_local_file(
+                &self,
+                path: &str,
+                local: &std::path::Path,
+                _options: Option<FileOptions>,
+            ) -> FsResult<u64> {
+                let size = tokio::fs::metadata(local).await.map_err(FilesystemError::Io)?.len();
+                self.record(format!("upload-local {path} {size}"));
+                Ok(size)
+            }
             async fn delete(&self, path: &str) -> FsResult<()> {
                 self.record(format!("delete {path}"));
+                if self.fail_delete.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(FilesystemError::Io(std::io::Error::other("injected staging deletion failure")));
+                }
                 Ok(())
             }
             async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
@@ -2452,7 +2470,10 @@ mod access_tier_publish_tests {
                 if !path.contains("/__") {
                     return Ok(Vec::new());
                 }
-                let url = format!("{}/L1.pax", path.trim_end_matches('/'));
+                if path.contains('%') {
+                    self.record(format!("stage-list {path}"));
+                }
+                let url = format!("{}/L1.pax", path.trim_end_matches('/').replace('%', "%25"));
                 Ok(vec![DirEntry {
                     name: "L1.pax".to_string(),
                     metadata: FsFileMetadata {
@@ -2486,6 +2507,52 @@ mod access_tier_publish_tests {
             #[cfg(test)]
             test_get_counters: None,
         }
+    }
+
+    #[tokio::test]
+    async fn staged_pax_uploads_bounded_and_tolerates_cleanup_failure() -> anyhow::Result<()> {
+        use crate::storage::transaction_coordinator::{
+            StagingConfig, TransactionStageType, UnifiedTransactionCoordinator,
+        };
+
+        let fs = RecordingCloudFs::new().await;
+        let factory = Arc::new(factory_with(fs.clone()));
+        let coordinator = UnifiedTransactionCoordinator::new(factory, None).await?;
+        let operation = coordinator
+            .begin_atomic_operation(&StagingConfig {
+                base_url: "s3://bucket/tenant%/data".into(),
+                operation_type: TransactionStageType::Flush,
+                ..Default::default()
+            })
+            .await?;
+        let segment = "L0_test.pax";
+        let scratch = tempfile::NamedTempFile::new()?;
+        tokio::fs::write(scratch.path(), b"segment").await?;
+        fs.fail_delete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        coordinator
+            .finalize_staged_pax(&operation.operation_id, segment, Some(scratch.path()))
+            .await?;
+        let calls = fs.calls();
+        let expected_upload = format!("upload-local {}/{segment} 7", operation.final_url);
+        let expected_cleanup = format!("delete {}/{segment}", operation.staging_url);
+        assert!(calls.contains(&expected_upload), "{calls:?}");
+        assert!(calls.contains(&expected_cleanup), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| {
+                call.starts_with("stage-list ")
+                    || call.starts_with("read ")
+                    || call.starts_with("copy ")
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            coordinator
+                .get_operation_status(&operation.operation_id)
+                .await
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

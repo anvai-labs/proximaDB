@@ -764,6 +764,48 @@ impl StagingDetector {
         }
     }
 
+    /// Whether a directory listing entry names a published data file.
+    ///
+    /// Local LIST already returns immediate children. Cloud LIST can be flat
+    /// or match a string prefix, so validate the object's actual parent too.
+    pub(crate) fn is_published_entry(
+        &self,
+        data_dir: &str,
+        entry: &proximadb_storage_filesystem_types::DirEntry,
+    ) -> bool {
+        if entry.metadata.is_directory || self.is_staging(&entry.name) {
+            return false;
+        }
+        if data_dir.contains("://") && !data_dir.starts_with("file://") {
+            let expected_parent = data_dir.strip_suffix('/').unwrap_or(data_dir);
+            return entry
+                .url
+                .rsplit_once('/')
+                .is_some_and(|(actual_parent, _)| {
+                    if actual_parent == expected_parent {
+                        return true;
+                    }
+                    let actual = proximadb_cache::canonical_location(actual_parent);
+                    let expected = proximadb_cache::canonical_location(expected_parent);
+                    if actual == expected {
+                        return true;
+                    }
+                    // S3 and Azure publish object_store key spellings in LIST.
+                    // GCS exposes its raw key and preserves percent and slash bytes.
+                    let Some((scheme @ ("s3" | "az"), location)) = expected.split_once("://")
+                    else {
+                        return false;
+                    };
+                    let Some((bucket, prefix)) = location.split_once('/') else {
+                        return false;
+                    };
+                    let key = object_store::path::Path::from(prefix);
+                    actual == format!("{scheme}://{bucket}/{key}")
+                });
+        }
+        !self.is_staging_path_under(data_dir, &entry.url)
+    }
+
     /// Get staging prefix for atomic operations
     pub fn staging_prefix() -> &'static str {
         "__staging_"
@@ -832,18 +874,15 @@ impl TieredFileRegistry {
         );
 
         for entry in entries {
-            // Skip staging files/directories
-            if self
+            if !self
                 .staging_detector
-                .is_staging_path_under(data_directory, &entry.url)
+                .is_published_entry(data_directory, &entry)
             {
-                debug!("⏭️  Skipping staging object: {}", entry.url);
                 continue;
             }
 
             // Process tiered files
-            if !entry.metadata.is_directory
-                && entry.name.ends_with(&format!(".{}", extension))
+            if entry.name.ends_with(&format!(".{}", extension))
                 && self
                     .filename_codec
                     .is_tiered_filename(&entry.name, extension)
@@ -1345,6 +1384,28 @@ mod tests {
         let invalid = "invalid_filename.sstable";
         assert_eq!(codec.parse_level(invalid), 0);
         assert!(!codec.is_tiered_filename(invalid, "sst"));
+    }
+
+    #[test]
+    fn published_file_matches_provider_listing_encoding() {
+        let detector = StagingDetector;
+        for (requested, listed) in [
+            (
+                "s3://bucket/base//collection/data",
+                "s3://bucket/base/collection/data",
+            ),
+            ("adls://bucket/percent%/data", "az://bucket/percent%25/data"),
+            ("gcs://bucket/percent%/data", "gs://bucket/percent%/data"),
+        ] {
+            let entry = |parent: &str| proximadb_storage_filesystem_types::DirEntry {
+                name: "L0_test.pax".into(),
+                url: format!("{parent}/L0_test.pax"),
+                metadata: Default::default(),
+            };
+            assert!(detector.is_published_entry(requested, &entry(listed)));
+            assert!(!detector.is_published_entry(requested, &entry(&format!("{listed}-other"))));
+            assert!(!detector.is_published_entry(requested, &entry(&format!("{listed}/__flush"))));
+        }
     }
 
     #[test]

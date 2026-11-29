@@ -723,7 +723,7 @@ pub(crate) async fn live_segments(
     };
     let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
     Ok(crate::storage::engines::sst::search::live_segment_files(
-        entries, &pending,
+        data_url, entries, &pending,
     ))
 }
 
@@ -749,7 +749,7 @@ pub(crate) async fn residency_objects(
     // publisher's own selection rule, so the two cannot drift (review N-c).
     let directories: Vec<(String, Option<u64>)> =
         crate::storage::engines::sst::centroid_directory_publisher::directory_objects_newest_first(
-            &entries,
+            data_url, &entries,
         )
         .first()
         .map(|(_, entry)| {
@@ -762,7 +762,7 @@ pub(crate) async fn residency_objects(
         .collect();
     let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
     let mut objects: Vec<(String, Option<u64>)> =
-        crate::storage::engines::sst::search::live_segment_files(entries, &pending)
+        crate::storage::engines::sst::search::live_segment_files(data_url, entries, &pending)
             .into_iter()
             .map(|segment| (segment.url, segment.size_bytes))
             .collect();

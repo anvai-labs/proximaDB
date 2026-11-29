@@ -497,7 +497,9 @@ impl UnifiedStorageFormat for SstEngine {
         // Scan SSTable files to estimate vector count and total bytes
         if let Ok(entries) = fs.list(&storage_url).await {
             for entry in &entries {
-                if !entry.metadata.is_directory {
+                if crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(&storage_url, entry)
+                {
                     total_bytes += entry.metadata.size;
                     if entry.url.ends_with(".sst") || entry.url.ends_with(".proximablock") {
                         file_count += 1;
@@ -552,7 +554,8 @@ impl UnifiedStorageFormat for SstEngine {
         match fs.list(storage_url).await {
             Ok(entries) => {
                 for entry in &entries {
-                    if !entry.metadata.is_directory
+                    if crate::storage::common::compaction_orchestrator::StagingDetector
+                        .is_published_entry(storage_url, entry)
                         && (entry.url.ends_with(".sst")
                             || entry.url.ends_with(".proximablock")
                             || entry.url.ends_with(".pax"))

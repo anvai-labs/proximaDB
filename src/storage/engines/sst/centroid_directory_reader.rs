@@ -287,7 +287,7 @@ fn dir_key(dir_url: &str) -> String {
 /// Called by discovery with the entries it already listed. A listing with no
 /// directory forgets the collection's cached one too.
 pub(crate) fn note_listing(dir_url: &str, entries: &[DirEntry]) {
-    let objects = directory_objects_newest_first(entries);
+    let objects = directory_objects_newest_first(dir_url, entries);
     let newest = objects.first().map(|(_, entry)| Listed {
         newest: ListedObject {
             url: entry.url.clone(),
