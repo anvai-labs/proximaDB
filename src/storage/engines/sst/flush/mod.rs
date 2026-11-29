@@ -3821,7 +3821,9 @@ mod tests {
         assert_eq!(result.file_paths.len(), 1);
         let reported = &result.file_paths[0];
         let published =
-            std::path::PathBuf::from(reported.strip_prefix("file://").unwrap_or(reported));
+            crate::storage::engines::sst::staged_write::StagedSegmentWrite::local_path_of(reported)
+                .expect("a local flush must report a local path, not a remote URL");
+        let published = std::path::PathBuf::from(published);
         assert_eq!(
             published.parent(),
             Some(std::path::Path::new(&directory)),
