@@ -991,7 +991,9 @@ impl RecoveryManager {
             WriteAheadLogDiskManager::list_prefix_entries(&*filesystem, &data_url).await?;
         Ok(entries.iter().any(|entry| {
             let name = entry.name.to_ascii_lowercase();
-            name.ends_with(".pax") || name.ends_with(".sst") || name.ends_with(".arrow")
+            (name.ends_with(".pax") || name.ends_with(".sst") || name.ends_with(".arrow"))
+                && crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(&data_url, entry)
         }))
     }
 

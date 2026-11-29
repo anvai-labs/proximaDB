@@ -9,9 +9,9 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter defects, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush wrote each segment's bytes twice, provider spend no meter would create or remove, and that #2589 ended it for a WAL-driven PAX flush to an object store on 2026-11-29. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter defects: GETs-total, the counter the code documents as a billing input, counts N GETs for a multi-range read where the provider may serve fewer, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative), and its seven questions were answered the same day; see <<decision>>. The WAL goes on EBS by default. The storage bill is computed from a daily listing of each tenant's prefixes. A collection created without a tenant is refused on a multi-tenant server. A free tenant gets a fixed monthly budget. Fix steps 12 to 16 carry what the answers add, and they re-scope steps 3 and 4. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter defects, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a staged flush writes each segment's bytes twice, provider spend no meter would create or remove. WAL-driven PAX flushes to an object store use staging while the shared publication contract is being qualified. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter defects: GETs-total, the counter the code documents as a billing input, counts N GETs for a multi-range read where the provider may serve fewer, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative), and its seven questions were answered the same day; see <<decision>>. The WAL goes on EBS by default. The storage bill is computed from a daily listing of each tenant's prefixes. A collection created without a tenant is refused on a multi-tenant server. A free tenant gets a fixed monthly budget. Fix steps 12 to 16 carry what the answers add, and they re-scope steps 3 and 4. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
-| Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which on the staged path issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>; since #2589 a WAL-driven PAX flush to an object store takes none of them, see the note under <<census>>); the upload of the segment, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, to its staging key on the staged path and to its final key since #2589, and the HEAD of the uploaded file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
+| Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which on the staged path issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the upload of the segment, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, to its staging key, and the HEAD of the uploaded file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
 | Relates to | link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (F-tenant, F-ingest), TD-TIER-1 (directory residency for granted collections)
 |===
@@ -21,17 +21,14 @@
 From TD-PAXMETA-1 F-tenant (review L3, 2026-11-21), confirmed against develop @ `ea77dea50`.
 The directory publish, at flush and at compaction, resolves its filesystem with an untenanted
 `get_filesystem(dir_url)`. The same is true of the staged segment upload in `staged_write.rs`
-and of the atomic commit that copies and deletes the staged object. Since #2589 (2026-11-29)
-a WAL-driven PAX flush to an object store uploads once to its final key. That upload has no
-tenant either.
+and of the atomic commit that copies and deletes the staged object.
 So the directory publish is one known gap, not the only one. No `TenantContext` reaches it. Each flush does roughly 3 GETs (2
 ranged plus the directory), 1 LIST, 1 PUT and, from the third flush on, 1 DELETE (TD-PAXMETA-1
 Status). None of the directory requests is metered or billed per tenant. Whether the segment-write
 bytes are metered some other way was settled by the census and the premise check: writes are
 billed only as an engine estimate, one per flush. The provider requests themselves are issued
-outside any query trace, and nothing counts them. Those per-flush counts were lower than what
-a flush really issued before #2589, and are still lower than what it issues: see
-<<doubleupload>>.
+outside any query trace, and nothing counts them. The per-flush estimate is lower than
+the provider request count for the staged path (<<doubleupload>>).
 
 Isolation is not affected. The directory path is derived by `DrPathBuilder` under the
 collection's tenant prefix, so isolation stays structural. The gap is metering and billing only.
@@ -53,13 +50,18 @@ Done 2026-11-28 against develop @ `8a0d2ca27`, revised after independent review.
   a sidecar GET on the search path a warm-object spawn, and a warm-object spawn a sidecar GET.
   The table below has the corrected descriptions.
 
-_Note (2026-11-29):_ #2589 changed the WAL-driven PAX flush to an object store. That flush now
-uploads its segment once to the final key, and its commit moves nothing. The table below is the
-census of 2026-11-28 and is left as written. For that flush the staging PUT, the staging LIST,
-the read-back GET, the second PUT, the two staging deletes and the verification LIST of the final
-prefix are gone. One upload to the final key and a metadata read of it replace them, and neither
-has a tenant. The other callers of the staged path, and every
-local target, still take it as written. See <<doubleupload>>.
+The staged census below applies to the restored WAL-driven PAX flush. Flat object-store
+listings can include nested staging keys and keys under sibling prefixes. Serving discovery,
+directory publication, and WAL replay require objects from the collection data directory.
+Each flush stages under its own operation prefix, so a retry cannot promote an earlier
+attempt's staging objects. Failed or cancelled attempts release in-memory tracking and
+schedule best-effort cleanup of the exact staging object. A process crash, a failed
+delete, or an upload that completes after cancellation can leave objects for reconciliation.
+Cloud PAX promotion uploads the retained local file through the bounded backend writer.
+It skips the staging LIST and read-back GET in the earlier census, and cleanup after an
+acknowledged final upload is best effort. The census retains those requests for operations
+that still copy their staged objects. For the history of the one-upload change in #2589,
+see <<doubleupload>>.
 
 "Metered per tenant" means: reaches the always-on per-tenant billing meters in
 `src/metrics/consumption_metrics.rs`.
@@ -222,9 +224,8 @@ What is missing:
   verifies ownership across overlapping tenant queries.
 * **The estimates diverge from the requests.** One `"flush_write"` is recorded per flush. The
   next section counted what such a flush issued at develop `8a0d2ca27`: per segment an upload,
-  a HEAD, a GET, a second upload and a DELETE, and per flush two LISTs and a DELETE. Since
-  #2589 a WAL-driven PAX flush to an object store issues per segment one upload and a HEAD (see
-  the note under <<census>>).
+  a HEAD, a GET, a second upload and a DELETE, and per flush two LISTs and a DELETE. The
+  restored WAL-driven PAX flush uses the staged path counted here.
 * **`record_storage_bytes` has no caller outside the at-rest snapshot.**
   `record_object_store_write_bytes_by_tier` has 3 production callers.
 * **The second stack has no choke point.** `ProximaObjectStore`
@@ -297,13 +298,6 @@ Consequences for the per-request meter (fix step 5):
 [[doubleupload]]
 == Cost finding: a normal flush writes each segment's bytes twice
 
-_Note (2026-11-28):_ the double upload on a normal WAL-driven PAX flush to an object store is
-fixed. The segment is now published with one streaming upload to its final key. It is pinned by
-`wal_pax_flush_to_object_storage_uploads_the_segment_once` in
-`src/storage/engines/sst/flush/mod.rs`, which counts what the flush asks of the `FileSystem`
-through an in-memory stand-in, not what a provider puts on the wire. Everything below is the
-record of what was wrong and stays as written.
-
 Found while completing the census. It is not a metering gap. It is provider spend that no
 meter would create and no meter would remove, and it is larger than any gap in this TD. It
 applies to a normal flush and to in-memory compaction. It does not apply to spill compaction
@@ -316,8 +310,10 @@ How a normal flush publishes a segment:
 . The segment is uploaded to its staging key (`crates/storage/proximadb-sst-engine/src/staged_write.rs`).
 . The flush commits through `finalize_atomic_operation` (`src/storage/transaction_coordinator.rs`,
    called from `src/storage/engines/sst/flush/mod.rs`).
-. The commit LISTs the staging prefix, then moves each staged file to its final key with
-   `FilesystemFactory::move_atomic_with_options`.
+. The cloud PAX commit writes to the known final key from the same local file using a
+   bounded upload. The following LIST and move describe the other staged operations.
+   Those operations LIST the staging prefix and use `FilesystemFactory::move_atomic_with_options`
+   for each selected file.
 . That method is always a copy followed by a delete of the source
    (`src/storage/persistence/filesystem/mod.rs`). There is no branch that does a server-side
    rename or a provider-side copy.
@@ -364,13 +360,13 @@ So a normal flush of a PAX segment issues, per segment:
 
 And per flush call:
 
-. One LIST of the staging prefix.
+. One LIST of the staging prefix for operations that discover their staged files.
 . One LIST of the final prefix.
 . One DELETE of the staging prefix, best-effort.
 
-One SST flush writes one segment in one operation, so the five per-segment requests are paid
-once, and the three per-call requests are paid once, which gives the N+9 below. A flush that
-wrote more than one segment would still pay the three per-call requests once in total.
+The earlier staged path below issued three per-call requests, giving N+9 on S3.
+Cloud PAX now uploads the segment twice through the bounded writer. Its request count
+depends on both uploads, so the previous N+9 total applies only to the measured path.
 
 What the double upload costs, **for the segment write and its commit only**:
 
@@ -458,9 +454,9 @@ Why it is not fixed here:
   GET, PUT or DELETE. Spill compaction is default-OFF. Whether that path is safe for a normal
   flush has not been established, and it is not claimed here.
 
-That was written before the fix. #2589 landed first, on 2026-11-29. What it delivered is shown
-by its request counts at the `FileSystem` boundary. The billing meters do not yet count those
-requests (<<census>>).
+#2589 landed on 2026-11-29 with request counts at the `FileSystem` boundary for its
+one-upload path. Staging has been restored pending a shared publication contract that
+can resolve uncertain commits. The billing meters still need the staged census (<<census>>).
 
 [[atrest]]
 == Defect found: the at-rest snapshot reads a counter the server never updates
@@ -900,9 +896,9 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   from the write and its commit of a single-segment flush. For a small segment that is a large
   share of those requests; for a large one the saving is mostly in bytes. The rest of the
   flush, the directory publish and the compaction check, is unaffected. It is a change to the
-  publish protocol, not to metering. It was answered on 2026-11-28: fix it, in #2589, which
-  merged on 2026-11-29 before the meter was built. Its own request counts stand as the evidence
-  of what it delivered (<<doubleupload>>).
+  publish protocol. The 2026-11-28 direction to remove the second upload still applies.
+  The request counts in #2589 describe the earlier one-upload implementation
+  (<<doubleupload>>).
 . *Cost that no tenant caused is a visible line, not an absorbed one.* Nothing is dropped from
   the ledger, and the I/O never fails because of accounting: a segment write cannot be skipped.
   Work on a collection is charged to that collection's owner. Only work that serves no tenant
@@ -978,8 +974,12 @@ the I/O. An alert fires when the operator account exceeds 2% of requests over 15
   final key, instead of PUT to staging, GET and PUT to final, and DELETE? See
   <<doubleupload>>. This is the largest single cost item found here.
 +
-*Answer, 2026-11-28: fix it.* The fix is #2589, which publishes a WAL-driven PAX flush with
-one upload to its final key.
+*Answer, 2026-11-28: fix it.* #2589 introduced a one-upload WAL-driven PAX flush. The staged
+path has been restored because an uncertain upload and retry could change a previously
+published segment or replay its batches under another key. The staged path still has a
+retry window between the final publication and WAL retirement. A one-upload path depends on
+the shared publication and recovery contract in
+link:TD-SEAM-14-object-store-recovery-and-ownership-boundary.adoc[TD-SEAM-14].
 
 The open design question is how the tenant reaches the provider-facing methods on the second
 stack. That stack has no factory, 10 production files construct it directly, and it exposes the
@@ -1061,8 +1061,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   `store_for_url`. Route those callers through the metered surface before qualifying
   complete coverage.
 . **Plumb the tenant.** Carry the tenant to the provider-facing boundary. For this TD's paths
-  that means `finalize_atomic_operation` (the commit: a copy and a delete on the staged path,
-  no move on the single-upload path), `staged_write.rs` (the segment PUT), `retire_compaction_input` (the DELETEs), `refresh_directory_after_flush`,
+  that means `finalize_atomic_operation` (the staged commit's copy and delete),
+  `staged_write.rs` (the segment PUT), `retire_compaction_input` (the DELETEs), `refresh_directory_after_flush`,
   `refresh_centroid_directory` and `shared_collection_model`. A directory publish that cannot
   resolve its tenant is skipped with a warning and is not run untenanted: the directory is a
   projection, so the flush still succeeds and readers keep the footer path. That skip covers
@@ -1242,7 +1242,9 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   a tier can be changed once set but not cleared (<<tiers>>). After this step the first half is
   true and the second half is false, so that sentence is corrected.
 
-The double upload (<<doubleupload>>) was answered on 2026-11-28: fix it. The fix is #2589.
+The 2026-11-28 decision to remove the second upload still applies (<<doubleupload>>).
+The current WAL-driven PAX flush uses staging while the shared publication contract is
+being qualified.
 
 Lands on its own, not blocked on anything here: warn when a tenant sets a colder tier, naming
 the retrieval charge and the minimum storage duration (<<tiers>>).
@@ -1252,8 +1254,8 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The census is committed in this TD.
 * A counting test runs a flush and a compaction on a tenanted collection, **outside any trace
   scope**. It shows every PUT, GET, HEAD, LIST and DELETE of the atomic commit, the segment
-  write (one upload for a WAL-driven PAX flush to an object store, a staged upload and a move
-  otherwise), L0 discovery, the directory publish, and the read and retirement of compaction inputs
+  write (a staged upload and a move for the current WAL-driven PAX path), L0 discovery,
+  the directory publish, and the read and retirement of compaction inputs
   recorded against that tenant in the billing meters, with bytes for each PUT and GET.
 * The test runs outside a scope for a reason. The recorders are task-local, so inside a scope
   the GET, LIST and HEAD of a flush would be recorded into that scope's trace with no plumbing

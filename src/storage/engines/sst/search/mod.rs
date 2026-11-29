@@ -190,17 +190,20 @@ async fn scope_discovery_memo<F: std::future::Future>(search: F) -> F::Output {
 }
 
 /// The live segment data files in one LIST of a collection data directory:
-/// `.sst` / `.arrow` / `.pax` files, minus any input whose retirement is
+/// Published `.sst` / `.arrow` / `.pax` files, minus any input whose retirement is
 /// pending (TD-COMPACT-13 — superseded segments stop serving the moment the
 /// obligation is recorded). Shared by search discovery and the TD-TIER-1
 /// residency inventory so both agree on what "live" means.
 pub(crate) fn live_segment_files(
+    data_url: &str,
     entries: Vec<proximadb_storage_filesystem_types::DirEntry>,
     pending: &std::collections::HashSet<String>,
 ) -> Vec<DiscoveredSstFile> {
     let mut files = Vec::new();
     for entry in entries {
-        if entry.metadata.is_directory {
+        if !crate::storage::common::compaction_orchestrator::StagingDetector
+            .is_published_entry(data_url, &entry)
+        {
             continue;
         }
         if pending.contains(&entry.url) {
@@ -3575,7 +3578,7 @@ self.try_pax_cascade(
                 data_url, &entries,
             );
         }
-        files.extend(live_segment_files(entries, &pending));
+        files.extend(live_segment_files(data_url, entries, &pending));
 
         tracing::debug!(
             "[SST] Discovered {} .sst files in {}",
@@ -3887,6 +3890,33 @@ fn stamp_persisted_version(
 mod tests {
     use super::*;
     use crate::storage::engines::sst::SstConfig;
+
+    #[test]
+    fn live_segments_exclude_flat_staging_entries() {
+        use proximadb_storage_filesystem_types::DirEntry;
+
+        let live = "gs://segments/tenant/collection/data/L0_20260802T010203_deadbeef.pax";
+        let staged = "gs://segments/tenant/collection/data/__flush/L0_20260802T010203_deadbeef.pax";
+        let staged_attempt = "gs://segments/tenant/collection/data/__flush/attempt-id/L0_20260802T010203_deadbeef.pax";
+        let sibling = "gs://segments/tenant/collection/data-other/L0_20260802T010203_deadbeef.pax";
+        let entries: Vec<_> = [staged, staged_attempt, sibling, live]
+            .into_iter()
+            .map(|url| DirEntry {
+                name: "L0_20260802T010203_deadbeef.pax".into(),
+                url: url.into(),
+                metadata: Default::default(),
+            })
+            .collect();
+        for scheme in ["gs", "gcs"] {
+            let files = live_segment_files(
+                &format!("{scheme}://segments/tenant/collection/data/"),
+                entries.clone(),
+                &Default::default(),
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].url, live);
+        }
+    }
 
     /// TD-PAXDIR-2 (L1): the cross-query listing cache TTL — env parsing,
     /// default, and the kill value.

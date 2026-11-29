@@ -337,20 +337,23 @@ async fn discover_native_pax_segments(
         }
     };
     entries
-        .iter()
-        .filter(|e| e.name.ends_with(".pax"))
-        .map(|e| {
+        .into_iter()
+        .filter(|entry| {
+            entry.name.ends_with(".pax")
+                && crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(base_path, entry)
+        })
+        .map(|entry| {
             // TD-USUB-8: carry the object size the listing already returned, so
             // a reader need not pay a `HEAD` to rediscover it.
-            crate::storage::formats::FileSplit::new_block(
-                format!("{base_path}/{}", e.name),
-                0,
-                0,
-                e.metadata.size,
-                0,
-            )
-            .with_object_size(e.metadata.size)
-            .with_etag(e.metadata.etag.clone())
+            let file_path = format!(
+                "{}/{}",
+                base_path.strip_suffix('/').unwrap_or(base_path),
+                entry.name
+            );
+            crate::storage::formats::FileSplit::new_block(file_path, 0, 0, entry.metadata.size, 0)
+                .with_object_size(entry.metadata.size)
+                .with_etag(entry.metadata.etag)
         })
         .collect()
 }

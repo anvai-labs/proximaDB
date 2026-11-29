@@ -1576,34 +1576,11 @@ mod tests {
         }
     }
 
-    /// TD-METERDIR-1: a WAL-driven PAX flush to an object store publishes
-    /// with ONE streaming upload to a key derived from the claim. Driven
-    /// through the production materializer, the only place a WAL claim is
-    /// retired, so "the WAL is not retired" is observed where it happens.
-    ///
-    /// Covers the `FileSystem` request surface through the in-memory
-    /// `TestObjectStore`; it says nothing about a provider's wire behaviour.
     #[tokio::test]
-    async fn failed_segment_upload_keeps_the_wal_and_the_retry_publishes_one_segment() {
-        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
-
-        async fn unflushed_batches(write_buffer: &WALBehaviorWrapper, collection: &str) -> usize {
-            write_buffer
-                .get_unflushed_batches(collection)
-                .await
-                .expect("unflushed batches")
-                .len()
-        }
-
-        fn segments(store: &TestObjectStore, directory: &str) -> Vec<String> {
-            let mut keys: Vec<String> = store
-                .keys_under(directory)
-                .into_iter()
-                .filter(|key| key.ends_with(".pax"))
-                .collect();
-            keys.sort();
-            keys
-        }
+    async fn staged_pax_final_fault_retains_wal_and_retry_publishes_once() {
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
 
         let store = TestObjectStore::new();
         let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
@@ -1634,97 +1611,78 @@ mod tests {
         let directory = format!("s3://materializer-tests/{collection}/data");
 
         add_batch(&write_buffer, collection_object_id, "v0").await;
-        assert_eq!(unflushed_batches(&write_buffer, &collection).await, 1);
 
-        // 1. The upload fails before it completes: nothing is published and
-        //    the WAL keeps its batch.
-        store.fail_uploads(true);
-        materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &flush_plan,
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect_err("a failed upload must fail the flush");
-        assert!(
-            store.keys_under(&directory).is_empty(),
-            "no final object after a failed upload"
-        );
-        assert_eq!(
-            unflushed_batches(&write_buffer, &collection).await,
-            1,
-            "a failed flush must not retire the WAL"
-        );
+        let run_flush = || {
+            materialize_collection_with_coordinator(
+                &coordinator,
+                &write_buffer,
+                &flush_plan,
+                None,
+                None,
+                true,
+                None,
+            )
+        };
+        let published_segments = || {
+            store
+                .keys_under(&directory)
+                .into_iter()
+                .filter(|path| path.ends_with(".pax") && !path.contains("/__flush/"))
+                .collect::<Vec<_>>()
+        };
+
+        // First upload stages. The final upload then fails before publishing.
+        store.fail_upload_number(2);
+        run_flush().await.expect_err("final upload failed");
+        assert!(published_segments().is_empty());
+        assert_eq!(write_buffer.unflushed_batch_count(&collection).await, 1);
         assert_eq!(
             write_buffer
                 .claimed_flush_batch_count(&collection)
                 .expect("claim count"),
-            0,
-            "the failed flush releases its claim"
+            0
+        );
+        assert!(
+            engine
+                .atomic_coordinator()
+                .list_active_operations()
+                .await
+                .is_empty()
         );
 
-        // 2. The provider completes the upload but the acknowledgement is
-        //    lost: the flush fails WITH the segment published.
-        store.fail_uploads(false);
-        store.lose_upload_ack(true);
-        materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &flush_plan,
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect_err("a lost acknowledgement must fail the flush");
-        let published = segments(&store, &directory);
-        assert_eq!(
-            published.len(),
-            1,
-            "the interrupted attempt left exactly one segment: {published:?}"
-        );
-        let first_bytes = store.object(&published[0]).expect("published bytes");
-        assert_eq!(
-            unflushed_batches(&write_buffer, &collection).await,
-            1,
-            "the batch is still in the WAL"
-        );
+        let failed_requests = store.requests();
+        let staged = failed_requests
+            .iter()
+            .find(|request| request.kind == RequestKind::Put && request.path.contains("/__flush/"))
+            .expect("staging precedes final upload");
+        assert!(failed_requests.iter().any(|request| {
+            request.kind == RequestKind::FailedUpload && !request.path.contains("/__flush/")
+        }));
 
-        // 3. The same claim again lands on the same key with identical bytes:
-        //    still one segment, and the WAL is now retired.
-        store.lose_upload_ack(false);
-        materialize_collection_with_coordinator(
-            &coordinator,
-            &write_buffer,
-            &flush_plan,
-            None,
-            None,
-            true,
-            None,
-        )
-        .await
-        .expect("the retry must succeed")
-        .expect("the retry must publish its batch");
+        run_flush()
+            .await
+            .expect("retry succeeds")
+            .expect("a batch was published");
+        assert_eq!(write_buffer.unflushed_batch_count(&collection).await, 0);
+        let [final_key]: [String; 1] = published_segments()
+            .try_into()
+            .expect("exactly one published segment");
+        let requests = store.requests();
+        let second_stage = requests
+            .iter()
+            .find(|request| {
+                request.kind == RequestKind::Put
+                    && request.path.contains("/__flush/")
+                    && request.path != staged.path
+            })
+            .expect("retry stages at a new isolated key");
         assert_eq!(
-            segments(&store, &directory),
-            published,
-            "a retried flush lands on the same key"
+            store.object(&final_key).expect("published bytes").len() as u64,
+            second_stage.bytes
         );
-        assert_eq!(
-            store.object(&published[0]).expect("republished bytes"),
-            first_bytes,
-            "and overwrites identical bytes"
-        );
-        assert_eq!(
-            unflushed_batches(&write_buffer, &collection).await,
-            0,
-            "the successful retry retires the WAL"
-        );
+        assert!(requests.iter().all(|request| {
+            request.kind != RequestKind::Get || !request.path.contains("/__flush/")
+        }));
     }
 
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and

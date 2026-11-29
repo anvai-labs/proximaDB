@@ -27,7 +27,7 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::storage::persistence::filesystem::{
-    FilesystemFactory,
+    FilesystemError, FilesystemFactory,
     atomic_strategy::{AtomicWriteConfig, AtomicWriteExecutor, AtomicWriteExecutorFactory},
     write_strategy::{MetadataWriteStrategy, WriteStrategyFactory},
 };
@@ -317,6 +317,38 @@ impl ActiveTransaction {
 /// Backwards-compat alias for [`UnifiedTransactionCoordinator`].
 pub type TransactionCoordinator = UnifiedTransactionCoordinator;
 
+/// Removes an incomplete PAX attempt from in-memory tracking on any exit.
+/// Only the attempt's unreferenced staging object is eligible for cleanup.
+pub(crate) struct PaxStagingAttempt<'a> {
+    coordinator: &'a UnifiedTransactionCoordinator,
+    operation_id: &'a OperationId,
+    staging_file_url: &'a str,
+}
+
+impl Drop for PaxStagingAttempt<'_> {
+    fn drop(&mut self) {
+        if self
+            .coordinator
+            .active_operations
+            .remove(self.operation_id)
+            .is_none()
+        {
+            return;
+        }
+        let filesystem = Arc::clone(&self.coordinator.filesystem);
+        let url = self.staging_file_url.to_owned();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = filesystem.delete(&url).await
+                    && !matches!(error, FilesystemError::NotFound(_))
+                {
+                    warn!(%url, %error, "Failed to clean up an incomplete PAX staging object");
+                }
+            });
+        }
+    }
+}
+
 /// Unified atomic operations coordinator with ACID support
 pub struct UnifiedTransactionCoordinator {
     /// Filesystem factory for multi-cloud support
@@ -553,6 +585,42 @@ impl UnifiedTransactionCoordinator {
 
     /// Finalize atomic operation - move from staging to final location
     pub async fn finalize_atomic_operation(&self, operation_id: &OperationId) -> Result<()> {
+        self.finalize_operation(operation_id, None).await
+    }
+
+    pub(crate) fn track_pax_staging<'a>(
+        &'a self,
+        operation_id: &'a OperationId,
+        staging_file_url: &'a str,
+    ) -> PaxStagingAttempt<'a> {
+        PaxStagingAttempt {
+            coordinator: self,
+            operation_id,
+            staging_file_url,
+        }
+    }
+
+    /// Publish one known staged PAX file, which has no external sidecar.
+    /// Remote promotion uploads the same retained local file with bounded I/O.
+    pub(crate) async fn finalize_staged_pax(
+        &self,
+        operation_id: &OperationId,
+        filename: &str,
+        local_source: Option<&std::path::Path>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            filename.ends_with(".pax") && !filename.starts_with('.') && !filename.contains('/'),
+            "invalid staged PAX filename"
+        );
+        self.finalize_operation(operation_id, Some((filename, local_source)))
+            .await
+    }
+
+    async fn finalize_operation(
+        &self,
+        operation_id: &OperationId,
+        staged_pax: Option<(&str, Option<&std::path::Path>)>,
+    ) -> Result<()> {
         trace!("🔄 [] Finalizing atomic operation: {}", operation_id);
         debug!("🔄 [DEBUG] Finalizing atomic operation: {}", operation_id);
 
@@ -586,71 +654,81 @@ impl UnifiedTransactionCoordinator {
             return Ok(());
         }
 
+        if let Some((_, local_source)) = staged_pax {
+            let remote =
+                metadata.final_url.contains("://") && !metadata.final_url.starts_with("file://");
+            anyhow::ensure!(
+                remote == local_source.is_some(),
+                "remote staged PAX publication requires retained local scratch"
+            );
+        }
+
         // Update status to finalizing for traditional operations
         self.update_operation_status(operation_id, TransactionalOperationStatus::Finalizing)
             .await?;
 
-        // List all files in staging directory
-        trace!("Listing staging directory: {}", metadata.staging_url);
-
-        let staging_entries = self
-            .filesystem
-            .list(&metadata.staging_url)
-            .await
-            .context("Failed to list staging directory")?;
-
-        trace!("Found {} files in staging", staging_entries.len());
-
-        // Individual file listing removed - too verbose for production
-
-        // Move each file atomically from staging to final location
-        // Note: Final directory was already created during begin_atomic_operation
-        for entry in staging_entries {
-            if !entry.metadata.is_directory && !entry.name.starts_with(".") {
-                // Use the full URL from entry, not just the name
-                let staging_file_url = entry.url.clone();
-                let final_file_url = format!(
+        let staged_files: Vec<(String, String)> = if let Some((filename, _)) = staged_pax {
+            vec![(
+                filename.to_owned(),
+                format!(
                     "{}/{}",
-                    metadata.final_url.trim_end_matches('/'),
-                    entry.name
-                );
+                    metadata.staging_url.trim_end_matches('/'),
+                    filename
+                ),
+            )]
+        } else {
+            self.filesystem
+                .list(&metadata.staging_url)
+                .await
+                .context("Failed to list staging directory")?
+                .into_iter()
+                .filter(|entry| !entry.metadata.is_directory && !entry.name.starts_with('.'))
+                .map(|entry| (entry.name, entry.url))
+                .collect()
+        };
 
-                trace!("Moving file: {} -> {}", staging_file_url, final_file_url);
+        for (name, staging_file_url) in staged_files {
+            let final_file_url = format!("{}/{}", metadata.final_url.trim_end_matches('/'), name);
 
-                // Use FilesystemFactory's atomic move which handles cross-storage scenarios
-                match self
-                    .filesystem
-                    .move_atomic_with_options(
-                        &staging_file_url,
-                        &final_file_url,
-                        proximadb_storage_filesystem_types::FileOptions::for_access_tier(
-                            metadata.access_tier,
-                        ),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        trace!("Move successful: {}", entry.name);
-                        // File existence verification removed - move_atomic already guarantees this
-                    }
-                    Err(e) => {
-                        // TD-FLUSH-6: preserve the full error chain. The prior
-                        // `anyhow::anyhow!("…{e}")` consumed `e` via Display and
-                        // dropped its `.source()`, hiding the real object-store
-                        // cause under the generic outer wrapper. `Error::from(e)
-                        // .context(..)` keeps the inner error traversable so it
-                        // surfaces in `{:#}` / Debug log output.
-                        error!("Failed to move file {}: {:#}", entry.name, e);
-                        return Err(anyhow::Error::from(e).context(format!(
-                            "Failed to move {staging_file_url} to {final_file_url}"
-                        )));
-                    }
+            trace!("Moving file: {} -> {}", staging_file_url, final_file_url);
+
+            let options = proximadb_storage_filesystem_types::FileOptions::for_access_tier(
+                metadata.access_tier,
+            );
+            let published = if let Some((_, local_source)) = staged_pax {
+                if let Some(local_source) = local_source {
+                    let fs = self.filesystem.get_filesystem(&final_file_url)?;
+                    anyhow::ensure!(
+                        fs.supports_bounded_local_file_write(),
+                        "backend does not support bounded PAX publication at {final_file_url}"
+                    );
+                    fs.write_local_file(&final_file_url, local_source, options)
+                        .await
+                        .map(|_| ())
+                } else {
+                    self.filesystem
+                        .copy_atomic_with_options(&staging_file_url, &final_file_url, options)
+                        .await
                 }
+            } else {
+                self.filesystem
+                    .move_atomic_with_options(&staging_file_url, &final_file_url, options)
+                    .await
+            };
+            published.with_context(|| {
+                format!("Failed to publish {staging_file_url} at {final_file_url}")
+            })?;
 
-                #[cfg(test)]
-                finalize_durable_move_checkpoint().await;
-                debug!("✅ Moved: {}", entry.name);
+            #[cfg(test)]
+            finalize_durable_move_checkpoint().await;
+            // A known successful PAX publication stays successful if staging
+            // cleanup fails. Returning an error here would replay its WAL.
+            if staged_pax.is_some()
+                && let Err(error) = self.filesystem.delete(&staging_file_url).await
+            {
+                warn!(%staging_file_url, %error, "Failed to clean up published PAX staging object");
             }
+            debug!("✅ Moved: {}", name);
         }
 
         // Clean up staging directory. Best-effort (TD-FLUSH-6): every staged
@@ -659,9 +737,7 @@ impl UnifiedTransactionCoordinator {
         // commit is already durable. On object stores the staging "directory"
         // is a *prefix* with no blob of its own, so once the move loop drains
         // it the delete returns NotFound (404); that is the expected end state,
-        // not a failure. Never fail the commit on cleanup — orphaned staging
-        // objects are reaped by the staging config's `auto_cleanup` /
-        // `max_orphaned_age_hours` sweep.
+        // not a failure. Object-store orphans can remain if cleanup fails.
         if metadata.operation_type != TransactionStageType::Custom("preserve_staging".to_string()) {
             if let Err(e) = self.filesystem.delete(&metadata.staging_url).await {
                 warn!(
@@ -1550,71 +1626,6 @@ mod tests {
                 .get_operation_status(&metadata.operation_id)
                 .await
                 .is_none()
-        );
-    }
-
-    /// TD-METERDIR-1: a flush that publishes straight to its final key tracks
-    /// the operation as zero-copy, so an abort removes only coordinator
-    /// metadata. A segment that is already published must survive it. The
-    /// control shows the staged operation's abort still deletes its staging
-    /// area, which is what keeps that path distinct.
-    #[tokio::test]
-    async fn aborting_a_zero_copy_operation_keeps_the_published_object() {
-        let (coordinator, temp_dir) = create_test_coordinator().await;
-        let base = format!("file://{}", temp_dir.path().to_string_lossy());
-        let config = StagingConfig {
-            base_url: base.clone(),
-            operation_type: TransactionStageType::Flush,
-            skip_uuid_subdir: true,
-            ..Default::default()
-        };
-
-        let published_op = coordinator
-            .begin_zero_copy_managed_operation(&config)
-            .await
-            .unwrap();
-        assert!(published_op.zero_copy_managed);
-        let published = std::path::Path::new(published_op.final_url.trim_start_matches("file://"))
-            .join("L0_20251009T085320_02c4c503.pax");
-        std::fs::write(&published, b"segment").unwrap();
-
-        coordinator
-            .abort_atomic_operation(
-                &published_op.operation_id,
-                "upload failed after publication",
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            published.is_file(),
-            "a zero-copy abort must not delete a published segment"
-        );
-        assert_eq!(std::fs::read(&published).unwrap(), b"segment");
-        assert!(
-            coordinator
-                .get_operation_status(&published_op.operation_id)
-                .await
-                .is_none(),
-            "the abort still removes the coordinator metadata"
-        );
-
-        // Control: a staged operation's abort deletes its staging area.
-        let staged_op = coordinator.begin_atomic_operation(&config).await.unwrap();
-        coordinator
-            .write_to_staging(&staged_op.operation_id, "L0.pax", b"staged")
-            .await
-            .unwrap();
-        let staged_file = std::path::Path::new(staged_op.staging_url.trim_start_matches("file://"))
-            .join("L0.pax");
-        assert!(staged_file.is_file());
-        coordinator
-            .abort_atomic_operation(&staged_op.operation_id, "test abort")
-            .await
-            .unwrap();
-        assert!(
-            !staged_file.exists(),
-            "a staged abort deletes the staging area"
         );
     }
 

@@ -44,10 +44,18 @@ pub async fn discover_pax_segments(
     crate::storage::engines::sst::centroid_directory_reader::note_listing(base_path, &entries);
     let mut splits = Vec::new();
     for entry in entries {
-        if !entry.name.ends_with(".pax") {
+        if !entry.name.ends_with(".pax")
+            || !crate::storage::common::compaction_orchestrator::StagingDetector
+                .is_published_entry(base_path, &entry)
+        {
             continue;
         }
-        let file_path = format!("{base_path}/{}", entry.name);
+
+        let file_path = format!(
+            "{}/{}",
+            base_path.strip_suffix('/').unwrap_or(base_path),
+            entry.name
+        );
         let size = entry.metadata.size;
         // One split per segment; PaxSplitReader ignores offset/length and reads
         // the whole file via PaxSegmentScanner. record_count unknown without the
@@ -64,7 +72,7 @@ pub async fn discover_pax_segments(
         splits.push(
             FileSplit::new_block(file_path, 0, 0, size, 0)
                 .with_object_size(size)
-                .with_etag(entry.metadata.etag.clone()),
+                .with_etag(entry.metadata.etag),
         );
     }
     Ok(splits)

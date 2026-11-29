@@ -121,10 +121,16 @@ pub(crate) async fn publish_centroid_directory_bounded(
 }
 
 /// Directory objects in a listing, newest generation first.
-pub(crate) fn directory_objects_newest_first(entries: &[DirEntry]) -> Vec<(u64, &DirEntry)> {
+pub(crate) fn directory_objects_newest_first<'a>(
+    dir_url: &str,
+    entries: &'a [DirEntry],
+) -> Vec<(u64, &'a DirEntry)> {
     let mut objects: Vec<(u64, &DirEntry)> = entries
         .iter()
-        .filter(|e| !e.metadata.is_directory)
+        .filter(|entry| {
+            crate::storage::common::compaction_orchestrator::StagingDetector
+                .is_published_entry(dir_url, entry)
+        })
         .filter_map(|e| parse_object_name(&e.name).map(|generation| (generation, e)))
         .collect();
     objects.sort_by_key(|o| std::cmp::Reverse(o.0));
@@ -472,7 +478,7 @@ pub(crate) async fn load_newest_directory(
     dir_url: &str,
 ) -> Option<PaxCentroidDirectory> {
     let entries = fs.list(dir_url.trim_end_matches('/')).await.ok()?;
-    load_newest_valid(fs, &directory_objects_newest_first(&entries)).await
+    load_newest_valid(fs, &directory_objects_newest_first(dir_url, &entries)).await
 }
 
 /// Upper bound on keyless entries one publish retries for a key (#2581
@@ -620,9 +626,10 @@ pub async fn publish_centroid_directory(
         let mut live = Vec::new();
         let mut urls: HashMap<String, (String, Option<String>)> = HashMap::new();
         for entry in &entries {
-            if entry.metadata.is_directory
-                || !entry.name.ends_with(".pax")
+            if !entry.name.ends_with(".pax")
                 || pending.contains(&entry.url)
+                || !crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(dir_url, entry)
             {
                 continue;
             }
@@ -642,7 +649,7 @@ pub async fn publish_centroid_directory(
             .iter()
             .map(|s| (s.name.as_str(), s.size_bytes))
             .collect();
-        let objects = directory_objects_newest_first(&entries);
+        let objects = directory_objects_newest_first(dir_url, &entries);
         let newest_generation = objects.first().map(|(g, _)| *g);
         let base = load_newest_valid(fs, &objects).await;
         let decode_keys = directory_decode_keys_write_enabled();
@@ -986,7 +993,7 @@ pub(crate) mod tests {
     async fn newest(fs: &dyn FileSystem, dir: &str) -> Vec<(u64, PaxCentroidDirectory)> {
         let entries = fs.list(dir).await.unwrap();
         let mut out = Vec::new();
-        for (generation, entry) in directory_objects_newest_first(&entries) {
+        for (generation, entry) in directory_objects_newest_first(dir, &entries) {
             let bytes = fs.read(&entry.url).await.unwrap();
             if let Ok(dir) = PaxCentroidDirectory::parse(&bytes) {
                 out.push((generation, dir));
