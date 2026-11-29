@@ -72,10 +72,14 @@ impl Case {
 fn write_config(path: &Path, ports: [u16; 4], case: &Case) {
     let [rest, grpc, flight, pg] = ports;
     let data_dir = case.data_dir.display();
-    let object_store_location = case
-        .object_store_data
-        .then(|| format!("\n[[storage.storage_locations]]\nurl = \"{UNUSED_OBJECT_STORE}\"\nweight = 1\ntags = [\"object-store\"]\n"))
-        .unwrap_or_default();
+    let object_store_location = if case.object_store_data {
+        format!(
+            "\n[[storage.storage_locations]]\nurl = \"{UNUSED_OBJECT_STORE}\"\nweight = 1\ntags = \
+             [\"object-store\"]\n"
+        )
+    } else {
+        String::new()
+    };
     let durability_mode = case
         .durability_mode
         .map(|mode| format!("durability_mode = \"{mode}\"\n"))

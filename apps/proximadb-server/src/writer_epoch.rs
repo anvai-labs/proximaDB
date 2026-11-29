@@ -1452,16 +1452,19 @@ mod tests {
 
     // ---- where the decision sits in the boot sequence -----------------------
 
+    /// An environment lookup a test injects.
+    type InjectedEnv<'a> = &'a dyn Fn(&str) -> Option<String>;
+
     /// The injected environment, and device ids that make every root look
     /// like a volume (`own_filesystem`) or the real ones.
     struct InjectedProbe<'a> {
-        env: &'a dyn Fn(&str) -> Option<String>,
+        env: InjectedEnv<'a>,
         own_filesystem: bool,
         next_device: std::cell::Cell<u64>,
     }
 
     impl<'a> InjectedProbe<'a> {
-        fn new(env: &'a dyn Fn(&str) -> Option<String>, own_filesystem: bool) -> Self {
+        fn new(env: InjectedEnv<'a>, own_filesystem: bool) -> Self {
             Self {
                 env,
                 own_filesystem,
@@ -1645,7 +1648,7 @@ mod tests {
         let elsewhere = unmounted._dir.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere)?;
         config.storage.wal_config.wal_local_dir = Some(format!("file://{}", elsewhere.display()));
-        let envs: [&dyn Fn(&str) -> Option<String>; 2] = [&no_env, &override_env];
+        let envs: [InjectedEnv<'static>; 2] = [&no_env, &override_env];
         for env in envs {
             let err = acquire_with(&config, &InjectedProbe::new(env, true))
                 .await
