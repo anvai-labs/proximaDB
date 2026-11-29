@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use once_cell::sync::OnceCell;
-use proximadb_kernel::uuid::Uuid;
+use proximadb_kernel::uuid::{Uuid, hex_lower};
 use proximadb_storage_ports::StorageEventLogPort;
 use regex::Regex;
 use std::collections::HashMap;
@@ -657,12 +657,20 @@ impl FilenameCodec {
     }
 
     /// Generate optimized filename
-    /// Format: L{level}_{timestamp}_{uuid}.{extension}
-    /// Example: L0_20250814T143052_a7f3c2d1.sst
+    ///
+    /// Format: `L{level}_{timestamp}_{16 lowercase hex}.{extension}`
+    /// Example: `L0_20250814T143052_a7f3c2d19b4e6d8f.sst`
+    ///
+    /// The suffix is the first 16 hex digits of a UUIDv4 (its first 8 bytes).
+    /// The 13th digit is the fixed version nibble `4`, so a name carries 60
+    /// random bits, not 64. The timestamp has one-second resolution, so two
+    /// outputs of one level in the same second collide on a full name with
+    /// probability 2^-60. On the 8-digit suffix this replaces, which stays
+    /// valid for names already on disk, it was 2^-32.
     pub fn generate(&self, level: u32, extension: &str) -> String {
         let timestamp = Utc::now().format("%Y%m%dT%H%M%S");
-        let uuid = Uuid::new_v4().to_string()[..8].to_string();
-        format!("L{}_{}_{}.{}", level, timestamp, uuid, extension)
+        let suffix = hex_lower(&Uuid::new_v4().as_bytes()[..8]);
+        format!("L{}_{}_{}.{}", level, timestamp, suffix, extension)
     }
 
     /// Parse level from filename with caching
@@ -702,9 +710,13 @@ impl FilenameCodec {
     }
 
     /// Check if filename follows convention
+    ///
+    /// Admits both suffix widths: 8 hex digits (written before the suffix was
+    /// widened to 16, still on disk) and 16 (written since), and nothing
+    /// shorter or longer.
     pub fn is_tiered_filename(&self, filename: &str, extension: &str) -> bool {
         #[allow(clippy::panic)] // Compile-time invariant: regex pattern must be valid
-        let compile_full_regex = || match Regex::new(r"^L\d+_\d{8}T\d{6}_[a-f0-9]{8}\.\w+$") {
+        let compile_full_regex = || match Regex::new(r"^L\d+_\d{8}T\d{6}_[a-f0-9]{8,16}\.\w+$") {
             Ok(regex) => regex,
             Err(err) => panic!("Invalid full filename regex: {err}"),
         };
@@ -1384,6 +1396,62 @@ mod tests {
         let invalid = "invalid_filename.sstable";
         assert_eq!(codec.parse_level(invalid), 0);
         assert!(!codec.is_tiered_filename(invalid, "sst"));
+    }
+
+    /// The generated suffix is 16 lowercase hex digits, and all but the
+    /// version nibble are random: 60 bits, as `generate` documents.
+    #[test]
+    fn test_filename_codec_suffix_is_16_lowercase_hex() {
+        let codec = FilenameCodec::new();
+        for _ in 0..64 {
+            let name = codec.generate(0, "pax");
+            let (_, suffix) = name["L0_".len()..]
+                .split_once('_')
+                .expect("a generated name carries a suffix");
+            let suffix = suffix
+                .strip_suffix(".pax")
+                .expect("a generated name carries its extension");
+            assert_eq!(suffix.len(), 16, "{name}");
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{name}"
+            );
+            // UUIDv4's fixed version nibble: the one digit that is not random.
+            assert_eq!(&suffix[12..13], "4", "{name}");
+            assert!(codec.is_tiered_filename(&name, "pax"), "{name}");
+        }
+    }
+
+    /// Discovery admits the 8-digit suffix already on disk and the 16-digit
+    /// one written since, and nothing outside that range.
+    #[test]
+    fn test_tiered_filename_admits_both_suffix_widths() {
+        let codec = FilenameCodec::new();
+        let hex = "0123456789abcdef";
+        for width in 8..=16 {
+            let name = format!("L1_20250814T143052_{}.sst", &hex[..width]);
+            assert!(
+                codec.is_tiered_filename(&name, "sst"),
+                "a {width}-digit suffix is a tiered name: {name}"
+            );
+        }
+        for width in [0usize, 1, 7, 17, 32] {
+            let padded = format!("{hex}{hex}");
+            let name = format!("L1_20250814T143052_{}.sst", &padded[..width]);
+            assert!(
+                !codec.is_tiered_filename(&name, "sst"),
+                "a {width}-digit suffix is not a tiered name: {name}"
+            );
+        }
+        // The two widths the engines write.
+        assert!(codec.is_tiered_filename("L0_20250814T143052_02c4c503.pax", "pax"));
+        assert!(codec.is_tiered_filename("L0_20250814T143052_02c4c503d66cf2d6.pax", "pax"));
+        // Only lowercase hex.
+        assert!(!codec.is_tiered_filename("L0_20250814T143052_02C4C503D66CF2D6.pax", "pax"));
+        // A recovery segment is not a tiered name at either width.
+        assert!(!codec.is_tiered_filename("L0_recovery_legacy-abc.pax", "pax"));
     }
 
     #[test]
