@@ -919,11 +919,11 @@ points the write buffer at the object store. Fix step 13.
   and reconcile against the counter.
 +
 *Answer, 2026-11-28, qualified 2026-11-29: the bill is computed from the bucket.* Once a day
-the server lists the configured roots. Reconcile ownership and storage classes before using
-the scan as the billing input, as described in step 12. Until then the daily scan
-estimates the provider charge: an object's class sets its price, some S3 classes bill each
-object at a minimum of
-128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
+the server lists the configured roots, which step 12 defines. Reconcile ownership and storage
+classes before using the scan as the billing input, as described in step 12. Until then the
+daily scan estimates the provider charge: an object's class sets its price, some S3 classes
+bill each object at a minimum of 128 KB, and a day's churn falls between two listings. The
+catalog counter stays as the live
 gauge and the quota check, and is compared with the listing daily. How the quota check also uses
 the listing is in step 15. Two limits were found while preparing it, and both belong to the
 work: a listing returns each object's size but not its storage class, through the APIs in use
@@ -1077,19 +1077,27 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28, qualified
   2026-11-29. Once a day, list the configured roots and reconcile every object's size to
-  exactly one tenant or to the operator. Deduplicate physical keys across overlapping roots.
+  exactly one tenant or to the operator. The configured roots are every location the server
+  is set to write to an object store: each entry of `storage_locations`, the `metadata_url`
+  and the WAL and write-buffer directories (`CoreStorageConfig` and `WriteBufferUserConfig` in
+  `src/core/config.rs`), the warehouse root (`PROXIMADB_WAREHOUSE_ROOT_URL`), and the queue
+  root, the trace sink and the relational spill when their variables point at an object store
+  (`PROXIMADB_QUEUE_ROOT`, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
+  `PROXIMADB_RELATIONAL_SPILL_URL`). Deduplicate physical keys across overlapping roots.
   Qualify coverage against an independent inventory before using the totals for billing. An
   incomplete scan or unresolved ownership prevents billing from that scan. An independent
-  inventory is a count of the objects and bytes in a location that does not come from the
-  server's own listing, such as the provider's inventory report or its storage metrics for
-  the location. The comparison is of totals. Which provider offers which is part of the first
-  task below. Until one is configured, no storage bill is produced from the listing. One S3
-  listing request returns up to 1,000 objects with their sizes.
+  inventory is a count of the objects and bytes of a bucket or container that does not come
+  from the server's own listing, such as the provider's inventory report or its storage
+  metrics. The comparison is of totals: the scan's sum over every configured root in that
+  bucket or container against the inventory's own. Which provider offers which is part of the
+  first task below. Until one is configured, no storage bill is produced from the listing.
+  One S3 listing request returns up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
   Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
      far: collection WAL and data use tenant-scoped roots, by default
-     `{base}/tenants/{tenant}/{collection}/`, and with `PROXIMADB_TYPED_PATHS` set,
+     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set and an
+     account known when the collection is created,
      `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The
      catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
      `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
@@ -1105,9 +1113,13 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   ** A listing does not return an object's storage class through the APIs in use.
      `object_store` 0.14.2 parses key, size, modification time and ETag from an S3 listing and
      drops the class. The repository's S3, Azure and GCS backends leave `storage_class` empty
-     on listed entries. Until a trustworthy class split is available, use aggregate bytes
-     for reconciliation and the storage quota. Require independently verified class totals
-     before pricing mixed-class storage.
+     on listed entries. Until the class of each object can be verified, use aggregate bytes for
+     reconciliation and the storage cap. A class total is verified when the independent
+     inventory gives the class of each object, so the tenant's objects can be summed by class
+     from a source other than the server's scan. An inventory or a metric that reports bytes by
+     class only for a whole bucket or account verifies the sum over every tenant, and not one
+     tenant. A tenant with objects in more than one class is priced by class only when the
+     first kind is available for that tenant's prefixes.
   ** Classify confirmed drop leftovers on the operator's line until step 11 removes them.
      An object is a confirmed drop leftover when its root is a collection root, legacy or
      typed, and no live collection claims that root. A legacy root is claimed by the row the
@@ -1116,9 +1128,12 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      roots are built from their catalog rows and the object's root is matched against them. A
      failed catalog read, or a scan that did not cover the root, leaves the object unattributed
      instead. Keep live legacy and shared-prefix objects attributed to their verified owner.
+     A shared-prefix object is one whose key lies under a prefix that belongs to no single
+     collection, such as graph cold storage. An object's verified owner is the tenant the
+     catalog records for the collection that claims its root, or the operator when none does.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
-     differ by more than a stated share.
-  ** How a storage quota uses the counter and the listing is set in step 15.
+     differ by more than 5% of the larger. The 5% is a default the operator can set.
+  ** How a storage cap uses the counter and the listing is set in step 15.
 . **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
   Answer of 2026-11-28, qualified 2026-11-29. The EC2, EKS and ECS-on-EC2 presets set
   `durability_mode = "local_volume"`,
@@ -1128,7 +1143,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   `apps/proximadb-server/src/writer_epoch.rs`. It runs only when a durable volume is configured,
   through `[oltp.durable_volume]` or `PROXIMADB_OLTP_DURABLE_VOLUME`, and nothing ties it to the
   WAL mode. The current path check can also accept a directory where the intended volume
-  was never mounted. Validate the mounted volume itself before minting a writer identity.
+  was never mounted. Validate the mounted volume itself before a volume identity is bound to
+  it (`bind_volume_identity`) and the writer epoch is won.
   A server can therefore run with its data on an object store, its WAL on a local
   disk and no durable volume configured. The WAL then sits at `wal_local_dir`, or at
   `{data_dir}/wal` when that is unset, unchecked. A wrong preset would put it on a container's
@@ -1159,14 +1175,15 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
 . **Enforce the free-tier budget.** Answer of 2026-11-28, qualified 2026-11-29. A tenant with
   no tier stamp is `tier1`. Applying the free budget to `tier1` is the author's assumption: the
   owner set a free budget and not which tier is free. This step gives `tier1` a budget of 5 GB
-  at rest, 1M read
-  requests and 50k write and list requests a month, and 1 query a second. The caps are hard
-  limits only once enforcement is verified. Keep the limits in the tier config
+  at rest, 1M read requests and 50k write and list requests a month, and 1 query a second. The
+  caps are hard limits only once enforcement is verified. Keep the limits in the tier config
   (`config/tier-config.json`). That file's header keeps prices and billing primitives for the
   operator's overlay, so the compiled file carries limits and no price. The budget guard
   (`src/catalog/budget_guard.rs`) already returns an error that names the cap and suggests an
   upgrade, but nothing calls it in production today. This step wires it at admission and adds
-  the three caps. The request caps need the per-request meter (step 5). For the storage cap, a
+  the three monthly caps, on storage, reads, and writes and listings. The query rate is a fourth
+  limit. The request caps need the per-request meter (step 5). For the storage cap, 5 GB for
+  `tier1` and whatever the operator sets for other tiers, a
   tenant is refused when either the counter or the latest listing is over it. The owner
   confirmed this admission rule on 2026-11-29. Both inputs can lag writes. Enforcing a hard
   cap also requires accounting for remaining budget across concurrent requests and fan-out,
@@ -1286,13 +1303,13 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   line as left behind. It is never added to a tenant's bill.
 * The daily listing (step 12) classifies every physical object once and reconciles the sum
   of tenant and operator bytes to an independent inventory, as step 12 defines it, over all
-  configured roots. Test
-  overlapping roots, shared graph prefixes, live legacy objects, confirmed drop leftovers,
+  configured roots. Test overlapping roots, shared graph prefixes, live legacy objects,
+  confirmed drop leftovers,
   and objects owned by the operator. A partial LIST or unavailable ownership record must
   prevent billing from the affected scan.
-* The class split (step 12) reconciles each storage class independently and verifies that
-  the class totals sum to each tenant's scan total. Until then, aggregate totals feed
-  reconciliation and quotas.
+* The class split (step 12) is verified as step 12 defines a verified class total, and the
+  class totals sum to each tenant's scan total. Until then, aggregate totals feed
+  reconciliation and the storage caps.
 * WAL mode (step 13): with data on an object store and the WAL mode explicitly set to
   `local_volume`, the server refuses to start when no durable volume is configured, and says so.
   With the volume configured and the WAL root outside it, it refuses to start and names the
