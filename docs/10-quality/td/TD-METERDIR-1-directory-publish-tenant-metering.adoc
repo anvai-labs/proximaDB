@@ -919,9 +919,8 @@ points the write buffer at the object store. Fix step 13.
   and reconcile against the counter.
 +
 *Answer, 2026-11-28: the bill is computed from the bucket.* Once a day the server lists the
-prefixes that hold each tenant's objects. The total is the tenant's billed bytes at rest. The
-provider charges for what is in the bucket, so that figure tracks the bill. It is not the bill
-to the cent: an object's class sets its price, some S3 classes bill each object at a minimum of
+configured roots. Reconcile ownership and storage classes before using the scan as the
+billing input, as described in step 12. The daily inventory estimates the provider charge: an object's class sets its price, some S3 classes bill each object at a minimum of
 128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
 gauge and the quota check, and is compared with the listing daily. How the quota check also uses
 the listing is in step 15. Two limits were found while preparing it, and both belong to the work: a listing
@@ -947,7 +946,8 @@ collections keep the backfill. Fix step 14.
 *Answer, 2026-11-28: 5 GB at rest, 1M read requests and 50k write and list requests a month,
 and 1 query a second.* At S3 list prices for US East that is about $0.77 a month if fully
 used: $0.12 for the storage, $0.40 for the reads and $0.25 for the writes and listings. The
-caps go into the tier config as hard limits and are checked at admission. Fix step 15.
+caps go into the tier config. Admission checks apply those caps, and step 15 separates
+those checks from the additional validation needed for hard limits.
 . *Unattributed cost.* Confirm that recording it to a visible operator account is preferred
   over failing the request.
 +
@@ -1067,18 +1067,24 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   dropped collection's own objects are gone. Preserve the roots for retry if listing or
   deletion fails. The current code reports success and removes their catalog record
   even when storage cleanup reports an error. Keep that record until cleanup succeeds
-  or durably hand the roots off to an idempotent cleanup job. Step 12 bills before this lands.
-  It reports the dropped collections' objects on the operator's line, so the operator pays for
-  the leak and sees it. This change gets its own adversarial review.
+  or durably hand the roots off to an idempotent cleanup job. Before step 11 lands,
+  step 12 attributes confirmed drop leftovers to the operator. A failed catalog read
+  or an incomplete inventory does not establish that a collection was dropped.
+  This change gets its own adversarial review.
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28. Once a day, list the
-  prefixes that hold each tenant's objects and sum their sizes. The total is the tenant's
-  billed bytes at rest. One S3 listing request returns up to 1,000 objects with their sizes.
+  configured roots and reconcile every object's size to exactly one tenant or to the
+  operator. Deduplicate physical keys across overlapping roots. Qualify coverage against
+  an independent inventory before using the totals for billing. An incomplete scan or
+  unresolved ownership prevents billing from that scan. One S3 listing request returns
+  up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
   Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
-     far: a collection's WAL and data sit under `{base}/tenants/{tenant}/{collection}/`; the
-     catalog shards and the metering snapshots under `data/{tenant}/`, or
+     far: collection WAL and data use tenant-scoped roots. Verify both the legacy
+     `{base}/tenants/{tenant}/{collection}/` shape and the typed data roots with
+     `accounts/{account}/{namespace}/{collection}` beneath the tenant base. The
+     catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
      `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
      under `{warehouse root}/data/{tenant}/`; the record store under `data/{tenant}/`, or
      `data/default_tenant/` when no tenant was resolved; graph cold storage under
@@ -1092,10 +1098,11 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   ** A listing does not return an object's storage class through the APIs in use.
      `object_store` 0.14.2 parses key, size, modification time and ETag from an S3 listing and
      drops the class. The repository's S3, Azure and GCS backends leave `storage_class` empty
-     on listed entries. A HEAD per object is too expensive at scale. Until the class is parsed,
-     the bill carries each tenant's total and no split by class.
-  ** Objects under a collection the catalog no longer holds are reported as left behind by a
-     drop, on the operator's line, until step 11 removes them.
+     on listed entries. Until a trustworthy class split is available, use aggregate bytes
+     for reconciliation and the storage quota. Require independently verified class totals
+     before pricing mixed-class storage.
+  ** Classify confirmed drop leftovers on the operator's line until step 11 removes them.
+     Keep live legacy and shared-prefix objects attributed to their verified owner.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than a stated share.
   ** How a storage quota uses the counter and the listing is set in step 15.
@@ -1106,17 +1113,26 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   off the configured volume: `check_durable_roots_on_volume`, in
   `apps/proximadb-server/src/writer_epoch.rs`. It runs only when a durable volume is configured,
   through `[oltp.durable_volume]` or `PROXIMADB_OLTP_DURABLE_VOLUME`, and nothing ties it to the
-  WAL mode. A server can therefore run with its data on an object store, its WAL on a local
+  WAL mode. The current path check can also accept a directory where the intended volume
+  was never mounted. Validate the mounted volume itself before minting a writer identity.
+  A server can therefore run with its data on an object store, its WAL on a local
   disk and no durable volume configured. The WAL then sits at `wal_local_dir`, or at
   `{data_dir}/wal` when that is unset, unchecked. A wrong preset would put it on a container's
   ephemeral disk and lose it when the task stops. Extend that check rather than add a second
-  one. When the data is on an object store and the resolved WAL mode is `local_volume`, however
-  the mode was resolved, the server refuses to start unless the durable volume is configured
-  and the WAL root resolves under it, unless the operator overrides by name. A deployment that
-  keeps everything on local storage, such as a developer machine or the test suite, resolves to
+  one. With object-store data and explicit `local_volume` mode, refuse startup unless
+  the configured volume is mounted and the WAL root resolves under it, subject to the
+  named operator override. The override allows boot with a warning about the failed
+  mount check in explicit `local_volume` mode. A deployment that keeps everything on local storage, such as a developer machine or the test suite, resolves to
   `local_volume` as well and is not refused: there the WAL and the data share one disk, so the
   guard for the WAL alone does not apply. That scope is the author's choice. The owner chose EBS
   for the WAL and accepted the guard as recommended. Neither decision set the trigger.
+  Resolve effective placement once and use it in both the boot check and the writer,
+  including the default `{data_dir}/wal` root. For an object-storage deployment, an explicit
+  local WAL root in a serverless preset conflicts with that preset and must fail startup
+  with a migration message. Apply the required check when an operator opts into a mode
+  explicitly, including through the deployment preset. Report the same preflight failures
+  for legacy inferred configs while preserving the boot behavior in ADR-098 D3 and
+  TD-SPINE-5. Cover the migration and the named operator override.
 . **Refuse a collection created without a tenant on a multi-tenant server.** Answer of
   2026-11-28. First enumerate every path that creates a collection or a table and record which
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
@@ -1126,16 +1142,17 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   `tier1`. Applying the free budget to `tier1` is the author's assumption: the owner set a free
   budget and not which tier is free. This step gives `tier1` a budget of 5 GB at rest, 1M read
   requests and 50k write and list requests a month, and 1 query a second. The caps are hard
-  limits in the tier config
+  limits only once enforcement is verified. Keep the limits in the tier config
   (`config/tier-config.json`). That file's header keeps prices and billing primitives for the
   operator's overlay, so the compiled file carries limits and no price. The budget guard
   (`src/catalog/budget_guard.rs`) already returns an error that names the cap and suggests an
   upgrade, but nothing calls it in production today. This step wires it at admission and adds
   the three caps. The request caps need the per-request meter (step 5). For the storage cap, a
-  tenant is refused when either the counter or the latest listing is over it. That is the
-  conservative reading: the operator never carries usage above the cap. Its cost is a possible
-  refusal while real usage is under the cap, when the counter is high. The owner confirmed
-  this rule on 2026-11-29. Recalibrate the numbers from the first month of metered data.
+  tenant is refused when either the counter or the latest listing is over it. The owner
+  confirmed this admission rule on 2026-11-29. Both inputs can lag writes. Enforcing a hard
+  cap also requires accounting for remaining budget across concurrent requests and fan-out,
+  including outstanding work. Until that enforcement is verified, describe the checks as
+  admission limits with possible overshoot. Recalibrate from the first month of metered data.
 . **Let a storage class change after creation, for new writes only.** Answer of 2026-11-28. A
   collection's class can be changed after creation, and cleared back to the account default.
   A clear is a change on the same terms. The change applies to objects written from
@@ -1247,25 +1264,33 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   Reissuing a drop after successful cleanup can return `COLLECTION_NOT_FOUND`.
 * Until the drop leak is fixed, a dropped collection's storage is reported on the operator's
   line as left behind. It is never added to a tenant's bill.
-* The daily listing (step 12): a tenant with objects under two of its prefixes has a total
-  equal to the sum of those objects' sizes. A second tenant's objects are not in it. An object
-  written with no tenant, under the raw base, appears on the operator's line and in no tenant's.
-* The class split (step 12): once the listing carries the storage class, a tenant whose
-  objects sit in two classes has its total split between them. Until then the bill carries the
-  total only.
-* WAL mode (step 13): with data on an object store and the WAL mode resolved to
+* The daily listing (step 12) classifies every physical object once and reconciles the sum
+  of tenant and operator bytes to an independent inventory over all configured roots. Test
+  overlapping roots, shared graph prefixes, live legacy objects, confirmed drop leftovers,
+  and objects owned by the operator. A partial LIST or unavailable ownership record must
+  prevent billing from the affected scan.
+* The class split (step 12) reconciles each storage class independently and verifies that
+  the class totals sum to each tenant's inventory. Until then, aggregate totals feed
+  reconciliation and quotas.
+* WAL mode (step 13): with data on an object store and the WAL mode explicitly set to
   `local_volume`, the server refuses to start when no durable volume is configured, and says so.
   With the volume configured and the WAL root outside it, it refuses to start and names the
-  root. With the WAL root on the volume it starts. With everything on local storage and no
-  volume configured, it starts as it does today. Every preset declares a mode.
+  root. With the WAL root on the volume it starts. A serverless preset with an object-store
+  WAL starts, and the same preset with a conflicting local WAL root fails. An existing
+  directory with no mounted volume fails before the writer records its identity. Cover
+  default and explicit roots, legacy preflight warnings without a boot refusal,
+  migration to the explicit preset, and local-only startup. Show that the named
+  override allows explicit `local_volume` startup with a mount warning.
+  Verify the writer uses the placement that the boot check validated.
 * Ownerless create (step 14): on a multi-tenant server every creation path fails without a
   tenant, and the test enumerates the paths. A single-tenant server still creates. A system
   collection records the operator as owner.
 * Free-tier budget (step 15): a `tier1` tenant just under every cap is served. One over each
   cap in turn is refused at admission with the upgrade error. For the storage cap, a tenant
   over it on the counter and under it on the listing is refused, and so is one over it on the
-  listing and under it on the counter. The budget guard has a production caller at admission;
-  today it has none.
+  listing and under it on the counter. Verify the guard runs at production admission. To
+  qualify hard caps, test concurrent requests, fan-out, and writes against the remaining
+  budget while the live counter or daily listing is stale.
 * Storage-class change (step 16): after a change, a compaction output written before it
   keeps its old class and one written after carries the new one. After a clear, a compaction
   output written afterwards carries the account default. A flushed segment keeps the account
