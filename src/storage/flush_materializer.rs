@@ -203,10 +203,10 @@ pub struct CollectionFlushOutcome {
     pub bytes: u64,
 }
 
-/// Test seam, the same shape as the compaction path's publication checkpoint.
-/// A test can fail the WAL claim completion once. That is the one fallible
-/// step after a segment is published, and no write-buffer operation fails it
-/// without also removing the batches.
+// Test seam, the same shape as the compaction path's publication checkpoint.
+// A test can fail the WAL claim completion once. That is the one fallible
+// step after a segment is published, and no write-buffer operation fails it
+// without also removing the batches.
 #[cfg(test)]
 tokio::task_local! {
     static FAIL_CLAIM_COMPLETION_ONCE: std::sync::atomic::AtomicBool;
