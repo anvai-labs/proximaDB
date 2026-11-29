@@ -1040,7 +1040,35 @@ impl RecoveryManager {
             trigger_compaction: false,
             ..Default::default()
         };
-        engine.do_flush(&params).await
+        let result = engine.do_flush(&params).await?;
+        Self::record_recovered_bytes(collection_id, &result);
+        Ok(result)
+    }
+
+    /// Report a recovery flush's published bytes to the collection's at-rest
+    /// counter. Recovery materializes straight through `do_flush`, outside the
+    /// WAL flush funnel that reports every other flush, so nothing else would.
+    /// A replay whose deterministic segment already exists changed nothing on
+    /// storage (`already_materialized`), so it reports nothing.
+    fn record_recovered_bytes(collection_id: &str, result: &crate::storage::traits::FlushResult) {
+        if !result.success
+            || result
+                .engine_metrics
+                .get("already_materialized")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            return;
+        }
+        let (Ok(collection_object_id), Some(bytes)) =
+            (collection_id.parse::<u64>(), result.bytes_written)
+        else {
+            return;
+        };
+        crate::storage::at_rest::record_collection_bytes(
+            collection_object_id,
+            i64::try_from(bytes).unwrap_or(i64::MAX),
+        );
     }
 
     /// Flush recovered vectors to storage engine
@@ -1106,6 +1134,7 @@ impl RecoveryManager {
 
         // Execute flush using the storage engine's do_flush method
         let result = engine.do_flush(&flush_params).await?;
+        Self::record_recovered_bytes(&file_info.collection_id, &result);
 
         Ok(result)
     }
@@ -1365,6 +1394,42 @@ mod tests {
     use crate::storage::persistence::write_ahead_log::{BatchId, SerializationFormat};
     use proximadb_records::{EmbeddingCell, ProximaRecord};
     use tempfile::TempDir;
+
+    /// Bytes at rest: a recovery flush publishes outside the WAL flush funnel,
+    /// so it reports its own bytes. A replay whose deterministic segment already
+    /// exists changed nothing on storage, a failed flush published nothing, and
+    /// an id that is not a catalog object id has no collection to report for.
+    #[test]
+    #[serial_test::serial(at_rest_sink)]
+    fn recovery_flush_reports_its_bytes_unless_the_segment_already_existed() {
+        use crate::storage::traits::FlushResult;
+
+        let sink = crate::storage::at_rest::test_support::AtRestSinkGuard::install();
+        let flush = |success, bytes, already_materialized| FlushResult {
+            success,
+            bytes_written: bytes,
+            engine_metrics: if already_materialized {
+                std::collections::HashMap::from([(
+                    "already_materialized".to_string(),
+                    serde_json::Value::Bool(true),
+                )])
+            } else {
+                std::collections::HashMap::new()
+            },
+            ..Default::default()
+        };
+
+        RecoveryManager::record_recovered_bytes("42", &flush(true, Some(123), false));
+        RecoveryManager::record_recovered_bytes("42", &flush(true, Some(50), true));
+        RecoveryManager::record_recovered_bytes("42", &flush(false, Some(9), false));
+        RecoveryManager::record_recovered_bytes("legacy-uuid", &flush(true, Some(9), false));
+
+        assert_eq!(
+            sink.take_deltas(&[42]),
+            vec![(42, 123)],
+            "only the bytes the recovery flush newly published are reported"
+        );
+    }
 
     async fn create_test_managers() -> (
         Arc<WriteAheadLogDiskManager>,

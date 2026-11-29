@@ -2435,3 +2435,300 @@ fn follow_up_is_bounded_by_the_pinned_floor() {
     assert_eq!(cap(1, 2, 2, true), Some(1));
     assert_eq!(cap(1, 2, 2, false), None);
 }
+
+// ---- Bytes at rest: a compaction reports output − inputs ---------------------
+
+use crate::storage::at_rest::test_support::AtRestSinkGuard;
+use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+const AT_REST_DIM: usize = 32;
+const AT_REST_ROWS: usize = 512;
+/// A collection id no other test compacts, so a delta recorded by another
+/// test's compaction in a shared `cargo test --lib` process is never mistaken
+/// for one of these.
+const AT_REST_COLLECTION: u64 = 9_000_000_007;
+
+/// One record of an at-rest test segment. `version` orders MVCC: the higher
+/// version of an oid is the live one.
+fn at_rest_record(oid: &str, version: u64, row: usize) -> ProximaRecord {
+    ProximaRecord {
+        oid: oid.to_string(),
+        record_version: version,
+        tenant_id: "tenant-42".to_string(),
+        created_at_ns: 1_700_000_000_000_000_000,
+        updated_at_ns: 1_700_000_000_000_000_000 + version as i64,
+        embeddings: vec![EmbeddingCell::new_fp32(
+            "at-rest",
+            "dense_vector",
+            AT_REST_DIM as u32,
+            (0..AT_REST_DIM)
+                .map(|k| ((row * 7 + k * 13) % 97) as f32 / 97.0)
+                .collect(),
+        )],
+        ..ProximaRecord::default()
+    }
+}
+
+/// How the two inputs of an at-rest compaction relate.
+#[derive(Clone, Copy)]
+enum AtRestInputs {
+    /// The second input holds a newer version of every record in the first.
+    /// MVCC keeps one version of each, so the output is smaller than the inputs.
+    Superseded,
+    /// Disjoint records. The inputs carry the row-group Region D layout and the
+    /// compaction writes its output without it, so the output is larger.
+    DisjointWithRowGroupLayout,
+}
+
+/// Compact two PAX segments of `collection_object_id` through the compaction
+/// worker, as on the server, and return the tempdir (which keeps the segments
+/// alive) with the input and output bytes measured on disk.
+async fn at_rest_compaction(
+    collection_object_id: u64,
+    inputs: AtRestInputs,
+) -> anyhow::Result<(tempfile::TempDir, u64, u64)> {
+    use crate::storage::common::compaction_orchestrator::FilenameCodec;
+    use crate::storage::engines::sst::segment_format::write_pax_segment_full_with_layout;
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::transaction_coordinator::TransactionCoordinator;
+    use proximadb_block_format::VectorQuant;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let codec = FilenameCodec::new();
+    let url = |name: &str| format!("file://{}/{}", dir.path().display(), name);
+    let (name_a, name_b) = (codec.generate(0, "pax"), codec.generate(0, "pax"));
+    let output_name = codec.generate(1, "pax");
+
+    let (rows_a, rows_b, write_layout, compact_layout) = match inputs {
+        AtRestInputs::Superseded => (
+            (0..AT_REST_ROWS)
+                .map(|row| at_rest_record(&format!("r{row:04}"), 1, row))
+                .collect::<Vec<_>>(),
+            (0..AT_REST_ROWS)
+                .map(|row| at_rest_record(&format!("r{row:04}"), 2, row + AT_REST_ROWS))
+                .collect::<Vec<_>>(),
+            true,
+            None,
+        ),
+        AtRestInputs::DisjointWithRowGroupLayout => (
+            (0..AT_REST_ROWS)
+                .map(|row| at_rest_record(&format!("a{row:04}"), 1, row))
+                .collect::<Vec<_>>(),
+            (0..AT_REST_ROWS)
+                .map(|row| at_rest_record(&format!("b{row:04}"), 1, row + AT_REST_ROWS))
+                .collect::<Vec<_>>(),
+            true,
+            Some(false),
+        ),
+    };
+    // What a flush writes for a lossy base: the RaBitQ base column, an SQ8
+    // rerank column and the exact-f32 tier.
+    let collection_id = collection_object_id.to_string();
+    for (name, rows) in [(&name_a, &rows_a), (&name_b, &rows_b)] {
+        write_pax_segment_full_with_layout(
+            &dir.path().join(name),
+            rows,
+            &collection_id,
+            1,
+            VectorQuant::RaBitQ,
+            VectorQuant::Sq8,
+            true,
+            None,
+            write_layout,
+            &[],
+            None,
+        )?;
+    }
+    let file_bytes =
+        |name: &str| -> anyhow::Result<u64> { Ok(std::fs::metadata(dir.path().join(name))?.len()) };
+    let input_bytes = file_bytes(&name_a)? + file_bytes(&name_b)?;
+
+    let factory = Arc::new(FilesystemFactory::create_default().await?);
+    let coordinator = Arc::new(TransactionCoordinator::new(factory, None).await?);
+    let compaction = Arc::new(
+        Compaction::with_atomic_coordinator(SstConfig::default(), Some(coordinator)).await?,
+    );
+    compaction.start_workers(1).await?;
+    let task = CompactionTask {
+        collection_object_id,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files: vec![PathBuf::from(url(&name_a)), PathBuf::from(url(&name_b))],
+        input_bytes,
+        output_file: PathBuf::from(url(&output_name)),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: compact_layout,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+    };
+    assert!(compaction.schedule_compaction(task).await?);
+    assert!(
+        compaction
+            .await_compaction_quiescence(Duration::from_secs(60))
+            .await,
+        "compaction did not quiesce"
+    );
+    compaction.stop().await?;
+
+    let remaining: Vec<String> = std::fs::read_dir(dir.path())?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pax"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![output_name.clone()],
+        "the inputs are retired and the output replaces them"
+    );
+    let output_bytes = file_bytes(&output_name)?;
+    Ok((dir, input_bytes, output_bytes))
+}
+
+fn at_rest_delta(input_bytes: u64, output_bytes: u64) -> i64 {
+    i64::try_from(output_bytes).unwrap_or(i64::MAX) - i64::try_from(input_bytes).unwrap_or(i64::MAX)
+}
+
+/// Bytes at rest: a compaction reports `output − inputs`, and here the output
+/// is smaller. The morsel runs through the worker, as on the server, and the
+/// delta is checked against the bytes measured on disk.
+#[tokio::test]
+#[serial(at_rest_sink)]
+async fn at_rest_compaction_reports_output_minus_inputs_when_the_output_is_smaller()
+-> anyhow::Result<()> {
+    let sink = AtRestSinkGuard::install();
+    let (_dir, input_bytes, output_bytes) =
+        at_rest_compaction(AT_REST_COLLECTION, AtRestInputs::Superseded).await?;
+    assert!(
+        output_bytes < input_bytes,
+        "this case needs a smaller output: {output_bytes} vs {input_bytes}"
+    );
+    assert_eq!(
+        sink.take_deltas(&[AT_REST_COLLECTION]),
+        vec![(AT_REST_COLLECTION, at_rest_delta(input_bytes, output_bytes))],
+        "the collection's bytes at rest changed by output − inputs"
+    );
+    assert!(at_rest_delta(input_bytes, output_bytes) < 0);
+    Ok(())
+}
+
+/// Bytes at rest: a compaction reports `output − inputs` when the output is
+/// larger than its inputs, too.
+#[tokio::test]
+#[serial(at_rest_sink)]
+async fn at_rest_compaction_reports_output_minus_inputs_when_the_output_is_larger()
+-> anyhow::Result<()> {
+    let sink = AtRestSinkGuard::install();
+    let (_dir, input_bytes, output_bytes) =
+        at_rest_compaction(AT_REST_COLLECTION, AtRestInputs::DisjointWithRowGroupLayout).await?;
+    assert!(
+        output_bytes > input_bytes,
+        "this case needs a larger output: {output_bytes} vs {input_bytes}"
+    );
+    assert_eq!(
+        sink.take_deltas(&[AT_REST_COLLECTION]),
+        vec![(AT_REST_COLLECTION, at_rest_delta(input_bytes, output_bytes))],
+        "the collection's bytes at rest changed by output − inputs"
+    );
+    Ok(())
+}
+
+/// Bytes at rest: segments written before anything counted them are compacted.
+/// The compaction reports its (negative) net, and folding it in leaves the
+/// collection's figure at zero, not below it. The unpaid debt is not carried:
+/// bytes counted from then on start from zero.
+#[tokio::test]
+#[serial(at_rest_sink)]
+async fn at_rest_compaction_of_uncounted_segments_cannot_drive_the_figure_below_zero()
+-> anyhow::Result<()> {
+    use crate::proto::proximadb_v1::CollectionConfig;
+
+    let sink = AtRestSinkGuard::install();
+    let service = crate::testing::collection_service_in_tempdir().await?;
+    assert!(
+        service
+            .create_collection(&CollectionConfig {
+                name: "atrest_preexisting".to_string(),
+                dimension: AT_REST_DIM as u32,
+                distance_metric: Some(1),
+                storage_engine: Some(2),
+                primary_index: Some("default".to_string()),
+                auto_index_selection: Some(false),
+                ..Default::default()
+            })
+            .await?
+            .success
+    );
+    let record = service
+        .collection("atrest_preexisting")
+        .await?
+        .expect("the collection is listed");
+    let collection_object_id: u64 = record.id.parse()?;
+    assert_eq!(record.stats.map(|stats| stats.data_size_bytes), Some(0));
+
+    // Reported by nothing: no flush delta preceded these segments.
+    let (_segment_dir, input_bytes, output_bytes) =
+        at_rest_compaction(collection_object_id, AtRestInputs::Superseded).await?;
+    let delta = at_rest_delta(input_bytes, output_bytes);
+    assert!(delta < 0);
+    assert_eq!(
+        sink.take_deltas(&[collection_object_id]),
+        vec![(collection_object_id, delta)]
+    );
+
+    // The metering tick folds the delta in.
+    sink.0.record(collection_object_id, delta);
+    let mut collections = service.list_collections().await?;
+    assert_eq!(
+        service
+            .apply_pending_data_size_bytes(&sink.0, &mut collections)
+            .await,
+        0,
+        "nothing can be subtracted from a figure of zero"
+    );
+    let figure = |collections: &[crate::proto::proximadb_v1::Collection]| {
+        collections
+            .iter()
+            .find(|collection| collection.id == record.id)
+            .expect("the collection is listed")
+            .stats
+            .as_ref()
+            .map(|stats| stats.data_size_bytes)
+    };
+    assert_eq!(figure(&collections), Some(0));
+    assert_eq!(
+        service
+            .collection("atrest_preexisting")
+            .await?
+            .expect("the collection is listed")
+            .stats
+            .map(|stats| stats.data_size_bytes),
+        Some(0),
+        "the catalog row holds zero, not a negative figure"
+    );
+    assert_eq!(sink.0.pending_len(), 0, "the unpaid debt is not carried");
+    assert_eq!(
+        sink.0.target(collection_object_id),
+        Some(0),
+        "the target is established at zero, not left in debt"
+    );
+
+    sink.0.record(collection_object_id, 1000);
+    let mut collections = service.list_collections().await?;
+    assert_eq!(
+        service
+            .apply_pending_data_size_bytes(&sink.0, &mut collections)
+            .await,
+        1
+    );
+    assert_eq!(
+        figure(&collections),
+        Some(1000),
+        "bytes counted from now on are not eaten by the debt"
+    );
+    Ok(())
+}

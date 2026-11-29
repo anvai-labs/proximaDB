@@ -743,6 +743,16 @@ async fn materialize_collection_with_coordinator_mode(
         );
     }
 
+    // Bytes at rest: the segment is published, so the collection's durable
+    // bytes grew by exactly what the engine wrote. Every server flush trigger
+    // (auto, inline, shutdown, operator) passes this funnel for every engine, so
+    // this is the one place a WAL-driven flush reports it. No-op with no sink
+    // registered (the embedded binding keeps its own `update_stats` call).
+    crate::storage::at_rest::record_collection_bytes(
+        plan.collection_object_id,
+        i64::try_from(bytes).unwrap_or(i64::MAX),
+    );
+
     // WAL cleanup after successful publication retires only the exact claim.
     // Batches appended while the segment encoded remain unflushed.
     if free_wal {
@@ -2991,5 +3001,241 @@ mod tests {
 
         assert_eq!(canonical.flush_calls.load(Ordering::SeqCst), 2);
         assert_eq!(discarded.flush_calls.load(Ordering::SeqCst), 0);
+    }
+
+    use crate::storage::at_rest::test_support::AtRestSinkGuard;
+
+    /// Bytes at rest: a flush through the funnel reports exactly the bytes the
+    /// engine published, keyed by the catalog collection id. The funnel calls
+    /// `engine.flush()`; `FlushCoordinator` is not on this path.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_the_bytes_a_successful_flush_published() {
+        let sink = AtRestSinkGuard::install();
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(
+            &write_buffer,
+            121,
+            vec![record("a"), record("b"), record("c")],
+        )
+        .await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(121),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("vector batch must publish")
+        .expect("one vector batch must produce a segment");
+
+        assert_eq!(
+            engine.flush_calls.load(Ordering::SeqCst),
+            1,
+            "the bytes must come from the engine's own flush result"
+        );
+        assert_eq!(outcome.bytes, 3 * 32);
+        assert_eq!(
+            sink.take_deltas(&[121]),
+            vec![(121, 96)],
+            "the collection's bytes at rest grew by what the engine wrote"
+        );
+    }
+
+    /// Bytes at rest: a flush that fails, whether the engine errors or returns
+    /// an unsuccessful result, published nothing and reports nothing.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_nothing_for_a_failed_flush() {
+        let sink = AtRestSinkGuard::install();
+
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_batch(&write_buffer, 122, "engine-error").await;
+        add_batch(&write_buffer, 123, "unsuccessful-result").await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        engine.fail_flush.store(true, Ordering::SeqCst);
+        let error = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(122),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("an engine error fails the flush");
+        assert!(error.to_string().contains("test flush failure"));
+
+        engine.fail_flush.store(false, Ordering::SeqCst);
+        engine.successful_result.store(false, Ordering::SeqCst);
+        let error = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(123),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("an unsuccessful result fails the flush");
+        assert!(
+            error
+                .to_string()
+                .contains("unsuccessful publication result")
+        );
+
+        // Both batches are still in the WAL: nothing was published.
+        for collection_object_id in [122, 123] {
+            assert_eq!(
+                write_buffer
+                    .get_unflushed_batches(&collection_object_id.to_string())
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        assert!(
+            sink.take_deltas(&[122, 123]).is_empty(),
+            "a failed flush changes no bytes at rest"
+        );
+
+        // Positive control: the same funnel and sink do report a flush that
+        // succeeds, so the empty result above is not a sink that heard nothing.
+        engine.successful_result.store(true, Ordering::SeqCst);
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(123),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("the retried flush publishes");
+        assert_eq!(sink.take_deltas(&[122, 123]), vec![(123, 32)]);
+    }
+
+    /// The embedded binding's flush path is unchanged. It registers no sink,
+    /// so a flush through the funnel reports nothing, and the `update_stats`
+    /// call the binding makes after `materialize_collection`
+    /// (`proximadb-embedded/src/lib.rs`) stays the only writer of its
+    /// collection's figure: the bytes are counted once, there.
+    ///
+    /// The figure is read from the catalog listing, not through
+    /// `collection()`: on a single-tenant server that read is served from the
+    /// hot cache, and `update_stats` bumps no corpus version, so a name-keyed
+    /// read after it returns the value cached before it until the entry
+    /// expires. That is how `update_stats` has always behaved.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_embedded_flush_path_keeps_update_stats_as_the_only_writer() -> Result<()> {
+        // No sink registered: the registry state in the embedded binding.
+        crate::storage::at_rest::clear_global_collection_bytes_sink_for_tests();
+        let service = crate::testing::collection_service_in_tempdir().await?;
+        let name = "atrest_embedded";
+        assert!(
+            service
+                .create_collection(&crate::proto::proximadb_v1::CollectionConfig {
+                    name: name.to_string(),
+                    dimension: 2,
+                    distance_metric: Some(1),
+                    storage_engine: Some(2),
+                    primary_index: Some("default".to_string()),
+                    auto_index_selection: Some(false),
+                    ..Default::default()
+                })
+                .await?
+                .success
+        );
+        async fn catalog_figure(
+            service: &crate::services::CollectionService,
+            name: &str,
+        ) -> Result<Option<(i64, i64)>> {
+            Ok(service
+                .list_collections()
+                .await?
+                .into_iter()
+                .find(|collection| {
+                    collection
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| config.name == name)
+                })
+                .and_then(|collection| collection.stats)
+                .map(|stats| (stats.vector_count, stats.data_size_bytes)))
+        }
+        let collection_object_id: u64 = service
+            .collection(name)
+            .await?
+            .expect("listed")
+            .id
+            .parse()?;
+        assert_eq!(catalog_figure(&service, name).await?, Some((0, 0)));
+
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(
+            &write_buffer,
+            collection_object_id,
+            vec![record("a"), record("b")],
+        )
+        .await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let mut embedded_plan = plan(collection_object_id);
+        embedded_plan.collection_name = name.to_string();
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &embedded_plan,
+            None,
+            Some(engine),
+            true,
+            None,
+        )
+        .await?
+        .expect("one vector batch must produce a segment");
+
+        // The flush alone moves nothing: its report went to no sink.
+        assert_eq!(
+            catalog_figure(&service, name).await?,
+            Some((0, 0)),
+            "with no sink registered the funnel writes nothing"
+        );
+
+        // What the binding does next, in shape: its own `update_stats` call.
+        service
+            .update_stats(
+                &embedded_plan.collection_name,
+                outcome.vectors_submitted as i64,
+                outcome.bytes as i64,
+            )
+            .await?;
+        assert_eq!(
+            catalog_figure(&service, name).await?,
+            Some((2, 64)),
+            "the embedded path's result is unchanged: its bytes are counted once"
+        );
+        Ok(())
     }
 }

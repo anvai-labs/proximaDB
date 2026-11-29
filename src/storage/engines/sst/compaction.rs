@@ -2757,7 +2757,12 @@ impl Compaction {
         })
     }
 
-    async fn retire_task_inputs(&self, task: &SstCompactionTask) -> Result<()> {
+    /// Retire a compaction's inputs once its `output_bytes` replacement is
+    /// published, then report the net change to the collection's bytes at rest.
+    /// Both executors (in-memory and local-spill) and both spill outcomes
+    /// (a published output, or an empty merge that retires its inputs and writes
+    /// nothing, `output_bytes == 0`) come through here.
+    async fn retire_task_inputs(&self, task: &SstCompactionTask, output_bytes: u64) -> Result<()> {
         // TD-COMPACT-13: shared bounded-retry path; residual failures are
         // recorded as durable obligations and the task succeeds (the output is
         // published and correct — failing here only killed the follow-up chain
@@ -2765,12 +2770,30 @@ impl Compaction {
         let failed = self
             .retire_inputs_with_retry(&task.output_file, &task.input_files)
             .await?;
+
+        // Bytes at rest, applied where the replacement is real: the output is
+        // durable (both executors call this only after their commit returned)
+        // and every input is deleted or a recorded obligation the reconciler
+        // will delete. Both sizes are final here — `output_bytes` is the upload
+        // count and `task.input_bytes` was fixed when the task was built.
+        // Inputs still pending are subtracted anyway: neither the task nor the
+        // retirement ledger carries per-input sizes, so an exact split is not
+        // available, and the figure converges when the reconciler drains them.
+        // An obligation that could not be recorded returned `Err` above, so that
+        // path reports nothing (and already fails the compaction loudly).
+        let output_bytes = i64::try_from(output_bytes).unwrap_or(i64::MAX);
+        let input_bytes = i64::try_from(task.input_bytes).unwrap_or(i64::MAX);
+        crate::storage::at_rest::record_collection_bytes(
+            task.collection_object_id,
+            output_bytes.saturating_sub(input_bytes),
+        );
+
         self.refresh_centroid_directory(&task.output_file).await;
         if !failed.is_empty() {
             warn!(
                 output = %task.output_file.display(),
                 pending = failed.len(),
-                "local-spill inputs pending retirement (obligation recorded)"
+                "compaction inputs pending retirement (obligation recorded)"
             );
         }
         Ok(())
@@ -2969,7 +2992,7 @@ impl Compaction {
                         "update empty local-spill manifest: {error}"
                     ))
                 })?;
-            self.retire_task_inputs(task).await?;
+            self.retire_task_inputs(task, 0).await?;
             {
                 use crate::metrics::operational_metrics as metrics;
                 metrics::COMPACTIONS_TOTAL.inc();
@@ -3335,12 +3358,14 @@ impl Compaction {
         }
         drop(staged);
 
-        self.retire_task_inputs(task).await.map_err(|error| {
-            crate::core::StorageError::SstEngine(format!(
-                "local-spill compaction published {} but input retirement failed: {error}",
-                task.output_file.display()
-            ))
-        })?;
+        self.retire_task_inputs(task, bytes_written)
+            .await
+            .map_err(|error| {
+                crate::core::StorageError::SstEngine(format!(
+                    "local-spill compaction published {} but input retirement failed: {error}",
+                    task.output_file.display()
+                ))
+            })?;
         if let Err(error) = task_scratch.update_phase("retired", None) {
             warn!(%error, "Local-spill retirement committed but manifest update failed");
         }
@@ -4161,18 +4186,8 @@ impl Compaction {
         // the task SUCCEEDS — the output is published and correct, and failing
         // here only killed the follow-up chain that re-drives retirement (the
         // exact mechanism that made the campaign defect unrecoverable).
-        let retirement_pending = self
-            .retire_inputs_with_retry(&task.output_file, &task.input_files)
-            .await?;
-        self.refresh_centroid_directory(&task.output_file).await;
-        if !retirement_pending.is_empty() {
-            warn!(
-                output = %task.output_file.display(),
-                pending = retirement_pending.len(),
-                "unified-compaction inputs pending retirement (obligation recorded; \
-                 discovery filters them until drained)"
-            );
-        }
+        // The same seam reports the collection's net bytes at rest.
+        self.retire_task_inputs(task, bytes_written).await?;
 
         // DETAILED COMPACTION PERFORMANCE ANALYSIS
         let total_time = start_time.elapsed();

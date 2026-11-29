@@ -201,6 +201,10 @@ pub mod flush_materializer;
 // ADR-069/TD-WAL-1: live auto-flush driver (policy-gated materialization).
 pub mod auto_flush_driver;
 
+// Per-collection bytes-at-rest port: flush, compaction, recovery and bulk ingest
+// report net byte changes to the catalog counter the storage snapshot sums.
+pub mod at_rest;
+
 // Engine capabilities and supportability checks
 pub mod engine_capabilities;
 

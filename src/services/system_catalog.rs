@@ -991,7 +991,8 @@ impl SystemCatalog {
                 CatalogDelta::UpsertNamespace { namespace } => Some(namespace.levels.clone()),
                 CatalogDelta::UpsertTable { identifier, .. }
                 | CatalogDelta::DropTable { identifier }
-                | CatalogDelta::UpsertStatistics { identifier, .. } => {
+                | CatalogDelta::UpsertStatistics { identifier, .. }
+                | CatalogDelta::SetTableProperty { identifier, .. } => {
                     Some(identifier.namespace.clone())
                 }
                 _ => None,
@@ -2348,6 +2349,41 @@ impl Catalog for SystemCatalog {
         .await
     }
 
+    /// Field-level write (see the trait). The table check and the commit are
+    /// one writer critical section, so a table dropped in between cannot turn
+    /// this into a silent no-op. One `SetTableProperty` commit: no `DropTable`
+    /// and no `UpsertTable`, so the row's statistics, object ids, columns and
+    /// layouts stay exactly as they are. The commit path marks the row's
+    /// account shard dirty, so the next checkpoint republishes it.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' is read-only (a follower replica or superseded by a \
+                 newer pod); route the write to the owning pod",
+                self.name
+            ));
+        }
+        let _guard = self.write_lock.lock().await;
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' became read-only; route the write to the owning pod",
+                self.name
+            ));
+        }
+        self.require_table(identifier)?;
+        self.commit_batch_locked(vec![CatalogDelta::SetTableProperty {
+            identifier: identifier.clone(),
+            key: key.to_string(),
+            value: value.to_string(),
+        }])
+        .await
+    }
+
     // ── Physical/publication attributes (override the error defaults) ─────
 
     async fn set_primary_pod(
@@ -3420,6 +3456,141 @@ mod tests {
             .await?;
         assert_eq!(users.name, "users");
         assert_eq!(users.primary_pod.unwrap().pod, "pod-x");
+        Ok(())
+    }
+
+    /// `set_table_property` is one commit that changes one property of the
+    /// stored row and nothing else, and it survives both recovery paths: WAL
+    /// replay and the snapshot (which the per-account shard is built from the
+    /// same rows as).
+    #[tokio::test]
+    async fn set_table_property_changes_one_field_and_survives_replay_and_snapshot() -> Result<()> {
+        use crate::services::system_catalog_state::DEFAULT_SHARD_KEY;
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+
+        let dir = tempfile::tempdir()?;
+        let users = TableIdentifier::new(nslevels(&["db"]), "users");
+        let delta_of = |entry: &CanonicalWalEntry| -> Result<CatalogDelta> {
+            match &entry.operation {
+                CanonicalOperation::CatalogMutation { bytes, .. } => {
+                    Ok(CatalogDelta::decode(bytes)?)
+                }
+                other => anyhow::bail!("not a catalog mutation: {other:?}"),
+            }
+        };
+        let column_ids = |schema: &CatalogTableSchema| {
+            schema
+                .columns
+                .iter()
+                .map(|column| (column.id, column.object_id))
+                .collect::<Vec<_>>()
+        };
+        {
+            let cat = catalog(dir.path()).await;
+            cat.create_namespace(&nslevels(&["db"]), HashMap::new())
+                .await?;
+            cat.create_table(&users, vec_schema("users")).await?;
+            cat.update_statistics(
+                &users,
+                CatalogTableStatistics {
+                    row_count: 42,
+                    size_bytes: 7,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let before = cat.get_table(&users).await?;
+            let entries_before =
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                    .await?
+                    .len();
+
+            cat.set_table_property(&users, "stats.data_size_bytes", "1234")
+                .await?;
+
+            let after = cat.get_table(&users).await?;
+            assert_eq!(
+                after
+                    .properties
+                    .get("stats.data_size_bytes")
+                    .map(String::as_str),
+                Some("1234")
+            );
+            assert_eq!(after.object_id, before.object_id);
+            assert_eq!(column_ids(&after), column_ids(&before));
+            assert_eq!(after.created_at_ms, before.created_at_ms);
+            assert_eq!(
+                cat.get_statistics(&users).await?.row_count,
+                42,
+                "the row's statistics are not touched"
+            );
+            let entries =
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path())).await?;
+            assert_eq!(entries.len(), entries_before + 1, "one commit");
+            assert!(matches!(
+                delta_of(entries.last().expect("the commit's entry"))?,
+                CatalogDelta::SetTableProperty { .. }
+            ));
+
+            // A missing table is an error, never a silent no-op.
+            let missing = TableIdentifier::new(nslevels(&["db"]), "nobody");
+            let error = cat
+                .set_table_property(&missing, "k", "v")
+                .await
+                .expect_err("a missing table must be refused");
+            assert!(error.to_string().contains("not found"), "{error}");
+            assert_eq!(
+                FramedTableWalAppender::read_entries_from_path(wal_path(dir.path()))
+                    .await?
+                    .len(),
+                entries.len(),
+                "the refused call appended nothing"
+            );
+
+            // The per-account shard is built from the stored rows, so it
+            // carries the property.
+            let shard = cat.state.to_shard_bytes(DEFAULT_SHARD_KEY)?;
+            let fresh = SystemCatalogState::new();
+            fresh.load_shard_bytes(DEFAULT_SHARD_KEY, &shard)?;
+            assert_eq!(
+                fresh
+                    .get_table(&users)
+                    .expect("the shard carries the row")
+                    .properties
+                    .get("stats.data_size_bytes")
+                    .map(String::as_str),
+                Some("1234")
+            );
+        }
+
+        // WAL replay: no snapshot has been taken.
+        let replayed = catalog(dir.path()).await;
+        let users_row = replayed.get_table(&users).await?;
+        assert_eq!(
+            users_row
+                .properties
+                .get("stats.data_size_bytes")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(replayed.get_statistics(&users).await?.row_count, 42);
+
+        // Snapshot round trip: a checkpoint, then a reopen that restores from
+        // the snapshot with an empty WAL tail.
+        replayed.checkpoint().await?;
+        assert!(snapshot_path(dir.path()).exists());
+        assert_eq!(wal_entry_count(dir.path()).await, 0);
+        let from_snapshot = catalog(dir.path()).await;
+        assert_eq!(
+            from_snapshot
+                .get_table(&users)
+                .await?
+                .properties
+                .get("stats.data_size_bytes")
+                .map(String::as_str),
+            Some("1234")
+        );
+        assert_eq!(from_snapshot.get_statistics(&users).await?.row_count, 42);
         Ok(())
     }
 

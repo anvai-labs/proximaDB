@@ -2766,6 +2766,31 @@ pub trait Catalog: Send + Sync {
         stats: CatalogTableStatistics,
     ) -> anyhow::Result<()>;
 
+    /// Set one property of a table's schema in place and touch nothing else on
+    /// the row: not its statistics, its object ids, its columns or its layouts.
+    ///
+    /// A field-level write, for a caller that maintains one property of a row
+    /// other writers update read-modify-write. [`Self::replace_table`] is not
+    /// that: a backend without an in-place replace implements it as
+    /// drop-then-create, which removes the row for a moment and discards its
+    /// statistics. A missing table is an error, never a silent no-op.
+    ///
+    /// The default refuses, so a backend without this write fails loudly. It
+    /// must never fall back to a whole-row write.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (identifier, key, value);
+        Err(anyhow::anyhow!(
+            "setting a single table property is not supported by catalog '{}' ({})",
+            self.name(),
+            self.catalog_type()
+        ))
+    }
+
     // Partitioning (default: not supported)
     async fn get_partition_spec(
         &self,

@@ -213,3 +213,101 @@ impl proximadb_catalog::Catalog for InMemoryTestCatalog {
         anyhow::bail!("evolve_schema not implemented in test double")
     }
 }
+
+/// A `CollectionService` over one catalog backend, with everything it writes
+/// under one tempdir (kept alive by the guard). Deref to the service.
+pub(crate) struct CatalogBackedService {
+    pub temp_dir: tempfile::TempDir,
+    pub service: std::sync::Arc<crate::services::CollectionService>,
+    pub catalog_manager: std::sync::Arc<crate::catalog::CatalogManager>,
+    /// The system catalog's WAL, for the backends that have one.
+    pub wal_path: std::path::PathBuf,
+}
+
+impl std::ops::Deref for CatalogBackedService {
+    type Target = crate::services::CollectionService;
+    fn deref(&self) -> &Self::Target {
+        &self.service
+    }
+}
+
+/// Where `SharedServices::new` puts the local system catalog's WAL relative to
+/// the metadata URL's base.
+pub(crate) fn system_catalog_wal_path(catalog_base: &std::path::Path) -> std::path::PathBuf {
+    catalog_base.join("system-catalog.wal")
+}
+
+/// Build the service over `catalog_manager`, with the collection storage
+/// directories under `temp_dir`.
+async fn service_over(
+    temp_dir: tempfile::TempDir,
+    catalog_manager: std::sync::Arc<crate::catalog::CatalogManager>,
+    wal_path: std::path::PathBuf,
+) -> anyhow::Result<CatalogBackedService> {
+    catalog_manager.set_default_catalog("default").await?;
+    let root = format!("file://{}", temp_dir.path().display());
+    let storage_config = crate::core::config::StorageConfig {
+        storage_locations: vec![crate::core::config::StorageLocation {
+            url: format!("{root}/data"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let service = crate::services::CollectionService::new(storage_config)
+        .await?
+        .with_catalog_manager(catalog_manager.clone());
+    Ok(CatalogBackedService {
+        temp_dir,
+        service: std::sync::Arc::new(service),
+        catalog_manager,
+        wal_path,
+    })
+}
+
+/// A `CollectionService` over the server's DEFAULT catalog backend,
+/// `SystemCatalogLocal`: the choice `resolve_default_catalog_backend` makes for
+/// a `file://` metadata URL, opened the way `SharedServices::new` opens it. A
+/// test of catalog-row behaviour belongs here, not on `NativeCatalog`, which
+/// the server uses only as a fallback.
+pub(crate) async fn collection_service_in_tempdir() -> anyhow::Result<CatalogBackedService> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let catalog_base = temp_dir.path().join("catalog");
+    std::fs::create_dir_all(&catalog_base)?;
+    let wal_path = system_catalog_wal_path(&catalog_base);
+    let system_catalog =
+        crate::services::system_catalog::SystemCatalog::open("default", &wal_path).await?;
+    let catalog_manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
+    catalog_manager
+        .register(std::sync::Arc::new(system_catalog))
+        .await?;
+    service_over(temp_dir, catalog_manager, wal_path).await
+}
+
+/// The default backend's type over an injected WAL appender (no on-disk WAL),
+/// for tests that need the catalog's commits to fail or to be inspected.
+pub(crate) async fn collection_service_on_system_catalog_with(
+    appender: std::sync::Arc<dyn crate::services::record_store::TableWalAppender>,
+) -> anyhow::Result<CatalogBackedService> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let system_catalog = crate::services::system_catalog::SystemCatalog::new(
+        "default",
+        crate::services::system_catalog_state::SystemCatalogState::new(),
+        appender,
+    );
+    let catalog_manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
+    catalog_manager
+        .register(std::sync::Arc::new(system_catalog))
+        .await?;
+    service_over(temp_dir, catalog_manager, std::path::PathBuf::new()).await
+}
+
+/// A `CollectionService` over `NativeCatalog`, the server's fallback backend.
+pub(crate) async fn collection_service_on_native_catalog() -> anyhow::Result<CatalogBackedService> {
+    let temp_dir = tempfile::TempDir::new()?;
+    let temp_path = format!("file://{}", temp_dir.path().display());
+    let catalog_manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
+    catalog_manager
+        .create_native_catalog("default", &temp_path)
+        .await?;
+    service_over(temp_dir, catalog_manager, std::path::PathBuf::new()).await
+}

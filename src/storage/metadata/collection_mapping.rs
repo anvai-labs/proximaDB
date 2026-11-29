@@ -42,6 +42,12 @@ pub(crate) const CANONICAL_SCHEMA_PROPERTY: &str = "collection.canonical_schema"
 /// reconstructs `filterable_columns` from `id >= 100`).
 pub(crate) const CANONICAL_COLUMN_ID_BASE: i32 = 200;
 
+/// Catalog-asset property holding a collection's bytes at rest (the proto
+/// `CollectionStats::data_size_bytes`). The per-tenant storage snapshot sums
+/// it, so its writers are system-only: `CollectionService::add_data_size_bytes`
+/// folds each metering tick's flush/compaction deltas into it.
+pub(crate) const DATA_SIZE_BYTES_PROPERTY: &str = "stats.data_size_bytes";
+
 /// A schema declaration the caller got wrong — a duplicate, a system column, an
 /// `embedding` that does not match the collection, a type the filterable column
 /// cannot hold. A client error: surfaces map it to HTTP 400 / gRPC
@@ -617,7 +623,7 @@ pub(crate) fn collection_from_catalog_schema(
                 .unwrap_or_default(),
             data_size_bytes: schema
                 .properties
-                .get("stats.data_size_bytes")
+                .get(DATA_SIZE_BYTES_PROPERTY)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or_default(),
             index_size_bytes: schema
@@ -854,7 +860,7 @@ pub(crate) fn catalog_schema_from_collection(
             stats.vector_count.to_string(),
         );
         schema.properties.insert(
-            "stats.data_size_bytes".to_string(),
+            DATA_SIZE_BYTES_PROPERTY.to_string(),
             stats.data_size_bytes.to_string(),
         );
         schema.properties.insert(

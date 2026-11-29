@@ -46,6 +46,11 @@ pub struct ProximaDB {
     /// and awaits the join handle so in-flight work completes
     /// before the queue subsystem closes.
     drainer: Option<DrainerTask>,
+    /// Per-collection bytes at rest: the authority for `stats.data_size_bytes`.
+    /// The storage layer reports each net durable-byte change (flush,
+    /// compaction, recovery, bulk ingest) here, and the KSU ticks project the
+    /// ledger's targets onto the catalog rows and report the targets.
+    at_rest_ledger: Arc<storage::at_rest::AtRestLedger>,
 }
 
 type DrainerTask = (
@@ -345,6 +350,16 @@ impl ProximaDB {
         .await?;
         tracing::info!("✅ ProximaDB::new - SharedServices created with unified CollectionService");
 
+        // Bytes at rest: the storage layer reports each collection's net durable
+        // byte change to this ledger, which is the authority for the figure. The
+        // KSU ticks below fold the deltas into per-collection targets, project
+        // each target onto its catalog row when the row differs (one field-level
+        // write), and report the targets. Registered here, at server boot only:
+        // the embedded binding registers no sink and keeps its own
+        // `update_stats` call, so nothing is counted twice there.
+        let at_rest_ledger = Arc::new(storage::at_rest::AtRestLedger::default());
+        storage::at_rest::set_global_collection_bytes_sink(at_rest_ledger.clone());
+
         // ADR-030 KSU: per-tenant resident-storage metering on two decoupled
         // cadences. KSU is an *accrual* (`bytes·seconds`) over a slow-moving stock
         // (resident bytes only change on flush/compaction, minutes-to-hours apart),
@@ -357,8 +372,13 @@ impl ProximaDB {
         //      that Prometheus integrates downstream. Default 5min (env
         //      `PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS`); storage doesn't move faster, so
         //      a per-minute poll only multiplied the list-collections work.
+        //      Each tick is also when the bytes-at-rest ledger is folded and its
+        //      targets projected, so a tick with new bytes costs one catalog
+        //      commit per collection whose row differs (a field-level write, not
+        //      a whole-row one).
         {
             let cs = collection_service.clone();
+            let at_rest_ledger = at_rest_ledger.clone();
             let interval_secs = std::env::var("PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -370,7 +390,9 @@ impl ProximaDB {
                 ticker.tick().await; // consume the immediate first tick
                 loop {
                     ticker.tick().await;
-                    if let Ok(collections) = cs.list_collections().await {
+                    if let Ok(mut collections) = cs.list_collections().await {
+                        cs.apply_pending_data_size_bytes(&at_rest_ledger, &mut collections)
+                            .await;
                         crate::metrics::consumption_metrics::record_storage_snapshot(&collections);
                     }
                 }
@@ -386,6 +408,7 @@ impl ProximaDB {
         //      disables only the durable sink — never startup or the gauge above.
         {
             let cs = collection_service.clone();
+            let at_rest_ledger = at_rest_ledger.clone();
             let base_url = config.storage.storage_urls().into_iter().next();
             let interval_secs = std::env::var("PROXIMADB_METERING_FLUSH_INTERVAL_SECS")
                 .ok()
@@ -418,7 +441,9 @@ impl ProximaDB {
                 ticker.tick().await; // consume the immediate first tick
                 loop {
                     ticker.tick().await;
-                    if let Ok(collections) = cs.list_collections().await {
+                    if let Ok(mut collections) = cs.list_collections().await {
+                        cs.apply_pending_data_size_bytes(&at_rest_ledger, &mut collections)
+                            .await;
                         let usage = crate::metrics::consumption_metrics::aggregate_tenant_storage(
                             &collections,
                         );
@@ -858,7 +883,27 @@ impl ProximaDB {
             rl_policy_path: None,
             queue_client,
             drainer: drainer.map(|(handle, sender)| (handle, Some(sender))),
+            at_rest_ledger,
         })
+    }
+
+    /// Apply the bytes-at-rest deltas coalesced since the last metering tick,
+    /// then return the per-tenant storage snapshot that follows. This is what
+    /// the 300 s KSU tick records; callers use it to observe the same figure
+    /// without waiting for the tick.
+    pub async fn tenant_storage_snapshot(
+        &self,
+    ) -> anyhow::Result<Vec<proximadb_tenant::TenantStorageUsage>> {
+        let collection_service = self
+            .multi_server
+            .as_ref()
+            .map(|server| server.shared_services.collection_service.clone())
+            .ok_or_else(|| anyhow::anyhow!("ProximaDB has no collection service"))?;
+        let mut collections = collection_service.list_collections().await?;
+        collection_service
+            .apply_pending_data_size_bytes(&self.at_rest_ledger, &mut collections)
+            .await;
+        Ok(crate::metrics::consumption_metrics::aggregate_tenant_storage(&collections))
     }
 
     /// Expose the queue client to startup code that wires `AppState`
@@ -1320,6 +1365,13 @@ impl ProximaDB {
         // Held across `stop` so the relational record store can be flushed
         // once no surface can write to it any more (TD-SEAM-3).
         let record_store = self.canonical_record_store();
+        // Held across `stop` for the same reason: the bytes-at-rest deltas the
+        // shutdown flush and compaction report have to be folded into the
+        // catalog after the storage engine stops (step 5).
+        let collection_service = self
+            .multi_server
+            .as_ref()
+            .map(|server| server.shared_services.collection_service.clone());
         if let Some(mut multi_server) = self.multi_server.take() {
             multi_server
                 .stop()
@@ -1362,6 +1414,40 @@ impl ProximaDB {
             Ok(Ok(())) => tracing::debug!("Storage engine stopped"),
             Ok(Err(e)) => tracing::warn!("Storage engine stop error: {}", e),
             Err(_) => tracing::warn!("Storage engine stop timeout"),
+        }
+
+        // 5. Project the bytes-at-rest ledger onto the catalog rows, so a
+        // graceful stop does not lose up to one metering tick of deltas and
+        // leaves no row differing from its target. The final flush above and
+        // any compaction it triggered have reported by now. Each differing
+        // target is one catalog row write, so a node with more of them than the
+        // budget covers logs how many it could not write; those deltas are
+        // lost with the process, like the deltas of an unclean stop.
+        // Best-effort with a timeout: shutdown never blocks on the catalog.
+        if let Some(collection_service) = collection_service {
+            let at_rest_ledger = self.at_rest_ledger.clone();
+            let tracked = at_rest_ledger.tracked().len();
+            match tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                collection_service
+                    .project_data_size_bytes(&at_rest_ledger)
+                    .await
+            })
+            .await
+            {
+                Ok(differing) if differing > 0 => tracing::warn!(
+                    differing,
+                    "bytes-at-rest targets whose row write failed at shutdown are lost with the process"
+                ),
+                Ok(differing) => tracing::debug!(
+                    tracked,
+                    differing,
+                    "bytes-at-rest ledger projected at shutdown"
+                ),
+                Err(_) => tracing::warn!(
+                    tracked,
+                    "bytes-at-rest projection timed out at shutdown; targets not written by then are lost"
+                ),
+            }
         }
 
         tracing::info!("Server shutdown complete");
