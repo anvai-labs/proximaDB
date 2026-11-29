@@ -2309,12 +2309,6 @@ impl CollectionService {
     ) -> Result<CollectionServiceResponse> {
         info!("🗑️ Deleting collection: {}", collection_identifier);
         let start_time = std::time::Instant::now();
-        // Same read-modify-write lock as the config and stats writers. Without
-        // it, a stats write that read the row just before the drop would put
-        // the row back (the catalog's replace creates a missing table): a
-        // dropped collection resurrected, and billed, under its old name.
-        let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-
         // Get collection record first to retrieve UUID and other details. xCatalog is checked
         // first; the legacy backend is only a compatibility fallback.
         let collection_record = self.collection(collection_identifier).await?;
@@ -2358,7 +2352,19 @@ impl CollectionService {
             // Storage assignment is now part of collection metadata which gets deleted
 
             // Step 3: Delete from xCatalog and metadata backend
-            if let Err(e) = self.drop_collection_catalog_asset(&record).await {
+            //
+            // The row removal takes the collection read-modify-write lock, the
+            // one the at-rest pass holds while it writes a row: without it, a
+            // pass that read this row just before the drop would put it back
+            // (the catalog's replace creates a missing table), a dropped
+            // collection resurrected under its old name. The storage cleanup
+            // above runs outside the lock, so a slow cleanup of one collection
+            // does not stall the other collections' writers.
+            let dropped = {
+                let _rmw = COLLECTION_CONFIG_RMW.lock().await;
+                self.drop_collection_catalog_asset(&record).await
+            };
+            if let Err(e) = dropped {
                 return Ok(CollectionServiceResponse::error(
                     format!("CATALOG_DELETE_FAILED: {}", e),
                     start_time.elapsed().as_micros() as i64,
@@ -2496,14 +2502,36 @@ impl CollectionService {
             .await
             .0;
         for collection in collections.iter_mut() {
-            if let Ok(collection_object_id) = collection.id.parse::<u64>()
-                && let Some(target) = ledger.target(collection_object_id)
-                && let Some(stats) = collection.stats.as_mut()
-            {
-                stats.data_size_bytes = target;
+            match collection.id.parse::<u64>() {
+                Ok(collection_object_id) => {
+                    if let Some(target) = ledger.target(collection_object_id)
+                        && let Some(stats) = collection.stats.as_mut()
+                    {
+                        stats.data_size_bytes = target;
+                    }
+                }
+                Err(_) => Self::warn_non_numeric_collection_id(&collection.id),
             }
         }
         written
+    }
+
+    /// A collection whose id is not a catalog object id (a legacy id) has no
+    /// ledger entry and no row the pass can find by id, so its bytes are never
+    /// counted. Say so once per id per process, instead of skipping it in
+    /// silence.
+    fn warn_non_numeric_collection_id(id: &str) {
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if let Ok(mut warned) = warned.lock()
+            && warned.insert(id.to_string())
+        {
+            warn!(
+                collection_id = id,
+                "bytes at rest are not counted for a collection whose id is not a catalog object id"
+            );
+        }
     }
 
     /// Write every target into its catalog row without a listing, each row
@@ -2592,11 +2620,15 @@ impl CollectionService {
                 .await;
             }
         }
-        for (collection_object_id, error) in &pass.unprojected {
+        // Once per pass, in total. A read-only replica answers every commit
+        // with an error, so a warning per target would be one per differing
+        // collection per tick, for as long as the replica lives.
+        if let Some((first_collection, error)) = pass.unprojected.first() {
             warn!(
-                collection_object_id,
+                targets = pass.unprojected.len(),
+                first_collection,
                 %error,
-                "bytes-at-rest target not projected this pass; it is kept and the next pass retries"
+                "bytes-at-rest targets not projected this pass; each is kept and the next pass retries all of them"
             );
         }
         let written = if pass.committed { pass.writes.len() } else { 0 };
@@ -5059,6 +5091,109 @@ mod tests {
         Ok(())
     }
 
+    /// A collection whose id is not a catalog object id has no ledger entry
+    /// and no row the pass can find by id, so its bytes are never counted.
+    /// The mirror names it once per id per process, instead of skipping it in
+    /// silence.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_collection_with_a_non_numeric_id_is_named_once_and_never_counted() -> Result<()> {
+        let env = crate::testing::collection_service_in_tempdir().await?;
+        // A collection with a catalog object id, created the normal way: it
+        // also creates the namespace the legacy row is written under.
+        let (live_id, live_object_id) =
+            create_at_rest_collection(&env, "atrest_legacy_peer").await?;
+        let catalog = catalog_of(&env).await?;
+        let legacy_id = "atrest-legacy-uuid";
+        let legacy = Collection {
+            id: legacy_id.to_string(),
+            config: Some(collection_config("atrest_legacy")),
+            ..Default::default()
+        };
+        catalog
+            .replace_table(
+                &row_identifier("atrest_legacy"),
+                crate::storage::metadata::collection_mapping::catalog_schema_from_collection(
+                    &legacy,
+                )?,
+            )
+            .await?;
+        assert!(
+            env.list_collections()
+                .await?
+                .iter()
+                .any(|collection| collection.id == legacy_id),
+            "the legacy row is listed"
+        );
+
+        let ledger = AtRestLedger::default();
+        ledger.record(live_object_id, 500);
+        let (warnings, second) = crate::testing::warnings_while(async {
+            tick(&env, &ledger).await?;
+            tick(&env, &ledger).await
+        })
+        .await;
+        let second = second?;
+        let named = warnings
+            .iter()
+            .filter(|line| line.contains(legacy_id))
+            .count();
+        assert_eq!(named, 1, "named once across two passes: {warnings:?}");
+        // Never counted: no ledger entry, and no figure in the listing, while
+        // the collection with an object id is mirrored as usual.
+        assert_eq!(ledger.tracked(), vec![live_object_id]);
+        assert_eq!(listed_figure(&second.1, &live_id), Some(500));
+        assert_eq!(
+            listed_figure(&second.1, legacy_id).unwrap_or(0),
+            0,
+            "the legacy id has no figure"
+        );
+        Ok(())
+    }
+
+    /// A pass that projects nothing warns once per pass, in total. Not once
+    /// per collection per tick for as long as it keeps failing: a read-only
+    /// replica answers every commit with an error, so that is what each of
+    /// its metering ticks looks like.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_that_projects_nothing_warns_once_in_total() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let appender = Arc::new(SwitchableAppender::new());
+        let env =
+            crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
+        let ledger = AtRestLedger::default();
+        let mut object_ids = Vec::new();
+        for index in 0..3 {
+            let (_, object_id) =
+                create_at_rest_collection(&env, &format!("atrest_warn_once_{index}")).await?;
+            object_ids.push(object_id);
+            ledger.record(object_id, 100);
+        }
+        appender.fail_after_append.store(true, Ordering::SeqCst);
+
+        let (warnings, ticked) = crate::testing::warnings_while(tick(&env, &ledger)).await;
+        assert_eq!(ticked?.0, 0, "no row was written");
+        let passes = |warnings: &[String]| {
+            warnings
+                .iter()
+                .filter(|line| line.contains("bytes-at-rest targets not projected"))
+                .count()
+        };
+        assert_eq!(
+            passes(&warnings),
+            1,
+            "one warning for the whole pass: {warnings:?}"
+        );
+
+        // The next failing pass warns once more: once per pass, not once ever.
+        for object_id in &object_ids {
+            ledger.record(*object_id, 1);
+        }
+        let (warnings, _) = crate::testing::warnings_while(tick(&env, &ledger)).await;
+        assert_eq!(passes(&warnings), 1, "{warnings:?}");
+        Ok(())
+    }
+
     /// Bytes at rest: when the row write fails, the figure still includes the
     /// new delta (it comes from the ledger) and the next tick writes the row.
     /// The write is of an absolute value, so the retry cannot add the delta a
@@ -5297,6 +5432,22 @@ mod tests {
         assert_eq!(listed_figure(&collections, &id), Some(500));
         assert_eq!(written, 1);
         assert_eq!(row_figure(&catalog, &identifier).await, Some(500));
+
+        // Read the row back through a fresh catalog over the same files. The
+        // first catalog serves rows from an in-memory table cache, so a write
+        // that only touched that cache would pass the assertions above.
+        let reopened = crate::catalog::CatalogManager::new();
+        reopened
+            .create_native_catalog(
+                "default",
+                &format!("file://{}", env.temp_dir.path().display()),
+            )
+            .await?;
+        assert_eq!(
+            row_figure(&reopened.default_catalog().await?, &identifier).await,
+            Some(500),
+            "the write reached the catalog's files"
+        );
         Ok(())
     }
 

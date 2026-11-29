@@ -301,6 +301,59 @@ pub(crate) async fn collection_service_on_system_catalog_with(
     service_over(temp_dir, catalog_manager, std::path::PathBuf::new()).await
 }
 
+/// The WARN records emitted while `future` runs, each as one formatted line.
+/// For a `current_thread` test: the capture is the thread's default subscriber,
+/// so it sees what the future's polls log and nothing from other threads.
+pub(crate) async fn warnings_while<R>(
+    future: impl std::future::Future<Output = R>,
+) -> (Vec<String>, R) {
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(WarningBuffer(buffer.clone()))
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let output = future.await;
+    drop(guard);
+    let text = String::from_utf8_lossy(
+        &buffer
+            .lock()
+            .map(|mut buffer| std::mem::take(&mut *buffer))
+            .unwrap_or_default(),
+    )
+    .into_owned();
+    (text.lines().map(str::to_owned).collect(), output)
+}
+
+#[derive(Clone)]
+struct WarningBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarningBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Ok(mut buffer) = self.0.lock() else {
+            // A poisoned buffer drops the record: the test then sees no line
+            // for it and fails on the count, never on a panic here.
+            return Ok(0);
+        };
+        buffer.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarningBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
 /// A `CollectionService` over `NativeCatalog`, the server's fallback backend.
 pub(crate) async fn collection_service_on_native_catalog() -> anyhow::Result<CatalogBackedService> {
     let temp_dir = tempfile::TempDir::new()?;

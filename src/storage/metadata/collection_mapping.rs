@@ -44,8 +44,9 @@ pub(crate) const CANONICAL_COLUMN_ID_BASE: i32 = 200;
 
 /// Catalog-asset property holding a collection's bytes at rest (the proto
 /// `CollectionStats::data_size_bytes`). The per-tenant storage snapshot sums
-/// it, so its writers are system-only: `CollectionService::add_data_size_bytes`
-/// folds each metering tick's flush/compaction deltas into it.
+/// it, so its writers are system-only: `CollectionService`'s bytes-at-rest
+/// pass (`apply_pending_data_size_bytes`) writes each metering tick's target
+/// into it with one field-level `Catalog::set_table_property`.
 pub(crate) const DATA_SIZE_BYTES_PROPERTY: &str = "stats.data_size_bytes";
 
 /// A schema declaration the caller got wrong — a duplicate, a system column, an

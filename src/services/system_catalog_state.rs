@@ -68,8 +68,10 @@ pub enum CatalogDelta {
     },
     /// Set one property of a table's schema in place. Nothing else on the row
     /// changes: not its statistics, its object ids, its columns or its
-    /// layouts. Appended LAST on purpose: MessagePack encodes a variant by its
-    /// index, so every earlier variant keeps the index it was written with.
+    /// layouts. Appended last, which changes nothing for the variants before
+    /// it: MessagePack (rmp-serde) keys a variant by its NAME, so renaming one
+    /// is what breaks a WAL or snapshot written before, and adding one after
+    /// them does not.
     SetTableProperty {
         identifier: TableIdentifier,
         key: String,
