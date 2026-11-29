@@ -2564,6 +2564,15 @@ jobs:
         # server's roots round-trip byte-identical through wipe + restore.
         run: cargo test -p proximadb-server --test cold_backup_restore -- --test-threads=1
 
+      - name: Verify the WAL-mode volume check (real server)
+        env:
+          RUST_MIN_STACK: "8388608"
+        # TD-METERDIR-1 step 13: with collection data on an object store and a
+        # declared local_volume WAL mode, the server refuses to start without a
+        # volume that holds the WAL root; the named override boots with a
+        # warning.
+        run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
+
       - name: Job timing (report)
         if: always()
         run: |
