@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two billing defects, a storage leak whose obvious fix would destroy data on GCS, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two billing defects, a storage leak whose obvious fix would destroy data on GCS, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two inconsistencies in what is billed today: the two read meters disagree for a multi-range read, and a LIST is billed per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -193,8 +193,10 @@ What is missing:
   backend records the flush's PUT and DELETE for billing.
 * **Billing ownership must follow the actual trace.** `TracingObjectStore` captures a trace
   handle when DataFusion wraps the store, so spawned readers can still bill operations
-  without a task-local scope. A fallback meter keyed only on task-local absence would
-  charge those operations again. A flush acceptance test must exercise the unscoped path
+  without a task-local scope. `ProximaScanExec` does the same: it holds a captured trace
+  and rebinds it with `scope_with_handle` for each split read
+  (`src/datafusion/proxima_scan_exec.rs`). A fallback meter keyed only on task-local absence
+  would charge those operations again. A flush acceptance test must exercise the unscoped path
   so it cannot pass using only the inherited legacy read counters.
 * **That rule is safe only while the wrapped store is built per query.** It is today: the
   DataFusion Parquet reader builds a new `TracingObjectStore` for each query, the
@@ -222,6 +224,7 @@ What is missing:
 * **The process-global `GetCounters` are not a billing input.** They are wrapped in only when
   `PROXIMADB_COUNT_FS_IO` is set, which benchmarks and tests set.
 
+[normal]
 The provider-request meter must replace engine-level write estimates for covered paths.
 For reads, each physical request needs one billing owner. Preserve tenant attribution from
 active or captured traces, reconcile their existing logical counters with provider requests,
@@ -239,12 +242,11 @@ code at develop @ `6f36fd851`. Neither is fixed.
   (`object_store_trace.rs`). The billing observer feeds the billed GETs-total from the range
   counter, and the billed requests-total from GET plus LIST plus HEAD
   (`src/metrics/consumption_metrics.rs`). So one logical read is billed as N GETs under one
-  meter and as one request under the other.
+  meter and as one request under the other. N is counted before any coalescing: the wrapper
+  records first and then calls the inner store, and coalescing is the trait default inside
+  that store. So the billed GETs can exceed the physical requests the provider served. This
+  is a live inconsistency in what is billed, not only a gap.
 
-  N is counted before any coalescing. The wrapper records first and then calls the inner
-  store, and coalescing is the trait default inside that store. So the billed GETs can exceed
-  the physical requests the provider served. This is a live inconsistency in what is billed,
-  not only a gap.
 . **A LIST is billed differently depending on the provider.** S3 and Azure record one LIST
   operation per call, however many pages the provider returns. GCS records one per page
   (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). The same listing
@@ -694,7 +696,8 @@ The fix is not made here. Read this before fixing it. An earlier version of this
 that removing the broken gate would delete sibling collections on every cloud backend. That
 was wrong for S3 and Azure and is corrected below.
 
-**The legacy root is an undelimited string prefix of other collections' roots.** It is
+**The first trap: the legacy root is an undelimited string prefix of other collections'
+roots.** It is
 `{base}/{collection_id}`, where the id is a plain decimal from `allocate_object_id`, minted
 with no fixed width and no separator (`generate_unique_collection_id`,
 `src/services/collection/manager.rs`). So the root of collection `1` is a string prefix of the
@@ -757,7 +760,9 @@ returns URLs in one fixed form, whichever spelling it was configured with. S3 ac
 and `s3a://` and emits `s3://`. Azure accepts `az://`, `azure://`, `adls://` and `abfs://`, and
 emits `az://`. GCS accepts `gs://` and `gcs://`, and emits `gs://`. With any spelling other than
 the one the backend emits, a filter built from the raw configured root matches nothing. Build it
-from the URLs the listing returns.
+from the URLs the listing returns. One spelling needs care in the other direction: the factory
+registers only `s3`, so an `s3a://` root never reaches a backend at all, while `gs://` reaches
+the GCS backend through a scheme mapping and is emitted from it as `gs://`.
 
 **A sixth trap: `file://` must keep working.** A fix written only for object stores breaks the
 local case. The local listing is not recursive, it returns directories, and listing an absent
@@ -775,9 +780,9 @@ What a safe fix needs, all of them:
   and it is absent, treat that as success. On `file://` the root is a real directory and must
   be removed.
 . If `remove_dir_all` is also overridden on the cloud backends, override it too in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under the
-  first two. The third matters more: with encryption configured it is returned in
-  production, not only under a test gate.
+  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under all
+  three. The third matters most: with encryption configured it is returned in production, not
+  only under a test gate.
 . A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
   must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
   all, because the listing is delimited, so it proves nothing there; those backends need a
@@ -879,19 +884,20 @@ design record, not in this TD.
    other, and each call replaces the whole catalog record. The fix writes the one field in
    place, under the same lock, from a catalog read, and bumps the corpus version.
 ** **Writes are coalesced.** Pending deltas are held in memory and applied once per snapshot
-   tick. REST collection responses, MCP and the optimizer fallback also read these
-   stats and will see the last persisted value between ticks. A crash loses at most one
-   tick's deltas.
+   tick. REST collection responses, MCP and the optimizer fallback also read these stats and
+   will see the last persisted value between ticks. A crash loses at most one tick's deltas.
 ** **It is a lower bound for existing data.** Bytes written before the fix are never counted,
    so an existing collection reads low until its data has been rewritten. No backfill is built.
-** It does not make GB-month billing correct overall. Plain SQL tables are outside the
+** **It does not make GB-month billing correct overall.** Plain SQL tables are outside the
    snapshot (<<sqltables>>), and dropped collections are outside it too (<<dropleak>>).
 
-  This step and the next come before the per-request meter (step 5), because the at-rest figure
-  is wrong now, and every hour it stays wrong is an hour of storage that is not charged to the
-  tenant that used it. Separately, still to decide: report the bytes by tier (<<tiers>>), since
-  a single at-rest number cannot be priced when a tenant's objects sit in different tiers; and
-  settle the at-rest source (the question on it) with a reconciliation against the bucket.
++
+This step and the next come before the per-request meter (step 5), because the at-rest figure
+is wrong now, and every hour it stays wrong is an hour of storage that is not charged to the
+tenant that used it. Separately, still to decide: report the bytes by tier (<<tiers>>), since a
+single at-rest number cannot be priced when a tenant's objects sit in different tiers; and
+settle the at-rest source (the question on it) with a reconciliation against the bucket.
+
 . **Bring plain SQL tables into the at-rest snapshot.** See <<sqltables>>. A follow-up PR,
   after the counter fix. It changes what the snapshot is built from. Before building it,
   measure how much storage plain SQL tables hold relative to vector collections, since that
@@ -938,8 +944,9 @@ design record, not in this TD.
   <<dropfixwarn>> exactly. Reproduce the leak first, on each backend. Then delete by listing
   the root, filtering the returned keys to those under `{root}/`, and deleting only those
   objects. Put the filter in `cleanup_storage_directories` in the collection manager, so that
-  no filesystem wrapper can bypass it. Do not delete the prefix key itself, and do not gate on
-  `exists`. If `remove_dir_all` is also overridden on the cloud backends, forward it in
+  no filesystem wrapper can bypass it. On an object store, do not delete the prefix key
+  itself, and do not gate on `exists`. If `remove_dir_all` is also overridden on the cloud
+  backends, forward it in
   `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Keep the
   `file://` path working, including removal of the root directory itself. Test per backend.
   On GCS the test must
