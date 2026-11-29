@@ -189,6 +189,10 @@ pub mod gcs_store;
 #[cfg(test)]
 pub(crate) mod latency;
 pub mod scheme_validation;
+/// Test-only in-memory object store for exercising a remote (`s3://`) target
+/// without a cloud backend.
+#[cfg(test)]
+pub(crate) mod test_object_store;
 pub mod write_strategy;
 // zero_copy_filesystem removed - functionality integrated into UnifiedCachingFilesystem
 
@@ -522,6 +526,22 @@ impl FilesystemFactory {
         if let Some(inner) = self.filesystems.remove(scheme) {
             self.filesystems.insert(scheme.to_string(), wrap(inner));
         }
+        if let Ok(mut memo) = self.wrapper_memo.lock() {
+            memo.clear();
+        }
+    }
+
+    /// Test-only: register `backend` for `scheme` (for example the in-memory
+    /// [`test_object_store::TestObjectStore`] under `s3`), so a test can
+    /// exercise a remote target without a cloud endpoint. The default build
+    /// registers only `file`. Must be called before any I/O.
+    #[cfg(test)]
+    pub(crate) fn register_test_backend(
+        &mut self,
+        scheme: &str,
+        backend: std::sync::Arc<dyn FileSystem>,
+    ) {
+        self.filesystems.insert(scheme.to_string(), backend);
         if let Ok(mut memo) = self.wrapper_memo.lock() {
             memo.clear();
         }

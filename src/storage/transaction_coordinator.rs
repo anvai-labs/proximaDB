@@ -1553,6 +1553,71 @@ mod tests {
         );
     }
 
+    /// TD-METERDIR-1: a flush that publishes straight to its final key tracks
+    /// the operation as zero-copy, so an abort removes only coordinator
+    /// metadata. A segment that is already published must survive it. The
+    /// control shows the staged operation's abort still deletes its staging
+    /// area, which is what keeps that path distinct.
+    #[tokio::test]
+    async fn aborting_a_zero_copy_operation_keeps_the_published_object() {
+        let (coordinator, temp_dir) = create_test_coordinator().await;
+        let base = format!("file://{}", temp_dir.path().to_string_lossy());
+        let config = StagingConfig {
+            base_url: base.clone(),
+            operation_type: TransactionStageType::Flush,
+            skip_uuid_subdir: true,
+            ..Default::default()
+        };
+
+        let published_op = coordinator
+            .begin_zero_copy_managed_operation(&config)
+            .await
+            .unwrap();
+        assert!(published_op.zero_copy_managed);
+        let published = std::path::Path::new(published_op.final_url.trim_start_matches("file://"))
+            .join("L0_20251009T085320_02c4c503.pax");
+        std::fs::write(&published, b"segment").unwrap();
+
+        coordinator
+            .abort_atomic_operation(
+                &published_op.operation_id,
+                "upload failed after publication",
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            published.is_file(),
+            "a zero-copy abort must not delete a published segment"
+        );
+        assert_eq!(std::fs::read(&published).unwrap(), b"segment");
+        assert!(
+            coordinator
+                .get_operation_status(&published_op.operation_id)
+                .await
+                .is_none(),
+            "the abort still removes the coordinator metadata"
+        );
+
+        // Control: a staged operation's abort deletes its staging area.
+        let staged_op = coordinator.begin_atomic_operation(&config).await.unwrap();
+        coordinator
+            .write_to_staging(&staged_op.operation_id, "L0.pax", b"staged")
+            .await
+            .unwrap();
+        let staged_file = std::path::Path::new(staged_op.staging_url.trim_start_matches("file://"))
+            .join("L0.pax");
+        assert!(staged_file.is_file());
+        coordinator
+            .abort_atomic_operation(&staged_op.operation_id, "test abort")
+            .await
+            .unwrap();
+        assert!(
+            !staged_file.exists(),
+            "a staged abort deletes the staging area"
+        );
+    }
+
     #[tokio::test]
     async fn test_acid_transaction_lifecycle() {
         let (coordinator, _temp_dir) = create_test_coordinator().await;

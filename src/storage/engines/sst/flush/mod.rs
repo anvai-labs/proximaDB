@@ -167,18 +167,30 @@ impl SstEngine {
                     (BlockFormat::PaxBlock, "pax")
                 }
             };
-        let sst_filename = params
+        let recovery_materialization_id = params
             .hints
             .get("recovery_materialization_id")
-            .and_then(|value| value.as_str())
-            .map(|id| {
-                let safe_id: String = id
-                    .chars()
-                    .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-                    .collect();
-                format!("L0_recovery_{safe_id}.{file_extension}")
-            })
-            .unwrap_or_else(|| codec.generate(0, file_extension)); // Level 0 for flush
+            .and_then(|value| value.as_str());
+        // TD-METERDIR-1: a WAL-driven PAX flush to an object store publishes
+        // with one streaming upload to its final key, under a name derived
+        // from the claim alone (`deterministic_l0_name`).
+        let direct_publish = publishes_directly(
+            block_format,
+            recovery_materialization_id.is_some(),
+            &params.batch_ids,
+            &collection_storage_url,
+        );
+        let sst_filename = if let Some(id) = recovery_materialization_id {
+            let safe_id: String = id
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                .collect();
+            format!("L0_recovery_{safe_id}.{file_extension}")
+        } else if direct_publish {
+            deterministic_l0_name(&params.batch_ids, file_extension)?
+        } else {
+            codec.generate(0, file_extension) // Level 0 for flush
+        };
         debug!(
             "🔧 SST: Creating {} file: {} for collection: {}",
             if block_format == BlockFormat::ArrowBlock {
@@ -394,6 +406,18 @@ impl SstEngine {
 
         tracing::debug!(storage_url = %storage_url, filename = %filename, "Starting flush operation");
 
+        // TD-METERDIR-1 (cost finding: the double upload): a WAL-driven PAX
+        // flush to an object store publishes with ONE streaming upload to the
+        // final key. The staged-then-copied publish uploaded the segment to
+        // `__flush`, then read it back and wrote it again under its final
+        // name — the bytes reached storage twice for one visibility point.
+        let direct_publish = publishes_directly(
+            block_format,
+            recovery_materialization.is_some(),
+            &params.batch_ids,
+            storage_url,
+        );
+
         let atomic_op = if recovery_materialization.is_some() {
             // Recovery publishes directly to the deterministic final object via
             // write_if_absent. Track it as zero-copy managed so abort only removes
@@ -403,12 +427,25 @@ impl SstEngine {
                 .begin_zero_copy_managed_operation(&staging_config)
                 .await
                 .context("Failed to begin recovery publication")?
+        } else if direct_publish {
+            // No staging object. The flush's durable intent is its WAL claim: a
+            // failed or cancelled flush releases it and recovery re-materializes
+            // the batches, so the upload itself is the visibility point (an
+            // object-store key appears only once its upload completes). Tracked
+            // as zero-copy so the commit moves nothing and an abort removes only
+            // coordinator metadata, never the published segment.
+            self.atomic_coordinator()
+                .begin_zero_copy_managed_operation(&staging_config)
+                .await
+                .context("Failed to begin flush publication")?
         } else {
             // TD-TIER-1 SC5 (review S1): L0 flush output keeps the account
             // default — it is compacted away within minutes to hours, and a
             // Cool/Cold object deleted that soon still pays the tier's
             // minimum duration (30-90 days). The collection's tier lands on
             // the long-lived COMPACTION output (passed at the enqueue below).
+            // The direct arm above keeps the account default the same way: it
+            // sets no tier on its upload.
             self.atomic_coordinator()
                 .begin_atomic_operation(&staging_config)
                 .await
@@ -417,13 +454,23 @@ impl SstEngine {
 
         tracing::debug!(staging_url = %atomic_op.staging_url, final_url = %atomic_op.final_url, "Atomic operation initialized");
 
+        // The listing guard must exist BEFORE the segment can become durable:
+        // inside the upload below for the direct arm, inside the commit for
+        // the staged arms. A flush cancelled after publication then still
+        // retires stale discovery snapshots when this guard drops — the same
+        // placement as compaction's direct-publication arm.
+        let publication_invalidation =
+            crate::storage::engines::sst::search::SegmentListingPublicationGuard::new(
+                self.filesystem(),
+                &atomic_op.final_url,
+            );
+
         // PAX/Arrow writers materialize through a local path. During recovery the
         // resulting bytes are published directly to the deterministic object name
         // with write_if_absent, so using the object-store transaction staging URL
         // here would create a local `adls:/...` path and then try to read an object
         // that was never uploaded. Keep a scoped local directory alive until the
-        // conditional publication completes. Normal flushes retain their existing
-        // transaction-coordinator staging path.
+        // conditional publication completes.
         let recovery_staging = if recovery_materialization.is_some() {
             Some(tempfile::tempdir().context("creating local recovery staging directory")?)
         } else {
@@ -431,17 +478,21 @@ impl SstEngine {
         };
         let staging_url = if let Some(directory) = recovery_staging.as_ref() {
             format!("file://{}", directory.path().join(filename).display())
+        } else if direct_publish {
+            // The final key itself: the upload below publishes it in place.
+            format!("{}/{}", atomic_op.final_url, filename)
         } else {
             format!("{}/{}", atomic_op.staging_url, filename)
         };
         tracing::debug!(staging_path = %staging_url, "Full staging path constructed");
 
-        // TD-OBJSTORE-4 defect 6 (normal-flush arm): the segment writers below are
-        // LOCAL-file writers. Stage through `StagedSegmentWrite` so a CLOUD staging
-        // URL gets a real local scratch file + an upload on finalize — instead of a
-        // literal local `az:...` directory, a promote that stages nothing, and a
+        // TD-OBJSTORE-4 defect 6: the segment writers below are LOCAL-file
+        // writers. Stage through `StagedSegmentWrite` so a CLOUD target gets a
+        // real local scratch file + an upload on finalize — instead of a literal
+        // local `az:...` directory, a promote that stages nothing, and a
         // false-success that lets WAL deletion destroy the only durable copy. The
-        // recovery path's `file://{tempdir}` and plain local bases take the direct
+        // direct arm uploads to the FINAL key, the staged arm to the staging URL;
+        // the recovery path's `file://{tempdir}` and plain local bases take the
         // zero-copy arm (finalize is a no-op).
         let staged =
             crate::storage::engines::sst::staged_write::StagedSegmentWrite::begin(&staging_url)
@@ -612,12 +663,15 @@ impl SstEngine {
             }
         }
 
-        // Promote the locally staged bytes to the (possibly remote) staging URL
-        // so the atomic commit has a real file to move.
+        // Publish the locally staged bytes: one streaming upload to the final
+        // key (direct arm), an upload to the staging URL for the commit to
+        // move (staged arms), or a local rename. No access tier is set, so L0
+        // output keeps the account default (TD-TIER-1 SC5, at the operation
+        // begin above).
         let _staged_bytes = staged
             .finalize(&self.filesystem_port())
             .await
-            .context("Failed to upload staged segment to the staging URL")?;
+            .context("Failed to upload the staged segment to its target key")?;
 
         // Get actual bytes written from the filesystem
         let fs = self.filesystem().get_filesystem(&staging_url)?;
@@ -635,11 +689,6 @@ impl SstEngine {
         });
         let bytes_written = file_metadata.size;
 
-        let publication_invalidation =
-            crate::storage::engines::sst::search::SegmentListingPublicationGuard::new(
-                self.filesystem(),
-                &atomic_op.final_url,
-            );
         let mut already_materialized = false;
         if recovery_materialization.is_some() {
             // The deterministic segment object is the recovery commit record.
@@ -1336,6 +1385,74 @@ fn is_l0_segment_url(url: &str) -> bool {
     static CODEC: std::sync::LazyLock<FilenameCodec> = std::sync::LazyLock::new(FilenameCodec::new);
     let name = url.rsplit('/').next().unwrap_or(url);
     CODEC.is_tiered_filename(name, "pax") && CODEC.parse_level(name) == 0
+}
+
+/// Whether a flush publishes its segment with ONE streaming upload straight
+/// to its final key (TD-METERDIR-1, the double-upload cost finding).
+///
+/// True only for the WAL-driven PAX flush to an object store:
+///
+/// - `batch_ids` is non-empty: the caller holds a WAL claim, so a failed or
+///   cancelled flush leaves its batches in the WAL and recovery
+///   re-materializes them. Callers that flush without a claim (bulk ingest,
+///   the streaming coordinator, the document service) keep staging.
+/// - PAX: the segment is one object. An ArrowBlock segment is a pair (its
+///   `.idx` sidecar beside it) and is not published as one unit here.
+/// - Not recovery: it already publishes its own deterministic object.
+/// - Remote: on a local filesystem the staging rename is the right atomic
+///   mechanism and costs nothing.
+///
+/// A pure function of its inputs, so every arm can be unit-tested.
+pub(crate) fn publishes_directly(
+    block_format: BlockFormat,
+    recovery_materialization: bool,
+    batch_ids: &[proximadb_kernel::CompactBatchId],
+    final_url: &str,
+) -> bool {
+    block_format == BlockFormat::PaxBlock
+        && !recovery_materialization
+        && !batch_ids.is_empty()
+        && crate::storage::engines::sst::staged_write::StagedSegmentWrite::is_remote_target(
+            final_url,
+        )
+}
+
+/// The L0 segment name for a WAL-driven flush: a pure function of the claimed
+/// batch ids, so a retried flush of the same claim targets the same key and
+/// overwrites identical bytes instead of publishing a second segment.
+///
+/// `L0_{YYYYmmddTHHMMSS}_{8 lowercase hex}.{ext}` — the only shape
+/// compaction's discovery admits (`FilenameCodec::is_tiered_filename`). The
+/// timestamp is the NEWEST claimed batch's own time
+/// (`CompactBatchId::timestamp_ms`), never the clock: it is part of the
+/// claim, and it keeps the name's age ordering monotone with the data's. Two
+/// claims that share a newest millisecond are told apart by the hash, which
+/// covers every batch id in sorted order. No clock and no UUID is read, so
+/// equal input gives an equal name across calls and processes.
+pub(crate) fn deterministic_l0_name(
+    batch_ids: &[proximadb_kernel::CompactBatchId],
+    extension: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut ordered: Vec<proximadb_kernel::CompactBatchId> = batch_ids.to_vec();
+    ordered.sort_unstable();
+    let newest_ms = ordered
+        .last()
+        .map(proximadb_kernel::CompactBatchId::timestamp_ms)
+        .context("a deterministic flush name requires at least one batch id")?;
+    let newest_ms = i64::try_from(newest_ms).context("batch timestamp is out of range")?;
+    let newest = chrono::DateTime::from_timestamp_millis(newest_ms)
+        .context("batch timestamp is not a representable date")?;
+    let mut hasher = Sha256::new();
+    for id in &ordered {
+        hasher.update(id.to_bytes());
+    }
+    let digest = hasher.finalize();
+    let hash8 = hex::encode(&digest[..4]);
+    Ok(format!(
+        "L0_{}_{hash8}.{extension}",
+        newest.format("%Y%m%dT%H%M%S")
+    ))
 }
 
 /// L0 segment count at which compaction arms. Mirrors
@@ -3205,6 +3322,549 @@ mod tests {
             std::env::remove_var("PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH");
             std::env::remove_var("PROXIMADB_PAX_COALESCED_RABITQ");
             std::env::remove_var("PROXIMADB_PAX_WRITE_DIRECTORY_DECODE_KEYS");
+        }
+    }
+
+    // ---- TD-METERDIR-1: one streaming upload to the final key ----
+    //
+    // The publish decision and the segment name are pure functions and are
+    // tested as such. The upload tests run the production flush against the
+    // in-memory `TestObjectStore` registered under `s3`. They cover what the
+    // flush asks of a `FileSystem` — one `write_local_file` to the final key,
+    // no read-back, no delete — and NOT what a provider puts on the wire.
+
+    use crate::storage::persistence::filesystem::test_object_store::{
+        Request, RequestKind, TestObjectStore,
+    };
+    use crate::storage::traits::UnifiedStorageFormat;
+    use proximadb_kernel::CompactBatchId;
+
+    fn batch(timestamp_ms: u64, counter: u16) -> CompactBatchId {
+        CompactBatchId::from_components(timestamp_ms, counter)
+    }
+
+    /// One claim, deliberately not in sorted order.
+    fn claim() -> Vec<CompactBatchId> {
+        vec![
+            batch(1_760_000_000_000, 1),
+            batch(1_760_000_000_500, 7),
+            batch(1_760_000_000_500, 2),
+        ]
+    }
+
+    /// Every arm of the flush is pinned by the input that selects it.
+    #[test]
+    fn direct_publish_covers_only_the_wal_driven_pax_flush_to_object_storage() {
+        let ids = claim();
+        assert!(publishes_directly(
+            BlockFormat::PaxBlock,
+            false,
+            &ids,
+            "s3://b/c/data"
+        ));
+        assert!(publishes_directly(
+            BlockFormat::PaxBlock,
+            false,
+            &ids,
+            "az://container/accounts/1/1/7/data"
+        ));
+        // A local filesystem keeps the staging rename.
+        assert!(!publishes_directly(
+            BlockFormat::PaxBlock,
+            false,
+            &ids,
+            "file:///var/lib/proximadb/7/data"
+        ));
+        assert!(!publishes_directly(
+            BlockFormat::PaxBlock,
+            false,
+            &ids,
+            "/var/lib/proximadb/7/data"
+        ));
+        // An ArrowBlock segment is a segment + sidecar pair.
+        assert!(!publishes_directly(
+            BlockFormat::ArrowBlock,
+            false,
+            &ids,
+            "s3://b/c/data"
+        ));
+        // Recovery publishes its own deterministic object.
+        assert!(!publishes_directly(
+            BlockFormat::PaxBlock,
+            true,
+            &ids,
+            "s3://b/c/data"
+        ));
+        // No WAL claim (bulk ingest, the streaming coordinator, ...).
+        assert!(!publishes_directly(
+            BlockFormat::PaxBlock,
+            false,
+            &[],
+            "s3://b/c/data"
+        ));
+    }
+
+    #[test]
+    fn flush_name_is_a_pure_function_of_the_claim() {
+        // Pinned by an earlier run of this function, in another process.
+        let pinned = "L0_20251009T085320_02c4c503.pax";
+        assert_eq!(deterministic_l0_name(&claim(), "pax").unwrap(), pinned);
+        // The claim's order is not part of its identity, and a second call
+        // gives the same name.
+        let mut reordered = claim();
+        reordered.reverse();
+        assert_eq!(deterministic_l0_name(&reordered, "pax").unwrap(), pinned);
+        // A different claim gets a different name, stamped with ITS newest
+        // batch's time.
+        let mut wider = claim();
+        wider.push(batch(1_760_000_001_000, 1));
+        let wider_name = deterministic_l0_name(&wider, "pax").unwrap();
+        assert_ne!(wider_name, pinned);
+        assert!(
+            wider_name.starts_with("L0_20251009T085321_"),
+            "the newest batch's time names the claim: {wider_name}"
+        );
+        // The same newest millisecond with a different batch: the hash, not
+        // the timestamp field, tells the two claims apart.
+        let same_newest = deterministic_l0_name(&[batch(1_760_000_000_500, 9)], "pax").unwrap();
+        assert_eq!(same_newest, "L0_20251009T085320_969e3f73.pax");
+        assert_ne!(same_newest, pinned);
+        // The extension is the caller's.
+        assert!(
+            deterministic_l0_name(&claim(), "arrow")
+                .unwrap()
+                .ends_with(".arrow")
+        );
+        // No claim: an error, never a name.
+        assert!(deterministic_l0_name(&[], "pax").is_err());
+    }
+
+    #[test]
+    fn flush_name_is_the_shape_compaction_discovers() {
+        use crate::storage::common::compaction_orchestrator::FilenameCodec;
+        let codec = FilenameCodec::new();
+        let name = deterministic_l0_name(&claim(), "pax").unwrap();
+        assert!(codec.is_tiered_filename(&name, "pax"), "{name}");
+        assert_eq!(codec.parse_level(&name), 0);
+        assert_eq!(codec.parse_timestamp(&name), 1_760_000_000);
+        assert!(is_l0_segment_url(&format!("s3://b/c/data/{name}")));
+    }
+
+    /// The child half of `flush_name_is_stable_across_processes`: prints the
+    /// name and nothing else.
+    #[test]
+    fn flush_name_child_prints() {
+        println!("NAME={}", deterministic_l0_name(&claim(), "pax").unwrap());
+    }
+
+    /// Equal input gives an equal name in another process: run this test
+    /// binary on the child test above and compare what it printed. The child
+    /// is selected by test name, so no environment variable is involved.
+    #[test]
+    fn flush_name_is_stable_across_processes() {
+        let mine = deterministic_l0_name(&claim(), "pax").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::engines::sst::flush::tests::flush_name_child_prints",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn this test binary");
+        assert!(
+            output.status.success(),
+            "the child run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let theirs = stdout
+            .lines()
+            .find_map(|line| line.split("NAME=").nth(1))
+            .map(|rest| rest.trim().to_string())
+            .expect("the child must print its name");
+        assert_eq!(theirs, mine);
+    }
+
+    struct RemoteFlush {
+        store: Arc<TestObjectStore>,
+        engine: SstEngine,
+        params: FlushParameters,
+        directory: String,
+    }
+
+    /// A WAL-driven PAX flush whose collection lives on `s3://`, served by
+    /// the in-memory `TestObjectStore`.
+    async fn remote_wal_pax_flush() -> RemoteFlush {
+        use crate::proto::proximadb_v1::{
+            Collection, CollectionConfig, StorageAssignment, StorageEngine,
+        };
+        let store = TestObjectStore::new();
+        let mut filesystem = FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .unwrap();
+        filesystem.register_test_backend("s3", store.clone());
+        let engine = SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(filesystem),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap();
+        let collection_id = "single_upload";
+        let params = FlushParameters {
+            collection_id: Some(collection_id.to_string()),
+            vector_records: vec![
+                create_test_vector("v0", vec![1.0, 0.0, 0.0, 0.0]),
+                create_test_vector("v1", vec![0.0, 1.0, 0.0, 0.0]),
+            ],
+            batch_ids: claim(),
+            force: true,
+            synchronous: true,
+            collection_config: Some(Collection {
+                id: collection_id.to_string(),
+                config: Some(CollectionConfig {
+                    name: collection_id.to_string(),
+                    dimension: 4,
+                    storage_engine: Some(StorageEngine::Sst as i32),
+                    ..Default::default()
+                }),
+                storage_assignment: Some(StorageAssignment {
+                    base_location: "s3://flush-tests".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        RemoteFlush {
+            directory: format!("s3://flush-tests/{collection_id}/data"),
+            store,
+            engine,
+            params,
+        }
+    }
+
+    fn segment_keys(store: &TestObjectStore, directory: &str) -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .keys_under(directory)
+            .into_iter()
+            .filter(|key| key.ends_with(".pax"))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Per-kind request counts and byte totals, for the before/after record.
+    fn tally(requests: &[Request]) -> String {
+        [
+            RequestKind::Put,
+            RequestKind::Get,
+            RequestKind::RangeGet,
+            RequestKind::Head,
+            RequestKind::List,
+            RequestKind::Delete,
+            RequestKind::FailedUpload,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            let mine: Vec<&Request> = requests.iter().filter(|r| r.kind == kind).collect();
+            (!mine.is_empty()).then(|| {
+                format!(
+                    "{kind:?}: {} requests, {} bytes",
+                    mine.len(),
+                    mine.iter().map(|r| r.bytes).sum::<u64>()
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
+
+    /// One streaming upload: the segment's bytes are PUT once, to the final
+    /// key, and the publish reads nothing back and deletes nothing.
+    ///
+    /// The directory publish that follows every flush issues its own LIST,
+    /// ranged GETs and one small conditional PUT; that is on both sides of
+    /// the before/after comparison, so the assertions are by kind and key.
+    #[tokio::test]
+    async fn wal_pax_flush_to_object_storage_uploads_the_segment_once() {
+        let flush = remote_wal_pax_flush().await;
+        let result = flush
+            .engine
+            .do_flush(&flush.params)
+            .await
+            .expect("flush must succeed");
+        let requests = flush.store.requests();
+        println!("segment publish ledger: {}", tally(&requests));
+        for request in &requests {
+            println!("  {request:?}");
+        }
+
+        let segments = segment_keys(&flush.store, &flush.directory);
+        assert_eq!(
+            segments.len(),
+            1,
+            "exactly one segment object: {segments:?}"
+        );
+        let segment_size = flush
+            .store
+            .object(&segments[0])
+            .map(|bytes| bytes.len() as u64)
+            .expect("the segment's bytes");
+        assert_eq!(result.bytes_written, Some(segment_size));
+        assert_eq!(
+            result.file_paths, segments,
+            "the flush reports the final key"
+        );
+
+        let segment_puts: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Put && r.path.ends_with(".pax"))
+            .collect();
+        assert_eq!(segment_puts.len(), 1, "one PUT of the segment's bytes");
+        assert_eq!(segment_puts[0].path, segments[0], "to its final key");
+        assert_eq!(
+            segment_puts.iter().map(|r| r.bytes).sum::<u64>(),
+            segment_size,
+            "bytes PUT equal the segment size, not twice it"
+        );
+
+        let read_backs: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Get)
+            .collect();
+        assert!(
+            read_backs.is_empty(),
+            "the publish must not read a segment back: {read_backs:?}"
+        );
+        let deletes: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Delete)
+            .collect();
+        assert!(
+            deletes.is_empty(),
+            "the publish must delete nothing: {deletes:?}"
+        );
+        assert!(
+            flush
+                .store
+                .keys_under(&format!("{}/__flush", flush.directory))
+                .is_empty(),
+            "no staging object is left behind"
+        );
+    }
+
+    /// The segment is invisible while its upload is in flight and is listed
+    /// exactly once afterwards.
+    #[tokio::test]
+    async fn wal_pax_flush_segment_exists_only_once_its_upload_completes() {
+        let flush = remote_wal_pax_flush().await;
+        let hook_store = flush.store.clone();
+        let directory = flush.directory.clone();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let observed = seen.clone();
+        flush.store.on_next_upload(move || {
+            *observed.lock().unwrap() = Some(hook_store.keys_under(&directory));
+        });
+        let result = flush
+            .engine
+            .do_flush(&flush.params)
+            .await
+            .expect("flush must succeed");
+
+        let during = seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the flush must upload exactly once");
+        assert!(
+            during.is_empty(),
+            "nothing may exist under the final prefix while the upload is in flight: {during:?}"
+        );
+        let listed: Vec<String> = flush
+            .engine
+            .discover_sstable_files(&flush.directory)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.url)
+            .collect();
+        assert_eq!(listed.len(), 1, "listed exactly once: {listed:?}");
+        assert_eq!(listed, result.file_paths);
+    }
+
+    /// Records the prefix operations a flush's commit makes, and forwards
+    /// everything else to the wrapped backend untouched.
+    struct StagingRecorder {
+        inner: Arc<dyn proximadb_storage_filesystem_types::FileSystem>,
+        ops: Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+    }
+
+    impl StagingRecorder {
+        fn log(&self, op: &'static str, path: &str) {
+            self.ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((op, path.to_string()));
+        }
+    }
+
+    proximadb_storage_filesystem_types::forward_filesystem_impl! {
+        impl FileSystem for StagingRecorder => inner;
+        forward [
+            filesystem_type, supports_mmap, range_coalesce_policy,
+            supports_bounded_local_file_write, supports_append,
+            supports_conditional_replace, read_ranges, get_mmap, exists,
+            metadata, write, write_local_file, write_if_absent, append,
+            compare_exchange, create_dir, create_dir_all, copy, move_file,
+            sync, sync_file, sync_data, open_file,
+        ];
+        {
+            // Not the inner's: no caller may downcast past the recorder.
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            async fn read(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
+                self.inner.read(path).await
+            }
+            async fn read_range(
+                &self,
+                path: &str,
+                offset: u64,
+                length: u64,
+            ) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
+                self.inner.read_range(path, offset, length).await
+            }
+            async fn list(
+                &self,
+                path: &str,
+            ) -> proximadb_storage_filesystem_types::FsResult<
+                Vec<proximadb_storage_filesystem_types::DirEntry>,
+            > {
+                self.log("list", path);
+                self.inner.list(path).await
+            }
+            async fn delete(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<()> {
+                self.log("delete", path);
+                self.inner.delete(path).await
+            }
+        }
+    }
+
+    /// `FileSystem` requires `Debug`.
+    impl std::fmt::Debug for StagingRecorder {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StagingRecorder").finish_non_exhaustive()
+        }
+    }
+
+    /// Regression guard: a local target keeps today's publish. The commit
+    /// still goes through the coordinator's staging prefix (it lists `__flush`
+    /// to move the segment and deletes the prefix afterwards), the segment is
+    /// renamed into place, and the name is still generated.
+    #[tokio::test]
+    async fn local_wal_pax_flush_keeps_staging_then_rename() {
+        use crate::proto::proximadb_v1::{
+            Collection, CollectionConfig, StorageAssignment, StorageEngine,
+        };
+        use crate::storage::persistence::filesystem::FilesystemConfig;
+        use crate::storage::traits::UnifiedStorageFormat;
+        let root = tempfile::tempdir().unwrap();
+        let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = ops.clone();
+        let filesystem = {
+            let mut factory = FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .unwrap();
+            factory.wrap_test_backend("file", move |inner| {
+                Arc::new(StagingRecorder { inner, ops: log })
+            });
+            factory
+        };
+        let engine = SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(filesystem),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap();
+        let collection_id = "local_wal_flush";
+        let directory = proximadb_storage_common::storage_path::StoragePath::collection_data_path(
+            root.path().to_string_lossy().as_ref(),
+            collection_id,
+        );
+        let params = FlushParameters {
+            collection_id: Some(collection_id.to_string()),
+            vector_records: vec![create_test_vector("v0", vec![1.0, 0.0, 0.0, 0.0])],
+            batch_ids: claim(),
+            force: true,
+            synchronous: true,
+            collection_config: Some(Collection {
+                id: collection_id.to_string(),
+                config: Some(CollectionConfig {
+                    name: collection_id.to_string(),
+                    dimension: 4,
+                    storage_engine: Some(StorageEngine::Sst as i32),
+                    ..Default::default()
+                }),
+                storage_assignment: Some(StorageAssignment {
+                    base_location: root.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = engine.do_flush(&params).await.expect("flush must succeed");
+        assert_eq!(result.file_paths.len(), 1);
+        let reported = &result.file_paths[0];
+        let published =
+            crate::storage::engines::sst::staged_write::StagedSegmentWrite::local_path_of(reported)
+                .expect("a local flush must report a local path, not a remote URL");
+        let published = std::path::PathBuf::from(published);
+        assert_eq!(
+            published.parent(),
+            Some(std::path::Path::new(&directory)),
+            "published into the collection's data directory"
+        );
+        assert!(published.is_file());
+        let name = published.file_name().unwrap().to_string_lossy();
+        assert!(
+            FilenameCodec::new().is_tiered_filename(&name, "pax"),
+            "the local arm still writes a tiered name: {name}"
+        );
+        assert_ne!(
+            name.as_ref(),
+            deterministic_l0_name(&claim(), "pax").unwrap().as_str(),
+            "the local arm is unchanged and still generates its name"
+        );
+        let staging = std::path::Path::new(&directory).join("__flush");
+        assert!(
+            !staging.exists() || std::fs::read_dir(&staging).unwrap().next().is_none(),
+            "staging is consumed by the rename"
+        );
+        // The commit still goes through the coordinator's staging prefix: it
+        // lists `__flush` to find the segment to move, and deletes the prefix
+        // once the move is done.
+        let ops = ops.lock().unwrap().clone();
+        let staging_prefix = format!("{directory}/__flush");
+        assert!(
+            ops.contains(&("list", staging_prefix.clone())),
+            "the local arm still commits through the staging prefix: {ops:?}"
+        );
+        assert!(
+            ops.contains(&("delete", staging_prefix.clone())),
+            "the local arm still cleans up its staging prefix: {ops:?}"
+        );
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let left = entry.unwrap().file_name();
+            assert!(
+                !left.to_string_lossy().starts_with('.'),
+                "no scratch sibling is left in the data directory: {}",
+                left.to_string_lossy()
+            );
         }
     }
 }

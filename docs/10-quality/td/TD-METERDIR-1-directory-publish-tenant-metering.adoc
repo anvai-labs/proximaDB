@@ -284,6 +284,13 @@ Consequences for the per-request meter (fix step 5):
 [[doubleupload]]
 == Cost finding: a normal flush writes each segment's bytes twice
 
+_Note (2026-11-28):_ the double upload on a normal WAL-driven PAX flush to an object store is
+fixed. The segment is now published with one streaming upload to its final key. It is pinned by
+`wal_pax_flush_to_object_storage_uploads_the_segment_once` in
+`src/storage/engines/sst/flush/mod.rs`, which counts what the flush asks of the `FileSystem`
+through an in-memory stand-in, not what a provider puts on the wire. Everything below is the
+record of what was wrong and stays as written.
+
 Found while completing the census. It is not a metering gap. It is provider spend that no
 meter would create and no meter would remove, and it is larger than any gap in this TD. It
 applies to a normal flush and to in-memory compaction. It does not apply to spill compaction
