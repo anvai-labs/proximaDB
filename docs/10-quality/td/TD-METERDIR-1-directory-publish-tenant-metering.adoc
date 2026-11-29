@@ -1077,27 +1077,39 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28, qualified
   2026-11-29. Once a day, list the configured roots and reconcile every object's size to
-  exactly one tenant or to the operator. The configured roots are every location the server
-  is set to write to an object store: each entry of `storage_locations`, the `metadata_url`
+  exactly one tenant or to the operator. The configured roots are the object-store locations
+  the server writes to. Named so far: each entry of `storage_locations`, the `metadata_url`
   and the WAL and write-buffer directories (`CoreStorageConfig` and `WriteBufferUserConfig` in
   `src/core/config.rs`), the warehouse root (`PROXIMADB_WAREHOUSE_ROOT_URL`), and the queue
   root, the trace sink and the relational spill when their variables point at an object store
   (`PROXIMADB_QUEUE_ROOT`, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
-  `PROXIMADB_RELATIONAL_SPILL_URL`). Deduplicate physical keys across overlapping roots.
+  `PROXIMADB_RELATIONAL_SPILL_URL`). Known and not yet named: the global WAL manifest's
+  location (`global_manifest_url`), index persistence (`PROXIMADB_INDEX_PERSIST_URL`), MLflow
+  artifacts (`PROXIMADB_MLFLOW_ARTIFACTS_URL`) and the writer-epoch control log (`control_url`).
+  A root that is not named is not scanned, its bytes are billed to nobody, and under a
+  bucket-level inventory its bytes keep the totals from matching. Finishing this list is the
+  first task below. Deduplicate physical keys across overlapping roots.
   Qualify coverage against an independent inventory before using the totals for billing. An
   incomplete scan or unresolved ownership prevents billing from that scan. An independent
   inventory is a count of the objects and bytes of a bucket or container that does not come
   from the server's own listing, such as the provider's inventory report or its storage
   metrics. The comparison is of totals: the scan's sum over every configured root in that
-  bucket or container against the inventory's own. Which provider offers which is part of the
-  first task below. Until one is configured, no storage bill is produced from the listing.
+  bucket or container against the inventory's own. The two are taken at different times and
+  never match exactly. The scan passes when its total is within 5% of the inventory's. When it
+  is not, the scan is taken again at the time of day the inventory is produced, and passes if
+  the two are then within 5%. The 5% is a default the operator can set. A difference beyond it
+  prevents billing from that scan and is logged with both numbers. Which provider offers which
+  is part of the first task below. Until one is configured, no storage bill is produced from the
+  listing.
   One S3 listing request returns up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
   Each tenant's prefixes cost at least one request each.
   ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
      far: collection WAL and data use tenant-scoped roots, by default
-     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set and an
-     account known when the collection is created,
+     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set and the
+     catalog minting a typed identity for the collection. It mints none when the creating request
+     resolved no account (`mint_typed_identity_for_collection` in
+     `src/services/collection/manager.rs`). Then the root is
      `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The
      catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
      `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
@@ -1115,7 +1127,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      drops the class. The repository's S3, Azure and GCS backends leave `storage_class` empty
      on listed entries. Until the class of each object can be verified, use aggregate bytes for
      reconciliation and the storage cap. A class total is verified when the independent
-     inventory gives the class of each object, so the tenant's objects can be summed by class
+     inventory is a per-object inventory that gives the class of each object, so the tenant's objects can be summed by class
      from a source other than the server's scan. An inventory or a metric that reports bytes by
      class only for a whole bucket or account verifies the sum over every tenant, and not one
      tenant. A tenant with objects in more than one class is priced by class only when the
@@ -1127,12 +1139,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      the catalog has no lookup from a typed identity to a row, so the live collections' typed
      roots are built from their catalog rows and the object's root is matched against them. A
      failed catalog read, or a scan that did not cover the root, leaves the object unattributed
-     instead. Keep live legacy and shared-prefix objects attributed to their verified owner.
+     instead. Keep live legacy objects attributed to their verified owner. An object's
+     verified owner is the tenant the catalog records for the collection that claims its root.
      A shared-prefix object is one whose key lies under a prefix that belongs to no single
-     collection, such as graph cold storage. An object's verified owner is the tenant the
-     catalog records for the collection that claims its root, or the operator when none does.
+     collection, such as graph cold storage, whose key names a graph and a node. The key names
+     what wrote it, and the registry of that store gives the graph but not a tenant:
+     `GraphCollectionMetadata` (`src/services/graph_collection.rs`) records none today. So such
+     an object cannot yet be given a tenant. It is counted on the operator's line and reported
+     as unattributed, apart from the operator's own data, until each such registry records the
+     tenant. Recording it there is part of this step.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
-     differ by more than 5% of the larger. The 5% is a default the operator can set.
+     differ by more than 5% of the larger. No setting for the 5% exists yet. It is added with
+     the comparison.
   ** How a storage cap uses the counter and the listing is set in step 15.
 . **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
   Answer of 2026-11-28, qualified 2026-11-29. The EC2, EKS and ECS-on-EC2 presets set
