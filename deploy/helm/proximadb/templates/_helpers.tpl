@@ -75,3 +75,19 @@ Return the data directory path
 {{- define "proximadb.dataDir" -}}
 {{- default "/data/proximadb" .Values.proximadb.storage.dataDir }}
 {{- end }}
+
+{{/*
+Refuse value combinations that would put the WAL on an emptyDir, or start a
+server that the WAL-mode volume check refuses (TD-METERDIR-1 step 13).
+Emits nothing when the values are consistent.
+*/}}
+{{- define "proximadb.validateValues" -}}
+{{- $store := .Values.proximadb.storage.objectStoreUrl -}}
+{{- $mode := .Values.proximadb.storage.durabilityMode -}}
+{{- if and $store (eq $mode "local_volume") (not .Values.persistence.enabled) -}}
+{{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set, but persistence.enabled is false: the WAL would be written to an emptyDir and lost when the pod is replaced. Set persistence.enabled=true (the data volume is the WAL volume), or use durabilityMode "object_store_serverless".` -}}
+{{- end -}}
+{{- if and $store (eq $mode "local_volume") (or (empty .Values.proximadb.durableVolume.deploymentId) (empty .Values.proximadb.durableVolume.controlUrl)) -}}
+{{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set: set proximadb.durableVolume.deploymentId and proximadb.durableVolume.controlUrl (the writer-epoch authority, an object-store URL off the volume). The server refuses to start without them.` -}}
+{{- end -}}
+{{- end -}}

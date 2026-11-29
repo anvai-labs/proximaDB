@@ -1,0 +1,68 @@
+{{- if .Values.proximadb.storage.objectStoreUrl }}
+{{/*
+Object-storage deployment (TD-METERDIR-1 step 13): the server configuration
+the chart renders when storage.objectStoreUrl is set — the layout of
+config/cloud-object-store-volume.toml. The collection catalog and collection
+data live on the object store; every local durable root lives on the data
+volume, which is the WAL volume under durabilityMode "local_volume" (the WAL
+root defaults to data_dir/wal). The WAL mode itself is passed to the server as
+PROXIMADB_WAL_DURABILITY_MODE (deployment.yaml). Unset, this template renders
+nothing and the image's own configuration file is used, as before.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "proximadb.fullname" . }}-object-store
+  labels:
+    {{- include "proximadb.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    [server]
+    bind_address = "{{ .Values.proximadb.server.bindAddress }}"
+    port = {{ .Values.proximadb.server.restPort }}
+    data_dir = "{{ include "proximadb.dataDir" . }}"
+
+    [storage]
+    # ignored by the server; the engine is chosen per collection (TD-ENGSEL-1)
+    default_engine = "{{ .Values.proximadb.storage.defaultEngine }}"
+    metadata_url = "{{ .Values.proximadb.storage.objectStoreUrl }}/metadata"
+    # mmap is a local-file primitive; the server fails closed at startup
+    # when it is on for a cloud storage location.
+    mmap_enabled = false
+
+    [[storage.storage_locations]]
+    url = "{{ .Values.proximadb.storage.objectStoreUrl }}/collections"
+    weight = 1
+    tags = ["cloud", "durable", "primary"]
+
+    [storage.optimization]
+    enable_mmap = false
+
+    [storage.wal_config]
+    # On the data volume, with data_dir. The WAL root itself is data_dir/wal
+    # under a "local_volume" mode; under "object_store_serverless" the WAL
+    # goes to the object store per collection.
+    global_manifest_url = "file://{{ include "proximadb.dataDir" . }}/manifest"
+    write_buffer_directory = "file://{{ include "proximadb.dataDir" . }}/write_buffer"
+    enable_wal = {{ .Values.proximadb.storage.wal.enabled }}
+    # `int64`: Helm reads every YAML number as a float, and a float does not
+    # load where the server expects an integer.
+    memory_flush_size_bytes = {{ .Values.proximadb.storage.wal.memoryFlushSizeBytes | int64 }}
+    global_flush_threshold = {{ .Values.proximadb.storage.wal.globalFlushThreshold | int64 }}
+
+    [storage.sst_config]
+    data_directory = "{{ .Values.proximadb.storage.objectStoreUrl }}/collections"
+    mmap_enabled = false
+
+    [api]
+    grpc_port = {{ .Values.proximadb.server.grpcPort }}
+    rest_port = {{ .Values.proximadb.server.restPort }}
+
+    [monitoring]
+    prometheus_port = {{ .Values.proximadb.server.metricsPort }}
+    prometheus_enabled = {{ .Values.metrics.enabled }}
+
+    [logging]
+    level = "{{ .Values.proximadb.logging.level }}"
+    format = "{{ .Values.proximadb.logging.format }}"
+{{- end }}

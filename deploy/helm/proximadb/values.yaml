@@ -49,11 +49,35 @@ proximadb:
     defaultEngine: "sst"  # not read by the server; engine is chosen per collection (TD-ENGSEL-1)
     # Data directory inside the container
     dataDir: "/data/proximadb"
+    # Object-store base URL for the collection catalog and collection data
+    # (TD-METERDIR-1 step 13), e.g. "s3://bucket/proximadb/prod". Set it to run
+    # on object storage: the chart then renders the server configuration
+    # (configmap-object-store.yaml) and starts the server with it. Leave it
+    # empty to keep today's behaviour: the image's own configuration file,
+    # with everything on the data volume.
+    objectStoreUrl: ""
+    # WAL durability mode (TD-METERDIR-1 step 13), passed to the server as
+    # PROXIMADB_WAL_DURABILITY_MODE. "" leaves the mode to be inferred.
+    # "local_volume": the WAL is fsync'd on a mounted volume — the data volume
+    # above, so persistence must be enabled. "object_store_serverless": the
+    # WAL is written to the object store, for compute that cannot mount a
+    # volume.
+    durabilityMode: ""
     # WAL configuration
     wal:
       enabled: true
       memoryFlushSizeBytes: 16777216  # 16MB
       globalFlushThreshold: 4294967296  # 4GB
+
+  # The reattachable volume that holds the WAL under storage.durabilityMode
+  # "local_volume" with object storage (ADR-095 writer-epoch fencing). The
+  # data volume is that volume. Both values are required for that combination
+  # and ignored otherwise.
+  durableVolume:
+    # Names the writer-epoch log; the same on every host that may own the volume.
+    deploymentId: ""
+    # Object-store URL of the writer-epoch authority. Never on the volume.
+    controlUrl: ""
 
   # Logging configuration
   logging:
