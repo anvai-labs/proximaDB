@@ -163,6 +163,59 @@ struct DataSizeRowWrite {
     row: DataSizeRow,
 }
 
+/// A pending delta taken from the ledger for one pass. If the pass's future is
+/// dropped before the delta is settled (the shutdown path runs under a timeout,
+/// and a snapshot caller can be cancelled), `Drop` puts it back, so the next
+/// pass folds it. A delta is settled once it is folded into its target, put
+/// back, or discarded with a dropped collection.
+struct TakenDelta<'a> {
+    ledger: &'a crate::storage::at_rest::AtRestLedger,
+    collection_object_id: u64,
+    delta: i64,
+    armed: bool,
+}
+
+impl TakenDelta<'_> {
+    /// The delta is settled: nothing to put back.
+    fn settle(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TakenDelta<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger
+                .restore_pending(self.collection_object_id, self.delta);
+        }
+    }
+}
+
+// Test seam, the same shape as the compaction path's publication checkpoint.
+// A test can hold the pass right after a collection's delta is taken, before
+// anything is read or written, and drop it there.
+#[cfg(test)]
+tokio::task_local! {
+    static DATA_SIZE_TAKE_CHECKPOINT: (
+        u64,
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+}
+
+/// Hold the pass after `collection_object_id`'s delta is taken, when a test
+/// scoped that collection: signal it, and wait for the test to let go.
+#[cfg(test)]
+async fn data_size_take_checkpoint(collection_object_id: u64) {
+    if let Ok((held_collection, held, resume)) =
+        DATA_SIZE_TAKE_CHECKPOINT.try_with(|checkpoint| checkpoint.clone())
+        && held_collection == collection_object_id
+    {
+        held.notify_one();
+        resume.notified().await;
+    }
+}
+
 /// One pass over the ledger, run under the collection read-modify-write lock.
 /// Every row is read first; then every row that differs from its target is
 /// written in one catalog commit.
@@ -190,8 +243,22 @@ impl DataSizePass<'_> {
     /// value. On first sight the target starts from the row's stored value, and
     /// a row that cannot be resolved or read puts the delta back and leaves no
     /// target. A known target is kept whatever happens to its row.
+    ///
+    /// Until the delta is settled it sits behind a [`TakenDelta`], so a pass
+    /// dropped in between (the shutdown timeout, a cancelled snapshot caller)
+    /// puts it back instead of losing it. A known target settles its delta at
+    /// once; a first sight settles it once its row has been read.
     async fn collect(&mut self, service: &CollectionService, collection_object_id: u64) {
         let delta = self.ledger.take_pending(collection_object_id);
+        let mut taken = TakenDelta {
+            ledger: self.ledger,
+            collection_object_id,
+            delta,
+            armed: delta != 0,
+        };
+        // Test seam: see `data_size_take_checkpoint`.
+        #[cfg(test)]
+        data_size_take_checkpoint(collection_object_id).await;
         let first_sight = self.ledger.target(collection_object_id).is_none();
         // Nothing established yet and nothing to add.
         if first_sight && delta == 0 {
@@ -202,21 +269,18 @@ impl DataSizePass<'_> {
             self.ledger.establish(collection_object_id, target);
             target
         });
+        if target.is_some() {
+            taken.settle();
+        }
         let listed_at = self.listed_at.get(&collection_object_id).copied();
         let Some(identifier) = self
-            .resolve_row(service, collection_object_id, listed_at, delta, first_sight)
+            .resolve_row(service, collection_object_id, listed_at, &mut taken)
             .await
         else {
             return;
         };
         let Some(row) = self
-            .read_row(
-                service,
-                &identifier,
-                collection_object_id,
-                delta,
-                first_sight,
-            )
+            .read_row(service, &identifier, collection_object_id, &mut taken)
             .await
         else {
             return;
@@ -227,6 +291,7 @@ impl DataSizePass<'_> {
         // eating the bytes counted from now on.
         let target = target.unwrap_or_else(|| row.stored.saturating_add(delta).max(0));
         self.ledger.establish(collection_object_id, target);
+        taken.settle();
         if row.stored != target {
             self.writes.push(DataSizeRowWrite {
                 collection_object_id,
@@ -242,15 +307,16 @@ impl DataSizePass<'_> {
     }
 
     /// The catalog row that records the collection, or nothing: forgotten when
-    /// the catalog holds no row for it, unprojected when the catalog could not
-    /// answer.
+    /// the catalog holds no row for it (which settles the delta with it),
+    /// unprojected when the catalog could not answer. On that failure the
+    /// delta is left to `taken`: a first sight's goes back, a known target's
+    /// was settled already.
     async fn resolve_row(
         &mut self,
         service: &CollectionService,
         collection_object_id: u64,
         listed_at: Option<usize>,
-        delta: i64,
-        first_sight: bool,
+        taken: &mut TakenDelta<'_>,
     ) -> Option<crate::catalog::TableIdentifier> {
         match service
             .data_size_row(self.catalog, self.listed, listed_at, collection_object_id)
@@ -259,13 +325,12 @@ impl DataSizePass<'_> {
             DataSizeRowLookup::Found(identifier) => Some(identifier),
             DataSizeRowLookup::NotFound => {
                 self.ledger.forget(collection_object_id);
+                taken.settle();
                 None
             }
             DataSizeRowLookup::Unavailable => {
                 self.not_projected(
                     collection_object_id,
-                    delta,
-                    first_sight,
                     "its catalog row could not be resolved",
                 );
                 None
@@ -280,8 +345,7 @@ impl DataSizePass<'_> {
         service: &CollectionService,
         identifier: &crate::catalog::TableIdentifier,
         collection_object_id: u64,
-        delta: i64,
-        first_sight: bool,
+        taken: &mut TakenDelta<'_>,
     ) -> Option<DataSizeRow> {
         match service
             .read_data_size_row(self.catalog.as_ref(), identifier, collection_object_id)
@@ -290,14 +354,13 @@ impl DataSizePass<'_> {
             Ok(row) => {
                 if row.is_none() {
                     self.ledger.forget(collection_object_id);
+                    taken.settle();
                 }
                 row
             }
             Err(error) => {
                 self.not_projected(
                     collection_object_id,
-                    delta,
-                    first_sight,
                     format!("its catalog row could not be read: {error}"),
                 );
                 None
@@ -305,18 +368,8 @@ impl DataSizePass<'_> {
         }
     }
 
-    /// Leave a target unprojected. A first sight has no target to keep, so its
-    /// delta goes back for the next pass.
-    fn not_projected(
-        &mut self,
-        collection_object_id: u64,
-        delta: i64,
-        first_sight: bool,
-        error: impl Into<String>,
-    ) {
-        if first_sight {
-            self.ledger.restore_pending(collection_object_id, delta);
-        }
+    /// Leave a target unprojected and retry it by the next pass.
+    fn not_projected(&mut self, collection_object_id: u64, error: impl Into<String>) {
         self.unprojected.push((collection_object_id, error.into()));
     }
 
@@ -4940,6 +4993,69 @@ mod tests {
             );
             assert_eq!(row_figure(&catalog, identifier).await, Some(delta + 10));
         }
+        Ok(())
+    }
+
+    /// Bytes at rest: a pass dropped between taking a delta and writing it
+    /// puts the delta back, so the next pass applies it. The shutdown path runs
+    /// under a timeout and a snapshot caller can be cancelled, and before the
+    /// guard both lost that delta: it had been taken from the ledger and only
+    /// an `Err` gave it back.
+    ///
+    /// The drop point is the test seam in `collect` (right after the take), the
+    /// same shape as the compaction path's publication checkpoint: the reads in
+    /// between are in-memory on the default backend, so a test cannot interpose
+    /// on them.
+    #[tokio::test]
+    async fn a_pass_dropped_between_the_take_and_the_write_puts_its_delta_back() -> Result<()> {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let env = crate::testing::collection_service_in_tempdir().await?;
+        let (id, object_id) = create_at_rest_collection(&env, "atrest_dropped").await?;
+        let ledger = Arc::new(AtRestLedger::default());
+        ledger.record(object_id, 400);
+        let catalog = catalog_of(&env).await?;
+        let identifier = row_identifier("atrest_dropped");
+
+        // The pass is held right after the take, then dropped there.
+        let held = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let service = env.service.clone();
+        let pass_ledger = ledger.clone();
+        let pass_held = held.clone();
+        let pass_resume = resume.clone();
+        let pass = tokio::spawn(async move {
+            DATA_SIZE_TAKE_CHECKPOINT
+                .scope((object_id, pass_held, pass_resume), async move {
+                    let mut collections = service.list_collections().await.expect("listed");
+                    service
+                        .apply_pending_data_size_bytes(&pass_ledger, &mut collections)
+                        .await
+                })
+                .await
+        });
+        held.notified().await;
+        assert_eq!(ledger.pending_len(), 0, "the pass has taken the delta");
+        assert_eq!(ledger.target(object_id), None, "and not folded it yet");
+        pass.abort();
+        let _ = pass.await;
+        drop(resume);
+
+        assert_eq!(
+            ledger.pending_len(),
+            1,
+            "the dropped pass put its delta back"
+        );
+        assert_eq!(ledger.target(object_id), None);
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(0));
+
+        // The next pass applies it, once.
+        let (written, collections) = tick(&env, &ledger).await?;
+        assert_eq!(written, 1);
+        assert_eq!(listed_figure(&collections, &id), Some(400));
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(400));
+        assert_eq!(ledger.pending_len(), 0);
         Ok(())
     }
 
