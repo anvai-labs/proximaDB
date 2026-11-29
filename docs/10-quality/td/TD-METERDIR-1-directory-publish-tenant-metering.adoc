@@ -749,16 +749,18 @@ Raw and returned roots can differ after encoding. Passing a returned URL through
 Validate both segment-boundary matching and lossless conversion of the listed key to
 the backend's delete input.
 
-**A fifth trap: the scheme a backend emits need not be the one it was configured with.**
-Each backend
-returns URLs in one fixed form, whichever spelling it was configured with. S3 accepts `s3://`
-and `s3a://` and emits `s3://`. Azure accepts `az://`, `azure://`, `adls://` and `abfs://`, and
-emits `az://`. GCS accepts `gs://` and `gcs://`, and emits `gs://`. With any spelling other than
-the one the backend emits, a filter built from the raw configured root matches nothing. Build it
-from the URLs the listing returns. The accepted spellings are decided in one place,
-`FilesystemScheme::parse_scheme` (`src/storage/persistence/filesystem/scheme_validation.rs`):
-`gs` and `gcs` both resolve to the GCS backend and `adls`, `az` and `azure` to Azure, while
-`s3a` is not listed, so an `s3a://` root never reaches a backend at all.
+**A fifth trap: the scheme a backend emits need not be the one it was configured with.** Each
+backend returns URLs in one fixed form. S3 emits `s3://`. Azure emits `az://`. GCS emits `gs://`.
+Several spellings reach the same backend: `gs://` and `gcs://` both reach GCS, and `az://`,
+`azure://`, `adls://` and `abfs://` all reach Azure. So a root configured as `gcs://x/y` comes
+back from the listing as `gs://x/y/...`, and a filter built from the raw configured root matches
+nothing. Build it from the URLs the listing returns.
+
+Spelling lists are not centralised. The factory dispatches on the scheme enum
+(`FilesystemScheme::parse_scheme`, `src/storage/persistence/filesystem/scheme_validation.rs`),
+which does not list `s3a`, so an `s3a://` root is refused before any backend sees it. The
+individual backends' URL parsers, the config loader and the metering code each keep their own
+lists, and they do not agree. Do not reason from one of them about another.
 
 **A sixth trap: `file://` must keep working.** A fix written only for object stores breaks the
 local case. The local listing is not recursive, it returns directories, and listing an absent
