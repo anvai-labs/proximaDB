@@ -3385,6 +3385,7 @@ jobs:
             pgwire_cancel_e2e \
             pgwire_relational_native_read_after_write_e2e \
             pgwire_td064_write_tenant_isolation_e2e \
+            pgwire_ownerless_document_create_e2e \
             native_route_pgwire_e2e \
             native_join_pgwire_e2e \
             rel_agg_arith_projection_e2e \
