@@ -735,8 +735,8 @@ Consequences for billing:
 * No tenant is charged for them. The at-rest snapshot is built from `list_collections`, and a
   dropped collection is no longer listed, so its bytes appear in no account's figure today.
   Fixing the at-rest defect would not change that.
-* From the daily listing (fix step 12, answer of 2026-11-28) they appear on the operator's line
-  as left behind by a drop. The operator pays for them until the leak is fixed, and can see it.
+* Once fix step 12 produces a storage bill, they appear on the operator's line as left behind
+  by a drop. Until the leak is fixed, the operator pays for them.
 * Any early-deletion charge that a real drop would have incurred is not incurred, because
   nothing is deleted.
 
@@ -920,7 +920,7 @@ points the write buffer at the object store. Fix step 13.
 +
 *Answer, 2026-11-28, qualified 2026-11-29: the bill is computed from the bucket.* Once a day
 the server lists the configured roots. Reconcile ownership and storage classes before using
-the scan as the billing input, as described in step 12. Until then the daily inventory
+the scan as the billing input, as described in step 12. Until then the daily scan
 estimates the provider charge: an object's class sets its price, some S3 classes bill each
 object at a minimum of
 128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
@@ -1072,7 +1072,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   even when storage cleanup reports an error. Keep that record until cleanup succeeds
   or durably hand the roots off to an idempotent cleanup job. Before step 11 lands,
   step 12 attributes confirmed drop leftovers to the operator. A failed catalog read
-  or an incomplete inventory does not establish that a collection was dropped.
+  or an incomplete scan does not establish that a collection was dropped.
   This change gets its own adversarial review.
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28, qualified
@@ -1110,9 +1110,12 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      before pricing mixed-class storage.
   ** Classify confirmed drop leftovers on the operator's line until step 11 removes them.
      An object is a confirmed drop leftover when its root is a collection root, legacy or
-     typed, and the catalog holds no row for that collection id. A failed catalog read, or an
-     inventory that did not cover the root, leaves the object unattributed instead. Keep live
-     legacy and shared-prefix objects attributed to their verified owner.
+     typed, and no live collection claims that root. A legacy root is claimed by the row the
+     catalog's object-id index returns for its id. A typed root carries the typed identity, and
+     the catalog has no lookup from a typed identity to a row, so the live collections' typed
+     roots are built from their catalog rows and the object's root is matched against them. A
+     failed catalog read, or a scan that did not cover the root, leaves the object unattributed
+     instead. Keep live legacy and shared-prefix objects attributed to their verified owner.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than a stated share.
   ** How a storage quota uses the counter and the listing is set in step 15.
@@ -1169,7 +1172,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   cap also requires accounting for remaining budget across concurrent requests and fan-out,
   including outstanding work. Until that enforcement is verified, describe the checks as
   admission limits with possible overshoot. Recalibrate from the first month of metered data.
-. **Let a storage class change after creation, for new writes only.** Answer of 2026-11-28. A
+. **Let a storage class change after creation, for new writes only.** Answer of 2026-11-28,
+  with clearing answered on 2026-11-29. A
   collection's class can be changed after creation, and cleared back to the account default.
   A clear is a change on the same terms. The change applies to objects written from
   then on that carry the collection's class. Today those are compaction outputs only. Flushed
@@ -1287,7 +1291,7 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   and objects owned by the operator. A partial LIST or unavailable ownership record must
   prevent billing from the affected scan.
 * The class split (step 12) reconciles each storage class independently and verifies that
-  the class totals sum to each tenant's inventory. Until then, aggregate totals feed
+  the class totals sum to each tenant's scan total. Until then, aggregate totals feed
   reconciliation and quotas.
 * WAL mode (step 13): with data on an object store and the WAL mode explicitly set to
   `local_volume`, the server refuses to start when no durable volume is configured, and says so.
