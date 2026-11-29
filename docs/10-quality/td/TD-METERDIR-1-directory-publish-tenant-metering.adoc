@@ -252,7 +252,8 @@ read. It reports the number of ranges to `record_batched_ranges`
 and also records that many GET operations. One call there adds N to GETs-total and N to
 requests-total. Its code labels the number an upper bound. The recorder is installed at
 every server boot (`src/database.rs`) and serves graph cold segments, the Iceberg bridge and
-the ranged segment reader. Neither recorder takes its count back when the call fails.
+the ranged segment reader. The second recorder emits counts after a successful batched
+read. The DataFusion recorder emits before the read and retains its counts on failure.
 +
 Why it matters for billing: the code documents GETs-total as the billing input for the
 physical part of the two-part KRU rate, with the rate card applied by the control plane.
@@ -274,7 +275,8 @@ Consequences for the per-request meter (fix step 5):
   recording on GCS, not add to it.
 * Both multi-range recorders are replaced: the DataFusion reader's `TracingObjectStore` and
   the second stack's `ProximaObjectStore::get_ranges`. Fixing the first alone leaves
-  GETs-total over-counting every batched read on the second stack.
+  the second stack recording requested ranges instead of physical GETs when the client
+  coalesces a successful batch.
 * The meter has to settle the two read meters on one definition of a billed request before
   it can retire either. Until then the GETs-total and requests-total figures are not
   comparable with each other or with a provider bill.
@@ -804,13 +806,12 @@ What a safe fix needs, all of them:
 . On an object store, do not delete the prefix key itself. If a delete of it is attempted
   and it is absent, treat that as success. On `file://` the root is a real directory and must
   be removed.
-. If `remove_dir_all` is also overridden on the cloud backends, override it too in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under all
-  three. The third matters most: with encryption configured it is returned in production, not
-  only under a test gate. None of the three overrides it today, so each forwarding override
-  is new code. It must call the inner backend's `remove_dir_all`. On `EncryptedFilesystem`
-  it must keep the name mapping: objects are stored as `name.ext.enc` and listed by their
-  plain name.
+. If cloud backends get a `remove_dir_all` override, preserve the wrapper behavior
+  on any route that uses it. Preserve `CountingFileSystem`'s existing read and byte
+  instrumentation. `FaultInjectingFileSystem` must still inject failures on individual
+  deletes, and
+  `EncryptedFilesystem` must preserve the mapping from logical names to stored
+  `name.ext.enc` objects. Test under all three.
 . A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
   must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
   all, because the listing is delimited, so it proves nothing there; those backends need a
@@ -977,10 +978,8 @@ settle the at-rest source (the question on it) with a reconciliation against the
   the root, filtering the returned keys to those under `{root}/`, and deleting only those
   objects. Put the filter in `cleanup_storage_directories` in the collection manager, so that
   no filesystem wrapper can bypass it. On an object store, do not delete the prefix key
-  itself, and do not gate on `exists`. If `remove_dir_all` is also overridden on the cloud
-  backends, override it too in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`, forwarding to
-  the inner backend. Keep the
+  itself, and do not gate on `exists`. Preserve existing instrumentation, per-object
+  delete fault injection and encrypted name mapping on every cleanup route. Keep the
   `file://` path working, including removal of the root directory itself. Test per backend.
   On GCS the test must
   have a sibling collection whose id shares the prefix and must assert the sibling survives.
@@ -1027,12 +1026,10 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   multi-range read. Compare ledger counts and bytes with provider requests in each test.
 ** The multi-range read is tested once per recorder: through the DataFusion reader's
    `TracingObjectStore`, and through the second stack's `ProximaObjectStore::get_ranges`.
-*** The read asks for a touching pair of ranges and a third far from them, which coalesce
-    into two requests on every store a test can use. Only a cloud URL coalesces ranges up
-    to 1 MiB apart. `file://` coalesces only touching ranges, and `memory://` issues no
-    request, so a test on either cannot stand in for a provider. Assert the ledger records
-    two GETs and their bytes. The bytes are exact for a touching pair. For ranges with a
-    gap the provider also transfers the gap, which no recorder counts.
+*** Use a cloud backend or emulator with an independent provider request counter in
+    both cases. Request a touching pair and a third range more than 1 MiB away. Assert the
+    traced backend sends two GETs and the ledger records their count and bytes. The
+    touching pair introduces no extra bytes between the requested ranges.
 ** A concurrent two-tenant case runs the two queries overlapping, on one location, with
    each tenant's own cache entry warmed beforehand. Use distinct provider request or byte
    totals for the two tenants and check each tenant's exact ledger delta. Require at least
