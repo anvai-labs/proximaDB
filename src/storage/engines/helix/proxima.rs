@@ -3,7 +3,7 @@
 //! This module bridges HELIX-specific clustering with the shared Proxima
 //! block structures used across SST, SWIFT, and other engines.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -700,13 +700,8 @@ pub(crate) async fn read_helix_header_optimized(
     let header_data = filesystem
         .read_range(path_str, header_offset, header_size)
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read header at offset {} size {}: {}",
-                header_offset,
-                header_size,
-                e
-            )
+        .with_context(|| {
+            format!("reading HELIX header at offset {header_offset} size {header_size}")
         })?;
 
     // MANUAL DESERIALIZATION: Read header fields in fixed order matching writer

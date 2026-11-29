@@ -203,6 +203,52 @@ pub fn newest_live_copy(
     (!newest.is_dead(now_ns)).then_some(newest)
 }
 
+/// Read every row from a HELIX segment, including dead copies.
+pub(super) async fn read_sstable_records(
+    filesystem: &dyn FileSystem,
+    path: &std::path::Path,
+) -> Result<Vec<proximadb_records::ProximaRecord>> {
+    // Read file data
+    let file_data = filesystem
+        .read(path.to_str().context("invalid HELIX segment path")?)
+        .await?;
+    let mut cursor = std::io::Cursor::new(file_data);
+
+    // Skip magic and version
+    cursor.set_position(8);
+
+    // Read number of blocks
+    let mut num_blocks_bytes = [0u8; 4];
+    std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
+    let num_blocks = u32::from_le_bytes(num_blocks_bytes);
+
+    let mut records = Vec::new();
+
+    // Read blocks
+    for _ in 0..num_blocks {
+        // Read block size
+        let mut size_bytes = [0u8; 4];
+        std::io::Read::read_exact(&mut cursor, &mut size_bytes)?;
+        let block_size = u32::from_le_bytes(size_bytes) as usize;
+
+        let start = usize::try_from(cursor.position()).context("invalid HELIX block offset")?;
+        let end = start
+            .checked_add(block_size)
+            .context("invalid HELIX block size")?;
+        let block_data = cursor
+            .get_ref()
+            .get(start..end)
+            .context("truncated HELIX block")?;
+        use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+        let block = ProximaDataBlock::deserialize(block_data, None)?;
+        cursor.set_position(end as u64);
+
+        records.extend(block.records);
+    }
+
+    Ok(records)
+}
+
 /// Find a specific vector by ID
 pub async fn find_vector_by_id(
     filesystem: &Arc<

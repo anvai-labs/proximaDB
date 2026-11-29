@@ -732,39 +732,7 @@ impl LeveledCompactor {
 
     /// Every row of one SSTable, dead or alive, unresolved.
     async fn read_sstable(&self, path: &std::path::Path) -> Result<Vec<ProximaRecord>> {
-        // Read file data
-        let file_data = self.filesystem.read(path.to_str().unwrap_or("")).await?;
-        let mut cursor = std::io::Cursor::new(file_data);
-
-        // Skip magic and version
-        cursor.set_position(8);
-
-        // Read number of blocks
-        let mut num_blocks_bytes = [0u8; 4];
-        std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
-        let num_blocks = u32::from_le_bytes(num_blocks_bytes);
-
-        let mut records = Vec::new();
-
-        // Read blocks
-        for _ in 0..num_blocks {
-            // Read block size
-            let mut size_bytes = [0u8; 4];
-            std::io::Read::read_exact(&mut cursor, &mut size_bytes)?;
-            let block_size = u32::from_le_bytes(size_bytes) as usize;
-
-            // Read block data
-            let mut block_data = vec![0u8; block_size];
-            std::io::Read::read_exact(&mut cursor, &mut block_data)?;
-
-            // Deserialize block
-            use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-            let block = ProximaDataBlock::deserialize(&block_data, None)?;
-
-            records.extend(block.records);
-        }
-
-        Ok(records)
+        super::readers::read_sstable_records(self.filesystem.as_ref(), path).await
     }
 
     /// Trigger re-clustering at max level
@@ -1702,6 +1670,195 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_missing_helix_segment_remains_an_error() {
+        use crate::storage::persistence::filesystem::FilesystemError;
+
+        let mut attempts = Vec::new();
+        let result = super::super::HelixEngine::retry_after_missing_segment(|refresh| {
+            attempts.push(refresh);
+            async move {
+                Err::<(), _>(
+                    FilesystemError::NotFound(if refresh {
+                        "replacement.helix".into()
+                    } else {
+                        "source.helix".into()
+                    })
+                    .into(),
+                )
+            }
+        })
+        .await;
+        let error = result.expect_err("a failed retry must reach the caller");
+        assert_eq!(attempts, [false, true]);
+        assert!(matches!(
+            error.downcast_ref::<FilesystemError>(),
+            Some(FilesystemError::NotFound(path)) if path == "replacement.helix"
+        ));
+    }
+
+    #[tokio::test]
+    async fn helix_readers_rediscover_after_compaction_retires_a_listed_source() -> Result<()> {
+        use crate::core::search::SearchMode;
+        use crate::proto::proximadb_v1::{Collection, StorageAssignment};
+        use crate::storage::persistence::filesystem::{DirEntry, FilesystemConfig, FsResult};
+        use crate::storage::traits::{StorageQueryContext, UnifiedStorageFormat};
+        use proximadb_search_types::search_params::SearchParams;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        enum Reader {
+            FullScan,
+            Lookup,
+            Search(SearchMode),
+        }
+
+        #[derive(Debug)]
+        struct RetireDuringRead {
+            inner: Arc<dyn FileSystem>,
+            data_url: String,
+            source: PathBuf,
+            replacement: PathBuf,
+            listings: Arc<AtomicUsize>,
+            retire_on_list: bool,
+            source_ranges: AtomicUsize,
+        }
+
+        proximadb_storage_filesystem_types::forward_filesystem_impl! {
+            impl FileSystem for RetireDuringRead => inner;
+            forward [
+                write, append, delete, exists, metadata, create_dir,
+                create_dir_all, filesystem_type, sync, sync_file, sync_data, open_file,
+            ];
+            {
+                fn as_any(&self) -> &dyn std::any::Any {
+                    self
+                }
+
+                async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+                    self.inner.read(path).await
+                }
+
+                async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
+                    let data = self.inner.read_range(path, offset, length).await?;
+                    // Discovery reads the footer and then the header. Retire
+                    // the source after that so the search task sees its loss.
+                    if !self.retire_on_list
+                        && path.ends_with("/L0_source.helix")
+                        && self.source_ranges.fetch_add(1, Ordering::Relaxed) == 1
+                    {
+                        tokio::fs::rename(&self.source, &self.replacement).await?;
+                    }
+                    Ok(data)
+                }
+
+                async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
+                    let entries = self.inner.list(path).await?;
+                    if path == self.data_url
+                        && self.listings.fetch_add(1, Ordering::Relaxed) == 0
+                        && self.retire_on_list
+                    {
+                        tokio::fs::rename(&self.source, &self.replacement).await?;
+                    }
+                    Ok(entries)
+                }
+            }
+        }
+
+        for reader in [
+            Reader::FullScan,
+            Reader::Lookup,
+            Reader::Search(SearchMode::Exact),
+            Reader::Search(SearchMode::approximate()),
+        ] {
+            let root = tempfile::tempdir()?;
+            let data = root.path().join("test_collection/data");
+            tokio::fs::create_dir_all(&data).await?;
+            let base_url = format!("file://{}", root.path().display());
+            let data_url = format!("{base_url}/test_collection/data");
+            let source = data.join("L0_source.helix");
+            let replacement = data.join("L1_replacement.helix");
+            let listings = Arc::new(AtomicUsize::new(0));
+            let mut factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
+            let (_, fs) = compactor_in(&data).await;
+            let record = vrec("retained", 500, 1, None, true);
+            l0_file(
+                &fs,
+                &data,
+                "L0_source.helix",
+                std::slice::from_ref(&record),
+                false,
+            )
+            .await;
+
+            factory.wrap_test_backend("file", |inner| {
+                Arc::new(RetireDuringRead {
+                    inner,
+                    data_url: data_url.clone(),
+                    source,
+                    replacement,
+                    listings: listings.clone(),
+                    retire_on_list: !matches!(reader, Reader::Search(_)),
+                    source_ranges: AtomicUsize::new(0),
+                })
+            });
+            let engine = super::super::HelixEngine::new_with_orchestrator_and_filesystem(
+                "test_collection".to_string(),
+                HelixConfig {
+                    parallel_search_enabled: true,
+                    parallel_search_threshold: 1,
+                    ..HelixConfig::default()
+                },
+                root.path().join("engine"),
+                None,
+                None,
+                Some(Arc::new(factory)),
+                None,
+            )
+            .await?;
+
+            match reader {
+                Reader::Search(mode) => {
+                    let ctx = StorageQueryContext::new(
+                        Arc::new(SearchParams {
+                            search_mode: mode,
+                            top_k: Some(1),
+                            ..SearchParams::single_vector(record.vector)
+                        }),
+                        Arc::new(Collection {
+                            id: "test_collection".to_string(),
+                            storage_assignment: Some(StorageAssignment {
+                                base_location: base_url,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    );
+                    let rows = engine.search_vectors_unified(&ctx).await?;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].id, "retained");
+                }
+                Reader::Lookup => {
+                    let row = engine
+                        .vector_by_id("test_collection", &base_url, "retained")
+                        .await?;
+                    assert_eq!(
+                        row.as_ref().map(|record| record.oid.as_str()),
+                        Some("retained")
+                    );
+                }
+                Reader::FullScan => {
+                    let rows = engine
+                        .read_all_records("test_collection", Some(&data_url))
+                        .await?;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].oid, "retained");
+                }
+            }
+            assert_eq!(listings.load(Ordering::Relaxed), 2);
+        }
         Ok(())
     }
 
