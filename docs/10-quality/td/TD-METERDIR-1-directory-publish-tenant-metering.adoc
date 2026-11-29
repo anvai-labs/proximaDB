@@ -887,10 +887,11 @@ What follows, given what <<premise>> and <<doubleupload>> found:
   flush, the directory publish and the compaction check, is unaffected. It is a change to the
   publish protocol, not to metering. It was answered on 2026-11-28: fix it, in #2589. Metering
   comes first either way: the meter shows whether the fix delivered.
-. *When no tenant resolves*, the request is recorded against an explicit operator account. It
-  is never dropped from the ledger, and it never fails the I/O: a segment write cannot be
-  skipped. Unattributed cost becomes a visible line rather than an absorbed one. This rule was
-  confirmed on 2026-11-28. The sixth answer below adds two cases.
+. *Cost that no tenant caused is a visible line, not an absorbed one.* Nothing is dropped from
+  the ledger, and the I/O never fails because of accounting: a segment write cannot be skipped.
+  Work on a collection is charged to that collection's owner. Only work that serves no tenant
+  is recorded against a visible operator account. A request with no tenant is refused. That is
+  the sixth answer below, given 2026-11-28.
 
 Questions put to the owner on 2026-11-28, each followed by the answer given the same day. They
 are recorded here so that each answer sits next to its question:
@@ -922,8 +923,8 @@ prefixes that hold each tenant's objects. The total is the tenant's billed bytes
 provider charges for what is in the bucket, so that figure tracks the bill. It is not the bill
 to the cent: an object's class sets its price, some S3 classes bill each object at a minimum of
 128 KB, and a day's churn falls between two listings. The catalog counter stays as the live
-gauge and drives the quota check, with the listing behind it (step 15), and is compared with the
-listing daily. Two limits were found while preparing it, and both belong to the work: a listing
+gauge and the quota check, and is compared with the listing daily. How the quota check also uses
+the listing is in step 15. Two limits were found while preparing it, and both belong to the work: a listing
 returns each object's size but not its storage class, through the APIs in use today, and not
 every object sits under a tenant prefix. Fix step 12 holds both, with the map of prefixes.
 . *Storage classes: answered 2026-11-28.* A tenant may choose a colder online tier. Archive
@@ -1102,21 +1103,29 @@ a tenant whose objects sit in different classes can be priced (<<tiers>>).
   with the WAL on a mounted volume. A preset for a launch type that cannot mount a volume sets
   `object_store_serverless`. A check already refuses to start when a durable local root lies
   off the configured volume: `check_durable_roots_on_volume`, in
-  `apps/proximadb-server/src/writer_epoch.rs`. It runs only when `[oltp.durable_volume]` is
-  configured, and nothing ties it to `local_volume`. So a server that declares `local_volume`
-  without the volume configured puts its WAL wherever `wal_local_dir` points, unchecked. A
-  wrong preset would then put the WAL on a container's ephemeral disk and lose it when the task
-  stops. Extend that check rather than add a second one: with `local_volume` declared, the
-  server refuses to start unless the durable volume is configured and the WAL root resolves
-  under it, unless the operator overrides by name.
+  `apps/proximadb-server/src/writer_epoch.rs`. It runs only when a durable volume is configured,
+  through `[oltp.durable_volume]` or `PROXIMADB_OLTP_DURABLE_VOLUME`, and nothing ties it to the
+  WAL mode. A server can therefore run with its data on an object store, its WAL on a local
+  disk and no durable volume configured. The WAL then sits at `wal_local_dir`, or at
+  `{data_dir}/wal` when that is unset, unchecked. A wrong preset would put it on a container's
+  ephemeral disk and lose it when the task stops. Extend that check rather than add a second
+  one. When the data is on an object store and the resolved WAL mode is `local_volume`, whether
+  declared or inferred from a set `wal_local_dir`, the server refuses to start unless the
+  durable volume is configured and the WAL root resolves under it, unless the operator
+  overrides by name. A deployment that keeps everything on local storage, such as a developer
+  machine or the test suite, resolves to `local_volume` as well and is not refused: there the
+  WAL and the data share one disk, so the guard for the WAL alone does not apply. That scope is
+  the author's choice. The owner set the guard and not its trigger.
 . **Refuse a collection created without a tenant on a multi-tenant server.** Answer of
   2026-11-28. First enumerate every path that creates a collection or a table and record which
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
   System collections record the operator as owner. A single-tenant server is unchanged. Older
   unowned collections keep the backfill.
 . **Enforce the free-tier budget.** Answer of 2026-11-28. A tenant with no tier stamp is
-  `tier1`. This step gives `tier1` a budget of 5 GB at rest, 1M read requests and 50k write and
-  list requests a month, and 1 query a second. The caps are hard limits in the tier config
+  `tier1`. Applying the free budget to `tier1` is the author's assumption: the owner set a free
+  budget and not which tier is free. This step gives `tier1` a budget of 5 GB at rest, 1M read
+  requests and 50k write and list requests a month, and 1 query a second. The caps are hard
+  limits in the tier config
   (`config/tier-config.json`). That file's header keeps prices and billing primitives for the
   operator's overlay, so the compiled file carries limits and no price. The budget guard
   (`src/catalog/budget_guard.rs`) already returns an error that names the cap and suggests an
@@ -1243,10 +1252,11 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The class split (step 12): once the listing carries the storage class, a tenant whose
   objects sit in two classes has its total split between them. Until then the bill carries the
   total only.
-* WAL mode (step 13): with `local_volume` declared and no durable volume configured, the
-  server refuses to start and says so. With the volume configured and the WAL root outside it,
-  it refuses to start and names the root. With the WAL root on the volume it starts. Every
-  preset declares a mode.
+* WAL mode (step 13): with data on an object store and the WAL mode resolved to
+  `local_volume`, the server refuses to start when no durable volume is configured, and says so.
+  With the volume configured and the WAL root outside it, it refuses to start and names the
+  root. With the WAL root on the volume it starts. With everything on local storage and no
+  volume configured, it starts as it does today. Every preset declares a mode.
 * Ownerless create (step 14): on a multi-tenant server every creation path fails without a
   tenant, and the test enumerates the paths. A single-tenant server still creates. A system
   collection records the operator as owner.
