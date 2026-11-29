@@ -203,11 +203,12 @@ What is missing:
   table-open cache stores discovery only, and the process-wide filesystem factory returns
   plain backends. A future reusable session must bind a fresh wrapper to each query.
   Sharing a previously wrapped store sends tenant B's reads into A's trace. While A's query
-  is still running, they are emitted under A's tenant when it ends, because the billing
-  observer runs once per query, on A's trace, with A's tenant
-  (`instrument_with_stable_tenant` in `io_trace.rs`). After A's query has ended they are
-  still counted on A's trace, and nothing emits that trace again, so they are billed to
-  nobody. Fix step 5 verifies ownership across overlapping tenant queries.
+  is still running, they are emitted under A's tenant when it ends normally, because the
+  billing observer runs once per query, after its future completes, on A's trace, with A's
+  tenant (`instrument_with_stable_tenant` in `io_trace.rs`). A query dropped before that
+  point emits nothing, B's reads included. After A's query has ended they are still counted
+  on A's trace, and nothing emits that trace again, so they are billed to nobody. Fix step 5
+  verifies ownership across overlapping tenant queries.
 * **The estimates diverge from the requests.** One `"flush_write"` is recorded per flush. The
   next section counts what such a flush really issues: per segment an upload, a HEAD, a GET, a
   second upload and a DELETE, and per flush two LISTs and a DELETE.
@@ -244,6 +245,15 @@ Both were verified in the code at develop `6f36fd851`.
   neighbouring ranges into one request, so GETs-total can exceed the requests the provider
   served.
 +
+A second recorder disagrees with the first. `ProximaObjectStore::get_ranges`
+(`crates/storage/proximadb-object-store/src/lib.rs`) is the second storage stack's batched
+read. It reports the number of ranges to `record_batched_ranges`
+(`src/storage/persistence/filesystem/mod.rs`), which adds that number to the range counter
+and also records that many GET operations. One call there adds N to GETs-total and N to
+requests-total. Its code labels the number an upper bound. The recorder is installed at
+every server boot (`src/database.rs`) and serves graph cold segments, the Iceberg bridge and
+the ranged segment reader. Neither recorder takes its count back when the call fails.
++
 Why it matters for billing: the code documents GETs-total as the billing input for the
 physical part of the two-part KRU rate, with the rate card applied by the control plane.
 The rate card is outside this repository, so whether money moves on that counter today is
@@ -262,6 +272,9 @@ Consequences for the per-request meter (fix step 5):
 * A recorder added per page on every backend would count each GCS page twice, because GCS
   already records one LIST per page. The meter has to replace the existing per-page
   recording on GCS, not add to it.
+* Both multi-range recorders are replaced: the DataFusion reader's `TracingObjectStore` and
+  the second stack's `ProximaObjectStore::get_ranges`. Fixing the first alone leaves
+  GETs-total over-counting every batched read on the second stack.
 * The meter has to settle the two read meters on one definition of a billed request before
   it can retire either. Until then the GETs-total and requests-total figures are not
   comparable with each other or with a provider bill.
@@ -794,7 +807,10 @@ What a safe fix needs, all of them:
 . If `remove_dir_all` is also overridden on the cloud backends, override it too in
   `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under all
   three. The third matters most: with encryption configured it is returned in production, not
-  only under a test gate.
+  only under a test gate. None of the three overrides it today, so each forwarding override
+  is new code. It must call the inner backend's `remove_dir_all`. On `EncryptedFilesystem`
+  it must keep the name mapping: objects are stored as `name.ext.enc` and listed by their
+  plain name.
 . A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
   must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
   all, because the listing is delimited, so it proves nothing there; those backends need a
@@ -926,7 +942,9 @@ settle the at-rest source (the question on it) with a reconciliation against the
   active and captured traces so their logical read counters cannot duplicate provider entries.
   Two things this step has to settle first, see <<readmeters>>: replace the per-page LIST
   recording on GCS rather than adding to it, and bring the GETs-total and requests-total
-  meters onto one definition of a billed request before retiring either. A task-local
+  meters onto one definition of a billed request before retiring either. That definition
+  replaces both multi-range recorders, `TracingObjectStore` and
+  `ProximaObjectStore::get_ranges`. A task-local
   scope check cannot identify the accounting owner: a worker can still record through
   a captured trace. Keep captured handles query-scoped, and verify that overlapping
   queries with the discovery cache enabled each contribute only their own requests.
@@ -961,7 +979,8 @@ settle the at-rest source (the question on it) with a reconciliation against the
   no filesystem wrapper can bypass it. On an object store, do not delete the prefix key
   itself, and do not gate on `exists`. If `remove_dir_all` is also overridden on the cloud
   backends, override it too in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Keep the
+  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`, forwarding to
+  the inner backend. Keep the
   `file://` path working, including removal of the root directory itself. Test per backend.
   On GCS the test must
   have a sibling collection whose id shares the prefix and must assert the sibling survives.
@@ -1005,21 +1024,33 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   requests issued.
 * The ledger charges each physical read once. Tests cover a query with an active trace,
   a spawned DataFusion reader with only a captured trace, a multi-page LIST and a
-  multi-range read with three requested ranges that coalesce into two provider GETs.
-  Compare ledger counts and bytes with provider requests in each test. For the coalesced
-  read, assert the ledger records both physical GETs and their bytes.
+  multi-range read. Compare ledger counts and bytes with provider requests in each test.
+** The multi-range read is tested once per recorder: through the DataFusion reader's
+   `TracingObjectStore`, and through the second stack's `ProximaObjectStore::get_ranges`.
+*** The read asks for a touching pair of ranges and a third far from them, which coalesce
+    into two requests on every store a test can use. Only a cloud URL coalesces ranges up
+    to 1 MiB apart. `file://` coalesces only touching ranges, and `memory://` issues no
+    request, so a test on either cannot stand in for a provider. Assert the ledger records
+    two GETs and their bytes. The bytes are exact for a touching pair. For ranges with a
+    gap the provider also transfers the gap, which no recorder counts.
 ** A concurrent two-tenant case runs the two queries overlapping, on one location, with
    each tenant's own cache entry warmed beforehand. Use distinct provider request or byte
    totals for the two tenants and check each tenant's exact ledger delta. Require at least
    one provider read by a worker holding only a captured trace handle.
-*** The case needs two preconditions or it never reaches the cache: the table-open cache
-    is on (`PROXIMADB_OLAP_TABLE_CACHE`, off by default), and the location has no table
-    base, because manifest-managed bases bypass the cache. The test asserts the cache was
-    hit: `table_open_hits` is 1 in the trace snapshot of each tenant's query.
+*** The case needs three preconditions or it never reaches the cache. The table-open cache
+    is on: `PROXIMADB_OLAP_TABLE_CACHE`, off by default, read once and remembered, so the
+    test sets it before the process reads it. The location is external Parquet with no
+    table base: every MATERIALIZEd table sits under a `/data` base, and those bypass the
+    cache. And each tenant's entry is warmed before its query. The hit shows as
+    `table_open_hits` equal to 1 in each tenant's trace snapshot, one per statement.
 *** What the case guards: the cache stores discovery only and a hit still builds a fresh
     wrapped store per query (`from_cached`, then `build_traced_store`, then
     `TracingObjectStore::wrap`). A cache hit must leave attribution unchanged. This case
     turns red if the cache is ever changed to store a wrapped store.
+*** No existing test runs two overlapping tenant queries. The pieces are the child-process
+    environment pattern in `tests/iceberg_interop_e2e.rs`, the observer capture in
+    `tests/clickbench_ledger_e2e.rs`, and the spawned-worker harness in
+    `object_store_trace.rs`.
 * No write is billed twice. A test asserts the engine estimates are gone, or folded into the
   request count, once the request count lands.
 * The at-rest snapshot for a tenant grows after the server writes data to that tenant's
