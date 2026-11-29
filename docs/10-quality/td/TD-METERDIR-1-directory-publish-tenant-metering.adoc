@@ -175,32 +175,6 @@ What exists and is always on:
   DataFusion Parquet reader wraps the raw store in `TracingObjectStore`, which records
   one GET for `get_ranges` even when the store issues several physical requests.
 
-[[readmeters]]
-=== Two billing defects in the read meters
-
-Found 2026-11-28 in a review of the commit that merged this TD. Both were verified in the
-code at develop @ `6f36fd851`. Neither is fixed.
-
-. **The two read meters already disagree for a multi-range read.** For one `get_ranges`
-  call with N ranges, `TracingObjectStore` records one GET and adds N to the range counter
-  (`object_store_trace.rs`). The billing observer feeds the billed GETs-total from the range
-  counter and the billed requests-total from the GET counter
-  (`src/metrics/consumption_metrics.rs`). So one logical read is billed as N GETs under one
-  meter and as one request under the other, and the provider may have served it with any
-  number of physical requests in between. This is a live inconsistency in what is billed,
-  not only a gap.
-. **A LIST is billed differently depending on the provider.** S3 and Azure record one LIST
-  operation per call, however many pages the provider returns. GCS records one per page
-  (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). The same listing
-  therefore bills differently by provider.
-
-Consequences for the per-request meter (fix step 5):
-
-* A recorder added per page on every backend would double-bill GCS, which already records
-  per page. The meter has to replace the existing per-page recording on GCS, not add to it.
-* The meter has to settle the two read meters on one definition of a billed request before
-  it can retire either. Until then the GETs-total and requests-total figures are not
-  comparable with each other or with a provider bill.
 * **Writes are metered per tenant, but as engine estimates.** `flush_materializer.rs` records
   one `"flush_write"` and the flush's byte count per flush, attributed to `plan.tenant_id`.
   The graph cold stores record write bytes per upsert. `record_store.rs` records
@@ -222,12 +196,13 @@ What is missing:
   without a task-local scope. A fallback meter keyed only on task-local absence would
   charge those operations again. A flush acceptance test must exercise the unscoped path
   so it cannot pass using only the inherited legacy read counters.
-** That rule is safe only while the wrapped store is built per query.** It is today: the
+* **That rule is safe only while the wrapped store is built per query.** It is today: the
   DataFusion Parquet reader builds a new `TracingObjectStore` for each query, the
   table-open cache stores discovery only, the session context is per query, and no static
   cache holds a store or a provider. There is no cross-tenant case at develop @
   `6f36fd851`. It holds by convention, not by a type. The code already names a reusable
-  session template as a candidate (`src/datafusion/datafusion_engine.rs`). If one lands, a
+  session template as a candidate (`src/query/execution/datafusion_engine.rs`). If one
+  lands, a
   store wrapped during tenant A's query would send tenant B's reads into A's trace: billed
   to A while A's scope is open, and to nobody after it closes. So fix step 5 must state
   that precondition, and add a two-tenant test in which B reads while A's trace is open.
@@ -251,6 +226,37 @@ The provider-request meter must replace engine-level write estimates for covered
 For reads, each physical request needs one billing owner. Preserve tenant attribution from
 active or captured traces, reconcile their existing logical counters with provider requests,
 and test pagination and multi-range reads before changing how the counters feed billing.
+
+
+[[readmeters]]
+=== Two billing defects in the read meters
+
+Found 2026-11-28 in a review of the commit that merged this TD. Both were verified in the
+code at develop @ `6f36fd851`. Neither is fixed.
+
+. **The two read meters already disagree for a multi-range read.** For one `get_ranges`
+  call with N ranges, `TracingObjectStore` records one GET and adds N to the range counter
+  (`object_store_trace.rs`). The billing observer feeds the billed GETs-total from the range
+  counter, and the billed requests-total from GET plus LIST plus HEAD
+  (`src/metrics/consumption_metrics.rs`). So one logical read is billed as N GETs under one
+  meter and as one request under the other.
+
+  N is counted before any coalescing. The wrapper records first and then calls the inner
+  store, and coalescing is the trait default inside that store. So the billed GETs can exceed
+  the physical requests the provider served. This is a live inconsistency in what is billed,
+  not only a gap.
+. **A LIST is billed differently depending on the provider.** S3 and Azure record one LIST
+  operation per call, however many pages the provider returns. GCS records one per page
+  (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). The same listing
+  therefore bills differently by provider.
+
+Consequences for the per-request meter (fix step 5):
+
+* A recorder added per page on every backend would double-bill GCS, which already records
+  per page. The meter has to replace the existing per-page recording on GCS, not add to it.
+* The meter has to settle the two read meters on one definition of a billed request before
+  it can retire either. Until then the GETs-total and requests-total figures are not
+  comparable with each other or with a provider bill.
 
 [[doubleupload]]
 == Cost finding: a normal flush writes each segment's bytes twice
@@ -731,11 +737,13 @@ warm-tier entries.
 **A third trap.** `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`
 do not override `remove_dir_all`
 (`crates/storage/proximadb-storage-filesystem-types/src/counting.rs`, `faults.rs`;
-`crates/storage/proximadb-storage-encryption/src/filesystem.rs`). Under
-`PROXIMADB_COUNT_FS_IO` or a fault gate, `get_filesystem` returns one of those wrappers, which
-runs the trait default over raw `list` and `delete` and bypasses any backend override. An
-override on the cloud backends would be silently skipped in exactly the test configurations
-used to count requests and to inject faults.
+`crates/storage/proximadb-storage-encryption/src/filesystem.rs`). Any of them, returned by
+`get_filesystem`, runs the trait default over raw `list` and `delete` and bypasses a backend
+override. The first two are returned under `PROXIMADB_COUNT_FS_IO` or a fault gate, so a
+backend override would be skipped in exactly the configurations used to count requests and to
+inject faults. The third is different: it is returned whenever an encryption key is configured
+(`maybe_wrap_with_encryption`), so with encryption on, a backend override would be skipped in
+production and not only in tests.
 
 **A fourth trap.** S3 and Azure return URLs containing `object_store`-encoded paths.
 Raw and returned roots can differ after encoding. Passing a returned URL through
@@ -743,14 +751,15 @@ Raw and returned roots can differ after encoding. Passing a returned URL through
 Validate both segment-boundary matching and lossless conversion of the listed key to
 the backend's delete input.
 
-**The scheme a backend emits need not be the scheme it was configured with.** Each backend
+**A fifth trap: the scheme a backend emits need not be the one it was configured with.**
+Each backend
 returns URLs in one fixed form, whichever spelling it was configured with. S3 accepts `s3://`
 and `s3a://` and emits `s3://`. Azure accepts `az://`, `azure://`, `adls://` and `abfs://`, and
 emits `az://`. GCS accepts `gs://` and `gcs://`, and emits `gs://`. With any spelling other than
 the one the backend emits, a filter built from the raw configured root matches nothing. Build it
 from the URLs the listing returns.
 
-**A fifth trap: `file://` must keep working.** A fix written only for object stores breaks the
+**A sixth trap: `file://` must keep working.** A fix written only for object stores breaks the
 local case. The local listing is not recursive, it returns directories, and listing an absent
 root is an error rather than an empty list. And "do not delete the prefix key" would leave the
 root directory in place, where the existing test requires it gone
@@ -762,9 +771,13 @@ What a safe fix needs, all of them:
   `cleanup_storage_directories`, rather than only in a backend override, so that no wrapper
   can bypass it. Use the same canonical key representation for prefix matching and
   deletion, and verify the round trip with percent-encoded names.
-. Do not delete the prefix key itself, or treat its absence as success.
-. If `remove_dir_all` is also overridden on the cloud backends, forward it in
-  `CountingFileSystem` and `FaultInjectingFileSystem`, and test under those wrappers.
+. On an object store, do not delete the prefix key itself. If a delete of it is attempted
+  and it is absent, treat that as success. On `file://` the root is a real directory and must
+  be removed.
+. If `remove_dir_all` is also overridden on the cloud backends, override it too in
+  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under the
+  first two. The third matters more: with encryption configured it is returned in
+  production, not only under a test gate.
 . A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
   must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
   all, because the listing is delimited, so it proves nothing there; those backends need a
@@ -889,8 +902,14 @@ design record, not in this TD.
   at the provider-facing boundary of both storage stacks. Include the atomic commit's
   copy and delete and the L0 discovery LISTs. Feed the existing ledger through
   `src/metrics/consumption_metrics.rs` and carry separate operation types where existing
-  counters aggregate them, including HEAD and full GET. Coordinate accounting with the existing active
-  and captured traces so their logical read counters cannot duplicate provider entries.
+  counters aggregate them, including HEAD and full GET. Coordinate accounting with the existing
+  active and captured traces so their logical read counters cannot duplicate provider entries.
+  Two things this step has to settle first, see <<readmeters>>: replace the per-page LIST
+  recording on GCS rather than adding to it, and bring the GETs-total and requests-total
+  meters onto one definition of a billed request before retiring either. And one precondition
+  it has to state: a meter keyed on the absence of a task-local trace is safe only while the
+  wrapped store is built per query, as it is today. It must add a two-tenant test in which
+  tenant B reads while tenant A's trace is open, and show that B's reads are billed to B.
 . **Record the tier on every request and at rest.** A read does not know the tier of what it
   read, and neither the read trace nor the segment directory carries one (<<tiers>>). Record
   each segment's tier when it is written, so that a read can be priced with its retrieval
