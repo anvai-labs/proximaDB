@@ -15,8 +15,8 @@
 //! holds the bytes this process last established (the target) and the deltas
 //! reported since (the pending). The catalog row is the ledger's durable
 //! projection: a metering tick folds the pending delta into the target and
-//! writes the row only when it differs from the target, with one field-level
-//! `Catalog::set_table_property` and never a whole-row write. Whatever
+//! writes a row when it differs from the target or its last durable commit
+//! remains unconfirmed. Property edits use `Catalog::set_table_properties`. Whatever
 //! happens to the row, the reported figure comes from the target. So a write
 //! that fails costs nothing but a retry by the next tick, a retry cannot count
 //! a delta twice (the write is of an absolute value), and a whole-row writer
@@ -79,6 +79,8 @@ struct Tracked {
     /// The bytes this process last established for the collection. `None`
     /// until the row's stored value has been read once.
     target: Option<i64>,
+    /// The current projection has been queued and its durable commit is unconfirmed.
+    projection_pending: bool,
 }
 
 /// Per-collection bytes at rest: the authority the catalog row is projected
@@ -110,11 +112,11 @@ impl AtRestLedger {
         tracked
     }
 
-    /// Collections with a pending delta.
+    /// Collections with a pending delta or an unconfirmed projection.
     pub fn pending_len(&self) -> usize {
         self.collections
             .iter()
-            .filter(|entry| entry.value().pending != 0)
+            .filter(|entry| entry.value().pending != 0 || entry.value().projection_pending)
             .count()
     }
 
@@ -128,7 +130,7 @@ impl AtRestLedger {
             .and_modify(|tracked| tracked.pending = tracked.pending.saturating_add(delta))
             .or_insert(Tracked {
                 pending: delta,
-                target: None,
+                ..Tracked::default()
             });
     }
 
@@ -162,6 +164,18 @@ impl AtRestLedger {
             .entry(collection_object_id)
             .or_default()
             .target = Some(target);
+    }
+
+    pub(crate) fn projection_pending(&self, collection_object_id: u64) -> bool {
+        self.collections
+            .get(&collection_object_id)
+            .is_some_and(|tracked| tracked.projection_pending)
+    }
+
+    pub(crate) fn set_projection_pending(&self, collection_object_id: u64, pending: bool) {
+        if let Some(mut tracked) = self.collections.get_mut(&collection_object_id) {
+            tracked.projection_pending = pending;
+        }
     }
 
     /// The catalog holds no row for the collection: forget its target and its

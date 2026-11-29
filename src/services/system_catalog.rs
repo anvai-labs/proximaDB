@@ -112,12 +112,19 @@ pub enum ReloadOutcome {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogPublication {
+    Confirmed,
+    Refused,
+}
+
 /// File locations + cadence for the snapshot/compaction machinery. Present only
 /// when the catalog owns an on-disk WAL (via [`SystemCatalog::open`]); the
 /// injected-appender constructor ([`SystemCatalog::new`]) leaves it `None`, so
 /// snapshotting is a no-op there.
 struct SnapshotConfig {
     wal_path: PathBuf,
+    appender: Arc<crate::services::FramedTableWalAppender>,
     /// Durable home for the snapshot blob — local filesystem by default
     /// ([`LocalSnapshotStore`]) or object storage ([`ObjectStoreSnapshotStore`])
     /// for `s3/gs/az` deployments (Phase 5c).
@@ -803,10 +810,11 @@ impl SystemCatalog {
             object_floor: AtomicU64::new(object_floor),
             collection_floor: AtomicU64::new(collection_floor),
             namespace_alloc: parking_lot::RwLock::new(namespace_alloc),
-            appender,
+            appender: appender.clone(),
             write_lock: tokio::sync::Mutex::new(()),
             snapshot: Some(SnapshotConfig {
                 wal_path,
+                appender,
                 store: snapshot_store,
                 threshold,
             }),
@@ -956,14 +964,42 @@ impl SystemCatalog {
     /// to check-and-insert under the same lock so two first requests for one
     /// tenant cannot receive different ids.
     async fn commit_batch_locked(&self, deltas: Vec<CatalogDelta>) -> Result<()> {
+        let touches_ids = deltas.iter().any(CatalogDelta::touches_ids_high_water);
+        self.append_catalog_batch_locked(deltas, touches_ids)
+            .await
+            .map(|_| ())
+    }
+
+    async fn append_catalog_batch_locked(
+        &self,
+        deltas: Vec<CatalogDelta>,
+        touches_ids: bool,
+    ) -> Result<CatalogPublication> {
         self.check_namespace_tenant_placement(&deltas)?;
         let ops = deltas
             .iter()
             .map(|d| d.to_operation())
             .collect::<Result<Vec<_>>>()?;
         let entries = self.appender.append_operations(ops, None).await?;
+        if !deltas.is_empty()
+            && deltas
+                .iter()
+                .all(|delta| matches!(delta, CatalogDelta::SetTableProperty { .. }))
+        {
+            let applied_watermark = self.state.applied_seq();
+            anyhow::ensure!(
+                entries.len() == deltas.len()
+                    && entries
+                        .first()
+                        .is_some_and(|entry| entry.sequence_number > applied_watermark)
+                    && entries
+                        .windows(2)
+                        .all(|pair| pair[0].sequence_number < pair[1].sequence_number),
+                "catalog '{}' could not apply the property batch after its current WAL watermark",
+                self.name
+            );
+        }
         let applied = entries.len() as u64;
-        let touches_ids = deltas.iter().any(CatalogDelta::touches_ids_high_water);
         // TD-SPINE-2: capture the shard keys a `DropNamespace` retires
         // BEFORE the fold removes the namespace record (its tenant is the
         // shard attribution)...
@@ -1046,11 +1082,14 @@ impl SystemCatalog {
             // before acknowledging every DDL. Local catalogs retain the normal
             // threshold because their WAL itself is durable.
             if cfg.store.requires_snapshot_on_commit() || n >= cfg.threshold {
-                self.checkpoint_locked(cfg).await?;
-                self.commits_since_snapshot.store(0, Ordering::SeqCst);
+                let publication = self.checkpoint_locked(cfg).await?;
+                if publication == CatalogPublication::Confirmed {
+                    self.commits_since_snapshot.store(0, Ordering::SeqCst);
+                }
+                return Ok(publication);
             }
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     /// Retry a failed object-store publication before a control-plane caller
@@ -1194,7 +1233,7 @@ impl SystemCatalog {
     ///   (entries `<= watermark` are idempotently skipped). No loss.
     /// - after compaction: WAL holds only `> watermark`; boot seeds from the
     ///   snapshot then replays exactly those. No loss.
-    async fn checkpoint_locked(&self, cfg: &SnapshotConfig) -> Result<()> {
+    async fn checkpoint_locked(&self, cfg: &SnapshotConfig) -> Result<CatalogPublication> {
         // TD-SPINE-2: the sharded publish path (default ON; kill switch
         // `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE` reverts to the legacy
         // whole-image branch below). Local/injected stores never support the
@@ -1235,7 +1274,7 @@ impl SystemCatalog {
                      stepping down to read-only and reloading its snapshot"
                 );
                 self.reload_from_store_locked(cfg).await?;
-                return Ok(());
+                return Ok(CatalogPublication::Refused);
             }
         }
 
@@ -1261,7 +1300,7 @@ impl SystemCatalog {
                 .collect();
             crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     /// TD-SPINE-2 (ADR-098 D1.3): the sharded checkpoint — publish ONLY the
@@ -1273,7 +1312,7 @@ impl SystemCatalog {
     /// older-but-consistent image and the owner's next publish (which
     /// re-serializes the same in-RAM shard image idempotently) heals it.
     /// **The write lock must be held.**
-    async fn checkpoint_sharded_locked(&self, cfg: &SnapshotConfig) -> Result<()> {
+    async fn checkpoint_sharded_locked(&self, cfg: &SnapshotConfig) -> Result<CatalogPublication> {
         let watermark = self.state.applied_seq();
         let generation = self.generation.load(Ordering::SeqCst);
 
@@ -1332,7 +1371,7 @@ impl SystemCatalog {
                      shard log; stepping down to read-only and reloading its snapshot"
                 );
                 self.reload_from_store_locked(cfg).await?;
-                return Ok(());
+                return Ok(CatalogPublication::Refused);
             }
         };
 
@@ -1451,7 +1490,7 @@ impl SystemCatalog {
                 // A newer generation superseded this pod: the reload made it
                 // read-only (step-down), exactly as before.
                 if self.read_only.load(Ordering::SeqCst) {
-                    return Ok(());
+                    return Ok(CatalogPublication::Refused);
                 }
                 // TD-SPINE-2 R4: an equal-generation owner committed a root
                 // after this pod's coverage check, so the expected-parent CAS
@@ -1487,7 +1526,7 @@ impl SystemCatalog {
                 .collect();
             crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     // ── Phase 6b: cross-pod cache coherence (sinval-style invalidation) ───────
@@ -1654,6 +1693,8 @@ impl SystemCatalog {
         self.loaded_version_is_root.store(true, Ordering::SeqCst);
         self.loaded_generation
             .store(root_read.generation, Ordering::SeqCst);
+        cfg.appender
+            .advance_sequence_floor(self.state.applied_seq());
         let superseded = root_read.generation > self.generation.load(Ordering::SeqCst);
         if superseded {
             self.read_only.store(true, Ordering::SeqCst);
@@ -1756,6 +1797,8 @@ impl SystemCatalog {
         // outranks this pod's write generation, i.e. a newer pod owns the
         // catalog. Step down to read-only so we stop emitting writes the fence
         // would reject (reacquiring write ownership is the Phase 7 lease).
+        cfg.appender
+            .advance_sequence_floor(self.state.applied_seq());
         let superseded = read.generation > self.generation.load(Ordering::SeqCst);
         if superseded {
             self.read_only.store(true, Ordering::SeqCst);
@@ -2364,19 +2407,9 @@ impl Catalog for SystemCatalog {
         .await
     }
 
-    /// Field-level writes, and ONE commit for the whole batch (see the trait).
-    /// Every table is checked under the writer lock before anything is
-    /// appended, so a missing table is an error that writes nothing, and a
-    /// table dropped in between cannot turn a write into a silent no-op. The
-    /// commit is `SetTableProperty` deltas only: no `DropTable` and no
-    /// `UpsertTable`, so the rows' statistics, object ids, columns and layouts
-    /// stay exactly as they are. The commit path marks each row's account shard
-    /// dirty, so the next checkpoint republishes it.
-    ///
-    /// One commit is the point. Each commit appends to the WAL and, on an
-    /// object-store catalog, publishes a snapshot before it returns; a metering
-    /// pass that wrote its rows one at a time would pay that once per active
-    /// collection per tick.
+    /// Apply only requested properties under the writer lock. Preserve the
+    /// existing field-only WAL delta so replay cannot replace or restore a
+    /// table schema after a fenced writer restarts.
     async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> Result<()> {
         if writes.is_empty() {
             return Ok(());
@@ -2398,8 +2431,18 @@ impl Catalog for SystemCatalog {
         for write in writes {
             self.require_table(&write.identifier)?;
         }
-        self.commit_batch_locked(writes.iter().cloned().map(CatalogDelta::from).collect())
-            .await
+        let publication = self
+            .append_catalog_batch_locked(
+                writes.iter().cloned().map(CatalogDelta::from).collect(),
+                false,
+            )
+            .await?;
+        anyhow::ensure!(
+            publication == CatalogPublication::Confirmed,
+            "system catalog '{}' could not confirm publication of the property batch",
+            self.name
+        );
+        Ok(())
     }
 
     // ── Physical/publication attributes (override the error defaults) ─────
@@ -3609,6 +3652,35 @@ mod tests {
             Some("1234")
         );
         assert_eq!(from_snapshot.get_statistics(&users).await?.row_count, 42);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn property_batch_below_the_watermark_cannot_report_success() -> Result<()> {
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+
+        let state = SystemCatalogState::new();
+        let id = TableIdentifier::new(nslevels(&["db"]), "items");
+        state.apply_committed(
+            100,
+            CatalogDelta::UpsertTable {
+                identifier: id.clone(),
+                schema: Box::new(vec_schema("items")),
+            },
+        );
+        let catalog = SystemCatalog::new("default", state, Arc::new(MemoryTableWalAppender::new()));
+        let key = "stats.data_size_bytes";
+        let error = catalog
+            .set_table_property(&id, key, "10")
+            .await
+            .expect_err("the unseeded appender issued a sequence below the effective watermark");
+        assert!(
+            error
+                .to_string()
+                .contains("could not apply the property batch"),
+            "{error:#}"
+        );
+        assert!(!catalog.get_table(&id).await?.properties.contains_key(key));
         Ok(())
     }
 
@@ -5429,6 +5501,85 @@ mod tests {
                 nslevels(&["acme", "sales"]),
                 "orders"
             ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn repeated_property_batch_publishes_after_failed_object_store_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let owner = open_owner_counting(&dir.path().join("owner.wal"), &ledger, &backing).await?;
+        owner.account_id_u32("acme").await?;
+        let ns = nslevels(&["acme", "sales"]);
+        owner
+            .create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        create_named(&owner, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns, "orders");
+        let key = "stats.data_size_bytes";
+
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(owner.set_table_property(&id, key, "400").await.is_err());
+        assert_eq!(
+            owner
+                .get_table(&id)
+                .await?
+                .properties
+                .get(key)
+                .map(String::as_str),
+            Some("400")
+        );
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+        owner.set_table_property(&id, key, "400").await?;
+
+        let fresh = open_owner_counting(&dir.path().join("fresh.wal"), &ledger, &backing).await?;
+        assert_eq!(
+            fresh
+                .get_table(&id)
+                .await?
+                .properties
+                .get(key)
+                .map(String::as_str),
+            Some("400")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn property_batch_reports_refusal_when_only_a_newer_shard_was_published() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let old = open_owner_counting(&dir.path().join("old.wal"), &ledger, &backing).await?;
+        old.account_id_u32("acme").await?;
+        let ns = nslevels(&["acme", "sales"]);
+        old.create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        create_named(&old, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns, "orders");
+
+        let newer = open_owner_counting(&dir.path().join("newer.wal"), &ledger, &backing).await?;
+        assert!(newer.generation() > old.generation());
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(
+            newer
+                .set_table_property(&id, "stats.data_size_bytes", "800")
+                .await
+                .is_err()
+        );
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+
+        let error = old
+            .set_table_property(&id, "stats.data_size_bytes", "400")
+            .await
+            .expect_err("a definitively refused shard cannot acknowledge the projection");
+        assert!(
+            error.to_string().contains("could not confirm publication"),
+            "{error:#}"
         );
         Ok(())
     }
