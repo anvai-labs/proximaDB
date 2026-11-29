@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter inconsistencies, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter inconsistencies: the two read meters disagree for a multi-range read, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter defects, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a normal flush writes each segment's bytes twice, which is provider spend no meter would create or remove. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter defects: GETs-total, the counter the code documents as a billing input, counts N GETs for a multi-range read where the provider may serve fewer, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative); see <<decision>>. Six questions there are open. Two are tied to a specific step in the text: the at-rest source to step 3, and the rule on unattributed cost to step 10. The others are not yet tied to a step. The question on the double upload is outside this TD, and the question on storage classes is answered in <<tiers>>. Step 11 depends on none of them. Step 4 would change shape if bytes at rest were measured from the bucket rather than from the catalog. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the first upload of the segment to its staging key, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, and the HEAD of the staged file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -202,9 +202,13 @@ What is missing:
   DataFusion Parquet reader builds a new `TracingObjectStore` for each query, the
   table-open cache stores discovery only, and the process-wide filesystem factory returns
   plain backends. A future reusable session must bind a fresh wrapper to each query.
-  Sharing a previously wrapped store can send tenant B's reads to A's trace, including
-  after A's billing scope has closed. Fix step 5 verifies ownership across overlapping
-  tenant queries.
+  Sharing a previously wrapped store sends tenant B's reads into A's trace. While A's query
+  is still running, they are emitted under A's tenant when it ends normally, because the
+  billing observer runs once per query, after its future completes, on A's trace, with A's
+  tenant (`instrument_with_stable_tenant` in `io_trace.rs`). A query dropped before that
+  point emits nothing, B's reads included. After A's query has ended they are still counted
+  on A's trace, and nothing emits that trace again, so they are billed to nobody. Fix step 5
+  verifies ownership across overlapping tenant queries.
 * **The estimates diverge from the requests.** One `"flush_write"` is recorded per flush. The
   next section counts what such a flush really issues: per segment an upload, a HEAD, a GET, a
   second upload and a DELETE, and per flush two LISTs and a DELETE.
@@ -228,28 +232,51 @@ and test pagination and multi-range reads before changing how the counters feed 
 
 
 [[readmeters]]
-=== Two inconsistencies in the read meters
+=== Two defects in the read meters
 
-A follow-up review on 2026-11-28 verified both open issues in the code at develop
-`6f36fd851`.
+Both were verified in the code at develop `6f36fd851`.
 
-. **The two read meters already disagree for a multi-range read.** For one `get_ranges`
-  call with N ranges, `TracingObjectStore` records one GET and adds N to the range counter
-  (`object_store_trace.rs`). The billing observer feeds GETs-total from the range
-  counter and requests-total from GET plus LIST plus HEAD
-  (`src/metrics/consumption_metrics.rs`). One logical read contributes N GETs to one meter
-  and one request to the other. The wrapper records N before the underlying store can
-  coalesce the ranges, so GETs-total can exceed the physical requests the provider served.
+. **GETs-total over-counts a multi-range read.** For one `get_ranges` call with N ranges,
+  `TracingObjectStore` records one GET and adds N to the range counter, before it calls the
+  underlying store (`get_ranges` in `object_store_trace.rs`). The billing observer feeds
+  GETs-total from the range counter and requests-total from GET plus LIST plus HEAD
+  (`install_billing_observer` in `src/metrics/consumption_metrics.rs`). One logical read
+  contributes N GETs to one meter and one request to the other. The store can coalesce
+  neighbouring ranges into one request, so GETs-total can exceed the requests the provider
+  served.
++
+A second recorder disagrees with the first. `ProximaObjectStore::get_ranges`
+(`crates/storage/proximadb-object-store/src/lib.rs`) is the second storage stack's batched
+read. It reports the number of ranges to `record_batched_ranges`
+(`src/storage/persistence/filesystem/mod.rs`), which adds that number to the range counter
+and also records that many GET operations. One call there adds N to GETs-total and N to
+requests-total. Its code labels the number an upper bound. The recorder is installed at
+every server boot (`src/database.rs`) and serves graph cold segments, the Iceberg bridge and
+the ranged segment reader. The second recorder emits counts after a successful batched
+read. The DataFusion recorder emits before the read and retains its counts on failure.
++
+Why it matters for billing: the code documents GETs-total as the billing input for the
+physical part of the two-part KRU rate, with the rate card applied by the control plane.
+The rate card is outside this repository, so whether money moves on that counter today is
+not established here. When the object-store client coalesces ranges, GETs-total includes more GETs
+than the provider served. A bill priced per physical GET from that counter would include
+the excess.
 
-. **LIST metering differs by provider.** S3 and Azure record one LIST
-  operation per call, however many pages the provider returns. GCS records one per page
-  (`list_page` in `src/storage/persistence/filesystem/gcs_store.rs`). A paginated
-  listing therefore contributes different totals to the provider request meter.
+. **LIST is counted differently per provider.** S3 and Azure record one LIST operation per
+  call, however many pages the provider returns (`list` in `aws_s3.rs` and `azure_blob.rs`
+  wraps the whole call once). GCS records one per page (`list_page` in
+  `src/storage/persistence/filesystem/gcs_store.rs`). The same paginated listing therefore
+  contributes different totals to today's requests-total and LISTs-total counters.
 
 Consequences for the per-request meter (fix step 5):
 
-* A recorder added per page on every backend would double-bill GCS, which already records
-  per page. The meter has to replace the existing per-page recording on GCS, not add to it.
+* A recorder added per page on every backend would count each GCS page twice, because GCS
+  already records one LIST per page. The meter has to replace the existing per-page
+  recording on GCS, not add to it.
+* Both multi-range recorders are replaced: the DataFusion reader's `TracingObjectStore` and
+  the second stack's `ProximaObjectStore::get_ranges`. Fixing the first alone leaves
+  the second stack recording requested ranges instead of physical GETs when the client
+  coalesces a successful batch.
 * The meter has to settle the two read meters on one definition of a billed request before
   it can retire either. Until then the GETs-total and requests-total figures are not
   comparable with each other or with a provider bill.
@@ -277,8 +304,10 @@ How a normal flush publishes a segment:
 . The copy is `copy_atomic_with_options`, a factory method. It calls `copy_with_options`, which
   no cloud backend overrides, so the trait default in `proximadb-storage-filesystem-types` runs:
   read the whole
-  object, then write the whole object. The local backend does override it, with a filesystem
-  copy, which is why this finding is about object stores.
+  object, then write the whole object. With no access tier set, the default
+  `copy_with_options` delegates to `copy`. The plain local backend uses a filesystem
+  copy. If configured, `EncryptedFilesystem` overrides `copy` and reads and rewrites
+  the bytes.
 . The commit then deletes the staging prefix, best-effort, on every finalize, and issues a
   verification LIST of the final prefix.
 
@@ -777,10 +806,12 @@ What a safe fix needs, all of them:
 . On an object store, do not delete the prefix key itself. If a delete of it is attempted
   and it is absent, treat that as success. On `file://` the root is a real directory and must
   be removed.
-. If `remove_dir_all` is also overridden on the cloud backends, override it too in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Test under all
-  three. The third matters most: with encryption configured it is returned in production, not
-  only under a test gate.
+. If cloud backends get a `remove_dir_all` override, preserve the wrapper behavior
+  on any route that uses it. Preserve `CountingFileSystem`'s existing read and byte
+  instrumentation. `FaultInjectingFileSystem` must still inject failures on individual
+  deletes, and
+  `EncryptedFilesystem` must preserve the mapping from logical names to stored
+  `name.ext.enc` objects. Test under all three.
 . A test per backend. On GCS it must have a sibling collection whose id shares the prefix and
   must assert that the sibling survives. On S3 and Azure that same test passes with no fix at
   all, because the listing is delimited, so it proves nothing there; those backends need a
@@ -912,7 +943,9 @@ settle the at-rest source (the question on it) with a reconciliation against the
   active and captured traces so their logical read counters cannot duplicate provider entries.
   Two things this step has to settle first, see <<readmeters>>: replace the per-page LIST
   recording on GCS rather than adding to it, and bring the GETs-total and requests-total
-  meters onto one definition of a billed request before retiring either. A task-local
+  meters onto one definition of a billed request before retiring either. That definition
+  replaces both multi-range recorders, `TracingObjectStore` and
+  `ProximaObjectStore::get_ranges`. A task-local
   scope check cannot identify the accounting owner: a worker can still record through
   a captured trace. Keep captured handles query-scoped, and verify that overlapping
   queries with the discovery cache enabled each contribute only their own requests.
@@ -945,9 +978,8 @@ settle the at-rest source (the question on it) with a reconciliation against the
   the root, filtering the returned keys to those under `{root}/`, and deleting only those
   objects. Put the filter in `cleanup_storage_directories` in the collection manager, so that
   no filesystem wrapper can bypass it. On an object store, do not delete the prefix key
-  itself, and do not gate on `exists`. If `remove_dir_all` is also overridden on the cloud
-  backends, forward it in
-  `CountingFileSystem`, `FaultInjectingFileSystem` and `EncryptedFilesystem`. Keep the
+  itself, and do not gate on `exists`. Preserve existing instrumentation, per-object
+  delete fault injection and encrypted name mapping on every cleanup route. Keep the
   `file://` path working, including removal of the root directory itself. Test per backend.
   On GCS the test must
   have a sibling collection whose id shares the prefix and must assert the sibling survives.
@@ -991,11 +1023,31 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   requests issued.
 * The ledger charges each physical read once. Tests cover a query with an active trace,
   a spawned DataFusion reader with only a captured trace, a multi-page LIST and a
-  multi-range read that issues multiple GETs. Each test compares ledger counts and bytes
-  with provider requests. A concurrent two-tenant case warms each tenant's own
-  cache entry for the same location. B must hit B's entry while A's trace is active.
-  Verify each tenant's ledger totals, including requests from a worker with only a
-  captured trace handle.
+  multi-range read. Compare ledger counts and bytes with provider requests in each test.
+** The multi-range read is tested once per recorder: through the DataFusion reader's
+   `TracingObjectStore`, and through the second stack's `ProximaObjectStore::get_ranges`.
+*** Use a cloud backend or emulator with an independent provider request counter in
+    both cases. Request a touching pair and a third range more than 1 MiB away. Assert the
+    traced backend sends two GETs and the ledger records their count and bytes. The
+    touching pair introduces no extra bytes between the requested ranges.
+** A concurrent two-tenant case runs the two queries overlapping, on one location, with
+   each tenant's own cache entry warmed beforehand. Use distinct provider request or byte
+   totals for the two tenants and check each tenant's exact ledger delta. Require at least
+   one provider read by a worker holding only a captured trace handle.
+*** The case needs three preconditions or it never reaches the cache. The table-open cache
+    is on: `PROXIMADB_OLAP_TABLE_CACHE`, off by default, read once and remembered, so the
+    test sets it before the process reads it. The location is external Parquet with no
+    table base: every MATERIALIZEd table sits under a `/data` base, and those bypass the
+    cache. And each tenant's entry is warmed before its query. The hit shows as
+    `table_open_hits` equal to 1 in each tenant's trace snapshot, one per statement.
+*** What the case guards: the cache stores discovery only and a hit still builds a fresh
+    wrapped store per query (`from_cached`, then `build_traced_store`, then
+    `TracingObjectStore::wrap`). A cache hit must leave attribution unchanged. This case
+    turns red if the cache is ever changed to store a wrapped store.
+*** No existing test runs two overlapping tenant queries. The pieces are the child-process
+    environment pattern in `tests/iceberg_interop_e2e.rs`, the observer capture in
+    `tests/clickbench_ledger_e2e.rs`, and the spawned-worker harness in
+    `object_store_trace.rs`.
 * No write is billed twice. A test asserts the engine estimates are gone, or folded into the
   request count, once the request count lands.
 * The at-rest snapshot for a tenant grows after the server writes data to that tenant's
