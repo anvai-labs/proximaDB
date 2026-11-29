@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use proximadb::core::Config;
 use proximadb::storage::persistence::write_ahead_log::{
     ResolvedDurabilityMode,
-    config::{DurabilityMode, resolve_durability_mode},
+    config::{DurabilityMode, DurabilityModeSource, resolve_durability_mode},
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,29 +43,85 @@ pub(crate) struct DurableLocation {
 /// TOML) ⇒ `local_volume` > the scheme of `write_buffer_directory`. The
 /// `{data_dir}/wal` default root applies in `local_volume` with no explicit
 /// root.
+///
+/// TD-METERDIR-1 step 13: a config the server already stamped
+/// (`WriteBufferUserConfig::apply_durability_mode_resolution`) returns that
+/// CACHED resolution, so this record and the boot volume check report the
+/// one the WAL writer's conversions read. An unstamped config (cold backup,
+/// direct construction) keeps the ladder below, unchanged.
 fn resolve_wal_durability(
     config: &Config,
     env: impl Fn(&str) -> Option<String>,
 ) -> ResolvedDurabilityMode {
+    if let Some(stamped) = &config.storage.wal_config.resolved_durability {
+        return stamped.clone();
+    }
     let env = |key: &str| env(key).filter(|value| !value.trim().is_empty());
     let declared = env("PROXIMADB_WAL_DURABILITY_MODE")
         .and_then(|value| DurabilityMode::parse(&value))
         .or(config.storage.wal_config.durability_mode);
-    let wal_local_dir = env("PROXIMADB_WAL_LOCAL_DIR").or_else(|| {
-        config
-            .storage
-            .wal_config
-            .wal_local_dir
-            .as_deref()
-            .map(|dir| dir.trim().trim_end_matches('/').to_string())
-            .filter(|dir| !dir.is_empty())
-    });
+    let wal_local_dir = explicit_wal_local_dir(config, &env);
     resolve_durability_mode(
         declared,
         wal_local_dir.as_deref(),
         &config.storage.wal_config.write_buffer_directory,
         Some(&config.server.data_dir),
     )
+}
+
+/// The explicit local WAL root exactly as the WAL writer's ladder folds it
+/// (`write_ahead_log::local_wal_dir`): `PROXIMADB_WAL_LOCAL_DIR` > TOML
+/// `wal_local_dir`, trimmed, trailing slashes dropped, blank ⇒ unset.
+fn explicit_wal_local_dir(
+    config: &Config,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let clean = |dir: &str| {
+        let dir = dir.trim().trim_end_matches('/').to_string();
+        (!dir.is_empty()).then_some(dir)
+    };
+    env("PROXIMADB_WAL_LOCAL_DIR")
+        .and_then(|dir| clean(&dir))
+        .or_else(|| {
+            config
+                .storage
+                .wal_config
+                .wal_local_dir
+                .as_deref()
+                .and_then(clean)
+        })
+}
+
+/// Where this server's WAL is written at boot, for the durable-locations
+/// record AND the boot volume check (`writer_epoch`): the mode, whether the
+/// operator declared it, and the root the WAL writer uses (TD-METERDIR-1
+/// step 13). Resolved from the stamped resolution when there is one, so
+/// placement is decided once per boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WalPlacement {
+    pub(crate) mode: DurabilityMode,
+    /// The mode was declared (`[storage.wal_config].durability_mode` or its
+    /// env mirror). Only a declared mode is enforced at boot; an inferred one
+    /// is reported (ADR-098 D3: no boot break for existing configs).
+    pub(crate) declared: bool,
+    /// `PROXIMADB_WAL_LOCAL_DIR` > TOML `wal_local_dir`, when either is set.
+    pub(crate) explicit_root: Option<String>,
+    /// The root the WAL writer uses: the explicit root, else the
+    /// `{data_dir}/wal` default, else `None` (per-collection WAL under the
+    /// catalog-derived base location).
+    pub(crate) effective_root: Option<String>,
+}
+
+pub(crate) fn wal_placement(config: &Config, env: impl Fn(&str) -> Option<String>) -> WalPlacement {
+    let env = |key: &str| env(key).filter(|value| !value.trim().is_empty());
+    let durability = resolve_wal_durability(config, env);
+    let explicit_root = explicit_wal_local_dir(config, &env);
+    WalPlacement {
+        declared: durability.source == DurabilityModeSource::Declared,
+        mode: durability.mode,
+        effective_root: durability.effective_wal_root(explicit_root.as_deref()),
+        explicit_root,
+    }
 }
 
 /// Durable locations the lease does not cover, resolved from `config` and the
@@ -118,18 +174,7 @@ pub(crate) fn effective_durable_locations(
         // Review round 1 (MED-2): the entry's effective root must fold the
         // ENV root in too — the engine's env>TOML>default ladder, so the
         // record, the boot log and write placement agree on ONE root.
-        let explicit = env("PROXIMADB_WAL_LOCAL_DIR")
-            .map(|dir| dir.trim().trim_end_matches('/').to_string())
-            .filter(|dir| !dir.is_empty())
-            .or_else(|| {
-                config
-                    .storage
-                    .wal_config
-                    .wal_local_dir
-                    .as_deref()
-                    .map(|dir| dir.trim().trim_end_matches('/').to_string())
-                    .filter(|dir| !dir.is_empty())
-            });
+        let explicit = explicit_wal_local_dir(config, &env);
         let effective_root = durability
             .effective_wal_root(explicit.as_deref())
             .unwrap_or_else(|| {
@@ -540,5 +585,135 @@ mod tests {
             Some(DurabilityMode::ObjectStoreServerless)
         );
         assert!(mode_entry.source.contains("declared"));
+    }
+
+    fn durability_entry(config: &Config, env: impl Fn(&str) -> Option<String>) -> DurableLocation {
+        effective_durable_locations(config, env)
+            .into_iter()
+            .find(|loc| loc.source.contains("durability_mode"))
+            .expect("durability mode entry")
+    }
+
+    /// The writer's own env root would make this process's answer differ from
+    /// an injected one; these tests only mean something on a clean process.
+    fn process_has_wal_env() -> bool {
+        std::env::var_os("PROXIMADB_WAL_LOCAL_DIR").is_some()
+            || std::env::var_os("PROXIMADB_WAL_DURABILITY_MODE").is_some()
+    }
+
+    /// TD-METERDIR-1 step 13: the boot check reads the SAME stamped
+    /// resolution the WAL writer reads. After the stamp, a later config edit
+    /// (here: the data dir moving) must not hand the check a root other than
+    /// the one `to_engine_config` gives the writer, and the record agrees.
+    #[test]
+    fn placement_is_the_stamped_resolution_the_writer_reads() {
+        if process_has_wal_env() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let stamped_at = temp.path().join("a");
+        let mut config = Config::default();
+        config.server.data_dir = stamped_at.clone();
+        config
+            .storage
+            .wal_config
+            .apply_durability_mode_resolution(&stamped_at);
+        // A later edit the stamp must not follow.
+        config.server.data_dir = temp.path().join("b");
+
+        let placement = wal_placement(&config, env_of(&[]));
+        assert_eq!(placement.mode, DurabilityMode::LocalVolume);
+        assert!(
+            !placement.declared,
+            "inferred from the primary scheme, not declared"
+        );
+        assert_eq!(placement.explicit_root, None);
+        let writer_root = config.storage.wal_config.to_engine_config().wal_local_dir;
+        let stamped_root = format!("file://{}/wal", stamped_at.display());
+        assert_eq!(writer_root.as_deref(), Some(stamped_root.as_str()));
+        assert_eq!(placement.effective_root, writer_root);
+        let entry = durability_entry(&config, env_of(&[]));
+        assert_eq!(
+            entry.location,
+            std::fs::canonicalize(stamped_at.join("wal"))
+                .expect("default root materialized")
+                .display()
+                .to_string()
+        );
+    }
+
+    /// The stamp changes nothing on the server path: for identical inputs the
+    /// stamped placement and record equal what the ladder computes for an
+    /// unstamped config (default root, explicit TOML root, declared modes).
+    #[test]
+    fn stamped_placement_equals_the_unstamped_ladder() {
+        if process_has_wal_env() {
+            return;
+        }
+        let shapes = [
+            (None, None),
+            (Some(DurabilityMode::LocalVolume), None),
+            (Some(DurabilityMode::ObjectStoreServerless), None),
+            (None, Some("file:///waldisk")),
+            (Some(DurabilityMode::LocalVolume), Some("file:///waldisk/")),
+        ];
+        for (declared, toml_root) in shapes {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let mut unstamped = Config::default();
+            unstamped.server.data_dir = temp.path().to_path_buf();
+            unstamped.storage.wal_config.durability_mode = declared;
+            unstamped.storage.wal_config.wal_local_dir = toml_root.map(str::to_string);
+            let mut stamped = unstamped.clone();
+            let data_dir = stamped.server.data_dir.clone();
+            stamped
+                .storage
+                .wal_config
+                .apply_durability_mode_resolution(&data_dir);
+
+            assert_eq!(
+                wal_placement(&stamped, env_of(&[])),
+                wal_placement(&unstamped, env_of(&[])),
+                "placement differs for {declared:?} + {toml_root:?}"
+            );
+            assert_eq!(
+                durability_entry(&stamped, env_of(&[])),
+                durability_entry(&unstamped, env_of(&[])),
+                "record differs for {declared:?} + {toml_root:?}"
+            );
+        }
+    }
+
+    /// Only a declared mode is enforced at boot: the TOML key and its env
+    /// mirror both count as declared; every inference does not.
+    #[test]
+    fn placement_marks_only_a_declared_mode_as_declared() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.server.data_dir = temp.path().to_path_buf();
+
+        let inferred = wal_placement(&config, env_of(&[]));
+        assert_eq!(inferred.mode, DurabilityMode::LocalVolume);
+        assert!(!inferred.declared);
+        let by_root = wal_placement(&config, env_of(&[("PROXIMADB_WAL_LOCAL_DIR", "/waldisk")]));
+        assert_eq!(by_root.mode, DurabilityMode::LocalVolume);
+        assert!(!by_root.declared, "a set root infers; it does not declare");
+        assert_eq!(by_root.explicit_root.as_deref(), Some("/waldisk"));
+        assert_eq!(by_root.effective_root.as_deref(), Some("/waldisk"));
+
+        let by_env = wal_placement(
+            &config,
+            env_of(&[("PROXIMADB_WAL_DURABILITY_MODE", "local_volume")]),
+        );
+        assert!(by_env.declared);
+        let default_root = format!("file://{}/wal", temp.path().display());
+        assert_eq!(
+            by_env.effective_root.as_deref(),
+            Some(default_root.as_str())
+        );
+
+        config.storage.wal_config.durability_mode = Some(DurabilityMode::LocalVolume);
+        let by_toml = wal_placement(&config, env_of(&[]));
+        assert!(by_toml.declared);
+        assert_eq!(by_toml.mode, DurabilityMode::LocalVolume);
     }
 }
