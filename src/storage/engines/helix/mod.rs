@@ -1082,21 +1082,23 @@ impl HelixEngine {
         }
     }
 
-    /// Discover SSTables from filesystem and read metadata including Hilbert ranges
-    /// This enables proper pruning by reading footer metadata from each file
+    /// Discover the collection's SSTables. Read headers only when the query
+    /// can use their Hilbert ranges for pruning.
     async fn discover_sstables_from_directory(
         &self,
+        filesystem: &Arc<crate::storage::persistence::filesystem::UnifiedCachingFilesystem>,
         data_dir: &str,
+        read_pruning_metadata: bool,
     ) -> Result<Vec<SStableMetadata>> {
         tracing::debug!(
             "[HELIX] discover_sstables_from_directory called with data_dir: {}",
             data_dir
         );
 
-        let filesystem = self.filesystem_for_url(data_dir, "helix-discovery")?;
-        tracing::debug!("[HELIX] Got filesystem for data_dir: {}", data_dir);
-
-        let dir_entries = Self::list_segment_directory(filesystem.as_ref(), data_dir).await?;
+        // The caching wrapper prefetches metadata for every list entry. Use
+        // the underlying backend for discovery so selected reads own their I/O.
+        let listing_backend = self.filesystem_factory.get_filesystem(data_dir)?;
+        let dir_entries = Self::list_segment_directory(listing_backend.as_ref(), data_dir).await?;
 
         let mut sstables = Vec::new();
 
@@ -1110,7 +1112,7 @@ impl HelixEngine {
                 file_path
             );
 
-            if !filename.ends_with(".helix") {
+            if entry.metadata.is_directory || !filename.ends_with(HELIX_FILE_EXT) {
                 continue;
             }
             let Some(path) = compaction::discovered_sstable_path(
@@ -1143,15 +1145,18 @@ impl HelixEngine {
 
             // Read both pruning range and vector count through the backend
             // selected from this collection URL.
-            let (hilbert_range, num_vectors) =
-                match Self::read_file_metadata_from_header(&filesystem, &file_path).await {
+            let (hilbert_range, num_vectors) = if read_pruning_metadata {
+                match Self::read_file_metadata_from_header(filesystem, &file_path).await {
                     Ok(metadata) => metadata,
                     Err(error) if Self::is_missing_segment(&error) => return Err(error),
                     Err(error) => {
                         warn!(%file_path, %error, "Failed to read HELIX pruning metadata");
                         (None, 0)
                     }
-                };
+                }
+            } else {
+                (None, 0)
+            };
 
             // Create metadata with Hilbert range for pruning
             let metadata = SStableMetadata {
@@ -1703,7 +1708,9 @@ impl UnifiedStorageFormat for HelixEngine {
             let filesystem = self.filesystem_for_url(&collection_data_dir, collection_id)?;
 
             // Get PCA model (load from disk if not in memory)
-            let pca_model = {
+            let pca_model = if exact_mode {
+                None
+            } else {
                 let model_guard = self.pca_model.read().await;
                 let model_opt = model_guard.as_ref();
                 if let Some(model) = model_opt {
@@ -1754,12 +1761,16 @@ impl UnifiedStorageFormat for HelixEngine {
                 );
                 Some(hilbert_key)
             } else {
-                warn!("[HELIX] ⚠️  No PCA model available - Hilbert pruning DISABLED!");
+                if !exact_mode {
+                    warn!("[HELIX] ⚠️  No PCA model available - Hilbert pruning DISABLED!");
+                }
                 None
             };
 
+            let read_pruning_metadata = !exact_mode && query_hilbert.is_some();
             let fresh_listing = refresh || collection_data_dir.contains("://");
-            if !fresh_listing
+            if !exact_mode
+                && !fresh_listing
                 && let Some(cached_results) = self
                     .query_optimizer
                     .optimize_query(query_hash, query_hilbert)
@@ -1780,7 +1791,7 @@ impl UnifiedStorageFormat for HelixEngine {
             // engine instance. Use it only for this query: a listing may still
             // contain files retired from the compaction map but not yet deleted.
             let discovered_sstables = if fresh_listing {
-                self.discover_sstables_from_directory(&collection_data_dir)
+                self.discover_sstables_from_directory(&filesystem, &collection_data_dir, read_pruning_metadata)
                     .await?
             } else {
                 let levels_read = self.levels.read().await;
@@ -1817,7 +1828,7 @@ impl UnifiedStorageFormat for HelixEngine {
                     // Reader discovery is query-local. Compaction owns its level map,
                     // and a listing can still contain sources that are being retired.
                     drop(levels_read);
-                    self.discover_sstables_from_directory(&collection_data_dir)
+                    self.discover_sstables_from_directory(&filesystem, &collection_data_dir, read_pruning_metadata)
                         .await?
                 }
             };
@@ -1837,8 +1848,9 @@ impl UnifiedStorageFormat for HelixEngine {
                     sstable.hilbert_range
                 );
                 // Pruning logic based on Hilbert range
-                if let (Some(query_key), Some((min_key, max_key))) =
-                    (query_hilbert, sstable.hilbert_range)
+                if read_pruning_metadata
+                    && let (Some(query_key), Some((min_key, max_key))) =
+                        (query_hilbert, sstable.hilbert_range)
                 {
                     // Simple range check (could be more sophisticated)
                     let distance_to_range = min_key
@@ -2040,15 +2052,17 @@ impl UnifiedStorageFormat for HelixEngine {
 
             // Record query execution for learning
             let latency_ms = start.elapsed().as_millis() as u64;
-            self.query_optimizer
-                .record_execution(
-                    query_hash,
-                    query_hilbert,
-                    results.clone(),
-                    accessed_files,
-                    latency_ms,
-                )
-                .await;
+            if !exact_mode {
+                self.query_optimizer
+                    .record_execution(
+                        query_hash,
+                        query_hilbert,
+                        results.clone(),
+                        accessed_files,
+                        latency_ms,
+                    )
+                    .await;
+            }
 
             tracing::debug!(
                 "[HELIX] Search complete: {} results, latency={}ms, k={}",

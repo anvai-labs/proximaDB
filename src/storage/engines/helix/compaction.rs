@@ -1723,13 +1723,16 @@ mod tests {
             replacement: PathBuf,
             listings: Arc<AtomicUsize>,
             retire_on_list: bool,
+            retire_on_full_read: bool,
             source_ranges: AtomicUsize,
+            replacement_ranges: Arc<AtomicUsize>,
+            replacement_heads: Arc<AtomicUsize>,
         }
 
         proximadb_storage_filesystem_types::forward_filesystem_impl! {
             impl FileSystem for RetireDuringRead => inner;
             forward [
-                write, append, delete, exists, metadata, create_dir,
+                write, append, delete, exists, create_dir,
                 create_dir_all, filesystem_type, sync, sync_file, sync_data, open_file,
             ];
             {
@@ -1737,15 +1740,28 @@ mod tests {
                     self
                 }
 
+                async fn metadata(&self, path: &str) -> FsResult<crate::storage::persistence::filesystem::FileMetadata> {
+                    if path.ends_with("/L1_replacement.helix") {
+                        self.replacement_heads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.inner.metadata(path).await
+                }
+
                 async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+                    if self.retire_on_full_read && path.ends_with("/L0_source.helix") {
+                        tokio::fs::rename(&self.source, &self.replacement).await?;
+                    }
                     self.inner.read(path).await
                 }
 
                 async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
                     let data = self.inner.read_range(path, offset, length).await?;
-                    // Discovery reads the footer and then the header. Retire
-                    // the source after that so the search task sees its loss.
-                    if !self.retire_on_list
+                    if path.ends_with("/L1_replacement.helix") {
+                        self.replacement_ranges.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Exact search reads the footer and then the header.
+                    // Retire the source before it can read the data block.
+                    if !self.retire_on_list && !self.retire_on_full_read
                         && path.ends_with("/L0_source.helix")
                         && self.source_ranges.fetch_add(1, Ordering::Relaxed) == 1
                     {
@@ -1781,6 +1797,9 @@ mod tests {
             let source = data.join("L0_source.helix");
             let replacement = data.join("L1_replacement.helix");
             let listings = Arc::new(AtomicUsize::new(0));
+            let replacement_ranges = Arc::new(AtomicUsize::new(0));
+            let replacement_heads = Arc::new(AtomicUsize::new(0));
+            let exact = matches!(reader, Reader::Search(SearchMode::Exact));
             let mut factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
             let (_, fs) = compactor_in(&data).await;
             let record = vrec("retained", 500, 1, None, true);
@@ -1801,7 +1820,13 @@ mod tests {
                     replacement,
                     listings: listings.clone(),
                     retire_on_list: !matches!(reader, Reader::Search(_)),
+                    retire_on_full_read: matches!(
+                        reader,
+                        Reader::Search(SearchMode::Approximate { .. })
+                    ),
                     source_ranges: AtomicUsize::new(0),
+                    replacement_ranges: replacement_ranges.clone(),
+                    replacement_heads: replacement_heads.clone(),
                 })
             });
             let engine = super::super::HelixEngine::new_with_orchestrator_and_filesystem(
@@ -1858,6 +1883,14 @@ mod tests {
                 }
             }
             assert_eq!(listings.load(Ordering::Relaxed), 2);
+            if exact {
+                assert_eq!(replacement_heads.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    replacement_ranges.load(Ordering::Relaxed),
+                    3,
+                    "exact search reads the footer, header, and block once"
+                );
+            }
         }
         Ok(())
     }
