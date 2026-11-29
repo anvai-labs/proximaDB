@@ -155,18 +155,203 @@ enum DataSizeRowLookup {
     Unavailable,
 }
 
-/// What became of one collection in a bytes-at-rest pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataSizePassOutcome {
-    /// The row was written.
-    Written,
-    /// The row already held the target.
-    Unchanged,
-    /// The catalog holds no row for the collection: its target was forgotten.
-    Missing,
-    /// A lookup, read or write failed. The target is kept and the delta is
-    /// retried by the next pass.
-    Failed,
+/// One row a pass has to write: the property write, what the row stored, and
+/// the collection it belongs to.
+struct DataSizeRowWrite {
+    collection_object_id: u64,
+    write: proximadb_catalog::TablePropertyWrite,
+    row: DataSizeRow,
+}
+
+/// One pass over the ledger, run under the collection read-modify-write lock.
+/// Every row is read first; then every row that differs from its target is
+/// written in one catalog commit.
+struct DataSizePass<'a> {
+    ledger: &'a crate::storage::at_rest::AtRestLedger,
+    catalog: &'a Arc<dyn proximadb_catalog::Catalog>,
+    listed: Option<&'a [Collection]>,
+    listed_at: &'a std::collections::HashMap<u64, usize>,
+    /// The rows that differ from their target.
+    writes: Vec<DataSizeRowWrite>,
+    /// Targets left unprojected by this pass, with why: `(collection, error)`.
+    /// Each is retried by the next pass.
+    unprojected: Vec<(u64, String)>,
+    /// Whether the commit carried every queued row.
+    committed: bool,
+}
+
+impl DataSizePass<'_> {
+    /// Phase one, for one collection: take its pending delta, fold it into the
+    /// target, read the row, and queue the row's write when it differs from the
+    /// target.
+    ///
+    /// A known target absorbs the delta before anything is read or written, so
+    /// a retry after a write whose outcome is unknown writes the same absolute
+    /// value. On first sight the target starts from the row's stored value, and
+    /// a row that cannot be resolved or read puts the delta back and leaves no
+    /// target. A known target is kept whatever happens to its row.
+    async fn collect(&mut self, service: &CollectionService, collection_object_id: u64) {
+        let delta = self.ledger.take_pending(collection_object_id);
+        let first_sight = self.ledger.target(collection_object_id).is_none();
+        // Nothing established yet and nothing to add.
+        if first_sight && delta == 0 {
+            return;
+        }
+        let target = self.ledger.target(collection_object_id).map(|previous| {
+            let target = previous.saturating_add(delta).max(0);
+            self.ledger.establish(collection_object_id, target);
+            target
+        });
+        let listed_at = self.listed_at.get(&collection_object_id).copied();
+        let Some(identifier) = self
+            .resolve_row(service, collection_object_id, listed_at, delta, first_sight)
+            .await
+        else {
+            return;
+        };
+        let Some(row) = self
+            .read_row(
+                service,
+                &identifier,
+                collection_object_id,
+                delta,
+                first_sight,
+            )
+            .await
+        else {
+            return;
+        };
+        // The stored value never goes below zero. Bytes written before this
+        // counter existed are not in it, so a compaction of those segments
+        // subtracts more than was ever added; the clamp keeps that debt from
+        // eating the bytes counted from now on.
+        let target = target.unwrap_or_else(|| row.stored.saturating_add(delta).max(0));
+        self.ledger.establish(collection_object_id, target);
+        if row.stored != target {
+            self.writes.push(DataSizeRowWrite {
+                collection_object_id,
+                write: proximadb_catalog::TablePropertyWrite {
+                    identifier,
+                    key: crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY
+                        .to_string(),
+                    value: target.to_string(),
+                },
+                row,
+            });
+        }
+    }
+
+    /// The catalog row that records the collection, or nothing: forgotten when
+    /// the catalog holds no row for it, unprojected when the catalog could not
+    /// answer.
+    async fn resolve_row(
+        &mut self,
+        service: &CollectionService,
+        collection_object_id: u64,
+        listed_at: Option<usize>,
+        delta: i64,
+        first_sight: bool,
+    ) -> Option<crate::catalog::TableIdentifier> {
+        match service
+            .data_size_row(self.catalog, self.listed, listed_at, collection_object_id)
+            .await
+        {
+            DataSizeRowLookup::Found(identifier) => Some(identifier),
+            DataSizeRowLookup::NotFound => {
+                self.ledger.forget(collection_object_id);
+                None
+            }
+            DataSizeRowLookup::Unavailable => {
+                self.not_projected(
+                    collection_object_id,
+                    delta,
+                    first_sight,
+                    "its catalog row could not be resolved",
+                );
+                None
+            }
+        }
+    }
+
+    /// What the row stores, or nothing: forgotten when no row there records
+    /// exactly this collection, unprojected when it could not be read.
+    async fn read_row(
+        &mut self,
+        service: &CollectionService,
+        identifier: &crate::catalog::TableIdentifier,
+        collection_object_id: u64,
+        delta: i64,
+        first_sight: bool,
+    ) -> Option<DataSizeRow> {
+        match service
+            .read_data_size_row(self.catalog.as_ref(), identifier, collection_object_id)
+            .await
+        {
+            Ok(row) => {
+                if row.is_none() {
+                    self.ledger.forget(collection_object_id);
+                }
+                row
+            }
+            Err(error) => {
+                self.not_projected(
+                    collection_object_id,
+                    delta,
+                    first_sight,
+                    format!("its catalog row could not be read: {error}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Leave a target unprojected. A first sight has no target to keep, so its
+    /// delta goes back for the next pass.
+    fn not_projected(
+        &mut self,
+        collection_object_id: u64,
+        delta: i64,
+        first_sight: bool,
+        error: impl Into<String>,
+    ) {
+        if first_sight {
+            self.ledger.restore_pending(collection_object_id, delta);
+        }
+        self.unprojected.push((collection_object_id, error.into()));
+    }
+
+    /// Phase two: every queued row in one commit.
+    ///
+    /// One field of each row, in place. Never `replace_table`: on backends
+    /// without an in-place replace it drops the row and creates it again, which
+    /// removes the row for a moment and discards its statistics.
+    ///
+    /// A failed commit keeps every target: each is recorded already, and the
+    /// next pass finds its row differing and writes it again. A commit that
+    /// reports failure after its rows were applied is harmless for the same
+    /// reason: the next pass finds them equal to their targets and writes
+    /// nothing.
+    async fn commit(&mut self) {
+        if self.writes.is_empty() {
+            return;
+        }
+        let writes: Vec<proximadb_catalog::TablePropertyWrite> = self
+            .writes
+            .iter()
+            .map(|write| write.write.clone())
+            .collect();
+        match self.catalog.set_table_properties(&writes).await {
+            Ok(()) => self.committed = true,
+            Err(error) => {
+                let error = format!("the catalog commit failed: {error}");
+                self.unprojected.extend(
+                    self.writes
+                        .drain(..)
+                        .map(|write| (write.collection_object_id, error.clone())),
+                );
+            }
+        }
+    }
 }
 
 /// Collection service for unified business logic with multi-disk coordination
@@ -2227,7 +2412,7 @@ impl CollectionService {
     }
 
     /// Fold the byte deltas coalesced in `ledger` into their collections'
-    /// targets, project each target onto its catalog row, and then set
+    /// targets, write each target into its catalog row, and then set
     /// `stats.data_size_bytes` on every listed collection from its target, so a
     /// storage snapshot taken from `collections` right after reports the
     /// ledger's figure. Returns how many rows were written.
@@ -2235,14 +2420,15 @@ impl CollectionService {
     /// The ledger is the authority and the row its projection. The figure a
     /// snapshot reports therefore does not depend on a row write succeeding,
     /// and not on no other writer having restored a stale value in the row: a
-    /// row that differs from its target is simply written again. Returns from
-    /// a pass happen before the mirror, so the mirror is what the snapshot sees.
+    /// row that differs from its target is simply written again. The writes
+    /// happen before the mirror, so the mirror is what the snapshot sees.
     ///
     /// `collections` is the tick's catalog listing. It names the rows on the
     /// cheap path. A collection missing from it is resolved by collection id
     /// (the catalog's object-id index), because the listing answers `Ok` with a
-    /// partial result when a read fails. Only a collection the catalog holds no
-    /// row for (it was dropped) is forgotten, target and delta together.
+    /// partial result when a read fails. A lookup the catalog cannot answer
+    /// keeps the target for the next pass; only an index that holds no such row
+    /// forgets it, target and delta together.
     ///
     /// One pass at a time: the ledger's pass guard is held throughout, so the
     /// gauge loop and the durable loop cannot fold the same delta twice.
@@ -2267,11 +2453,12 @@ impl CollectionService {
         written
     }
 
-    /// Project every target onto its catalog row without a listing, each row
+    /// Write every target into its catalog row without a listing, each row
     /// resolved by collection id. The shutdown path. Returns how many targets
-    /// still differ from their row (their write failed). Those rows keep the
-    /// old value, and the ledger that could have corrected them goes with the
-    /// process: a drift of the same order as an unclean stop's.
+    /// were left unprojected (their row could not be read, or the commit
+    /// failed). Those rows keep the old value, and the ledger that could have
+    /// corrected them goes with the process: a drift of the same order as an
+    /// unclean stop's.
     pub async fn project_data_size_bytes(
         &self,
         ledger: &crate::storage::at_rest::AtRestLedger,
@@ -2280,9 +2467,17 @@ impl CollectionService {
         self.run_data_size_bytes_pass(ledger, None).await.1
     }
 
-    /// One pass. For each tracked collection: take its pending delta, fold it
-    /// into the target, and write the row when it differs from the target.
-    /// Returns `(rows written, targets still differing from their row)`.
+    /// One pass, in two phases under the collection read-modify-write lock.
+    /// Phase one reads: for each tracked collection, take its pending delta,
+    /// fold it into the target, and read its row. Phase two writes: every row
+    /// that differs from its target, in ONE catalog commit. Returns
+    /// `(rows written, targets left unprojected)`.
+    ///
+    /// One commit per pass, not one per row. On the default backend a commit
+    /// appends to the WAL and, for an object-store catalog, publishes a
+    /// snapshot before it returns, so a row at a time would publish once per
+    /// active collection per tick. The lock is held across both phases, which
+    /// is no longer than the per-row writes it replaces held it in total.
     async fn run_data_size_bytes_pass(
         &self,
         ledger: &crate::storage::at_rest::AtRestLedger,
@@ -2316,202 +2511,50 @@ impl CollectionService {
                     .map(|collection_object_id| (collection_object_id, position))
             })
             .collect();
-        let (mut written, mut differing) = (0usize, 0usize);
-        for collection_object_id in tracked {
-            let delta = ledger.take_pending(collection_object_id);
-            let listed_at = listed_at.get(&collection_object_id).copied();
-            let outcome = match ledger.target(collection_object_id) {
-                // Nothing established yet and nothing to add.
-                None if delta == 0 => continue,
-                // First sight: the target starts from the row's stored value.
-                None => {
-                    self.establish_data_size_bytes(
-                        &catalog,
-                        ledger,
-                        listed,
-                        listed_at,
-                        collection_object_id,
-                        delta,
-                    )
-                    .await
-                }
-                // The target is recorded before any write, so a retry after a
-                // write whose outcome is unknown writes the same absolute value.
-                Some(target) => {
-                    let target = target.saturating_add(delta).max(0);
-                    ledger.establish(collection_object_id, target);
-                    self.project_data_size_bytes_for(
-                        &catalog,
-                        ledger,
-                        listed,
-                        listed_at,
-                        collection_object_id,
-                        target,
-                    )
-                    .await
-                }
-            };
-            match outcome {
-                DataSizePassOutcome::Written => written += 1,
-                DataSizePassOutcome::Unchanged | DataSizePassOutcome::Missing => {}
-                DataSizePassOutcome::Failed => differing += 1,
-            }
-        }
-        (written, differing)
-    }
-
-    /// First sight of a collection: read the bytes its row stores, make that
-    /// plus the delta the target, and project it. A read or lookup failure puts
-    /// the delta back and leaves no target. The stored value never goes below
-    /// zero: bytes written before this counter existed are not in it, so a
-    /// compaction of those segments subtracts more than was ever added, and the
-    /// clamp keeps that debt from eating the bytes counted from now on.
-    #[allow(clippy::too_many_arguments)]
-    async fn establish_data_size_bytes(
-        &self,
-        catalog: &Arc<dyn proximadb_catalog::Catalog>,
-        ledger: &crate::storage::at_rest::AtRestLedger,
-        listed: Option<&[Collection]>,
-        listed_at: Option<usize>,
-        collection_object_id: u64,
-        delta: i64,
-    ) -> DataSizePassOutcome {
-        let identifier = match self
-            .data_size_row(catalog, listed, listed_at, collection_object_id)
-            .await
-        {
-            DataSizeRowLookup::Found(identifier) => identifier,
-            DataSizeRowLookup::NotFound => {
-                ledger.forget(collection_object_id);
-                return DataSizePassOutcome::Missing;
-            }
-            DataSizeRowLookup::Unavailable => {
-                warn!(
-                    collection_object_id,
-                    "bytes-at-rest delta not applied: its catalog row could not be resolved; it stays pending"
-                );
-                ledger.restore_pending(collection_object_id, delta);
-                return DataSizePassOutcome::Failed;
-            }
-        };
-        let stored = {
-            let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-            match self
-                .read_data_size_row(catalog.as_ref(), &identifier, collection_object_id)
-                .await
-            {
-                Ok(Some(row)) => row.stored,
-                Ok(None) => {
-                    ledger.forget(collection_object_id);
-                    return DataSizePassOutcome::Missing;
-                }
-                Err(error) => {
-                    warn!(
-                        collection_object_id,
-                        %error,
-                        "bytes-at-rest delta not applied: its catalog row could not be read; it stays pending"
-                    );
-                    ledger.restore_pending(collection_object_id, delta);
-                    return DataSizePassOutcome::Failed;
-                }
-            }
-        };
-        let target = stored.saturating_add(delta).max(0);
-        ledger.establish(collection_object_id, target);
-        self.project_data_size_bytes_for(
-            catalog,
+        let mut pass = DataSizePass {
             ledger,
+            catalog: &catalog,
             listed,
-            listed_at,
-            collection_object_id,
-            target,
-        )
-        .await
-    }
-
-    /// Write `target` to the collection's row unless the row already holds it.
-    /// A failed write keeps the target: the next tick finds the row differing
-    /// and writes it again. No row for the collection forgets the target.
-    #[allow(clippy::too_many_arguments)]
-    async fn project_data_size_bytes_for(
-        &self,
-        catalog: &Arc<dyn proximadb_catalog::Catalog>,
-        ledger: &crate::storage::at_rest::AtRestLedger,
-        listed: Option<&[Collection]>,
-        listed_at: Option<usize>,
-        collection_object_id: u64,
-        target: i64,
-    ) -> DataSizePassOutcome {
-        let identifier = match self
-            .data_size_row(catalog, listed, listed_at, collection_object_id)
-            .await
+            listed_at: &listed_at,
+            writes: Vec::new(),
+            unprojected: Vec::new(),
+            committed: false,
+        };
         {
-            DataSizeRowLookup::Found(identifier) => identifier,
-            DataSizeRowLookup::NotFound => {
-                ledger.forget(collection_object_id);
-                return DataSizePassOutcome::Missing;
+            let _rmw = COLLECTION_CONFIG_RMW.lock().await;
+            for collection_object_id in tracked {
+                pass.collect(self, collection_object_id).await;
             }
-            DataSizeRowLookup::Unavailable => {
-                warn!(
-                    collection_object_id,
-                    "bytes-at-rest row not projected: its catalog row could not be resolved; the target is kept"
-                );
-                return DataSizePassOutcome::Failed;
-            }
-        };
-        // The read and the write see the same row.
-        let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-        let row = match self
-            .read_data_size_row(catalog.as_ref(), &identifier, collection_object_id)
-            .await
-        {
-            Ok(row) => row,
-            Err(error) => {
-                warn!(
-                    collection_object_id,
-                    %error,
-                    "bytes-at-rest row not projected: it could not be read; the target is kept"
-                );
-                return DataSizePassOutcome::Failed;
-            }
-        };
-        let Some(row) = row else {
-            ledger.forget(collection_object_id);
-            return DataSizePassOutcome::Missing;
-        };
-        if row.stored == target {
-            return DataSizePassOutcome::Unchanged;
+            pass.commit().await;
         }
-        // One field of the row, in place. Never `replace_table`: on backends
-        // without an in-place replace it drops the row and creates it again,
-        // which removes the row for a moment and discards its statistics.
-        if let Err(error) = catalog
-            .set_table_property(
-                &identifier,
-                crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY,
-                &target.to_string(),
-            )
-            .await
-        {
+        if pass.committed {
+            // Each row write is durable: invalidate every corpus-version-keyed
+            // view of it.
+            for write in &pass.writes {
+                Self::bump_data_size_row_version(
+                    write.row.tenant.as_deref(),
+                    &write.row.name,
+                    &write.collection_object_id.to_string(),
+                )
+                .await;
+            }
+        }
+        for (collection_object_id, error) in &pass.unprojected {
             warn!(
                 collection_object_id,
                 %error,
-                "bytes-at-rest row not projected; the target is kept and the next tick writes it again"
+                "bytes-at-rest target not projected this pass; it is kept and the next pass retries"
             );
-            return DataSizePassOutcome::Failed;
         }
-        Self::bump_data_size_row_version(
-            row.tenant.as_deref(),
-            &row.name,
-            &collection_object_id.to_string(),
-        )
-        .await;
-        DataSizePassOutcome::Written
+        let written = if pass.committed { pass.writes.len() } else { 0 };
+        (written, pass.unprojected.len())
     }
 
     /// The catalog row that records `collection_object_id`. The listing names
     /// it when it is listed and the row is still there; otherwise the catalog's
-    /// object-id index does (the collection id is the catalog object id).
+    /// object-id index does (the collection id is the catalog object id). A
+    /// catalog that cannot answer yields `Unavailable`, which the pass treats
+    /// as a failure and retries, never as a dropped collection.
     async fn data_size_row(
         &self,
         catalog: &Arc<dyn proximadb_catalog::Catalog>,
@@ -4359,6 +4402,87 @@ mod tests {
         Ok((id, object_id))
     }
 
+    /// A WAL appender for a `SystemCatalog` built over an injected appender: it
+    /// can be made to report a commit as failed, and it counts its append
+    /// calls and records what each carried, so a test can see how many commits
+    /// a pass made.
+    struct SwitchableAppender {
+        inner: crate::services::canonical_wal::MemoryTableWalAppender,
+        fail_after_append: std::sync::atomic::AtomicBool,
+        append_calls: std::sync::atomic::AtomicUsize,
+        appends: std::sync::Mutex<Vec<Vec<proximadb_storage_common::CanonicalOperation>>>,
+    }
+
+    impl SwitchableAppender {
+        fn new() -> Self {
+            Self {
+                inner: crate::services::canonical_wal::MemoryTableWalAppender::new(),
+                fail_after_append: std::sync::atomic::AtomicBool::new(false),
+                append_calls: std::sync::atomic::AtomicUsize::new(0),
+                appends: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset(&self) {
+            self.append_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.appends.lock().expect("test appends").clear();
+        }
+
+        fn append_calls(&self) -> usize {
+            self.append_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The property deltas each append call carried, one inner vector per
+        /// call. Fails the test if an append carried anything else.
+        fn property_deltas_per_append(
+            &self,
+        ) -> Vec<Vec<crate::services::system_catalog_state::CatalogDelta>> {
+            use crate::services::system_catalog_state::CatalogDelta;
+            use proximadb_storage_common::CanonicalOperation;
+            self.appends
+                .lock()
+                .expect("test appends")
+                .iter()
+                .map(|operations| {
+                    operations
+                        .iter()
+                        .map(|operation| match operation {
+                            CanonicalOperation::CatalogMutation { bytes, .. } => {
+                                CatalogDelta::decode(bytes).expect("a catalog delta")
+                            }
+                            other => panic!("not a catalog mutation: {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::record_store::TableWalAppender for SwitchableAppender {
+        async fn append_operations(
+            &self,
+            operations: Vec<proximadb_storage_common::CanonicalOperation>,
+            tenant_id: Option<String>,
+        ) -> Result<Vec<proximadb_storage_common::CanonicalWalEntry>> {
+            self.append_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.appends
+                .lock()
+                .expect("test appends")
+                .push(operations.clone());
+            let entries = self.inner.append_operations(operations, tenant_id).await?;
+            if self
+                .fail_after_append
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected: the commit reports failure");
+            }
+            Ok(entries)
+        }
+    }
+
     /// Bytes at rest: two deltas for one collection applied inside the
     /// hot-cache TTL both land.
     ///
@@ -4725,28 +4849,98 @@ mod tests {
         Ok(())
     }
 
-    /// A WAL appender that can be made to report a commit as failed.
-    struct SwitchableAppender {
-        inner: crate::services::canonical_wal::MemoryTableWalAppender,
-        fail_after_append: std::sync::atomic::AtomicBool,
-    }
+    /// Bytes at rest: a pass writes every row that differs in ONE catalog
+    /// commit, not one per collection. On the default backend a commit appends
+    /// to the WAL and, for an object-store catalog, publishes a snapshot before
+    /// it returns, so one commit per row would publish once per active
+    /// collection per tick.
+    ///
+    /// When that one commit fails, every target is kept and no row is written;
+    /// the figure still moves with the deltas, and the next pass writes all of
+    /// them in one commit again, each counted once.
+    #[tokio::test]
+    async fn a_pass_writes_every_differing_row_in_one_catalog_commit() -> Result<()> {
+        use std::sync::atomic::Ordering;
 
-    #[async_trait::async_trait]
-    impl crate::services::record_store::TableWalAppender for SwitchableAppender {
-        async fn append_operations(
-            &self,
-            operations: Vec<proximadb_storage_common::CanonicalOperation>,
-            tenant_id: Option<String>,
-        ) -> Result<Vec<proximadb_storage_common::CanonicalWalEntry>> {
-            let entries = self.inner.append_operations(operations, tenant_id).await?;
-            if self
-                .fail_after_append
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                anyhow::bail!("injected: the commit reports failure");
-            }
-            Ok(entries)
+        let appender = Arc::new(SwitchableAppender::new());
+        let env =
+            crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
+        let catalog = catalog_of(&env).await?;
+        let mut rows = Vec::new();
+        for (index, delta) in [100_i64, 200, 300].into_iter().enumerate() {
+            let (id, object_id) =
+                create_at_rest_collection(&env, &format!("atrest_one_commit_{index}")).await?;
+            rows.push((
+                id,
+                object_id,
+                delta,
+                row_identifier(&format!("atrest_one_commit_{index}")),
+            ));
         }
+        let ledger = AtRestLedger::default();
+        for (_, object_id, delta, _) in &rows {
+            ledger.record(*object_id, *delta);
+        }
+
+        // Three changed collections: one commit, carrying three property writes.
+        appender.reset();
+        let (written, collections) = tick(&env, &ledger).await?;
+        assert_eq!(written, 3);
+        assert_eq!(
+            appender.append_calls(),
+            1,
+            "one catalog commit for the whole pass"
+        );
+        let per_append = appender.property_deltas_per_append();
+        assert_eq!(per_append.len(), 1);
+        assert_eq!(
+            per_append[0].len(),
+            3,
+            "the one commit carries all three rows"
+        );
+        for (id, _, delta, identifier) in &rows {
+            assert_eq!(listed_figure(&collections, id), Some(*delta));
+            assert_eq!(row_figure(&catalog, identifier).await, Some(*delta));
+        }
+
+        // The one commit fails: every target is kept and no row is written.
+        for (_, object_id, _, _) in &rows {
+            ledger.record(*object_id, 10);
+        }
+        appender.fail_after_append.store(true, Ordering::SeqCst);
+        appender.reset();
+        let (written, collections) = tick(&env, &ledger).await?;
+        assert_eq!(written, 0, "the commit failed");
+        assert_eq!(appender.append_calls(), 1, "and it was still one commit");
+        for (id, object_id, delta, identifier) in &rows {
+            assert_eq!(
+                listed_figure(&collections, id),
+                Some(delta + 10),
+                "the figure includes the new deltas all the same"
+            );
+            assert_eq!(ledger.target(*object_id), Some(delta + 10));
+            assert_eq!(
+                row_figure(&catalog, identifier).await,
+                Some(*delta),
+                "no row was written"
+            );
+        }
+
+        // The next pass writes all of them, in one commit, each counted once.
+        appender.fail_after_append.store(false, Ordering::SeqCst);
+        appender.reset();
+        let (written, collections) = tick(&env, &ledger).await?;
+        assert_eq!(written, 3);
+        assert_eq!(appender.append_calls(), 1);
+        for (id, _, delta, identifier) in &rows {
+            assert_eq!(
+                listed_figure(&collections, id),
+                Some(delta + 10),
+                "counted once"
+            );
+            assert_eq!(row_figure(&catalog, identifier).await, Some(delta + 10));
+        }
+        Ok(())
     }
 
     /// Bytes at rest: when the row write fails, the figure still includes the
@@ -4755,12 +4949,9 @@ mod tests {
     /// second time.
     #[tokio::test]
     async fn a_failed_row_write_keeps_the_figure_and_the_next_tick_writes_the_row() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::Ordering;
 
-        let appender = Arc::new(SwitchableAppender {
-            inner: crate::services::canonical_wal::MemoryTableWalAppender::new(),
-            fail_after_append: AtomicBool::new(false),
-        });
+        let appender = Arc::new(SwitchableAppender::new());
         let env =
             crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
         let name = "atrest_failed_write";

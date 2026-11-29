@@ -77,6 +77,16 @@ pub enum CatalogDelta {
     },
 }
 
+impl From<proximadb_catalog::TablePropertyWrite> for CatalogDelta {
+    fn from(write: proximadb_catalog::TablePropertyWrite) -> Self {
+        CatalogDelta::SetTableProperty {
+            identifier: write.identifier,
+            key: write.key,
+            value: write.value,
+        }
+    }
+}
+
 impl CatalogDelta {
     /// Human-readable routing key carried alongside the opaque payload. Lets the
     /// WAL be read as a catalog log (debugging, future routing) without decoding
