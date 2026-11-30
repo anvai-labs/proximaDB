@@ -1211,8 +1211,9 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
 +
 [NOTE]
 ====
-Implementation note, 2026-11-29 (step 13). Built as described above; this note
-records what was built and one limit of the volume test.
+Implementation note, 2026-11-29, corrected 2026-11-30 after review (step 13). Built as
+described above; this note records what was built and what the volume test can
+and cannot see.
 
 The presets declare the mode. `config/cloud-object-store-volume.toml` declares
 `local_volume` for EC2, EKS and ECS on EC2: the catalog and collection data on
@@ -1223,11 +1224,22 @@ Helm chart takes `storage.durabilityMode` and passes it as
 `PROXIMADB_WAL_DURABILITY_MODE`; with `storage.objectStoreUrl` set and the mode
 `local_volume` it passes the data volume as `PROXIMADB_OLTP_DURABLE_VOLUME` and
 refuses to render when persistence is disabled, because the WAL would get an
-`emptyDir`.
+`emptyDir`. With `storage.objectStoreUrl` set the chart refuses to render
+unless `storage.durabilityMode` is one of the two modes: the server ignores an
+unknown value and infers the mode.
 
-The check is `decide_wal_boot` in `apps/proximadb-server/src/writer_epoch.rs`,
-run by the boot sequence that already ran `check_durable_roots_on_volume`, and
-before `_control` is created on the volume or a volume identity is bound. It
+*Declaring the mode in `config/cloud-object-store.toml` is a break.* A
+deployment that uses that file together with `PROXIMADB_WAL_LOCAL_DIR` or
+`wal_local_dir` started before this change, with the WAL on that local root and
+the mode inferred as `local_volume`. It is refused after it, as a serverless
+preset with a local WAL root. The message names both ways out: unset the local
+root, or use `config/cloud-object-store-volume.toml`.
+
+The check is `decide_wal_boot` in `apps/proximadb-server/src/writer_epoch.rs`.
+It runs inside `writer_epoch::acquire`, before `check_durable_roots_on_volume`,
+before `_control` is created on the volume, before a volume identity is bound
+and before the writer epoch is won. The directories, the ownership lease and
+the durable-locations record are already on the volume by then. It
 refuses only when the mode is declared and the catalog or collection data is on
 an object store: when no durable volume is configured; when the WAL root is off
 the volume; when the volume's root is not on a filesystem of its own. The
@@ -1239,18 +1251,33 @@ local-only storage boots with nothing new.
 
 *The volume test detects a filesystem boundary. It does not prove durability.*
 It compares the device id `stat(2)` reports for the volume root with the one it
-reports for the root's parent. Measured on 2026-11-29: on Linux, a directory
-bind-mounted from the same filesystem keeps its parent's device id and is not
-detected, while a tmpfs and a Docker volume are detected; on macOS a firmlink
-boundary is not detected and `/dev` is. An `emptyDir`, a `hostPath` and an
-anonymous Docker volume pass the test and are not durable. What the test
-refuses is the common wrong preset: a directory on the container's own writable
-layer, or a mount point left on the host's root disk when the volume was never
-mounted. A volume that passes the test and is then replaced is caught on the
-next boot, not on this one: the identity bound to it on the first boot
-(`_control/volume.id`) is missing, and `bind_volume_identity` refuses. That is
-why a durable volume is configured with `deployment_id` and `control_url`, and
-why the chart requires both.
+reports for the root's parent. Measured on 2026-11-29 and 2026-11-30. Inside a
+container, where that parent is on the container's own filesystem, every mount
+differs from it: a tmpfs, a Docker volume on the host's root disk, and a
+directory bind-mounted from the host were all detected. On a host with no
+container, a directory bind-mounted from the same filesystem keeps its parent's
+device id and is not detected. On macOS a firmlink boundary is not detected and
+`/dev` is.
+
+What follows from that:
+
+* **Anything mounted at the root passes, durable or not**: an EBS volume or a
+  persistent volume claim, an `emptyDir`, a `hostPath`, an ECS host volume, an
+  anonymous Docker volume. A host volume passes whether or not the intended
+  disk was mounted on the host, so the test does not protect a host volume or
+  a `hostPath` that was meant to be a mounted disk.
+* **What the test refuses is the common wrong preset**: a root at which nothing
+  is mounted, a directory on the container's own writable layer.
+* **Outside a container it also refuses durable storage that is not a
+  filesystem of its own**, such as a directory on a cloud instance's root
+  volume. `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` is for that case. A test with a
+  real mounted volume passing the check has not been run in CI; the pass is
+  covered by the injected probe only.
+* **A volume that passes the test and is then replaced is caught on the next
+  boot, not on this one.** The identity bound to it on the first boot
+  (`_control/volume.id`) is missing, and `bind_volume_identity` refuses. That
+  is why a durable volume is configured with `deployment_id` and `control_url`,
+  and why the chart requires both.
 ====
 . **Refuse a collection created without a tenant on a multi-tenant server.** Answer of
   2026-11-28. First enumerate every path that creates a collection or a table and record which

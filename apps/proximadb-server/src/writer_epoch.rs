@@ -41,12 +41,18 @@
 //!
 //! The volume probe compares the device id `stat(2)` reports for the volume
 //! root with the one it reports for the root's parent. That detects a
-//! FILESYSTEM boundary. It does not prove durability: an `emptyDir`, a
-//! `hostPath` and an anonymous Docker volume are on a filesystem of their own
-//! too. What it refuses is the common wrong preset — a directory on the
-//! container's own writable layer, or an unmounted mount point on the host's
-//! root disk. An ephemeral volume that passes it is caught on a later boot by
-//! the volume identity bound on the first one (the marker is gone and
+//! FILESYSTEM boundary. It does not prove durability. In a container every
+//! mount is a filesystem other than the container's own, so anything mounted
+//! at the root passes, durable or not: an EBS volume or a persistent volume
+//! claim, an `emptyDir`, a `hostPath`, a host volume, an anonymous Docker
+//! volume. A host volume passes whether or not the intended volume was
+//! mounted on the host. What the probe refuses is the common wrong preset: a
+//! root at which nothing is mounted, a directory on the container's own
+//! writable layer. Outside a container it also refuses a directory that
+//! shares its parent's filesystem, which includes durable storage that is not
+//! a filesystem of its own; `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` is for that
+//! case. An ephemeral volume that passes the probe is caught on a later boot
+//! by the volume identity bound on the first one (the marker is gone and
 //! `bind_volume_identity` refuses).
 
 use std::io;
