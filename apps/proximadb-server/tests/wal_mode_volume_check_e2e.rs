@@ -565,13 +565,19 @@ async fn a_serverless_preset_with_a_local_wal_root_is_refused_naming_both_ways_o
 /// refused as a declared mode is: the message names the mount point, not a
 /// missing volume. Without the declaration in the file the mode would be
 /// inferred, the server would only warn, and it would go on to open storage.
+///
+/// The boot cannot show that the file configures the volume. The root reaches
+/// the server through its environment mirror as well, and that alone
+/// satisfies it, so the file with its `[oltp.durable_volume]` section removed
+/// boots exactly the same. That part of the preset is therefore read from the
+/// file, which is a check of its text and not of the server's behaviour.
 #[tokio::test]
 async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Result<()> {
     let layout = Layout::new()?;
     let work = Work(tempfile::tempdir()?);
+    let path = preset("cloud-object-store-volume.toml");
     let env = preset_env(&[], &layout);
-    let printed =
-        refused_on_config(&preset("cloud-object-store-volume.toml"), &env, work.cwd()).await?;
+    let printed = refused_on_config(&path, &env, work.cwd()).await?;
     assert_names(
         &printed,
         &[
@@ -584,13 +590,23 @@ async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Resu
     );
     assert!(
         !printed.contains("no durable volume is configured"),
-        "the preset configures the volume:\n{printed}"
+        "the refusal must be about the mount, not a missing volume:\n{printed}"
     );
     assert!(!printed.contains("inferred as local_volume"), "{printed}");
     assert!(
         !layout.vol.join("_control").exists(),
         "the control log must not be created on a volume whose root fails the check"
     );
+    let shipped = std::fs::read_to_string(&path)?;
+    for expected in [
+        "[oltp.durable_volume]",
+        "root = \"${PROXIMADB_OLTP_DURABLE_VOLUME}\"",
+    ] {
+        assert!(
+            shipped.contains(expected),
+            "{expected:?} is missing from the volume preset"
+        );
+    }
     Ok(())
 }
 
