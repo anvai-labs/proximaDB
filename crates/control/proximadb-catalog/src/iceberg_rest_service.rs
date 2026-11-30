@@ -48,7 +48,26 @@ use proximadb_data_model::ProximaType;
 pub struct IcebergConfigResponse {
     pub defaults: HashMap<String, String>,
     pub overrides: HashMap<String, String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
 }
+
+// This is the advertised protocol surface of create_iceberg_rest_router.
+// Include working routes only. Some paths remain mounted to return a useful
+// refusal, and the protocol's `{prefix}` is independent of our mount path.
+const SUPPORTED_CATALOG_ENDPOINTS: &[&str] = &[
+    "GET /v1/{prefix}/namespaces",
+    "POST /v1/{prefix}/namespaces",
+    "GET /v1/{prefix}/namespaces/{namespace}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}",
+    "POST /v1/{prefix}/namespaces/{namespace}/properties",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+];
 
 /// Response for listing namespaces (GET /v1/namespaces)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +602,10 @@ impl IcebergRestService {
         IcebergConfigResponse {
             defaults,
             overrides,
+            endpoints: SUPPORTED_CATALOG_ENDPOINTS
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 

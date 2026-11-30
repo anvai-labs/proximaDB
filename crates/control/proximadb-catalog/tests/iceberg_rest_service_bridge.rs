@@ -24,6 +24,43 @@ use proximadb_catalog::{
 use proximadb_data_model::ProximaType;
 use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
+#[test]
+fn rest_discovery_advertises_supported_endpoints_without_commit() {
+    let svc = IcebergRestService::new(
+        Arc::new(CatalogManager::new()),
+        "wh",
+        "grpc://localhost:5680",
+        "http://localhost:5678/iceberg/v1",
+    );
+    let wire = serde_json::to_value(svc.get_config()).unwrap();
+    assert_eq!(wire["overrides"]["warehouse"], "wh");
+    let endpoints = wire["endpoints"]
+        .as_array()
+        .expect("omitting endpoints activates legacy client assumptions");
+    for supported in [
+        "GET /v1/{prefix}/namespaces",
+        "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "POST /v1/{prefix}/namespaces/{namespace}/tables",
+    ] {
+        assert!(
+            endpoints.iter().any(|entry| entry == supported),
+            "{supported}"
+        );
+    }
+    for unsupported in [
+        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+        "POST /v1/{prefix}/transactions/commit",
+        "POST /v1/{prefix}/namespaces/{namespace}/register",
+        "GET /v1/{prefix}/namespaces/{namespace}/views",
+    ] {
+        assert!(
+            endpoints.iter().all(|entry| entry != unsupported),
+            "{unsupported}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
     use proximadb_catalog::{

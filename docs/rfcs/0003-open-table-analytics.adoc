@@ -291,12 +291,15 @@ Other layouts require their own read qualification where `load_table` can synthe
 link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service] ·
 link:https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml[Iceberg REST contract]
 
-Qualify capability discovery separately from the server refusal. xCatalog's configuration response
-omits `endpoints`, so Iceberg clients can assume the default commit endpoint exists and stage objects
-before learning that commit is disabled. Keep write enrollment closed. Before enabling general REST
-client discovery, advertise the verified endpoint set and run an independent client that declines an
-unsupported append before uploading any objects. Preserve server-side refusal for clients that still
-send the request. link:https://raw.githubusercontent.com/apache/iceberg/main/open-api/rest-catalog-open-api.yaml[Iceberg REST configuration contract]
+The xCatalog configuration response advertises supported namespace and table endpoints explicitly.
+This prevents a capability-aware client from assuming the protocol's default commit endpoint.
+Immediate create remains advertised. Staged create has a request-specific refusal on that same path.
+Use the endpoint list in a publisher's preflight before allocating objects. PyIceberg checks commit
+support when sending the commit, so its caller must move that check ahead of `Table.append` to prevent
+staging. Keep object credentials read-only for read enrollments and preserve the server-side refusal
+for callers that send a commit directly. External writer qualification still requires an atomic metadata
+update, enforced requirements and durable outcome recovery.
+link:https://raw.githubusercontent.com/apache/iceberg/main/open-api/rest-catalog-open-api.yaml[Iceberg REST configuration contract]
 
 First reuse the same profile fixtures, typed errors, capability receipts and object-request
 accounting in both products. Preserve each product's internal catalog interfaces and WAL format.
@@ -407,7 +410,7 @@ Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/
 | A success receipt means the whole commit and its requirements took effect under the catalog's atomic metadata update. The public mutation endpoint refuses until it can provide that guarantee. A staged create likewise requires isolation until the commit reserves and installs the name.
 | The service tests reproduced a successful inert commit and a prematurely visible staged name. Require a clear refusal, the same head and properties, and no staged name. Verify ordinary create and native publication still function. Future writer acceptance also needs a real adoption, a failed requirement, mixed updates and a lost response.
 | A retained pin is still listed after a field rename or type change. The engine binds the old snapshot and plans using current fields.
-| Keep data version, schema and SQL mapping together. An exact pin proves snapshot membership. A scoped reader using current-schema projection must independently admit the selected snapshot's schema. The Anvai Lake metadata gate now makes that check before manifest I/O.
+| Keep data version, schema and SQL mapping together. An exact pin proves snapshot membership. Anvai Lake admits the current stable schema before manifest I/O. Its scoped Parquet read uses physical field IDs when present, including equality delete keys and reserved position delete columns. A footer binding cannot establish historical SQL projection or defaults by itself.
 | Keep the pin and files while changing the current schema. Try an older, missing or matching snapshot schema ID. Matching metadata IDs cannot certify the schemas of data files still referenced by a newer snapshot. Require `0A000` after the metadata GET for an observed multi-schema table. Positive controls retain a stable-schema legacy pin and typed rows. Field-ID-based historical projection remains a separate capability. link:https://iceberg.apache.org/spec/#snapshots[Iceberg snapshot fields]
 | A portal suspends before GC or revocation. Its version still appears in a cached plan.
 | A pinned version is an identity. Protect it for a promised lifetime only with a retention guarantee or a lease the publication owner enforces. Check grants at the documented admission boundary. A resume cannot rebind to fresh data to hide expiry.
