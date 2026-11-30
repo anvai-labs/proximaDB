@@ -742,6 +742,12 @@ impl IcebergRestService {
         tenant: &str,
         req: IcebergCreateNamespaceRequest,
     ) -> Result<IcebergNamespaceResponse> {
+        // TD-METERDIR-1 step 14: a row is never created for a request that
+        // learned no tenant on a multi-tenant server.
+        self.catalog_manager.require_resolved_tenant(
+            Some(tenant),
+            &format!("namespace '{}'", req.namespace.join(".")),
+        )?;
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &req.namespace);
         catalog
@@ -879,6 +885,12 @@ impl IcebergRestService {
         namespace: Vec<String>,
         req: IcebergCreateTableRequest,
     ) -> Result<IcebergLoadTableResponse> {
+        // TD-METERDIR-1 step 14: a row is never created for a request that
+        // learned no tenant on a multi-tenant server.
+        self.catalog_manager.require_resolved_tenant(
+            Some(tenant),
+            &format!("table '{}.{}'", namespace.join("."), req.name),
+        )?;
         // Staged create requires a later atomic commit to make the name visible.
         // The native create below registers the table immediately.
         if req.stage_create {
@@ -1947,6 +1959,65 @@ mod tests {
                 .is_none(),
             "URL bases are skipped by the bridge probe"
         );
+    }
+
+    /// TD-METERDIR-1 step 14: nothing is created for a request that learned no
+    /// tenant on a multi-tenant server, and the refusal names the fix.
+    #[tokio::test]
+    async fn an_ownerless_iceberg_create_is_refused_on_a_multi_tenant_server() {
+        let manager = Arc::new(CatalogManager::new());
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        let svc = IcebergRestService::new(
+            manager,
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        );
+
+        let refused = svc
+            .create_namespace(
+                "  ",
+                IcebergCreateNamespaceRequest {
+                    namespace: vec!["analytics".to_string()],
+                    properties: HashMap::new(),
+                },
+            )
+            .await
+            .expect_err("a request that learned no tenant is refused");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create namespace 'analytics'"),
+            "{refused:#}"
+        );
+
+        // Without the mode the same request is the default tenant's, as before:
+        // it proceeds past the tenant check (this manager has no default
+        // catalog, so it then fails for that reason, not for its tenant).
+        let single = IcebergRestService::new(
+            Arc::new(CatalogManager::new()),
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        );
+        let outcome = single
+            .create_namespace(
+                "  ",
+                IcebergCreateNamespaceRequest {
+                    namespace: vec!["analytics".to_string()],
+                    properties: HashMap::new(),
+                },
+            )
+            .await;
+        match outcome {
+            Err(error) => assert!(
+                !error.to_string().contains("TENANT_REQUIRED"),
+                "not refused for its tenant: {error:#}"
+            ),
+            Ok(_) => panic!("this manager has no default catalog: the create cannot succeed"),
+        }
     }
 
     #[test]

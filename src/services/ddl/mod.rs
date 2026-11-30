@@ -1129,6 +1129,11 @@ impl DdlService {
         properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: on a multi-tenant server a table is created
+        // only for a request that learned its tenant. The tenant is the row's
+        // namespace (`resolve_table_scoped`); no owner is written.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("table '{table_name}'"))?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
@@ -1604,6 +1609,10 @@ impl DdlService {
         properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: a namespace is created only for a request that
+        // learned its tenant on a multi-tenant server.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("namespace '{}'", namespace.join(".")))?;
         let catalog = self.catalog_manager.default_catalog().await?;
         let namespace = Self::tenant_scoped_namespace(namespace, tenant)?;
         let ns_name = namespace.join(".");
@@ -1684,6 +1693,10 @@ impl DdlService {
         mut properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: on a multi-tenant server a collection is
+        // created only for a request that learned its tenant.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("collection '{collection_name}'"))?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(collection_name, tenant)
@@ -3287,6 +3300,137 @@ mod tests {
             indexes
                 .iter()
                 .any(|index| index.index_type == CatalogIndexType::Hnsw)
+        );
+    }
+
+    /// TD-METERDIR-1 step 14: on a multi-tenant server the DDL creates nothing
+    /// for a request that learned no tenant, and nothing becomes the default
+    /// tenant's by silence. A named tenant's row sits in the tenant's
+    /// namespace, which is its isolation; no owner is written.
+    #[tokio::test]
+    async fn ownerless_ddl_is_refused_on_a_multi_tenant_server() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        let ddl = DdlService::new(manager.clone());
+        let create_table = || {
+            crate::query::sql_frontend::SqlFrontendParser::new()
+                .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
+                .expect("parse")
+                .expect("a DDL statement")
+        };
+
+        for (statement, what) in [
+            (create_table(), "table 'orders'"),
+            (
+                DdlStatement::CreateNamespace {
+                    namespace: vec!["analytics".to_string()],
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                "namespace 'analytics'",
+            ),
+            (
+                DdlStatement::CreateCollection {
+                    collection_name: "vectors".to_string(),
+                    dimension: 8,
+                    engine: None,
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                "collection 'vectors'",
+            ),
+        ] {
+            // No tenant, or a blank one: `resolve_table_scoped` reads both as unscoped.
+            for unresolved in [None, Some(""), Some("  ")] {
+                let error = ddl
+                    .execute_scoped(statement.clone(), unresolved)
+                    .await
+                    .expect_err("a request that learned no tenant is refused");
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains(&format!("TENANT_REQUIRED: cannot create {what}")),
+                    "{message}"
+                );
+            }
+        }
+        let catalog = manager.default_catalog().await.expect("default catalog");
+        for absent in [
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "orders"),
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "vectors"),
+        ] {
+            assert!(!catalog.table_exists(&absent).await.expect("table_exists"));
+        }
+        assert!(
+            !catalog
+                .namespace_exists(&["analytics".to_string()])
+                .await
+                .expect("namespace_exists")
+        );
+
+        // A named tenant's row is in the tenant's namespace and records no owner.
+        ddl.execute_scoped(create_table(), Some("acmecorp"))
+            .await
+            .expect("a named tenant creates its table");
+        let (catalog, id) = manager
+            .resolve_table_scoped("orders", Some("acmecorp"))
+            .await
+            .expect("resolve in the tenant's scope");
+        assert_eq!(id.namespace, vec!["acmecorp", "default"]);
+        let row = catalog.get_table(&id).await.expect("row");
+        assert!(!row.properties.contains_key("owner"));
+    }
+
+    /// Without a multi-tenant mode nothing changes: a request that learned no
+    /// tenant creates under the default namespace, as it always did.
+    #[tokio::test]
+    async fn ownerless_ddl_is_unchanged_without_a_multi_tenant_mode() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        let ddl = DdlService::new(manager.clone());
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
+            .expect("parse")
+            .expect("a DDL statement");
+        ddl.execute_scoped(statement, None)
+            .await
+            .expect("unscoped create");
+        ddl.execute_scoped(
+            DdlStatement::CreateNamespace {
+                namespace: vec!["analytics".to_string()],
+                if_not_exists: false,
+                properties: HashMap::new(),
+            },
+            None,
+        )
+        .await
+        .expect("unscoped namespace");
+
+        let catalog = manager.default_catalog().await.expect("default catalog");
+        assert!(
+            catalog
+                .table_exists(&proximadb_catalog::TableIdentifier::new(
+                    vec!["default".to_string()],
+                    "orders"
+                ))
+                .await
+                .expect("table_exists")
+        );
+        assert!(
+            catalog
+                .namespace_exists(&["analytics".to_string()])
+                .await
+                .expect("namespace_exists")
         );
     }
 

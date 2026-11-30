@@ -20,12 +20,13 @@ use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
 };
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::errors::{ApiError, ApiResult};
+use crate::network::middleware::tenant::TenantContext;
 use crate::network::rest::canonical::handlers::AppState;
 use crate::network::rest::v2::records::{RestProximaValue, proxima_value_to_rest_value};
 use crate::services::external_collection::{
@@ -130,7 +131,13 @@ fn require(collection: Option<ExternalCollection>, id: &str) -> ApiResult<Extern
 }
 
 /// `POST /api/v2/external-collections`
+///
+/// The request's tenant scopes the registration, as on the sibling v2 routes
+/// (TD-METERDIR-1 step 14). Before this it was inferred from a request scope
+/// this route never entered, so every tenant's external collection was filed
+/// under the default tenant's unscoped name.
 pub async fn register_external_collection_v2(
+    Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(req): Json<RegisterExternalCollectionRequest>,
 ) -> ApiResult<Json<ExternalCollectionResponse>> {
@@ -150,7 +157,10 @@ pub async fn register_external_collection_v2(
         text_column: req.text_column,
     };
     let collection = service(&state)?
-        .register(spec)
+        .register(
+            spec,
+            proximadb_tenant::RequestTenant::resolved(Some(&tenant.tenant_id)),
+        )
         .await
         .map_err(|e| ApiError::Internal(format!("register external collection: {e:#}")))?;
     info!(
