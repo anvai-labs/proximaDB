@@ -449,6 +449,12 @@ pub struct CollectionService {
     /// Optional RBAC enforcer for role-based access control
     rbac_enforcer: Option<Arc<crate::storage::tenant::EnhancedRBACManager>>,
 
+    /// TD-METERDIR-1 step 14: the server's request-tenant mode. Single-tenant
+    /// for a service built without one (tests, the embedded binding), which
+    /// creates exactly as before; the server publishes its resolved mode
+    /// through [`with_tenant_deployment_mode`](Self::with_tenant_deployment_mode).
+    tenant_mode: proximadb_tenant::TenantDeploymentMode,
+
     /// Per-collection TurboQuant store registry (Phase P — Quantization
     /// Trait Convergence Plan). When present, `create_collection` with
     /// `enable_turboquant=true` registers the per-collection store
@@ -508,6 +514,7 @@ impl CollectionService {
             tenant_namespaces: std::sync::atomic::AtomicBool::new(Self::tenant_namespaces_enabled()),
             tenant_manager: None, // Will be set via with_tenant_manager()
             rbac_enforcer: None,  // Will be set via with_rbac_enforcer()
+            tenant_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             #[cfg(feature = "experimental-turboquant")]
             turboquant_registry: None, // Will be set via with_turboquant_registry()
         };
@@ -706,6 +713,23 @@ impl CollectionService {
         self.tenant_manager.is_some()
     }
 
+    /// Publish the server's request-tenant mode (TD-METERDIR-1 step 14). On a
+    /// multi-tenant server a collection created for a request that learned no
+    /// tenant is refused; see [`Self::create_collection_for_request`]. The
+    /// name matches the builder pgwire, Arrow Flight and the REST extractor use.
+    pub fn with_tenant_deployment_mode(
+        mut self,
+        mode: proximadb_tenant::TenantDeploymentMode,
+    ) -> Self {
+        self.tenant_mode = mode;
+        self
+    }
+
+    /// The server's request-tenant mode this service creates under.
+    pub fn tenant_deployment_mode(&self) -> &proximadb_tenant::TenantDeploymentMode {
+        &self.tenant_mode
+    }
+
     /// Load tenant context for the given tenant ID.
     ///
     /// Returns `Ok(None)` when multi-tenant mode is disabled.
@@ -885,14 +909,17 @@ impl CollectionService {
         Ok(Some(collection))
     }
 
-    /// Create collection - single method for all handlers (REST, gRPC, etc)
-    /// Takes native types directly, no proto/avro conversions needed
-    /// NOW WITH MULTI-TENANT SUPPORT
+    /// Create a collection for a caller that learned no tenant.
+    ///
+    /// Allowed on a single-tenant server, where it creates exactly as before.
+    /// Refused on a multi-tenant server: a request hands over its tenant
+    /// through [`Self::create_collection_for_request`], or its tenant context
+    /// through [`Self::create_collection_with_tenant_context`].
     pub async fn create_collection(
         &self,
         config: &crate::proto::proximadb_v1::CollectionConfig,
     ) -> Result<CollectionServiceResponse> {
-        self.create_collection_with_tenant_context(config, None)
+        self.create_collection_for_request(config, proximadb_tenant::RequestTenant::Unresolved)
             .await
     }
 
@@ -1226,8 +1253,8 @@ impl CollectionService {
         &self,
         name: &str,
         dimension: u32,
-        tenant_context: Option<&crate::storage::tenant::TenantContext>,
-        request_tenant: Option<&str>,
+        _tenant_context: Option<&crate::storage::tenant::TenantContext>,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
         promote_keys: &[String],
     ) -> Result<()> {
         // P-Shred follow-up (ADR-055): declared hot keys become filterable columns (typed, id >= 100
@@ -1253,11 +1280,11 @@ impl CollectionService {
             ..Default::default()
         };
         // Record the requesting tenant as owner.
-        if let Some(tenant) = request_tenant {
+        if let Some(tenant) = request_tenant.named() {
             proximadb_tenant::stamp_collection_owner(&mut config, tenant);
         }
         let resp = self
-            .create_collection_with_tenant_context(&config, tenant_context)
+            .create_collection_for_request(&config, request_tenant)
             .await?;
         if resp.success || resp.error_code.as_deref() == Some("COLLECTION_EXISTS") {
             Ok(())
@@ -1270,8 +1297,72 @@ impl CollectionService {
         }
     }
 
-    /// Create collection with tenant context validation
+    /// Create a collection for `request_tenant`: the entry every collection
+    /// creation goes through (TD-METERDIR-1 step 14).
+    ///
+    /// A named tenant is recorded as the collection's owner. The default
+    /// tenant's collection is created with no owner, as before. A request that
+    /// learned no tenant is refused on a multi-tenant server with
+    /// [`proximadb_tenant::OwnerlessCreateRefused`]; a single-tenant server
+    /// creates it as it always did.
+    pub async fn create_collection_for_request(
+        &self,
+        config: &crate::proto::proximadb_v1::CollectionConfig,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
+    ) -> Result<CollectionServiceResponse> {
+        let tenant_context = match request_tenant.named() {
+            Some(tenant) => self.load_tenant_context(Some(tenant))?,
+            None => None,
+        };
+        self.create_collection_settled(config, request_tenant, tenant_context.as_ref())
+            .await
+    }
+
+    /// Create a collection in a tenant context. The context is the request's
+    /// tenant and travels to the create unchanged; without one the request
+    /// learned none, which a multi-tenant server refuses (see
+    /// [`Self::create_collection_for_request`]).
     pub async fn create_collection_with_tenant_context(
+        &self,
+        config: &crate::proto::proximadb_v1::CollectionConfig,
+        tenant_context: Option<&crate::storage::tenant::TenantContext>,
+    ) -> Result<CollectionServiceResponse> {
+        let request_tenant = match tenant_context {
+            Some(context) => proximadb_tenant::RequestTenant::Named(context.tenant_id.as_str()),
+            None => proximadb_tenant::RequestTenant::Unresolved,
+        };
+        self.create_collection_settled(config, request_tenant, tenant_context)
+            .await
+    }
+
+    /// The refusal and the owner stamping, for a request whose tenant and
+    /// context are both known; the create itself follows.
+    async fn create_collection_settled(
+        &self,
+        config: &crate::proto::proximadb_v1::CollectionConfig,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
+        tenant_context: Option<&crate::storage::tenant::TenantContext>,
+    ) -> Result<CollectionServiceResponse> {
+        request_tenant
+            .require_resolved(&self.tenant_mode, &format!("collection '{}'", config.name))?;
+        match (request_tenant.named(), tenant_context.is_some()) {
+            // No tenant context reached the create, so nothing carries the
+            // tenant into it: record it on the config, as the collection port
+            // does. A caller's own context is used as given.
+            (Some(tenant), false) => {
+                let mut stamped = config.clone();
+                proximadb_tenant::stamp_collection_owner(&mut stamped, tenant);
+                self.create_collection_inner(&stamped, None).await
+            }
+            // With a context the inner create records the owner itself; with no
+            // named tenant nothing is recorded, as before.
+            _ => self.create_collection_inner(config, tenant_context).await,
+        }
+    }
+
+    /// The create itself, for a request whose tenant has already been settled
+    /// by [`Self::create_collection_for_request`].
+    async fn create_collection_inner(
         &self,
         config: &crate::proto::proximadb_v1::CollectionConfig,
         tenant_context: Option<&crate::storage::tenant::TenantContext>,
@@ -3819,6 +3910,41 @@ impl CollectionService {
                     existing.location = schema.location.clone();
                 }
 
+                // TD-METERDIR-1 step 14: carry the creating tenant onto the row
+                // being adopted. Only a row that records no owner is stamped; a
+                // row another tenant owns is refused, never re-owned. A request
+                // that learned no tenant leaves the recorded owner alone.
+                let creating = proximadb_tenant::collection_owner(collection);
+                let recorded = proximadb_tenant::collection_entry_owner(
+                    existing.properties.get("owner").map(String::as_str),
+                    existing.properties.get("tags").map(String::as_str),
+                );
+                match (&creating, &recorded) {
+                    (
+                        proximadb_tenant::CollectionOwner::Tenant(tenant),
+                        proximadb_tenant::CollectionOwner::Unattributed,
+                    ) => {
+                        existing
+                            .properties
+                            .insert("owner".to_string(), tenant.clone());
+                        existing
+                            .properties
+                            .insert("tags".to_string(), config.tags.join(","));
+                    }
+                    (
+                        proximadb_tenant::CollectionOwner::Tenant(tenant),
+                        proximadb_tenant::CollectionOwner::Tenant(recorded_tenant),
+                    ) if tenant == recorded_tenant => {}
+                    (proximadb_tenant::CollectionOwner::Tenant(tenant), _) => {
+                        anyhow::bail!(
+                            "table '{}' already belongs to another tenant; it cannot become a \
+                             collection for tenant '{tenant}'",
+                            config.name
+                        );
+                    }
+                    _ => {}
+                }
+
                 // TD-GRPCCREATE-1 validates first; TD-CATREPLACE-1 replaces in
                 // place — no drop window in which the collection has no table.
                 catalog.replace_table(&identifier, existing).await?;
@@ -4357,6 +4483,341 @@ mod tests {
             policy_generation: None,
             default_access_tier: None,
         }
+    }
+
+    // ── TD-METERDIR-1 step 14: no collection without a tenant ───────────────
+
+    /// A collection service over a real catalog, as the server builds it.
+    /// `mode` is the server's request-tenant mode; `None` is a service built
+    /// outside a server boot.
+    async fn catalog_service(
+        mode: Option<proximadb_tenant::TenantDeploymentMode>,
+    ) -> Result<(
+        CollectionService,
+        Arc<crate::catalog::CatalogManager>,
+        tempfile::TempDir,
+    )> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+        catalog_manager
+            .create_native_catalog("default", &format!("file://{}", temp_dir.path().display()))
+            .await?;
+        let service = CollectionService::new(StorageConfig::default())
+            .await?
+            .with_catalog_manager(catalog_manager.clone());
+        let service = match mode {
+            Some(mode) => service.with_tenant_deployment_mode(mode),
+            None => service,
+        };
+        Ok((service, catalog_manager, temp_dir))
+    }
+
+    /// On a multi-tenant server every entry that learned no tenant refuses
+    /// with the one error, and nothing is created.
+    #[tokio::test]
+    async fn a_multi_tenant_service_refuses_every_entry_that_learned_no_tenant() -> Result<()> {
+        use proximadb_tenant::{OwnerlessCreateRefused, RequestTenant, TenantDeploymentMode};
+
+        let (service, _catalog_manager, _temp_dir) =
+            catalog_service(Some(TenantDeploymentMode::MultiTenant)).await?;
+        let expected = "TENANT_REQUIRED: cannot create collection 'orphan': no tenant \
+                        resolved on a multi-tenant server. Send the tenant with the request: \
+                        the X-Tenant-ID header (REST), the x-tenant-id metadata (gRPC, Arrow \
+                        Flight) or the database name (pgwire).";
+        for result in [
+            service
+                .create_collection(&collection_config("orphan"))
+                .await,
+            service
+                .create_collection_with_tenant_context(&collection_config("orphan"), None)
+                .await,
+            service
+                .create_collection_for_request(
+                    &collection_config("orphan"),
+                    RequestTenant::Unresolved,
+                )
+                .await,
+            service
+                .get_or_create_by_name("orphan", 8, None, RequestTenant::Unresolved, &[])
+                .await
+                .map(|_| CollectionServiceResponse {
+                    success: true,
+                    collection: None,
+                    storage_path: None,
+                    error_code: None,
+                    processing_time_us: 0,
+                }),
+        ] {
+            let error = match result {
+                Ok(_) => panic!("a request that learned no tenant created a collection"),
+                Err(error) => error,
+            };
+            let refusal = error
+                .downcast_ref::<OwnerlessCreateRefused>()
+                .unwrap_or_else(|| panic!("not the one refusal: {error:#}"));
+            assert_eq!(refusal.to_string(), expected);
+        }
+        assert!(
+            service.collection("orphan").await?.is_none(),
+            "a refused request creates nothing"
+        );
+        Ok(())
+    }
+
+    /// A service built without a mode is single-tenant: it creates without a
+    /// tenant as before, and an unnamed request records no owner, which leaves
+    /// the collection the default tenant's.
+    #[tokio::test]
+    async fn a_service_without_a_mode_creates_without_a_tenant_as_before() -> Result<()> {
+        use proximadb_tenant::{
+            CollectionOwner, DEFAULT_TENANT, RequestTenant, TenantDeploymentMode, collection_owner,
+            collection_visible_to,
+        };
+
+        let (service, _catalog_manager, _temp_dir) = catalog_service(None).await?;
+        assert_eq!(
+            *service.tenant_deployment_mode(),
+            TenantDeploymentMode::single_tenant_default()
+        );
+        for response in [
+            service
+                .create_collection(&collection_config("bare_one"))
+                .await?,
+            service
+                .create_collection_for_request(
+                    &collection_config("bare_two"),
+                    RequestTenant::Unresolved,
+                )
+                .await?,
+            service
+                .create_collection_for_request(
+                    &collection_config("bare_three"),
+                    RequestTenant::Default,
+                )
+                .await?,
+        ] {
+            assert!(response.success, "{:?}", response.error_code);
+        }
+        for name in ["bare_one", "bare_two", "bare_three"] {
+            let created = service.collection(name).await?.expect("created");
+            assert_eq!(collection_owner(&created), CollectionOwner::Unattributed);
+            assert!(collection_visible_to(&created, Some(DEFAULT_TENANT)));
+            assert!(!collection_visible_to(&created, Some("acme")));
+        }
+        Ok(())
+    }
+
+    /// A named tenant is recorded as the owner of the collection created for
+    /// it, through every entry that accepts one.
+    #[tokio::test]
+    async fn a_named_request_tenant_is_recorded_as_the_owner() -> Result<()> {
+        use proximadb_tenant::{
+            CollectionOwner, RequestTenant, TenantDeploymentMode, collection_owner,
+        };
+
+        let (service, _catalog_manager, _temp_dir) =
+            catalog_service(Some(TenantDeploymentMode::MultiTenant)).await?;
+        service
+            .create_collection_for_request(
+                &collection_config("port_less"),
+                RequestTenant::Named("acme"),
+            )
+            .await?;
+        service
+            .get_or_create_by_name("doc_less", 8, None, RequestTenant::Named("acme"), &[])
+            .await?;
+        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("via_port"),
+            Some("globex"),
+        )
+        .await?;
+        for (name, tenant) in [
+            ("port_less", "acme"),
+            ("doc_less", "acme"),
+            ("via_port", "globex"),
+        ] {
+            let created = service.collection(name).await?.expect("created");
+            assert_eq!(
+                collection_owner(&created),
+                CollectionOwner::Tenant(tenant.to_string()),
+                "{name}"
+            );
+            assert!(
+                service
+                    .collection_for_tenant(name, Some(tenant))
+                    .await?
+                    .is_some(),
+                "{tenant} resolves {name}"
+            );
+        }
+        assert!(
+            service
+                .collection_for_tenant("via_port", Some("acme"))
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// The row a parsed `CREATE TABLE` wrote is adopted as the tenant's
+    /// collection: the owner and its tags are carried onto that row.
+    #[tokio::test]
+    async fn adopting_a_ddl_row_carries_the_creating_tenants_owner_onto_it() -> Result<()> {
+        let (service, catalog_manager, _temp_dir) =
+            catalog_service(Some(proximadb_tenant::TenantDeploymentMode::MultiTenant)).await?;
+        service.set_tenant_namespaces_for_test(true);
+
+        // What pgwire does for tenant acme: the DDL writes the row, then the
+        // collection port creates the backing collection in the same scope.
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("CREATE TABLE adopt_me (id TEXT, embedding VECTOR(3))")?
+            .expect("a DDL statement");
+        crate::services::DdlService::new(catalog_manager.clone())
+            .execute_scoped(statement, Some("acme"))
+            .await?;
+        let identifier =
+            TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "adopt_me");
+        let catalog = catalog_manager.default_catalog().await?;
+        let ddl_row = catalog.get_table(&identifier).await?;
+        assert!(
+            ddl_row.properties.get("owner").is_none(),
+            "precondition: the DDL row records no owner"
+        );
+
+        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("adopt_me"),
+            Some("acme"),
+        )
+        .await?;
+
+        let adopted = catalog.get_table(&identifier).await?;
+        assert_eq!(
+            adopted.properties.get("owner").map(String::as_str),
+            Some("acme"),
+            "the adopted row records the creating tenant"
+        );
+        let tags = adopted
+            .properties
+            .get("tags")
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(tags.contains("tenant:acme"), "owner tags carried: {tags:?}");
+        assert!(
+            tags.contains(proximadb_tenant::ownership::TENANT_ISOLATED_TAG),
+            "owner tags carried: {tags:?}"
+        );
+        let resolved = service
+            .collection_for_tenant("adopt_me", Some("acme"))
+            .await?
+            .expect("acme resolves the collection its table became");
+        assert_eq!(
+            proximadb_tenant::collection_owner(&resolved),
+            proximadb_tenant::CollectionOwner::Tenant("acme".to_string())
+        );
+        assert!(
+            service
+                .collection_for_tenant("adopt_me", Some("globex"))
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// A row that already belongs to another tenant is refused, never re-owned,
+    /// and a request that learned no tenant leaves the recorded owner alone.
+    #[tokio::test]
+    async fn adopting_never_re_owns_a_row_and_stamps_only_an_ownerless_one() -> Result<()> {
+        use proximadb_tenant::TenantDeploymentMode;
+
+        // Another tenant's row at the identifier the request would adopt.
+        let (service, catalog_manager, _temp_dir) =
+            catalog_service(Some(TenantDeploymentMode::MultiTenant)).await?;
+        service.set_tenant_namespaces_for_test(true);
+        let catalog = catalog_manager.default_catalog().await?;
+        let taken = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "taken");
+        let mut owned_row = proximadb_catalog::CatalogTableSchema::new("taken".to_string())
+            .with_column(proximadb_catalog::CatalogColumn::new(
+                1,
+                "id",
+                proximadb_data_model::ProximaType::String,
+            ))
+            .with_primary_key(vec!["id".to_string()]);
+        owned_row
+            .properties
+            .insert("owner".to_string(), "globex".to_string());
+        owned_row
+            .properties
+            .insert("tags".to_string(), "tenant:globex".to_string());
+        catalog
+            .create_namespace_for_tenant(
+                &["acme".to_string(), "default".to_string()],
+                std::collections::HashMap::new(),
+                Some("globex"),
+            )
+            .await?;
+        catalog.create_table(&taken, owned_row).await?;
+
+        let refused = <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("taken"),
+            Some("acme"),
+        )
+        .await
+        .err()
+        .expect("a row another tenant owns is not adopted");
+        assert!(
+            refused
+                .to_string()
+                .contains("already belongs to another tenant"),
+            "{refused:#}"
+        );
+        let row = catalog.get_table(&taken).await?;
+        assert_eq!(
+            row.properties.get("owner").map(String::as_str),
+            Some("globex")
+        );
+        assert!(!row.properties.contains_key("collection.id"));
+
+        // A request that learned no tenant is refused outright on this server.
+        assert!(
+            service
+                .create_collection(&collection_config("taken"))
+                .await
+                .is_err()
+        );
+
+        // Without a mode, that request adopts an ownerless row and leaves it
+        // ownerless: the default tenant's, as before.
+        let (single, single_catalog_manager, _temp_dir) = catalog_service(None).await?;
+        single.set_tenant_namespaces_for_test(true);
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("CREATE TABLE plain_me (id TEXT, embedding VECTOR(3))")?
+            .expect("a DDL statement");
+        crate::services::DdlService::new(single_catalog_manager.clone())
+            .execute_scoped(statement, Some("acme"))
+            .await?;
+        single
+            .create_collection(&collection_config("plain_me"))
+            .await?;
+        let identifier =
+            TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "plain_me");
+        let adopted = single_catalog_manager
+            .default_catalog()
+            .await?
+            .get_table(&identifier)
+            .await?;
+        assert_eq!(
+            adopted.properties.get("asset.kind").map(String::as_str),
+            Some("collection"),
+            "the row was adopted"
+        );
+        assert!(
+            adopted.properties.get("owner").is_none(),
+            "and no owner was recorded for a request that learned none"
+        );
+        Ok(())
     }
 
     /// TD-GRPCSCHEMA-2: a schema update persists the record-mode block.
@@ -8010,17 +8471,17 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         mut config: crate::proto::proximadb_v1::CollectionConfig,
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::Collection> {
-        let ctx = self.load_tenant_context(tenant_id)?;
-        // Stamp the creating tenant as owner (the tenant-context path below
-        // does the same when a context exists). Without a creating tenant the
+        let request_tenant = proximadb_tenant::RequestTenant::resolved(tenant_id);
+        // Stamp the creating tenant as owner. Without a creating tenant the
         // owner is never taken from the config: client-supplied owner signals
-        // are dropped.
-        match tenant_id {
+        // are dropped. TD-METERDIR-1 step 14: a request that learned no tenant
+        // is refused on a multi-tenant server.
+        match request_tenant.named() {
             Some(tenant) => proximadb_tenant::stamp_collection_owner(&mut config, tenant),
             None => proximadb_tenant::clear_collection_owner(&mut config),
         }
         let resp = self
-            .create_collection_with_tenant_context(&config, ctx.as_ref())
+            .create_collection_for_request(&config, request_tenant)
             .await?;
         resp.collection.ok_or_else(|| {
             anyhow::anyhow!(

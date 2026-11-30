@@ -92,7 +92,11 @@ async fn initialize_configured_security(
     Ok(Some(Arc::new(coordinator)))
 }
 
-fn resolve_server_tenant_mode(
+/// Resolve the server's request-tenant mode once, from `[server.tenant]` and
+/// the security configuration (TD-METERDIR-1 step 14: `SharedServices::new`
+/// publishes the result to every path that creates a collection or a catalog
+/// row; `ProximaDB::new` hands the same mode to the network surfaces).
+pub(crate) fn resolve_server_tenant_mode(
     server_tenant: &proximadb_config::ServerTenantConfig,
     security_config: Option<&security::SecurityConfig>,
 ) -> anyhow::Result<proximadb_tenant::TenantDeploymentMode> {
@@ -709,6 +713,9 @@ impl ProximaDB {
                  and omit api.mcp_port until those surfaces support request-bound authorization."
             );
         }
+        // `SharedServices::new` resolved this same mode from the same inputs for
+        // the paths that create a collection or a catalog row (TD-METERDIR-1
+        // step 14); this call hands it to the network surfaces.
         let tenant_deployment_mode =
             resolve_server_tenant_mode(&config.server.tenant, security_config.as_ref())?;
         // Capture the drainer's record + vector services BEFORE shared_services

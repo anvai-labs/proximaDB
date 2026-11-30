@@ -983,8 +983,19 @@ impl DocumentService {
                     }
                 })
                 .collect();
+            // TD-METERDIR-1 step 14: the tenant is the scoped key's. A named
+            // tenant is recorded as the owner of the canonical collection; a
+            // bare key is the default tenant's and is created with no owner, as
+            // before. This create is reached with a bare name only by the
+            // default tenant's requests, since every other caller scopes the
+            // name (`scoped_document_collection`).
             if let Err(e) = route
-                .ensure_collection(clean_collection, 0, tenant, &promote_keys)
+                .ensure_collection(
+                    clean_collection,
+                    0,
+                    proximadb_tenant::RequestTenant::scoped_key(tenant),
+                    &promote_keys,
+                )
                 .await
             {
                 warn!(
