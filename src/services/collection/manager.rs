@@ -4681,7 +4681,7 @@ mod tests {
         let catalog = catalog_manager.default_catalog().await?;
         let ddl_row = catalog.get_table(&identifier).await?;
         assert!(
-            ddl_row.properties.get("owner").is_none(),
+            !ddl_row.properties.contains_key("owner"),
             "precondition: the DDL row records no owner"
         );
 
@@ -4765,8 +4765,7 @@ mod tests {
             Some("acme"),
         )
         .await
-        .err()
-        .expect("a row another tenant owns is not adopted");
+        .expect_err("a row another tenant owns is not adopted");
         assert!(
             refused
                 .to_string()
