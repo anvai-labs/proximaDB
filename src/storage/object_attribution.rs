@@ -1,0 +1,2155 @@
+//! Pure attribution of an object-store key to its owner.
+//!
+//! TD-METERDIR-1 step 12, part 1. The daily listing reconciles every object
+//! under the configured roots to exactly one tenant or to the operator. This
+//! module is the decision: given one object's key in one bucket or
+//! container, and a [`CatalogView`] the caller builds once, it says who owns
+//! the object and why.
+//!
+//! # The four states
+//!
+//! | State | Meaning | Money |
+//! |---|---|---|
+//! | [`Attribution::Tenant`] | A tenant owns the object. | Billed to the tenant. |
+//! | [`Attribution::Operator`] | The server's own data. | The operator's line. |
+//! | [`Attribution::Unattributed`] | The scan established that **no tenant** owns it. | The operator's line, and it counts toward the operator-share alert. |
+//! | [`Attribution::Unresolved`] | A record the scan needed was unavailable. | Billing stops for that scan. |
+//!
+//! `Unattributed` and `Unresolved` are different states on purpose. The
+//! first is a finding; the second is a gap.
+//!
+//! # Rule table
+//!
+//! Keys are taken relative to the configured base they lie under. Every row
+//! reads its layout through the inverse the builder exports; nothing here
+//! formats or parses a key layout of its own.
+//!
+//! | # | Key under its base | State | Read through |
+//! |---|---|---|---|
+//! | 1 | `_operator/catalog/…` | Operator, `SystemCatalog` | `DrPathBuilder::parse_system_catalog_subprefix` |
+//! | 1 | `_operator/leases/…`, `_catalog/leases/…` | Operator, `PartitionLease` | `PartitionLeaseStore::operator_rooted_prefix`, `DrPathBuilder::parse_partition_lease_prefix` |
+//! | 1 | `_operator/…` | Operator, `OperatorPrefix` | `DrPathBuilder::parse_operator_subprefix` |
+//! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
+//! | 1 | `_syscat/…` | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_system_catalog_key` |
+//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
+//! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
+//! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
+//! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
+//! | 2 | `graph-cold/graph/{graph}/…` (default tenant, bare id) | Unattributed, `DefaultTenantGraph` | same |
+//! | 2 | `mlflow_artifacts_v2/{len}/{hex}/…` | Tenant, `NamedInKey` | `mlflow_artifact_s3::parse_artifact_tenant_prefix` |
+//! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
+//! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
+//! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey` | `DrTenantSystemPath::parse_tenant_root` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `{collection}/ivf.bin` (index persistence) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
+//! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…` | catalog, by id | `StoragePath::split_collection_root` |
+//! | 4 | anything else, at a collection store | catalog read decides | — |
+//! | 4 | anything else, elsewhere | Unattributed, `KeyNamesNoTenant` | — |
+//!
+//! "catalog" in the table means: a live row claims the root → Tenant,
+//! `ClaimedByCatalog`; the row records no owner → Unattributed,
+//! `OwnerAbsent`; no row claims it and the catalog read succeeded →
+//! Unattributed, `DropLeftover`; the catalog read failed → Unresolved,
+//! `CatalogReadFailed`.
+//!
+//! Three rules carry weight beyond the table:
+//!
+//! * **A tenant named in the key is read from the key** — through rows 2.
+//!   The id must pass `validate_request_tenant`; a key whose tenant segment
+//!   is `_operator`, `..` or empty names nobody and falls through.
+//! * **A collection root's owner is the catalog's, not the key's.** A legacy
+//!   root names a collection id (`Collection.id`, the decimal `object_id`;
+//!   the catalog's `get_table_by_object_id` is the same lookup) and a tenant
+//!   that was resolved at create time. The tenant that owns the bytes is the
+//!   one the claiming row records. A typed root carries no tenant at all.
+//! * **A failed catalog read never produces `Unattributed`.** Without the
+//!   catalog the scan cannot tell a dropped collection from a live one.
+//!
+//! # Precedence
+//!
+//! The rows run in order and the first match decides:
+//!
+//! 1. **The server's own prefixes** win over any tenant the key names. A
+//!    lease log `_operator/leases/{tenant}/{collection}/…` names a tenant and
+//!    is still the server's: the lease registry is control-plane metadata.
+//!    Within the row the most specific reason wins (system catalog, then
+//!    lease, then any operator subpath).
+//! 2. **What the key alone settles**, with no catalog: graph cold storage,
+//!    MLflow artifacts, the spill, the queue, and the tenant-named prefixes.
+//!    A typed-shaped `accounts/{a}/{n}/{c}` key is NOT read as
+//!    `accounts/{account}/{tenant}/…`: the tenant-root inverse refuses the
+//!    typed shape, so such a key goes to the catalog in step 3.
+//! 3. **Collection roots through the catalog**: typed first, then the index
+//!    file, then legacy roots.
+//! 4. **Nothing named it.**
+//!
+//! Matching is on segment boundaries everywhere (`tenants/abc/` never claims
+//! `tenants/abcd/x`; `data/abc/` never claims `data/abcd/x`), and a key with
+//! an empty segment matches nothing.
+//!
+//! # Bases
+//!
+//! A key is read relative to the longest configured base, in its container,
+//! that it lies under. A [`BaseRole::CollectionStore`] base is the directory
+//! whose direct children are collection roots — a `storage_locations` entry
+//! as the catalog rows record it, or a tenant root below one. Pass each such
+//! entry as its own base. A row's location below the configured base is
+//! honoured for claimed roots (ids are globally unique, so a claimed root
+//! resolves at any depth); only the classification of an *unclaimed* key
+//! depends on the base being the direct parent.
+//!
+//! # Encoded keys
+//!
+//! A key is stored in the form the store's path layer gives it. Both storage
+//! stacks reach S3 and Azure through `object_store::path::Path::from`, which
+//! percent-encodes each segment: a fixed ASCII set (`\`, `{`, `^`, `}`, `%`,
+//! backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`, `\r`, `\n`, `*`, `?`),
+//! every non-ASCII byte, and a segment that is exactly `.` or `..`. The leaf
+//! GCS backend names objects itself and stores the raw string. So the same
+//! tenant is listed as `é` on one provider and as `%C3%A9` on another.
+//!
+//! The engine therefore percent-decodes **once, per segment** every segment
+//! it takes to be a tenant as the store encoded it, before the id is
+//! validated — never across the whole key, so an encoded `%2F` cannot move a
+//! boundary (and an id that decodes to one containing `/` is refused by the
+//! validator). An id that decodes to bytes that are not UTF-8 names nobody.
+//! Layouts that encode the tenant themselves — MLflow's hex, the spill's
+//! `_XX` — are ASCII by construction, come through the store's encoder
+//! unchanged, and are **not** decoded again: they have already recovered the
+//! id, and a second decode would misread a tenant that is itself an escape.
+//!
+//! Residual, stated rather than hidden: an id written **raw** that is itself
+//! a valid escape sequence (a tenant literally named `%C3%A9`) reads back
+//! decoded, as `é`. Closing that needs tenant ids restricted at ingress to
+//! the characters the encoder leaves alone; this module does not change the
+//! validator.
+//!
+//! # Contract
+//!
+//! Pure: no I/O, no async, no clocks, no globals, no environment. The same
+//! inputs give the same output, whatever the order of the catalog rows.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use percent_encoding::percent_decode;
+use proximadb_catalog::StoragePoolClass;
+use proximadb_proto::proximadb_v1::Collection;
+use proximadb_storage_common::storage_path::{
+    CollectionRootKey, StoragePath, strip_segment_prefix,
+};
+use proximadb_tenant::validate_request_tenant;
+
+use crate::cluster::partition_lease::PartitionLeaseStore;
+use crate::cluster::writer_epoch;
+use crate::core::stable_id::CollectionIdentity;
+use crate::graph::cold_payload_store::ColdGraphRecordStore;
+use crate::graph::cold_segment_store;
+#[cfg(feature = "axis")]
+use crate::index::axis::management::manager::AxisManager;
+use crate::services::mlflow_artifact_s3;
+use crate::services::record_store::parse_spill_partition_key;
+use crate::services::spill_placement::spill_root_marker;
+use crate::storage::persistence::write_ahead_log::manifest::parse_global_manifest_key;
+use crate::storage::trait_components::path_resolver::{
+    DrCollectionPath, DrPathBuilder, DrTenantSystemPath, has_empty_segment,
+    typed_identity_from_storage_assignment,
+};
+
+// ─── The four states ──────────────────────────────────────────────────────
+
+/// Who owns one object, and on what evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attribution {
+    /// A tenant owns the object.
+    Tenant {
+        tenant: String,
+        evidence: TenantEvidence,
+    },
+    /// The server's own data.
+    Operator { reason: OperatorReason },
+    /// The scan established that no tenant owns the object. Goes on the
+    /// operator's line.
+    Unattributed { reason: UnattributedReason },
+    /// A record the scan needed was unavailable. Stops billing from that scan.
+    Unresolved { reason: UnresolvedReason },
+}
+
+impl Attribution {
+    /// The tenant this attribution bills, if any.
+    pub fn tenant_id(&self) -> Option<&str> {
+        match self {
+            Attribution::Tenant { tenant, .. } => Some(tenant),
+            _ => None,
+        }
+    }
+
+    /// `true` when the object belongs on the operator's line: the server's
+    /// own data, or data the scan established no tenant owns.
+    pub fn is_operator_line(&self) -> bool {
+        matches!(
+            self,
+            Attribution::Operator { .. } | Attribution::Unattributed { .. }
+        )
+    }
+
+    /// `true` when ownership could not be established and billing must stop
+    /// for the scan.
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self, Attribution::Unresolved { .. })
+    }
+}
+
+/// Why a tenant owns an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantEvidence {
+    /// The key names the tenant: a layout whose builder is handed the tenant
+    /// as the owner (tenant-system subtrees, the warehouse and record-store
+    /// `data/{tenant}/…` roots, the spill, MLflow artifacts, a named
+    /// tenant's graph).
+    NamedInKey,
+    /// A live catalog row claims the key's collection root and records this
+    /// tenant as the collection's owner.
+    ClaimedByCatalog {
+        /// What names the claiming row: the `Collection.id` for a legacy
+        /// root, the typed root for a typed one, the collection key an index
+        /// file names.
+        collection_id: String,
+    },
+}
+
+/// Why an object is the server's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorReason {
+    /// Under `_operator/`: the control plane, the io-trace sink, the warehouse trace.
+    OperatorPrefix,
+    /// `_operator/catalog/…`: the system catalog.
+    SystemCatalog,
+    /// `_syscat/…`: the fallback (native) catalog's own files.
+    FallbackCatalog,
+    /// `_operator/leases/…` (live) or `_catalog/leases/…` (declared): partition leases.
+    PartitionLease,
+    /// `_control/…`: the writer-epoch control log.
+    ControlLog,
+    /// The global WAL manifest's log and segments.
+    GlobalManifest,
+    /// The two root marker files of an object-store relational spill.
+    SpillMarker,
+}
+
+/// Why the scan established that no tenant owns an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattributedReason {
+    /// A collection root, legacy or typed, that no live collection claims,
+    /// with the catalog read succeeded.
+    DropLeftover,
+    /// A live collection claims the root but records no owner.
+    OwnerAbsent,
+    /// A graph of the default tenant: its id stays bare and names no tenant.
+    DefaultTenantGraph,
+    /// The graph segment store packs every tenant's records into shared segments.
+    GraphSegmentStore,
+    /// A queue segment or sidecar: it names a topic and a partition, never a tenant.
+    QueueObject,
+    /// The key names no tenant and no collection root.
+    KeyNamesNoTenant,
+}
+
+/// What the scan needed and could not get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnresolvedReason {
+    /// The catalog read the view was built from failed, and the key may be a
+    /// collection root whose live owner only the catalog can confirm.
+    CatalogReadFailed { error: String },
+    /// An index-persistence key names a collection key that more than one
+    /// live row shares (two tenants' collections with one name); the scan
+    /// cannot say which one owns the file.
+    AmbiguousCollectionKey { collection: String },
+    /// The key lies under no configured base in its container, so no rule
+    /// was evaluated for it.
+    NotUnderConfiguredRoot,
+}
+
+// ─── Inputs ───────────────────────────────────────────────────────────────
+
+/// Whether the catalog read a [`CatalogView`] was built from succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogRead {
+    Succeeded,
+    Failed { error: String },
+}
+
+/// What the server writes under one configured base. Decides which shapes a
+/// key there is read as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseRole {
+    /// A `storage_locations` entry: the directory whose direct children are
+    /// collection roots (`{id}/…`, `tenants/{tenant}/{id}/…`, and the typed
+    /// `accounts/{a}/{n}/{c}/…`). Tenant-system and operator prefixes may
+    /// sit here too. Any other key here is a possible collection root, so
+    /// the catalog read decides what it is.
+    CollectionStore,
+    /// The queue root (`PROXIMADB_QUEUE_ROOT`) or the queue object archive
+    /// (`PROXIMADB_QUEUE_OBJECT_ARCHIVE`): `{topic}/{partition}/{segment}`.
+    Queue,
+    /// The relational spill root (`PROXIMADB_RELATIONAL_SPILL_URL`):
+    /// `{tenant}/{collection}/spill-{seq}.parquet` and two marker files.
+    RelationalSpill,
+    /// Any other configured root, whose layouts are recognised by their
+    /// shape alone: the warehouse root, the MLflow artifacts URL, the
+    /// metadata URL, the control URL, the global manifest URL, the index
+    /// persistence URL, the trace sink URI, the graph cold root.
+    Other,
+}
+
+/// One configured object-store base, as the listing sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredBase {
+    /// The bucket or container, as the listing names it: `s3://bucket`,
+    /// `az://container`, `gs://bucket`. One trailing `/` is tolerated.
+    pub container: String,
+    /// This base's prefix inside the container, without surrounding slashes;
+    /// empty for the container root.
+    pub key_prefix: String,
+    /// What the server writes here.
+    pub role: BaseRole,
+}
+
+impl ConfiguredBase {
+    /// Normalize the two strings: one trailing `/` off the container, all
+    /// surrounding slashes off the prefix. A bare `scheme://` is left alone.
+    pub fn new(
+        container: impl Into<String>,
+        key_prefix: impl Into<String>,
+        role: BaseRole,
+    ) -> Self {
+        let container = container.into();
+        let key_prefix = key_prefix.into().trim_matches('/').to_string();
+        // `scheme://` names no authority: stripped once it is `scheme:/`,
+        // which still carries that slash, and is left as it is.
+        if let Some(authority) = container.strip_suffix('/')
+            && !authority.ends_with(":/")
+        {
+            return Self {
+                container: authority.to_string(),
+                key_prefix,
+                role,
+            };
+        }
+        Self {
+            container,
+            key_prefix,
+            role,
+        }
+    }
+
+    /// Split an object-store URL the way a listing sees it: everything up to
+    /// the first `/` after `scheme://` is the container, the rest is the key
+    /// prefix. `s3://bucket/a/b` gives (`s3://bucket`, `a/b`); `file:///x/y`
+    /// gives (`file://`, `x/y`) — a `file://` URL names no authority, and
+    /// its container is the filesystem root. `None` without a `scheme://`
+    /// head, with an empty scheme, or with neither an authority nor a path
+    /// (`s3://` would otherwise cover a whole provider).
+    pub fn from_url(url: &str, role: BaseRole) -> Option<Self> {
+        let (scheme, rest) = url.split_once("://")?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if scheme.is_empty() || (authority.is_empty() && path.is_empty()) {
+            return None;
+        }
+        Some(Self::new(format!("{scheme}://{authority}"), path, role))
+    }
+}
+
+// ─── The catalog view ─────────────────────────────────────────────────────
+
+/// Everything the engine needs from the catalog, built once per scan.
+///
+/// Holds, per configured base, its container, prefix and role, and the
+/// collection roots the catalog rows claim: legacy roots by collection id,
+/// typed roots by the prefix the builder emits, and index-persistence keys
+/// by collection id **and** by name. Also whether the catalog read succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogView {
+    catalog_read: CatalogRead,
+    /// Sorted by container, then longest key prefix first, so the first
+    /// match is the most specific base.
+    bases: Vec<BaseIndex>,
+    /// `Collection.id` → recorded owner (`None`: the row records none).
+    legacy: HashMap<String, Option<String>>,
+    /// Typed root, as `DrCollectionPath::typed_root_prefix` emits it → owner.
+    typed: HashMap<String, Option<String>>,
+    /// Collection id or name, for index-persistence keys → owner, or
+    /// ambiguous when two live rows share the key under different owners.
+    index_keys: HashMap<String, IndexKeyOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseIndex {
+    container: String,
+    key_prefix: String,
+    role: BaseRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IndexKeyOwner {
+    One(Option<String>),
+    Ambiguous,
+}
+
+impl CatalogView {
+    /// Build the view from the configured bases, the catalog's collection
+    /// rows and the outcome of the read that produced them. Pure.
+    ///
+    /// A row contributes its legacy root under its `id`, its typed root when
+    /// its storage assignment carries the typed triple (registered whether or
+    /// not `PROXIMADB_TYPED_PATHS` is on: a restart can flip which layout is
+    /// written, so both can hold objects), and its index-persistence keys
+    /// under its id and its name. An owner that is absent or blank records no
+    /// owner. Two bases with the same container and prefix keep the first.
+    /// Two rows that share a key keep the first as well, except that a
+    /// shared index key with different owners becomes ambiguous.
+    pub fn build(
+        bases: &[ConfiguredBase],
+        rows: &[Collection],
+        catalog_read: CatalogRead,
+    ) -> CatalogView {
+        let mut view = CatalogView {
+            catalog_read,
+            bases: Vec::with_capacity(bases.len()),
+            legacy: HashMap::new(),
+            typed: HashMap::new(),
+            index_keys: HashMap::new(),
+        };
+        for base in bases {
+            let normalized =
+                ConfiguredBase::new(base.container.clone(), base.key_prefix.clone(), base.role);
+            if view.bases.iter().any(|b| {
+                b.container == normalized.container && b.key_prefix == normalized.key_prefix
+            }) {
+                continue;
+            }
+            view.bases.push(BaseIndex {
+                container: normalized.container,
+                key_prefix: normalized.key_prefix,
+                role: normalized.role,
+            });
+        }
+        // Longest prefix first within a container, and a final tie-break on
+        // the prefix text, so the order of the input never reaches the view.
+        view.bases.sort_by(|a, b| {
+            a.container
+                .cmp(&b.container)
+                .then(b.key_prefix.len().cmp(&a.key_prefix.len()))
+                .then(a.key_prefix.cmp(&b.key_prefix))
+        });
+        for row in rows {
+            let owner = row
+                .config
+                .as_ref()
+                .and_then(|config| config.owner.as_deref())
+                .map(str::trim)
+                .filter(|owner| !owner.is_empty())
+                .map(str::to_string);
+            if !row.id.is_empty() {
+                view.legacy.entry(row.id.clone()).or_insert(owner.clone());
+            }
+            if let Some(identity) =
+                typed_identity_from_storage_assignment(row.storage_assignment.as_ref())
+                && let Some(root) =
+                    DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
+                        .typed_root_prefix()
+            {
+                view.typed.entry(root).or_insert(owner.clone());
+            }
+            let name = row
+                .config
+                .as_ref()
+                .map(|config| config.name.trim())
+                .filter(|name| !name.is_empty());
+            for key in std::iter::once(row.id.as_str()).chain(name) {
+                if key.is_empty() {
+                    continue;
+                }
+                match view.index_keys.entry(key.to_string()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(IndexKeyOwner::One(owner.clone()));
+                    }
+                    Entry::Occupied(mut slot) => match slot.get() {
+                        IndexKeyOwner::One(previous) if *previous == owner => {}
+                        IndexKeyOwner::One(_) => {
+                            slot.insert(IndexKeyOwner::Ambiguous);
+                        }
+                        IndexKeyOwner::Ambiguous => {}
+                    },
+                }
+            }
+        }
+        view
+    }
+
+    /// The outcome of the catalog read this view was built from.
+    pub fn catalog_read(&self) -> &CatalogRead {
+        &self.catalog_read
+    }
+
+    /// The most specific configured base `key` lies under in `container`,
+    /// and the key relative to it. `None` when no base of that container
+    /// covers the key.
+    fn base_for<'a>(&'a self, container: &str, key: &'a str) -> Option<(&'a BaseIndex, &'a str)> {
+        let container = container.strip_suffix('/').unwrap_or(container);
+        self.bases
+            .iter()
+            .filter(|base| base.container == container)
+            .find_map(|base| {
+                if base.key_prefix.is_empty() {
+                    return Some((base, key));
+                }
+                strip_segment_prefix(key, &base.key_prefix).map(|rel| (base, rel))
+            })
+    }
+
+    /// Decide a collection root the catalog may claim. `collection_id` names
+    /// the claiming row in the evidence.
+    fn claim(&self, root: CollectionRootRef<'_>) -> Attribution {
+        match root {
+            CollectionRootRef::Typed { identity } => {
+                let key = DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
+                    .typed_root_prefix();
+                let collection_id = key.clone().unwrap_or_default();
+                self.decide(
+                    key.as_deref().and_then(|key| self.typed.get(key)),
+                    &collection_id,
+                )
+            }
+            CollectionRootRef::LegacyId { collection_id } => {
+                let decided = self.decide(self.legacy.get(collection_id), collection_id);
+                match (decided, collection_id) {
+                    // An id-shaped root nobody claims is a drop leftover; any
+                    // other first segment merely names no tenant.
+                    (
+                        Attribution::Unattributed {
+                            reason: UnattributedReason::DropLeftover,
+                        },
+                        id,
+                    ) if !looks_like_collection_id(id) => Attribution::Unattributed {
+                        reason: UnattributedReason::KeyNamesNoTenant,
+                    },
+                    (other, _) => other,
+                }
+            }
+            CollectionRootRef::IndexFile { collection } => match self.index_keys.get(collection) {
+                Some(IndexKeyOwner::One(owner)) => self.decide(Some(owner), collection),
+                Some(IndexKeyOwner::Ambiguous) => Attribution::Unresolved {
+                    reason: UnresolvedReason::AmbiguousCollectionKey {
+                        collection: collection.to_string(),
+                    },
+                },
+                None => self.decide(None, collection),
+            },
+        }
+    }
+
+    /// The four-way decision for a collection root: claimed with an owner,
+    /// claimed without one, unclaimed with the catalog read succeeded, or
+    /// unclaimed because the catalog read failed.
+    fn decide(&self, owner: Option<&Option<String>>, collection_id: &str) -> Attribution {
+        match owner {
+            Some(Some(tenant)) => Attribution::Tenant {
+                tenant: tenant.clone(),
+                evidence: TenantEvidence::ClaimedByCatalog {
+                    collection_id: collection_id.to_string(),
+                },
+            },
+            Some(None) => Attribution::Unattributed {
+                reason: UnattributedReason::OwnerAbsent,
+            },
+            None => match &self.catalog_read {
+                CatalogRead::Failed { error } => Attribution::Unresolved {
+                    reason: UnresolvedReason::CatalogReadFailed {
+                        error: error.clone(),
+                    },
+                },
+                CatalogRead::Succeeded => Attribution::Unattributed {
+                    reason: UnattributedReason::DropLeftover,
+                },
+            },
+        }
+    }
+}
+
+/// A collection root the catalog may claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionRootRef<'a> {
+    Typed { identity: CollectionIdentity },
+    LegacyId { collection_id: &'a str },
+    IndexFile { collection: &'a str },
+}
+
+// ─── The engine ───────────────────────────────────────────────────────────
+
+/// Attribute one object.
+///
+/// `container` is the bucket or container as the listing names it and `key`
+/// the object's key inside it. Pure; see the module docs for the rules.
+pub fn attribute(container: &str, key: &str, view: &CatalogView) -> Attribution {
+    let Some((base, rel)) = view.base_for(container, key) else {
+        return Attribution::Unresolved {
+            reason: UnresolvedReason::NotUnderConfiguredRoot,
+        };
+    };
+    attribute_in_base(base.role, rel, view)
+}
+
+/// The tenant a key names, ignoring what the server claims for itself.
+///
+/// Reads the layouts whose builder is handed a tenant as the owner, and the
+/// lease log, which names a tenant although it belongs to the server
+/// ([`attribute`] settles that one in step 1). A typed-shaped key names no
+/// tenant here. `None` when the key names no valid tenant.
+pub fn tenant_named_in_key(rel: &str) -> Option<String> {
+    if has_empty_segment(rel) {
+        return None;
+    }
+    if let Some(root) = DrTenantSystemPath::parse_tenant_root(rel)
+        && let Some(tenant) = tenant_from_key_segment(root.tenant_id)
+    {
+        return Some(tenant);
+    }
+    PartitionLeaseStore::parse_log_key(&PartitionLeaseStore::operator_rooted_prefix(), rel)
+        .and_then(|lease| tenant_from_key_segment(lease.tenant_id))
+}
+
+fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attribution {
+    if rel.is_empty() || has_empty_segment(rel) {
+        return Attribution::Unattributed {
+            reason: UnattributedReason::KeyNamesNoTenant,
+        };
+    }
+    // 1. The server's own prefixes, most specific reason first.
+    if let Some(reason) = operator_reason(rel) {
+        return Attribution::Operator { reason };
+    }
+    // 2. What the key alone settles.
+    if let Some(attribution) = key_settled(role, rel) {
+        return attribution;
+    }
+    // 3. Collection roots, through the catalog.
+    if let Some(root) = collection_root(role, rel) {
+        return view.claim(root);
+    }
+    // 4. Nothing named it.
+    match (role, view.catalog_read()) {
+        (BaseRole::CollectionStore, CatalogRead::Failed { error }) => Attribution::Unresolved {
+            reason: UnresolvedReason::CatalogReadFailed {
+                error: error.clone(),
+            },
+        },
+        _ => Attribution::Unattributed {
+            reason: UnattributedReason::KeyNamesNoTenant,
+        },
+    }
+}
+
+/// Step 1: the server's own prefixes.
+fn operator_reason(rel: &str) -> Option<OperatorReason> {
+    if DrPathBuilder::parse_system_catalog_subprefix(rel).is_some() {
+        return Some(OperatorReason::SystemCatalog);
+    }
+    if strip_segment_prefix(rel, &PartitionLeaseStore::operator_rooted_prefix()).is_some()
+        || DrPathBuilder::parse_partition_lease_prefix(rel).is_some()
+    {
+        return Some(OperatorReason::PartitionLease);
+    }
+    if DrPathBuilder::parse_operator_subprefix(rel).is_some() {
+        return Some(OperatorReason::OperatorPrefix);
+    }
+    if writer_epoch::is_control_log_key(rel) {
+        return Some(OperatorReason::ControlLog);
+    }
+    if proximadb_catalog::native::is_system_catalog_key(rel) {
+        return Some(OperatorReason::FallbackCatalog);
+    }
+    if parse_global_manifest_key(rel).is_some() {
+        return Some(OperatorReason::GlobalManifest);
+    }
+    if spill_root_marker(rel).is_some() {
+        return Some(OperatorReason::SpillMarker);
+    }
+    None
+}
+
+/// Step 2: what the key alone settles.
+fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
+    // Graph cold storage, the most specific prefix first.
+    if cold_segment_store::is_segment_store_key(rel) {
+        return Some(Attribution::Unattributed {
+            reason: UnattributedReason::GraphSegmentStore,
+        });
+    }
+    if let Some(key) = ColdGraphRecordStore::parse_key(rel) {
+        let settled = match key.tenant_id {
+            // A named tenant's graph: the scoped id carries the tenant as the
+            // store encoded it.
+            Some(tenant) => tenant_from_key_segment(tenant).map(|tenant| Attribution::Tenant {
+                tenant,
+                evidence: TenantEvidence::NamedInKey,
+            }),
+            // The default tenant's graph keeps a bare id and names nobody.
+            None => Some(Attribution::Unattributed {
+                reason: UnattributedReason::DefaultTenantGraph,
+            }),
+        };
+        return Some(settled.unwrap_or(Attribution::Unattributed {
+            reason: UnattributedReason::KeyNamesNoTenant,
+        }));
+    }
+    // Under `graph-cold/` but not a key the store could have written.
+    if ColdGraphRecordStore::is_key(rel) {
+        return Some(Attribution::Unattributed {
+            reason: UnattributedReason::KeyNamesNoTenant,
+        });
+    }
+    // MLflow artifacts.
+    if let Some((tenant, _)) = mlflow_artifact_s3::parse_artifact_tenant_prefix(rel)
+        && admitted_tenant(&tenant).is_some()
+    {
+        return Some(named(&tenant));
+    }
+    // The relational spill: every partition object names its tenant in its
+    // first segment; the two marker files were claimed in step 1.
+    if role == BaseRole::RelationalSpill {
+        return Some(match parse_spill_partition_key(rel) {
+            Some(partition) if admitted_tenant(&partition.tenant_id).is_some() => {
+                named(&partition.tenant_id)
+            }
+            _ => Attribution::Unattributed {
+                reason: UnattributedReason::KeyNamesNoTenant,
+            },
+        });
+    }
+    // The queue: a segment, one of its sidecars, or nothing the queue wrote.
+    if role == BaseRole::Queue {
+        let written = proximadb_queue::layout::parse_segment_key(rel).is_some();
+        return Some(Attribution::Unattributed {
+            reason: if written {
+                UnattributedReason::QueueObject
+            } else {
+                UnattributedReason::KeyNamesNoTenant
+            },
+        });
+    }
+    // A tenant the key names outright.
+    tenant_named_in_key(rel).map(|tenant| Attribution::Tenant {
+        tenant,
+        evidence: TenantEvidence::NamedInKey,
+    })
+}
+
+/// Step 3: the collection roots the catalog may claim.
+fn collection_root(role: BaseRole, rel: &str) -> Option<CollectionRootRef<'_>> {
+    let typed_at = |key: &str| {
+        DrCollectionPath::parse_typed_root_prefix(key)
+            .and_then(|root| root.identity())
+            .map(|identity| CollectionRootRef::Typed { identity })
+    };
+    // A typed root at the top, or below a tenant root: `tenants/{t}/accounts/{a}/{n}/{c}/…`.
+    if let Some(root) = typed_at(rel) {
+        return Some(root);
+    }
+    if let Some((_, below)) = StoragePath::split_tenant_prefix(rel)
+        && let Some(root) = typed_at(below)
+    {
+        return Some(root);
+    }
+    // Index persistence: `{collection}/ivf.bin`, keyed by the collection's id or its name.
+    #[cfg(feature = "axis")]
+    if let Some(collection) = AxisManager::collection_of_index_persist_key(rel) {
+        return Some(CollectionRootRef::IndexFile { collection });
+    }
+    // Legacy roots are direct children of a collection store.
+    if role == BaseRole::CollectionStore
+        && let Some(CollectionRootKey { collection_id, .. }) =
+            StoragePath::split_collection_root(rel)
+    {
+        return Some(CollectionRootRef::LegacyId { collection_id });
+    }
+    None
+}
+
+/// The tenant id a key segment names, when it is one the ingress would accept
+/// as a tenant: the segment percent-decoded once (see "Encoded keys" in the
+/// module docs), then validated. The decode is of this one segment only. For
+/// a segment the key carries as the store encoded it.
+fn tenant_from_key_segment(segment: &str) -> Option<String> {
+    let tenant = percent_decode(segment.as_bytes())
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    admitted_tenant(&tenant)
+}
+
+/// The tenant id, when it is one the ingress would accept as a tenant. For an
+/// id a layout has already decoded itself (MLflow's hex, the spill's `_XX`):
+/// those are ASCII by construction and the store's encoder leaves them alone,
+/// so decoding them again would misread a tenant that is itself an escape.
+fn admitted_tenant(tenant: &str) -> Option<String> {
+    validate_request_tenant(tenant)
+        .ok()
+        .map(|()| tenant.to_string())
+}
+
+/// `true` when `id` has the shape of a collection id: the decimal
+/// `object_id` every collection minted since ADR-031 carries.
+fn looks_like_collection_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn named(tenant: &str) -> Attribution {
+    Attribution::Tenant {
+        tenant: tenant.to_string(),
+        evidence: TenantEvidence::NamedInKey,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::partition_lease::PartitionLeaseStore as Lease;
+    use crate::core::stable_id::CollectionIdentity;
+    use crate::graph::cold_payload_store::ColdGraphRecordStore as Cold;
+    use crate::graph::scoped_graph_id;
+    use crate::metrics::metering_writer::ksu_snapshot_object_url;
+    use crate::services::dml::resolve_materialize_prefix;
+    use crate::services::mlflow_artifact_s3::artifact_tenant_prefix;
+    use crate::services::record_store::spill_partition_key;
+    use crate::services::spill_placement::{MANIFEST_HEAD, OWNER_MARKER};
+    use crate::storage::persistence::write_ahead_log::manifest::{
+        global_manifest_log_url, manifest_segment_url,
+    };
+    use crate::storage::trait_components::path_resolver::collection_data_path_typed;
+    use proximadb_catalog::CatalogTableSchema;
+    use proximadb_graph::record::{GraphEdgeKey, GraphNodeKey};
+    use proximadb_proto::proximadb_v1::{CollectionConfig, StorageAssignment};
+
+    use crate::services::record_store::object_store_write_base_path;
+    use crate::storage::tenant::TenantContext;
+
+    /// (row name, key inside the bucket, what the engine must say)
+    type Case = (&'static str, String, Attribution);
+
+    const BUCKET: &str = "s3://b";
+    /// A `storage_locations` entry: the directory collection roots are direct children of.
+    const STORE: &str = "s3://b/data";
+    const META: &str = "s3://b/meta";
+
+    fn pc() -> StoragePoolClass {
+        StoragePoolClass::default()
+    }
+
+    fn base(url: &str, role: BaseRole) -> ConfiguredBase {
+        ConfiguredBase::from_url(url, role).unwrap()
+    }
+
+    /// A catalog row as `list_collections` hands it over.
+    fn row(
+        id: &str,
+        name: &str,
+        owner: Option<&str>,
+        location: &str,
+        typed: Option<(u32, u16, u32)>,
+    ) -> Collection {
+        Collection {
+            id: id.to_string(),
+            config: Some(CollectionConfig {
+                name: name.to_string(),
+                owner: owner.map(str::to_string),
+                ..CollectionConfig::default()
+            }),
+            storage_assignment: Some(StorageAssignment {
+                base_location: location.to_string(),
+                typed_account_id: typed.map(|t| t.0),
+                typed_namespace_id: typed.map(|t| u32::from(t.1)),
+                typed_collection_id: typed.map(|t| t.2),
+                ..StorageAssignment::default()
+            }),
+            ..Collection::default()
+        }
+    }
+
+    fn bases() -> Vec<ConfiguredBase> {
+        vec![
+            base(STORE, BaseRole::CollectionStore),
+            // The global manifest's fallback location: the first data directory + `/wal`.
+            base("s3://b/data/wal", BaseRole::Other),
+            base("s3://b/warehouse", BaseRole::Other),
+            base("s3://b/mlflow", BaseRole::Other),
+            base(META, BaseRole::Other),
+            base("s3://b/control", BaseRole::Other),
+            base("s3://b/idx", BaseRole::Other),
+            base("s3://b/graph", BaseRole::Other),
+            base("s3://b/spill", BaseRole::RelationalSpill),
+            base("s3://b/queue", BaseRole::Queue),
+            base("s3://b/queue-archive", BaseRole::Queue),
+        ]
+    }
+
+    fn rows() -> Vec<Collection> {
+        vec![
+            row(
+                "77",
+                "orders",
+                Some("owner-acme"),
+                "s3://b/data/tenants/key-acme",
+                Some((7, 5, 9)),
+            ),
+            // A live collection whose row records no owner.
+            row("88", "docs", None, "s3://b/data/tenants/key-b", None),
+            // Two tenants' collections with one name: an index file keyed by
+            // that name cannot be attributed to either.
+            row("99", "shared", Some("owner-c"), "s3://b/data", None),
+            row("100", "shared", Some("owner-d"), "s3://b/data", None),
+            row(
+                "101",
+                "wide",
+                Some("owner-e"),
+                "s3://b/data",
+                Some((u32::MAX, u16::MAX, u32::MAX)),
+            ),
+        ]
+    }
+
+    fn view() -> CatalogView {
+        CatalogView::build(&bases(), &rows(), CatalogRead::Succeeded)
+    }
+
+    fn failed_view() -> CatalogView {
+        CatalogView::build(
+            &bases(),
+            &[],
+            CatalogRead::Failed {
+                error: "catalog: connection refused".to_string(),
+            },
+        )
+    }
+
+    /// The bucket-relative key of the object at the full URL.
+    fn key(url: impl AsRef<str>) -> String {
+        url.as_ref()
+            .strip_prefix(&format!("{BUCKET}/"))
+            .unwrap()
+            .to_string()
+    }
+
+    /// The bucket-relative key of the object `below` the base URL `at`.
+    fn under(at: &str, below: &str) -> String {
+        key(format!("{}/{below}", at.trim_end_matches('/')))
+    }
+
+    /// `{store}/tenants/{tenant}/{id}/data`, as the collection manager's create builds it.
+    fn legacy_dir(tenant_in_key: &str, id: &str) -> String {
+        collection_data_path_typed(
+            &StoragePath::tenant_root_path(STORE, tenant_in_key),
+            id,
+            None,
+        )
+    }
+
+    /// The typed root of `identity`, from the builder that emits it.
+    fn typed_root(identity: CollectionIdentity) -> String {
+        DrPathBuilder::build_from_identity(identity, pc())
+            .typed_root_prefix()
+            .unwrap()
+    }
+
+    fn tenant(t: &str, evidence: TenantEvidence) -> Attribution {
+        Attribution::Tenant {
+            tenant: t.to_string(),
+            evidence,
+        }
+    }
+    fn named(t: &str) -> Attribution {
+        tenant(t, TenantEvidence::NamedInKey)
+    }
+    fn operator(r: OperatorReason) -> Attribution {
+        Attribution::Operator { reason: r }
+    }
+    fn unattributed(r: UnattributedReason) -> Attribution {
+        Attribution::Unattributed { reason: r }
+    }
+    fn claimed(t: &str, id: &str) -> Attribution {
+        tenant(
+            t,
+            TenantEvidence::ClaimedByCatalog {
+                collection_id: id.to_string(),
+            },
+        )
+    }
+
+    fn cold_oid(tenant: &str, graph: &str) -> String {
+        GraphNodeKey::new(scoped_graph_id(tenant, graph).unwrap(), "n1").canonical_oid()
+    }
+
+    /// One positive case per rule-table row, each key built by that row's own builder.
+    fn positive_cases() -> Vec<Case> {
+        let identity = CollectionIdentity {
+            account_id: 7,
+            namespace_id: 5,
+            collection_id: 9,
+        };
+        let wide = CollectionIdentity {
+            account_id: u32::MAX,
+            namespace_id: u16::MAX,
+            collection_id: u32::MAX,
+        };
+        let ivf = |collection: &str| {
+            key(
+                crate::index::axis::management::manager::AxisManager::index_persist_key(
+                    "s3://b/idx",
+                    collection,
+                ),
+            )
+        };
+        vec![
+            (
+                "operator prefix: the io-trace sink",
+                under(
+                    META,
+                    &format!(
+                        "{}2026-11-29/part-0.jsonl.zst",
+                        DrPathBuilder::operator_subprefix("io_trace").unwrap()
+                    ),
+                ),
+                operator(OperatorReason::OperatorPrefix),
+            ),
+            (
+                "system catalog: the snapshot blob",
+                key(format!(
+                    "{META}/{}",
+                    DrPathBuilder::system_catalog_snapshot_relpath()
+                )),
+                operator(OperatorReason::SystemCatalog),
+            ),
+            (
+                "partition lease under the live operator prefix",
+                under(
+                    META,
+                    &format!(
+                        "{}/v00000000000000000000.manifest",
+                        Lease::log_prefix("_operator/leases", "acme", "77")
+                    ),
+                ),
+                operator(OperatorReason::PartitionLease),
+            ),
+            (
+                "fallback catalog: an oid-keyed object file",
+                under(META, "_syscat/objects/77.json"),
+                operator(OperatorReason::FallbackCatalog),
+            ),
+            (
+                "control log: a slot",
+                under(
+                    "s3://b/control",
+                    &format!(
+                        "{}/v00000000000000000001.manifest",
+                        writer_epoch::control_log_prefix("dep-7")
+                    ),
+                ),
+                operator(OperatorReason::ControlLog),
+            ),
+            (
+                "global manifest: the log",
+                key(global_manifest_log_url("s3://b/data/wal")),
+                operator(OperatorReason::GlobalManifest),
+            ),
+            (
+                "global manifest: a segment",
+                key(manifest_segment_url("s3://b/data/wal", 1, 999)),
+                operator(OperatorReason::GlobalManifest),
+            ),
+            (
+                "spill marker: the owner file",
+                under("s3://b/spill", OWNER_MARKER),
+                operator(OperatorReason::SpillMarker),
+            ),
+            (
+                "spill marker: the manifest head",
+                under("s3://b/spill", MANIFEST_HEAD),
+                operator(OperatorReason::SpillMarker),
+            ),
+            (
+                "graph segment store: the index",
+                under("s3://b/graph", "graph-cold-seg/index.bin"),
+                unattributed(UnattributedReason::GraphSegmentStore),
+            ),
+            (
+                "graph segment store: a segment",
+                under("s3://b/graph", "graph-cold-seg/seg-0000000000000001.gcseg"),
+                unattributed(UnattributedReason::GraphSegmentStore),
+            ),
+            (
+                "graph cold storage: a named tenant's node",
+                under(
+                    "s3://b/graph",
+                    &Cold::key_for(&cold_oid("acme", "kg")).to_string(),
+                ),
+                named("acme"),
+            ),
+            (
+                "graph cold storage: the default tenant's bare id",
+                under(
+                    "s3://b/graph",
+                    &Cold::key_for(&cold_oid(proximadb_tenant::DEFAULT_TENANT, "kg")).to_string(),
+                ),
+                unattributed(UnattributedReason::DefaultTenantGraph),
+            ),
+            (
+                "mlflow artifacts",
+                under(
+                    "s3://b/mlflow",
+                    &format!(
+                        "{}/exp/run/metrics/x",
+                        artifact_tenant_prefix("acme").unwrap()
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "relational spill: a partition segment",
+                under(
+                    "s3://b/spill",
+                    &format!(
+                        "{}/spill-0000000000000001.parquet",
+                        spill_partition_key("acme", "orders")
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "queue: a segment",
+                under(
+                    "s3://b/queue",
+                    &proximadb_queue::layout::segment_key("events", 3, 7),
+                ),
+                unattributed(UnattributedReason::QueueObject),
+            ),
+            (
+                "queue: an uploaded sidecar",
+                under(
+                    "s3://b/queue",
+                    &format!(
+                        "{}.uploaded",
+                        proximadb_queue::layout::segment_key("events", 3, 7)
+                    ),
+                ),
+                unattributed(UnattributedReason::QueueObject),
+            ),
+            (
+                "queue: the object archive",
+                under(
+                    "s3://b/queue-archive",
+                    &proximadb_queue::layout::segment_key("events", 0, 0),
+                ),
+                unattributed(UnattributedReason::QueueObject),
+            ),
+            (
+                "tenant system: a metering snapshot",
+                key(ksu_snapshot_object_url(STORE, None, "acme", 1).unwrap()),
+                named("acme"),
+            ),
+            (
+                "tenant system: a catalog shard",
+                under(
+                    META,
+                    &format!(
+                        "{}v00000000000000000000.manifest",
+                        DrPathBuilder::system_catalog_tenant_shard_manifests_subprefix("acme")
+                            .unwrap()
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "warehouse table",
+                under(
+                    "s3://b/warehouse",
+                    &format!(
+                        "{}/data/x.parquet",
+                        resolve_materialize_prefix("acme", "ns_1", None, pc(), "orders", None)
+                            .unwrap()
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "record store: the DrPath legacy render",
+                under(
+                    STORE,
+                    &format!(
+                        "{}segments/x.pax",
+                        DrPathBuilder::build_from_parts("acme", "ns_1", "orders", pc())
+                            .unwrap()
+                            .root_prefix()
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "record store: the DrPath account render",
+                under(
+                    STORE,
+                    &format!(
+                        "{}segments/x.pax",
+                        DrPathBuilder::build_from_parts_with_account(
+                            Some("acct"),
+                            "acme",
+                            "ns_1",
+                            "orders",
+                            pc()
+                        )
+                        .unwrap()
+                        .root_prefix()
+                    ),
+                ),
+                named("acme"),
+            ),
+            (
+                "legacy collection root: the catalog's owner, not the tenant in the key",
+                key(format!("{}/x.pax", legacy_dir("key-acme", "77"))),
+                claimed("owner-acme", "77"),
+            ),
+            (
+                "legacy collection root: a create with no tenant",
+                key(format!(
+                    "{}/x.pax",
+                    collection_data_path_typed(STORE, "99", None)
+                )),
+                claimed("owner-c", "99"),
+            ),
+            (
+                "typed root below a tenant root",
+                key(format!(
+                    "{}/x.pax",
+                    collection_data_path_typed(
+                        &StoragePath::tenant_root_path(STORE, "key-acme"),
+                        "77",
+                        Some(identity)
+                    )
+                )),
+                claimed("owner-acme", &typed_root(identity)),
+            ),
+            (
+                "typed root at the base",
+                key(format!(
+                    "{}/x.pax",
+                    collection_data_path_typed(STORE, "77", Some(identity))
+                )),
+                claimed("owner-acme", &typed_root(identity)),
+            ),
+            (
+                "typed root at the widest ids",
+                key(format!(
+                    "{}/x.pax",
+                    collection_data_path_typed(
+                        &StoragePath::tenant_root_path(STORE, "key-e"),
+                        "101",
+                        Some(wide)
+                    )
+                )),
+                claimed("owner-e", &typed_root(wide)),
+            ),
+            (
+                "index persistence: keyed by the collection id",
+                ivf("77"),
+                claimed("owner-acme", "77"),
+            ),
+            (
+                "index persistence: keyed by a name one row carries",
+                ivf("orders"),
+                claimed("owner-acme", "orders"),
+            ),
+            (
+                "a live root whose row records no owner",
+                key(format!("{}/x.pax", legacy_dir("key-b", "88"))),
+                unattributed(UnattributedReason::OwnerAbsent),
+            ),
+            (
+                "drop leftover: an id-shaped legacy root nobody claims",
+                key(format!("{}/x.pax", legacy_dir("key-gone", "123456"))),
+                unattributed(UnattributedReason::DropLeftover),
+            ),
+            (
+                "drop leftover: a typed-shaped root nobody claims",
+                key(format!(
+                    "{}/x.pax",
+                    collection_data_path_typed(
+                        STORE,
+                        "5",
+                        Some(CollectionIdentity {
+                            account_id: 1,
+                            namespace_id: 2,
+                            collection_id: 3
+                        })
+                    )
+                )),
+                unattributed(UnattributedReason::DropLeftover),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_rule_table_row_attributes_its_own_key() {
+        let view = view();
+        let cases = positive_cases();
+        // One per row of the rule table in the module docs, plus the second
+        // object of the rows that have two. A dropped row fails here.
+        assert_eq!(cases.len(), 33, "the rule-table test lost or gained rows");
+        for (name, key, expected) in &cases {
+            assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
+            // And the state is the one the table says: never unresolved on a good read.
+            assert!(
+                !attribute(BUCKET, key, &view).is_unresolved(),
+                "{name}: {key}"
+            );
+        }
+    }
+
+    /// One near miss per row. Each must fall through to what the NEXT rule
+    /// says, and never be claimed by the row it resembles.
+    #[test]
+    fn every_near_miss_falls_through_to_the_next_rule() {
+        let view = view();
+        let none = unattributed(UnattributedReason::KeyNamesNoTenant);
+        let cases: Vec<Case> = vec![
+            (
+                "operator prefix",
+                under(META, "_operatorx/io_trace/x"),
+                none.clone(),
+            ),
+            (
+                "operator: the bare root",
+                under(META, "_operator"),
+                none.clone(),
+            ),
+            (
+                "system catalog falls to the operator prefix",
+                under(META, "_operator/catalogue/x"),
+                operator(OperatorReason::OperatorPrefix),
+            ),
+            (
+                "lease prefix falls to the operator prefix",
+                under(META, "_operator/leasesx/acme/77/_manifests/x"),
+                operator(OperatorReason::OperatorPrefix),
+            ),
+            (
+                "control log",
+                under("s3://b/control", "_controlx/dep-7/writer/x"),
+                none.clone(),
+            ),
+            (
+                "fallback catalog",
+                under(META, "_syscatx/index.json"),
+                none.clone(),
+            ),
+            (
+                "`_syscat` below a tenant is that tenant's shard",
+                under(
+                    META,
+                    "data/acme/_syscat/shard/v00000000000000000000.manifest",
+                ),
+                named("acme"),
+            ),
+            (
+                "global manifest log",
+                under("s3://b/data/wal", "global_manifest.log.bak"),
+                none.clone(),
+            ),
+            (
+                "global manifest segment: one number",
+                under("s3://b/data/wal", "manifest_00000000000000000001.jsonl"),
+                none.clone(),
+            ),
+            (
+                "spill marker",
+                under("s3://b/spill", "_proximadb_spill_owner.json.bak"),
+                none.clone(),
+            ),
+            (
+                "graph segment store",
+                under("s3://b/graph", "graph-cold-segx/index.bin"),
+                none.clone(),
+            ),
+            (
+                "graph cold storage: not a node or edge marker",
+                under("s3://b/graph", "graph-cold/graph/acme/kg/nodes/n1"),
+                none.clone(),
+            ),
+            (
+                "mlflow: another root",
+                under("s3://b/mlflow", "mlflow_artifacts_v3/4/61636d65/x"),
+                none.clone(),
+            ),
+            (
+                "mlflow: a length that does not match the hex",
+                under("s3://b/mlflow", "mlflow_artifacts_v2/5/61636d65/x"),
+                none.clone(),
+            ),
+            (
+                "spill partition: a lowercase escape",
+                under("s3://b/spill", "a_2fb/y/z"),
+                none.clone(),
+            ),
+            (
+                "queue: not a segment",
+                under("s3://b/queue", "events/3/x"),
+                none.clone(),
+            ),
+            (
+                "tenant-named prefix",
+                under(STORE, "datax/acme/x"),
+                none.clone(),
+            ),
+            (
+                "legacy root: a longer id is not the live id",
+                key(format!("{}/x.pax", legacy_dir("key-acme", "770"))),
+                unattributed(UnattributedReason::DropLeftover),
+            ),
+            (
+                "typed root one digit too long falls to the tenant-named rule",
+                under(STORE, "accounts/000007/005/0000090/data"),
+                named("005"),
+            ),
+            (
+                "typed root one digit too short falls to the tenant-named rule",
+                under(STORE, "accounts/000007/005/00000/data"),
+                named("005"),
+            ),
+            (
+                "index persistence: another file name",
+                under("s3://b/idx", "77/ivf.json"),
+                none.clone(),
+            ),
+        ];
+        assert_eq!(cases.len(), 21, "the near-miss test lost or gained rows");
+        for (name, key, expected) in &cases {
+            assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
+        }
+    }
+
+    #[test]
+    fn prefixes_match_on_segment_boundaries_only() {
+        let view = view();
+        // `tenants/abc/` must not claim `tenants/abcd/x`: a legacy root is
+        // decided by its whole id segment, never by a tenant prefix. Here the
+        // id belongs to nobody, whoever the tenant segment names.
+        for key_tenant in ["abc", "abcd", "key-acme"] {
+            assert_eq!(
+                attribute(
+                    BUCKET,
+                    &key(format!("{}/x.pax", legacy_dir(key_tenant, "770"))),
+                    &view
+                ),
+                unattributed(UnattributedReason::DropLeftover),
+                "{key_tenant}"
+            );
+        }
+        // `data/abc/` must not claim `data/abcd/x`.
+        assert_eq!(tenant_named_in_key("data/abcd/x").as_deref(), Some("abcd"));
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "data/abcd/_metering/storage/snapshot-1.json"),
+                &view
+            ),
+            named("abcd")
+        );
+        assert_eq!(tenant_named_in_key("datax/abcd/x"), None);
+        assert_eq!(
+            tenant_named_in_key("accounts/acme/abcd/x").as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            tenant_named_in_key("accounts/acme/abcdx").as_deref(),
+            Some("abcdx")
+        );
+        // A configured base ends on a boundary too: `datax/…` is not under `data/…`.
+        assert_eq!(
+            attribute(BUCKET, "datax/tenants/key-acme/77/x.pax", &view),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::NotUnderConfiguredRoot
+            }
+        );
+        // An id that is a byte prefix of a live one is a whole other segment.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &key(format!("{}/x.pax", legacy_dir("key-acme", "7"))),
+                &view
+            ),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+    }
+
+    #[test]
+    fn an_invalid_tenant_segment_names_nobody() {
+        let view = view();
+        for hostile in ["_operator", "_metering", "_x", "..", "a b", ""] {
+            let key = format!("data/{hostile}/x");
+            assert_eq!(tenant_named_in_key(&key), None, "{hostile:?}");
+            assert_eq!(
+                attribute(BUCKET, &under(STORE, &key), &view),
+                unattributed(UnattributedReason::KeyNamesNoTenant),
+                "{hostile:?}"
+            );
+            // Nor through the account render, nor the spill, nor MLflow, nor a graph.
+            assert_eq!(
+                tenant_named_in_key(&format!("accounts/acme/{hostile}/x")),
+                None,
+                "{hostile:?}"
+            );
+            let spill = spill_partition_key(hostile, "orders");
+            assert_eq!(
+                attribute(
+                    BUCKET,
+                    &under(
+                        "s3://b/spill",
+                        &format!("{spill}/spill-0000000000000001.parquet")
+                    ),
+                    &view
+                ),
+                unattributed(UnattributedReason::KeyNamesNoTenant),
+                "{hostile:?}"
+            );
+            if artifact_tenant_prefix(hostile).is_ok() {
+                let prefix = artifact_tenant_prefix(hostile).unwrap();
+                assert_eq!(
+                    attribute(BUCKET, &under("s3://b/mlflow", &prefix), &view),
+                    unattributed(UnattributedReason::KeyNamesNoTenant),
+                    "{hostile:?}"
+                );
+            }
+        }
+        // The guard is the ingress one: `..` and a leading `_` are refused there.
+        assert!(validate_request_tenant("..").is_err());
+        assert!(validate_request_tenant("_x").is_err());
+        assert!(validate_request_tenant("acme").is_ok());
+    }
+
+    #[test]
+    fn operator_prefix_beats_the_tenant_the_key_names() {
+        let view = view();
+        // A lease log names a tenant and a collection…
+        let lease = format!(
+            "{}/v00000000000000000000.manifest",
+            Lease::log_prefix("_operator/leases", "acme", "77")
+        );
+        assert_eq!(tenant_named_in_key(&lease).as_deref(), Some("acme"));
+        // …and is still the server's own, read relative to its base.
+        assert_eq!(
+            attribute(BUCKET, &under(META, &lease), &view),
+            operator(OperatorReason::PartitionLease)
+        );
+        // The most specific reason wins inside step 1.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(META, "_operator/catalog/system-catalog.wal"),
+                &view
+            ),
+            operator(OperatorReason::SystemCatalog)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(META, "_operator/catalog/_manifests/v1.snapshot"),
+                &view
+            ),
+            operator(OperatorReason::SystemCatalog)
+        );
+        // The declared lease base, which has no writer today, is read the same.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(
+                    META,
+                    "_catalog/leases/acme/77/_manifests/v00000000000000000000.manifest"
+                ),
+                &view
+            ),
+            operator(OperatorReason::PartitionLease)
+        );
+        // A tenant cannot be named under the operator root: `_` is refused.
+        assert_eq!(tenant_named_in_key("_operator/acme/x"), None);
+    }
+
+    #[test]
+    fn catalog_decides_collection_roots() {
+        let succeeded = view();
+        let failed = failed_view();
+        let identity = CollectionIdentity {
+            account_id: 7,
+            namespace_id: 5,
+            collection_id: 9,
+        };
+
+        // The owner is the catalog's, not the tenant in the key.
+        let legacy = key(format!("{}/x.pax", legacy_dir("key-acme", "77")));
+        assert_eq!(
+            attribute(BUCKET, &legacy, &succeeded),
+            claimed("owner-acme", "77")
+        );
+        assert_ne!(
+            attribute(BUCKET, &legacy, &succeeded).tenant_id(),
+            Some("key-acme")
+        );
+
+        // A typed root is claimed through the catalog, with no tenant in the key at all.
+        let typed = key(format!(
+            "{}/x.pax",
+            collection_data_path_typed(
+                &StoragePath::tenant_root_path(STORE, "key-acme"),
+                "77",
+                Some(identity)
+            )
+        ));
+        assert_eq!(
+            attribute(BUCKET, &typed, &succeeded),
+            claimed("owner-acme", &typed_root(identity))
+        );
+        // The same key with the catalog read failed: unresolved, stating what was unavailable.
+        assert_eq!(
+            attribute(BUCKET, &typed, &failed),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "catalog: connection refused".to_string()
+                }
+            }
+        );
+
+        // A drop leftover with the catalog read succeeding…
+        let leftover = key(format!("{}/x.pax", legacy_dir("key-gone", "123456")));
+        assert_eq!(
+            attribute(BUCKET, &leftover, &succeeded),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+        assert!(attribute(BUCKET, &leftover, &succeeded).is_operator_line());
+        // …and the same key with the catalog read failed: unresolved, which
+        // is NOT the operator's line, and stops billing.
+        let unresolved = attribute(BUCKET, &leftover, &failed);
+        assert!(unresolved.is_unresolved());
+        assert!(!unresolved.is_operator_line());
+        assert_eq!(unresolved.tenant_id(), None);
+
+        // On a failed read nothing at a collection store is settled.
+        for key in [
+            "data/tenants/key-acme/77/wal/x.log",
+            "data/77/wal/x.log",
+            "data/accounts/000007/005/000009/data/x.pax",
+            "data/metadata/namespaces.json",
+        ] {
+            let got = attribute(BUCKET, key, &failed);
+            assert!(got.is_unresolved(), "{key}: {got:?}");
+        }
+        // …except what the key alone settles or the server claims for itself.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/acme/x"), &failed),
+            named("acme")
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(META, "_syscat/index.json"), &failed),
+            operator(OperatorReason::FallbackCatalog)
+        );
+        assert_eq!(
+            attribute(BUCKET, "data/tenants/key-acme/77/wal/x.log", &succeeded),
+            claimed("owner-acme", "77")
+        );
+
+        // An index file whose key two live rows share is unresolved even on a good read.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &key(
+                    crate::index::axis::management::manager::AxisManager::index_persist_key(
+                        "s3://b/idx",
+                        "shared"
+                    )
+                ),
+                &succeeded
+            ),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::AmbiguousCollectionKey {
+                    collection: "shared".to_string()
+                }
+            }
+        );
+
+        // A live collection whose row records no owner is the operator's line,
+        // not the default tenant's.
+        let absent = key(format!("{}/x.pax", legacy_dir("key-b", "88")));
+        assert_eq!(
+            attribute(BUCKET, &absent, &succeeded),
+            unattributed(UnattributedReason::OwnerAbsent)
+        );
+        assert_eq!(attribute(BUCKET, &absent, &succeeded).tenant_id(), None);
+        // A blank owner counts as absent.
+        let blank = CatalogView::build(
+            &bases(),
+            &[row("5", "blank", Some("  "), "s3://b/data", None)],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "5/x"), &blank),
+            unattributed(UnattributedReason::OwnerAbsent)
+        );
+    }
+
+    #[test]
+    fn graph_rules_name_a_tenant_only_for_a_named_tenant() {
+        let view = view();
+        let edge = |tenant: &str| {
+            GraphEdgeKey::new(scoped_graph_id(tenant, "kg").unwrap(), "e1").canonical_oid()
+        };
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/graph", &Cold::key_for(&edge("acme")).to_string()),
+                &view
+            ),
+            named("acme")
+        );
+        assert_eq!(edge("ABC"), "graph/ABC/kg/edge/e1");
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/graph", &Cold::key_for(&edge("ABC")).to_string()),
+                &view
+            ),
+            named("ABC")
+        );
+        // The default tenant's graph names none; so does the segment store.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/graph", "graph-cold/graph/kg/node/n1"),
+                &view
+            ),
+            unattributed(UnattributedReason::DefaultTenantGraph)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/graph", "graph-cold-seg/seg-0000000000000000.gcseg"),
+                &view
+            ),
+            unattributed(UnattributedReason::GraphSegmentStore)
+        );
+        // In production the cold store is rooted at the first storage location
+        // (`shared_services.rs`), so its keys arrive under a collection root's
+        // base. The graph rules read by shape at any base, ahead of the catalog.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "graph-cold/graph/kg/node/n1"), &view),
+            unattributed(UnattributedReason::DefaultTenantGraph)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, &Cold::key_for(&edge("acme")).to_string()),
+                &view
+            ),
+            named("acme")
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "graph-cold-seg/seg-0000000000000000.gcseg"),
+                &view
+            ),
+            unattributed(UnattributedReason::GraphSegmentStore)
+        );
+        // These rules never consult the catalog: a failed read changes nothing.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/graph", "graph-cold/graph/kg/node/n1"),
+                &failed_view()
+            ),
+            unattributed(UnattributedReason::DefaultTenantGraph)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "graph-cold-seg/index.bin"),
+                &failed_view()
+            ),
+            unattributed(UnattributedReason::GraphSegmentStore)
+        );
+    }
+
+    #[test]
+    fn the_longest_configured_base_wins_and_an_uncovered_key_is_unresolved() {
+        let view = view();
+        // `s3://b/data/wal` is longer than `s3://b/data`, so the manifest
+        // file is read against it, and not as a collection root `wal` under
+        // the store (which a failed catalog read would leave unresolved).
+        assert_eq!(
+            attribute(BUCKET, "data/wal/global_manifest.log", &failed_view()),
+            operator(OperatorReason::GlobalManifest)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                "data/wal/manifest_00000000000000000000_00000000000000000005.jsonl",
+                &view
+            ),
+            operator(OperatorReason::GlobalManifest)
+        );
+        // Under no configured base.
+        for (container, key) in [
+            (BUCKET, "elsewhere/tenants/key-acme/77/x.pax"),
+            (BUCKET, "tenants/key-acme/77/x.pax"),
+            ("s3://other", "data/tenants/key-acme/77/x.pax"),
+        ] {
+            assert_eq!(
+                attribute(container, key, &view),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::NotUnderConfiguredRoot
+                },
+                "{container} {key}"
+            );
+        }
+        // A trailing slash on the container is tolerated.
+        assert_eq!(
+            attribute("s3://b/", "data/tenants/key-acme/77/x.pax", &view),
+            claimed("owner-acme", "77")
+        );
+        // The base itself is not an object, and neither is an empty-segment key.
+        assert_eq!(
+            attribute(BUCKET, "data", &view),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+        assert_eq!(
+            attribute(BUCKET, "data/tenants//77/x", &view),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+    }
+
+    #[test]
+    fn bases_and_urls_normalize() {
+        let other = BaseRole::Other;
+        assert_eq!(
+            ConfiguredBase::from_url("s3://bucket/a/b", other),
+            Some(ConfiguredBase::new("s3://bucket", "a/b", other))
+        );
+        assert_eq!(
+            ConfiguredBase::from_url("s3://bucket", other),
+            Some(ConfiguredBase::new("s3://bucket/", "", other))
+        );
+        assert_eq!(
+            ConfiguredBase::from_url("az://container/p/", BaseRole::Queue),
+            Some(ConfiguredBase::new(
+                "az://container",
+                "/p/",
+                BaseRole::Queue
+            ))
+        );
+        assert_eq!(
+            ConfiguredBase::from_url("file:///x/y", other),
+            Some(ConfiguredBase::new("file://", "x/y", other))
+        );
+        for none in ["bucket/a", "://bucket", "s3://", "s3:///", ""] {
+            assert_eq!(ConfiguredBase::from_url(none, other), None, "{none:?}");
+        }
+        assert_eq!(ConfiguredBase::new("s3://", "", other).container, "s3://");
+        // A duplicate base keeps its first declaration, whichever role came second.
+        let twice = CatalogView::build(
+            &[
+                base("s3://b/dup", BaseRole::Other),
+                base("s3://b/dup/", BaseRole::Queue),
+            ],
+            &[],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, "dup/events/3/0000000007.qseg", &twice),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+    }
+
+    /// The same inputs give the same output, and the order of the catalog
+    /// rows and of the bases never reaches the result: no global state, no
+    /// clock, no iteration order is consulted.
+    #[test]
+    fn attribution_is_deterministic_and_input_order_independent() {
+        let first = view();
+        let mut reversed_rows = rows();
+        reversed_rows.reverse();
+        let mut reversed_bases = bases();
+        reversed_bases.reverse();
+        let second = CatalogView::build(&bases(), &reversed_rows, CatalogRead::Succeeded);
+        let third = CatalogView::build(&reversed_bases, &rows(), CatalogRead::Succeeded);
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+        assert_eq!(*first.catalog_read(), CatalogRead::Succeeded);
+        assert_eq!(
+            failed_view().catalog_read().clone(),
+            CatalogRead::Failed {
+                error: "catalog: connection refused".to_string()
+            }
+        );
+
+        let mut keys: Vec<String> = positive_cases()
+            .into_iter()
+            .map(|(_, key, _)| key)
+            .collect();
+        keys.extend([
+            "data/tenants/key-acme/77/wal/x.log".to_string(),
+            "nothing/here".to_string(),
+            "data/acme/x".to_string(),
+        ]);
+        for key in &keys {
+            let expected = attribute(BUCKET, key, &first);
+            assert_eq!(expected, attribute(BUCKET, key, &first), "{key}");
+            for other in [&second, &third] {
+                assert_eq!(expected, attribute(BUCKET, key, other), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_roots_are_registered_from_the_row_whatever_the_typed_paths_gate_says() {
+        // The view reads the typed triple off the row; it never reads the
+        // environment, so both layouts claim their objects on any boot.
+        let identity = CollectionIdentity {
+            account_id: 7,
+            namespace_id: 5,
+            collection_id: 9,
+        };
+        let view = view();
+        assert_eq!(typed_root(identity), "accounts/000007/005/000009/");
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &format!("data/tenants/key-acme/{}wal/x.log", typed_root(identity)),
+                &view
+            ),
+            claimed("owner-acme", &typed_root(identity))
+        );
+        // A row with no typed triple claims no typed root: unclaimed, on a good read, a leftover.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                "data/tenants/key-b/accounts/000000/001/000088/x",
+                &view
+            ),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+    }
+
+    // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────
+
+    /// The form a key takes on the store: `object_store::path::Path::from`
+    /// percent-encodes each segment. Both stacks reach S3 and Azure through
+    /// it; the leaf GCS backend stores the raw string instead.
+    fn encoded(key: &str) -> String {
+        object_store::path::Path::from(key.to_string()).to_string()
+    }
+
+    /// The ASCII characters `object_store` escapes that the ingress and
+    /// `DrPathBuilder::validate_id` both let a tenant hold (they refuse `\`,
+    /// whitespace and `..`). Each is wrapped in `a…b`; `.` is the whole
+    /// segment the encoder also escapes.
+    fn encoded_ascii_tenants() -> Vec<String> {
+        let mut tenants = Vec::new();
+        for ch in [
+            '{', '^', '}', '%', '`', ']', '"', '>', '[', '~', '<', '#', '|', '*', '?',
+        ] {
+            tenants.push(format!("a{ch}b"));
+        }
+        tenants.push(".".to_string());
+        tenants
+    }
+
+    /// The record store, the warehouse and the tenant-system subtrees build
+    /// `data/{tenant}/…` (or `accounts/{account}/{tenant}/…`) through
+    /// `DrPathBuilder`, which admits ASCII ids only. For every admitted id the
+    /// store's encoder changes, the engine names the tenant that was written,
+    /// from the encoded key and from the raw one alike.
+    #[test]
+    fn a_tenant_read_from_a_drpath_key_survives_the_stores_encoder() {
+        let view = view();
+        let mut tenants = encoded_ascii_tenants();
+        tenants.push("acme".to_string());
+        for tenant in &tenants {
+            let legacy = DrPathBuilder::build_from_parts(tenant, "ns_1", "orders", pc())
+                .unwrap()
+                .root_prefix();
+            let account = DrPathBuilder::build_from_parts_with_account(
+                Some("acct"),
+                tenant,
+                "ns_1",
+                "orders",
+                pc(),
+            )
+            .unwrap()
+            .root_prefix();
+            let system = DrPathBuilder::build_tenant_system(None, tenant)
+                .unwrap()
+                .metering_subprefix();
+            let record_store = object_store_write_base_path(
+                &CatalogTableSchema::new("orders"),
+                Some(&TenantContext::for_tenant_id(tenant)),
+            );
+            let warehouse =
+                resolve_materialize_prefix(tenant, "ns_1", None, pc(), "orders", None).unwrap();
+            let paths = [
+                (STORE, format!("{legacy}segments/x.pax")),
+                (STORE, format!("{account}segments/x.pax")),
+                (STORE, format!("{system}storage/snapshot-1.json")),
+                (STORE, format!("{record_store}data/x.parquet")),
+                ("s3://b/warehouse", format!("{warehouse}/data/x.parquet")),
+            ];
+            for (base_url, path) in &paths {
+                let on_store = encoded(path);
+                // The encoder must have changed the key, or this case proves nothing.
+                assert_eq!(on_store.contains('%'), tenant != "acme", "{path}");
+                for (form, key) in [("raw", path.clone()), ("encoded", on_store)] {
+                    let got = attribute(BUCKET, &under(base_url, &key), &view);
+                    assert_eq!(got, named(tenant), "{form}: {base_url}/{key}");
+                    assert!(!got.is_unresolved(), "{form}: {base_url}/{key}");
+                }
+                assert_eq!(
+                    tenant_named_in_key(&encoded(&format!("{system}x"))),
+                    Some(tenant.clone()),
+                    "{tenant:?}"
+                );
+            }
+        }
+    }
+
+    /// A named tenant's graph key is built through the real encoder
+    /// (`ColdGraphRecordStore::key_for`). The graph guard admits non-ASCII
+    /// ids too. From the key the store holds and from the raw one, the engine
+    /// names the tenant that was written.
+    #[test]
+    fn a_tenant_read_from_a_graph_key_survives_the_stores_encoder() {
+        let view = view();
+        let mut tenants = encoded_ascii_tenants();
+        tenants.extend(["acme", "é", "中", "tenant-é"].map(str::to_string));
+        for tenant in &tenants {
+            let oid =
+                GraphNodeKey::new(scoped_graph_id(tenant, "kg").unwrap(), "n1").canonical_oid();
+            let raw = format!("graph-cold/{oid}");
+            let on_store = Cold::key_for(&oid).to_string();
+            // The store's key is the encoder's form of the raw key, nothing else.
+            assert_eq!(on_store, encoded(&raw), "{tenant:?}");
+            assert_eq!(on_store.contains('%'), tenant != "acme", "{tenant:?}");
+            for (form, key) in [("raw", raw), ("encoded", on_store)] {
+                let got = attribute(BUCKET, &under("s3://b/graph", &key), &view);
+                assert_eq!(got, named(tenant), "{form}: {key}");
+                assert!(!got.is_unresolved(), "{form}: {key}");
+            }
+        }
+    }
+
+    /// The layouts that encode the tenant themselves — MLflow's length and
+    /// hex, the spill's `_XX` — are ASCII by construction: for every id they
+    /// admit, the built key holds no `%`, the store's encoder leaves it
+    /// byte-identical, and the engine names the tenant from either form.
+    #[test]
+    fn self_encoding_layouts_are_unchanged_by_the_stores_encoder() {
+        let view = view();
+        let mut tenants = encoded_ascii_tenants();
+        // `a%20b` and `a%5Fb` are valid escape sequences: a second decode would
+        // turn them into `a b` (refused) and `a_b` (another tenant).
+        tenants.extend(["acme", "é", "中", "a b", "a/b", "a%20b", "a%5Fb"].map(str::to_string));
+        for tenant in &tenants {
+            let admitted = validate_request_tenant(tenant).is_ok();
+            let mlflow = artifact_tenant_prefix(tenant).unwrap();
+            assert!(!mlflow.contains('%'), "{tenant:?}");
+            let mlflow_path = format!("{mlflow}/exp/run/x");
+            assert_eq!(encoded(&mlflow_path), mlflow_path, "{tenant:?}");
+            let spill_path = format!(
+                "{}/spill-0000000000000001.parquet",
+                spill_partition_key(tenant, "orders")
+            );
+            assert!(!spill_path.contains('%'), "{tenant:?}");
+            assert_eq!(encoded(&spill_path), spill_path, "{tenant:?}");
+            for (base_url, path) in [
+                ("s3://b/mlflow", mlflow_path.as_str()),
+                ("s3://b/spill", spill_path.as_str()),
+            ] {
+                for key in [path.to_string(), encoded(path)] {
+                    let got = attribute(BUCKET, &under(base_url, &key), &view);
+                    if admitted {
+                        assert_eq!(got, named(tenant), "{base_url}/{key}");
+                    } else {
+                        // An id the ingress refuses names nobody, whatever wrote it.
+                        assert_eq!(
+                            got,
+                            unattributed(UnattributedReason::KeyNamesNoTenant),
+                            "{base_url}/{key}"
+                        );
+                    }
+                    assert!(!got.is_unresolved(), "{base_url}/{key}");
+                }
+            }
+        }
+    }
+
+    /// RESIDUAL, pinned rather than hidden. A tenant literally named `%C3%A9`
+    /// is a valid id. Written through the encoder it stays apart from `é` and
+    /// reads back as itself. Written raw (the leaf GCS backend) it is
+    /// indistinguishable from the encoding of `é` and reads back as `é`.
+    /// Closing this needs tenant ids restricted at ingress; the validator is
+    /// not changed here.
+    #[test]
+    fn residual_a_raw_id_that_is_itself_an_escape_reads_back_decoded() {
+        let view = view();
+        let literal = "%C3%A9";
+        assert!(validate_request_tenant(literal).is_ok());
+        assert_eq!(encoded(&format!("data/{literal}/x")), "data/%25C3%25A9/x");
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/%25C3%25A9/x"), &view),
+            named(literal)
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/%C3%A9/x"), &view),
+            named("é")
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &format!("data/{literal}/x")), &view),
+            named("é")
+        );
+    }
+
+    /// REPORTED, not fixed (TD-METERDIR-1 step 12, part 1). Both guards admit
+    /// a tenant named `.`: `validate_request_tenant` refuses only an empty id,
+    /// a leading `_`, `..`, separators, NUL and whitespace, and
+    /// `DrPathBuilder::validate_id` the same. The builders then write
+    /// `data/./…` and `…/tenants/./…`. On the store the segment survives as
+    /// `%2E` and reads back as the tenant `.`; the engine names it here from
+    /// either form. On a filesystem path the raw segment is a traversal step:
+    /// `data/./ns/c` is `data/ns/c`, one level up.
+    #[test]
+    fn finding_a_tenant_named_dot_is_admitted_and_reads_back_as_itself() {
+        let view = view();
+        assert!(validate_request_tenant(".").is_ok());
+        assert!(DrPathBuilder::validate_id("tenant_id", ".").is_ok());
+        assert!(scoped_graph_id(".", "kg").is_ok());
+        assert_eq!(
+            DrPathBuilder::build_from_parts(".", "ns_1", "orders", pc())
+                .unwrap()
+                .root_prefix(),
+            "data/./ns_1/orders/"
+        );
+        assert_eq!(
+            StoragePath::tenant_root_path(STORE, "."),
+            format!("{STORE}/tenants/.")
+        );
+        assert_eq!(encoded("data/./ns_1/orders/x"), "data/%2E/ns_1/orders/x");
+        for key in ["data/%2E/x", "data/./x"] {
+            let got = attribute(BUCKET, &under(STORE, key), &view);
+            assert_eq!(got, named("."), "{key}");
+            assert!(!got.is_unresolved(), "{key}");
+        }
+    }
+}
