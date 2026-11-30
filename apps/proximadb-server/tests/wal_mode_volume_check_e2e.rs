@@ -408,8 +408,6 @@ async fn an_existing_directory_with_no_volume_mounted_is_refused_before_an_ident
 /// The mode reaches the server through its environment mirror as well as the
 /// file; that is how the Helm chart passes it. A mode declared only by
 /// `PROXIMADB_WAL_DURABILITY_MODE` is enforced like one written in the file.
-/// That holds only if the boot stamps the environment's value before the
-/// volume check reads the mode.
 #[tokio::test]
 async fn a_mode_declared_only_by_the_environment_is_refused_like_one_in_the_file()
 -> anyhow::Result<()> {

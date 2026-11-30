@@ -267,18 +267,6 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     if let Some(node_id) = serve.node_id {
         config.server.node_id = node_id;
     }
-    // TD-METERDIR-1 step 13: stamp the WAL durability resolution ONCE, before
-    // anything that records or checks WAL placement (the durable-locations
-    // record and the writer-epoch volume check below), so they read the same
-    // cached resolution the WAL writer's conversions read. `ProximaDB::new`
-    // repeats the call as a no-op; it is idempotent.
-    {
-        let data_dir = config.server.data_dir.clone();
-        config
-            .storage
-            .wal_config
-            .apply_durability_mode_resolution(&data_dir);
-    }
 
     // Initialize hardware capabilities detection early with configuration
     info!("🔧 Initializing hardware detection...");
