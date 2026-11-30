@@ -317,6 +317,59 @@ fn pgwire_startup_tenant_defaults_only_in_single_tenant_mode() {
     assert_eq!(tenant, "embedded");
 }
 
+/// TD-METERDIR-1 step 14: the legacy `USING …` statements create a collection
+/// scoped to a named session tenant and keep the bare name for the default
+/// tenant, with the same key each store's other surfaces compose.
+#[test]
+fn legacy_using_statements_scope_a_named_tenant_and_keep_the_default_tenants_bare_name() {
+    for session in ["", "   ", "default", " default "] {
+        assert_eq!(
+            PostgresProtocol::legacy_document_key(session, "docs").unwrap(),
+            "docs",
+            "document: session {session:?}"
+        );
+        assert_eq!(
+            PostgresProtocol::legacy_graph_key(session, "social").unwrap(),
+            "social",
+            "graph: session {session:?}"
+        );
+        assert_eq!(
+            PostgresProtocol::legacy_observability_key(session, "app_logs").unwrap(),
+            "app_logs",
+            "observability: session {session:?}"
+        );
+    }
+
+    assert_eq!(
+        PostgresProtocol::legacy_document_key("acme", "docs").unwrap(),
+        "acme/docs"
+    );
+    assert_eq!(
+        PostgresProtocol::legacy_graph_key("acme", "social").unwrap(),
+        "acme/social"
+    );
+    assert_eq!(
+        PostgresProtocol::legacy_observability_key("acme", "app_logs").unwrap(),
+        "acme/app_logs"
+    );
+}
+
+/// A name that would address another tenant's key is refused, never scoped.
+#[test]
+fn legacy_using_statements_refuse_a_name_with_a_separator() {
+    for key in [
+        PostgresProtocol::legacy_document_key("acme", "other/docs").unwrap_err(),
+        PostgresProtocol::legacy_graph_key("acme", "other/docs").unwrap_err(),
+        PostgresProtocol::legacy_observability_key("acme", "other/logs").unwrap_err(),
+    ] {
+        assert!(!key.is_empty());
+    }
+    // The tenant half is validated too: a reserved tenant never becomes a key.
+    assert!(PostgresProtocol::legacy_document_key("_operator", "docs").is_err());
+    assert!(PostgresProtocol::legacy_graph_key("_operator", "social").is_err());
+    assert!(PostgresProtocol::legacy_observability_key("_operator", "app_logs").is_err());
+}
+
 #[test]
 fn substitute_placeholders_handles_two_digit_indices() {
     // The old ordered str::replace turned "$10" into "<val1>0"; verify each

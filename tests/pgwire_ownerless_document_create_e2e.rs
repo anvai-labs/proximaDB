@@ -42,10 +42,7 @@ async fn connect_as(server: &TestPgServer, tenant: &str) -> tokio_postgres::Clie
 /// The names a request acting as `tenant` sees in the document collection
 /// listing. `None` sends no tenant header, so the request is the default
 /// tenant's.
-async fn listed_document_collections(
-    server: &TestPgServer,
-    tenant: Option<&str>,
-) -> Vec<String> {
+async fn listed_document_collections(server: &TestPgServer, tenant: Option<&str>) -> Vec<String> {
     let (client, base) = server.rest_client().expect("rest client");
     let mut request = client.get(format!("{base}/api/v2/document-collections"));
     if let Some(tenant) = tenant {
