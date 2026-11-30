@@ -1327,8 +1327,12 @@ auto-create; the Iceberg REST namespace, `createTable` and `registerTable`; the 
 the external collection registration.
 
 +
-*Operator (`system`).* The operator catalog API's `createTable` records the operator's
-authenticated identity as owner.
+*Operator (`system`).* The operator catalog API's `createTable` writes no owner and names the
+authenticated operator in the row's `created_by` property. Step 14 asks that system collections
+record the operator as owner. The system has no identifier for the operator account, and that
+stays step 10's decision. Until then a row with no owner is the operator's, by step 10, whereas
+`owner` is read as a tenant by the storage gauge and by the listing that step 12 builds, and an
+operator's identity is not a tenant. Any owner the request carried is dropped.
 
 +
 *In-process only (`single-tenant-only`).* The embedded binding and its C, JNI, Node and Python
@@ -1336,10 +1340,18 @@ facades.
 
 +
 On a multi-tenant server a request that learned no tenant is refused with one error,
-`TENANT_REQUIRED`, on every path but the embedded one. The request tenant has three states,
-defined once in `crates/foundation/proximadb-tenant`: named, the default tenant's, and
-unresolved. A default-tenant document collection keeps its bare name and records no owner, as
+`TENANT_REQUIRED`, on every path above except the embedded binding and the two observability
+namespaces listed further down, which take no tenant and are unchanged. The request tenant has
+three states, defined once in `crates/foundation/proximadb-tenant`: named, the default tenant's,
+and unresolved. A default-tenant document collection keeps its bare name and records no owner, as
 before.
+
++
+*A break.* Before this change a document collection created through the legacy `USING DOCUMENT`
+statement was filed under the bare name for every tenant, so only the default tenant could read
+it. A named tenant's creates and reads are now scoped to that tenant. The collections such a
+tenant created before are still under the bare name, and that tenant no longer finds them: they
+remain the default tenant's.
 
 +
 *Corrections to the earlier census.*

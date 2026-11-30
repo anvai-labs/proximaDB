@@ -353,12 +353,12 @@ pub async fn create_table(
         .as_ref()
         .ok_or_else(|| ApiError::InvalidArgument("Table schema is required".to_string()))
         .and_then(convert_table_schema_from_proto)?;
-    // TD-METERDIR-1 step 14: an operator-authenticated request creates the row,
-    // so the row records that operator's authenticated identity as its owner.
-    // `owner` is system-written: whatever the request carried is replaced.
-    schema
-        .properties
-        .insert("owner".to_string(), operator.clone());
+    // TD-METERDIR-1 step 14: an operator-authenticated request creates the row
+    // for the operator. The row names its creator and keeps no owner: a row
+    // with no owner is the operator's (step 10), and an operator's identity is
+    // not a tenant, which is what `owner` is read as. Whatever owner the
+    // request carried is dropped.
+    proximadb_tenant::record_operator_creator(&mut schema.properties, &operator);
     let identifier = TableIdentifier::new(req.namespace.clone(), req.name.clone());
 
     let created_schema = catalog
