@@ -281,7 +281,7 @@ qualified operation and table profile, including explicitly authorized writes wh
 | Stop the external catalog, make a stale local mirror reachable, and expire the pinned inputs. Verify the mirror cannot take over authority and an expired pin cannot silently rebind to the latest version.
 |===
 
-The public Iceberg REST writer remains disabled. At `0bea9f445`, `commit_table` could acknowledge
+Public Iceberg REST table commits remain disabled. At `0bea9f445`, `commit_table` could acknowledge
 `AddSnapshot` without applying it or checking requirements, and `stage-create` immediately registered
 the requested name. The corrected path refuses both operations with HTTP `400` before modifying a
 table or reserving a name. A direct REST create keeps its existing behavior. ProximaDB's internally
@@ -410,7 +410,7 @@ Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/
 | Garage v1.1.0 exposed the counterexample. Require first bytes and one winner on each approved profile. A successful reader, serial writer or HEAD probe cannot establish that property.
 | A client requests a partition or sort layout on a direct REST create, or registers an external table by metadata URI.
 | The layout must appear in authoritative committed metadata. An external registration must bind the table UUID, metadata and root to the enrolled authority. A synthesized catalog response cannot establish these contracts.
-| Source review found that direct create consumes the schema and properties but has no partition-spec or sort-order handling. Registration builds a local schema without verifying the supplied metadata. Keep custom create layouts and registration outside the interoperability profile. Add exact metadata read-back and wrong-UUID/root controls before qualification.
+| Source review found that direct create consumes the schema and properties but has no partition-spec or sort-order handling. Registration builds a local schema without verifying the supplied metadata. Two reads of synthetic metadata can return different clock-derived snapshot IDs without any publication. Use an engine-persisted head for exact-pin or mutation conformance tests. Keep custom create layouts and registration outside the interoperability profile until exact metadata read-back and wrong-UUID/root controls pass.
 |===
 
 [[binding]]

@@ -26,7 +26,35 @@ use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
 #[tokio::test]
 async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
+    use proximadb_catalog::{
+        CatalogPhysicalFormat, CatalogStorageLayout, ICEBERG_METADATA_VERSION_PROPERTY,
+    };
+    use proximadb_iceberg_engine::iceberg::{FormatVersion, IcebergField};
+
+    // Seed a durable head. Inline metadata for an unpublished native table
+    // derives its snapshot ID from the clock on each load.
     let dir = tempfile::tempdir().unwrap();
+    let root = format!("file://{}", dir.path().display());
+    let table_root = format!("{root}/warehouse/tenant/ns/events");
+    let engine = IcebergObjectStoreBridge::from_url(&root).unwrap();
+    engine
+        .publish_iceberg_snapshot(
+            &BridgeObjectPath::from("warehouse/tenant/ns/events/data"),
+            "warehouse/tenant/ns/events/metadata",
+            "c3e9232c-5320-475b-83e9-232c5320c75b",
+            &table_root,
+            &[IcebergField {
+                id: 1,
+                name: "value".into(),
+                type_name: "string".into(),
+                required: false,
+            }],
+            41,
+            1_700_000_000_041,
+            FormatVersion::V2,
+        )
+        .await
+        .unwrap();
     let manager = Arc::new(CatalogManager::new());
     let catalog = manager
         .create_native_catalog("native", dir.path().to_str().unwrap())
@@ -38,14 +66,20 @@ async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
         .await
         .unwrap();
     let table = TableIdentifier::new(namespace, "events".to_string());
+    let mut layout = CatalogStorageLayout::projection_publication(
+        "parquet-snapshot",
+        CatalogPhysicalFormat::Parquet,
+        format!("{table_root}/data"),
+    );
+    layout
+        .properties
+        .insert(ICEBERG_METADATA_VERSION_PROPERTY.into(), "0".into());
     catalog
         .create_table(
             &table,
-            CatalogTableSchema::new("events").with_column(CatalogColumn::new(
-                1,
-                "value",
-                ProximaType::String,
-            )),
+            CatalogTableSchema::new("events")
+                .with_column(CatalogColumn::new(1, "value", ProximaType::String))
+                .with_storage_layout(layout),
         )
         .await
         .unwrap();
@@ -60,18 +94,19 @@ async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
         .load_table("tenant", client_namespace.clone(), "events".into())
         .await
         .unwrap();
+    assert_eq!(previous.metadata.current_snapshot_id, Some(41));
 
     for (requirements, updates) in [
         (
             serde_json::json!([]),
             serde_json::json!([
-                {"action": "add-snapshot", "snapshot": {"snapshot-id": 42, "sequence-number": 1, "timestamp-ms": 1,
+                {"action": "add-snapshot", "snapshot": {"snapshot-id": 42, "sequence-number": 2, "timestamp-ms": 1_700_000_000_042_i64,
                     "manifest-list": "file:///fixture/snapshot.avro", "summary": {"operation": "append"}}},
                 {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 42, "type": "branch"}
             ]),
         ),
         (
-            serde_json::json!([{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 41}]),
+            serde_json::json!([{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 40}]),
             serde_json::json!([]),
         ),
         (
@@ -103,6 +138,14 @@ async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
         previous.metadata.current_snapshot_id
     );
     assert!(!after.metadata.properties.contains_key("control"));
+    assert!(
+        !catalog
+            .get_table(&table)
+            .await
+            .unwrap()
+            .properties
+            .contains_key("control")
+    );
 }
 
 #[tokio::test]
