@@ -17,10 +17,142 @@ use proximadb_catalog::object_store_bridge::{
 };
 use proximadb_catalog::{
     CatalogColumn, CatalogManager, CatalogTableSchema, TableIdentifier,
-    iceberg_rest_service::IcebergRestService,
+    iceberg_rest_service::{
+        IcebergCommitTableRequest, IcebergCreateTableRequest, IcebergRestService,
+    },
 };
 use proximadb_data_model::ProximaType;
 use proximadb_iceberg_engine::IcebergObjectStoreBridge;
+
+#[tokio::test]
+async fn rest_commit_refuses_instead_of_acknowledging_an_inert_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(CatalogManager::new());
+    let catalog = manager
+        .create_native_catalog("native", dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let namespace = vec!["tenant".to_string(), "ns".to_string()];
+    catalog
+        .create_namespace(&namespace, Default::default())
+        .await
+        .unwrap();
+    let table = TableIdentifier::new(namespace, "events".to_string());
+    catalog
+        .create_table(
+            &table,
+            CatalogTableSchema::new("events").with_column(CatalogColumn::new(
+                1,
+                "value",
+                ProximaType::String,
+            )),
+        )
+        .await
+        .unwrap();
+    let svc = IcebergRestService::new(
+        manager,
+        "wh",
+        "grpc://localhost:5680",
+        "http://localhost:5678/iceberg/v1",
+    );
+    let client_namespace = vec!["ns".to_string()];
+    let previous = svc
+        .load_table("tenant", client_namespace.clone(), "events".into())
+        .await
+        .unwrap();
+
+    for (requirements, updates) in [
+        (
+            serde_json::json!([]),
+            serde_json::json!([
+                {"action": "add-snapshot", "snapshot": {"snapshot-id": 42, "sequence-number": 1, "timestamp-ms": 1,
+                    "manifest-list": "file:///fixture/snapshot.avro", "summary": {"operation": "append"}}},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 42, "type": "branch"}
+            ]),
+        ),
+        (
+            serde_json::json!([{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 41}]),
+            serde_json::json!([]),
+        ),
+        (
+            serde_json::json!([]),
+            serde_json::json!([{"action": "set-properties", "updates": {"control": "set"}}]),
+        ),
+    ] {
+        let request: IcebergCommitTableRequest = serde_json::from_value(serde_json::json!({
+            "identifier": {"namespace": ["ns"], "name": "events"},
+            "requirements": requirements, "updates": updates
+        }))
+        .unwrap();
+        let result = svc
+            .commit_table("tenant", client_namespace.clone(), "events".into(), request)
+            .await;
+        assert!(
+            result.is_err(),
+            "unapplied Iceberg commit returned success: {result:?}"
+        );
+        assert!(result.unwrap_err().to_string().starts_with("Bad request:"));
+    }
+    let after = svc
+        .load_table("tenant", client_namespace, "events".into())
+        .await
+        .unwrap();
+    assert_eq!(after.metadata_location, previous.metadata_location);
+    assert_eq!(
+        after.metadata.current_snapshot_id,
+        previous.metadata.current_snapshot_id
+    );
+    assert!(!after.metadata.properties.contains_key("control"));
+}
+
+#[tokio::test]
+async fn rest_staged_create_refuses_without_leaking_a_visible_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(CatalogManager::new());
+    let catalog = manager
+        .create_native_catalog("native", dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let namespace = vec!["tenant".to_string(), "ns".to_string()];
+    catalog
+        .create_namespace(&namespace, Default::default())
+        .await
+        .unwrap();
+    let svc = IcebergRestService::new(
+        manager,
+        "wh",
+        "grpc://localhost:5680",
+        "http://localhost:5678/iceberg/v1",
+    );
+    let request: IcebergCreateTableRequest = serde_json::from_value(serde_json::json!({
+        "name": "events", "stage-create": true,
+        "schema": {"type": "struct", "schema-id": 0,
+                   "fields": [{"id": 1, "name": "value", "required": true, "type": "long"}]}
+    }))
+    .unwrap();
+    let client_namespace = vec!["ns".to_string()];
+    let result = svc
+        .create_table("tenant", client_namespace.clone(), request.clone())
+        .await;
+    assert!(
+        result.is_err(),
+        "staged create was not isolated: {result:?}"
+    );
+    assert!(result.unwrap_err().to_string().starts_with("Bad request:"));
+    let table = TableIdentifier::new(namespace, "events".to_string());
+    assert!(!catalog.table_exists(&table).await.unwrap());
+    svc.create_table(
+        "tenant",
+        client_namespace,
+        IcebergCreateTableRequest {
+            stage_create: false,
+            ..request
+        },
+    )
+    .await
+    .unwrap();
+    assert!(catalog.table_exists(&table).await.unwrap());
+}
 
 #[tokio::test]
 async fn ensure_table_metadata_materializes_history_from_manifest_log() {

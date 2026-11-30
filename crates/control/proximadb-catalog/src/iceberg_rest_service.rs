@@ -424,7 +424,8 @@ pub enum IcebergTableRequirement {
 /// Request to commit table changes (POST /v1/namespaces/{ns}/tables/{table})
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcebergCommitTableRequest {
-    pub identifier: IcebergTableIdentifier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<IcebergTableIdentifier>,
     #[serde(default)]
     pub requirements: Vec<IcebergTableRequirement>,
     pub updates: Vec<IcebergTableUpdate>,
@@ -801,6 +802,13 @@ impl IcebergRestService {
         namespace: Vec<String>,
         req: IcebergCreateTableRequest,
     ) -> Result<IcebergLoadTableResponse> {
+        // Staged create requires a later atomic commit to make the name visible.
+        // The native create below registers the table immediately.
+        if req.stage_create {
+            anyhow::bail!(
+                "Bad request: staged Iceberg table creation is unsupported. Create and publish through pgwire."
+            );
+        }
         let catalog = self.catalog_manager.default_catalog().await?;
 
         let identifier =
@@ -1097,7 +1105,7 @@ impl IcebergRestService {
         tenant: &str,
         namespace: Vec<String>,
         table: String,
-        req: IcebergCommitTableRequest,
+        _req: IcebergCommitTableRequest,
     ) -> Result<IcebergCommitTableResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let identifier =
@@ -1109,119 +1117,13 @@ impl IcebergRestService {
             return Err(Self::refuse_collection(&table));
         }
 
-        // Table properties are NOT writable through Iceberg commits, and a
-        // commit containing such a write is refused ATOMICALLY, BEFORE the
-        // update loop: this arm used to `let _ = updates` + success
-        // (Spark/Flink set table properties exactly this way — silently
-        // discarded). Round 19 tried collecting the refusal and bailing
-        // after the loop "so data updates apply first", but the loop's
-        // AddSnapshot arm is itself a debug-log no-op — nothing was applied,
-        // and once snapshot handling IS implemented that ordering would
-        // half-apply a commit and then 400 (client retries → duplicate
-        // append). Refuse the whole commit up front; it contains a write
-        // this surface cannot honour (#2419 review round 20).
-        //
-        // Refuse exactly the POLICY namespaces (`cache.` / `compaction.` /
-        // `probe.`) — the properties this server cannot honour through an
-        // Iceberg commit — and let every other key through.
-        //
-        // Round 22 got this wrong in a way round 23 caught: it stripped
-        // `is_reserved_table_property` keys and refused whatever remained,
-        // on the stated assumption that `write.*` was among them. It is NOT
-        // (`RESERVED_TABLE_PROPERTY_PREFIXES` is asset./collection./vector./
-        // stats. plus exact owner/tags), so `write.parquet.compression-codec`
-        // — which Spark adds unconditionally when rebuilding create
-        // properties — survived the strip and 400'd the commit, discarding
-        // the AddSchema/AddSnapshot updates bundled with it. That is the
-        // staged-create/CTAS regression round 22 set out to fix, reintroduced
-        // by the same patch.
-        //
-        // Scoping to the policy namespaces is also the honest rule: the
-        // Iceberg engine owns `write.*`, `format-version` and `commit.*`, and
-        // this door has no business judging them.
-        for update in &req.updates {
-            // BOTH directions. An unset that silently succeeded while the
-            // property stayed set is the same accepted-but-inert class this
-            // PR exists to close (#2419 review round 23, finding 2).
-            let (keys, verb): (Vec<&String>, &str) = match update {
-                IcebergTableUpdate::SetProperties { updates } => (updates.keys().collect(), "set"),
-                IcebergTableUpdate::RemoveProperties { removals } => {
-                    (removals.iter().collect(), "unset")
-                }
-                _ => continue,
-            };
-            // Sorted, and ALL of them: `HashMap` iteration order is seeded
-            // per process, so naming one arbitrary key made the 400 differ
-            // between attempts on the same request (round 23, finding 5).
-            let mut refused: Vec<&str> = keys
-                .into_iter()
-                .filter(|key| proximadb_storage_common::is_policy_property(key))
-                .map(String::as_str)
-                .collect();
-            if !refused.is_empty() {
-                refused.sort_unstable();
-                refused.dedup();
-                // The advice must lead somewhere that accepts the key: the
-                // pgwire SET door validates cache.*/compaction.* but refuses
-                // probe.* (the knob is server-level until the collection
-                // carrier lands), so a probe.* refusal would dead-end there
-                // (#2419 review round 24).
-                let probe_refused = refused
-                    .iter()
-                    .any(|key| key.trim().to_ascii_lowercase().starts_with("probe."));
-                let where_to = if probe_refused {
-                    "set it on the server ([storage.sst_config.coarse_probe] or PROXIMADB_PAX_READ_PROBE_*)"
-                } else {
-                    "use ALTER TABLE ... SET (...) over pgwire"
-                };
-                anyhow::bail!(
-                    "Bad request: policy table propert{} [{}] cannot be {verb} through an Iceberg commit; {}",
-                    if refused.len() == 1 { "y" } else { "ies" },
-                    refused.join(", "),
-                    where_to
-                );
-            }
-        }
-        // Apply updates: handle SetProperties and AddSchema
-        for update in &req.updates {
-            match update {
-                // No POLICY key can reach here (refused before the loop).
-                // Reserved system-written keys are dropped exactly as
-                // `create_table` drops them; Iceberg engine-owned keys
-                // (`write.*`, `format-version`, `commit.*`) are the engine's
-                // own and pass through.
-                IcebergTableUpdate::SetProperties { updates: _ } => {}
-                IcebergTableUpdate::AddSnapshot { snapshot } => {
-                    debug!(
-                        "Commit: AddSnapshot {} on {}.{}",
-                        snapshot.snapshot_id,
-                        namespace.join("."),
-                        table
-                    );
-                }
-                _ => {
-                    debug!(
-                        "Commit: unhandled update action on {}.{}",
-                        namespace.join("."),
-                        table
-                    );
-                }
-            }
-        }
-
-        let metadata = self.catalog_schema_to_iceberg_metadata(&identifier, &schema);
-
-        let metadata_location = format!(
-            "{}/namespaces/{}/tables/{}/metadata/v2.metadata.json",
-            self.server_base_url,
-            identifier.namespace.join("\x1f"),
-            table
-        );
-
-        Ok(IcebergCommitTableResponse {
-            metadata_location,
-            metadata,
-        })
+        // A success response is an Iceberg commit receipt. This route lacks
+        // requirement checks and an atomic metadata/head update. Keep the
+        // entire operation disabled until it can guarantee both, including
+        // requests that contain only requirements or mix update types.
+        anyhow::bail!(
+            "Bad request: Iceberg REST table commits are unsupported. Publish through pgwire."
+        )
     }
 
     pub async fn register_table(

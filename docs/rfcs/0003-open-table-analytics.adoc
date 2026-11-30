@@ -281,12 +281,15 @@ qualified operation and table profile, including explicitly authorized writes wh
 | Stop the external catalog, make a stale local mirror reachable, and expire the pinned inputs. Verify the mirror cannot take over authority and an expired pin cannot silently rebind to the latest version.
 |===
 
-Write blocker confirmed on `0bea9f445`. The Iceberg REST `commit_table` path can return success after
-logging `AddSnapshot` without applying it and does not evaluate the request requirements.
+The public Iceberg REST writer remains disabled. At `0bea9f445`, `commit_table` could acknowledge
+`AddSnapshot` without applying it or checking requirements, and `stage-create` immediately registered
+the requested name. The corrected path refuses both operations with HTTP `400` before modifying a
+table or reserving a name. A direct REST create keeps its existing behavior. ProximaDB's internally
+owned pgwire publication continues through its own write authority.
 The scoped managed `load_table` path now fails closed for an unavailable acknowledged URI-backed head.
 Other layouts require their own read qualification where `load_table` can synthesize metadata.
-A qualified writer must apply and check the requested transaction semantics or decline the operation.
-link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service]
+link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service] ·
+link:https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml[Iceberg REST contract]
 
 First reuse the same profile fixtures, typed errors, capability receipts and object-request
 accounting in both products. Preserve each product's internal catalog interfaces and WAL format.
@@ -383,10 +386,32 @@ Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/
 
 === Decision experiments
 
-* *Visibility under publication lag.* Start with published `P=[10]`, commit a staged row `[20]`, take a PostgreSQL snapshot, then commit another `[20]` and publish `C=[10,20,20]`. Two FDW queries explicitly pinned to `P` and `C` return one and three rows. A compatible managed read of the held snapshot returns two using `P` and the first staged segment. The equality of the two `20` values cannot determine overlay membership. Identify segments by sealed IDs. The Anvai Lake SQL drill compares these same pins through the fork FDW, the held managed cut and Trino. Repeat the combined test with stock PostgreSQL as a separate process before qualifying that deployment as a pair. Supply an external append with unknown membership and expire `P`. If no surviving compatible pin and payload can prove the held visibility, require a failure before first output.
+* *Visibility under publication lag.* Start with published `P=[10]`, commit a staged row `[20]`, take a PostgreSQL snapshot, then commit another `[20]` and publish `C=[10,20,20]`. Two FDW queries explicitly pinned to `P` and `C` return one and three rows. A compatible managed read of the held snapshot returns two using `P` and the first staged segment. The equality of the two `20` values cannot determine overlay membership. Identify segments by sealed IDs. The local Anvai Lake smoke compared the same pins through the stock FDW in a separate PostgreSQL process, the fork FDW, the held managed cut and Trino. Supply an external append with unknown membership and expire `P`. If no surviving compatible pin and payload can prove the held visibility, require a failure before first output.
 * *Head authority under an ambiguous response.* Let two writers target one immutable object name, then drop a commit response after the catalog applies it. Require original winner bytes, one accepted head transition and recoverable proof for the original attempt. An independently verified read profile can pass all pin tests while this writer experiment fails. Garage v1.1.0 provides that counterexample. An xCatalog REST response alone is insufficient evidence of head adoption. Keep managed writer enablement gated on both controls.
 * *Selective local join versus broad analytical join.* Hold authorization, pins and typed row results constant. Sweep distinct lookup keys, predicate selectivity, key skew, projected width and concurrent clients. Compare actual SQL plans, including repeated foreign scans, one projected/batched scan, and a pushed or partitioned engine join where supported. Repeated probe costs can grow with the number of external executions. A broad scan can amortize those costs and shift the bottleneck to bytes, shuffle, spill or CPU. Independently sweep catalog/storage warmth and the size of the local staged overlay. Record when local visibility requires the managed cut and when an externally pinned read suffices.
 * *Canonical retrieval versus a published exact reference.* Select one eligible row universe and waterline, then compare exact top-k with the native candidate path over corpus size, vector width, filter selectivity, skew and update rate. Count any missing eligible records as an eligibility or freshness defect before interpreting ANN recall. Run cold and warm L1/L2 separately. Publish object API calls by operation, separate from catalog requests, plus p50/p95 latency, transferred bytes, CPU and peak RSS. Prefer the lowest object-request cost among runs meeting accuracy and latency requirements. Derive a crossover from those measurements for that profile.
+
+=== Design audit and acceptance gates
+
+[cols="2,3,3",options="header"]
+|===
+| Counterexample | Guarantee and owner | Regression or release gate
+| A catalog receives a valid add-snapshot/ref update or a stale requirement-only request. A client accepts its response as durable.
+| A success receipt means the whole commit and its requirements took effect under the catalog's atomic metadata update. The public mutation endpoint refuses until it can provide that guarantee. A staged create likewise requires isolation until the commit reserves and installs the name.
+| The service tests reproduced a successful inert commit and a prematurely visible staged name. Require a clear refusal, the same head and properties, and no staged name. Verify ordinary create and native publication still function. Future writer acceptance also needs a real adoption, a failed requirement, mixed updates and a lost response.
+| A retained pin is still listed after a field rename or type change. The engine binds the old snapshot and plans using current fields.
+| Keep data version, schema and SQL mapping together. An exact pin proves snapshot membership. A scoped reader using current-schema projection must independently admit the selected snapshot's schema. The Anvai Lake metadata gate now makes that check before manifest I/O.
+| Keep the pin and files while changing the current schema. Try an older, missing or matching snapshot schema ID. Matching metadata IDs cannot certify the schemas of data files still referenced by a newer snapshot. Require `0A000` after the metadata GET for an observed multi-schema table. Positive controls retain a stable-schema legacy pin and typed rows. Field-ID-based historical projection remains a separate capability. link:https://iceberg.apache.org/spec/#snapshots[Iceberg snapshot fields]
+| A portal suspends before GC or revocation. Its version still appears in a cached plan.
+| A pinned version is an identity. Protect it for a promised lifetime only with a retention guarantee or a lease the publication owner enforces. Check grants at the documented admission boundary. A resume cannot rebind to fresh data to hide expiry.
+| Exercise retained resume, revoke before first fetch, then expire an object after producing rows. Check refusal stage and zero unauthorized reads. Applications that require a complete answer must treat interrupted streaming output as partial. Global portal leases remain a separate design gate.
+| A backend speaks S3, serves correct reads and accepts two create-only writers for one object key.
+| Storage immutability belongs to the backend's tested write primitive. Scope the writer approval to the exact backend, SDK operation and catalog authority. Retain an unresolved outcome against the original endpoint when the send was ambiguous.
+| Garage v1.1.0 exposed the counterexample. Require first bytes and one winner on each approved profile. A successful reader, serial writer or HEAD probe cannot establish that property.
+| A client requests a partition or sort layout on a direct REST create, or registers an external table by metadata URI.
+| The layout must appear in authoritative committed metadata. An external registration must bind the table UUID, metadata and root to the enrolled authority. A synthesized catalog response cannot establish these contracts.
+| Source review found that direct create consumes the schema and properties but has no partition-spec or sort-order handling. Registration builds a local schema without verifying the supplied metadata. Keep custom create layouts and registration outside the interoperability profile. Add exact metadata read-back and wrong-UUID/root controls before qualification.
+|===
 
 [[binding]]
 == What crosses the planner and worker boundary
