@@ -84,14 +84,20 @@ Emits nothing when the values are consistent.
 {{- define "proximadb.validateValues" -}}
 {{- $store := .Values.proximadb.storage.objectStoreUrl -}}
 {{- $mode := .Values.proximadb.storage.durabilityMode -}}
+{{- if and $store (not (regexMatch "(?i)^[a-z][a-z0-9+.-]*://" $store)) -}}
+{{- fail `proximadb.storage.objectStoreUrl must be an object-store URL with a scheme, such as "s3://bucket/proximadb/prod" or "az://container/prefix". Without a scheme it is a local directory: the catalog and the data would be written under the container's working directory and lost with the pod.` -}}
+{{- end -}}
+{{- if and $store (has (lower (splitList "://" $store | first)) (list "file")) -}}
+{{- fail `proximadb.storage.objectStoreUrl must not use the file scheme: the value names the object store that holds the catalog and the data. For a deployment on local storage, leave it empty.` -}}
+{{- end -}}
 {{- if and $mode (not (has $mode (list "local_volume" "object_store_serverless"))) -}}
 {{- fail (printf `proximadb.storage.durabilityMode is %q, which the server does not recognise: it must be "local_volume" or "object_store_serverless". The server ignores an unknown value and infers the mode.` $mode) -}}
 {{- end -}}
 {{- if and $store (not $mode) -}}
-{{- fail `proximadb.storage.objectStoreUrl is set but proximadb.storage.durabilityMode is not. Set it: "local_volume" for compute that can mount a volume (EC2, EKS, ECS on EC2; the WAL on the data volume), or "object_store_serverless" for compute that cannot (the WAL on the object store). Left empty, the server infers the mode from the storage scheme and only warns when the WAL has no volume.` -}}
+{{- fail `proximadb.storage.objectStoreUrl is set but proximadb.storage.durabilityMode is not. Set it: "local_volume" for compute that can mount a volume (EC2, EKS, ECS on EC2; the vector WAL on the data volume), or "object_store_serverless" for compute that cannot (the vector WAL on the object store). Left empty, the server infers the mode from the storage scheme and only warns when the vector WAL has no volume.` -}}
 {{- end -}}
 {{- if and $store (eq $mode "local_volume") (not .Values.persistence.enabled) -}}
-{{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set, but persistence.enabled is false: the WAL would be written to an emptyDir and lost when the pod is replaced. Set persistence.enabled=true (the data volume is the WAL volume), or use durabilityMode "object_store_serverless".` -}}
+{{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set, but persistence.enabled is false: the vector WAL would be written to an emptyDir and lost when the pod is replaced. Set persistence.enabled=true. The other mode needs the data volume too: under "object_store_serverless" it holds the relational WAL.` -}}
 {{- end -}}
 {{- if and $store (eq $mode "local_volume") (or (empty .Values.proximadb.durableVolume.deploymentId) (empty .Values.proximadb.durableVolume.controlUrl)) -}}
 {{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set: set proximadb.durableVolume.deploymentId and proximadb.durableVolume.controlUrl (the writer-epoch authority, an object-store URL off the volume). The server refuses to start without them.` -}}
