@@ -47,8 +47,10 @@ enable_bloom_filters = true
 write_buffer_directory = "${PROXIMADB_OBJECT_STORE_URL}/wal"
 enable_wal = true
 sync_mode = "PerBatch"
-# Declared, not inferred: an acknowledged write is durable and LISTable on
-# the object store (ADR-063 D3, ADR-098 D3).
+# Declared, not inferred: an acknowledged vector write is durable and LISTable
+# on the object store (ADR-063 D3, ADR-098 D3). The relational WAL is not: it is
+# written under data_dir, so for SQL and document tables data_dir must be on
+# durable storage. The server says so at boot.
 durability_mode = "object_store_serverless"
 
 [storage.sst_config]

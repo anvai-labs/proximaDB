@@ -290,6 +290,9 @@ jobs:
               - 'build.rs'
               - 'tests/**'
               - 'benches/**'
+              # TD-METERDIR-1 step 13: the server's end-to-end tests load these
+              # two presets as shipped, so a change to either must reach them.
+              - 'config/cloud-object-store*.toml'
               # Toolchain pin + cargo config (rustflags) change lint/test outcomes
               # workspace-wide, so a bump must re-run the Rust suite.
               - 'rust-toolchain*'

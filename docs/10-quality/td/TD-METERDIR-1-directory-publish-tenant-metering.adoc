@@ -1219,14 +1219,17 @@ The presets declare the mode. `config/cloud-object-store-volume.toml` declares
 `local_volume` for EC2, EKS and ECS on EC2: the catalog and collection data on
 the object store, every local durable root under the volume's mount point, the
 WAL root defaulting to `data_dir/wal`. `config/cloud-object-store.toml` declares
-`object_store_serverless` for a launch type that cannot mount a volume. The
+`object_store_serverless` for a launch type that cannot mount a volume. Its
+`data_dir` must still be on durable storage for SQL and document tables; see
+below. The
 Helm chart takes `storage.durabilityMode` and passes it as
 `PROXIMADB_WAL_DURABILITY_MODE`; with `storage.objectStoreUrl` set and the mode
 `local_volume` it passes the data volume as `PROXIMADB_OLTP_DURABLE_VOLUME` and
 refuses to render when persistence is disabled, because the WAL would get an
 `emptyDir`. With `storage.objectStoreUrl` set the chart refuses to render
 unless `storage.durabilityMode` is one of the two modes: the server ignores an
-unknown value and infers the mode.
+unknown value and infers the mode. It also refuses `object_store_serverless`
+with persistence disabled, for the reason given below.
 
 *Declaring the mode in `config/cloud-object-store.toml` is a break.* A
 deployment that uses that file together with `PROXIMADB_WAL_LOCAL_DIR` or
@@ -1246,11 +1249,24 @@ the volume; when the volume's root is not on a filesystem of its own. The
 override `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` lifts the first and the last of
 those and turns them into one warning; it does not lift the second. A declared
 `object_store_serverless` with an explicit local WAL root is refused as a
-conflict. An inferred mode is never refused by this check: it boots with one
-warning when no durable volume is configured or the volume's root is not on a
-filesystem of its own, and with none when the volume passes. The every-root
-check that follows it is unchanged and applies whatever the mode's source.
-Local-only storage boots with nothing new.
+conflict. An inferred `local_volume` mode is never refused by this check: it
+boots with one warning when no durable volume is configured or the volume's
+root is not on a filesystem of its own, and with none when the volume passes.
+An inferred `object_store_serverless` mode is not this check's concern. The
+every-root check that follows it is unchanged and applies whatever the mode's
+source. Local-only storage boots with nothing new.
+
+*The serverless mode does not cover the relational WAL.* `object_store_serverless`
+moves the vector WAL to the object store. The relational WAL,
+`{data_dir}/pgwire/canonical-records.wal`, which holds the acknowledged writes
+of SQL and document tables, stays under `data_dir` on local storage in every
+mode. A declared `object_store_serverless` mode with object-store data boots
+with one warning that says so, because the server cannot see whether that
+storage is durable. The chart refuses that mode with persistence disabled,
+where the data volume is an `emptyDir`. Measured in the review of 2026-11-30,
+with a `file://` stand-in for the store: after that volume was replaced,
+`SELECT count(*)` on a table of three rows returned 0. Moving the relational
+WAL to the object store is not part of this step.
 
 *The volume test detects a filesystem boundary. It does not prove durability.*
 It compares the device id `stat(2)` reports for the volume root with the one it
