@@ -36,11 +36,15 @@
 //! turns the first and the last of those into one boot warning; it never
 //! lifts the every-root-on-the-volume refusal. A declared
 //! `object_store_serverless` with an explicit local WAL root is a conflict and
-//! is refused. An INFERRED mode is never refused by this preflight: with no
-//! volume, or one not on a filesystem of its own, it boots with one warning,
-//! and with a volume that passes it boots with none (ADR-098 D3: no boot
-//! break). The every-root check that follows is unchanged and applies whatever
-//! the mode's source. All-local storage is left alone.
+//! is refused. A declared `object_store_serverless` on a deployment with
+//! object-store data boots with one warning: the mode moves the vector WAL to
+//! the object store and leaves the relational WAL under `data_dir`, on local
+//! storage. An INFERRED `local_volume` is never refused by this preflight:
+//! with no volume, or one not on a filesystem of its own, it boots with one
+//! warning, and with a volume that passes it boots with none (ADR-098 D3: no
+//! boot break). An inferred `object_store_serverless` is not this check's
+//! concern. The every-root check that follows is unchanged and applies
+//! whatever the mode's source. All-local storage is left alone.
 //!
 //! The volume probe compares the device id `stat(2)` reports for the volume
 //! root with the one it reports for the root's parent. That detects a
@@ -303,9 +307,22 @@ fn examine_deployment(
             object_store_data,
             override_set,
             volume,
+            relational_wal: relational_wal_path(config),
         },
         ready,
     ))
+}
+
+/// Where the relational WAL is written: `<data_dir>/pgwire/canonical-records.wal`,
+/// the path the shared services open (`SharedServices::new`). It is on local
+/// storage whatever the WAL mode says: `object_store_serverless` moves only the
+/// vector WAL to the object store.
+fn relational_wal_path(config: &Config) -> PathBuf {
+    config
+        .server
+        .data_dir
+        .join("pgwire")
+        .join("canonical-records.wal")
 }
 
 /// Does the WAL root the writer will use resolve under the volume root?
@@ -317,8 +334,9 @@ fn holds_wal_root(placement: &WalPlacement, volume_root: &Path) -> Option<bool> 
 }
 
 /// `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` (registry rule 3): `1`, `true`, `on`
-/// or `yes`, in any case, disables the check. Anything else is logged and left
-/// as "not disabled", so a typo cannot silence a refusal.
+/// or `yes`, in any case, disables the check. `0`, `false`, `off`, `no` and an
+/// empty value leave it on, without a log line. Anything else is logged and
+/// left as "not disabled", so a typo cannot silence a refusal.
 fn mount_check_disabled(raw: Option<String>) -> bool {
     let Some(raw) = raw else {
         return false;
@@ -347,6 +365,9 @@ pub(crate) struct WalBootFacts {
     pub(crate) volume: Option<VolumeFacts>,
     /// `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` is set.
     pub(crate) override_set: bool,
+    /// The relational WAL's file, under `data_dir`. It stays on local storage
+    /// in every mode.
+    pub(crate) relational_wal: PathBuf,
 }
 
 /// The configured durable volume as found at boot.
@@ -390,14 +411,18 @@ const VOLUME_FIX: &str = "for a launch type that can mount a volume, configure o
 /// 1. A declared `object_store_serverless` with an explicit local WAL root, on
 ///    a deployment with object-store data, contradicts itself: refused, and
 ///    the override does not apply.
-/// 2. The volume guard applies only to a DECLARED `local_volume` mode with
+/// 2. A declared `object_store_serverless` with object-store data and no such
+///    root boots with one warning. The mode puts the vector WAL on the object
+///    store. The relational WAL stays under `data_dir`, on local storage, and
+///    the server cannot see whether that storage is durable.
+/// 3. The volume guard applies only to a DECLARED `local_volume` mode with
 ///    object-store data. All-local storage is never refused or warned: there
 ///    the WAL and the data share one disk.
-/// 3. Under the guard: no volume configured, or a volume not on a filesystem
+/// 4. Under the guard: no volume configured, or a volume not on a filesystem
 ///    of its own (or one the probe could not examine) — refused unless the
 ///    override is set, then one warning. A WAL root outside the configured
 ///    volume is refused outright; the override never lifts that.
-/// 4. The same shapes with an INFERRED `local_volume` mode are never refused
+/// 5. The same shapes with an INFERRED `local_volume` mode are never refused
 ///    here: with no volume, or one not on a filesystem of its own, one
 ///    warning carries the migration (ADR-098 D3, TD-SPINE-5); with a volume
 ///    that passes there is nothing to report. A WAL root off the volume is
@@ -425,6 +450,20 @@ pub(crate) fn decide_wal_boot(facts: &WalBootFacts) -> WalBootVerdict {
              and control_url. config/cloud-object-store-volume.toml is that configuration, \
              written out",
             root.display()
+        ));
+    }
+
+    if placement.declared
+        && placement.mode == DurabilityMode::ObjectStoreServerless
+        && facts.object_store_data
+    {
+        return WalBootVerdict::Warn(format!(
+            "durability_mode is declared object_store_serverless, which puts the vector WAL on the \
+             object store. The relational WAL is not on it: it is written to {} under data_dir, on \
+             local storage. Acknowledged writes to SQL and document tables are lost when the \
+             compute is replaced unless data_dir is on durable storage. The Helm chart refuses \
+             this mode without a persistent volume for that reason",
+            facts.relational_wal.display()
         ));
     }
 
@@ -1066,6 +1105,7 @@ mod tests {
             object_store_data,
             volume,
             override_set,
+            relational_wal: PathBuf::from("/srv/data/pgwire/canonical-records.wal"),
         }
     }
 
@@ -1377,25 +1417,48 @@ mod tests {
             )),
             WalBootVerdict::Clear
         );
-        assert_eq!(
-            decide_wal_boot(&facts(
+        // A declared serverless mode on a deployment with object-store data
+        // is no conflict without a local root, but it is not silent: the
+        // relational WAL stays under data_dir.
+        for explicit_root in [None, Some("s3://bucket/wal")] {
+            let warned = warning(&facts(
                 placement(
                     DurabilityMode::ObjectStoreServerless,
                     true,
-                    Some("s3://bucket/wal"),
-                    Some("s3://bucket/wal"),
+                    explicit_root,
+                    explicit_root,
                 ),
+                true,
+                None,
+                false,
+            ));
+            for expected in [
+                "declared object_store_serverless",
+                "relational WAL",
+                "/srv/data/pgwire/canonical-records.wal",
+                "SQL and document tables",
+            ] {
+                assert!(
+                    warned.contains(expected),
+                    "{explicit_root:?}: {expected:?} missing from: {warned}"
+                );
+            }
+        }
+        // Not this check's concern: the mode was only inferred, or the data is
+        // local.
+        assert_eq!(
+            decide_wal_boot(&facts(
+                placement(DurabilityMode::ObjectStoreServerless, false, None, None),
                 true,
                 None,
                 false,
             )),
             WalBootVerdict::Clear
         );
-        // A serverless preset with object-store data boots.
         assert_eq!(
             decide_wal_boot(&facts(
                 placement(DurabilityMode::ObjectStoreServerless, true, None, None),
-                true,
+                false,
                 None,
                 false,
             )),

@@ -597,16 +597,24 @@ async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Resu
         !layout.vol.join("_control").exists(),
         "the control log must not be created on a volume whose root fails the check"
     );
+    // Line by line, so that a commented-out section does not pass.
     let shipped = std::fs::read_to_string(&path)?;
-    for expected in [
-        "[oltp.durable_volume]",
-        "root = \"${PROXIMADB_OLTP_DURABLE_VOLUME}\"",
-    ] {
-        assert!(
-            shipped.contains(expected),
-            "{expected:?} is missing from the volume preset"
-        );
-    }
+    let active: Vec<&str> = shipped
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect();
+    assert!(
+        active
+            .iter()
+            .any(|line| line.trim() == "[oltp.durable_volume]"),
+        "the volume preset's [oltp.durable_volume] section is missing or commented out"
+    );
+    assert!(
+        active.iter().any(|line| line
+            .trim_start()
+            .starts_with("root = \"${PROXIMADB_OLTP_DURABLE_VOLUME}\"")),
+        "the volume preset's volume root line is missing or commented out"
+    );
     Ok(())
 }
 
@@ -707,6 +715,41 @@ async fn a_legacy_inferred_configuration_boots_with_the_migration_warning() -> a
         !printed.contains("refusing to start"),
         "an inferred mode is never refused:\n{printed}"
     );
+    drop(server);
+    Ok(())
+}
+
+/// A declared serverless mode on a deployment with object-store data boots,
+/// with one warning: the mode puts the vector WAL on the object store and
+/// leaves the relational WAL under `data_dir`, on local storage.
+#[tokio::test]
+async fn a_declared_serverless_mode_boots_with_the_relational_wal_warning() -> anyhow::Result<()> {
+    let layout = Layout::new()?;
+    let work = Work(tempfile::tempdir()?);
+    let data_dir = layout._tmp.path().join("standalone");
+    let case = Case {
+        durability_mode: Some("object_store_serverless"),
+        object_store_data: true,
+        ..Case::local_only(&data_dir)
+    };
+    let mut server = Server::spawn(&case, work.cwd())?;
+    server.wait_ready().await?;
+    let printed = server.printed();
+    let relational_wal = data_dir.join("pgwire").join("canonical-records.wal");
+    assert_names(
+        &printed,
+        &[
+            "declared object_store_serverless",
+            "relational WAL",
+            &relational_wal.display().to_string(),
+            "SQL and document tables",
+        ],
+    );
+    assert!(
+        !printed.contains("refusing to start"),
+        "a serverless mode with no local WAL root is not a conflict:\n{printed}"
+    );
+    assert!(!printed.contains("inferred as local_volume"), "{printed}");
     drop(server);
     Ok(())
 }
