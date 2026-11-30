@@ -1,11 +1,13 @@
 {{- if .Values.proximadb.storage.objectStoreUrl }}
 {{/*
 Object-storage deployment (TD-METERDIR-1 step 13): the server configuration
-the chart renders when storage.objectStoreUrl is set — the layout of
-config/cloud-object-store-volume.toml. The collection catalog and collection
-data live on the object store; every local durable root lives on the data
-volume, which is the WAL volume under durabilityMode "local_volume" (the WAL
-root defaults to data_dir/wal). The WAL mode itself is passed to the server as
+the chart renders when storage.objectStoreUrl is set. The collection catalog
+and collection data live on the object store. The write buffer follows the
+preset for the chosen mode: on the data volume under "local_volume"
+(config/cloud-object-store-volume.toml), where it is the WAL volume and the
+WAL root defaults to data_dir/wal; on the object store under
+"object_store_serverless" (config/cloud-object-store.toml), where the data
+volume may be an emptyDir. The WAL mode itself is passed to the server as
 PROXIMADB_WAL_DURABILITY_MODE (deployment.yaml). Unset, this template renders
 nothing and the image's own configuration file is used, as before.
 */}}
@@ -39,11 +41,19 @@ data:
     enable_mmap = false
 
     [storage.wal_config]
-    # On the data volume, with data_dir. The WAL root itself is data_dir/wal
-    # under a "local_volume" mode; under "object_store_serverless" the WAL
-    # goes to the object store per collection.
-    global_manifest_url = "file://{{ include "proximadb.dataDir" . }}/manifest"
+    {{- if eq .Values.proximadb.storage.durabilityMode "object_store_serverless" }}
+    # The layout of config/cloud-object-store.toml: the write buffer is on the
+    # object store, and so is the global WAL manifest, which defaults to the
+    # first storage location. Nothing the WAL needs is on the data volume.
+    write_buffer_directory = "{{ .Values.proximadb.storage.objectStoreUrl }}/wal"
+    {{- else }}
+    # The write buffer is on the data volume, with data_dir, as in
+    # config/cloud-object-store-volume.toml. The WAL root itself is
+    # data_dir/wal. The global WAL manifest is kept on the volume as well;
+    # that preset leaves it to the server's default.
     write_buffer_directory = "file://{{ include "proximadb.dataDir" . }}/write_buffer"
+    global_manifest_url = "file://{{ include "proximadb.dataDir" . }}/manifest"
+    {{- end }}
     enable_wal = {{ .Values.proximadb.storage.wal.enabled }}
     # `int64`: Helm reads every YAML number as a float, and a float does not
     # load where the server expects an integer.
