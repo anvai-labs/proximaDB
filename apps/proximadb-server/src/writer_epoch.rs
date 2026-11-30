@@ -36,8 +36,11 @@
 //! turns the first and the last of those into one boot warning; it never
 //! lifts the every-root-on-the-volume refusal. A declared
 //! `object_store_serverless` with an explicit local WAL root is a conflict and
-//! is refused. The same shapes with an INFERRED mode boot with one warning
-//! (ADR-098 D3: no boot break), and all-local storage is left alone.
+//! is refused. An INFERRED mode is never refused by this preflight: with no
+//! volume, or one not on a filesystem of its own, it boots with one warning,
+//! and with a volume that passes it boots with none (ADR-098 D3: no boot
+//! break). The every-root check that follows is unchanged and applies whatever
+//! the mode's source. All-local storage is left alone.
 //!
 //! The volume probe compares the device id `stat(2)` reports for the volume
 //! root with the one it reports for the root's parent. That detects a
@@ -232,10 +235,11 @@ fn device_of(_path: &Path) -> io::Result<u64> {
 }
 
 /// Is `root` on a filesystem of its own — a different device id than its
-/// parent directory? That is what a mounted volume looks like. A directory
-/// created on the container's writable layer, or left behind on the host's
-/// root disk when the volume was never mounted, shares its parent's device.
-/// The filesystem root has no parent and is never a mounted volume.
+/// parent directory? That is what a mounted volume looks like. In a container
+/// that is any mount, durable or not. What fails the test is a root at which
+/// nothing is mounted: a directory on the container's own writable layer, or,
+/// outside a container, any directory on the machine's own disk. The
+/// filesystem root has no parent and is never a mounted volume.
 fn on_own_filesystem(
     root: &Path,
     device_of: impl Fn(&Path) -> io::Result<u64>,
@@ -373,12 +377,13 @@ pub(crate) enum WalBootVerdict {
 }
 
 /// How to satisfy a declared `local_volume` mode: the migration every
-/// refusal and warning under the guard points at.
+/// refusal and warning under the guard points at. `config/cloud-object-store-volume.toml`
+/// is this layout, written out.
 const VOLUME_FIX: &str = "for a launch type that can mount a volume, configure one — \
      [oltp.durable_volume] root (PROXIMADB_OLTP_DURABLE_VOLUME) at the mount point itself with \
-     data_dir beneath it, plus deployment_id and control_url — and keep the WAL root beneath \
-     that root; for a launch type that cannot mount one, declare durability_mode = \
-     \"object_store_serverless\"";
+     data_dir beneath it, plus deployment_id and control_url, as \
+     config/cloud-object-store-volume.toml does — and keep the WAL root beneath that root; for \
+     a launch type that cannot mount one, declare durability_mode = \"object_store_serverless\"";
 
 /// Decide one boot from the facts. Pure.
 ///
@@ -392,8 +397,11 @@ const VOLUME_FIX: &str = "for a launch type that can mount a volume, configure o
 ///    of its own (or one the probe could not examine) — refused unless the
 ///    override is set, then one warning. A WAL root outside the configured
 ///    volume is refused outright; the override never lifts that.
-/// 4. The same shapes with an INFERRED `local_volume` mode boot with one
-///    warning carrying the migration (ADR-098 D3, TD-SPINE-5).
+/// 4. The same shapes with an INFERRED `local_volume` mode are never refused
+///    here: with no volume, or one not on a filesystem of its own, one
+///    warning carries the migration (ADR-098 D3, TD-SPINE-5); with a volume
+///    that passes there is nothing to report. A WAL root off the volume is
+///    left to the every-root check, which refuses it for every mode.
 pub(crate) fn decide_wal_boot(facts: &WalBootFacts) -> WalBootVerdict {
     let placement = &facts.placement;
     let declared_local = placement.declared && placement.mode == DurabilityMode::LocalVolume;
@@ -412,9 +420,10 @@ pub(crate) fn decide_wal_boot(facts: &WalBootFacts) -> WalBootVerdict {
              [storage.wal_config].wal_local_dir) on a deployment whose data is on an object \
              store; the WAL would sit on local disk while the mode claims object-store \
              durability. Either unset the local root so the WAL follows the object-store \
-             preset, or declare durability_mode = \"local_volume\" \
-             (PROXIMADB_WAL_DURABILITY_MODE) and configure a durable volume for it: \
-             [oltp.durable_volume] root, deployment_id and control_url",
+             preset, or declare durability_mode = \"local_volume\" (PROXIMADB_WAL_DURABILITY_MODE) \
+             and configure a durable volume for it: [oltp.durable_volume] root, deployment_id \
+             and control_url. config/cloud-object-store-volume.toml is that configuration, \
+             written out",
             root.display()
         ));
     }
@@ -1266,6 +1275,17 @@ mod tests {
             )),
             WalBootVerdict::Clear
         );
+        // A volume that passes the test and holds the WAL root leaves nothing
+        // to report: an inferred mode is not warned for a sound placement.
+        assert_eq!(
+            decide_wal_boot(&facts(
+                placement(DurabilityMode::LocalVolume, false, None, on_volume_root()),
+                true,
+                Some(volume_facts(Path::new("/mnt/wal"), Some(true), Some(true))),
+                false,
+            )),
+            WalBootVerdict::Clear
+        );
     }
 
     #[test]
@@ -1315,9 +1335,10 @@ mod tests {
                     "refusing to start",
                     "object_store_serverless",
                     "/waldisk",
-                    // both ways out
+                    // both ways out, and the file that is the second one
                     "unset the local root",
                     "declare durability_mode = \"local_volume\"",
+                    "config/cloud-object-store-volume.toml",
                 ] {
                     assert!(
                         refused.contains(expected),

@@ -44,11 +44,13 @@ pub(crate) struct DurableLocation {
 /// `{data_dir}/wal` default root applies in `local_volume` with no explicit
 /// root.
 ///
-/// TD-METERDIR-1 step 13: a config the server already stamped
-/// (`WriteBufferUserConfig::apply_durability_mode_resolution`) returns that
-/// CACHED resolution, so this record and the boot volume check report the
-/// one the WAL writer's conversions read. An unstamped config (cold backup,
-/// direct construction) keeps the ladder below, unchanged.
+/// TD-METERDIR-1 step 13: a config that was already stamped
+/// (`WriteBufferUserConfig::apply_durability_mode_resolution`, which the
+/// database applies when it opens, after the boot steps below) returns that
+/// CACHED resolution. At boot the record and the volume check run before the
+/// stamp, on the ladder below, from the same configuration and environment the
+/// writer's conversions read. `stamped_placement_equals_the_unstamped_ladder`
+/// pins that the two give the same placement and the same record.
 fn resolve_wal_durability(
     config: &Config,
     env: impl Fn(&str) -> Option<String>,
@@ -95,8 +97,8 @@ fn explicit_wal_local_dir(
 /// Where this server's WAL is written at boot, for the durable-locations
 /// record AND the boot volume check (`writer_epoch`): the mode, whether the
 /// operator declared it, and the root the WAL writer uses (TD-METERDIR-1
-/// step 13). Resolved from the stamped resolution when there is one, so
-/// placement is decided once per boot.
+/// step 13). One function for both readers, so they cannot disagree, and the
+/// same ladder the WAL writer's conversions use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WalPlacement {
     pub(crate) mode: DurabilityMode,

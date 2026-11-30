@@ -1246,8 +1246,11 @@ the volume; when the volume's root is not on a filesystem of its own. The
 override `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` lifts the first and the last of
 those and turns them into one warning; it does not lift the second. A declared
 `object_store_serverless` with an explicit local WAL root is refused as a
-conflict. The same shapes with an inferred mode boot with one warning, and
-local-only storage boots with nothing new.
+conflict. An inferred mode is never refused by this check: it boots with one
+warning when no durable volume is configured or the volume's root is not on a
+filesystem of its own, and with none when the volume passes. The every-root
+check that follows it is unchanged and applies whatever the mode's source.
+Local-only storage boots with nothing new.
 
 *The volume test detects a filesystem boundary. It does not prove durability.*
 It compares the device id `stat(2)` reports for the volume root with the one it
