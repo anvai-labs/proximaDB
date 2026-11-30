@@ -785,6 +785,10 @@ jobs:
               - 'src/network/rest/canonical/handlers.rs'
               - 'src/network/shared_services.rs'
               - 'tests/abac_*.rs'
+              # TD-METERDIR-1 step 14: the multi-tenant creation suite runs in
+              # this lane, and the refusal it proves lives in the tenant crate.
+              - 'tests/multi_tenant_ownerless_create_e2e.rs'
+              - 'crates/foundation/proximadb-tenant/**'
               - '.github/workflows/ci.yml'
             # Multi-modal pgwire value-accuracy e2e suite (TD-182 P0). The suite
             # exercises the SQL/pgwire + relational + DML + cold-path-merge code,
