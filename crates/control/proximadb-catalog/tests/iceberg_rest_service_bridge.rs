@@ -94,7 +94,7 @@ async fn rest_namespace_listing_returns_only_direct_tenant_children() {
             .await
             .unwrap()
             .namespaces,
-        [["finance"], ["orphan"], ["other"]]
+        [["finance"], ["orphan"], ["other"], ["tenant"]]
     );
     assert_eq!(
         svc.list_namespaces("tenant", Some("finance"))
@@ -117,6 +117,27 @@ async fn rest_namespace_listing_returns_only_direct_tenant_children() {
             .namespaces,
         [["orphan", "child"]]
     );
+    let orphan = vec!["orphan".to_owned()];
+    assert!(
+        svc.namespace_exists("tenant", orphan.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        svc.get_namespace("tenant", orphan.clone())
+            .await
+            .unwrap()
+            .properties
+            .is_empty()
+    );
+    assert!(
+        svc.list_tables("tenant", orphan.clone())
+            .await
+            .unwrap()
+            .identifiers
+            .is_empty()
+    );
+    assert!(!svc.drop_namespace("tenant", orphan).await.unwrap());
     assert!(
         svc.list_namespaces("tenant", Some("missing"))
             .await

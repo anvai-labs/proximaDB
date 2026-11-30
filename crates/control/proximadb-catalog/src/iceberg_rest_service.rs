@@ -693,7 +693,8 @@ impl IcebergRestService {
         parent: Option<&str>,
     ) -> Result<IcebergListNamespacesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        let parent = if let Some(parent) = parent.filter(|value| !value.is_empty()) {
+        let requested_parent = parent.filter(|value| !value.is_empty());
+        let parent = if let Some(parent) = requested_parent {
             let separator = if parent.contains('\x1f') { '\x1f' } else { '.' };
             let levels: Vec<_> = parent.split(separator).map(str::to_owned).collect();
             anyhow::ensure!(
@@ -711,9 +712,16 @@ impl IcebergRestService {
         for namespace in catalog.list_namespaces(None).await? {
             if let Some(rest) = namespace.levels.strip_prefix(parent.as_slice()) {
                 parent_exists = true;
-                if !rest.is_empty()
-                    && let Some(child) =
-                        Self::client_namespace(tenant, &namespace.levels[..parent.len() + 1])
+                let child_len = if rest.is_empty() {
+                    // Preserve the stored tenant-root alias at top-level discovery.
+                    if requested_parent.is_some() {
+                        continue;
+                    }
+                    parent.len()
+                } else {
+                    parent.len() + 1
+                };
+                if let Some(child) = Self::client_namespace(tenant, &namespace.levels[..child_len])
                 {
                     visible.push(child);
                 }
@@ -753,21 +761,38 @@ impl IcebergRestService {
     ) -> Result<IcebergNamespaceResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
-        if !catalog.namespace_exists(&scoped).await? {
-            return Err(Self::missing_namespace(&namespace));
-        }
-        let ns = catalog.get_namespace(&scoped).await?;
+        let properties = Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .ok_or_else(|| Self::missing_namespace(&namespace))?;
         Ok(IcebergNamespaceResponse {
             namespace,
-            properties: ns.properties,
+            properties,
         })
+    }
+
+    async fn read_namespace_properties(
+        catalog: &dyn crate::Catalog,
+        scoped: &[String],
+    ) -> Result<Option<HashMap<String, String>>> {
+        if catalog.namespace_exists(scoped).await? {
+            return Ok(Some(catalog.get_namespace(scoped).await?.properties));
+        }
+        // An inferred parent is visible for navigation without installing a
+        // catalog record or granting any namespace DDL authority.
+        let implied = catalog
+            .list_namespaces(None)
+            .await?
+            .iter()
+            .any(|entry| entry.levels.len() > scoped.len() && entry.levels.starts_with(scoped));
+        Ok(implied.then(HashMap::new))
     }
 
     pub async fn namespace_exists(&self, tenant: &str, namespace: Vec<String>) -> Result<bool> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        catalog
-            .namespace_exists(&Self::scoped_namespace(tenant, &namespace))
-            .await
+        let scoped = Self::scoped_namespace(tenant, &namespace);
+        Ok(Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .is_some())
     }
 
     pub async fn drop_namespace(&self, tenant: &str, namespace: Vec<String>) -> Result<bool> {
@@ -827,7 +852,10 @@ impl IcebergRestService {
     ) -> Result<IcebergListTablesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
-        if !catalog.namespace_exists(&scoped).await? {
+        if Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .is_none()
+        {
             return Err(Self::missing_namespace(&namespace));
         }
         let mut identifiers = Vec::new();

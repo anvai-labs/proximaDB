@@ -24,7 +24,7 @@ open-format federation convergence point); Iceberg REST + Arrow Flight maps onto
 Mount the xCatalog Iceberg REST v1 profile at `/iceberg/v1` (port 5678). Its configuration response advertises the supported endpoint set. External engines configure:
 
 ----
-catalog URI: http://host:5678/iceberg/v1
+catalog URI: http://host:5678/iceberg
 ----
 
 This ADR is constrained by ADR-009. Iceberg REST is a schema-on-read catalog and split-planning
@@ -46,9 +46,11 @@ GET  /iceberg/v1/namespaces/{ns}/views   (empty stub, v2 placeholder)
 POST /iceberg/v1/oauth/tokens            (501 when auth disabled)
 ----
 
-The advertised namespace listing returns direct children of the selected parent.
+The advertised namespace listing returns direct children of the selected parent and preserves the
+stored tenant-root alias at top-level discovery. Inferred ancestors support read navigation and table
+listing without creating namespace records or enabling namespace DDL.
 Immediate create accepts an omitted layout or the empty ID-zero defaults that Iceberg clients commonly
-serialize. The response describes xCatalog's managed default layout. Staged creation, client-selected
+serialize. Ordinary tables report the unpartitioned default. Staged creation, client-selected
 locations, and custom partition or sort layouts are refused.
 The standard purge request is refused before deleting a table entry. The legacy `purge` parameter retains
 its existing behavior. See link:../../rfcs/0003-open-table-analytics.adoc#catalog-interoperability[Iceberg compatibility and publication].
