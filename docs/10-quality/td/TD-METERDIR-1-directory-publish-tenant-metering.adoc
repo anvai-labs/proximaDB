@@ -1305,6 +1305,79 @@ What follows from that:
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
   System collections record the operator as owner. A single-tenant server is unchanged. Older
   unowned collections keep the backfill.
++
+*Census of 2026-11-29, read from the code at `0bea9f445`.* A creation path is a way a
+collection-service collection, a document collection or a catalog row comes to exist. Each one
+records its tenant in one of four ways, and `scripts/check_ownerless_create_guard.py` (in `make
+work-commit-check`) fails when a call site of a creation primitive is not classified with one of
+them.
+
++
+*Owner recorded (`stamped`).* REST `POST /api/v2/collections` and the document auto-create; gRPC
+v2 `CreateCollection` and the document first write; the Arrow Flight `create_collection` action;
+the pgwire vector `CREATE TABLE`, the `doc_` shim and the document collection of `USING
+DOCUMENT`; the backing collection of a parsed `CREATE TABLE`, which adopts the DDL row and now
+carries the tenant's owner and tags onto it; REST `/api/v2/document-collections`; the MLflow run
+store.
+
++
+*Tenant is the namespace, no owner (`structural`).* SQL `CREATE TABLE`, `CREATE COLLECTION` and
+`CREATE NAMESPACE` over pgwire, REST `/api/v2/sql` and gRPC; the Arrow Flight bulk-write
+auto-create; the Iceberg REST namespace, `createTable` and `registerTable`; the model registry;
+the external collection registration.
+
++
+*Operator (`system`).* The operator catalog API's `createTable` records the operator's
+authenticated identity as owner.
+
++
+*In-process only (`single-tenant-only`).* The embedded binding and its C, JNI, Node and Python
+facades.
+
++
+On a multi-tenant server a request that learned no tenant is refused with one error,
+`TENANT_REQUIRED`, on every path but the embedded one. The request tenant has three states,
+defined once in `crates/foundation/proximadb-tenant`: named, the default tenant's, and
+unresolved. A default-tenant document collection keeps its bare name and records no owner, as
+before.
+
++
+*Corrections to the earlier census.*
+
++
+* REST v1 create and REST v3 do not exist. The document auto-create is
+  `POST /api/v2/collections/{id}/documents`.
+* gRPC `CreateSchema` and `EvolveSchema` create nothing: both need an existing collection.
+* The tenantless unit sites are 43 in `src/services/collection/manager.rs`, not ten. None of
+  them runs on a multi-tenant server.
+* No system collection is created through the catalog today except through the operator API.
+  The only other system creation is the `_proximadb_query` observability namespace at boot,
+  which is not a catalog row and is left as it is. The operator account for unattributed cost
+  stays step 10's decision.
+
++
+*Found while enumerating, not changed.*
+
++
+* A document collection created through the document service never receives its canonical
+  collection: the collection service refuses a dimension of zero, so the provision stops with a
+  warning. A `USING DOCUMENT` table lives in the document store only.
+* The adoption of a parsed `CREATE TABLE` row left it unowned only with
+  `PROXIMADB_CATALOG_TENANT_NAMESPACES` on. With the gate off the backing collection is a new
+  asset that already recorded the tenant.
+* The gRPC v1 observability `CreateNamespace` and the OTLP gRPC adapter create an observability
+  namespace with no tenant at all; on a multi-tenant server such a namespace is shared by name.
+  REST and pgwire scope theirs. This needs a decision and is not part of this step.
+
++
+*Tests.* `tests/pgwire_ownerless_document_create_e2e.rs` is the reproduction: before the fix the
+tenant that ran `CREATE TABLE ... USING DOCUMENT` could not see its table.
+`tests/multi_tenant_ownerless_create_e2e.rs` boots a multi-tenant server and exercises the
+legacy statements with a named tenant, the default tenant and no session tenant, the adoption of
+a parsed `CREATE TABLE`, and SQL and REST creates, each asserting the persisted row. The unit
+tests beside the collection service, the DDL service, the bulk write and the external collection
+assert the refusal and the persisted row directly.
+
 . **Enforce the free-tier budget.** Answer of 2026-11-28, qualified 2026-11-29. A tenant with
   no tier stamp is `tier1`. Applying the free budget to `tier1` is the author's assumption: the
   owner set a free budget and not which tier is free. This step gives `tier1` a budget of 5 GB
