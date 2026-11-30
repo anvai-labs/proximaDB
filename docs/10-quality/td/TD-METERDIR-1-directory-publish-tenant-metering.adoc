@@ -1254,10 +1254,11 @@ It compares the device id `stat(2)` reports for the volume root with the one it
 reports for the root's parent. Measured on 2026-11-29 and 2026-11-30. Inside a
 container, where that parent is on the container's own filesystem, every mount
 differs from it: a tmpfs, a Docker volume on the host's root disk, and a
-directory bind-mounted from the host were all detected. On a host with no
-container, a directory bind-mounted from the same filesystem keeps its parent's
-device id and is not detected. On macOS a firmlink boundary is not detected and
-`/dev` is.
+directory bind-mounted from the host were all detected. A directory
+bind-mounted from the same filesystem keeps its parent's device id and is not
+detected, which is what any directory on the machine's own disk looks like
+outside a container. On macOS a firmlink boundary is not detected and `/dev`
+is.
 
 What follows from that:
 
