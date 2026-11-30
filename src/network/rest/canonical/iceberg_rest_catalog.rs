@@ -48,9 +48,8 @@ use tracing::{debug, info};
 
 use crate::catalog::CatalogManager;
 use crate::catalog::iceberg_rest_service::{
-    IcebergCommitTableRequest, IcebergCreateNamespaceRequest, IcebergCreateTableRequest,
-    IcebergErrorResponse, IcebergRegisterTableRequest, IcebergRestService,
-    IcebergUpdateNamespacePropertiesRequest,
+    IcebergCreateNamespaceRequest, IcebergCreateTableRequest, IcebergErrorResponse,
+    IcebergRegisterTableRequest, IcebergRestService, IcebergUpdateNamespacePropertiesRequest,
 };
 use crate::network::middleware::tenant::TenantContext;
 
@@ -171,6 +170,8 @@ struct ListNamespacesParams {
 #[derive(Debug, Deserialize)]
 struct DropTableParams {
     purge: Option<bool>,
+    #[serde(rename = "purgeRequested")]
+    purge_requested: Option<bool>,
 }
 
 // ============================================================================
@@ -474,6 +475,13 @@ async fn drop_table(
     Path((namespace_raw, table)): Path<(String, String)>,
     Query(params): Query<DropTableParams>,
 ) -> Response {
+    if params.purge_requested == Some(true)
+        || (params.purge_requested == Some(false) && params.purge == Some(true))
+    {
+        return err_to_response(anyhow::anyhow!(
+            "Bad request: Iceberg REST purge is unsupported for this request"
+        ));
+    }
     let namespace = parse_namespace(&namespace_raw);
     let purge = params.purge.unwrap_or(false);
     info!(
@@ -502,7 +510,6 @@ async fn commit_table(
     State(state): State<IcebergRestState>,
     Extension(tenant): Extension<TenantContext>,
     Path((namespace_raw, table)): Path<(String, String)>,
-    Json(req): Json<IcebergCommitTableRequest>,
 ) -> Response {
     let namespace = parse_namespace(&namespace_raw);
     debug!(
@@ -512,7 +519,7 @@ async fn commit_table(
     );
     match state
         .service
-        .commit_table(&tenant.tenant_id, namespace, table, req)
+        .commit_table(&tenant.tenant_id, namespace, table)
         .await
     {
         Ok(resp) => Json(resp).into_response(),
