@@ -4788,34 +4788,45 @@ mod tests {
                 .is_err()
         );
 
-        // Without a mode, that request adopts an ownerless row and leaves it
-        // ownerless: the default tenant's, as before.
+        // Without a mode, a request that learned no tenant still adopts a row
+        // and leaves a recorded owner alone: as before this change.
         let (single, single_catalog_manager, _temp_dir) = catalog_service(None).await?;
-        single.set_tenant_namespaces_for_test(true);
-        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
-            .parse_ddl("CREATE TABLE plain_me (id TEXT, embedding VECTOR(3))")?
-            .expect("a DDL statement");
-        crate::services::DdlService::new(single_catalog_manager.clone())
-            .execute_scoped(statement, Some("acme"))
+        let catalog = single_catalog_manager.default_catalog().await?;
+        let unscoped = TableIdentifier::new(vec!["default".to_string()], "plain_me");
+        let mut owned_row = proximadb_catalog::CatalogTableSchema::new("plain_me".to_string())
+            .with_column(proximadb_catalog::CatalogColumn::new(
+                1,
+                "id",
+                proximadb_data_model::ProximaType::String,
+            ))
+            .with_primary_key(vec!["id".to_string()]);
+        owned_row
+            .properties
+            .insert("owner".to_string(), "acme".to_string());
+        owned_row
+            .properties
+            .insert("tags".to_string(), "tenant:acme".to_string());
+        catalog
+            .create_namespace_for_tenant(
+                &["default".to_string()],
+                std::collections::HashMap::new(),
+                None,
+            )
             .await?;
+        catalog.create_table(&unscoped, owned_row).await?;
         single
             .create_collection(&collection_config("plain_me"))
             .await?;
-        let identifier =
-            TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "plain_me");
-        let adopted = single_catalog_manager
-            .default_catalog()
-            .await?
-            .get_table(&identifier)
-            .await?;
+        let adopted = catalog.get_table(&unscoped).await?;
         assert_eq!(
             adopted.properties.get("asset.kind").map(String::as_str),
             Some("collection"),
             "the row was adopted"
         );
-        assert!(
-            adopted.properties.get("owner").is_none(),
-            "and no owner was recorded for a request that learned none"
+        assert_eq!(
+            adopted.properties.get("owner").map(String::as_str),
+            Some("acme"),
+            "and its recorded owner was left alone for a request that learned none"
         );
         Ok(())
     }
