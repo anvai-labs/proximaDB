@@ -12,6 +12,10 @@
 //!   operator override and without it;
 //! * `object_store_serverless` declared with an explicit local WAL root:
 //!   refused, naming both ways out;
+//! * a mode declared only through the environment, which is how the Helm
+//!   chart passes it: refused like one written in the file;
+//! * the two presets under `config/`, loaded by the real binary as shipped:
+//!   each declares a mode the server enforces;
 //! * the override: the unmounted configuration boots, with its warning;
 //! * a legacy configuration (mode inferred): boots, with the migration warning;
 //! * local-only storage: boots unchanged.
@@ -161,10 +165,33 @@ impl Server {
         let ports = reservation.ports();
         let config_path = cwd.join("proximadb.toml");
         write_config(&config_path, ports, case);
+        let server = Self::launch(&config_path, &case.env, cwd, ports[0])?;
+        drop(reservation);
+        Ok(server)
+    }
+
+    /// Start the server on a configuration file that already exists, such as
+    /// one of the presets under `config/`, exactly as the repository ships it.
+    /// The file's own ports are used, so this is for a boot that is refused
+    /// before any port is bound.
+    fn spawn_on_config(
+        config_path: &Path,
+        env: &[(&'static str, String)],
+        cwd: &Path,
+    ) -> anyhow::Result<Self> {
+        Self::launch(config_path, env, cwd, DEFAULT_REST_PORT)
+    }
+
+    fn launch(
+        config_path: &Path,
+        env: &[(&'static str, String)],
+        cwd: &Path,
+        rest_port: u16,
+    ) -> anyhow::Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proximadb-server"));
         command
             .arg("--config")
-            .arg(&config_path)
+            .arg(config_path)
             .current_dir(cwd)
             .env("RUST_LOG", "info")
             // The configuration under test is the file alone.
@@ -175,11 +202,10 @@ impl Server {
             .env_remove("PROXIMADB_OLTP_DURABLE_VOLUME")
             .env_remove("PROXIMADB_OLTP_DEPLOYMENT_ID")
             .env_remove("PROXIMADB_OLTP_CONTROL_URL")
-            .envs(case.env.iter().map(|(key, value)| (*key, value.as_str())))
+            .envs(env.iter().map(|(key, value)| (*key, value.as_str())))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
-        drop(reservation);
         let output = Arc::new(Mutex::new(String::new()));
         if let Some(stdout) = child.stdout.take() {
             drain(stdout, &output);
@@ -189,7 +215,7 @@ impl Server {
         }
         Ok(Self {
             child,
-            rest_port: ports[0],
+            rest_port,
             output,
         })
     }
@@ -320,8 +346,41 @@ impl Layout {
     }
 }
 
-async fn refused(case: &Case, cwd: &Path) -> anyhow::Result<String> {
-    let mut server = Server::spawn(case, cwd)?;
+/// The server's default REST port, the one a shipped preset binds. Only a
+/// boot that is refused uses a preset here, so nothing connects to it.
+const DEFAULT_REST_PORT: u16 = 5678;
+
+/// A preset under `config/`, as the repository ships it.
+fn preset(name: &str) -> PathBuf {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.pop();
+    path.pop();
+    path.join("config").join(name)
+}
+
+/// The environment both object-store presets name. The object store is never
+/// reached: each preset boot in this file is refused before storage is opened.
+fn preset_env(extra: &[(&'static str, String)], layout: &Layout) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        (
+            "PROXIMADB_OBJECT_STORE_URL",
+            UNUSED_OBJECT_STORE.to_string(),
+        ),
+        (
+            "PROXIMADB_OLTP_DURABLE_VOLUME",
+            layout.vol.display().to_string(),
+        ),
+        ("PROXIMADB_OLTP_DEPLOYMENT_ID", "wal-mode-e2e".to_string()),
+        (
+            "PROXIMADB_OLTP_CONTROL_URL",
+            format!("{UNUSED_OBJECT_STORE}/_epoch"),
+        ),
+    ];
+    env.extend_from_slice(extra);
+    env
+}
+
+async fn require_refused(server: &mut Server) -> anyhow::Result<String> {
     let code = server.wait_exit(Duration::from_secs(120)).await?;
     let printed = server.printed();
     anyhow::ensure!(
@@ -329,6 +388,21 @@ async fn refused(case: &Case, cwd: &Path) -> anyhow::Result<String> {
         "boot must be refused, exit code {code:?}; it printed:\n{printed}"
     );
     Ok(printed)
+}
+
+async fn refused(case: &Case, cwd: &Path) -> anyhow::Result<String> {
+    let mut server = Server::spawn(case, cwd)?;
+    require_refused(&mut server).await
+}
+
+/// Boot the server on a configuration file that exists and require a refusal.
+async fn refused_on_config(
+    config_path: &Path,
+    env: &[(&'static str, String)],
+    cwd: &Path,
+) -> anyhow::Result<String> {
+    let mut server = Server::spawn_on_config(config_path, env, cwd)?;
+    require_refused(&mut server).await
 }
 
 fn assert_names(printed: &str, expected: &[&str]) {
@@ -479,8 +553,82 @@ async fn a_serverless_preset_with_a_local_wal_root_is_refused_naming_both_ways_o
             &layout.elsewhere.display().to_string(),
             "unset the local root",
             "declare durability_mode = \"local_volume\"",
+            "config/cloud-object-store-volume.toml",
         ],
     );
+    Ok(())
+}
+
+/// The volume preset as the repository ships it declares `local_volume` and
+/// configures the durable volume. The real binary loads the file itself. With
+/// a directory at the volume's root and no volume mounted on it, the boot is
+/// refused as a declared mode is: the message names the mount point, not a
+/// missing volume. Without the declaration in the file the mode would be
+/// inferred, the server would only warn, and it would go on to open storage.
+#[tokio::test]
+async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Result<()> {
+    let layout = Layout::new()?;
+    let work = Work(tempfile::tempdir()?);
+    let env = preset_env(&[], &layout);
+    let printed =
+        refused_on_config(&preset("cloud-object-store-volume.toml"), &env, work.cwd()).await?;
+    assert_names(
+        &printed,
+        &[
+            "refusing to start",
+            "declared local_volume",
+            "same filesystem as its parent",
+            &layout.vol.display().to_string(),
+            OVERRIDE,
+        ],
+    );
+    assert!(
+        !printed.contains("no durable volume is configured"),
+        "the preset configures the volume:\n{printed}"
+    );
+    assert!(!printed.contains("inferred as local_volume"), "{printed}");
+    assert!(
+        !layout.vol.join("_control").exists(),
+        "the control log must not be created on a volume whose root fails the check"
+    );
+    Ok(())
+}
+
+/// The serverless preset as the repository ships it declares
+/// `object_store_serverless`. The real binary loads the file itself. Together
+/// with a local WAL root it is refused as a declared mode is, naming both ways
+/// out. Before the declaration this configuration started, with the mode
+/// inferred, which is the break the PR records.
+#[tokio::test]
+async fn the_serverless_preset_declares_a_mode_the_server_enforces() -> anyhow::Result<()> {
+    let layout = Layout::new()?;
+    let work = Work(tempfile::tempdir()?);
+    // The preset's data directory is a fixed path the container image owns.
+    // The image overrides it with this variable; so does the test.
+    let extra = [
+        (
+            "PROXIMADB_DATA_DIR",
+            layout._tmp.path().join("standalone").display().to_string(),
+        ),
+        (
+            "PROXIMADB_WAL_LOCAL_DIR",
+            format!("file://{}", layout.elsewhere.display()),
+        ),
+    ];
+    let env = preset_env(&extra, &layout);
+    let printed = refused_on_config(&preset("cloud-object-store.toml"), &env, work.cwd()).await?;
+    assert_names(
+        &printed,
+        &[
+            "refusing to start",
+            "object_store_serverless",
+            &layout.elsewhere.display().to_string(),
+            "unset the local root",
+            "declare durability_mode = \"local_volume\"",
+            "config/cloud-object-store-volume.toml",
+        ],
+    );
+    assert!(!printed.contains("inferred as local_volume"), "{printed}");
     Ok(())
 }
 
