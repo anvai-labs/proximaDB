@@ -51,7 +51,9 @@ use proximadb_storage_filesystem_types::ObjectAccessTier;
 
 const SEG_MAGIC: &[u8; 8] = b"GCSEGv1\0";
 const SEG_PREFIX: &str = "graph-cold-seg";
-const INDEX_KEY: &str = "graph-cold-seg/index.bin";
+/// Name of the index sidecar below [`SEG_PREFIX`]; composed into a key by
+/// [`index_object_key`].
+const INDEX_KEY_LEAF: &str = "index.bin";
 /// Legacy one-object-per-record prefix (mixed-read fallback).
 const LEGACY_PREFIX: &str = "graph-cold";
 
@@ -174,7 +176,7 @@ impl ColdGraphSegmentStore {
             }
         };
         // Deterministic, collision-free key; not time-based (offline-build constraint).
-        let seg_path = format!("{SEG_PREFIX}/seg-{seq:016x}.gcseg");
+        let seg_path = segment_object_key(seq);
 
         let mut body: Vec<u8> = Vec::new();
         let mut dir: Vec<(String, u64, u64)> = Vec::with_capacity(pending.len());
@@ -258,7 +260,11 @@ impl ColdGraphSegmentStore {
         let bytes = bincode::serialize(&snapshot)
             .map_err(|e| anyhow::anyhow!("cold segment store: encode index failed: {e}"))?;
         self.store
-            .put_with_tier(&ObjectPath::from(INDEX_KEY), Bytes::from(bytes), self.tier)
+            .put_with_tier(
+                &ObjectPath::from(index_object_key()),
+                Bytes::from(bytes),
+                self.tier,
+            )
             .await
             .map_err(|e| anyhow::anyhow!("cold segment store: persist index failed: {e}"))
     }
@@ -269,7 +275,7 @@ impl ColdGraphSegmentStore {
     /// mirroring what [`Self::from_storage_root`] does internally.
     pub(crate) async fn load_index(&self) -> RecordStoreResult<()> {
         // 1. Fast path: load the durable sidecar if present.
-        match self.store.get(&ObjectPath::from(INDEX_KEY)).await {
+        match self.store.get(&ObjectPath::from(index_object_key())).await {
             Ok(bytes) => {
                 let snapshot: Vec<(String, RecordLoc)> = bincode::deserialize(&bytes)
                     .map_err(|e| anyhow::anyhow!("cold segment store: decode index failed: {e}"))?;
@@ -335,12 +341,7 @@ impl ColdGraphSegmentStore {
             .into_iter()
             .filter_map(|meta| {
                 let seq = parse_seg_seq(meta.location.as_ref())?;
-                (seq >= covered_through).then(|| {
-                    (
-                        seq,
-                        ObjectPath::from(format!("{SEG_PREFIX}/seg-{seq:016x}.gcseg")),
-                    )
-                })
+                (seq >= covered_through).then(|| (seq, ObjectPath::from(segment_object_key(seq))))
             })
             .collect();
         if uncovered.is_empty() {
@@ -669,6 +670,55 @@ fn parse_seg_seq(path: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+/// Key of the segment carrying sequence `seq`: `graph-cold-seg/seg-{seq:016x}.gcseg`.
+/// The one composer of a segment's key (the index sidecar is
+/// [`index_object_key`]).
+fn segment_object_key(seq: u64) -> String {
+    format!("{SEG_PREFIX}/seg-{seq:016x}.gcseg")
+}
+
+/// Key of the oid → location sidecar: `graph-cold-seg/index.bin`.
+fn index_object_key() -> String {
+    format!("{SEG_PREFIX}/{INDEX_KEY_LEAF}")
+}
+
+/// What a key under `graph-cold-seg/` is: the inverse of
+/// [`segment_object_key`] and of [`index_object_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentStoreKey {
+    /// `graph-cold-seg/index.bin` — the oid → location sidecar.
+    Index,
+    /// `graph-cold-seg/seg-{seq:016x}.gcseg` — one segment.
+    Segment { seq: u64 },
+}
+
+/// Inverse of the segment store's two key composers. `None` for any other
+/// key: off the prefix, a bare prefix, anything nested below it, or a
+/// segment name the store could not have written ([`parse_seg_seq`] is
+/// strict about that).
+///
+/// The segment store packs every tenant's graph records into shared
+/// segments, so its keys name no tenant: they are the server's own, and
+/// their bytes are left unattributed (TD-METERDIR-1 step 12).
+pub fn parse_segment_store_key(key: &str) -> Option<SegmentStoreKey> {
+    let below = key.strip_prefix(SEG_PREFIX)?.strip_prefix('/')?;
+    if below.is_empty() || below.contains('/') {
+        return None;
+    }
+    if below == INDEX_KEY_LEAF {
+        return Some(SegmentStoreKey::Index);
+    }
+    parse_seg_seq(below).map(|seq| SegmentStoreKey::Segment { seq })
+}
+
+/// `true` when `key` lies under `graph-cold-seg/` on a segment boundary —
+/// whether or not it is a key the store wrote. For a reader that must first
+/// decide which store a key belongs to.
+pub fn is_segment_store_key(key: &str) -> bool {
+    key.strip_prefix(SEG_PREFIX)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -918,7 +968,7 @@ mod tests {
         let bytes = bincode::serialize(&snapshot).expect("encode sidecar");
         backing
             .put_with_tier(
-                &ObjectPath::from(INDEX_KEY),
+                &ObjectPath::from(index_object_key()),
                 Bytes::from(bytes),
                 ObjectAccessTier::Cool,
             )
@@ -991,7 +1041,7 @@ mod tests {
 
         // Lose the sidecar (simulates the never-persisted / stale index window).
         s1.store
-            .delete(&ObjectPath::from(INDEX_KEY))
+            .delete(&ObjectPath::from(index_object_key()))
             .await
             .expect("delete sidecar");
 
@@ -1094,5 +1144,54 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    /// TD-METERDIR-1 step 12: the two key composers read back through the
+    /// inverse. The keys name no tenant.
+    #[test]
+    fn segment_store_keys_read_back_through_the_inverse() {
+        assert_eq!(index_object_key(), "graph-cold-seg/index.bin");
+        assert_eq!(
+            parse_segment_store_key(&index_object_key()),
+            Some(SegmentStoreKey::Index)
+        );
+        for seq in [0u64, 1, 255, u64::MAX] {
+            let key = segment_object_key(seq);
+            assert_eq!(
+                parse_segment_store_key(&key),
+                Some(SegmentStoreKey::Segment { seq }),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            segment_object_key(255),
+            "graph-cold-seg/seg-00000000000000ff.gcseg"
+        );
+        for none in [
+            "",
+            "graph-cold-seg",
+            "graph-cold-seg/",
+            "graph-cold-seg/index.bin/x",
+            "graph-cold-seg/x/index.bin",
+            "graph-cold-seg/seg-00000000000000ff.gcseg/x",
+            "graph-cold-seg/seg-000000000000000FF.gcseg",
+            "graph-cold-seg/seg-ff.gcseg",
+            "graph-cold-seg/seg-00000000000000ff.qseg",
+            "graph-cold-seg/seg-+00000000000000ff.gcseg",
+            "graph-cold-seg/index.bins",
+            "graph-cold-segx/index.bin",
+            "graph-cold/index.bin",
+        ] {
+            assert_eq!(parse_segment_store_key(none), None, "{none:?}");
+        }
+        // The prefix test is looser than the inverse on purpose: it decides
+        // which store a key belongs to, not whether the store wrote it.
+        assert!(is_segment_store_key("graph-cold-seg/anything/at/all"));
+        assert!(is_segment_store_key(
+            "graph-cold-seg/seg-00000000000000FF.gcseg"
+        ));
+        assert!(!is_segment_store_key("graph-cold-seg"));
+        assert!(!is_segment_store_key("graph-cold-segx/index.bin"));
+        assert!(!is_segment_store_key("graph-cold/graph/g/node/a"));
     }
 }

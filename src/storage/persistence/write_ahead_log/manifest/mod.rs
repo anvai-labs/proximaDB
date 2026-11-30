@@ -32,7 +32,10 @@ mod singleton;
 mod types;
 
 // Re-export all public types and functions
-pub use service::{GlobalManifestService, GlobalManifestServiceConfig, WalCursorLsnSource};
+pub use service::{
+    GlobalManifestKey, GlobalManifestService, GlobalManifestServiceConfig, WalCursorLsnSource,
+    global_manifest_log_url, manifest_segment_url, parse_global_manifest_key,
+};
 pub use singleton::{
     // Convenience functions
     append_async,

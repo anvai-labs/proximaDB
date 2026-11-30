@@ -41,10 +41,29 @@ use proximadb_kernel::error::StorageError;
 use proximadb_object_store::ProximaObjectStore;
 use proximadb_records::wire_v2::ProximaRecordV2;
 use proximadb_records::{ProximaRecord, RecordKey, RecordStore, RecordStoreResult};
+use proximadb_storage_common::storage_path::strip_segment_prefix;
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 
 /// Key prefix isolating cold graph payloads from vector/relational object keys.
-const COLD_PREFIX: &str = "graph-cold";
+pub const COLD_PREFIX: &str = "graph-cold";
+
+/// What a `graph-cold/{oid}` key names: the inverse of
+/// [`ColdGraphRecordStore::key_for`].
+///
+/// A record's oid is `graph/{scoped graph id}/node/{id}` (or `/edge/`), and
+/// the scoped graph id is a bare graph id for the default tenant or
+/// `{tenant}/{graph_id}` for a named one. So the key names a tenant for every
+/// graph but the default tenant's, whose bare id names none
+/// (TD-METERDIR-1 step 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColdPayloadKey<'a> {
+    /// `None` for a graph of the default tenant.
+    pub tenant_id: Option<&'a str>,
+    /// The tenant-clean graph id.
+    pub graph_id: &'a str,
+    /// The node or edge id. May itself contain `/`.
+    pub element_id: &'a str,
+}
 
 /// Object-storage-backed [`RecordStore`] for cold graph node/edge payloads.
 ///
@@ -81,8 +100,41 @@ impl ColdGraphRecordStore {
     /// Object key for a record `oid`: `graph-cold/{oid}`. The `oid` is already
     /// path-shaped (`graph/{graph_id}/node/{node_id}`), so this nests cleanly and
     /// never collides with vector/relational keys.
-    fn key_for(oid: &str) -> ObjectPath {
+    pub fn key_for(oid: &str) -> ObjectPath {
         ObjectPath::from(format!("{COLD_PREFIX}/{oid}"))
+    }
+
+    /// Inverse of [`Self::key_for`]: the tenant, graph and element a key
+    /// names. `None` off `graph-cold/`, for a bare prefix, and for an oid
+    /// that is not a canonical node or edge oid
+    /// (`proximadb_graph::record::parse_canonical_oid`). Reads the oid
+    /// through that inverse and the scoped graph id through
+    /// [`crate::graph::unscoped_graph_id`]; it parses nothing itself.
+    pub fn parse_key(key: &str) -> Option<ColdPayloadKey<'_>> {
+        let oid = strip_segment_prefix(key, COLD_PREFIX)?;
+        // Destructure rather than call the accessors: the fields then borrow
+        // the key, not the parsed value.
+        let (scoped_graph_id, element_id) = match proximadb_graph::record::parse_canonical_oid(oid)?
+        {
+            proximadb_graph::record::CanonicalOidKey::Node { graph_id, node_id } => {
+                (graph_id, node_id)
+            }
+            proximadb_graph::record::CanonicalOidKey::Edge { graph_id, edge_id } => {
+                (graph_id, edge_id)
+            }
+        };
+        let (tenant_id, graph_id) = crate::graph::unscoped_graph_id(scoped_graph_id)?;
+        Some(ColdPayloadKey {
+            tenant_id,
+            graph_id,
+            element_id,
+        })
+    }
+
+    /// `true` when `key` is `graph-cold` or lies under `graph-cold/` on a
+    /// segment boundary — whether or not it is a key this store wrote.
+    pub fn is_key(key: &str) -> bool {
+        strip_segment_prefix(key, COLD_PREFIX).is_some()
     }
 }
 
@@ -313,5 +365,109 @@ mod tests {
             .expect("record present on real Azure backend");
         assert_eq!(got.oid, oid);
         let _ = store.delete_record(&RecordKey::new(oid)).await;
+    }
+
+    /// TD-METERDIR-1 step 12. The key is built exactly as the store builds
+    /// it (`key_for` of the oid the graph facade builds from a scoped graph
+    /// id), and reads back through the inverse: a named tenant's graph names
+    /// the tenant; the default tenant's graph names none.
+    #[test]
+    fn cold_payload_key_reads_back_tenant_graph_and_element() {
+        use proximadb_graph::record::{GraphEdgeKey, GraphNodeKey};
+        for (tenant, graph_id) in [
+            ("tenantA", "shared"),
+            ("acme", "kg"),
+            ("ABC", "kg"),
+            ("abc", "kg"),
+            ("é", "kg"),
+        ] {
+            let scoped = crate::graph::scoped_graph_id(tenant, graph_id).unwrap();
+            let node = GraphNodeKey::new(&scoped, "n/1").canonical_oid();
+            let key = format!("{}", ColdGraphRecordStore::key_for(&node));
+            // The store's key is the encoder's form of the raw key: a
+            // non-ASCII tenant is percent-encoded on the way to the store
+            // (`object_store::path::Path::from`), so `é` is stored as
+            // `%C3%A9`. The inverse hands back the segment AS STORED; turning
+            // it back into the tenant id is the attribution engine's step
+            // (`src/storage/object_attribution.rs`, "Encoded keys").
+            let raw = format!("graph-cold/graph/{tenant}/{graph_id}/node/n/1");
+            assert_eq!(
+                key,
+                object_store::path::Path::from(raw).to_string(),
+                "{tenant:?}"
+            );
+            let stored_tenant = object_store::path::Path::from(tenant.to_string()).to_string();
+            assert_eq!(
+                ColdGraphRecordStore::parse_key(&key),
+                Some(ColdPayloadKey {
+                    tenant_id: Some(stored_tenant.as_str()),
+                    graph_id,
+                    element_id: "n/1",
+                }),
+                "{key}"
+            );
+            let edge = GraphEdgeKey::new(&scoped, "e1").canonical_oid();
+            let key = format!("{}", ColdGraphRecordStore::key_for(&edge));
+            assert_eq!(
+                ColdGraphRecordStore::parse_key(&key).map(|k| (
+                    k.tenant_id,
+                    k.graph_id,
+                    k.element_id
+                )),
+                Some((Some(stored_tenant.as_str()), graph_id, "e1")),
+                "{key}"
+            );
+        }
+        // The default tenant's graph keeps a bare id: no tenant is named.
+        let bare = crate::graph::scoped_graph_id(proximadb_tenant::DEFAULT_TENANT, "kg").unwrap();
+        assert_eq!(bare, "kg");
+        let key = format!(
+            "{}",
+            ColdGraphRecordStore::key_for(&GraphNodeKey::new(bare, "n1").canonical_oid())
+        );
+        assert_eq!(key, "graph-cold/graph/kg/node/n1");
+        assert_eq!(
+            ColdGraphRecordStore::parse_key(&key),
+            Some(ColdPayloadKey {
+                tenant_id: None,
+                graph_id: "kg",
+                element_id: "n1",
+            })
+        );
+        // The prefix test is looser than the inverse: it says which store a
+        // key belongs to, not that the store wrote it.
+        assert!(ColdGraphRecordStore::is_key("graph-cold/anything"));
+        assert!(ColdGraphRecordStore::is_key("graph-cold/graph/kg/node/n1"));
+        // The bare prefix root counts as under it, as `_syscat` and `_control` do.
+        assert!(ColdGraphRecordStore::is_key("graph-cold"));
+        assert!(!ColdGraphRecordStore::is_key(
+            "graph-coldx/graph/kg/node/n1"
+        ));
+        assert!(!ColdGraphRecordStore::is_key("graph-cold-seg/index.bin"));
+    }
+
+    #[test]
+    fn cold_payload_key_inverse_refuses_what_no_builder_writes() {
+        for none in [
+            "",
+            "graph-cold",
+            "graph-cold/",
+            "graph-cold/graph/kg",
+            "graph-cold/graph/kg/node",
+            "graph-cold/graph/kg/node/",
+            "graph-cold/graph/a/b/c/node/x",
+            "graph-cold/graph/kg/vertex/x",
+            "graph-cold/graph//kg/node/x",
+            "graph-cold/graph/kg//node/x",
+            "graph-coldsegs/index.bin",
+            "xgraph-cold/graph/kg/node/x",
+        ] {
+            assert_eq!(ColdGraphRecordStore::parse_key(none), None, "{none:?}");
+        }
+        // Two segments before the marker IS a named tenant's graph.
+        assert_eq!(
+            ColdGraphRecordStore::parse_key("graph-cold/graph/a/b/node/x").map(|k| k.tenant_id),
+            Some(Some("a"))
+        );
     }
 }

@@ -2947,7 +2947,10 @@ impl SharedServices {
             use crate::cluster::partition_lease::{
                 DmlLockService, PartitionLeaseManager, PartitionLeaseStore,
             };
-            match PartitionLeaseStore::from_url(&storage_config.metadata_url, "_operator/leases") {
+            match PartitionLeaseStore::from_url(
+                &storage_config.metadata_url,
+                PartitionLeaseStore::operator_rooted_prefix(),
+            ) {
                 Ok(store) => {
                     let pod_id = crate::cluster::primary_pod_registry::resolve_self_pod_id(None);
                     let lease_ttl_ms = storage_config.write_lease_ttl_ms.max(2_000) as i64;

@@ -689,6 +689,35 @@ impl AxisManager {
         ))
     }
 
+    /// File name of a persisted IVF index below a collection's directory.
+    pub const IVF_INDEX_FILE: &str = "ivf.bin";
+
+    /// Key of a collection's persisted IVF index under the object-store
+    /// persistence root (`index_persist_url`): `{root}/{collection}/ivf.bin`.
+    /// The one composer of that key; `collection` is whatever key the caller
+    /// manages the collection under here (its id, or its name on the
+    /// catalog-location path).
+    pub fn index_persist_key(root: &str, collection: &str) -> String {
+        format!(
+            "{}/{}/{}",
+            root.trim_end_matches('/'),
+            collection,
+            Self::IVF_INDEX_FILE
+        )
+    }
+
+    /// Inverse of [`Self::index_persist_key`] for a key taken relative to
+    /// the persistence root: the collection key `{collection}/ivf.bin`
+    /// names. `None` for any other shape — a different file name, a deeper
+    /// path, an empty segment. The key names a collection and no tenant;
+    /// who owns that collection is the catalog's to say (TD-METERDIR-1
+    /// step 12).
+    pub fn collection_of_index_persist_key(key: &str) -> Option<&str> {
+        let (collection, file) = key.split_once('/')?;
+        (!collection.is_empty() && !collection.contains('/') && file == Self::IVF_INDEX_FILE)
+            .then_some(collection)
+    }
+
     /// ADR-023 R3 Slice 4 (convergence): resolve `(filesystem, path)` for a
     /// collection's persisted IVF index, or `None` when persistence is disabled.
     /// Object-store URI mode (`index_persist_url` + factory) takes precedence over
@@ -746,7 +775,7 @@ impl AxisManager {
             };
         }
         if let (Some(url), Some(factory)) = (&self.index_persist_url, &self.filesystem_factory) {
-            let path = format!("{}/{}/ivf.bin", url.trim_end_matches('/'), collection_id);
+            let path = Self::index_persist_key(url, collection_id);
             return match factory.get_filesystem(&path) {
                 Ok(fs) => Some((fs, path)),
                 Err(e) => {
@@ -5323,6 +5352,67 @@ impl AxisManager {
     /// Get modality detector (for testing/diagnostics)
     pub fn hmgi_detector(&self) -> Option<&Arc<ModalityDetector>> {
         self.hmgi_detector.as_ref()
+    }
+}
+
+/// TD-METERDIR-1 step 12: the index-persistence key reads back through its
+/// inverse, and nothing else does.
+#[cfg(test)]
+mod index_persist_key_tests {
+    use super::*;
+
+    #[test]
+    fn index_persist_key_round_trips_through_its_inverse() {
+        // A decimal collection id and a table name: the two keys the manager
+        // is known to manage a collection under.
+        for collection in [
+            "77",
+            "documents",
+            "ABC",
+            "abc",
+            "a_b",
+            "é",
+            "12345678901234567890",
+        ] {
+            let key = AxisManager::index_persist_key("s3://bucket/idx/", collection);
+            assert_eq!(key, format!("s3://bucket/idx/{collection}/ivf.bin"));
+            let rel = &key["s3://bucket/idx/".len()..];
+            assert_eq!(
+                AxisManager::collection_of_index_persist_key(rel),
+                Some(collection),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            AxisManager::index_persist_key("s3://bucket/idx", "77"),
+            "s3://bucket/idx/77/ivf.bin"
+        );
+        assert_ne!(
+            AxisManager::index_persist_key("r", "ABC"),
+            AxisManager::index_persist_key("r", "abc")
+        );
+    }
+
+    #[test]
+    fn index_persist_key_inverse_refuses_every_other_shape() {
+        for none in [
+            "",
+            "ivf.bin",
+            "77",
+            "77/",
+            "77/ivf.bin/",
+            "77/ivf.bin.bak",
+            "77/ivf.json",
+            "77/indexes/ivf.bin",
+            "/ivf.bin",
+            "77//ivf.bin",
+        ] {
+            assert_eq!(
+                AxisManager::collection_of_index_persist_key(none),
+                None,
+                "{none:?}"
+            );
+        }
     }
 }
 
