@@ -2573,6 +2573,14 @@ jobs:
         # warning.
         run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
 
+      - name: Server binary unit tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        # The server binary's own unit tests (apps/proximadb-server/src): the
+        # WAL-mode decision and its override, the durable-locations record and
+        # the writer epoch. No step ran them before 2026-11-30.
+        run: cargo test -p proximadb-server --bin proximadb-server
+
       - name: Job timing (report)
         if: always()
         run: |
