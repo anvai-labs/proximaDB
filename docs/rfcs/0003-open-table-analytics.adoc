@@ -257,7 +257,7 @@ serves the same xCatalog authority as the owning ProximaDB deployment.
 
 Distinguish three owners per table. The identity authority maps an authenticated principal into
 the product's tenant and grants. The data writer owns local transaction semantics and publication
-attempts. The catalog authority owns the published head for the bound table and ref. Native
+attempts. One catalog authority controls the table's metadata pointer and all its ref heads. Native
 ProximaDB may fill all three roles. A qualified Anvai Lake writer can keep its local roles and
 delegate the published head to xCatalog or an external catalog. An attached external table uses
 a locally enrolled alias and the provider's table identity, schema, snapshots and retention.
@@ -281,12 +281,12 @@ qualified operation and table profile, including explicitly authorized writes wh
 | Stop the external catalog, make a stale local mirror reachable, and expire the pinned inputs. Verify the mirror cannot take over authority and an expired pin cannot silently rebind to the latest version.
 |===
 
-Source blocker on `8765f65f6`. The Iceberg REST `commit_table` path can return success after
+Write blocker confirmed on `0bea9f445`. The Iceberg REST `commit_table` path can return success after
 logging `AddSnapshot` without applying it and does not evaluate the request requirements.
-`load_table` can fall back to synthesized metadata when the published lookup cannot establish
-the publication. A qualified native read profile must expose the committed metadata or fail
-explicitly. A qualified write profile must apply and check the requested transaction semantics
-or decline the operation. link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service]
+The scoped managed `load_table` path now fails closed for an unavailable acknowledged URI-backed head.
+Other layouts require their own read qualification where `load_table` can synthesize metadata.
+A qualified writer must apply and check the requested transaction semantics or decline the operation.
+link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service]
 
 First reuse the same profile fixtures, typed errors, capability receipts and object-request
 accounting in both products. Preserve each product's internal catalog interfaces and WAL format.
@@ -353,6 +353,40 @@ concurrent create to produce one winner. Operations that replace an existing
 head require separate validator-based replacement and lost-response tests.
 The Garage receipt establishes local scoped reads only. See
 link:../10-quality/td/TD-LEASE-INFRA-1-ownership-publication-consolidation.adoc[conditional publication prerequisites].
+
+[[workload-boundary]]
+=== Workload and ownership boundaries
+
+Share the Iceberg publication and its authorized pin. Each engine keeps its own source of transactional visibility. ProximaDB owns the WAL and published generations for its managed data. The Anvai Lake fork owns its PostgreSQL MVCC snapshot, staged segments and publication ledger for its enrolled tables. The stock FDW owns the binding for a read of an existing publication. Bind each request to its ref. Keep all ref updates for a table incarnation under one authority because they share the table metadata pointer. A common catalog, physical store or SQL connection supplies no common transaction across local owners.
+
+[cols="2,3,3",options="header"]
+|===
+| Workload shape | Preferred first path | Why and where the contract ends
+| PostgreSQL application queries with selective local joins and a published lookup or dimension table
+| Stock PostgreSQL + Anvai Lake scoped FDW on an eligible retained pin
+| Keep local transaction visibility, PostgreSQL types and application SQL at the planner. The foreign input is independently pinned. Compare remote pruning with fetching the projected dimension once. Validate actual plans and typed answers before promising equivalent pushdown for a new shape.
+| PostgreSQL application inserts that must be visible to its SQL readers before Iceberg publication
+| Anvai Lake fork managed TableAM for an enrolled append-only relation
+| Use the original PostgreSQL snapshot and a certified published pin plus disjoint staged segments. A held reader keeps the installed cut. Without proof or retained payload, refuse the cut. This path requires the fork and a qualified publication provider. An external Iceberg reader observes publication independently.
+| Fresh filtered vector retrieval against canonical records and their structured attributes
+| ProximaDB native path when the visibility and authorization fences admit it
+| Use canonical record identity, exact authorized eligibility, and native exact/vector candidate access where supported. Qualify recall in each selectivity band and check freshness for tombstones and updates. Assess graph or document fusion under their own readiness gates. An Iceberg scan can serve as an exact reference on an equivalent published row universe.
+| Large published scans, analytical joins and grouped aggregates, including TPC-H and TPC-DS shapes
+| ProximaDB DataFusion for a qualified published input. Benchmark PostgreSQL plus FDW and an independent Iceberg engine against the same pins.
+| Column projection, pruning, join placement and resource budgets decide the crossover. A selective PostgreSQL-local join and a wide object-store join have different costs. Keep the existing typed-answer and order gates. The scoped fixture gives no comparative TPC performance result.
+| Batch backfills, rewrites or heavy mutations shared by several engines
+| Run compute against authorized pins and publish through the selected target owner after its write profile qualifies
+| Validate the exact input versions, target precondition and durable outcome. Independent engines can read qualified exports. The scoped FDW cannot become a write route, and the managed append cut cannot certify a rewrite or unknown delete. A consumer with no proof of a fresh native cut must fail the freshness request.
+|===
+
+Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/lakehouse-dev/specs/lakehouse/modules/09-cloud-profiles.md#compatibility-and-refusal-tests[FDW and managed-cut acceptance matrix]. It covers typed outcomes, pre-open refusal, request accounting and provider write admission. Mixed-source SQL may expose a vector of input versions. Support for an atomic multi-input cut requires a separate shared authority and proof.
+
+=== Decision experiments
+
+* *Visibility under publication lag.* Start with published `P=[10]`, commit a staged row `[20]`, take a PostgreSQL snapshot, then commit another `[20]` and publish `C=[10,20,20]`. Two FDW queries explicitly pinned to `P` and `C` return one and three rows. A compatible managed read of the held snapshot returns two using `P` and the first staged segment. The equality of the two `20` values cannot determine overlay membership. Identify segments by sealed IDs. The Anvai Lake SQL drill compares these same pins through the fork FDW, the held managed cut and Trino. Repeat the combined test with stock PostgreSQL as a separate process before qualifying that deployment as a pair. Supply an external append with unknown membership and expire `P`. If no surviving compatible pin and payload can prove the held visibility, require a failure before first output.
+* *Head authority under an ambiguous response.* Let two writers target one immutable object name, then drop a commit response after the catalog applies it. Require original winner bytes, one accepted head transition and recoverable proof for the original attempt. An independently verified read profile can pass all pin tests while this writer experiment fails. Garage v1.1.0 provides that counterexample. An xCatalog REST response alone is insufficient evidence of head adoption. Keep managed writer enablement gated on both controls.
+* *Selective local join versus broad analytical join.* Hold authorization, pins and typed row results constant. Sweep distinct lookup keys, predicate selectivity, key skew, projected width and concurrent clients. Compare actual SQL plans, including repeated foreign scans, one projected/batched scan, and a pushed or partitioned engine join where supported. Repeated probe costs can grow with the number of external executions. A broad scan can amortize those costs and shift the bottleneck to bytes, shuffle, spill or CPU. Independently sweep catalog/storage warmth and the size of the local staged overlay. Record when local visibility requires the managed cut and when an externally pinned read suffices.
+* *Canonical retrieval versus a published exact reference.* Select one eligible row universe and waterline, then compare exact top-k with the native candidate path over corpus size, vector width, filter selectivity, skew and update rate. Count any missing eligible records as an eligibility or freshness defect before interpreting ANN recall. Run cold and warm L1/L2 separately. Publish object API calls by operation, separate from catalog requests, plus p50/p95 latency, transferred bytes, CPU and peak RSS. Prefer the lowest object-request cost among runs meeting accuracy and latency requirements. Derive a crossover from those measurements for that profile.
 
 [[binding]]
 == What crosses the planner and worker boundary
