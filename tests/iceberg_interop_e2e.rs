@@ -232,6 +232,41 @@ async fn materialize_emits_readable_iceberg_table() {
         snapshots[0]["manifest-list"].is_string(),
         "snapshot points at a manifest list"
     );
+    let head = rest_metadata_location(server.rest_port, "region").await;
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+    let url = format!(
+        "http://127.0.0.1:{}/iceberg/v1/namespaces/{NAMESPACE}/tables/region",
+        server.rest_port
+    );
+    // Commit is disabled for the whole operation, including valid update
+    // actions that are outside the old request enum.
+    for updates in [
+        serde_json::json!([]),
+        serde_json::json!([{"action": "remove-snapshots", "snapshot-ids": [41]}]),
+    ] {
+        let response = http
+            .post(&url)
+            .header("X-Tenant-ID", TENANT)
+            .json(&serde_json::json!({"requirements": [], "updates": updates}))
+            .send()
+            .await
+            .expect("commit refusal");
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+        assert_eq!(body["error"]["type"], "BadRequestException");
+    }
+    let response = http
+        .delete(&url)
+        .query(&[("purgeRequested", true)])
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("purge refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rest_metadata_location(server.rest_port, "region").await,
+        head
+    );
     eprintln!("✓ materialize emitted a readable Iceberg table");
 }
 

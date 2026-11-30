@@ -293,7 +293,10 @@ link:https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.
 
 The xCatalog configuration response advertises supported namespace and table endpoints explicitly.
 This prevents a capability-aware client from assuming the protocol's default commit endpoint.
-Immediate create remains advertised. Staged create has a request-specific refusal on that same path.
+Immediate create with the catalog's default layout remains advertised, including the empty ID-zero
+partition and sort markers that standard clients send. Staged create, custom layouts, and explicit
+locations have request-specific refusals on that same path. Namespace discovery lists direct children of its parent.
+A standard purge request fails before removing the table entry.
 Use the endpoint list in a publisher's preflight before allocating objects. PyIceberg checks commit
 support when sending the commit, so its caller must move that check ahead of `Table.append` to prevent
 staging. Keep object credentials read-only for read enrollments and preserve the server-side refusal

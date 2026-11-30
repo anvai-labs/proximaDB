@@ -345,6 +345,8 @@ pub struct IcebergLoadTableResponse {
 pub struct IcebergCreateTableRequest {
     pub name: String,
     pub schema: IcebergSchema,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(rename = "partition-spec", skip_serializing_if = "Option::is_none")]
     pub partition_spec: Option<IcebergPartitionSpec>,
     #[serde(rename = "write-order", skip_serializing_if = "Option::is_none")]
@@ -688,14 +690,38 @@ impl IcebergRestService {
     pub async fn list_namespaces(
         &self,
         tenant: &str,
-        _parent: Option<&str>,
+        parent: Option<&str>,
     ) -> Result<IcebergListNamespacesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        let namespaces = catalog.list_namespaces(None).await?;
-        let mut visible: Vec<Vec<String>> = namespaces
-            .into_iter()
-            .filter_map(|ns| Self::client_namespace(tenant, &ns.levels))
-            .collect();
+        let parent = if let Some(parent) = parent.filter(|value| !value.is_empty()) {
+            let separator = if parent.contains('\x1f') { '\x1f' } else { '.' };
+            let levels: Vec<_> = parent.split(separator).map(str::to_owned).collect();
+            anyhow::ensure!(
+                levels.iter().all(|part| !part.is_empty()),
+                "Bad request: invalid namespace parent"
+            );
+            Self::scoped_namespace(tenant, &levels)
+        } else {
+            vec![tenant.to_owned()]
+        };
+        let mut parent_exists = parent.len() == 1;
+        let mut visible = Vec::new();
+        // Stored multipart namespaces can outlive an explicit parent record.
+        // Expose their intermediate levels when navigating the hierarchy.
+        for namespace in catalog.list_namespaces(None).await? {
+            if let Some(rest) = namespace.levels.strip_prefix(parent.as_slice()) {
+                parent_exists = true;
+                if !rest.is_empty()
+                    && let Some(child) =
+                        Self::client_namespace(tenant, &namespace.levels[..parent.len() + 1])
+                {
+                    visible.push(child);
+                }
+            }
+        }
+        if !parent_exists {
+            return Err(Self::missing_namespace(&parent[1..]));
+        }
         visible.sort();
         visible.dedup();
         Ok(IcebergListNamespacesResponse {
@@ -832,6 +858,20 @@ impl IcebergRestService {
                 "Bad request: staged Iceberg table creation is unsupported. Create and publish through pgwire."
             );
         }
+        // Some Iceberg clients always serialize the canonical defaults.
+        // Accept those markers without admitting a custom physical layout.
+        let default_partition = req
+            .partition_spec
+            .as_ref()
+            .is_none_or(|spec| spec.spec_id == 0 && spec.fields.is_empty());
+        let default_order = req
+            .write_order
+            .as_ref()
+            .is_none_or(|order| order.order_id == 0 && order.fields.is_empty());
+        anyhow::ensure!(
+            req.location.is_none() && default_partition && default_order,
+            "Bad request: explicit Iceberg create location, partition spec and write order are unsupported. Create through pgwire."
+        );
         let catalog = self.catalog_manager.default_catalog().await?;
 
         let identifier =
@@ -1128,7 +1168,6 @@ impl IcebergRestService {
         tenant: &str,
         namespace: Vec<String>,
         table: String,
-        _req: IcebergCommitTableRequest,
     ) -> Result<IcebergCommitTableResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let identifier =
@@ -1340,15 +1379,20 @@ impl IcebergRestService {
             extra: HashMap::new(),
         };
 
-        // Default partition spec: partition by tenant_id (field id=2)
-        let partition_spec = IcebergPartitionSpec {
-            spec_id: 0,
-            fields: vec![IcebergPartitionField {
-                field_id: 1000,
-                source_id: 2, // tenant_id
-                name: "tenant_id".to_string(),
-                transform: "identity".to_string(),
-            }],
+        // Collections retain their tenant partition. Ordinary tables use
+        // the unpartitioned layout of the standard immediate-create request.
+        let (partition_fields, last_partition_id) = if Self::records_collection(schema) {
+            (
+                vec![IcebergPartitionField {
+                    field_id: 1000,
+                    source_id: 2,
+                    name: "tenant_id".to_string(),
+                    transform: "identity".to_string(),
+                }],
+                1000,
+            )
+        } else {
+            (Vec::new(), 999)
         };
 
         // Unsorted by default
@@ -1377,8 +1421,11 @@ impl IcebergRestService {
             current_schema_id: iceberg_schema.schema_id,
             schemas: vec![iceberg_schema],
             default_spec_id: 0,
-            partition_specs: vec![partition_spec],
-            last_partition_id: 1000,
+            partition_specs: vec![IcebergPartitionSpec {
+                spec_id: 0,
+                fields: partition_fields,
+            }],
+            last_partition_id,
             default_sort_order_id: 0,
             sort_orders: vec![sort_order],
             properties,
