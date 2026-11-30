@@ -96,4 +96,7 @@ Emits nothing when the values are consistent.
 {{- if and $store (eq $mode "local_volume") (or (empty .Values.proximadb.durableVolume.deploymentId) (empty .Values.proximadb.durableVolume.controlUrl)) -}}
 {{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set: set proximadb.durableVolume.deploymentId and proximadb.durableVolume.controlUrl (the writer-epoch authority, an object-store URL off the volume). The server refuses to start without them.` -}}
 {{- end -}}
+{{- if and $store (eq $mode "object_store_serverless") (not .Values.persistence.enabled) -}}
+{{- fail `proximadb.storage.durabilityMode is "object_store_serverless" with storage.objectStoreUrl set, but persistence.enabled is false. The mode puts the vector WAL on the object store. It does not move the relational WAL, which holds the acknowledged writes of SQL and document tables and is written under the data directory. With persistence disabled that is an emptyDir, and those writes are lost when the pod is replaced. Set persistence.enabled=true.` -}}
+{{- end -}}
 {{- end -}}

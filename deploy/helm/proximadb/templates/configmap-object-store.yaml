@@ -42,9 +42,11 @@ data:
 
     [storage.wal_config]
     {{- if eq .Values.proximadb.storage.durabilityMode "object_store_serverless" }}
-    # The layout of config/cloud-object-store.toml: the write buffer is on the
-    # object store, and so is the global WAL manifest, which defaults to the
-    # first storage location. Nothing the WAL needs is on the data volume.
+    # The layout of config/cloud-object-store.toml: the write buffer, which is
+    # the vector WAL, is on the object store, and so is the global WAL manifest,
+    # which defaults to the first storage location. The relational WAL is not:
+    # it stays under the data directory, so that directory must be on durable
+    # storage. The chart refuses this mode with persistence disabled.
     write_buffer_directory = "{{ .Values.proximadb.storage.objectStoreUrl }}/wal"
     {{- else }}
     # The write buffer is on the data volume, with data_dir, as in

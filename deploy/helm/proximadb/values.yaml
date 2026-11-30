@@ -62,8 +62,11 @@ proximadb:
     # infers the mode, which only warns when the WAL has no volume.
     # "local_volume": the WAL is fsync'd on a mounted volume — the data volume
     # above, so persistence must be enabled. "object_store_serverless": the
-    # WAL is written to the object store, for compute that cannot mount a
-    # volume. Leave it empty when objectStoreUrl is empty.
+    # vector WAL is written to the object store, for compute that cannot mount
+    # a volume. The relational WAL, which holds the acknowledged writes of SQL
+    # and document tables, stays on the data volume in both modes, so
+    # persistence must be enabled in both.
+    # Leave it empty when objectStoreUrl is empty.
     durabilityMode: ""
     # WAL configuration
     wal:
