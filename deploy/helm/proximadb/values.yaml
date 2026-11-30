@@ -57,11 +57,13 @@ proximadb:
     # with everything on the data volume.
     objectStoreUrl: ""
     # WAL durability mode (TD-METERDIR-1 step 13), passed to the server as
-    # PROXIMADB_WAL_DURABILITY_MODE. "" leaves the mode to be inferred.
+    # PROXIMADB_WAL_DURABILITY_MODE. Required when objectStoreUrl is set, and
+    # no other value is accepted: the server ignores an unknown value and
+    # infers the mode, which only warns when the WAL has no volume.
     # "local_volume": the WAL is fsync'd on a mounted volume — the data volume
     # above, so persistence must be enabled. "object_store_serverless": the
     # WAL is written to the object store, for compute that cannot mount a
-    # volume.
+    # volume. Leave it empty when objectStoreUrl is empty.
     durabilityMode: ""
     # WAL configuration
     wal:

@@ -84,6 +84,12 @@ Emits nothing when the values are consistent.
 {{- define "proximadb.validateValues" -}}
 {{- $store := .Values.proximadb.storage.objectStoreUrl -}}
 {{- $mode := .Values.proximadb.storage.durabilityMode -}}
+{{- if and $mode (not (has $mode (list "local_volume" "object_store_serverless"))) -}}
+{{- fail (printf `proximadb.storage.durabilityMode is %q, which the server does not recognise: it must be "local_volume" or "object_store_serverless". The server ignores an unknown value and infers the mode.` $mode) -}}
+{{- end -}}
+{{- if and $store (not $mode) -}}
+{{- fail `proximadb.storage.objectStoreUrl is set but proximadb.storage.durabilityMode is not. Set it: "local_volume" for compute that can mount a volume (EC2, EKS, ECS on EC2; the WAL on the data volume), or "object_store_serverless" for compute that cannot (the WAL on the object store). Left empty, the server infers the mode from the storage scheme and only warns when the WAL has no volume.` -}}
+{{- end -}}
 {{- if and $store (eq $mode "local_volume") (not .Values.persistence.enabled) -}}
 {{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set, but persistence.enabled is false: the WAL would be written to an emptyDir and lost when the pod is replaced. Set persistence.enabled=true (the data volume is the WAL volume), or use durabilityMode "object_store_serverless".` -}}
 {{- end -}}
