@@ -122,8 +122,8 @@ mod tests {
         ("src/services/dml/tests.rs", 24, "unit tests"),
         (
             "src/services/external_collection/service.rs",
-            1,
-            "unit test",
+            2,
+            "unit tests (TD-METERDIR-1 step 14: the refused registration asserts no row exists)",
         ),
         (
             "src/services/snapshot/coordinator.rs",
@@ -173,13 +173,20 @@ mod tests {
         ("src/network/shared_services.rs", 2, "startup wiring"),
         (
             "src/services/collection/manager.rs",
-            16,
-            "collection writer/reader internals; request paths apply the ownership rule",
+            22,
+            "collection writer/reader internals; request paths apply the ownership rule; the \
+             at-rest pass reads every row to write its byte figure (no request reaches it); the \
+             rest are unit tests",
         ),
         (
             "src/services/ddl/mod.rs",
-            4,
+            6,
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
+        ),
+        (
+            "src/services/operations/catalog_bulk_write.rs",
+            2,
+            "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
         ),
         ("src/services/discovery/executor.rs", 1, "unit test"),
         ("src/services/snapshot/coordinator.rs", 1, "unit test"),
