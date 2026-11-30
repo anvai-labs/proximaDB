@@ -291,6 +291,13 @@ Other layouts require their own read qualification where `load_table` can synthe
 link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST service] ·
 link:https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml[Iceberg REST contract]
 
+Qualify capability discovery separately from the server refusal. xCatalog's configuration response
+omits `endpoints`, so Iceberg clients can assume the default commit endpoint exists and stage objects
+before learning that commit is disabled. Keep write enrollment closed. Before enabling general REST
+client discovery, advertise the verified endpoint set and run an independent client that declines an
+unsupported append before uploading any objects. Preserve server-side refusal for clients that still
+send the request. link:https://raw.githubusercontent.com/apache/iceberg/main/open-api/rest-catalog-open-api.yaml[Iceberg REST configuration contract]
+
 First reuse the same profile fixtures, typed errors, capability receipts and object-request
 accounting in both products. Preserve each product's internal catalog interfaces and WAL format.
 Start with pinned read interchange through xCatalog and Lakekeeper, then repeat the same read
