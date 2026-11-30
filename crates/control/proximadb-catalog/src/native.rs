@@ -293,6 +293,65 @@ enum ScanMode {
     Lenient,
 }
 
+/// Directory, relative to the catalog's root, that holds the native catalog's
+/// own control files: the durable `object_id` index and object files, the
+/// account registry, the identity high-water mark and the migration marker.
+/// Every `*_rel()` below that names it composes it from this constant.
+///
+/// These are the server's own records, not a tenant's: a key under this
+/// directory names no tenant (TD-METERDIR-1 step 12).
+pub const SYSTEM_CATALOG_DIR: &str = "_syscat";
+
+/// `true` when `key`, taken relative to the catalog's root, lies under
+/// [`SYSTEM_CATALOG_DIR`] — the inverse of the `*_rel()` builders that name
+/// it. Matches on a segment boundary: `_syscat` exactly, or `_syscat/…`, so
+/// `_syscatalog/x` is not under it.
+pub fn is_system_catalog_key(key: &str) -> bool {
+    key.strip_prefix(SYSTEM_CATALOG_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod system_catalog_key_tests {
+    use super::*;
+
+    /// The builders name the directory; the inverse reads every one of them
+    /// back, and refuses a near miss.
+    #[test]
+    fn every_system_catalog_key_reads_back_through_the_inverse() {
+        for rel in [
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::object_file_rel(u64::MAX),
+            NativeCatalog::objects_dir_rel(),
+            NativeCatalog::migration_marker_rel(),
+            NativeCatalog::account_registry_rel(),
+            NativeCatalog::identity_high_water_rel(),
+        ] {
+            assert!(is_system_catalog_key(&rel), "{rel}");
+        }
+        // The pre-rename index location is not under it.
+        assert_eq!(
+            NativeCatalog::legacy_object_index_rel(),
+            "metadata/object_index.json"
+        );
+        assert!(!is_system_catalog_key(
+            &NativeCatalog::legacy_object_index_rel()
+        ));
+        assert!(is_system_catalog_key(SYSTEM_CATALOG_DIR));
+        assert!(is_system_catalog_key("_syscat/objects/1.json"));
+        for no in [
+            "",
+            "_syscatx",
+            "_syscatalog/x",
+            "_sysca",
+            "metadata/_syscat/x",
+            "data/t/_syscat/shard/x",
+        ] {
+            assert!(!is_system_catalog_key(no), "{no:?}");
+        }
+    }
+}
+
 impl NativeCatalog {
     /// ADR-031 / TD-181: mint a catalog `object_id` from the single system-wide
     /// sequence. Allocates a fresh id when `existing` is `None`; otherwise adopts
@@ -844,12 +903,12 @@ impl NativeCatalog {
     // restarts (a drift would silently relocate every typed-path object).
 
     fn account_registry_rel() -> String {
-        "_syscat/account_registry.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/account_registry.json")
     }
 
     /// TD-PATH-2: durable identity high-water sidecar path.
     fn identity_high_water_rel() -> String {
-        "_syscat/identity_high_water.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/identity_high_water.json")
     }
 
     /// Snapshot the identity high-water atomics to the sidecar. Called on
@@ -1153,7 +1212,7 @@ impl NativeCatalog {
     /// subtree. See [`legacy_object_index_rel`](Self::legacy_object_index_rel)
     /// for the pre-rename location read as a migration fallback.
     fn object_index_rel() -> String {
-        "_syscat/index.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/index.json")
     }
 
     /// TD-181 P1: the pre-rename index location (`metadata/object_index.json`),
@@ -1168,18 +1227,18 @@ impl NativeCatalog {
     /// globally-unique `object_id`, so identical names across tenants never
     /// collide. `list_tables` resolves names through the durable index (S2b).
     fn object_file_rel(object_id: u64) -> String {
-        format!("_syscat/objects/{object_id}.json")
+        format!("{SYSTEM_CATALOG_DIR}/objects/{object_id}.json")
     }
 
     /// TD-181 P3: directory holding the oid-keyed object files, scanned to rebuild
     /// the durable index (so oid-only tables with no legacy shadow are recovered).
     fn objects_dir_rel() -> String {
-        "_syscat/objects".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/objects")
     }
 
     /// TD-181 P3 (S2a): relative key for the layout migration marker.
     fn migration_marker_rel() -> String {
-        "_syscat/_migration.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/_migration.json")
     }
 
     /// TD-181 P3 (S2a): presence-based, default-OFF gate for object_id-keyed
