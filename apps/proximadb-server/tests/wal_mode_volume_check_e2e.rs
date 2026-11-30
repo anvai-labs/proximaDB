@@ -394,11 +394,46 @@ async fn an_existing_directory_with_no_volume_mounted_is_refused_before_an_ident
             OVERRIDE,
         ],
     );
+    // The directories, the ownership lease and the durable-locations record
+    // are on the volume by the time the preflight runs. What it comes before
+    // is the control log, the volume identity and the writer epoch.
     assert!(
         !layout.vol.join("_control").exists(),
-        "nothing is written to a volume that is not mounted"
+        "the control log must not be created on a volume whose root fails the check"
     );
     assert!(!layout.volume_identity().exists());
+    Ok(())
+}
+
+/// The mode reaches the server through its environment mirror as well as the
+/// file; that is how the Helm chart passes it. A mode declared only by
+/// `PROXIMADB_WAL_DURABILITY_MODE` is enforced like one written in the file.
+/// That holds only if the boot stamps the environment's value before the
+/// volume check reads the mode.
+#[tokio::test]
+async fn a_mode_declared_only_by_the_environment_is_refused_like_one_in_the_file()
+-> anyhow::Result<()> {
+    let layout = Layout::new()?;
+    let work = Work(tempfile::tempdir()?);
+    let case = Case {
+        durability_mode: None,
+        object_store_data: true,
+        env: vec![("PROXIMADB_WAL_DURABILITY_MODE", "local_volume".to_string())],
+        ..Case::local_only(&layout._tmp.path().join("standalone"))
+    };
+    let printed = refused(&case, work.cwd()).await?;
+    assert_names(
+        &printed,
+        &[
+            "refusing to start",
+            "declared local_volume",
+            "no durable volume is configured",
+        ],
+    );
+    assert!(
+        !printed.contains("inferred as local_volume"),
+        "a mode declared by the environment must not be reported as inferred:\n{printed}"
+    );
     Ok(())
 }
 
