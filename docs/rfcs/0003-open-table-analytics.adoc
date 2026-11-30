@@ -332,6 +332,28 @@ it has acknowledged. The object-store log can advance beyond that generation.
 A listing that ends below the acknowledgement yields an unavailable result,
 even if the remaining archive is readable.
 
+*Garage v1.1.0 local release evidence, 2026-11-29.* ProximaDB `0bea9f445` and
+the Anvai Lake FDW at `6f234278926` on stock PostgreSQL 19 passed exact reads
+against a disposable single-node Garage instance (image ID `fdb8272fcbe6`).
+Serial fixture setup made four Iceberg v2 publications. PyIceberg matched the
+FDW's retained rows after head advance. Current and retained reads each used
+eight FDW S3 GET/HEAD requests. Expiry returned `22023` after one metadata GET.
+A concealed tenant lookup returned `42P01`. A corrupt or missing acknowledged
+head returned `08000` even with an older archive present. Those catalog
+refusals made zero FDW storage requests. Restoring the head recovered the same
+pin. Garage's read-only fixture identity was denied writes and sibling-bucket
+access.
+
+The same Garage profile accepted a second `If-None-Match: *` PUT over an
+existing key, and the subsequent read returned the new bytes. Its two-contender
+create test also failed the single-winner criterion. Qualify conditional
+publication by endpoint, version and SDK configuration. Before enabling a
+managed writer, require a collision to preserve the first bytes and a
+concurrent create to produce one winner. Operations that replace an existing
+head require separate validator-based replacement and lost-response tests.
+The Garage receipt establishes local scoped reads only. See
+link:../10-quality/td/TD-LEASE-INFRA-1-ownership-publication-consolidation.adoc[conditional publication prerequisites].
+
 [[binding]]
 == What crosses the planner and worker boundary
 
