@@ -7,13 +7,14 @@
 #   s3://bucket/proximadb/prod
 #   adls://container/proximadb/prod
 #
-# server.data_dir remains a local working volume for caches/staging only. The
-# collection catalog, WAL, SST segments, and indexes are rooted below the
-# object-store URL so a replacement VM can recover with an empty local disk.
+# server.data_dir remains a local working volume for caches/staging only, with
+# one exception named below. The collection catalog, the vector WAL, SST
+# segments, and indexes are rooted below the object-store URL so a replacement
+# VM can recover with an empty local disk.
 #
 # TD-METERDIR-1 step 13: this preset DECLARES the WAL durability mode
-# (object_store_serverless). The WAL is written to the object store, one PUT
-# per batch, so it survives the compute being replaced without a volume. Do
+# (object_store_serverless). The vector WAL is written to the object store, one
+# PUT per batch, so it survives the compute being replaced without a volume. Do
 # not set wal_local_dir or PROXIMADB_WAL_LOCAL_DIR with it: a local WAL root
 # contradicts a serverless preset, and the server refuses to start. For a
 # launch type that can mount a volume (EC2, EKS, ECS on EC2) use

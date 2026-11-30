@@ -35,8 +35,8 @@
 //! volume's root is on a filesystem of its own. `PROXIMADB_WAL_MOUNT_CHECK_DISABLE`
 //! turns the first and the last of those into one boot warning; it never
 //! lifts the every-root-on-the-volume refusal. A declared
-//! `object_store_serverless` with an explicit local WAL root is a conflict and
-//! is refused. A declared `object_store_serverless` on a deployment with
+//! `object_store_serverless` with an explicit local WAL root, on a deployment
+//! with object-store data, is a conflict and is refused. A declared `object_store_serverless` on a deployment with
 //! object-store data boots with one warning: the mode moves the vector WAL to
 //! the object store and leaves the relational WAL under `data_dir`, on local
 //! storage. An INFERRED `local_volume` is never refused by this preflight:
@@ -390,8 +390,11 @@ pub(crate) struct VolumeFacts {
 pub(crate) enum WalBootVerdict {
     /// Nothing to report.
     Clear,
-    /// Boot, and say this once: the operator override, or a configuration
-    /// whose mode was only inferred.
+    /// Boot, and say this once: the operator override; a configuration whose
+    /// `local_volume` mode was only inferred; or a declared
+    /// `object_store_serverless` mode, whose relational WAL stays under
+    /// `data_dir`. Printed on every such boot: the server cannot see whether
+    /// that directory is on durable storage.
     Warn(String),
     /// Refuse to start.
     Refuse(String),

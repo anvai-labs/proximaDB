@@ -5,7 +5,7 @@
 //! * `local_volume` declared, collection data on an object store, no durable
 //!   volume: refused, naming the volume settings;
 //! * the same with a durable volume whose root is an existing plain directory
-//!   (what an unmounted volume looks like): refused before `_control` is
+//!   (a root at which nothing is mounted): refused before `_control` is
 //!   created on it and before a volume identity is recorded, naming the mount
 //!   point;
 //! * the same with the WAL root outside the volume: refused by name, with the
@@ -17,8 +17,12 @@
 //! * the two presets under `config/`, loaded by the real binary as shipped:
 //!   each declares a mode the server enforces;
 //! * the override: the unmounted configuration boots, with its warning;
-//! * a legacy configuration (mode inferred): boots, with the migration warning;
-//! * local-only storage: boots unchanged.
+//! * `object_store_serverless` declared with object-store data and no local WAL
+//!   root: boots, with the warning that the relational WAL stays under
+//!   `data_dir`;
+//! * a legacy configuration (`local_volume` inferred): boots, with the migration
+//!   warning;
+//! * local-only storage: boots unchanged, whatever the mode.
 //!
 //! The probe here is the real one (`stat(2)`); nothing is injected. A
 //! temporary directory is not on a filesystem of its own, which is exactly
@@ -759,7 +763,7 @@ async fn a_declared_serverless_mode_boots_with_the_relational_wal_warning() -> a
 #[tokio::test]
 async fn local_only_storage_boots_unchanged() -> anyhow::Result<()> {
     let layout = Layout::new()?;
-    for durability_mode in [None, Some("local_volume")] {
+    for durability_mode in [None, Some("local_volume"), Some("object_store_serverless")] {
         let work = Work(tempfile::tempdir()?);
         let case = Case {
             durability_mode,
