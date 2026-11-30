@@ -334,7 +334,7 @@ pub async fn create_table(
     Path(catalog): Path<String>,
     Json(req): Json<CreateTableRequest>,
 ) -> ApiResult<Json<CreateTableResponse>> {
-    let _operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
+    let operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
     info!(
         "Creating table: {}.{}.{}",
         catalog,
@@ -348,11 +348,17 @@ pub async fn create_table(
         .await
         .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog, e)))?;
 
-    let schema = req
+    let mut schema = req
         .schema
         .as_ref()
         .ok_or_else(|| ApiError::InvalidArgument("Table schema is required".to_string()))
         .and_then(convert_table_schema_from_proto)?;
+    // TD-METERDIR-1 step 14: an operator-authenticated request creates the row,
+    // so the row records that operator's authenticated identity as its owner.
+    // `owner` is system-written: whatever the request carried is replaced.
+    schema
+        .properties
+        .insert("owner".to_string(), operator.clone());
     let identifier = TableIdentifier::new(req.namespace.clone(), req.name.clone());
 
     let created_schema = catalog
