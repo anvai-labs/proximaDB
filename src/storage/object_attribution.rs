@@ -48,9 +48,15 @@
 //!
 //! "catalog" in the table means: a live row claims the root → Tenant,
 //! `ClaimedByCatalog`; the row records no owner → Unattributed,
-//! `OwnerAbsent`; no row claims it and the catalog read succeeded →
+//! `OwnerAbsent`; the row's owner signals conflict → Unresolved,
+//! `ConflictingOwners`; no row claims it and the catalog read succeeded →
 //! Unattributed, `DropLeftover`; the catalog read failed → Unresolved,
-//! `CatalogReadFailed`.
+//! `CatalogReadFailed`. A row's owner is read with
+//! [`proximadb_tenant::collection_owner`] and nothing else: the repository's
+//! one rule. The `tenant:<id>` tag records the owner; the `owner` field is an
+//! owner only under the `tenant_isolated:true` flag; a row with neither
+//! records no owner; when the signals disagree no tenant may resolve the row,
+//! so billing does not guess either.
 //!
 //! Three rules carry weight beyond the table:
 //!
@@ -175,7 +181,7 @@ use proximadb_proto::proximadb_v1::Collection;
 use proximadb_storage_common::storage_path::{
     CollectionRootKey, StoragePath, strip_segment_prefix,
 };
-use proximadb_tenant::validate_request_tenant;
+use proximadb_tenant::{CollectionOwner, collection_owner, validate_request_tenant};
 
 use crate::cluster::partition_lease::PartitionLeaseStore;
 use crate::cluster::writer_epoch;
@@ -280,7 +286,8 @@ pub enum UnattributedReason {
     /// A collection root, legacy or typed, that no live collection claims,
     /// with the catalog read succeeded.
     DropLeftover,
-    /// A live collection claims the root but records no owner.
+    /// A live collection claims the root but records no owner: no tenant
+    /// resolves the row, so its bytes are the operator's line.
     OwnerAbsent,
     /// A graph of the default tenant: its id stays bare and names no tenant.
     DefaultTenantGraph,
@@ -302,6 +309,16 @@ pub enum UnresolvedReason {
     /// live row shares (two tenants' collections with one name); the scan
     /// cannot say which one owns the file.
     AmbiguousCollectionKey { collection: String },
+    /// A live row claims the root but its recorded owner signals name more
+    /// than one tenant. No tenant may resolve such a row; the scan does not
+    /// guess either.
+    ConflictingOwners {
+        /// What names the row: the `Collection.id`, or the collection key an
+        /// index file names.
+        collection_id: String,
+        /// The tenants the signals name.
+        tenants: Vec<String>,
+    },
     /// The key lies under no configured base in its container, so no rule
     /// was evaluated for it.
     NotUnderConfiguredRoot,
@@ -411,10 +428,10 @@ pub struct CatalogView {
     /// Sorted by container, then longest key prefix first, so the first
     /// match is the most specific base.
     bases: Vec<BaseIndex>,
-    /// `Collection.id` → recorded owner (`None`: the row records none).
-    legacy: HashMap<String, Option<String>>,
+    /// `Collection.id` → the owner its row records.
+    legacy: HashMap<String, CollectionOwner>,
     /// Typed root, as `DrCollectionPath::typed_root_prefix` emits it → owner.
-    typed: HashMap<String, Option<String>>,
+    typed: HashMap<String, CollectionOwner>,
     /// Collection id or name, for index-persistence keys → owner, or
     /// ambiguous when two live rows share the key under different owners.
     index_keys: HashMap<String, IndexKeyOwner>,
@@ -429,7 +446,7 @@ struct BaseIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IndexKeyOwner {
-    One(Option<String>),
+    One(CollectionOwner),
     Ambiguous,
 }
 
@@ -441,10 +458,11 @@ impl CatalogView {
     /// its storage assignment carries the typed triple (registered whether or
     /// not `PROXIMADB_TYPED_PATHS` is on: a restart can flip which layout is
     /// written, so both can hold objects), and its index-persistence keys
-    /// under its id and its name. An owner that is absent or blank records no
-    /// owner. Two bases with the same container and prefix keep the first.
-    /// Two rows that share a key keep the first as well, except that a
-    /// shared index key with different owners becomes ambiguous.
+    /// under its id and its name. Its owner is whatever
+    /// [`proximadb_tenant::collection_owner`] reads off it. Two bases with the
+    /// same container and prefix keep the first. Two rows that share a key
+    /// keep the first as well, except that a shared index key whose rows
+    /// record different owners becomes ambiguous.
     pub fn build(
         bases: &[ConfiguredBase],
         rows: &[Collection],
@@ -480,15 +498,12 @@ impl CatalogView {
                 .then(a.key_prefix.cmp(&b.key_prefix))
         });
         for row in rows {
-            let owner = row
-                .config
-                .as_ref()
-                .and_then(|config| config.owner.as_deref())
-                .map(str::trim)
-                .filter(|owner| !owner.is_empty())
-                .map(str::to_string);
+            // The repository's one rule for a row's owner, and nothing else.
+            let owner = collection_owner(row);
             if !row.id.is_empty() {
-                view.legacy.entry(row.id.clone()).or_insert(owner.clone());
+                view.legacy
+                    .entry(row.id.clone())
+                    .or_insert_with(|| owner.clone());
             }
             if let Some(identity) =
                 typed_identity_from_storage_assignment(row.storage_assignment.as_ref())
@@ -496,7 +511,7 @@ impl CatalogView {
                     DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
                         .typed_root_prefix()
             {
-                view.typed.entry(root).or_insert(owner.clone());
+                view.typed.entry(root).or_insert_with(|| owner.clone());
             }
             let name = row
                 .config
@@ -586,19 +601,30 @@ impl CatalogView {
         }
     }
 
-    /// The four-way decision for a collection root: claimed with an owner,
-    /// claimed without one, unclaimed with the catalog read succeeded, or
-    /// unclaimed because the catalog read failed.
-    fn decide(&self, owner: Option<&Option<String>>, collection_id: &str) -> Attribution {
+    /// The decision for a collection root. `owner` is what the claiming row
+    /// records ([`proximadb_tenant::collection_owner`]), or `None` when no
+    /// row claims it: a recorded tenant → Tenant; nothing recorded →
+    /// Unattributed, the operator's line, since no tenant resolves the row;
+    /// conflicting signals → Unresolved, since no tenant may resolve the row
+    /// and billing must not guess; unclaimed with the catalog read succeeded
+    /// → Unattributed, a drop leftover; unclaimed because the read failed →
+    /// Unresolved.
+    fn decide(&self, owner: Option<&CollectionOwner>, collection_id: &str) -> Attribution {
         match owner {
-            Some(Some(tenant)) => Attribution::Tenant {
+            Some(CollectionOwner::Tenant(tenant)) => Attribution::Tenant {
                 tenant: tenant.clone(),
                 evidence: TenantEvidence::ClaimedByCatalog {
                     collection_id: collection_id.to_string(),
                 },
             },
-            Some(None) => Attribution::Unattributed {
+            Some(CollectionOwner::Unattributed) => Attribution::Unattributed {
                 reason: UnattributedReason::OwnerAbsent,
+            },
+            Some(CollectionOwner::Conflicting(tenants)) => Attribution::Unresolved {
+                reason: UnresolvedReason::ConflictingOwners {
+                    collection_id: collection_id.to_string(),
+                    tenants: tenants.clone(),
+                },
             },
             None => match &self.catalog_read {
                 CatalogRead::Failed { error } => Attribution::Unresolved {
@@ -887,7 +913,10 @@ mod tests {
         ConfiguredBase::from_url(url, role).unwrap()
     }
 
-    /// A catalog row as `list_collections` hands it over.
+    /// A catalog row as `list_collections` hands it over. An owner is recorded
+    /// the way create records it (`proximadb_tenant::stamp_collection_owner`:
+    /// the `tenant:` tag, the `tenant_isolated:true` flag and the `owner`
+    /// field, written together). `None` leaves the row with no owner signal.
     fn row(
         id: &str,
         name: &str,
@@ -895,13 +924,16 @@ mod tests {
         location: &str,
         typed: Option<(u32, u16, u32)>,
     ) -> Collection {
+        let mut config = CollectionConfig {
+            name: name.to_string(),
+            ..CollectionConfig::default()
+        };
+        if let Some(owner) = owner {
+            proximadb_tenant::stamp_collection_owner(&mut config, owner);
+        }
         Collection {
             id: id.to_string(),
-            config: Some(CollectionConfig {
-                name: name.to_string(),
-                owner: owner.map(str::to_string),
-                ..CollectionConfig::default()
-            }),
+            config: Some(config),
             storage_assignment: Some(StorageAssignment {
                 base_location: location.to_string(),
                 typed_account_id: typed.map(|t| t.0),
@@ -1727,12 +1759,23 @@ mod tests {
             unattributed(UnattributedReason::OwnerAbsent)
         );
         assert_eq!(attribute(BUCKET, &absent, &succeeded).tenant_id(), None);
-        // A blank owner counts as absent.
-        let blank = CatalogView::build(
-            &bases(),
-            &[row("5", "blank", Some("  "), "s3://b/data", None)],
-            CatalogRead::Succeeded,
-        );
+        // A blank `owner` field with no tag records no owner either (create
+        // never stamps a blank tenant; this row is built by hand).
+        let blank_row = Collection {
+            id: "5".to_string(),
+            config: Some(CollectionConfig {
+                name: "blank".to_string(),
+                owner: Some("  ".to_string()),
+                ..CollectionConfig::default()
+            }),
+            storage_assignment: Some(StorageAssignment {
+                base_location: "s3://b/data".to_string(),
+                ..StorageAssignment::default()
+            }),
+            ..Collection::default()
+        };
+        assert_eq!(collection_owner(&blank_row), CollectionOwner::Unattributed);
+        let blank = CatalogView::build(&bases(), &[blank_row], CatalogRead::Succeeded);
         assert_eq!(
             attribute(BUCKET, &under(STORE, "5/x"), &blank),
             unattributed(UnattributedReason::OwnerAbsent)
@@ -1978,6 +2021,149 @@ mod tests {
                 &view
             ),
             unattributed(UnattributedReason::DropLeftover)
+        );
+    }
+
+    /// The owner of a claimed root is read with the repository's one rule,
+    /// `proximadb_tenant::collection_owner`, not off the `owner` field alone:
+    /// the `tenant:<id>` tag records the owner, the `owner` field is one only
+    /// under `tenant_isolated:true`, and conflicting signals resolve to no
+    /// tenant. The three inputs the review ran.
+    #[test]
+    fn a_rows_owner_is_read_with_the_repositorys_one_rule() {
+        let legacy = key(format!("{}/x.pax", legacy_dir("key-acme", "77")));
+        let typed = format!(
+            "data/tenants/key-acme/{}x.pax",
+            typed_root(CollectionIdentity {
+                account_id: 7,
+                namespace_id: 5,
+                collection_id: 9
+            })
+        );
+        let index = key(
+            crate::index::axis::management::manager::AxisManager::index_persist_key(
+                "s3://b/idx",
+                "77",
+            ),
+        );
+
+        // 1. The `tenant:` tag alone records the owner.
+        let mut tagged = row(
+            "77",
+            "orders",
+            None,
+            "s3://b/data/tenants/key-acme",
+            Some((7, 5, 9)),
+        );
+        tagged.config.as_mut().unwrap().tags = vec!["tenant:owner-acme".to_string()];
+        assert_eq!(
+            collection_owner(&tagged),
+            CollectionOwner::Tenant("owner-acme".to_string())
+        );
+        let view = CatalogView::build(&bases(), &[tagged], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute(BUCKET, &legacy, &view),
+            claimed("owner-acme", "77")
+        );
+        assert_eq!(
+            attribute(BUCKET, &typed, &view),
+            claimed("owner-acme", "accounts/000007/005/000009/")
+        );
+        assert_eq!(
+            attribute(BUCKET, &index, &view),
+            claimed("owner-acme", "77")
+        );
+
+        // 2. An `owner` field without the isolation flag is a display value,
+        //    not ownership: no tenant resolves the row, neither the named one
+        //    nor the default. Its bytes are the operator's line.
+        let mut display = row("77", "orders", None, "s3://b/data/tenants/key-acme", None);
+        display.config.as_mut().unwrap().owner = Some("globex".to_string());
+        assert_eq!(collection_owner(&display), CollectionOwner::Unattributed);
+        assert!(!proximadb_tenant::collection_visible_to(
+            &display,
+            Some("globex")
+        ));
+        let view = CatalogView::build(&bases(), &[display], CatalogRead::Succeeded);
+        let got = attribute(BUCKET, &legacy, &view);
+        assert_eq!(got, unattributed(UnattributedReason::OwnerAbsent));
+        assert_ne!(got.tenant_id(), Some("globex"));
+        assert!(got.is_operator_line());
+
+        // 3. Conflicting signals: no tenant may resolve the row, so the scan
+        //    does not guess either. Unresolved, naming the row and the tenants.
+        let mut conflicting = row(
+            "77",
+            "orders",
+            None,
+            "s3://b/data/tenants/key-acme",
+            Some((7, 5, 9)),
+        );
+        {
+            let config = conflicting.config.as_mut().unwrap();
+            config.tags = vec![
+                "tenant:owner-acme".to_string(),
+                proximadb_tenant::ownership::TENANT_ISOLATED_TAG.to_string(),
+            ];
+            config.owner = Some("globex".to_string());
+        }
+        assert_eq!(
+            collection_owner(&conflicting),
+            CollectionOwner::Conflicting(vec!["globex".to_string(), "owner-acme".to_string()])
+        );
+        assert!(!proximadb_tenant::collection_visible_to(
+            &conflicting,
+            Some("owner-acme")
+        ));
+        let view = CatalogView::build(&bases(), &[conflicting], CatalogRead::Succeeded);
+        let expected = Attribution::Unresolved {
+            reason: UnresolvedReason::ConflictingOwners {
+                collection_id: "77".to_string(),
+                tenants: vec!["globex".to_string(), "owner-acme".to_string()],
+            },
+        };
+        assert_eq!(attribute(BUCKET, &legacy, &view), expected);
+        assert!(attribute(BUCKET, &legacy, &view).is_unresolved());
+        assert!(!attribute(BUCKET, &legacy, &view).is_operator_line());
+        assert_eq!(attribute(BUCKET, &index, &view), expected);
+        assert_eq!(
+            attribute(BUCKET, &typed, &view),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::ConflictingOwners {
+                    collection_id: "accounts/000007/005/000009/".to_string(),
+                    tenants: vec!["globex".to_string(), "owner-acme".to_string()],
+                }
+            }
+        );
+
+        // An index file keyed by a name that two live rows share is claimed
+        // when they record the same owner, and unresolved when they do not.
+        let both = vec![
+            row("91", "shared", Some("owner-c"), "s3://b/data", None),
+            row("92", "shared", Some("owner-c"), "s3://b/data", None),
+            row("93", "split", Some("owner-c"), "s3://b/data", None),
+            row("94", "split", Some("owner-d"), "s3://b/data", None),
+        ];
+        let view = CatalogView::build(&bases(), &both, CatalogRead::Succeeded);
+        let file = |name: &str| {
+            key(
+                crate::index::axis::management::manager::AxisManager::index_persist_key(
+                    "s3://b/idx",
+                    name,
+                ),
+            )
+        };
+        assert_eq!(
+            attribute(BUCKET, &file("shared"), &view),
+            claimed("owner-c", "shared")
+        );
+        assert_eq!(
+            attribute(BUCKET, &file("split"), &view),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::AmbiguousCollectionKey {
+                    collection: "split".to_string()
+                }
+            }
         );
     }
 
