@@ -687,7 +687,7 @@ pub(crate) fn object_store_write_base_path(
     // string-resolved path (mixed-read-safe; env gate OFF).
     let tenant_id = tenant_context
         .map(|tc| tc.tenant_id.as_str())
-        .unwrap_or("default_tenant");
+        .unwrap_or(crate::services::dml::DEFAULT_TENANT_PLACEHOLDER);
     // ADR-074 S1 (C.2): source the namespace id from the identity context
     // (threaded via the `From<&MiddlewareTenantContext>` bridge), not a hardcoded
     // storage-layer constant. `None` (single-tenant / not yet threaded) falls
@@ -710,6 +710,14 @@ pub(crate) fn object_store_write_base_path(
     .expect("DrPathBuilder failed to construct valid tenant-isolated path");
 
     dr_path.root_prefix()
+}
+
+/// The tenant segment the record store writes when no tenant was resolved is
+/// a placeholder, not a tenant: [`crate::services::dml::DEFAULT_TENANT_PLACEHOLDER`].
+/// A key under `data/{placeholder}/…` therefore names no tenant (TD-METERDIR-1
+/// step 12). The inverse of that one choice of [`object_store_write_base_path`].
+pub(crate) fn is_no_tenant_placeholder(tenant_segment: &str) -> bool {
+    tenant_segment == crate::services::dml::DEFAULT_TENANT_PLACEHOLDER
 }
 
 fn mutation_kind_label(kind: TableRecordMutationKind) -> &'static str {

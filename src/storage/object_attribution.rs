@@ -30,7 +30,7 @@
 //! | 1 | `_operator/leases/…`, `_catalog/leases/…` | Operator, `PartitionLease` | `PartitionLeaseStore::operator_rooted_prefix`, `DrPathBuilder::parse_partition_lease_prefix` |
 //! | 1 | `_operator/…` | Operator, `OperatorPrefix` | `DrPathBuilder::parse_operator_subprefix` |
 //! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
-//! | 1 | `_syscat/…` | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_system_catalog_key` |
+//! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
@@ -39,7 +39,7 @@
 //! | 2 | `mlflow_artifacts_v2/{len}/{hex}/…` | Tenant, `NamedInKey` | `mlflow_artifact_s3::parse_artifact_tenant_prefix` |
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
-//! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey` | `DrTenantSystemPath::parse_tenant_root` |
+//! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment, Tenant only on an owner match, else Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
@@ -60,7 +60,13 @@
 //!
 //! Three rules carry weight beyond the table:
 //!
-//! * **A tenant named in the key is read from the key** — through rows 2.
+//! * **A tenant named in the key is read from the key** — through rows 2,
+//!   with two exceptions that name none. The record store writes
+//!   `data/default_tenant/…` where no tenant was resolved: that placeholder
+//!   is not a tenant, and the object is Unattributed, `NoTenantResolved`. And
+//!   the default tenant is not one case but two, as the TD decides: its graph
+//!   keeps a bare id and is Unattributed, `DefaultTenantGraph`, while
+//!   `data/default/…` names the tenant `default` and is that tenant's.
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
 //! * **A collection root's owner is the catalog's, not the key's.** A legacy
@@ -310,6 +316,10 @@ pub enum UnattributedReason {
     QueueObject,
     /// The key names no tenant and no collection root.
     KeyNamesNoTenant,
+    /// The key carries the placeholder the record store writes where no
+    /// tenant was resolved (`data/default_tenant/…`). The placeholder is not
+    /// a tenant, and nothing ties the object to one.
+    NoTenantResolved,
 }
 
 /// What the scan needed and could not get.
@@ -800,7 +810,9 @@ fn operator_reason(rel: &str) -> Option<OperatorReason> {
     if writer_epoch::is_control_log_key(rel) {
         return Some(OperatorReason::ControlLog);
     }
-    if proximadb_catalog::native::is_system_catalog_key(rel) {
+    // The fallback (native) catalog's own files: `_syscat/…` and the
+    // name-keyed `metadata/…`.
+    if proximadb_catalog::native::is_native_catalog_key(rel) {
         return Some(OperatorReason::FallbackCatalog);
     }
     if parse_global_manifest_key(rel).is_some() {
@@ -872,10 +884,18 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
             },
         });
     }
-    // A tenant the key names outright.
-    tenant_named_in_key(rel).map(|tenant| Attribution::Tenant {
-        tenant,
-        evidence: TenantEvidence::NamedInKey,
+    // A tenant the key names outright — except the record store's
+    // placeholder for "no tenant was resolved", which is not a tenant.
+    tenant_named_in_key(rel).map(|tenant| {
+        if crate::services::record_store::is_no_tenant_placeholder(&tenant) {
+            return Attribution::Unattributed {
+                reason: UnattributedReason::NoTenantResolved,
+            };
+        }
+        Attribution::Tenant {
+            tenant,
+            evidence: TenantEvidence::NamedInKey,
+        }
     })
 }
 
@@ -1162,6 +1182,9 @@ mod tests {
             namespace_id: u16::MAX,
             collection_id: u32::MAX,
         };
+        // The record store's root for a write that resolved no tenant.
+        let no_tenant = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        assert_eq!(no_tenant, "data/default_tenant/ns_default/orders/");
         #[cfg(feature = "axis")]
         let ivf = |collection: &str| {
             key(
@@ -1432,6 +1455,26 @@ mod tests {
                 key(format!("{}/x.pax", legacy_dir("key-gone", "123456"))),
                 unattributed(UnattributedReason::DropLeftover),
             ),
+            (
+                "the fallback catalog: its namespace index",
+                under(META, "metadata/namespaces.json"),
+                operator(OperatorReason::FallbackCatalog),
+            ),
+            (
+                "the fallback catalog: a legacy table file",
+                under(META, "metadata/tables/default/orders.json"),
+                operator(OperatorReason::FallbackCatalog),
+            ),
+            (
+                "the fallback catalog: the pre-rename object index",
+                under(META, "metadata/object_index.json"),
+                operator(OperatorReason::FallbackCatalog),
+            ),
+            (
+                "record store: written where no tenant was resolved",
+                under(STORE, &format!("{no_tenant}data/x.parquet")),
+                unattributed(UnattributedReason::NoTenantResolved),
+            ),
         ];
         // The index-persistence rows need the AXIS manager, which exists only
         // with the `axis` feature.
@@ -1459,7 +1502,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 32 } else { 30 },
+            if cfg!(feature = "axis") { 36 } else { 34 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -1508,6 +1551,11 @@ mod tests {
                 "fallback catalog",
                 under(META, "_syscatx/index.json"),
                 none.clone(),
+            ),
+            (
+                "a tenant named `metadata`, under `data/`",
+                under(META, "data/metadata/x"),
+                named("metadata"),
             ),
             (
                 "`_syscat` below a tenant is that tenant's shard",
@@ -1593,7 +1641,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 22, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 23, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }
@@ -1808,7 +1856,6 @@ mod tests {
             "data/tenants/key-acme/77/wal/x.log",
             "data/77/wal/x.log",
             "data/accounts/000007/005/000009/data/x.pax",
-            "data/metadata/namespaces.json",
         ] {
             let got = attribute(BUCKET, key, &failed);
             assert!(got.is_unresolved(), "{key}: {got:?}");
@@ -2339,6 +2386,91 @@ mod tests {
             ),
             unattributed(UnattributedReason::KeyNamesNoTenant)
         );
+    }
+
+    /// Two shapes that name no tenant and were read as one, and the native
+    /// catalog's own `metadata/` files, which came back unattributed and are
+    /// the server's.
+    #[test]
+    fn the_placeholder_tenant_the_default_tenant_and_the_native_catalogs_files() {
+        let view = view();
+        // The record store's placeholder for "no tenant was resolved" is not a
+        // tenant: the warehouse writes the same one.
+        let record_store = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
+        let warehouse = resolve_materialize_prefix(
+            crate::services::dml::DEFAULT_TENANT_PLACEHOLDER,
+            "ns_1",
+            None,
+            pc(),
+            "orders",
+            None,
+        )
+        .unwrap();
+        assert!(record_store.starts_with("data/default_tenant/"));
+        assert!(warehouse.starts_with("data/default_tenant/"));
+        for (base_url, path) in [
+            (STORE, format!("{record_store}data/x.parquet")),
+            ("s3://b/warehouse", format!("{warehouse}/data/x.parquet")),
+        ] {
+            let key = under(base_url, &path);
+            let got = attribute(BUCKET, &key, &view);
+            assert_eq!(
+                got,
+                unattributed(UnattributedReason::NoTenantResolved),
+                "{key}"
+            );
+            assert_eq!(got.tenant_id(), None, "{key}");
+            assert!(got.is_operator_line(), "{key}");
+            assert!(!got.is_unresolved(), "{key}");
+            // The placeholder is ASCII: the store's encoder leaves it alone.
+            assert_eq!(encoded(&key), key);
+        }
+        // The diagnostic still reports the segment literally.
+        assert_eq!(
+            tenant_named_in_key("data/default_tenant/x").as_deref(),
+            Some("default_tenant")
+        );
+        // The default tenant proper is a tenant …
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/default/x"), &view),
+            named("default")
+        );
+        // … while its graph keeps a bare id and names none.
+        let bare = Cold::key_for(
+            &GraphNodeKey::new(
+                scoped_graph_id(proximadb_tenant::DEFAULT_TENANT, "kg").unwrap(),
+                "n1",
+            )
+            .canonical_oid(),
+        )
+        .to_string();
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &bare), &view),
+            unattributed(UnattributedReason::DefaultTenantGraph)
+        );
+
+        // The native catalog's own files are the server's, whatever the
+        // catalog read says and at which base the catalog is rooted.
+        for key in [
+            "_syscat/index.json",
+            "metadata/namespaces.json",
+            "metadata/object_index.json",
+            "metadata/tables/default/orders.json",
+            "metadata/tables/a/b/orders.json",
+        ] {
+            for v in [&view, &failed_view()] {
+                assert_eq!(
+                    attribute(BUCKET, &under(META, key), v),
+                    operator(OperatorReason::FallbackCatalog),
+                    "{key}"
+                );
+            }
+            assert_eq!(
+                attribute(BUCKET, &under(STORE, key), &view),
+                operator(OperatorReason::FallbackCatalog),
+                "{key}"
+            );
+        }
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────

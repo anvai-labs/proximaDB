@@ -311,6 +311,26 @@ pub fn is_system_catalog_key(key: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Directory, relative to the catalog's root, of the native catalog's
+/// name-keyed metadata: the namespace index, the legacy table files under
+/// `metadata/tables/{namespace}/{table}.json`, and the pre-rename object
+/// index. Every builder below that names it composes it from this constant.
+///
+/// Like [`SYSTEM_CATALOG_DIR`], these are the server's own records and name
+/// no tenant (TD-METERDIR-1 step 12).
+pub const NATIVE_METADATA_DIR: &str = "metadata";
+
+/// `true` when `key`, taken relative to the catalog's root, is one of the
+/// native catalog's own files: under [`SYSTEM_CATALOG_DIR`] or under
+/// [`NATIVE_METADATA_DIR`], each on a segment boundary. The inverse of every
+/// `*_rel()` builder in this file.
+pub fn is_native_catalog_key(key: &str) -> bool {
+    [SYSTEM_CATALOG_DIR, NATIVE_METADATA_DIR].iter().any(|dir| {
+        key.strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 #[cfg(test)]
 mod system_catalog_key_tests {
     use super::*;
@@ -337,6 +357,33 @@ mod system_catalog_key_tests {
         assert!(!is_system_catalog_key(
             &NativeCatalog::legacy_object_index_rel()
         ));
+        // The name-keyed files are the catalog's own too, through the wider inverse.
+        assert_eq!(NATIVE_METADATA_DIR, "metadata");
+        for own in [
+            NativeCatalog::legacy_object_index_rel(),
+            NativeCatalog::namespace_index_rel(),
+            NativeCatalog::table_metadata_rel(&crate::TableIdentifier::new(
+                vec!["default".to_string()],
+                "orders",
+            )),
+            NativeCatalog::tables_dir_rel(&["a".to_string(), "b".to_string()]),
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::account_registry_rel(),
+        ] {
+            assert!(is_native_catalog_key(&own), "{own}");
+        }
+        assert!(is_native_catalog_key(NATIVE_METADATA_DIR));
+        assert!(is_native_catalog_key("metadata/tables/default/orders.json"));
+        for no in [
+            "",
+            "metadatax",
+            "metadat",
+            "data/t/metadata/x",
+            "_syscatx",
+            "/metadata/x",
+        ] {
+            assert!(!is_native_catalog_key(no), "{no:?}");
+        }
         assert!(is_system_catalog_key(SYSTEM_CATALOG_DIR));
         assert!(is_system_catalog_key("_syscat/objects/1.json"));
         for no in [
@@ -1203,7 +1250,7 @@ impl NativeCatalog {
 
     /// Relative key for the namespace index.
     fn namespace_index_rel() -> String {
-        "metadata/namespaces.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/namespaces.json")
     }
 
     /// TD-181 P1: relative key for the durable table object_id index. Colocated
@@ -1219,7 +1266,7 @@ impl NativeCatalog {
     /// read once as a fallback so an existing catalog migrates its index to the
     /// canonical `_syscat/` location without a rebuild scan.
     fn legacy_object_index_rel() -> String {
-        "metadata/object_index.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/object_index.json")
     }
 
     /// TD-181 P3 (S2a): relative key for an object_id-keyed table metadata file.
@@ -1268,7 +1315,7 @@ impl NativeCatalog {
     /// Relative key for a table's metadata.
     fn table_metadata_rel(identifier: &TableIdentifier) -> String {
         format!(
-            "metadata/tables/{}/{}.json",
+            "{NATIVE_METADATA_DIR}/tables/{}/{}.json",
             identifier.namespace.join("/"),
             identifier.name
         )
@@ -1289,7 +1336,7 @@ impl NativeCatalog {
 
     /// Relative key prefix for a namespace's tables directory.
     fn tables_dir_rel(namespace: &[String]) -> String {
-        format!("metadata/tables/{}", namespace.join("/"))
+        format!("{NATIVE_METADATA_DIR}/tables/{}", namespace.join("/"))
     }
 
     // ── Backend-dispatching I/O helpers ────────────────────────────────────

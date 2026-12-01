@@ -1162,11 +1162,16 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `{warehouse root}/data/{tenant}/{namespace}/{table}/…`, or
       `accounts/{account}/{tenant}/{namespace}/{table}/…` with an account (`DrCollectionPath::root_prefix`,
       `path_resolver.rs:517`; written through `object_store_write_base_path`,
-      `src/services/record_store.rs:678`, which uses `default_tenant` when no tenant was
-      resolved, and `resolve_materialize_prefix`, `src/services/dml/mod.rs:350`). The key names
-      a tenant: read from the key. This is a second family beside the collection roots above;
-      the earlier text gave `data/{tenant}/` for the record store without its namespace and
-      table segments.
+      `src/services/record_store.rs:678`, and `resolve_materialize_prefix`,
+      `src/services/dml/mod.rs:350`). The key names a tenant: read from the key. This is a
+      second family beside the collection roots above; the earlier text gave `data/{tenant}/`
+      for the record store without its namespace and table segments. One tenant segment names
+      nobody: where no tenant was resolved the record store writes
+      `data/default_tenant/…` (`record_store.rs:690`; the placeholder
+      `DEFAULT_TENANT_PLACEHOLDER`, `src/services/dml/mod.rs:161`, also used by materialize).
+      It is a placeholder, not a tenant, and nothing ties the object to one, so those bytes
+      are unattributed, with their own reason (`is_no_tenant_placeholder`, `:719`). The earlier
+      text named that prefix; the row had dropped the consequence.
   *** _Tenant system prefixes._ `data/{tenant}/…` and `accounts/{account}/{tenant}/…`
       (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:720`). Under them the metering
       snapshot `data/{tenant}/_metering/storage/snapshot-{secs}.json`
@@ -1183,10 +1188,15 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`src/network/shared_services.rs:2931`; `PartitionLeaseStore::log_prefix`,
       `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
       `_catalog/leases/` (`path_resolver.rs:1433`), is declared and has no writer. On the
-      fallback catalog, `_syscat/…` holds the native catalog's own files
-      (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:302`). No tenant:
-      the operator's. A lease log names a tenant and is still the operator's, so this row
-      outranks any tenant a key names.
+      fallback catalog, `_syscat/…` holds the native catalog's own control files
+      (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:302`) and
+      `metadata/…` its name-keyed ones (`NATIVE_METADATA_DIR`, `:320`): the namespace index
+      `metadata/namespaces.json` (`:1251`), the legacy table files
+      `metadata/tables/{namespace}/{table}.json` (`:1315`, `:1337`) and the pre-rename object
+      index (`:1267`). Both directories are the server's (`is_native_catalog_key`, `:326`);
+      `metadata/…` had come back unattributed until 2026-12-01. No tenant: the operator's. A
+      lease log names a tenant and is still the operator's, so this row outranks any tenant a
+      key names.
   *** _Trace sink._ `_operator/io_trace/{date}/{file}`, and `_operator/warehouse/…` for the
       warehouse trace (`src/observability/io_trace_sink.rs:297,483`;
       `src/observability/io_trace_warehouse.rs:124`), under
@@ -1242,7 +1252,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       operator's line.
   *** _Relational spill._
       `{PROXIMADB_RELATIONAL_SPILL_URL}/{tenant encoded}/{collection encoded}/spill-{seq:016x}.parquet`
-      (`spill_partition_key`, `src/services/record_store.rs:461`, used at `:2835`; the encoding
+      (`spill_partition_key`, `src/services/record_store.rs:461`, used at `:2843`; the encoding
       is `spill_path_segment`, `:439`; the leaf is `spill_segment_name`,
       `src/services/record_spill.rs:2167`), with two marker files at the root,
       `_proximadb_spill_owner.json` and `_proximadb_spill_manifest.json`
