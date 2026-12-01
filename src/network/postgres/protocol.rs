@@ -5881,22 +5881,6 @@ impl PostgresProtocol {
             .map_err(|error| error.to_string())
     }
 
-    /// The observability-namespace key the legacy `USING OBSERVABILITY` and
-    /// `USING TIMESERIES` statements use for the connection's tenant: a named
-    /// tenant is scoped to `{tenant}/{name}`; the default tenant keeps the bare
-    /// name.
-    fn legacy_observability_key(
-        session_tenant: &str,
-        name: &str,
-    ) -> std::result::Result<String, String> {
-        let tenant = Self::legacy_session_tenant(session_tenant);
-        proximadb_tenant::validate_scoped_resource_name(name).map_err(|error| error.to_string())?;
-        if tenant == proximadb_tenant::DEFAULT_TENANT {
-            return Ok(name.to_string());
-        }
-        proximadb_tenant::tenant_qualified_key(&tenant, name).map_err(|error| error.to_string())
-    }
-
     /// Execute CREATE TABLE - creates a ProximaDB collection
     /// Supports multiple store types:
     /// - Vector: CREATE TABLE name (id TEXT, embedding vector(dim)) [USING VECTOR]
@@ -6171,27 +6155,14 @@ impl PostgresProtocol {
     ) -> Result<()> {
         debug!("Creating observability namespace '{}'", table_name);
 
-        // TD-METERDIR-1 step 14: scoped to the connection's tenant; the default
-        // tenant keeps the bare name.
-        let key = match Self::legacy_observability_key(
-            &self.pgwire_resolve_write_tenant().await,
-            table_name,
-        ) {
-            Ok(key) => key,
-            Err(message) => {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "42P07",
-                        &format!("Failed to create table: {message}"),
-                    )
-                    .await;
-            }
-        };
-
+        // Not scoped to the session's tenant (TD-METERDIR-1 step 14): no
+        // statement can use a namespace created here. The read derives
+        // `{session tenant}/{name without its log_ prefix}` and REST and gRPC
+        // hold a different `ObservabilityService`, so the namespace this
+        // creates, named by the full table name, is reached by nothing.
         if let Some(observability_service) = self.observability_service.clone() {
             let config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {
-                name: key,
+                name: table_name.to_string(),
                 retention: Some(crate::proto::proximadb_v1::RetentionConfig {
                     hot_retention_hours: 24,
                     warm_retention_days: 7,
