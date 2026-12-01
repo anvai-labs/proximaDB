@@ -317,47 +317,74 @@ fn pgwire_startup_tenant_defaults_only_in_single_tenant_mode() {
     assert_eq!(tenant, "embedded");
 }
 
-/// TD-METERDIR-1 step 14: the legacy `USING DOCUMENT` and `USING GRAPH`
-/// statements create a collection scoped to a named session tenant and keep
-/// the bare name for the default tenant, with the key each store's other
-/// surfaces composes.
+/// TD-METERDIR-1 step 14. On a multi-tenant server the legacy `USING
+/// DOCUMENT` and `USING GRAPH` statements create a collection scoped to a
+/// named session tenant and keep the bare name for the default tenant, with
+/// the key each store's other surfaces composes.
 #[test]
-fn legacy_using_statements_scope_a_named_tenant_and_keep_the_default_tenants_bare_name() {
+fn legacy_using_statements_scope_a_named_tenant_on_a_multi_tenant_server() {
     for session in ["", "   ", "default", " default "] {
         assert_eq!(
-            PostgresProtocol::legacy_document_key(session, "docs").unwrap(),
+            PostgresProtocol::legacy_document_key(true, session, "docs").unwrap(),
             "docs",
             "document: session {session:?}"
         );
         assert_eq!(
-            PostgresProtocol::legacy_graph_key(session, "social").unwrap(),
+            PostgresProtocol::legacy_graph_key(true, session, "social").unwrap(),
             "social",
             "graph: session {session:?}"
         );
     }
 
     assert_eq!(
-        PostgresProtocol::legacy_document_key("acme", "docs").unwrap(),
+        PostgresProtocol::legacy_document_key(true, "acme", "docs").unwrap(),
         "acme/docs"
     );
     assert_eq!(
-        PostgresProtocol::legacy_graph_key("acme", "social").unwrap(),
+        PostgresProtocol::legacy_graph_key(true, "acme", "social").unwrap(),
         "acme/social"
     );
 }
 
-/// A name that would address another tenant's key is refused, never scoped.
+/// On a single-tenant server nothing changes: every session uses the bare
+/// name, whatever `database` it connected with, and every REST request
+/// resolves the same collection.
+#[test]
+fn legacy_using_statements_keep_the_bare_name_on_a_single_tenant_server() {
+    for session in ["", "default", "acme", "proximadb", " acme "] {
+        assert_eq!(
+            PostgresProtocol::legacy_session_tenant(false, session),
+            proximadb_tenant::DEFAULT_TENANT,
+            "session {session:?}"
+        );
+        assert_eq!(
+            PostgresProtocol::legacy_document_key(false, session, "docs").unwrap(),
+            "docs",
+            "document: session {session:?}"
+        );
+        assert_eq!(
+            PostgresProtocol::legacy_graph_key(false, session, "social").unwrap(),
+            "social",
+            "graph: session {session:?}"
+        );
+    }
+}
+
+/// A name that would address another tenant's key is refused, never scoped,
+/// and the tenant half is validated too, on a multi-tenant server. The name
+/// is still validated on a single-tenant server.
 #[test]
 fn legacy_using_statements_refuse_a_name_with_a_separator() {
     for key in [
-        PostgresProtocol::legacy_document_key("acme", "other/docs").unwrap_err(),
-        PostgresProtocol::legacy_graph_key("acme", "other/docs").unwrap_err(),
+        PostgresProtocol::legacy_document_key(true, "acme", "other/docs").unwrap_err(),
+        PostgresProtocol::legacy_graph_key(true, "acme", "other/docs").unwrap_err(),
     ] {
         assert!(!key.is_empty());
     }
-    // The tenant half is validated too: a reserved tenant never becomes a key.
-    assert!(PostgresProtocol::legacy_document_key("_operator", "docs").is_err());
-    assert!(PostgresProtocol::legacy_graph_key("_operator", "social").is_err());
+    // A reserved tenant never becomes a key.
+    assert!(PostgresProtocol::legacy_document_key(true, "_operator", "docs").is_err());
+    assert!(PostgresProtocol::legacy_graph_key(true, "_operator", "social").is_err());
+    assert!(PostgresProtocol::legacy_document_key(false, "acme", "other/docs").is_err());
 }
 
 #[test]
