@@ -2388,6 +2388,117 @@ mod tests {
         );
     }
 
+    /// A key that starts with a typed root at the top of its base reads two
+    /// ways: as the typed root of collection (a, n, c), or as the
+    /// string-resolved account render with `n` as the tenant. The catalog
+    /// cannot tell them apart, so the engine names a tenant only when a live
+    /// row claims the typed root and that row's owner is the tenant the key
+    /// names. Everything else is Unresolved, never a drop leftover.
+    #[test]
+    fn a_typed_shaped_key_that_reads_two_ways_is_left_unresolved() {
+        let identity = CollectionIdentity {
+            account_id: 7,
+            namespace_id: 5,
+            collection_id: 9,
+        };
+        let root = typed_root(identity);
+        // The string-resolved builder, with the same three ids and a fourth.
+        let render = DrPathBuilder::build_from_parts_with_account(
+            Some("000007"),
+            "005",
+            "000009",
+            "orders",
+            pc(),
+        )
+        .unwrap()
+        .root_prefix();
+        assert_eq!(render, format!("{root}orders/"));
+        let key4 = under(STORE, &format!("{render}data/x.parquet"));
+        let ambiguous = |claimed: Option<CollectionOwner>| Attribution::Unresolved {
+            reason: UnresolvedReason::AmbiguousTypedRoot {
+                typed_root: root.clone(),
+                account_render: render.clone(),
+                claimed_owner: claimed,
+            },
+        };
+        let acme = CollectionOwner::Tenant("owner-acme".to_string());
+
+        // 1. A live row claims the typed root, and its owner is another tenant.
+        let view = view();
+        let got = attribute(BUCKET, &key4, &view);
+        assert_eq!(got, ambiguous(Some(acme.clone())));
+        assert!(got.is_unresolved());
+        assert_ne!(got.tenant_id(), Some("owner-acme"));
+        assert_ne!(got.tenant_id(), Some("005"));
+        // Never the state step 11 treats as a confirmed drop.
+        assert_ne!(got, unattributed(UnattributedReason::DropLeftover));
+        // The same at a base of any other role.
+        let on_warehouse = under("s3://b/warehouse", &format!("{render}data/x.parquet"));
+        assert_eq!(
+            attribute(BUCKET, &on_warehouse, &view),
+            ambiguous(Some(acme.clone()))
+        );
+
+        // 2. No row claims the typed root: with the read succeeded, and with it failed.
+        let ok_empty = CatalogView::build(&bases(), &[], CatalogRead::Succeeded);
+        assert_eq!(attribute(BUCKET, &key4, &ok_empty), ambiguous(None));
+        assert_eq!(attribute(BUCKET, &key4, &failed_view()), ambiguous(None));
+
+        // 3. A live row claims the typed root, and its owner is the tenant the
+        //    key names: both readings agree, and the tenant is named.
+        let same = CatalogView::build(
+            &bases(),
+            &[row(
+                "55",
+                "orders",
+                Some("005"),
+                "s3://b/data",
+                Some((7, 5, 9)),
+            )],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(attribute(BUCKET, &key4, &same), claimed("005", &root));
+
+        // A claiming row that records no owner does not make the readings agree.
+        let ownerless = CatalogView::build(
+            &bases(),
+            &[row("55", "orders", None, "s3://b/data", Some((7, 5, 9)))],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, &key4, &ownerless),
+            ambiguous(Some(CollectionOwner::Unattributed))
+        );
+
+        // Below a tenant root the key reads one way: the typed rule stands.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &format!("data/tenants/key-acme/{root}wal/x.log"),
+                &view
+            ),
+            claimed("owner-acme", &root)
+        );
+        // So does the bare three-segment root, which has no account reading.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &root), &view),
+            claimed("owner-acme", &root)
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "accounts/000001/002/000003/"), &view),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+        // And a typed shape that is not exact is neither reading.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "accounts/000007/005/0000090/orders/data/x.parquet"),
+                &view
+            ),
+            named("005")
+        );
+    }
+
     /// Two shapes that name no tenant and were read as one, and the native
     /// catalog's own `metadata/` files, which came back unattributed and are
     /// the server's.
