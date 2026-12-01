@@ -40,7 +40,7 @@
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey` | `DrTenantSystemPath::parse_tenant_root` |
-//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment, Tenant only on an owner match, else Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…` | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store | catalog read decides | — |
@@ -70,6 +70,18 @@
 //!   one the claiming row records. A typed root carries no tenant at all.
 //! * **A failed catalog read never produces `Unattributed`.** Without the
 //!   catalog the scan cannot tell a dropped collection from a live one.
+//!
+//! A fourth rule, for one shape that reads two ways. A key that starts with a
+//! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
+//! string-resolved account render, `accounts/{account}/{tenant}/{namespace}/{collection}/…`,
+//! with `{n}` as the tenant (`DrCollectionPath::root_prefix` with an account).
+//! The catalog cannot tell the readings apart, so the engine does not guess:
+//! the key is a Tenant only when a live row claims the typed root **and** that
+//! row's owner is the tenant the key names; every other such key is
+//! Unresolved, `AmbiguousTypedRoot`, never a drop leftover (step 11 deletes
+//! those). Below a tenant root, `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for
+//! the bare three-segment root, the key reads one way and the typed rule
+//! stands.
 //!
 //! # Precedence
 //!
@@ -309,6 +321,21 @@ pub enum UnresolvedReason {
     /// live row shares (two tenants' collections with one name); the scan
     /// cannot say which one owns the file.
     AmbiguousCollectionKey { collection: String },
+    /// A key reads two ways: as the typed root `accounts/{a}/{n}/{c}` of
+    /// one collection, and as the string-resolved account render
+    /// `accounts/{account}/{tenant}/{namespace}/{collection}` with `{n}` as
+    /// the tenant. The engine does not guess which wrote it.
+    AmbiguousTypedRoot {
+        /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
+        /// emits it.
+        typed_root: String,
+        /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
+        /// emits it for an account.
+        account_render: String,
+        /// What the catalog says of the typed root: the owner its row
+        /// records, when a live row claims it.
+        claimed_owner: Option<CollectionOwner>,
+    },
     /// A live row claims the root but its recorded owner signals name more
     /// than one tenant. No tenant may resolve such a row; the scan does not
     /// guess either.
@@ -564,14 +591,44 @@ impl CatalogView {
     /// the claiming row in the evidence.
     fn claim(&self, root: CollectionRootRef<'_>) -> Attribution {
         match root {
-            CollectionRootRef::Typed { identity } => {
+            CollectionRootRef::Typed {
+                identity,
+                account_render_collection,
+            } => {
+                let (account, key_tenant, namespace) = identity.path_segments();
                 let key = DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
                     .typed_root_prefix();
                 let collection_id = key.clone().unwrap_or_default();
-                self.decide(
-                    key.as_deref().and_then(|key| self.typed.get(key)),
-                    &collection_id,
-                )
+                let claimed = key.as_deref().and_then(|key| self.typed.get(key));
+                match (account_render_collection, claimed) {
+                    // One reading only: the typed rule stands.
+                    (None, _) => self.decide(claimed, &collection_id),
+                    // Two readings. They agree on the owner only when a live
+                    // row claims the typed root and records, as owner, the
+                    // tenant the other reading names.
+                    (Some(_), Some(CollectionOwner::Tenant(owner))) if *owner == key_tenant => {
+                        Attribution::Tenant {
+                            tenant: owner.clone(),
+                            evidence: TenantEvidence::ClaimedByCatalog { collection_id },
+                        }
+                    }
+                    (fourth, claimed) => Attribution::Unresolved {
+                        reason: UnresolvedReason::AmbiguousTypedRoot {
+                            typed_root: collection_id,
+                            // The other reading, from the builder that emits it.
+                            account_render: DrPathBuilder::build_from_parts_with_account(
+                                Some(&account),
+                                &key_tenant,
+                                &namespace,
+                                fourth.unwrap_or_default(),
+                                StoragePoolClass::default(),
+                            )
+                            .map(|path| path.root_prefix())
+                            .unwrap_or_default(),
+                            claimed_owner: claimed.cloned(),
+                        },
+                    },
+                }
             }
             CollectionRootRef::LegacyId { collection_id } => {
                 let decided = self.decide(self.legacy.get(collection_id), collection_id);
@@ -643,9 +700,21 @@ impl CatalogView {
 /// A collection root the catalog may claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollectionRootRef<'a> {
-    Typed { identity: CollectionIdentity },
-    LegacyId { collection_id: &'a str },
-    IndexFile { collection: &'a str },
+    Typed {
+        identity: CollectionIdentity,
+        /// `Some` when the key also reads as the string-resolved account
+        /// render: the typed root is at the top of the base and a fourth
+        /// segment follows. The value is that fourth segment, the collection
+        /// of the account reading (its tenant is the typed root's second
+        /// segment).
+        account_render_collection: Option<&'a str>,
+    },
+    LegacyId {
+        collection_id: &'a str,
+    },
+    IndexFile {
+        collection: &'a str,
+    },
 }
 
 // ─── The engine ───────────────────────────────────────────────────────────
@@ -810,19 +879,31 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
 
 /// Step 3: the collection roots the catalog may claim.
 fn collection_root(role: BaseRole, rel: &str) -> Option<CollectionRootRef<'_>> {
-    let typed_at = |key: &str| {
+    // A typed root below a tenant root, `tenants/{t}/accounts/{a}/{n}/{c}/…`,
+    // reads one way.
+    let typed_below_tenant = |key: &str| {
         DrCollectionPath::parse_typed_root_prefix(key)
             .and_then(|root| root.identity())
-            .map(|identity| CollectionRootRef::Typed { identity })
+            .map(|identity| CollectionRootRef::Typed {
+                identity,
+                account_render_collection: None,
+            })
     };
-    // A typed root at the top, or below a tenant root: `tenants/{t}/accounts/{a}/{n}/{c}/…`.
-    if let Some(root) = typed_at(rel) {
-        return Some(root);
-    }
     if let Some((_, below)) = StoragePath::split_tenant_prefix(rel)
-        && let Some(root) = typed_at(below)
+        && let Some(root) = typed_below_tenant(below)
     {
         return Some(root);
+    }
+    // A typed root at the top of the base reads two ways once a fourth
+    // segment follows it: `accounts/{a}/{n}/{c}/{collection}/…` is also the
+    // string-resolved account render, with `{n}` as the tenant.
+    if let Some(parsed) = DrCollectionPath::parse_typed_root_prefix(rel)
+        && let Some(identity) = parsed.identity()
+    {
+        return Some(CollectionRootRef::Typed {
+            identity,
+            account_render_collection: parsed.rest.split('/').next().filter(|s| !s.is_empty()),
+        });
     }
     // Index persistence: `{collection}/ivf.bin`, keyed by the collection's id or its name.
     #[cfg(feature = "axis")]
@@ -1316,14 +1397,6 @@ mod tests {
                 claimed("owner-acme", &typed_root(identity)),
             ),
             (
-                "typed root at the base",
-                key(format!(
-                    "{}/x.pax",
-                    collection_data_path_typed(STORE, "77", Some(identity))
-                )),
-                claimed("owner-acme", &typed_root(identity)),
-            ),
-            (
                 "typed root at the widest ids",
                 key(format!(
                     "{}/x.pax",
@@ -1355,22 +1428,6 @@ mod tests {
                 key(format!("{}/x.pax", legacy_dir("key-gone", "123456"))),
                 unattributed(UnattributedReason::DropLeftover),
             ),
-            (
-                "drop leftover: a typed-shaped root nobody claims",
-                key(format!(
-                    "{}/x.pax",
-                    collection_data_path_typed(
-                        STORE,
-                        "5",
-                        Some(CollectionIdentity {
-                            account_id: 1,
-                            namespace_id: 2,
-                            collection_id: 3
-                        })
-                    )
-                )),
-                unattributed(UnattributedReason::DropLeftover),
-            ),
         ]
     }
 
@@ -1380,7 +1437,7 @@ mod tests {
         let cases = positive_cases();
         // One per row of the rule table in the module docs, plus the second
         // object of the rows that have two. A dropped row fails here.
-        assert_eq!(cases.len(), 34, "the rule-table test lost or gained rows");
+        assert_eq!(cases.len(), 32, "the rule-table test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
             // And the state is the one the table says: never unresolved on a good read.
