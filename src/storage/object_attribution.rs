@@ -100,23 +100,60 @@
 //!
 //! # Encoded keys
 //!
-//! A key is stored in the form the store's path layer gives it. Both storage
-//! stacks reach S3 and Azure through `object_store::path::Path::from`, which
-//! percent-encodes each segment: a fixed ASCII set (`\`, `{`, `^`, `}`, `%`,
-//! backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`, `\r`, `\n`, `*`, `?`),
-//! every non-ASCII byte, and a segment that is exactly `.` or `..`. The leaf
-//! GCS backend names objects itself and stores the raw string. So the same
-//! tenant is listed as `é` on one provider and as `%C3%A9` on another.
+//! A key is stored in the form the store's path layer gives it, and the two
+//! storage stacks give it different forms:
 //!
-//! The engine therefore percent-decodes **once, per segment** every segment
-//! it takes to be a tenant as the store encoded it, before the id is
-//! validated — never across the whole key, so an encoded `%2F` cannot move a
-//! boundary (and an id that decodes to one containing `/` is refused by the
-//! validator). An id that decodes to bytes that are not UTF-8 names nobody.
-//! Layouts that encode the tenant themselves — MLflow's hex, the spill's
-//! `_XX` — are ASCII by construction, come through the store's encoder
-//! unchanged, and are **not** decoded again: they have already recovered the
-//! id, and a second decode would misread a tenant that is itself an escape.
+//! * **The leaf S3 and Azure backends encode once.** They build
+//!   `object_store::path::Path::from(key)` for every get, put, delete and
+//!   list. `Path::from` percent-encodes each segment: a fixed ASCII set
+//!   (`\`, `{`, `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`,
+//!   `|`, `\r`, `\n`, `*`, `?`), every non-ASCII byte, and a segment that is
+//!   exactly `.` or `..`.
+//! * **The leaf GCS backend stores the raw string.** It names objects itself.
+//! * **The second stack encodes TWICE under a prefixed root.**
+//!   `ProximaObjectStore::full_path` joins the store's base and the caller's
+//!   path with `Path::from(format!("{base}/{path}"))`, on a path that is
+//!   already encoded, so every `%` becomes `%25` whenever the base is not
+//!   empty (under an empty base it encodes once). The server's reads go
+//!   through the same wrapper, so this is consistent for the server; for a
+//!   listing it is not.
+//!
+//! The engine percent-decodes **once, per segment** each segment it takes to
+//! be a tenant as the store encoded it, before the id is validated — never
+//! across the whole key, so an encoded `%2F` cannot move a boundary (and an
+//! id that decodes to one containing `/` is refused by the validator). An id
+//! that decodes to bytes that are not UTF-8 names nobody. Layouts that encode
+//! the tenant themselves — MLflow's hex, the spill's `_XX` — are ASCII by
+//! construction, come through either stack unchanged, and are **not** decoded
+//! again: they have already recovered the id, and a second decode would
+//! misread a tenant that is itself an escape.
+//!
+//! **What the engine returns today for a twice-encoded key.** For a key written
+//! through the second stack under a prefixed root whose tenant holds a
+//! character the encoder escapes, the single decode returns the ONCE-encoded
+//! segment as the tenant id: a tenant that does not exist. Tenant `é` is
+//! stored as `%25C3%25A9` and read back as the tenant `%C3%A9`; `a%b` is
+//! stored as `a%2525b` and read back as `a%25b`; `.` as `%252E`, read back as
+//! `%2E`. An id with no escaped character is unaffected. The writers that go
+//! through `full_path` with a prefixed root and name a tenant in the key:
+//!
+//! * the graph cold payload store (`ColdGraphRecordStore::upsert_record`,
+//!   `put_with_tier` of `graph-cold/graph/{tenant}/{graph}/…`);
+//! * the catalog's tenant shard manifest log
+//!   (`src/services/catalog_snapshot_store.rs`, a `ManifestCommitter` over a
+//!   `ProximaObjectStore`, `data/{tenant}/_syscat/shard/…`);
+//! * the Iceberg engine's manifest and metadata committers for warehouse
+//!   tables (`crates/storage/proximadb-iceberg-engine`, reached through
+//!   `IcebergObjectStoreBridge::from_url`; `data/{tenant}/{namespace}/{table}/…`
+//!   from materialize, DDL and the table write executor);
+//! * the MLflow artifact backend (`src/services/mlflow_artifact_s3.rs`), whose
+//!   keys are hex and so never carry a `%`.
+//!
+//! The wrapper is older than this module and is fixed in its own change,
+//! because the fix moves stored keys for escaped ids. Until then the test
+//! `known_wrong_second_stack_double_encoding_pin` holds today's result,
+//! ignored, so that it cannot pass as if the result were right; it becomes
+//! the regression test when the wrapper is fixed.
 //!
 //! Residual, stated rather than hidden: an id written **raw** that is itself
 //! a valid escape sequence (a tenant literally named `%C3%A9`) reads back
@@ -2025,10 +2062,13 @@ mod tests {
         }
     }
 
-    /// A named tenant's graph key is built through the real encoder
-    /// (`ColdGraphRecordStore::key_for`). The graph guard admits non-ASCII
-    /// ids too. From the key the store holds and from the raw one, the engine
-    /// names the tenant that was written.
+    /// A named tenant's graph key is built through the segment encoder
+    /// (`ColdGraphRecordStore::key_for`, which is `Path::from`). The graph
+    /// guard admits non-ASCII ids too. From the once-encoded key and from the
+    /// raw one, the engine names the tenant that was written. This does NOT
+    /// exercise `ProximaObjectStore::full_path`, which the cold store's write
+    /// passes through next and which encodes a second time under a prefixed
+    /// root: see "Encoded keys" and the ignored pin below.
     #[test]
     fn a_tenant_read_from_a_graph_key_survives_the_stores_encoder() {
         let view = view();
@@ -2039,7 +2079,9 @@ mod tests {
                 GraphNodeKey::new(scoped_graph_id(tenant, "kg").unwrap(), "n1").canonical_oid();
             let raw = format!("graph-cold/{oid}");
             let on_store = Cold::key_for(&oid).to_string();
-            // The store's key is the encoder's form of the raw key, nothing else.
+            // The store's key is the segment encoder's form of the raw key
+            // (`key_for` does not pass `full_path`; a prefixed store would
+            // encode it again).
             assert_eq!(on_store, encoded(&raw), "{tenant:?}");
             assert_eq!(on_store.contains('%'), tenant != "acme", "{tenant:?}");
             for (form, key) in [("raw", raw), ("encoded", on_store)] {
@@ -2119,6 +2161,49 @@ mod tests {
             attribute(BUCKET, &under(STORE, &format!("data/{literal}/x")), &view),
             named("é")
         );
+    }
+
+    /// Pins today's WRONG result for a key written through the second storage
+    /// stack under a prefixed root: `ProximaObjectStore::full_path` re-parses
+    /// an already-encoded path, so `%` becomes `%25`, and the engine's single
+    /// decode returns the once-encoded segment as the tenant id. Ignored on
+    /// purpose: a green test here would read as if the result were right.
+    /// When the wrapper is fixed this is its regression test: un-ignore it
+    /// and assert the tenant that was written (`é`, `a%b`).
+    #[test]
+    #[ignore = "pins a known-wrong result: ProximaObjectStore::full_path encodes a second time under a prefixed root (see \"Encoded keys\"); un-ignore when the wrapper is fixed"]
+    fn known_wrong_second_stack_double_encoding_pin() {
+        use proximadb_object_store::ProximaObjectStore;
+        let view = view();
+        let once = object_store::path::Path::from("graph-cold/graph/é/kg/node/n1");
+        assert_eq!(once.to_string(), "graph-cold/graph/%C3%A9/kg/node/n1");
+
+        // A store whose root carries a prefix: the wrapper encodes again.
+        let prefixed = ProximaObjectStore::from_url("memory:///data").unwrap();
+        let on_store = prefixed.full_path(&once).to_string();
+        assert_eq!(on_store, "data/graph-cold/graph/%25C3%25A9/kg/node/n1");
+        // Today's result: a tenant that does not exist.
+        assert_eq!(attribute(BUCKET, &on_store, &view), named("%C3%A9"));
+        assert_ne!(attribute(BUCKET, &on_store, &view), named("é"));
+
+        // Under an empty base the wrapper does not re-parse: one encoding,
+        // and the engine reads the tenant that was written.
+        let bare = ProximaObjectStore::from_url("memory://").unwrap();
+        assert_eq!(bare.full_path(&once).to_string(), once.to_string());
+        assert_eq!(attribute(BUCKET, &once.to_string(), &view), named("é"));
+
+        // An ASCII id is hit too when it holds an escaped character, here in
+        // the warehouse layout the Iceberg bridge writes.
+        let warehouse = ProximaObjectStore::from_url("memory:///warehouse").unwrap();
+        let raw = object_store::path::Path::from("data/a%b/ns_1/orders/data/x.parquet");
+        assert_eq!(raw.to_string(), "data/a%25b/ns_1/orders/data/x.parquet");
+        let on_store = warehouse.full_path(&raw).to_string();
+        assert_eq!(
+            on_store,
+            "warehouse/data/a%2525b/ns_1/orders/data/x.parquet"
+        );
+        assert_eq!(attribute(BUCKET, &on_store, &view), named("a%25b"));
+        assert_ne!(attribute(BUCKET, &on_store, &view), named("a%b"));
     }
 
     /// REPORTED, not fixed (TD-METERDIR-1 step 12, part 1). Both guards admit

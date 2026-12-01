@@ -1249,30 +1249,53 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       layout, not the record store's `data/{tenant}/`. The segment names a tenant: read from
       the first segment. The markers name none: the operator's.
   *** _Encoded keys._ A key is stored in the form the store's path layer gives
-      it. Both storage stacks reach S3 and Azure through
-      `object_store::path::Path::from`, which percent-encodes each segment: a
-      fixed ASCII set (`\`, `{`, `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`,
-      `~`, `<`, `#`, `|`, `\r`, `\n`, `*`, `?`), every non-ASCII byte, and a
-      segment that is exactly `.` or `..` (`object_store` 0.14.2,
-      `src/path/parts.rs:76-103` in the crate's own source). The leaf S3 backend builds that path for
-      every get, put, delete and list
-      (`src/storage/persistence/filesystem/aws_s3.rs:149-470`) and the leaf
-      Azure backend likewise; `ColdGraphRecordStore::key_for`
-      (`src/graph/cold_payload_store.rs:103`) goes through it too. The leaf
-      GCS backend names objects itself and stores the raw string
-      (`src/storage/persistence/filesystem/gcs_store.rs:153`). So one tenant
-      is listed as `é` on one provider and as `%C3%A9` on another. The engine
-      percent-decodes once, per segment, each segment it takes to be a tenant,
-      before it validates the id. MLflow's hex and the spill's `_XX` already
-      decode the id and are not decoded again. Residual: an id written raw
-      that is itself a valid escape sequence, a tenant literally named
-      `%C3%A9`, reads back decoded as `é`. Closing it needs tenant ids
-      restricted at ingress to the characters the encoder leaves alone; that
-      change is not made with the engine. Reported with it, not fixed: both
-      guards admit a tenant named `.` (`validate_request_tenant`,
-      `DrPathBuilder::validate_id`), the builders then write `data/./…` and
-      `…/tenants/./…`, the store keeps the segment as `%2E`, and on a
-      filesystem path the raw segment is a traversal step one level up.
+      it, and the two storage stacks differ. The leaf S3 and Azure backends
+      encode once: they build `object_store::path::Path::from(key)` for every
+      get, put, delete and list (`src/storage/persistence/filesystem/aws_s3.rs:149-470`,
+      and the Azure backend likewise), and `Path::from` percent-encodes each
+      segment: a fixed ASCII set (`\`, `{`, `^`, `}`, `%`, backtick, `]`, `"`,
+      `>`, `[`, `~`, `<`, `#`, `|`, `\r`, `\n`, `*`, `?`), every non-ASCII
+      byte, and a segment that is exactly `.` or `..` (`object_store` 0.14.2,
+      `src/path/parts.rs:76-103` in the crate's own source). The leaf GCS
+      backend names objects itself and stores the raw string
+      (`src/storage/persistence/filesystem/gcs_store.rs:153`). The second
+      stack, `ProximaObjectStore`, encodes TWICE under a prefixed root:
+      `full_path` joins the base and the caller's path with
+      `Path::from(format!("{base}/{path}"))` on a path that is already encoded,
+      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:222-229`;
+      the trap <<fourthtrap>> records for deletes). Under an empty base it
+      encodes once. So one tenant is listed as `é` on one provider, as `%C3%A9`
+      on another, and as `%25C3%A9` under a prefixed root on the second stack.
+      +
+      The engine percent-decodes once, per segment, each segment it takes to be
+      a tenant, before it validates the id. That is right for the two first
+      forms. MLflow's hex and the spill's `_XX` already decode the id and are
+      not decoded again. For the third form it is wrong, and knowingly so until
+      the wrapper is fixed in its own change (the fix moves stored keys for
+      escaped ids): the engine returns the once-encoded segment as the tenant,
+      a tenant that does not exist. Tenant `é` is stored as `%25C3%25A9` and
+      read back as the tenant `%C3%A9`; `a%b` as `a%2525b`, read back as
+      `a%25b`. An id with no escaped character is unaffected. The writers that
+      go through `full_path` with a prefixed root and name a tenant in the key
+      are the graph cold payload store (`ColdGraphRecordStore::upsert_record`),
+      the catalog's tenant shard manifest log
+      (`src/services/catalog_snapshot_store.rs`, a `ManifestCommitter` over a
+      `ProximaObjectStore`), the Iceberg engine's manifest and metadata
+      committers for warehouse tables
+      (`crates/storage/proximadb-iceberg-engine`, through
+      `IcebergObjectStoreBridge::from_url`), and the MLflow artifact backend,
+      whose keys are hex and never carry a `%`. The test
+      `known_wrong_second_stack_double_encoding_pin` holds today's result,
+      ignored, and is the regression test once the wrapper is fixed. Residual
+      of the decode itself: an id written raw that is itself a valid escape
+      sequence, a tenant literally named `%C3%A9`, reads back decoded as `é`.
+      Closing it needs tenant ids restricted at ingress to the characters the
+      encoder leaves alone; that change is not made with the engine. Reported
+      with it, not fixed: both guards admit a tenant named `.`
+      (`validate_request_tenant`, `DrPathBuilder::validate_id`), the builders
+      then write `data/./…` and `…/tenants/./…`, the store keeps the segment as
+      `%2E`, and on a filesystem path the raw segment is a traversal step one
+      level up.
   *** _Not object-store roots._ The cold backup writes to a local directory only and records
       object-store roots as `uncovered` without copying them
       (`apps/proximadb-server/src/cold_backup/mod.rs:9`). It is not a root to scan. With the
