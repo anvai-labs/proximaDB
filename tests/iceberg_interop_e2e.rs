@@ -234,10 +234,11 @@ async fn materialize_emits_readable_iceberg_table() {
     );
     let head = rest_metadata_location(server.rest_port, "region").await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
-    let url = format!(
-        "http://127.0.0.1:{}/iceberg/v1/namespaces/{NAMESPACE}/tables/region",
+    let namespace_url = format!(
+        "http://127.0.0.1:{}/iceberg/v1/namespaces/{NAMESPACE}",
         server.rest_port
     );
+    let url = format!("{namespace_url}/tables/region");
     // Commit is disabled for the whole operation, including valid update
     // actions that are outside the old request enum.
     for updates in [
@@ -263,6 +264,25 @@ async fn materialize_emits_readable_iceberg_table() {
         .await
         .expect("purge refusal");
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let alias = "region_external_alias";
+    let response = http
+        .post(format!("{namespace_url}/register"))
+        .header("X-Tenant-ID", TENANT)
+        .json(&serde_json::json!({"name": alias, "metadata-location": head["metadata-location"]}))
+        .send()
+        .await
+        .expect("registration refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+    assert_eq!(body["error"]["type"], "BadRequestException");
+    let response = http
+        .head(format!("{namespace_url}/tables/{alias}"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("table existence check");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     assert_eq!(
         rest_metadata_location(server.rest_port, "region").await,
         head

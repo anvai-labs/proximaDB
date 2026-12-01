@@ -17,7 +17,9 @@ use proximadb_catalog::object_store_bridge::{
 };
 use proximadb_catalog::{
     CatalogColumn, CatalogManager, CatalogTableSchema, TableIdentifier,
-    iceberg_rest_service::{IcebergCreateTableRequest, IcebergRestService},
+    iceberg_rest_service::{
+        IcebergCreateTableRequest, IcebergRegisterTableRequest, IcebergRestService,
+    },
 };
 use proximadb_data_model::ProximaType;
 use proximadb_iceberg_engine::IcebergObjectStoreBridge;
@@ -57,6 +59,42 @@ fn rest_discovery_advertises_supported_endpoints_without_commit() {
             "{unsupported}"
         );
     }
+}
+
+#[tokio::test]
+async fn rest_registration_refuses_before_reserving_the_table_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(CatalogManager::new());
+    let catalog = manager
+        .create_native_catalog("native", dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let namespace = vec!["tenant".to_owned(), "ns".to_owned()];
+    catalog
+        .create_namespace(&namespace, Default::default())
+        .await
+        .unwrap();
+    let svc = IcebergRestService::new(
+        manager,
+        "wh",
+        "grpc://localhost:5680",
+        "http://localhost:5678/iceberg/v1",
+    );
+    let request = IcebergRegisterTableRequest {
+        name: "events".into(),
+        metadata_location: format!("file://{}/unpublished.metadata.json", dir.path().display()),
+    };
+    let result = svc
+        .register_table("tenant", vec!["ns".into()], request)
+        .await;
+    let identifier = TableIdentifier::new(namespace, "events");
+    let exists = catalog.table_exists(&identifier).await.unwrap();
+    let error = result.expect_err("registration acknowledged an unverified metadata URI");
+    assert!(error.to_string().starts_with("Bad request:"), "{error}");
+    assert!(
+        !exists,
+        "refused registration still reserved the table name"
+    );
 }
 
 #[tokio::test]
