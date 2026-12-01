@@ -1230,7 +1230,7 @@ mod tests {
         };
         let (manager, _temp_dir) = step14_manager().await;
         assert!(manager.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
-        let service = step14_iceberg(manager);
+        let service = step14_iceberg(manager.clone());
         let namespace = || IcebergCreateNamespaceRequest {
             namespace: vec!["analytics".to_string()],
             properties: std::collections::HashMap::new(),

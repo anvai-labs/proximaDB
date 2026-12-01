@@ -158,7 +158,11 @@ mod tests {
             1,
             "model registry service owns tenant scoping of its own documents",
         ),
-        ("src/catalog/mod.rs", 7, "unit tests"),
+        (
+            "src/catalog/mod.rs",
+            9,
+            "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
+        ),
         (
             "src/cluster/primary_pod_registry.rs",
             5,
@@ -180,7 +184,7 @@ mod tests {
         ),
         (
             "src/services/ddl/mod.rs",
-            6,
+            7,
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
         ),
         (
