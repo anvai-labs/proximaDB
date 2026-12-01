@@ -7,13 +7,17 @@
 //! session's tenant; `tests/multi_tenant_ownerless_create_e2e.rs` proves that.
 //! The scoping is keyed on the server's tenant mode, never on whether a
 //! session named a `database`. So on this server, as on develop, every
-//! session and every REST request shares the bare name:
+//! pgwire session and every tenantless REST request shares the bare name:
 //!
 //! * a session with `dbname=X` creates a document table and a graph;
 //! * a tenantless REST request inserts into the document table and resolves
-//!   both, as does a REST request that names `X`;
+//!   both;
 //! * a tenantless session reads the row back through pgwire, and so does the
 //!   session that created the table.
+//!
+//! A REST request that names a tenant `X` composes `X/{name}` on every
+//! server and is not part of this proof: it did not resolve such a collection
+//! on develop either.
 //!
 //! The DDL parser does not accept `USING`, so the statements take the legacy
 //! branch of the pgwire protocol. The document table's name carries no `doc_`
@@ -122,8 +126,10 @@ async fn single_tenant_legacy_document_table_is_shared_by_every_session_e2e() {
     )
     .await;
 
-    // A tenantless REST request writes into it and resolves it; so does a
-    // request naming the session's `database`: one collection, the bare name.
+    // A tenantless REST request writes into it and resolves it: the collection
+    // is the bare-named one, as on develop. (A REST request that names a
+    // tenant `X` composes `X/{name}` on every server, so it does not resolve
+    // this collection; that is REST's rule and older than this change.)
     let inserted = rest(
         &server,
         reqwest::Method::POST,
@@ -136,17 +142,15 @@ async fn single_tenant_legacy_document_table_is_shared_by_every_session_e2e() {
     )
     .await;
     assert_eq!(inserted, reqwest::StatusCode::OK, "tenantless insert");
-    for tenant in [None, Some(named.as_str())] {
-        let status = rest(
-            &server,
-            reqwest::Method::GET,
-            &format!("/api/v2/document-collections/{table}"),
-            tenant,
-            None,
-        )
-        .await;
-        assert_eq!(status, reqwest::StatusCode::OK, "resolve as {tenant:?}");
-    }
+    let resolved = rest(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v2/document-collections/{table}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resolved, reqwest::StatusCode::OK, "tenantless resolve");
 
     // Every session reads the same row through pgwire: the tenantless one and
     // the session that created the table.
@@ -165,7 +169,7 @@ async fn single_tenant_legacy_document_table_is_shared_by_every_session_e2e() {
 }
 
 /// A graph created by a session that named a `database` is the same graph for
-/// a tenantless request and for one naming that `database`.
+/// a tenantless REST request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_tenant_legacy_graph_is_shared_by_every_session_e2e() {
     let server = TestPgServer::start().await.expect("server start");
@@ -179,15 +183,13 @@ async fn single_tenant_legacy_graph_is_shared_by_every_session_e2e() {
     )
     .await;
 
-    for tenant in [None, Some(named.as_str())] {
-        let status = rest(
-            &server,
-            reqwest::Method::GET,
-            &format!("/api/v2/graphs/{graph}"),
-            tenant,
-            None,
-        )
-        .await;
-        assert_eq!(status, reqwest::StatusCode::OK, "resolve as {tenant:?}");
-    }
+    let resolved = rest(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v2/graphs/{graph}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resolved, reqwest::StatusCode::OK, "tenantless resolve");
 }
