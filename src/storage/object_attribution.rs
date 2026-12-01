@@ -42,8 +42,8 @@
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey` | `DrTenantSystemPath::parse_tenant_root` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment, Tenant only on an owner match, else Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
-//! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…` | catalog, by id | `StoragePath::split_collection_root` |
-//! | 4 | anything else, at a collection store | catalog read decides | — |
+//! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
+//! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | anything else, elsewhere | Unattributed, `KeyNamesNoTenant` | — |
 //!
 //! "catalog" in the table means: a live row claims the root → Tenant,
@@ -69,7 +69,8 @@
 //!   that was resolved at create time. The tenant that owns the bytes is the
 //!   one the claiming row records. A typed root carries no tenant at all.
 //! * **A failed catalog read never produces `Unattributed`.** Without the
-//!   catalog the scan cannot tell a dropped collection from a live one.
+//!   catalog the scan cannot tell a dropped collection from a live one; at a
+//!   collection store it cannot even say that a key is no collection root.
 //!
 //! A fourth rule, for one shape that reads two ways. A key that starts with a
 //! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
@@ -630,21 +631,10 @@ impl CatalogView {
                     },
                 }
             }
+            // Only an id the catalog knows or a decimal id reaches here, so an
+            // unclaimed one is a drop leftover.
             CollectionRootRef::LegacyId { collection_id } => {
-                let decided = self.decide(self.legacy.get(collection_id), collection_id);
-                match (decided, collection_id) {
-                    // An id-shaped root nobody claims is a drop leftover; any
-                    // other first segment merely names no tenant.
-                    (
-                        Attribution::Unattributed {
-                            reason: UnattributedReason::DropLeftover,
-                        },
-                        id,
-                    ) if !looks_like_collection_id(id) => Attribution::Unattributed {
-                        reason: UnattributedReason::KeyNamesNoTenant,
-                    },
-                    (other, _) => other,
-                }
+                self.decide(self.legacy.get(collection_id), collection_id)
             }
             CollectionRootRef::IndexFile { collection } => match self.index_keys.get(collection) {
                 Some(IndexKeyOwner::One(owner)) => self.decide(Some(owner), collection),
@@ -752,10 +742,10 @@ pub fn tenant_named_in_key(rel: &str) -> Option<String> {
 }
 
 fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attribution {
+    // The base itself, or a key with an empty segment: no layout reads it.
+    // That is rule four's question, not a finding.
     if rel.is_empty() || has_empty_segment(rel) {
-        return Attribution::Unattributed {
-            reason: UnattributedReason::KeyNamesNoTenant,
-        };
+        return rule_four(role, view);
     }
     // 1. The server's own prefixes, most specific reason first.
     if let Some(reason) = operator_reason(rel) {
@@ -766,10 +756,18 @@ fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attributi
         return attribution;
     }
     // 3. Collection roots, through the catalog.
-    if let Some(root) = collection_root(role, rel) {
+    if let Some(root) = collection_root(role, rel, view) {
         return view.claim(root);
     }
     // 4. Nothing named it.
+    rule_four(role, view)
+}
+
+/// Step 4: nothing named the key. At a collection store that is a question
+/// the catalog answers — an unclaimed, non-id-shaped first segment may still
+/// be a collection the scan could not rule on — so a failed read leaves it
+/// unresolved. Elsewhere, and once the read succeeded, it names no tenant.
+fn rule_four(role: BaseRole, view: &CatalogView) -> Attribution {
     match (role, view.catalog_read()) {
         (BaseRole::CollectionStore, CatalogRead::Failed { error }) => Attribution::Unresolved {
             reason: UnresolvedReason::CatalogReadFailed {
@@ -878,7 +876,11 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
 }
 
 /// Step 3: the collection roots the catalog may claim.
-fn collection_root(role: BaseRole, rel: &str) -> Option<CollectionRootRef<'_>> {
+fn collection_root<'a>(
+    role: BaseRole,
+    rel: &'a str,
+    view: &CatalogView,
+) -> Option<CollectionRootRef<'a>> {
     // A typed root below a tenant root, `tenants/{t}/accounts/{a}/{n}/{c}/…`,
     // reads one way.
     let typed_below_tenant = |key: &str| {
@@ -910,10 +912,15 @@ fn collection_root(role: BaseRole, rel: &str) -> Option<CollectionRootRef<'_>> {
     if let Some(collection) = AxisManager::collection_of_index_persist_key(rel) {
         return Some(CollectionRootRef::IndexFile { collection });
     }
-    // Legacy roots are direct children of a collection store.
+    // Legacy roots are direct children of a collection store. The first
+    // segment below a tenant root is a collection id when the catalog knows
+    // it (any id shape a live row carries) or when it has the id shape every
+    // collection minted since ADR-031 carries (decimal). Anything else is no
+    // collection root and goes on to rule four.
     if role == BaseRole::CollectionStore
         && let Some(CollectionRootKey { collection_id, .. }) =
             StoragePath::split_collection_root(rel)
+        && (view.legacy.contains_key(collection_id) || looks_like_collection_id(collection_id))
     {
         return Some(CollectionRootRef::LegacyId { collection_id });
     }
@@ -2235,6 +2242,75 @@ mod tests {
                     collection: "split".to_string()
                 }
             }
+        );
+    }
+
+    /// Rule four. A key under a collection-store base that is no collection
+    /// root — not an operator prefix, not a tenant-named layout, not a typed
+    /// root, not an index file, not an id the catalog knows or a decimal id —
+    /// is unresolved while the catalog read failed, because the scan cannot
+    /// rule on it, and names no tenant once the read succeeded. The same for
+    /// a key with an empty segment and for the bare base.
+    #[test]
+    fn a_key_at_a_collection_store_that_is_no_collection_root_waits_for_the_catalog() {
+        let unresolved = Attribution::Unresolved {
+            reason: UnresolvedReason::CatalogReadFailed {
+                error: "catalog: connection refused".to_string(),
+            },
+        };
+        for key in [
+            "data/some-other-object",
+            "data/tenants/key-acme/notes.txt",
+            "data/logs/segment-0001.log",
+            "data/tenants//77/x.pax",
+            "data/tenants/77//x.pax",
+            "data",
+        ] {
+            let failed = attribute(BUCKET, key, &failed_view());
+            assert_eq!(failed, unresolved, "{key}");
+            assert!(failed.is_unresolved(), "{key}");
+            assert!(!failed.is_operator_line(), "{key}");
+            let ok = attribute(BUCKET, key, &view());
+            assert_eq!(
+                ok,
+                unattributed(UnattributedReason::KeyNamesNoTenant),
+                "{key}"
+            );
+        }
+        // What is a collection root waits for the catalog by id: a decimal id
+        // nobody knows is a drop leftover only once the read succeeded.
+        for key in ["data/tenants/key-acme/770/x.pax", "data/770/x.pax"] {
+            assert_eq!(attribute(BUCKET, key, &failed_view()), unresolved, "{key}");
+            assert_eq!(
+                attribute(BUCKET, key, &view()),
+                unattributed(UnattributedReason::DropLeftover),
+                "{key}"
+            );
+        }
+        // …and a non-decimal id is a root when a live row carries it.
+        let legacy_id = CatalogView::build(
+            &bases(),
+            &[row(
+                "legacy-1",
+                "orders",
+                Some("owner-acme"),
+                "s3://b/data",
+                None,
+            )],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, "data/legacy-1/x.pax", &legacy_id),
+            claimed("owner-acme", "legacy-1")
+        );
+        // Elsewhere a failed read changes nothing: the key simply names no tenant.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/warehouse", "other/x"),
+                &failed_view()
+            ),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
         );
     }
 
