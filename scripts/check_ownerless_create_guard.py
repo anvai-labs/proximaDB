@@ -334,12 +334,6 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'catalog',
     ): ('structural', 'Iceberg REST createTable: refused for an unresolved tenant, then scoped to the tenant'),
     (
-        'Catalog::create_table',
-        'crates/control/proximadb-catalog/src/iceberg_rest_service.rs',
-        'register_table',
-        'catalog',
-    ): ('structural', 'Iceberg REST registerTable: refused for an unresolved tenant, then scoped to the tenant'),
-    (
         'Catalog::create_namespace_for_tenant',
         'crates/control/proximadb-catalog/src/model_registry_service.rs',
         'ensure_namespace',

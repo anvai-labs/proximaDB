@@ -1223,11 +1223,9 @@ mod tests {
     /// that learned no tenant, once the server is multi-tenant, and refuses
     /// none of them for its tenant otherwise.
     #[tokio::test]
-    async fn step14_the_iceberg_rest_door_refuses_an_ownerless_namespace_table_and_registration() {
+    async fn step14_the_iceberg_rest_door_refuses_an_ownerless_namespace_and_table() {
         use proximadb_tenant::TenantDeploymentMode;
-        use types::iceberg_rest_service::{
-            IcebergCreateNamespaceRequest, IcebergRegisterTableRequest,
-        };
+        use types::iceberg_rest_service::IcebergCreateNamespaceRequest;
         let (manager, _temp_dir) = step14_manager().await;
         assert!(manager.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
         let service = step14_iceberg(manager.clone());
@@ -1235,11 +1233,6 @@ mod tests {
             namespace: vec!["analytics".to_string()],
             properties: std::collections::HashMap::new(),
         };
-        let register = || IcebergRegisterTableRequest {
-            name: "events".to_string(),
-            metadata_location: "s3://bucket/metadata.json".to_string(),
-        };
-
         let refused = service
             .create_namespace("  ", namespace())
             .await
@@ -1258,16 +1251,6 @@ mod tests {
             )
             .await
             .expect_err("createTable");
-        assert!(
-            refused
-                .to_string()
-                .starts_with("TENANT_REQUIRED: cannot create table 'analytics.events'"),
-            "{refused:#}"
-        );
-        let refused = service
-            .register_table("  ", vec!["analytics".to_string()], register())
-            .await
-            .expect_err("registerTable");
         assert!(
             refused
                 .to_string()
@@ -1296,10 +1279,6 @@ mod tests {
                     vec!["analytics".to_string()],
                     step14_create_table("events", "{}"),
                 )
-                .await
-                .map(|_| ()),
-            single
-                .register_table("  ", vec!["analytics".to_string()], register())
                 .await
                 .map(|_| ()),
         ] {

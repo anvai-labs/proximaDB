@@ -1323,8 +1323,9 @@ MLflow run store.
 +
 *Tenant is the namespace, no owner (`structural`).* SQL `CREATE TABLE`, `CREATE COLLECTION`,
 `CREATE NAMESPACE` and `CREATE INDEX` over pgwire, REST `/api/v2/sql` and gRPC; the Arrow Flight
-bulk-write auto-create; the Iceberg REST namespace, `createTable` and `registerTable`; the model
-registry; the external collection registration.
+bulk-write auto-create; the Iceberg REST namespace and `createTable`; the model registry; the
+external collection registration. `registerTable` is not among them: it is refused outright and
+creates nothing.
 
 +
 *Operator (`system`).* The operator catalog API's `createTable` writes no owner and names the

@@ -1988,11 +1988,6 @@ mod tests {
             namespace: vec!["analytics".to_string()],
             properties: HashMap::new(),
         };
-        let register = || IcebergRegisterTableRequest {
-            name: "events".to_string(),
-            metadata_location: "s3://bucket/metadata.json".to_string(),
-        };
-
         // The refusal comes before anything else: this manager has no default
         // catalog, so a request that passed the tenant check would fail here
         // for that reason instead.
@@ -2020,18 +2015,10 @@ mod tests {
                 .starts_with("TENANT_REQUIRED: cannot create table 'analytics.events'"),
             "createTable: {refused:#}"
         );
-        let refused = svc
-            .register_table("  ", vec!["analytics".to_string()], register())
-            .await
-            .expect_err("registerTable: refused");
-        assert!(
-            refused
-                .to_string()
-                .starts_with("TENANT_REQUIRED: cannot create table 'analytics.events'"),
-            "registerTable: {refused:#}"
-        );
 
-        // Without the mode the same three requests are the default tenant's, as
+        // Registration is not among them: it creates nothing and is refused
+        // outright, whatever the tenant.
+        // Without the mode the same two requests are the default tenant's, as
         // before: each proceeds past the tenant check and fails for the
         // missing default catalog, never for its tenant.
         let single = IcebergRestService::new(
@@ -2053,13 +2040,6 @@ mod tests {
                         vec!["analytics".to_string()],
                         ownerless_create_table_request("events"),
                     )
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "registerTable",
-                single
-                    .register_table("  ", vec!["analytics".to_string()], register())
                     .await
                     .map(|_| ()),
             ),
