@@ -1252,6 +1252,7 @@ those and turns them into one warning; it does not lift the second. A declared
 conflict. An inferred `local_volume` mode is never refused by this check: it
 boots with one warning when no durable volume is configured or the volume's
 root is not on a filesystem of its own, and with none when the volume passes.
+A WAL root off the volume is left to the every-root check, which refuses it.
 An inferred `object_store_serverless` mode is not this check's concern. The
 every-root check that follows it is unchanged and applies whatever the mode's
 source. Local-only storage boots with nothing new.

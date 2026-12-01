@@ -10,8 +10,8 @@
 //!   point;
 //! * the same with the WAL root outside the volume: refused by name, with the
 //!   operator override and without it;
-//! * `object_store_serverless` declared with an explicit local WAL root:
-//!   refused, naming both ways out;
+//! * `object_store_serverless` declared with an explicit local WAL root, on a
+//!   deployment with object-store data: refused, naming both ways out;
 //! * a mode declared only through the environment, which is how the Helm
 //!   chart passes it: refused like one written in the file;
 //! * the two presets under `config/`, loaded by the real binary as shipped:
@@ -779,6 +779,7 @@ async fn local_only_storage_boots_unchanged() -> anyhow::Result<()> {
             "refusing to start",
             "inferred as local_volume",
             "PROXIMADB_WAL_MOUNT_CHECK_DISABLE is set",
+            "relational WAL",
         ] {
             assert!(
                 !printed.contains(absent),

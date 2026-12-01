@@ -6,8 +6,10 @@ and collection data live on the object store. The write buffer follows the
 preset for the chosen mode: on the data volume under "local_volume"
 (config/cloud-object-store-volume.toml), where it is the WAL volume and the
 WAL root defaults to data_dir/wal; on the object store under
-"object_store_serverless" (config/cloud-object-store.toml), where the data
-volume may be an emptyDir. The WAL mode itself is passed to the server as
+"object_store_serverless" (config/cloud-object-store.toml). In both modes the
+data volume must be persistent: under "local_volume" it is the WAL volume,
+and under "object_store_serverless" it holds the relational WAL. The chart
+refuses to render otherwise. The WAL mode itself is passed to the server as
 PROXIMADB_WAL_DURABILITY_MODE (deployment.yaml). Unset, this template renders
 nothing and the image's own configuration file is used, as before.
 */}}

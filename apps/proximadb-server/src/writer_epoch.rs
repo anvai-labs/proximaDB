@@ -41,8 +41,9 @@
 //! the object store and leaves the relational WAL under `data_dir`, on local
 //! storage. An INFERRED `local_volume` is never refused by this preflight:
 //! with no volume, or one not on a filesystem of its own, it boots with one
-//! warning, and with a volume that passes it boots with none (ADR-098 D3: no
-//! boot break). An inferred `object_store_serverless` is not this check's
+//! warning; with a volume that passes it boots with none; and a WAL root off
+//! the volume is left to the every-root check, which refuses it (ADR-098 D3:
+//! no boot break). An inferred `object_store_serverless` is not this check's
 //! concern. The every-root check that follows is unchanged and applies
 //! whatever the mode's source. All-local storage is left alone.
 //!
@@ -240,9 +241,10 @@ fn device_of(_path: &Path) -> io::Result<u64> {
 
 /// Is `root` on a filesystem of its own — a different device id than its
 /// parent directory? That is what a mounted volume looks like. In a container
-/// that is any mount, durable or not. What fails the test is a root at which
-/// nothing is mounted: a directory on the container's own writable layer, or,
-/// outside a container, any directory on the machine's own disk. The
+/// that is any mount, durable or not. What fails the test is a root that is
+/// not a mount onto another filesystem: a directory on the container's own
+/// writable layer, a bind mount from the same filesystem, or, outside a
+/// container, any directory on the machine's own disk. The
 /// filesystem root has no parent and is never a mounted volume.
 fn on_own_filesystem(
     root: &Path,
