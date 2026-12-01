@@ -151,11 +151,7 @@ mod tests {
             "{refused}"
         );
         // The Iceberg door strips it.
-        assert!(
-            without_reserved_table_properties(props)
-                .get(CREATED_BY_PROPERTY)
-                .is_none()
-        );
+        assert!(!without_reserved_table_properties(props).contains_key(CREATED_BY_PROPERTY));
     }
 
     /// TD-METERDIR-1 step 14: a row the operator catalog API creates carries

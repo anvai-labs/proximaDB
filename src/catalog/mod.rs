@@ -1323,6 +1323,17 @@ mod tests {
             "claimed",
             r#"{"owner":"acme","tags":"tenant:acme,tenant_isolated:true","created_by":"operator","custom":"kept"}"#,
         );
+        // As an Iceberg client does: the namespace, then the table.
+        service
+            .create_namespace(
+                "acme",
+                types::iceberg_rest_service::IcebergCreateNamespaceRequest {
+                    namespace: vec!["analytics".to_string()],
+                    properties: std::collections::HashMap::new(),
+                },
+            )
+            .await
+            .expect("namespace");
         // The row is written before the response is prepared; that later step
         // is not under test.
         let _ = service
@@ -1367,11 +1378,11 @@ mod tests {
             "admin@example.com",
         );
         assert!(
-            prepared.get("owner").is_none(),
+            !prepared.contains_key("owner"),
             "a request never chooses the owner"
         );
         assert!(
-            prepared.get("tags").is_none(),
+            !prepared.contains_key("tags"),
             "nor ownership through a tag"
         );
         assert_eq!(
