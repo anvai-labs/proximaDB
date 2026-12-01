@@ -3434,6 +3434,60 @@ mod tests {
         );
     }
 
+    /// TD-METERDIR-1 step 14: `created_by` names the operator a row was
+    /// created for, and a `tenant:` tag is ownership. A tenant that could set
+    /// either through SQL would move its own bytes to another line in the
+    /// storage listing, so the SQL door refuses them like `owner`.
+    #[tokio::test]
+    async fn created_by_and_ownership_are_refused_on_the_sql_door() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        let ddl = DdlService::new(manager.clone());
+        let statement = DdlStatement::CreateTable {
+            table_name: "claimed".to_string(),
+            columns: vec![DdlColumnDefinition {
+                name: "id".to_string(),
+                data_type: SqlDataType::BigInt,
+                nullable: false,
+                default_value: None,
+                comment: None,
+                primary_key: true,
+            }],
+            constraints: Vec::new(),
+            if_not_exists: false,
+            properties: HashMap::from([
+                ("created_by".to_string(), "operator".to_string()),
+                ("owner".to_string(), "acme".to_string()),
+                ("tags".to_string(), "tenant:acme".to_string()),
+            ]),
+        };
+        let refused = ddl
+            .execute_scoped(statement, Some("acme"))
+            .await
+            .expect_err("reserved properties are refused");
+        let message = format!("{refused:#}");
+        for key in ["created_by", "owner", "tags"] {
+            assert!(message.contains(key), "{key} must be named: {message}");
+        }
+        assert!(
+            !manager
+                .default_catalog()
+                .await
+                .expect("catalog")
+                .table_exists(&proximadb_catalog::TableIdentifier::new(
+                    vec!["acme".to_string(), "default".to_string()],
+                    "claimed",
+                ))
+                .await
+                .expect("table_exists"),
+            "a refused create writes nothing"
+        );
+    }
+
     #[tokio::test]
     async fn scoped_create_namespace_records_owning_tenant() {
         let temp_dir = tempfile::tempdir().expect("tempdir");

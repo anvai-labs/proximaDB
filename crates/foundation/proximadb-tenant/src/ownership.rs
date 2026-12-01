@@ -161,25 +161,6 @@ pub fn clear_collection_owner(config: &mut proximadb_proto::proximadb_v1::Collec
     config.owner = None;
 }
 
-/// The catalog property that names who created a row on the operator's
-/// behalf (TD-METERDIR-1 step 14).
-pub const CREATED_BY_PROPERTY: &str = "created_by";
-
-/// Record that an operator-authenticated request created a catalog row for the
-/// operator (TD-METERDIR-1 step 14). The row keeps no owner. By TD-METERDIR-1
-/// step 10 a row with no owner is the operator's, while `owner` is read as a
-/// tenant by the storage gauge and by the storage listing, and an operator's
-/// identity is not a tenant. Who created the row is kept in
-/// [`CREATED_BY_PROPERTY`]. Any owner the request carried is dropped: a
-/// request never chooses one.
-pub fn record_operator_creator(
-    properties: &mut std::collections::HashMap<String, String>,
-    operator: &str,
-) {
-    properties.remove("owner");
-    properties.insert(CREATED_BY_PROPERTY.to_string(), operator.to_string());
-}
-
 /// Keep a collection's recorded owner signals across a config update: the
 /// owner tags and the `owner` field of `updated` are reset to exactly those of
 /// `previous`. Ownership changes only through [`stamp_collection_owner`] at
@@ -234,39 +215,6 @@ mod tests {
             Some(&conflicting),
             Some("a")
         ));
-    }
-
-    /// TD-METERDIR-1 step 14: a row an operator creates keeps no owner, so no
-    /// tenant is made its owner by this path and the row stays the operator's
-    /// (step 10). It names its creator.
-    #[test]
-    fn an_operator_created_row_names_its_creator_and_keeps_no_owner() {
-        let mut properties = std::collections::HashMap::from([
-            ("owner".to_string(), "acme".to_string()),
-            ("dimension".to_string(), "8".to_string()),
-        ]);
-        record_operator_creator(&mut properties, "admin@example.com");
-        assert_eq!(
-            properties.get("owner"),
-            None,
-            "a request never chooses the owner"
-        );
-        assert_eq!(
-            properties.get(CREATED_BY_PROPERTY).map(String::as_str),
-            Some("admin@example.com")
-        );
-        assert_eq!(
-            properties.get("dimension").map(String::as_str),
-            Some("8"),
-            "other properties are left alone"
-        );
-        assert_eq!(
-            collection_entry_owner(
-                properties.get("owner").map(String::as_str),
-                properties.get("tags").map(String::as_str),
-            ),
-            CollectionOwner::Unattributed
-        );
     }
 
     #[test]
