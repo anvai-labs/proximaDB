@@ -1306,25 +1306,25 @@ What follows from that:
   System collections record the operator as owner. A single-tenant server is unchanged. Older
   unowned collections keep the backfill.
 +
-*Census of 2026-11-29, read from the code at `0bea9f445`.* A creation path is a way a
-collection-service collection, a document collection or a catalog row comes to exist. Each one
-records its tenant in one of four ways, and `scripts/check_ownerless_create_guard.py` (in `make
-work-commit-check`) fails when a call site of a creation primitive is not classified with one of
-them.
+*Census of 2026-11-29, read from the code at `0bea9f445`, corrected on 2026-12-01 after the
+first review of #2600.* A creation path is a way a collection-service collection, a document
+collection or a catalog row comes to exist. Each one records its tenant in one of four ways, and
+`scripts/check_ownerless_create_guard.py` (a CI step, and in `make work-commit-check`) fails
+when a call site of a creation primitive is not classified with one of them.
 
 +
 *Owner recorded (`stamped`).* REST `POST /api/v2/collections` and the document auto-create; gRPC
 v2 `CreateCollection` and the document first write; the Arrow Flight `create_collection` action;
 the pgwire vector `CREATE TABLE`, the `doc_` shim and the document collection of `USING
-DOCUMENT`; the backing collection of a parsed `CREATE TABLE`, which adopts the DDL row and now
-carries the tenant's owner and tags onto it; REST `/api/v2/document-collections`; the MLflow run
-store.
+DOCUMENT` with its read; the backing collection of a parsed `CREATE TABLE`, which adopts the DDL
+row and now carries the tenant's owner and tags onto it; REST `/api/v2/document-collections`; the
+MLflow run store.
 
 +
-*Tenant is the namespace, no owner (`structural`).* SQL `CREATE TABLE`, `CREATE COLLECTION` and
-`CREATE NAMESPACE` over pgwire, REST `/api/v2/sql` and gRPC; the Arrow Flight bulk-write
-auto-create; the Iceberg REST namespace, `createTable` and `registerTable`; the model registry;
-the external collection registration.
+*Tenant is the namespace, no owner (`structural`).* SQL `CREATE TABLE`, `CREATE COLLECTION`,
+`CREATE NAMESPACE` and `CREATE INDEX` over pgwire, REST `/api/v2/sql` and gRPC; the Arrow Flight
+bulk-write auto-create; the Iceberg REST namespace, `createTable` and `registerTable`; the model
+registry; the external collection registration.
 
 +
 *Operator (`system`).* The operator catalog API's `createTable` writes no owner and names the
@@ -1332,26 +1332,44 @@ authenticated operator in the row's `created_by` property. Step 14 asks that sys
 record the operator as owner. The system has no identifier for the operator account, and that
 stays step 10's decision. Until then a row with no owner is the operator's, by step 10, whereas
 `owner` is read as a tenant by the storage gauge and by the listing that step 12 builds, and an
-operator's identity is not a tenant. Any owner the request carried is dropped.
+operator's identity is not a tenant. What a client may never set is stripped from the request
+through the catalog crate's existing function for the Iceberg REST surface,
+`without_reserved_table_properties`: `owner`, `tags` (a `tenant:` tag is ownership) and every
+reserved prefix. `created_by` is itself a reserved property on both doors, SQL DDL and the
+Iceberg REST surface: the storage listing will read it as "the operator created this row", and a
+tenant that could set it would move its own bytes to the operator's line.
 
 +
 *In-process only (`single-tenant-only`).* The embedded binding and its C, JNI, Node and Python
 facades.
 
 +
-On a multi-tenant server a request that learned no tenant is refused with one error,
-`TENANT_REQUIRED`, on every path above except the embedded binding and the two observability
-namespaces listed further down, which take no tenant and are unchanged. The request tenant has
-three states, defined once in `crates/foundation/proximadb-tenant`: named, the default tenant's,
-and unresolved. A default-tenant document collection keeps its bare name and records no owner, as
-before.
+*Outside this census.* Graph collections (`GraphCollectionService::create_graph` and
+`ensure_or_create_graph`) take no tenant. The tenant is the key the network layer composes
+(`{tenant}/{graph_id}`, bare for the default tenant), they live in their own store, and they
+write no catalog row and no owner. They are neither a collection-service collection nor a
+catalog row, so the guard does not scan them. Whether a bare key may still be created by a
+request that learned no tenant is not answered here.
 
 +
-*A break.* Before this change a document collection created through the legacy `USING DOCUMENT`
-statement was filed under the bare name for every tenant, so only the default tenant could read
-it. A named tenant's creates and reads are now scoped to that tenant. The collections such a
+*What a client sees.* Every creation path above refuses, with one error, `TENANT_REQUIRED`, a
+request that learned no tenant on a multi-tenant server. That error is defense in depth, and a
+client does not see it today: on a booted server each surface's own gate answers a tenantless
+request first (REST 400 or 401, gRPC and Arrow Flight `Unauthenticated`, pgwire 28000), so the
+creation code receives a tenant. The refusal is proved at the service layer by unit tests. The
+request tenant has three states, defined once in `crates/foundation/proximadb-tenant`: named, the
+default tenant's, and unresolved. A default-tenant document collection keeps its bare name and
+records no owner, as before.
+
++
+*A break, on a multi-tenant server only.* Before this change a document collection created
+through the legacy `USING DOCUMENT` statement was filed under the bare name for every tenant, so
+only the default tenant could read it. On a multi-tenant server a named tenant's creates and
+reads of document collections and graphs are now scoped to that tenant. The collections such a
 tenant created before are still under the bare name, and that tenant no longer finds them: they
-remain the default tenant's.
+remain the default tenant's. A single-tenant server is unchanged: the scoping is keyed on the
+server's tenant mode, and every session, whatever `database` it connected with, and every REST
+request share the bare names as before.
 
 +
 *Corrections to the earlier census.*
@@ -1377,18 +1395,29 @@ remain the default tenant's.
 * The adoption of a parsed `CREATE TABLE` row left it unowned only with
   `PROXIMADB_CATALOG_TENANT_NAMESPACES` on. With the gate off the backing collection is a new
   asset that already recorded the tenant.
-* The gRPC v1 observability `CreateNamespace` and the OTLP gRPC adapter create an observability
-  namespace with no tenant at all; on a multi-tenant server such a namespace is shared by name.
-  REST and pgwire scope theirs. This needs a decision and is not part of this step.
+* The gRPC v1 observability `CreateNamespace` and the OTLP gRPC adapter take no tenant, but
+  neither is mounted on a booted server: no v1 observability service is in the gRPC composition
+  (`src/network/multi_server.rs`), and the adapter manager is constructed in a test only. They
+  stay unscoped in the guard.
+* The legacy `USING OBSERVABILITY` and `USING TIMESERIES` statements are left as they were.
+  pgwire and REST hold different `ObservabilityService` instances (`multi_server.rs` builds one
+  for REST and gRPC; pgwire receives the shared one), and the read derives
+  `{session tenant}/{name without its log_ prefix}`, so no statement can use a namespace these
+  statements create, named as it is by the full table name. For the default tenant the created
+  key, bare, also differs from the `default/...` every reader uses. That is as it was before.
 
 +
-*Tests.* `tests/pgwire_ownerless_document_create_e2e.rs` is the reproduction: before the fix the
-tenant that ran `CREATE TABLE ... USING DOCUMENT` could not see its table.
-`tests/multi_tenant_ownerless_create_e2e.rs` boots a multi-tenant server and exercises the
-legacy statements with a named tenant, the default tenant and no session tenant, the adoption of
-a parsed `CREATE TABLE`, and SQL and REST creates, each asserting the persisted row. The unit
-tests beside the collection service, the DDL service, the bulk write and the external collection
-assert the refusal and the persisted row directly.
+*Tests.* `tests/pgwire_single_tenant_legacy_using_is_unchanged_e2e.rs` proves a single-tenant
+server is unchanged: a session with `dbname=X` creates a document table and a graph, a tenantless
+REST request writes into the table and resolves both, and a tenantless session reads the row back
+through pgwire. `tests/multi_tenant_ownerless_create_e2e.rs` boots a multi-tenant server and
+proves the scoping (a document table a tenant creates, writes into and reads through pgwire is
+that tenant's), the adoption of a parsed `CREATE TABLE`, and who can read what, each on the
+persisted row. It does not prove the refusal: its two no-tenant cases are REST's 401 for a
+request without credentials and pgwire's startup refusal, both older than this step. The refusal
+is proved by the unit tests beside the collection service, the DDL service, the bulk write, the
+external collection, the Iceberg REST service and the catalog manager, mirrored in the root
+crate's `catalog` and DDL tests where CI runs them.
 
 . **Enforce the free-tier budget.** Answer of 2026-11-28, qualified 2026-11-29. A tenant with
   no tier stamp is `tier1`. Applying the free budget to `tier1` is the author's assumption: the
