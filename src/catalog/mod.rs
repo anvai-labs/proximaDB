@@ -1122,4 +1122,257 @@ mod tests {
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // TD-METERDIR-1 step 14
+    //
+    // The behaviors below are unit-tested beside their code in the tenant and
+    // catalog crates. CI's unit gate runs the root crate's `--lib` tests only,
+    // so they are mirrored here, where a regression fails a merge gate.
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// A catalog manager over a native catalog in a temp dir, outside any
+    /// server boot: single-tenant until a test publishes a mode.
+    async fn step14_manager() -> (Arc<CatalogManager>, tempfile::TempDir) {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("default", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        (manager, temp_dir)
+    }
+
+    /// An `IcebergRestService` over `manager`, as the REST handler wires it.
+    fn step14_iceberg(
+        manager: Arc<CatalogManager>,
+    ) -> types::iceberg_rest_service::IcebergRestService {
+        types::iceberg_rest_service::IcebergRestService::new(
+            manager,
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        )
+    }
+
+    /// A valid `createTable` request for a one-column table.
+    fn step14_create_table(
+        name: &str,
+        properties: &str,
+    ) -> types::iceberg_rest_service::IcebergCreateTableRequest {
+        let schema = r#"{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"string"}]}"#;
+        let json = format!(r#"{{"name":"{name}","schema":{schema},"properties":{properties}}}"#);
+        serde_json::from_str(&json).expect("a valid createTable request")
+    }
+
+    #[test]
+    fn step14_an_unresolved_request_tenant_is_refused_on_a_multi_tenant_server_only() {
+        use proximadb_tenant::{RequestTenant, TenantDeploymentMode};
+        let refused = RequestTenant::Unresolved
+            .require_resolved(&TenantDeploymentMode::MultiTenant, "table 'orders'")
+            .expect_err("refused on a multi-tenant server");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create table 'orders'"),
+            "{refused}"
+        );
+        for mode in [
+            TenantDeploymentMode::single_tenant_default(),
+            TenantDeploymentMode::single_tenant("acme"),
+        ] {
+            RequestTenant::Unresolved
+                .require_resolved(&mode, "table 'orders'")
+                .expect("a single-tenant server refuses nothing");
+        }
+        for request in [RequestTenant::Named("acme"), RequestTenant::Default] {
+            request
+                .require_resolved(&TenantDeploymentMode::MultiTenant, "table 'orders'")
+                .expect("a resolved tenant is never refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn step14_the_catalog_manager_refuses_an_unresolved_tenant_once_the_mode_is_published() {
+        use proximadb_tenant::TenantDeploymentMode;
+        let (manager, _temp_dir) = step14_manager().await;
+        manager
+            .require_resolved_tenant(None, "table 'orders'")
+            .expect("outside a server boot the manager is single-tenant");
+        assert!(manager.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
+        // No tenant, or a blank one: `resolve_table_scoped` reads both as unscoped.
+        for unresolved in [None, Some("  ")] {
+            let refused = manager
+                .require_resolved_tenant(unresolved, "table 'orders'")
+                .expect_err("refused once the mode is published");
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("TENANT_REQUIRED: cannot create table 'orders'"),
+                "{refused}"
+            );
+        }
+        manager
+            .require_resolved_tenant(Some("acme"), "table 'orders'")
+            .expect("a named tenant is never refused");
+        // The mode is published once.
+        assert!(!manager.set_tenant_deployment_mode(TenantDeploymentMode::single_tenant_default()));
+    }
+
+    /// The Iceberg REST door refuses all three of its creations for a request
+    /// that learned no tenant, once the server is multi-tenant, and refuses
+    /// none of them for its tenant otherwise.
+    #[tokio::test]
+    async fn step14_the_iceberg_rest_door_refuses_an_ownerless_namespace_and_table() {
+        use proximadb_tenant::TenantDeploymentMode;
+        use types::iceberg_rest_service::IcebergCreateNamespaceRequest;
+        let (manager, _temp_dir) = step14_manager().await;
+        assert!(manager.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
+        let service = step14_iceberg(manager.clone());
+        let namespace = || IcebergCreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: std::collections::HashMap::new(),
+        };
+        let refused = service
+            .create_namespace("  ", namespace())
+            .await
+            .expect_err("namespace");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create namespace 'analytics'"),
+            "{refused:#}"
+        );
+        let refused = service
+            .create_table(
+                "  ",
+                vec!["analytics".to_string()],
+                step14_create_table("events", "{}"),
+            )
+            .await
+            .expect_err("createTable");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create table 'analytics.events'"),
+            "{refused:#}"
+        );
+        assert!(
+            !manager
+                .default_catalog()
+                .await
+                .expect("catalog")
+                .namespace_exists(&["analytics".to_string()])
+                .await
+                .expect("namespace_exists")
+        );
+
+        // Control: without the mode the same requests pass the tenant check.
+        // Whether they then succeed is the catalog's business, not the tenant's.
+        let (single, _temp_dir) = step14_manager().await;
+        let single = step14_iceberg(single);
+        for outcome in [
+            single.create_namespace("  ", namespace()).await.map(|_| ()),
+            single
+                .create_table(
+                    "  ",
+                    vec!["analytics".to_string()],
+                    step14_create_table("events", "{}"),
+                )
+                .await
+                .map(|_| ()),
+        ] {
+            if let Err(error) = outcome {
+                assert!(
+                    !error.to_string().contains("TENANT_REQUIRED"),
+                    "not refused for its tenant: {error:#}"
+                );
+            }
+        }
+    }
+
+    /// The Iceberg REST door strips what a client may never set: `owner`,
+    /// `tags` (a `tenant:` tag is ownership) and `created_by`. A client's own
+    /// property is kept.
+    #[tokio::test]
+    async fn step14_the_iceberg_rest_door_strips_ownership_and_created_by() {
+        let (manager, _temp_dir) = step14_manager().await;
+        let service = step14_iceberg(manager.clone());
+        let request = step14_create_table(
+            "claimed",
+            r#"{"owner":"acme","tags":"tenant:acme,tenant_isolated:true","created_by":"operator","custom":"kept"}"#,
+        );
+        // As an Iceberg client does: the namespace, then the table.
+        service
+            .create_namespace(
+                "acme",
+                types::iceberg_rest_service::IcebergCreateNamespaceRequest {
+                    namespace: vec!["analytics".to_string()],
+                    properties: std::collections::HashMap::new(),
+                },
+            )
+            .await
+            .expect("namespace");
+        // The row is written before the response is prepared; that later step
+        // is not under test.
+        let _ = service
+            .create_table("acme", vec!["analytics".to_string()], request)
+            .await;
+        let catalog = manager.default_catalog().await.expect("catalog");
+        let row = catalog
+            .get_table(&TableIdentifier::new(
+                vec!["acme".to_string(), "analytics".to_string()],
+                "claimed",
+            ))
+            .await
+            .expect("the row was created");
+        for never_set in ["owner", "tags", "created_by"] {
+            assert!(
+                !row.properties.contains_key(never_set),
+                "{never_set} must not be set by a client: {:?}",
+                row.properties
+            );
+        }
+        assert_eq!(
+            row.properties.get("custom").map(String::as_str),
+            Some("kept")
+        );
+    }
+
+    /// A row the operator catalog API creates carries no ownership, whatever
+    /// the request sent, and names the authenticated operator as its creator.
+    #[test]
+    fn step14_an_operator_created_row_carries_no_ownership_and_names_its_creator() {
+        use types::table_properties::{CREATED_BY_PROPERTY, properties_for_operator_create};
+        let prepared = properties_for_operator_create(
+            std::collections::HashMap::from([
+                ("owner".to_string(), "acme".to_string()),
+                (
+                    "tags".to_string(),
+                    "tenant:acme,tenant_isolated:true".to_string(),
+                ),
+                (CREATED_BY_PROPERTY.to_string(), "acme".to_string()),
+                ("workload_profile".to_string(), "analytics".to_string()),
+            ]),
+            "admin@example.com",
+        );
+        assert!(
+            !prepared.contains_key("owner"),
+            "a request never chooses the owner"
+        );
+        assert!(
+            !prepared.contains_key("tags"),
+            "nor ownership through a tag"
+        );
+        assert_eq!(
+            prepared.get(CREATED_BY_PROPERTY).map(String::as_str),
+            Some("admin@example.com"),
+            "the creator is the authenticated operator"
+        );
+        assert_eq!(
+            prepared.get("workload_profile").map(String::as_str),
+            Some("analytics"),
+            "the client's own properties are kept"
+        );
+    }
 }

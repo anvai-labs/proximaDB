@@ -127,6 +127,13 @@ impl TenantDeploymentMode {
             default_tenant: default_tenant.into(),
         }
     }
+
+    /// Whether every request must carry an explicit tenant signal. `false` for
+    /// single-tenant mode, where an absent signal resolves to the default
+    /// tenant.
+    pub fn is_multi_tenant(&self) -> bool {
+        matches!(self, Self::MultiTenant)
+    }
 }
 
 /// Request-tenant resolution failure under an explicit [`TenantDeploymentMode`].
@@ -565,11 +572,18 @@ pub use claim_vocabulary::{
 };
 
 // ============================================================================
+// The request tenant of a creation path: named, the default tenant's, or
+// unresolved (refused on a multi-tenant server).
+// ============================================================================
+pub mod request_tenant;
+pub use request_tenant::{OwnerlessCreateRefused, RequestTenant};
+
+// ============================================================================
 // Collection ownership: the one rule for which request tenant may resolve a
 // stored collection (search, get/scan, collection GET/list).
 // ============================================================================
 pub mod ownership;
 pub use ownership::{
-    CollectionOwner, clear_collection_owner, collection_entry_visible_to, collection_owner,
-    collection_visible_to, effective_owner, stamp_collection_owner,
+    CollectionOwner, clear_collection_owner, collection_entry_owner, collection_entry_visible_to,
+    collection_owner, collection_visible_to, effective_owner, stamp_collection_owner,
 };

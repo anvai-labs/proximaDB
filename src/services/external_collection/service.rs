@@ -131,10 +131,26 @@ impl ExternalCollectionService {
     /// Register an external collection un-copied: catalog it with `FederatedRead`
     /// authority + a `VectorAnn` projection in `ExternalSnapshotRegistered`, and
     /// record it in the durable registry. Does **not** read or copy the source.
-    pub async fn register(&self, spec: ExternalCollectionSpec) -> Result<ExternalCollection> {
-        // Registered for the tenant in scope (internal execution = the default
-        // tenant); names are unique per tenant.
-        let owner = crate::query::request_scope::resolution_tenant(&spec.name)?;
+    ///
+    /// TD-METERDIR-1 step 14: `request_tenant` is the tenant of the request. A
+    /// named tenant scopes the catalog row and the registration to itself; the
+    /// default tenant keeps the unscoped name it always had. A request that
+    /// learned no tenant is refused on a multi-tenant server.
+    pub async fn register(
+        &self,
+        spec: ExternalCollectionSpec,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
+    ) -> Result<ExternalCollection> {
+        request_tenant.require_resolved(
+            &self.catalog_manager.tenant_deployment_mode(),
+            &format!("external collection '{}'", spec.name),
+        )?;
+        // Registered for the request's tenant; names are unique per tenant.
+        let owner = request_tenant
+            .named()
+            .map(str::trim)
+            .filter(|tenant| !tenant.is_empty() && *tenant != proximadb_tenant::DEFAULT_TENANT)
+            .map(str::to_string);
         let owner_key = proximadb_tenant::resolve_request_tenant(owner.as_deref());
         if self
             .registry
@@ -149,10 +165,7 @@ impl ExternalCollectionService {
 
         let (catalog, identifier) = self
             .catalog_manager
-            .resolve_table_scoped(
-                &spec.name,
-                crate::query::request_scope::resolution_tenant(&spec.name)?.as_deref(),
-            )
+            .resolve_table_scoped(&spec.name, owner.as_deref())
             .await?;
         if catalog.table_exists(&identifier).await? {
             anyhow::bail!(
@@ -160,9 +173,14 @@ impl ExternalCollectionService {
                 spec.name
             );
         }
-        // Ensure the namespace exists (idempotent — ignore "already exists").
+        // Ensure the namespace exists, recording the tenant on it as the DDL
+        // path does (idempotent — ignore "already exists").
         let _ = catalog
-            .create_namespace(&identifier.namespace, std::collections::HashMap::new())
+            .create_namespace_for_tenant(
+                &identifier.namespace,
+                std::collections::HashMap::new(),
+                owner.as_deref(),
+            )
             .await;
 
         let layout = CatalogStorageLayout::federated_read(
@@ -910,6 +928,81 @@ mod tests {
         writer.close().unwrap();
     }
 
+    /// TD-METERDIR-1 step 14: a registration that learned no tenant is refused
+    /// on a multi-tenant server and writes nothing; a named tenant's
+    /// registration is scoped to that tenant, in the catalog row and in the
+    /// registry.
+    #[tokio::test]
+    #[serial]
+    async fn an_ownerless_registration_is_refused_on_a_multi_tenant_server() {
+        use proximadb_tenant::{RequestTenant, TenantDeploymentMode};
+
+        crate::query::request_scope::with_internal_scope("test", async move {
+            let cat = catalog_manager_with_default().await;
+            assert!(cat.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
+            let svc = ExternalCollectionService::new(
+                Arc::new(ExternalCollectionRegistry::new()),
+                cat.clone(),
+                axis_manager().await,
+            );
+
+            // Refused before the source is read: the location need not exist.
+            let spec = ExternalCollectionSpec::parquet(
+                "ext_orphan",
+                "/nonexistent/ext_orphan.parquet",
+                "id",
+                "vector",
+                8,
+            );
+            let error = svc
+                .register(spec, RequestTenant::Unresolved)
+                .await
+                .expect_err("a registration that learned no tenant is refused");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("TENANT_REQUIRED: cannot create external collection 'ext_orphan'"),
+                "{message}"
+            );
+            let (catalog, identifier) = cat.resolve_table("ext_orphan").await.expect("resolve");
+            assert!(
+                !catalog
+                    .table_exists(&identifier)
+                    .await
+                    .expect("table_exists")
+            );
+
+            // A named tenant's registration is that tenant's.
+            let path = fixture_path();
+            write_parquet_fixture(&path, 20, 20);
+            let spec = ExternalCollectionSpec::parquet(
+                "ext_acme",
+                path.to_str().unwrap(),
+                "id",
+                "vector",
+                20,
+            );
+            let ec = svc
+                .register(spec, RequestTenant::Named("acme"))
+                .await
+                .expect("a named tenant registers");
+            assert_eq!(ec.tenant.as_deref(), Some("acme"));
+            let (catalog, identifier) = cat
+                .resolve_table_scoped("ext_acme", Some("acme"))
+                .await
+                .expect("resolve in the tenant's scope");
+            assert_eq!(identifier.namespace, vec!["acme", "default"]);
+            assert!(
+                catalog
+                    .table_exists(&identifier)
+                    .await
+                    .expect("table_exists")
+            );
+
+            let _ = std::fs::remove_file(&path);
+        })
+        .await
+    }
+
     #[tokio::test]
     #[serial]
     async fn register_catalogs_federated_read_and_external_snapshot() {
@@ -931,7 +1024,10 @@ mod tests {
                 "vector",
                 20,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             assert_eq!(ec.status, ExternalCollectionStatus::Registered);
 
             // Catalog shows FederatedRead authority + external location.
@@ -960,7 +1056,11 @@ mod tests {
                 "vector",
                 20,
             );
-            assert!(svc.register(dup).await.is_err());
+            assert!(
+                svc.register(dup, proximadb_tenant::RequestTenant::Default)
+                    .await
+                    .is_err()
+            );
 
             let _ = std::fs::remove_file(&path);
         })
@@ -987,7 +1087,10 @@ mod tests {
                 "vector",
                 20,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
 
             std::fs::remove_file(&path).unwrap();
             let error = svc.build(&ec.id).await.unwrap_err();
@@ -1022,7 +1125,10 @@ mod tests {
                 "vector",
                 32,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
 
             let count = svc.build(&ec.id).await.unwrap();
             assert_eq!(count, 32);
@@ -1066,7 +1172,10 @@ mod tests {
                 "vector",
                 20,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             assert!(svc.search(&ec.id, vec![0.0; 20], 3).await.is_err());
             let _ = std::fs::remove_file(&path);
         })
@@ -1093,7 +1202,10 @@ mod tests {
                 "vector",
                 20,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
 
             // Query row-3's own one-hot vector → top-1 is row-3 with its source props.
@@ -1139,7 +1251,10 @@ mod tests {
                 "vector",
                 24,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
             let snap0 = svc.get(&ec.id).unwrap().snapshot_id;
 
@@ -1196,7 +1311,10 @@ mod tests {
                 20,
             )
             .with_text_column("text");
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
             assert!(svc.has_fulltext_index("ext_docs"));
 
@@ -1214,7 +1332,10 @@ mod tests {
                 "vector",
                 20,
             );
-            let ec2 = svc2.register(spec2).await.unwrap();
+            let ec2 = svc2
+                .register(spec2, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc2.build(&ec2.id).await.unwrap();
             assert!(!svc2.has_fulltext_index("ext_plain"));
 
@@ -1245,7 +1366,10 @@ mod tests {
                 20,
             )
             .with_text_column("text");
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
 
             // Vector query points at row-3; lexical query is row-7's own text.
@@ -1303,7 +1427,10 @@ mod tests {
                 20,
             )
             .with_text_column("text");
-            let ec = svc1.register(spec).await.unwrap();
+            let ec = svc1
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc1.build(&ec.id).await.unwrap();
 
             // Simulate a restart: a fresh service shares the durable registry + the
@@ -1363,7 +1490,10 @@ mod tests {
                 20,
             )
             .with_text_column("text");
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
 
             let mut qv = vec![0.0f32; 20];

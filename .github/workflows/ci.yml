@@ -785,6 +785,18 @@ jobs:
               - 'src/network/rest/canonical/handlers.rs'
               - 'src/network/shared_services.rs'
               - 'tests/abac_*.rs'
+              # TD-METERDIR-1 step 14: the multi-tenant creation suite runs in
+              # this lane, and the refusal it proves lives in the tenant crate.
+              - 'tests/multi_tenant_ownerless_create_e2e.rs'
+              - 'crates/foundation/proximadb-tenant/**'
+              # ...and the code that suite exercises: the collection service,
+              # the DDL service, the external collection, the bulk write and
+              # the document service.
+              - 'src/services/collection/**'
+              - 'src/services/ddl/**'
+              - 'src/services/external_collection/**'
+              - 'src/services/operations/catalog_bulk_write.rs'
+              - 'src/storage/document/**'
               - '.github/workflows/ci.yml'
             # Multi-modal pgwire value-accuracy e2e suite (TD-182 P0). The suite
             # exercises the SQL/pgwire + relational + DML + cold-path-merge code,
@@ -944,6 +956,12 @@ jobs:
       # docs-validation job would not see them.
       - name: Check env gates are registered
         run: python3 scripts/check_env_gates.py
+      # TD-METERDIR-1 step 14: every call site that creates a collection or a
+      # catalog row is classified in scripts/check_ownerless_create_guard.py.
+      # Runs here for the same reason as the env-gate check above: CI never
+      # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
+      - name: Check creation paths are classified
+        run: python3 scripts/check_ownerless_create_guard.py
       # Duplication ratchet (redundancy pass 3): the jscpd census percentage
       # may not rise above the committed baseline + tolerance. Refresh the
       # baseline via `make dup-ratchet-baseline` only with justification.
@@ -3255,7 +3273,7 @@ jobs:
           # is swallowed and the job reports red with no diagnostic — which is
           # exactly what happened on the first run of this lane.
           status=0
-          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test auth_failclosed_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
+          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test auth_failclosed_e2e --test multi_tenant_ownerless_create_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
           echo "$output"
           if echo "$output" | grep -qE "running 0 tests"; then
             echo "::error::the authz e2e suite compiled to ZERO tests - the abac-policy feature is not enabled, so this job verified nothing."
@@ -3385,6 +3403,7 @@ jobs:
             pgwire_cancel_e2e \
             pgwire_relational_native_read_after_write_e2e \
             pgwire_td064_write_tenant_isolation_e2e \
+            pgwire_single_tenant_legacy_using_is_unchanged_e2e \
             native_route_pgwire_e2e \
             native_join_pgwire_e2e \
             rel_agg_arith_projection_e2e \

@@ -297,7 +297,11 @@ tenant-ingress-check:
 	@echo "Validating deployment-aware tenant ingress..."
 	python3 scripts/check_tenant_ingress_contract.py
 
-work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
+ownerless-create-check:
+	@echo "Validating that every collection or catalog-row creation path is classified..."
+	python3 scripts/check_ownerless_create_guard.py
+
+work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
 	@echo "✅ work-commit-check: deterministic architecture and commit guardrails passed"
 
 validated-commit-check: work-commit-check

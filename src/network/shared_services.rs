@@ -934,6 +934,24 @@ impl SharedServices {
         }
 
         let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+        // TD-METERDIR-1 step 14: resolve the server's request-tenant mode once
+        // and publish it where every path that creates a collection or a
+        // catalog row reads it — the catalog manager they already hold, and the
+        // collection service built below. Without a config (the embedded
+        // binding) both stay single-tenant.
+        let tenant_deployment_mode = match opt_config {
+            Some(config) => crate::database::resolve_server_tenant_mode(
+                &config.server.tenant,
+                config.security.as_ref().filter(|security| security.enabled),
+            )?,
+            None => proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
+        };
+        if !catalog_manager.set_tenant_deployment_mode(tenant_deployment_mode.clone()) {
+            anyhow::bail!(
+                "the catalog manager already publishes a request-tenant mode; it is resolved \
+                 once per server"
+            );
+        }
         let model_registry_service = Arc::new(
             proximadb_catalog::model_registry_service::CatalogModelRegistryService::new(
                 catalog_manager.clone(),
@@ -1173,7 +1191,10 @@ impl SharedServices {
         let collection_service = {
             let cs = CollectionService::new(storage_config.clone())
                 .await?
-                .with_catalog_manager(catalog_manager.clone());
+                .with_catalog_manager(catalog_manager.clone())
+                // TD-METERDIR-1 step 14: the mode resolved above, the same one
+                // the catalog manager carries.
+                .with_tenant_deployment_mode(tenant_deployment_mode.clone());
             #[cfg(feature = "experimental-turboquant")]
             let cs = cs.with_turboquant_registry(turboquant_registry.clone());
             Arc::new(cs)

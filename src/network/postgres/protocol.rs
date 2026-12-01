@@ -5202,6 +5202,28 @@ impl PostgresProtocol {
             .trim_start_matches("doc_")
             .trim_start_matches("documents.");
 
+        // TD-METERDIR-1 step 14: on a multi-tenant server the collection
+        // resolves in the connection's tenant, the scope its `USING DOCUMENT`
+        // create uses, so a named tenant reads the table it created. On a
+        // single-tenant server every session uses the bare name, as before.
+        let scoped_collection = match Self::legacy_document_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_read_tenant().await,
+            collection_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42602",
+                        &format!("invalid document collection: {message}"),
+                    )
+                    .await;
+            }
+        };
+        let collection_name = scoped_collection.as_str();
+
         // Parse WHERE clause for JSON path filters
         let filter = self.parse_document_where_clause(query);
         let limit = self.extract_limit(query).unwrap_or(100) as u32;
@@ -5833,6 +5855,49 @@ impl PostgresProtocol {
         Ok((table_name, if_not_exists))
     }
 
+    /// The tenant a legacy `USING …` statement acts as. On a multi-tenant
+    /// server it is the session's tenant, or the default tenant when the
+    /// session named none. On a single-tenant server it is always the default
+    /// tenant: every session shares the bare names, whatever `database` it
+    /// connected with, as it always did.
+    fn legacy_session_tenant(multi_tenant: bool, session_tenant: &str) -> String {
+        match multi_tenant {
+            true => proximadb_tenant::resolve_request_tenant(Some(session_tenant)),
+            false => proximadb_tenant::DEFAULT_TENANT.to_string(),
+        }
+    }
+
+    /// The document-collection key the legacy `USING DOCUMENT` statement uses
+    /// (TD-METERDIR-1 step 14). On a multi-tenant server a named tenant is
+    /// scoped to `{tenant}/{name}` and the default tenant keeps the bare name.
+    /// On a single-tenant server every session uses the bare name.
+    fn legacy_document_key(
+        multi_tenant: bool,
+        session_tenant: &str,
+        name: &str,
+    ) -> std::result::Result<String, String> {
+        crate::storage::document::service::scoped_document_collection(
+            &Self::legacy_session_tenant(multi_tenant, session_tenant),
+            name,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// The graph key the legacy `USING GRAPH` statement uses, under the same
+    /// rule as [`Self::legacy_document_key`]: the one composition every graph
+    /// surface shares.
+    fn legacy_graph_key(
+        multi_tenant: bool,
+        session_tenant: &str,
+        name: &str,
+    ) -> std::result::Result<String, String> {
+        crate::graph::scoped_graph_id(
+            &Self::legacy_session_tenant(multi_tenant, session_tenant),
+            name,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// Execute CREATE TABLE - creates a ProximaDB collection
     /// Supports multiple store types:
     /// - Vector: CREATE TABLE name (id TEXT, embedding vector(dim)) [USING VECTOR]
@@ -5948,14 +6013,38 @@ impl PostgresProtocol {
 
         use crate::proto::proximadb_v1::DocumentCollectionConfig;
 
+        // TD-METERDIR-1 step 14: on a multi-tenant server the collection is
+        // the connection's tenant's. A named tenant gets a collection scoped
+        // to it, as the vector branch beside this one records it as owner;
+        // the default tenant keeps the bare name. Before this the collection
+        // was filed under the bare name for every tenant, so a tenant could
+        // not see the table it created. On a single-tenant server every
+        // session uses the bare name, as it always did.
+        let key = match Self::legacy_document_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_write_tenant().await,
+            table_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42P07",
+                        &format!("Failed to create table: {message}"),
+                    )
+                    .await;
+            }
+        };
+
         let config = DocumentCollectionConfig {
-            name: table_name.to_string(),
+            name: key.clone(),
             enable_fulltext: true,
             ..Default::default()
         };
 
         if let Some(document_service) = self.document_service.clone() {
-            match document_service.create_collection(table_name, config).await {
+            match document_service.create_collection(&key, config).await {
                 Ok(_) => {
                     info!(
                         "Created document collection '{}' via PostgreSQL",
@@ -6027,9 +6116,31 @@ impl PostgresProtocol {
     ) -> Result<()> {
         debug!("Creating graph '{}'", table_name);
 
+        // TD-METERDIR-1 step 14: on a multi-tenant server, scoped to the
+        // connection's tenant, the key the REST and gRPC graph surfaces
+        // compose (`{tenant}/{graph_id}`); the default tenant keeps the bare
+        // id. On a single-tenant server every session uses the bare id, as it
+        // always did.
+        let key = match Self::legacy_graph_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_write_tenant().await,
+            table_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42P07",
+                        &format!("Failed to create table: {message}"),
+                    )
+                    .await;
+            }
+        };
+
         if let Some(graph_service) = self.graph_service.clone() {
             let request = crate::proto::proximadb_v1::CreateGraphRequest {
-                graph_id: table_name.to_string(),
+                graph_id: key,
                 name: Some(table_name.to_string()),
                 ..Default::default()
             };
@@ -6069,6 +6180,11 @@ impl PostgresProtocol {
     ) -> Result<()> {
         debug!("Creating observability namespace '{}'", table_name);
 
+        // Not scoped to the session's tenant (TD-METERDIR-1 step 14): no
+        // statement can use a namespace created here. The read derives
+        // `{session tenant}/{name without its log_ prefix}` and REST and gRPC
+        // hold a different `ObservabilityService`, so the namespace this
+        // creates, named by the full table name, is reached by nothing.
         if let Some(observability_service) = self.observability_service.clone() {
             let config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {
                 name: table_name.to_string(),

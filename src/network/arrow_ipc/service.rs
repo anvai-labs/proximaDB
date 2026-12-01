@@ -1198,11 +1198,14 @@ impl ProximaFlightService {
     ) -> Result<(Vec<ProximaRecord>, Option<CatalogBulkWriteResult>)> {
         if let (Some(catalog_manager), Some(table_fqn)) = (catalog_manager, table_fqn) {
             let service = CatalogBulkWriteService::with_defaults(catalog_manager.clone());
-            let tenant = proximadb_tenant::resolve_request_tenant(tenant_id);
+            // The request's tenant travels as it resolved. TD-METERDIR-1 step
+            // 14: a write that learned none is no longer filed under `default`
+            // here; the service refuses it on a multi-tenant server and keeps
+            // the default tenant for a single-tenant one.
             let (records, result) = service
                 .prepare_bulk_write(
                     table_fqn,
-                    &tenant,
+                    tenant_id,
                     batches,
                     Self::catalog_bulk_write_mode(operation, write_mode),
                 )

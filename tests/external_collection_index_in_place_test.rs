@@ -123,7 +123,10 @@ async fn external_parquet_indexed_in_place_and_searchable_without_copy() {
                 "vector",
                 dim,
             );
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             assert_eq!(ec.status, ExternalCollectionStatus::Registered);
 
             // (a) Catalog authority is FederatedRead — ProximaDB does not own the records.
@@ -240,7 +243,10 @@ async fn external_hybrid_search_fuses_text_and_vector() {
                 dim,
             )
             .with_text_column("title");
-            let ec = svc.register(spec).await.unwrap();
+            let ec = svc
+                .register(spec, proximadb_tenant::RequestTenant::Default)
+                .await
+                .unwrap();
             svc.build(&ec.id).await.unwrap();
             assert!(
                 svc.has_fulltext_index("ext_hybrid"),

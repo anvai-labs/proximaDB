@@ -156,6 +156,11 @@ pub struct CatalogManager {
     /// composition root; `None` for local-only setups). Dissolves the
     /// catalog->storage up-edge -- see [`CatalogFilesystemResolver`].
     fs_resolver: RwLock<Option<Arc<dyn CatalogFilesystemResolver>>>,
+    /// TD-METERDIR-1 step 14: the server's request-tenant mode, published here
+    /// once at boot because every path that creates a catalog row already holds
+    /// this manager. Unset means single-tenant, so a manager built by a test, a
+    /// tool or the embedded binding refuses nothing.
+    tenant_deployment_mode: std::sync::OnceLock<proximadb_tenant::TenantDeploymentMode>,
 }
 
 impl CatalogManager {
@@ -167,6 +172,7 @@ impl CatalogManager {
             cache: Arc::new(CatalogCache::new(10000, 300)), // 10K entries, 5min TTL
             op_locks: TableOpLockRegistry::new(),
             fs_resolver: RwLock::new(None),
+            tenant_deployment_mode: std::sync::OnceLock::new(),
         }
     }
 
@@ -178,7 +184,40 @@ impl CatalogManager {
             cache: Arc::new(CatalogCache::new(max_entries, ttl_seconds)),
             op_locks: TableOpLockRegistry::new(),
             fs_resolver: RwLock::new(None),
+            tenant_deployment_mode: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The server's request-tenant mode (TD-METERDIR-1 step 14). Single-tenant
+    /// until the server publishes its resolved mode with
+    /// [`set_tenant_deployment_mode`](Self::set_tenant_deployment_mode), which
+    /// is what a manager built outside a server boot reports.
+    pub fn tenant_deployment_mode(&self) -> proximadb_tenant::TenantDeploymentMode {
+        self.tenant_deployment_mode
+            .get()
+            .cloned()
+            .unwrap_or_else(proximadb_tenant::TenantDeploymentMode::single_tenant_default)
+    }
+
+    /// Publish the server's resolved request-tenant mode. Called once, at boot,
+    /// before the manager is shared. Returns `false` and changes nothing when a
+    /// mode was already published: the mode is resolved once per server, and a
+    /// second, different answer would leave the creation paths disagreeing.
+    pub fn set_tenant_deployment_mode(&self, mode: proximadb_tenant::TenantDeploymentMode) -> bool {
+        self.tenant_deployment_mode.set(mode).is_ok()
+    }
+
+    /// Refuse to create `what` (for the error: `"table 'orders'"`) for a
+    /// request that learned no tenant, on a multi-tenant server. A single-tenant
+    /// server never refuses. A blank tenant is one nothing resolved:
+    /// `resolve_table_scoped` reads it as unscoped.
+    pub fn require_resolved_tenant(
+        &self,
+        tenant: Option<&str>,
+        what: &str,
+    ) -> Result<(), proximadb_tenant::OwnerlessCreateRefused> {
+        proximadb_tenant::RequestTenant::resolved(tenant.filter(|tenant| !tenant.trim().is_empty()))
+            .require_resolved(&self.tenant_deployment_mode(), what)
     }
 
     /// Inject the object-store filesystem resolver (root composition root
@@ -1027,5 +1066,64 @@ mod tests {
             "a deselected catalog is not walked"
         );
         Ok(())
+    }
+
+    // TD-METERDIR-1 step 14: the server's tenant mode reaches every path that
+    // creates a catalog row through the manager it already holds.
+    #[test]
+    fn a_manager_outside_a_server_boot_is_single_tenant() {
+        let manager = super::CatalogManager::new();
+        assert_eq!(
+            manager.tenant_deployment_mode(),
+            proximadb_tenant::TenantDeploymentMode::single_tenant_default()
+        );
+        // Nothing to resolve, and nothing refused: every request is the default tenant's.
+        manager
+            .require_resolved_tenant(None, "table 'orders'")
+            .expect("a single-tenant server refuses nothing");
+        manager
+            .require_resolved_tenant(Some("acme"), "table 'orders'")
+            .expect("a named tenant is never refused");
+    }
+
+    #[test]
+    fn a_multi_tenant_manager_refuses_a_request_that_learned_no_tenant() {
+        let manager = super::CatalogManager::new();
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        assert!(manager.tenant_deployment_mode().is_multi_tenant());
+
+        let refused = manager
+            .require_resolved_tenant(None, "table 'orders'")
+            .expect_err("no tenant resolved on a multi-tenant server");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create table 'orders'"),
+            "{refused}"
+        );
+        // A blank tenant is unscoped for `resolve_table_scoped`, so nothing resolved.
+        assert!(
+            manager
+                .require_resolved_tenant(Some("  "), "table 't'")
+                .is_err()
+        );
+        manager
+            .require_resolved_tenant(Some("acme"), "table 'orders'")
+            .expect("a named tenant is never refused");
+    }
+
+    #[test]
+    fn the_tenant_mode_is_published_once() {
+        let manager = super::CatalogManager::new();
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        // A second, different answer is dropped: the first one stands.
+        assert!(!manager.set_tenant_deployment_mode(
+            proximadb_tenant::TenantDeploymentMode::single_tenant_default()
+        ));
+        assert!(manager.tenant_deployment_mode().is_multi_tenant());
     }
 }

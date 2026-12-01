@@ -171,6 +171,10 @@ struct MockRecordRoute {
     /// Per-collection promote keys captured from `ensure_collection` (P-Shred follow-up):
     /// lets a test assert the document facade forwarded the declared index fields.
     promoted: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// Per-collection request tenant captured from `ensure_collection`, rendered
+    /// with `Debug` (TD-METERDIR-1 step 14): lets a test assert which tenant a
+    /// document collection was created for.
+    provision_tenants: std::sync::Mutex<HashMap<String, String>>,
 }
 
 #[async_trait::async_trait]
@@ -246,12 +250,16 @@ impl proximadb_runtime::RecordRoutePort for MockRecordRoute {
         &self,
         collection_id: &str,
         _dimension: u32,
-        _tenant: Option<&str>,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
         promote_keys: &[String],
     ) -> anyhow::Result<()> {
         // Provisioning makes a (possibly previously non-canonical) collection canonical —
         // idempotent (removing an absent entry is a no-op). Record the seeded promote keys so
         // tests can assert the document facade forwarded the declared index fields.
+        self.provision_tenants
+            .lock()
+            .expect("mock route lock")
+            .insert(collection_id.to_string(), format!("{request_tenant:?}"));
         self.non_canonical
             .lock()
             .expect("mock route lock")
@@ -547,14 +555,50 @@ async fn ensure_collection_is_idempotent() {
         .expect("lock")
         .insert("c".to_string());
     route
-        .ensure_collection("c", 0, None, &[])
+        .ensure_collection("c", 0, proximadb_tenant::RequestTenant::Default, &[])
         .await
         .expect("first ensure");
     route
-        .ensure_collection("c", 0, None, &[])
+        .ensure_collection("c", 0, proximadb_tenant::RequestTenant::Default, &[])
         .await
         .expect("second ensure is idempotent");
     assert!(route.collection_exists("c", None).await);
+}
+
+/// TD-METERDIR-1 step 14: the canonical collection a document collection
+/// provisions is created for the tenant of its scoped key. A named tenant is
+/// handed over as named, so it is recorded as the owner; a bare key is the
+/// default tenant's and is handed over as that, never as a tenant nothing
+/// learned (which a multi-tenant server refuses).
+#[tokio::test]
+async fn create_collection_provisions_for_the_scoped_keys_tenant() {
+    let svc = create_test_service();
+    let route = Arc::new(MockRecordRoute::default());
+    svc.set_record_route(route.clone());
+
+    for scoped in ["acme/ledgers", "notes"] {
+        svc.create_collection(
+            scoped,
+            DocumentCollectionConfig {
+                name: scoped.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create document collection");
+    }
+
+    let provisioned = route.provision_tenants.lock().expect("lock");
+    assert_eq!(
+        provisioned.get("ledgers").map(String::as_str),
+        Some("Named(\"acme\")"),
+        "a named tenant's collection is provisioned for that tenant"
+    );
+    assert_eq!(
+        provisioned.get("notes").map(String::as_str),
+        Some("Default"),
+        "a bare key is the default tenant's collection"
+    );
 }
 
 #[tokio::test]
