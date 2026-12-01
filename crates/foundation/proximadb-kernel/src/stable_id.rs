@@ -62,9 +62,12 @@ pub type SegmentId = u32;
 // Path encoding: zero-padded base62 for lexicographic S3 LIST ordering.
 // ---------------------------------------------------------------------------
 
-/// Fixed base62 widths per type (zero-padded for lexicographic sort == numeric sort).
-const U16_BASE62_WIDTH: usize = 3; // 62^3 = 238328 > 65535
-const U32_BASE62_WIDTH: usize = 6; // 62^6 = 56.8B > 4.3B
+/// Fixed base62 widths per type (zero-padded for lexicographic sort == numeric
+/// sort). The one statement of each width: a reader of a typed path segment
+/// (`accounts/{u32}/{u16}/{u32}`) takes the widths from here rather than
+/// repeating them.
+pub const U16_BASE62_WIDTH: usize = 3; // 62^3 = 238328 > 65535
+pub const U32_BASE62_WIDTH: usize = 6; // 62^6 = 56.8B > 4.3B
 
 /// Zero-pad a base62 string to `width` for lexicographic sort correctness.
 ///

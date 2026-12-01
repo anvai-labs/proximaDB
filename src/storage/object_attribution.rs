@@ -41,7 +41,7 @@
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey` | `DrTenantSystemPath::parse_tenant_root` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment, Tenant only on an owner match, else Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | `{collection}/ivf.bin` (index persistence) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
+//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | anything else, elsewhere | Unattributed, `KeyNamesNoTenant` | — |
@@ -636,6 +636,7 @@ impl CatalogView {
             CollectionRootRef::LegacyId { collection_id } => {
                 self.decide(self.legacy.get(collection_id), collection_id)
             }
+            #[cfg(feature = "axis")]
             CollectionRootRef::IndexFile { collection } => match self.index_keys.get(collection) {
                 Some(IndexKeyOwner::One(owner)) => self.decide(Some(owner), collection),
                 Some(IndexKeyOwner::Ambiguous) => Attribution::Unresolved {
@@ -702,6 +703,9 @@ enum CollectionRootRef<'a> {
     LegacyId {
         collection_id: &'a str,
     },
+    /// Only with the `axis` feature: without it the server has no AXIS
+    /// manager and writes no index file.
+    #[cfg(feature = "axis")]
     IndexFile {
         collection: &'a str,
     },
@@ -1158,6 +1162,7 @@ mod tests {
             namespace_id: u16::MAX,
             collection_id: u32::MAX,
         };
+        #[cfg(feature = "axis")]
         let ivf = |collection: &str| {
             key(
                 crate::index::axis::management::manager::AxisManager::index_persist_key(
@@ -1166,7 +1171,9 @@ mod tests {
                 ),
             )
         };
-        vec![
+        // Nothing is pushed without the `axis` feature.
+        #[cfg_attr(not(feature = "axis"), allow(unused_mut))]
+        let mut cases = vec![
             (
                 "operator prefix: the io-trace sink",
                 under(
@@ -1416,16 +1423,6 @@ mod tests {
                 claimed("owner-e", &typed_root(wide)),
             ),
             (
-                "index persistence: keyed by the collection id",
-                ivf("77"),
-                claimed("owner-acme", "77"),
-            ),
-            (
-                "index persistence: keyed by a name one row carries",
-                ivf("orders"),
-                claimed("owner-acme", "orders"),
-            ),
-            (
                 "a live root whose row records no owner",
                 key(format!("{}/x.pax", legacy_dir("key-b", "88"))),
                 unattributed(UnattributedReason::OwnerAbsent),
@@ -1435,7 +1432,23 @@ mod tests {
                 key(format!("{}/x.pax", legacy_dir("key-gone", "123456"))),
                 unattributed(UnattributedReason::DropLeftover),
             ),
-        ]
+        ];
+        // The index-persistence rows need the AXIS manager, which exists only
+        // with the `axis` feature.
+        #[cfg(feature = "axis")]
+        {
+            cases.push((
+                "index persistence: keyed by the collection id",
+                ivf("77"),
+                claimed("owner-acme", "77"),
+            ));
+            cases.push((
+                "index persistence: keyed by a name one row carries",
+                ivf("orders"),
+                claimed("owner-acme", "orders"),
+            ));
+        }
+        cases
     }
 
     #[test]
@@ -1444,7 +1457,11 @@ mod tests {
         let cases = positive_cases();
         // One per row of the rule table in the module docs, plus the second
         // object of the rows that have two. A dropped row fails here.
-        assert_eq!(cases.len(), 32, "the rule-table test lost or gained rows");
+        assert_eq!(
+            cases.len(),
+            if cfg!(feature = "axis") { 32 } else { 30 },
+            "the rule-table test lost or gained rows"
+        );
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
             // And the state is the one the table says: never unresolved on a good read.
@@ -1810,24 +1827,25 @@ mod tests {
             claimed("owner-acme", "77")
         );
 
-        // An index file whose key two live rows share is unresolved even on a good read.
-        assert_eq!(
-            attribute(
-                BUCKET,
-                &key(
-                    crate::index::axis::management::manager::AxisManager::index_persist_key(
-                        "s3://b/idx",
-                        "shared"
-                    )
+        // An index file whose key two live rows share is unresolved even on a
+        // good read (the AXIS manager exists only with the `axis` feature).
+        #[cfg(feature = "axis")]
+        {
+            let shared = key(
+                crate::index::axis::management::manager::AxisManager::index_persist_key(
+                    "s3://b/idx",
+                    "shared",
                 ),
-                &succeeded
-            ),
-            Attribution::Unresolved {
-                reason: UnresolvedReason::AmbiguousCollectionKey {
-                    collection: "shared".to_string()
+            );
+            assert_eq!(
+                attribute(BUCKET, &shared, &succeeded),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::AmbiguousCollectionKey {
+                        collection: "shared".to_string()
+                    }
                 }
-            }
-        );
+            );
+        }
 
         // A live collection whose row records no owner is the operator's line,
         // not the default tenant's.
@@ -2118,6 +2136,7 @@ mod tests {
                 collection_id: 9
             })
         );
+        #[cfg(feature = "axis")]
         let index = key(
             crate::index::axis::management::manager::AxisManager::index_persist_key(
                 "s3://b/idx",
@@ -2147,6 +2166,7 @@ mod tests {
             attribute(BUCKET, &typed, &view),
             claimed("owner-acme", "accounts/000007/005/000009/")
         );
+        #[cfg(feature = "axis")]
         assert_eq!(
             attribute(BUCKET, &index, &view),
             claimed("owner-acme", "77")
@@ -2203,6 +2223,7 @@ mod tests {
         assert_eq!(attribute(BUCKET, &legacy, &view), expected);
         assert!(attribute(BUCKET, &legacy, &view).is_unresolved());
         assert!(!attribute(BUCKET, &legacy, &view).is_operator_line());
+        #[cfg(feature = "axis")]
         assert_eq!(attribute(BUCKET, &index, &view), expected);
         assert_eq!(
             attribute(BUCKET, &typed, &view),
@@ -2216,13 +2237,16 @@ mod tests {
 
         // An index file keyed by a name that two live rows share is claimed
         // when they record the same owner, and unresolved when they do not.
+        #[cfg(feature = "axis")]
         let both = vec![
             row("91", "shared", Some("owner-c"), "s3://b/data", None),
             row("92", "shared", Some("owner-c"), "s3://b/data", None),
             row("93", "split", Some("owner-c"), "s3://b/data", None),
             row("94", "split", Some("owner-d"), "s3://b/data", None),
         ];
+        #[cfg(feature = "axis")]
         let view = CatalogView::build(&bases(), &both, CatalogRead::Succeeded);
+        #[cfg(feature = "axis")]
         let file = |name: &str| {
             key(
                 crate::index::axis::management::manager::AxisManager::index_persist_key(
@@ -2231,10 +2255,13 @@ mod tests {
                 ),
             )
         };
+        // (the AXIS manager exists only with the `axis` feature)
+        #[cfg(feature = "axis")]
         assert_eq!(
             attribute(BUCKET, &file("shared"), &view),
             claimed("owner-c", "shared")
         );
+        #[cfg(feature = "axis")]
         assert_eq!(
             attribute(BUCKET, &file("split"), &view),
             Attribution::Unresolved {

@@ -47,6 +47,7 @@ use dashmap::DashMap;
 use proximadb_catalog::{
     CatalogNamespace, CatalogProjectionKind, CatalogTableSchema, StoragePoolClass,
 };
+use proximadb_kernel::stable_id::{U16_BASE62_WIDTH, U32_BASE62_WIDTH};
 use proximadb_storage_common::StoragePath;
 use proximadb_storage_common::storage_path::strip_segment_prefix;
 use std::sync::Arc;
@@ -486,9 +487,9 @@ pub(crate) fn take_segments<const N: usize>(key: &str) -> Option<([&str; N], &st
     Some((segments, parts.next().unwrap_or("")))
 }
 
-/// Segment widths of the typed root, mirroring the encoder in
-/// `proximadb_kernel::stable_id` (`U32_BASE62_WIDTH`, `U16_BASE62_WIDTH`).
-const TYPED_SEGMENT_WIDTHS: [usize; 3] = [6, 3, 6];
+/// Segment widths of the typed root, in path order (account `u32`, namespace
+/// `u16`, collection `u32`): the encoder's own constants, from the kernel crate.
+const TYPED_SEGMENT_WIDTHS: [usize; 3] = [U32_BASE62_WIDTH, U16_BASE62_WIDTH, U32_BASE62_WIDTH];
 
 /// `true` when `key` starts with a segment triple of exactly the typed widths
 /// over the base62 alphabet — the shape of `accounts/{a}/{n}/{c}`.
