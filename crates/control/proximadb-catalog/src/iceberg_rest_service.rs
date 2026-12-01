@@ -1218,36 +1218,13 @@ impl IcebergRestService {
 
     pub async fn register_table(
         &self,
-        tenant: &str,
-        namespace: Vec<String>,
-        req: IcebergRegisterTableRequest,
+        _tenant: &str,
+        _namespace: Vec<String>,
+        _req: IcebergRegisterTableRequest,
     ) -> Result<IcebergLoadTableResponse> {
-        // For ProximaDB-native tables, registration creates a catalog entry pointing to the
-        // external metadata location. We create a minimal schema from the name.
-        let catalog = self.catalog_manager.default_catalog().await?;
-        let identifier =
-            TableIdentifier::new(Self::scoped_namespace(tenant, &namespace), req.name.clone());
-        if catalog.table_exists(&identifier).await? {
-            return Err(anyhow::anyhow!("Table '{}' already exists", req.name));
-        }
-
-        let mut properties = HashMap::new();
-        properties.insert(
-            "metadata-location".to_string(),
-            req.metadata_location.clone(),
-        );
-        properties.insert("registered".to_string(), "true".to_string());
-
-        let mut schema = CatalogTableSchema::new(req.name.clone());
-        schema.properties = properties;
-        let created = catalog.create_table(&identifier, schema).await?;
-        let metadata = self.catalog_schema_to_iceberg_metadata(&identifier, &created);
-
-        Ok(IcebergLoadTableResponse {
-            metadata_location: req.metadata_location,
-            metadata,
-            config: None,
-        })
+        // Registration must verify the metadata's table identity and storage
+        // root against the enrolled authority before reserving a name.
+        anyhow::bail!("Bad request: Iceberg REST table registration is unsupported")
     }
 
     // ---- Translation helpers ----

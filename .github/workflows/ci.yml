@@ -534,6 +534,9 @@ jobs:
               # this lane; the writer, the REST catalog and the gate itself feed it.
               - 'crates/storage/proximadb-iceberg-engine/**'
               - 'crates/control/proximadb-catalog/src/iceberg_rest_service.rs'
+              # Keep the wire test scheduled when only the router or mount changes.
+              - 'src/network/rest/canonical/iceberg_rest_catalog.rs'
+              - 'src/network/rest/canonical/handlers.rs'
               # Materialization and its format gates feed the same external
               # Iceberg/retention contract; F8 escaped this lane without them.
               - 'src/services/dml/**'

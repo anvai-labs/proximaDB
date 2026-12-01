@@ -292,11 +292,13 @@ link:../../crates/control/proximadb-catalog/src/iceberg_rest_service.rs[REST ser
 link:https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml[Iceberg REST contract]
 
 The xCatalog configuration response advertises supported namespace and table endpoints explicitly.
-This prevents a capability-aware client from assuming the protocol's default commit endpoint.
+This lets a capability-aware client detect that table commits and registration are unavailable.
 Immediate create with the catalog's default layout remains advertised, including the empty ID-zero
 partition and sort markers that standard clients send. Staged create, custom layouts, and explicit
-locations have request-specific refusals on that same path. Namespace discovery lists direct children of its parent.
-A standard purge request fails before removing the table entry.
+locations have request-specific refusals on that same path. A well-formed REST registration request
+returns HTTP `400` with `BadRequestException` before reading the submitted URI or reserving a table name.
+Namespace discovery lists direct children of its parent. A standard purge request fails before removing
+the table entry.
 Use the endpoint list in a publisher's preflight before allocating objects. PyIceberg checks commit
 support when sending the commit, so its caller must move that check ahead of `Table.append` to prevent
 staging. Keep object credentials read-only for read enrollments and preserve the server-side refusal
@@ -413,8 +415,8 @@ Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/
 | A success receipt means the whole commit and its requirements took effect under the catalog's atomic metadata update. The public mutation endpoint refuses until it can provide that guarantee. A staged create likewise requires isolation until the commit reserves and installs the name.
 | The service tests reproduced a successful inert commit and a prematurely visible staged name. Require a clear refusal, the same head and properties, and no staged name. Verify ordinary create and native publication still function. Future writer acceptance also needs a real adoption, a failed requirement, mixed updates and a lost response.
 | A retained pin is still listed after a field rename or type change. The engine binds the old snapshot and plans using current fields.
-| Keep data version, schema and SQL mapping together. An exact pin proves snapshot membership. Anvai Lake admits the current stable schema before manifest I/O. Its scoped Parquet read uses physical field IDs when present, including equality delete keys and reserved position delete columns. A footer binding cannot establish historical SQL projection or defaults by itself.
-| Keep the pin and files while changing the current schema. Try an older, missing or matching snapshot schema ID. Matching metadata IDs cannot certify the schemas of data files still referenced by a newer snapshot. Require `0A000` after the metadata GET for an observed multi-schema table. Positive controls retain a stable-schema legacy pin and typed rows. Field-ID-based historical projection remains a separate capability. link:https://iceberg.apache.org/spec/#snapshots[Iceberg snapshot fields]
+| Keep data version, schema and SQL mapping together. Anvai Lake #104 resolves the explicit snapshot schema for scoped FDW pins. It admits top-level rename and reorder with unchanged field IDs, types and requiredness for boolean, int, long and string. It validates physical Parquet IDs and types, including on delete-free COUNT. Managed cuts retain the single-schema contract.
+| Stock and fork builds compare retained and newer pins against Trino through a rename and append. Unknown or missing schema IDs in an evolved observation, additions with defaults, drops and promotions return `0A000` before manifest access. Duplicate pin entries return `08000`. Physical ID mismatches fail data file open. Keep nullable defaults and broader evolution as separate qualification gates. link:https://github.com/anvai-labs/pgdatalake/pull/104[Anvai Lake #104] · link:https://iceberg.apache.org/spec/#column-projection[Iceberg column projection]
 | A portal suspends before GC or revocation. Its version still appears in a cached plan.
 | A pinned version is an identity. Protect it for a promised lifetime only with a retention guarantee or a lease the publication owner enforces. Check grants at the documented admission boundary. A resume cannot rebind to fresh data to hide expiry.
 | Exercise retained resume, revoke before first fetch, then expire an object after producing rows. Check refusal stage and zero unauthorized reads. Applications that require a complete answer must treat interrupted streaming output as partial. Global portal leases remain a separate design gate.
@@ -423,7 +425,7 @@ Anvai Lake owns the concrete link:https://github.com/anvai-labs/pgdatalake/blob/
 | Garage v1.1.0 exposed the counterexample. Require first bytes and one winner on each approved profile. A successful reader, serial writer or HEAD probe cannot establish that property.
 | A client requests a partition or sort layout on a direct REST create, or registers an external table by metadata URI.
 | The layout must appear in authoritative committed metadata. An external registration must bind the table UUID, metadata and root to the enrolled authority. A synthesized catalog response cannot establish these contracts.
-| Source review found that direct create consumes the schema and properties but has no partition-spec or sort-order handling. Registration builds a local schema without verifying the supplied metadata. Two reads of synthetic metadata can return different clock-derived snapshot IDs without any publication. Use an engine-persisted head for exact-pin or mutation conformance tests. Keep custom create layouts and registration outside the interoperability profile until exact metadata read-back and wrong-UUID/root controls pass.
+| Direct create supports the default layout and refuses custom layouts. The previous registration path tried to create an empty local schema, which the native catalog rejected as an internal error. Require a typed refusal and an absent table entry. Future registration must verify the enrolled authority, UUID and root against persisted metadata and prove exact read-back before advertising the route.
 |===
 
 [[binding]]

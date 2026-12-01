@@ -234,10 +234,34 @@ async fn materialize_emits_readable_iceberg_table() {
     );
     let head = rest_metadata_location(server.rest_port, "region").await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
-    let url = format!(
-        "http://127.0.0.1:{}/iceberg/v1/namespaces/{NAMESPACE}/tables/region",
-        server.rest_port
+    let catalog_url = format!("http://127.0.0.1:{}/iceberg/v1", server.rest_port);
+    let namespace_url = format!("{catalog_url}/namespaces/{NAMESPACE}");
+    let url = format!("{namespace_url}/tables/region");
+    let config: serde_json::Value = http
+        .get(format!("{catalog_url}/config"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("catalog config")
+        .error_for_status()
+        .expect("catalog config status")
+        .json()
+        .await
+        .expect("catalog config JSON");
+    let endpoints = config["endpoints"]
+        .as_array()
+        .expect("advertised endpoints");
+    assert!(
+        endpoints
+            .iter()
+            .any(|route| route == "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}")
     );
+    assert!(
+        !endpoints
+            .iter()
+            .any(|route| route == "POST /v1/{prefix}/namespaces/{namespace}/register")
+    );
+
     // Commit is disabled for the whole operation, including valid update
     // actions that are outside the old request enum.
     for updates in [
@@ -263,6 +287,25 @@ async fn materialize_emits_readable_iceberg_table() {
         .await
         .expect("purge refusal");
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let alias = "region_external_alias";
+    let response = http
+        .post(format!("{namespace_url}/register"))
+        .header("X-Tenant-ID", TENANT)
+        .json(&serde_json::json!({"name": alias, "metadata-location": head["metadata-location"]}))
+        .send()
+        .await
+        .expect("registration refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+    assert_eq!(body["error"]["type"], "BadRequestException");
+    let response = http
+        .head(format!("{namespace_url}/tables/{alias}"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("table existence check");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     assert_eq!(
         rest_metadata_location(server.rest_port, "region").await,
         head
