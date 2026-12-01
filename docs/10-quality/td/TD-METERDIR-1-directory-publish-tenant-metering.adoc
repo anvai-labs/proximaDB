@@ -1151,7 +1151,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _Collection roots, typed._
       `[tenants/{tenant}/]accounts/{account}/{namespace}/{collection}/…`, zero-padded base62,
       under the same entry (`DrCollectionPath::typed_root_prefix`,
-      `src/storage/trait_components/path_resolver.rs:549`, reached through
+      `src/storage/trait_components/path_resolver.rs:550`, reached through
       `collection_data_path_typed`). The layout follows `PROXIMADB_TYPED_PATHS` alone; the typed
       identity is always minted and its account is the tenant, or `default` when the request
       had none (`manager.rs:3465`). The key names no tenant. The engine matches the object's
@@ -1161,7 +1161,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _Record store and MATERIALIZEd tables._
       `{warehouse root}/data/{tenant}/{namespace}/{table}/…`, or
       `accounts/{account}/{tenant}/{namespace}/{table}/…` with an account (`DrCollectionPath::root_prefix`,
-      `path_resolver.rs:517`; written through `object_store_write_base_path`,
+      `path_resolver.rs:518`; written through `object_store_write_base_path`,
       `src/services/record_store.rs:678`, and `resolve_materialize_prefix`,
       `src/services/dml/mod.rs:350`). The key names a tenant: read from the key. This is a
       second family beside the collection roots above; the earlier text gave `data/{tenant}/`
@@ -1173,21 +1173,21 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       are unattributed, with their own reason (`is_no_tenant_placeholder`, `:719`). The earlier
       text named that prefix; the row had dropped the consequence.
   *** _Tenant system prefixes._ `data/{tenant}/…` and `accounts/{account}/{tenant}/…`
-      (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:720`). Under them the metering
+      (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:721`). Under them the metering
       snapshot `data/{tenant}/_metering/storage/snapshot-{secs}.json`
       (`ksu_snapshot_object_url`, `src/metrics/metering_writer.rs:179`, below the first
       `storage_locations` entry) and the tenant catalog shard `data/{tenant}/_syscat/shard/`
-      (`system_catalog_tenant_shard_manifests_subprefix`, `path_resolver.rs:1522`). The key
+      (`system_catalog_tenant_shard_manifests_subprefix`, `path_resolver.rs:1523`). The key
       names a tenant: read from the key. A tenant segment the ingress guard would refuse
       (`_`-prefixed, `..`, empty, whitespace) names nobody and falls through.
   *** _The operator's own prefixes._ `_operator/{subpath}/…`
-      (`DrPathBuilder::operator_subprefix`, `path_resolver.rs:1387`), which covers the system
-      catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1421`) and the partition
+      (`DrPathBuilder::operator_subprefix`, `path_resolver.rs:1388`), which covers the system
+      catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
       leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
       wiring passes is the operator-rooted one
       (`src/network/shared_services.rs:2931`; `PartitionLeaseStore::log_prefix`,
       `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
-      `_catalog/leases/` (`path_resolver.rs:1433`), is declared and has no writer. On the
+      `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
       fallback catalog, `_syscat/…` holds the native catalog's own control files
       (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:302`) and
       `metadata/…` its name-keyed ones (`NATIVE_METADATA_DIR`, `:320`): the namespace index
