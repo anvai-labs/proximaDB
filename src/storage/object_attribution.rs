@@ -31,7 +31,7 @@
 //! | 1 | `_operator/…` | Operator, `OperatorPrefix` | `DrPathBuilder::parse_operator_subprefix` |
 //! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
 //! | 1 | `_syscat/…` | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_system_catalog_key` |
-//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
+//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
@@ -274,7 +274,7 @@ pub enum OperatorReason {
     PartitionLease,
     /// `_control/…`: the writer-epoch control log.
     ControlLog,
-    /// The global WAL manifest's log and segments.
+    /// The global WAL manifest's log, segments and checkpoint.
     GlobalManifest,
     /// The two root marker files of an object-store relational spill.
     SpillMarker,
@@ -1136,6 +1136,15 @@ mod tests {
                 operator(OperatorReason::GlobalManifest),
             ),
             (
+                "global manifest: the checkpoint",
+                key(
+                    crate::storage::persistence::write_ahead_log::manifest::global_checkpoint_url(
+                        "s3://b/data/wal",
+                    ),
+                ),
+                operator(OperatorReason::GlobalManifest),
+            ),
+            (
                 "spill marker: the owner file",
                 under("s3://b/spill", OWNER_MARKER),
                 operator(OperatorReason::SpillMarker),
@@ -1371,7 +1380,7 @@ mod tests {
         let cases = positive_cases();
         // One per row of the rule table in the module docs, plus the second
         // object of the rows that have two. A dropped row fails here.
-        assert_eq!(cases.len(), 33, "the rule-table test lost or gained rows");
+        assert_eq!(cases.len(), 34, "the rule-table test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
             // And the state is the one the table says: never unresolved on a good read.
@@ -1438,6 +1447,11 @@ mod tests {
                 none.clone(),
             ),
             (
+                "global manifest checkpoint: a backup copy",
+                under("s3://b/data/wal", "checkpoint.state.bak"),
+                none.clone(),
+            ),
+            (
                 "spill marker",
                 under("s3://b/spill", "_proximadb_spill_owner.json.bak"),
                 none.clone(),
@@ -1498,7 +1512,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 21, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 22, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }

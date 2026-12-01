@@ -1192,12 +1192,13 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `src/observability/io_trace_warehouse.rs:124`), under
       `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI` (`src/core/config.rs:306`). No tenant: the
       operator's, read by the row above.
-  *** _Global WAL manifest._ `{wal_base}/global_manifest.log` and
-      `{wal_base}/manifest_{min}_{max}.jsonl` (`global_manifest_log_url` and
-      `manifest_segment_url`,
-      `src/storage/persistence/write_ahead_log/manifest/service.rs:40,46`), where `wal_base` is
-      `global_manifest_url` or the first data directory with `/wal`
-      (`manifest/singleton.rs:40`). No tenant: the operator's.
+  *** _Global WAL manifest._ Three objects below `wal_base`:
+      `global_manifest.log`, `manifest_{min}_{max}.jsonl`
+      (`global_manifest_log_url` and `manifest_segment_url`,
+      `src/storage/persistence/write_ahead_log/manifest/service.rs:45,57`) and the checkpoint
+      `checkpoint.state` (`global_checkpoint_url`, `:51`; it was written by hand at two sites
+      until 2026-12-01 and missing from this row). `wal_base` is `global_manifest_url` or the
+      first data directory with `/wal` (`manifest/singleton.rs:40`). No tenant: the operator's.
   *** _Writer-epoch control log._ `{control_url}/_control/{deployment_id}/writer/v{epoch}.manifest`
       (`control_log_prefix`, `src/cluster/writer_epoch.rs:56`; the slot name is the manifest
       committer's, as its tests pin, `crates/storage/proximadb-iceberg-engine/src/manifest/legacy_policy_tests.rs:85`).

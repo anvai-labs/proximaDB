@@ -30,6 +30,11 @@ use super::types::{
 /// Name of the global manifest's own log below the WAL base.
 pub const GLOBAL_MANIFEST_FILE: &str = "global_manifest.log";
 
+/// Name of the global manifest's checkpoint below the WAL base. The server's
+/// own record of the last checkpoint; it names no tenant (TD-METERDIR-1
+/// step 12).
+pub const GLOBAL_CHECKPOINT_FILE: &str = "checkpoint.state";
+
 /// Stems of a manifest segment's name: `manifest_{min:020}_{max:020}.jsonl`.
 const MANIFEST_SEGMENT_PREFIX: &str = "manifest_";
 const MANIFEST_SEGMENT_SUFFIX: &str = ".jsonl";
@@ -41,6 +46,12 @@ pub fn global_manifest_log_url(wal_base_url: &str) -> String {
     format!("{wal_base_url}/{GLOBAL_MANIFEST_FILE}")
 }
 
+/// URL of the global manifest's checkpoint under `wal_base_url`. The one
+/// composer of that key.
+pub fn global_checkpoint_url(wal_base_url: &str) -> String {
+    format!("{wal_base_url}/{GLOBAL_CHECKPOINT_FILE}")
+}
+
 /// URL of the manifest segment covering LSNs `min_lsn..=max_lsn` under
 /// `wal_base_url`. The one composer of that key.
 pub fn manifest_segment_url(wal_base_url: &str, min_lsn: u64, max_lsn: u64) -> String {
@@ -50,23 +61,29 @@ pub fn manifest_segment_url(wal_base_url: &str, min_lsn: u64, max_lsn: u64) -> S
     )
 }
 
-/// Which of the global manifest's two objects a key is.
+/// Which of the global manifest's three objects a key is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalManifestKey {
     /// `global_manifest.log`
     Log,
     /// `manifest_{min:020}_{max:020}.jsonl`
     Segment { min_lsn: u64, max_lsn: u64 },
+    /// `checkpoint.state`
+    Checkpoint,
 }
 
-/// Inverse of [`global_manifest_log_url`] and [`manifest_segment_url`] for a
-/// key taken relative to the WAL base. `None` for anything else: a near
-/// miss in either name, an LSN not padded to twenty digits, a non-digit, a
-/// key below either. The global manifest records every collection's LSN
-/// range and names no tenant; it is the server's own (TD-METERDIR-1 step 12).
+/// Inverse of [`global_manifest_log_url`], [`manifest_segment_url`] and
+/// [`global_checkpoint_url`] for a key taken relative to the WAL base.
+/// `None` for anything else: a near miss in any of the three names, an LSN
+/// not padded to twenty digits, a non-digit, a key below any of them. The
+/// global manifest records every collection's LSN range and names no tenant;
+/// all three objects are the server's own (TD-METERDIR-1 step 12).
 pub fn parse_global_manifest_key(key: &str) -> Option<GlobalManifestKey> {
     if key == GLOBAL_MANIFEST_FILE {
         return Some(GlobalManifestKey::Log);
+    }
+    if key == GLOBAL_CHECKPOINT_FILE {
+        return Some(GlobalManifestKey::Checkpoint);
     }
     let body = key
         .strip_prefix(MANIFEST_SEGMENT_PREFIX)?
@@ -530,7 +547,7 @@ impl GlobalManifestService {
 
     /// Load checkpoint from disk
     async fn load_checkpoint(&self) -> Result<()> {
-        let url = format!("{}/checkpoint.state", self.wal_base_url);
+        let url = global_checkpoint_url(&self.wal_base_url);
         let fs = self.filesystem_factory.get_filesystem(&url)?;
 
         if !fs.exists(&url).await? {
@@ -873,7 +890,7 @@ impl GlobalManifestService {
 
     /// Save checkpoint to disk
     async fn save_checkpoint(&self, checkpoint: &GlobalCheckpoint) -> Result<()> {
-        let url = format!("{}/checkpoint.state", self.wal_base_url);
+        let url = global_checkpoint_url(&self.wal_base_url);
         let fs = self.filesystem_factory.get_filesystem(&url)?;
 
         let data =
@@ -1545,6 +1562,21 @@ mod manifest_key_tests {
             parse_global_manifest_key("global_manifest.log"),
             Some(GlobalManifestKey::Log)
         );
+        // The checkpoint, the third object.
+        assert_eq!(
+            global_checkpoint_url("s3://bucket/wal"),
+            "s3://bucket/wal/checkpoint.state"
+        );
+        assert_eq!(
+            parse_global_manifest_key(
+                &global_checkpoint_url("s3://bucket/wal")["s3://bucket/wal/".len()..]
+            ),
+            Some(GlobalManifestKey::Checkpoint)
+        );
+        assert_eq!(
+            parse_global_manifest_key("checkpoint.state"),
+            Some(GlobalManifestKey::Checkpoint)
+        );
     }
 
     #[test]
@@ -1553,6 +1585,9 @@ mod manifest_key_tests {
             "",
             "global_manifest",
             "global_manifest.log.bak",
+            "checkpoint.state.bak",
+            "checkpoint_state",
+            "wal/checkpoint.state",
             "global_manifest.jsonl",
             "Global_manifest.log",
             "manifest_00000000000000000000.jsonl",
