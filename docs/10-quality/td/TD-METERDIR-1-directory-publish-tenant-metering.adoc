@@ -1364,12 +1364,20 @@ records no owner, as before.
 +
 *A break, on a multi-tenant server only.* Before this change a document collection created
 through the legacy `USING DOCUMENT` statement was filed under the bare name for every tenant, so
-only the default tenant could read it. On a multi-tenant server a named tenant's creates and
-reads of document collections and graphs are now scoped to that tenant. The collections such a
+only the default tenant could read it. On a multi-tenant server a named tenant's creates of
+document collections and graphs, and its reads of document collections, are now scoped to that
+tenant. pgwire has no read of a graph. The collections such a
 tenant created before are still under the bare name, and that tenant no longer finds them: they
-remain the default tenant's. A single-tenant server is unchanged: the scoping is keyed on the
-server's tenant mode, and every session, whatever `database` it connected with, and every REST
-request share the bare names as before.
+remain the default tenant's. A single-tenant server keeps the bare names: the scoping is keyed on
+the server's tenant mode, and every session, whatever `database` it connected with, and every REST
+request share them as before.
+
++
+*A second break, on every server.* A legacy `USING DOCUMENT` or `USING GRAPH` statement whose
+table name contains a separator (`/` or `\`) or a control character is now refused, with 42P07
+on create and 42602 on the document read. Before, the name became part of the key as it was
+written, and a name with a separator could address a key that reads as another collection's.
+The refusal is deliberate and is not keyed on the tenant mode.
 
 +
 *Corrections to the earlier census.*
@@ -1405,6 +1413,9 @@ request share the bare names as before.
   `{session tenant}/{name without its log_ prefix}`, so no statement can use a namespace these
   statements create, named as it is by the full table name. For the default tenant the created
   key, bare, also differs from the `default/...` every reader uses. That is as it was before.
+  One thing follows from it on a multi-tenant server: two tenants that create the same name in the
+  store pgwire holds collide, and the second is told the namespace exists. No tenant can read
+  another's data through it, but the answer says whether a name is taken.
 
 +
 *Tests.* `tests/pgwire_single_tenant_legacy_using_is_unchanged_e2e.rs` proves a single-tenant

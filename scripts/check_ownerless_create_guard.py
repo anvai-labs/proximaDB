@@ -529,7 +529,7 @@ NOT_A_CREATION_PATH: dict[tuple[str, str, str, str], str] = {
         'src/network/postgres/protocol.rs',
         'create_observability_namespace',
         'observability_service',
-    ): "observability-engine namespace (a modality store): the legacy USING OBSERVABILITY statement, scoped to the session's tenant like the REST surface",
+    ): "observability-engine namespace (a modality store): the legacy USING OBSERVABILITY statement, left as it was. No statement can use the namespace it creates, and pgwire and REST hold different stores; see the note under TD-METERDIR-1 step 14",
     (
         'Catalog::create_namespace',
         'crates/platform/proximadb-api/src/rest/canonical/observability.rs',
