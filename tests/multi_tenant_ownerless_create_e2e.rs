@@ -1,14 +1,33 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-//! TD-METERDIR-1 step 14: on a multi-tenant server nothing is created without
-//! a tenant, and what a tenant creates belongs to that tenant.
+//! TD-METERDIR-1 step 14: on a multi-tenant server what a tenant creates
+//! belongs to that tenant, and the server's own records say whose it is.
 //!
 //! Boots a multi-tenant server in-process: a security coordinator, API keys
 //! bound to tenants for REST, and SCRAM on pgwire (the listener a multi-tenant
-//! server accepts). Every creation path a request can reach on that server is
-//! exercised with a named tenant, with the default tenant, and with no tenant
-//! at all. Each test asserts the persisted row, read back through a second
-//! surface as the owning tenant and as a stranger, never only the response.
+//! server accepts). The file proves three things, each on the persisted state,
+//! read back through a second surface as the owning tenant and as a stranger:
+//!
+//! * the scoping of the legacy `USING DOCUMENT` statement: a table tenant A
+//!   creates, writes into and reads through pgwire is A's, for a named tenant
+//!   and for the default tenant;
+//! * the adoption of a parsed `CREATE TABLE`: the DDL row becomes the tenant's
+//!   collection and records the tenant as owner;
+//! * who reads what: SQL DDL and REST creates are the tenant's, by namespace
+//!   and by owner.
+//!
+//! What this file does not prove is the refusal itself, the `TENANT_REQUIRED`
+//! error a creation path returns for a request that learned no tenant. Its
+//! "no tenant" cases are answered at the network edge, by code older than
+//! this branch: REST returns 401 to a request without credentials, and pgwire
+//! refuses a session that names no tenant at startup with 28000. On a booted
+//! server every surface answers a tenantless request at its own gate before
+//! any creation code runs (REST 400 or 401, gRPC and Arrow Flight
+//! `Unauthenticated`, pgwire 28000), so no client reaches a creation path
+//! without a tenant. The refusal is defense in depth for a path that drops a
+//! tenant, and it is proved at the service layer by the unit tests beside the
+//! collection service, the DDL service, the bulk write, the external
+//! collection, the Iceberg REST service and the catalog manager.
 //!
 //! The server runs with tenant-prefixed catalog namespaces
 //! (`PROXIMADB_CATALOG_TENANT_NAMESPACES`): that is the configuration in which
@@ -361,7 +380,8 @@ async fn multi_tenant_legacy_document_read_is_scoped_to_the_session_tenant_e2e()
 }
 
 /// A pgwire session that names no tenant is refused at startup on a
-/// multi-tenant server, so no statement of that session can create anything.
+/// multi-tenant server (28000), as on develop: the surface's own gate answers
+/// before any statement of that session could create anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_tenant_pgwire_refuses_a_session_with_no_tenant_e2e() {
     let server = start_multi_tenant_server().await.expect("server start");
@@ -439,8 +459,9 @@ async fn multi_tenant_parsed_create_table_belongs_to_the_session_tenant_e2e() {
     );
 }
 
-/// Rows written straight to the catalog are the tenant's by namespace, and a
-/// request that carries no tenant is refused before it reaches the writer.
+/// Rows written straight to the catalog are the tenant's by namespace. A
+/// request without credentials is answered at the REST auth edge (401), as on
+/// develop; that is the surface's gate, not the creation code's refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_tenant_direct_catalog_rows_belong_to_their_tenant_e2e() {
     let server = start_multi_tenant_server().await.expect("server start");
