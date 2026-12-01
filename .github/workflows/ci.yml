@@ -956,6 +956,12 @@ jobs:
       # docs-validation job would not see them.
       - name: Check env gates are registered
         run: python3 scripts/check_env_gates.py
+      # TD-METERDIR-1 step 14: every call site that creates a collection or a
+      # catalog row is classified in scripts/check_ownerless_create_guard.py.
+      # Runs here for the same reason as the env-gate check above: CI never
+      # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
+      - name: Check creation paths are classified
+        run: python3 scripts/check_ownerless_create_guard.py
       # Duplication ratchet (redundancy pass 3): the jscpd census percentage
       # may not rise above the committed baseline + tolerance. Refresh the
       # baseline via `make dup-ratchet-baseline` only with justification.

@@ -16,8 +16,17 @@ classification turns this guard red and names what to add.
 It is a lightweight source scan in the spirit of ``check_tenant_path_guard.py``
 (the same test-file and ``#[cfg(test)]`` span technique), not a Rust parser: a
 creation that avoids the primitives listed in ``PRIMITIVES`` is outside what it
-can see. The primitives are the ``Catalog`` row writers, the collection
-service's creation entries, and the document service's collection writers.
+can see. The primitives are the ``Catalog`` row writers (``create_table`` and
+``replace_table``, which creates a row when none exists, ``create_namespace``
+and its tenant-aware form, and ``create_index``), the collection service's
+creation entries, and the document service's collection writers.
+
+A call site is classified by key: the primitive, the file, the enclosing
+function and the receiver. That is the guard's limit. A second call with the
+same key inside a function already listed passes without review, so a new
+creation that reuses a listed function and receiver is not seen. The review of
+PR #2600 showed it: a second ``catalog.create_table`` in
+``DdlService::create_table`` raised the site count and nothing else.
 
 Exit status: 0 when every call site is classified and no classification is
 stale; 1 otherwise.
@@ -66,6 +75,8 @@ PRIMITIVES: dict[str, re.Pattern[str]] = {
     "Catalog::create_namespace_for_tenant": re.compile(
         r"\.\s*create_namespace_for_tenant\s*\("
     ),
+    "Catalog::replace_table": re.compile(r"\.\s*replace_table\s*\("),
+    "Catalog::create_index": re.compile(r"\.\s*create_index\s*\("),
     "CollectionService::create_collection": re.compile(r"\.\s*create_collection\s*\("),
     "CollectionService::create_collection_with_tenant_context": re.compile(
         r"\.\s*create_collection_with_tenant_context\s*\("
@@ -98,6 +109,62 @@ CATALOG_CRATE_SERVICES = {
 # Value: (class, note).
 # ---------------------------------------------------------------------------
 CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
+    # --- `replace_table` creates a row when none exists; `create_index` is the
+    # --- catalog's index writer. In scope since the review of #2600. ---
+    (
+        'Catalog::replace_table',
+        'src/services/collection/manager.rs',
+        'upsert_collection_catalog_asset',
+        'catalog',
+    ): ('stamped', "the new collection's row, or the DDL row it adopts: both carry the creating tenant's owner and tags"),
+    (
+        'Catalog::replace_table',
+        'src/services/collection/manager.rs',
+        'write_owner_metadata_in_place',
+        'catalog',
+    ): ('stamped', "the owner backfill: rewrites an existing collection's row with an owner; creates none"),
+    (
+        'Catalog::replace_table',
+        'src/services/collection/manager.rs',
+        'set_collection_schema_columns',
+        'catalog',
+    ): ('stamped', "rewrites an existing collection's row with its schema columns; bails unless the row exists; creates none"),
+    (
+        'Catalog::replace_table',
+        'src/services/external_collection/service.rs',
+        'set_projection_state',
+        'catalog',
+    ): ('structural', "rewrites an existing external collection's row; bails unless the row exists; creates none"),
+    (
+        'Catalog::replace_table',
+        'src/services/snapshot/coordinator.rs',
+        'upsert_projection',
+        'catalog',
+    ): ('structural', "rewrites an existing row's projection state; bails unless the row exists; creates none"),
+    (
+        'Catalog::create_index',
+        'src/services/ddl/mod.rs',
+        'execute_scoped',
+        'self',
+    ): ('structural', "DDL dispatch into the service's own create_index (CREATE INDEX)"),
+    (
+        'Catalog::create_index',
+        'src/services/ddl/mod.rs',
+        'create_index',
+        'catalog',
+    ): ('structural', "CREATE INDEX on an existing table: the index takes the table's tenant scope"),
+    (
+        'Catalog::create_index',
+        'src/services/ddl/mod.rs',
+        'create_collection',
+        'catalog',
+    ): ('structural', 'the automatic index of SQL CREATE COLLECTION: the tenant is the namespace'),
+    (
+        'Catalog::create_index',
+        'src/services/operations/catalog_bulk_write.rs',
+        'prepare_bulk_write',
+        'catalog',
+    ): ('structural', 'the automatic index of a bulk-write auto-created table: the tenant is the namespace'),
     (
         'CollectionService::get_or_create_by_name',
         'src/api_handlers/record_ops_service.rs',
@@ -367,7 +434,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'src/network/rest/canonical/catalog.rs',
         'create_table',
         'catalog',
-    ): ('system', "operator catalog API: the row records the operator's authenticated identity as owner"),
+    ): ('system', 'operator catalog API: reserved properties are stripped from the request and the row records the operator in created_by; it keeps no owner'),
     (
         'Catalog::create_namespace',
         'src/network/rest/canonical/catalog.rs',
@@ -433,6 +500,18 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
 # Same-named APIs that create no catalog row and no collection-service or
 # document collection. Key as above; value: why, and what the path is.
 NOT_A_CREATION_PATH: dict[tuple[str, str, str, str], str] = {
+    (
+        'Catalog::create_index',
+        'src/storage/document/service.rs',
+        'create_collection',
+        'self.index_manager',
+    ): "the document service's own index manager (document indexes), not a catalog index",
+    (
+        'Catalog::create_index',
+        'src/query/ddl_dml/mod.rs',
+        'execute_ddl',
+        'self.index_ops',
+    ): 'the legacy DDL executor over a mock-only trait; no surface reaches it',
     (
         'Catalog::create_namespace',
         'src/network/grpc/observability_service.rs',
