@@ -789,6 +789,14 @@ jobs:
               # this lane, and the refusal it proves lives in the tenant crate.
               - 'tests/multi_tenant_ownerless_create_e2e.rs'
               - 'crates/foundation/proximadb-tenant/**'
+              # ...and the code that suite exercises: the collection service,
+              # the DDL service, the external collection, the bulk write and
+              # the document service.
+              - 'src/services/collection/**'
+              - 'src/services/ddl/**'
+              - 'src/services/external_collection/**'
+              - 'src/services/operations/catalog_bulk_write.rs'
+              - 'src/storage/document/**'
               - '.github/workflows/ci.yml'
             # Multi-modal pgwire value-accuracy e2e suite (TD-182 P0). The suite
             # exercises the SQL/pgwire + relational + DML + cold-path-merge code,
