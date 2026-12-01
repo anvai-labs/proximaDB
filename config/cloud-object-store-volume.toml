@@ -1,0 +1,94 @@
+# ProximaDB preset: object-store deployment on a launch type that CAN mount a
+# volume (EC2 with an EBS volume, EKS with a PersistentVolumeClaim, ECS on EC2
+# with a host or EBS volume). Collection data on the object store, WAL on the
+# volume.
+#
+# Required environment:
+#   PROXIMADB_OBJECT_STORE_URL      scheme-qualified deployment prefix, e.g.
+#                                   s3://bucket/proximadb/prod
+#   PROXIMADB_OLTP_DURABLE_VOLUME   the volume's mount point as the server sees
+#                                   it, e.g. /mnt/proximadb-wal. The mount point
+#                                   itself, not a subdirectory beneath it.
+#   PROXIMADB_OLTP_DEPLOYMENT_ID    names the writer-epoch log; the same on
+#                                   every host that may own the volume.
+#   PROXIMADB_OLTP_CONTROL_URL      object-store URL of the writer-epoch
+#                                   authority, e.g.
+#                                   ${PROXIMADB_OBJECT_STORE_URL}/_epoch.
+#                                   It must not be on the volume.
+#
+# Every local durable root sits under the volume root: data_dir is
+# ${PROXIMADB_OLTP_DURABLE_VOLUME}/data, and the WAL root defaults to
+# data_dir/wal. When the container image sets PROXIMADB_DATA_DIR (the shipped
+# Dockerfile sets /data/proximadb), point it beneath the volume too, e.g.
+# PROXIMADB_DATA_DIR=/mnt/proximadb-wal/data, or the server refuses to start
+# because the data directory is off the volume.
+#
+# TD-METERDIR-1 step 13: the mode is DECLARED (local_volume), so the server
+# refuses to start unless the volume is configured, its root is the mount
+# point, and the WAL root lies beneath it. That check sees a filesystem
+# boundary; it does not prove the volume is durable. An emptyDir, a hostPath
+# and an anonymous Docker volume pass it as well, and are caught only on a
+# later boot, when the volume identity bound on the first one is missing. To
+# start anyway, at the risk of losing unflushed writes when the compute is
+# replaced: PROXIMADB_WAL_MOUNT_CHECK_DISABLE=1.
+
+[server]
+data_dir = "${PROXIMADB_OLTP_DURABLE_VOLUME}/data"
+
+[storage]
+metadata_url = "${PROXIMADB_OBJECT_STORE_URL}/metadata"
+mmap_enabled = false
+
+[[storage.storage_locations]]
+url = "${PROXIMADB_OBJECT_STORE_URL}/collections"
+weight = 1
+tags = ["cloud", "durable", "primary"]
+
+[storage.optimization]
+# CRITICAL: mmap is a local-file primitive and cannot be used for remote SST or
+# objects. ProximaDB also fails closed at startup if this is true for a
+# cloud storage location.
+enable_mmap = false
+enable_zone_map_pruning = true
+# ADR-070: co-design PAX scan is the default ANN path; AXIS is per-collection
+# opt-in via index_configs.
+enable_axis_indexes = false
+enable_progressive_search = true
+enable_bloom_filters = true
+
+[storage.wal_config]
+# On the volume. The WAL root itself is data_dir/wal, the default under a
+# declared local_volume mode; set wal_local_dir (or PROXIMADB_WAL_LOCAL_DIR)
+# only to move it elsewhere BENEATH the volume.
+write_buffer_directory = "${PROXIMADB_OLTP_DURABLE_VOLUME}/data/write_buffer"
+enable_wal = true
+sync_mode = "PerBatch"
+# Declared, not inferred: the WAL is fsync'd on the mounted volume (ADR-069 D1,
+# ADR-098 D3) and the object store is the durable tier for flushed data. WAL
+# batches written by the serverless preset (config/cloud-object-store.toml)
+# still replay after the switch: recovery lists the collection's catalog base
+# as well as the WAL root.
+durability_mode = "local_volume"
+
+[storage.sst_config]
+data_directory = "${PROXIMADB_OBJECT_STORE_URL}/collections"
+block_size_kb = 4096
+mmap_enabled = false
+prefetch_enabled = true
+
+[storage.filesystem_config]
+enable_write_strategy_cache = true
+temp_strategy = "SameDirectory"
+
+[storage.filesystem_config.atomic_config]
+enable_local_atomic = true
+enable_object_store_atomic = true
+cleanup_temp_on_startup = true
+
+# The reattachable volume (ADR-095 D1/D2): every durable local root must be on
+# it, and the writer epoch is fenced so a replaced host never writes beside its
+# successor. deployment_id and control_url come from their environment
+# variables above; both are required.
+[oltp.durable_volume]
+root = "${PROXIMADB_OLTP_DURABLE_VOLUME}"
+fence_check_interval_ms = 1000

@@ -372,6 +372,11 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     // on the volume and win the writer epoch BEFORE any storage is opened, so a
     // replaced machine never writes alongside a still-running previous owner.
     // The watchdog it starts exits the process (code 75) if fenced.
+    // This is also where the WAL-mode preflight runs (TD-METERDIR-1 step 13).
+    // By then the directories, the ownership lease and the durable-locations
+    // record are already on the volume. The preflight comes before the volume
+    // identity is bound, before `_control` is created on it, and before the
+    // writer epoch is won.
     let _writer_epoch = writer_epoch::acquire(&config).await?;
     if let Some(guard) = &_writer_epoch {
         info!(

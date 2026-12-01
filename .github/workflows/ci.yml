@@ -290,6 +290,9 @@ jobs:
               - 'build.rs'
               - 'tests/**'
               - 'benches/**'
+              # TD-METERDIR-1 step 13: the server's end-to-end tests load these
+              # two presets as shipped, so a change to either must reach them.
+              - 'config/cloud-object-store*.toml'
               # Toolchain pin + cargo config (rustflags) change lint/test outcomes
               # workspace-wide, so a bump must re-run the Rust suite.
               - 'rust-toolchain*'
@@ -2563,6 +2566,23 @@ jobs:
         # Backup refuses under a live server (ownership lease), then a stopped
         # server's roots round-trip byte-identical through wipe + restore.
         run: cargo test -p proximadb-server --test cold_backup_restore -- --test-threads=1
+
+      - name: Verify the WAL-mode volume check (real server)
+        env:
+          RUST_MIN_STACK: "8388608"
+        # TD-METERDIR-1 step 13: with collection data on an object store and a
+        # declared local_volume WAL mode, the server refuses to start without a
+        # volume that holds the WAL root; the named override boots with a
+        # warning.
+        run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
+
+      - name: Server binary unit tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        # The server binary's own unit tests (apps/proximadb-server/src): the
+        # WAL-mode decision and its override, the durable-locations record and
+        # the writer epoch. No step ran them before 2026-11-30.
+        run: cargo test -p proximadb-server --bin proximadb-server
 
       - name: Job timing (report)
         if: always()
