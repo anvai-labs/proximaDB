@@ -2800,8 +2800,10 @@ mod tests {
     /// an already-encoded path, so `%` becomes `%25`, and the engine's single
     /// decode returns the once-encoded segment as the tenant id. Ignored on
     /// purpose: a green test here would read as if the result were right.
-    /// When the wrapper is fixed this is its regression test: un-ignore it
-    /// and assert the tenant that was written (`é`, `a%b`).
+    /// Run it with `--run-ignored`: it must reach its last assertion and
+    /// pass while the wrapper is as it is. When the wrapper is fixed this is
+    /// its regression test: un-ignore it and assert the tenant that was
+    /// written (`é`, `a%b`).
     #[test]
     #[ignore = "pins a known-wrong result: ProximaObjectStore::full_path encodes a second time under a prefixed root (see \"Encoded keys\"); un-ignore when the wrapper is fixed"]
     fn known_wrong_second_stack_double_encoding_pin() {
@@ -2810,7 +2812,8 @@ mod tests {
         let once = object_store::path::Path::from("graph-cold/graph/é/kg/node/n1");
         assert_eq!(once.to_string(), "graph-cold/graph/%C3%A9/kg/node/n1");
 
-        // A store whose root carries a prefix: the wrapper encodes again.
+        // The graph store as production opens it, at the first storage
+        // location, whose root carries a prefix: the wrapper encodes again.
         let prefixed = ProximaObjectStore::from_url("memory:///data").unwrap();
         let on_store = prefixed.full_path(&once).to_string();
         assert_eq!(on_store, "data/graph-cold/graph/%25C3%25A9/kg/node/n1");
@@ -2818,11 +2821,13 @@ mod tests {
         assert_eq!(attribute(BUCKET, &on_store, &view), named("%C3%A9"));
         assert_ne!(attribute(BUCKET, &on_store, &view), named("é"));
 
-        // Under an empty base the wrapper does not re-parse: one encoding,
-        // and the engine reads the tenant that was written.
+        // Control: under an empty base the wrapper does not re-parse, so the
+        // key is encoded once and the engine reads the tenant that was
+        // written. The key is placed under the graph base it belongs to.
         let bare = ProximaObjectStore::from_url("memory://").unwrap();
+        let once_key = under("s3://b/graph", &once.to_string());
         assert_eq!(bare.full_path(&once).to_string(), once.to_string());
-        assert_eq!(attribute(BUCKET, &once.to_string(), &view), named("é"));
+        assert_eq!(attribute(BUCKET, &once_key, &view), named("é"));
 
         // An ASCII id is hit too when it holds an escaped character, here in
         // the warehouse layout the Iceberg bridge writes.
