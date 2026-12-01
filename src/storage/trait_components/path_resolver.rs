@@ -2659,10 +2659,24 @@ mod tests {
             "accounts//t/x",
             "accounts/acme//x",
             "tenants/t",
+            // A head that merely shares the head's bytes is another layout.
+            "datax/t/x",
+            "data-/t",
+            "database/t/x",
+            "accountsx/acme/t/x",
+            "accounts-/acme/t",
         ] {
             assert!(
                 DrTenantSystemPath::parse_tenant_root(none).is_none(),
                 "{none:?}"
+            );
+        }
+        // The heads themselves still read, on their boundary.
+        for (key, tenant) in [("data/t/x", "t"), ("accounts/acme/t/x", "t")] {
+            assert_eq!(
+                DrTenantSystemPath::parse_tenant_root(key).map(|k| k.tenant_id),
+                Some(tenant),
+                "{key}"
             );
         }
     }
