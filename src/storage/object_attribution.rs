@@ -885,7 +885,7 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
         });
     }
     // A tenant the key names outright — except the record store's
-    // placeholder for "no tenant was resolved", which is not a tenant.
+    // stand-in id for "no tenant was resolved", which is not a tenant.
     tenant_named_in_key(rel).map(|tenant| {
         if crate::services::record_store::is_no_tenant_placeholder(&tenant) {
             return Attribution::Unattributed {

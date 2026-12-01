@@ -713,8 +713,8 @@ pub(crate) fn object_store_write_base_path(
 }
 
 /// The tenant segment the record store writes when no tenant was resolved is
-/// a placeholder, not a tenant: [`crate::services::dml::DEFAULT_TENANT_PLACEHOLDER`].
-/// A key under `data/{placeholder}/…` therefore names no tenant (TD-METERDIR-1
+/// a stand-in id, not a tenant: [`crate::services::dml::DEFAULT_TENANT_PLACEHOLDER`].
+/// A key under `data/{that id}/…` therefore names no tenant (TD-METERDIR-1
 /// step 12). The inverse of that one choice of [`object_store_write_base_path`].
 pub(crate) fn is_no_tenant_placeholder(tenant_segment: &str) -> bool {
     tenant_segment == crate::services::dml::DEFAULT_TENANT_PLACEHOLDER
