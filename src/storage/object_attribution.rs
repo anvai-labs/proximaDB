@@ -40,7 +40,7 @@
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
-//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment, Tenant only on an owner match, else Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment: a claiming row's owner, else Unresolved `AmbiguousTypedRoot` (never a drop leftover) | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
@@ -82,13 +82,15 @@
 //! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
 //! string-resolved account render, `accounts/{account}/{tenant}/{namespace}/{collection}/…`,
 //! with `{n}` as the tenant (`DrCollectionPath::root_prefix` with an account).
-//! The catalog cannot tell the readings apart, so the engine does not guess:
-//! the key is a Tenant only when a live row claims the typed root **and** that
-//! row's owner is the tenant the key names; every other such key is
-//! Unresolved, `AmbiguousTypedRoot`, never a drop leftover (step 11 deletes
-//! those). Below a tenant root, `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for
-//! the bare three-segment root, the key reads one way and the typed rule
-//! stands.
+//! The catalog decides. A live row that claims the typed root owns the key:
+//! Tenant, with that row's owner, whatever the second segment says (the row
+//! is the evidence; the segment is a coincidence, for every three-character
+//! base62 string is an admissible tenant id). With no claiming row the key is
+//! Unresolved, `AmbiguousTypedRoot`, naming both readings, and never a drop
+//! leftover (step 11 deletes those): it may be a tenant's own data that only
+//! looks like a typed root. Below a tenant root,
+//! `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root,
+//! the key reads one way and the typed rule stands.
 //!
 //! # Precedence
 //!
@@ -335,7 +337,8 @@ pub enum UnresolvedReason {
     /// A key reads two ways: as the typed root `accounts/{a}/{n}/{c}` of
     /// one collection, and as the string-resolved account render
     /// `accounts/{account}/{tenant}/{namespace}/{collection}` with `{n}` as
-    /// the tenant. The engine does not guess which wrote it.
+    /// the tenant. No live row claims the typed root, so the catalog cannot
+    /// say which wrote it, and the engine does not guess.
     AmbiguousTypedRoot {
         /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
         /// emits it.
@@ -343,9 +346,6 @@ pub enum UnresolvedReason {
         /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
         /// emits it for an account.
         account_render: String,
-        /// What the catalog says of the typed root: the owner its row
-        /// records, when a live row claims it.
-        claimed_owner: Option<CollectionOwner>,
     },
     /// A live row claims the root but its recorded owner signals name more
     /// than one tenant. No tenant may resolve such a row; the scan does not
@@ -614,16 +614,16 @@ impl CatalogView {
                 match (account_render_collection, claimed) {
                     // One reading only: the typed rule stands.
                     (None, _) => self.decide(claimed, &collection_id),
-                    // Two readings. They agree on the owner only when a live
-                    // row claims the typed root and records, as owner, the
-                    // tenant the other reading names.
-                    (Some(_), Some(CollectionOwner::Tenant(owner))) if *owner == key_tenant => {
-                        Attribution::Tenant {
-                            tenant: owner.clone(),
-                            evidence: TenantEvidence::ClaimedByCatalog { collection_id },
-                        }
-                    }
-                    (fourth, claimed) => Attribution::Unresolved {
+                    // Two readings, and a live row claims the typed root: the
+                    // row is the evidence and the second segment a coincidence.
+                    // The owner is read off the row as for any claimed root.
+                    (Some(_), Some(owner)) => self.decide(Some(owner), &collection_id),
+                    // Two readings and no claiming row. It may be a dropped
+                    // typed collection, or another tenant's own data that only
+                    // looks like one; the catalog cannot say, so the scan does
+                    // not guess, and never calls it a drop leftover (step 11
+                    // deletes those).
+                    (Some(fourth), None) => Attribution::Unresolved {
                         reason: UnresolvedReason::AmbiguousTypedRoot {
                             typed_root: collection_id,
                             // The other reading, from the builder that emits it.
@@ -631,12 +631,11 @@ impl CatalogView {
                                 Some(&account),
                                 &key_tenant,
                                 &namespace,
-                                fourth.unwrap_or_default(),
+                                fourth,
                                 StoragePoolClass::default(),
                             )
                             .map(|path| path.root_prefix())
                             .unwrap_or_default(),
-                            claimed_owner: claimed.cloned(),
                         },
                     },
                 }
@@ -2391,11 +2390,11 @@ mod tests {
     /// A key that starts with a typed root at the top of its base reads two
     /// ways: as the typed root of collection (a, n, c), or as the
     /// string-resolved account render with `n` as the tenant. The catalog
-    /// cannot tell them apart, so the engine names a tenant only when a live
-    /// row claims the typed root and that row's owner is the tenant the key
-    /// names. Everything else is Unresolved, never a drop leftover.
+    /// decides. A live row that claims the typed root owns the key, whatever
+    /// the second segment says; with no claiming row the key is Unresolved,
+    /// naming both readings, and never a drop leftover.
     #[test]
-    fn a_typed_shaped_key_that_reads_two_ways_is_left_unresolved() {
+    fn a_typed_shaped_key_that_reads_two_ways_is_decided_by_the_catalog() {
         let identity = CollectionIdentity {
             account_id: 7,
             namespace_id: 5,
@@ -2414,38 +2413,41 @@ mod tests {
         .root_prefix();
         assert_eq!(render, format!("{root}orders/"));
         let key4 = under(STORE, &format!("{render}data/x.parquet"));
-        let ambiguous = |claimed: Option<CollectionOwner>| Attribution::Unresolved {
+        let ambiguous = Attribution::Unresolved {
             reason: UnresolvedReason::AmbiguousTypedRoot {
                 typed_root: root.clone(),
                 account_render: render.clone(),
-                claimed_owner: claimed,
             },
         };
-        let acme = CollectionOwner::Tenant("owner-acme".to_string());
 
-        // 1. A live row claims the typed root, and its owner is another tenant.
+        // 1. A live row claims the typed root, and its owner is not the second
+        //    segment. The row is the evidence; the segment is a coincidence.
         let view = view();
-        let got = attribute(BUCKET, &key4, &view);
-        assert_eq!(got, ambiguous(Some(acme.clone())));
-        assert!(got.is_unresolved());
-        assert_ne!(got.tenant_id(), Some("owner-acme"));
-        assert_ne!(got.tenant_id(), Some("005"));
-        // Never the state step 11 treats as a confirmed drop.
-        assert_ne!(got, unattributed(UnattributedReason::DropLeftover));
+        assert_eq!(
+            attribute(BUCKET, &key4, &view),
+            claimed("owner-acme", &root)
+        );
+        assert!(!attribute(BUCKET, &key4, &view).is_unresolved());
         // The same at a base of any other role.
         let on_warehouse = under("s3://b/warehouse", &format!("{render}data/x.parquet"));
         assert_eq!(
             attribute(BUCKET, &on_warehouse, &view),
-            ambiguous(Some(acme.clone()))
+            claimed("owner-acme", &root)
         );
 
-        // 2. No row claims the typed root: with the read succeeded, and with it failed.
+        // 2. No row claims the typed root: Unresolved, naming both readings,
+        //    with the read succeeded and with it failed. Never a drop leftover.
         let ok_empty = CatalogView::build(&bases(), &[], CatalogRead::Succeeded);
-        assert_eq!(attribute(BUCKET, &key4, &ok_empty), ambiguous(None));
-        assert_eq!(attribute(BUCKET, &key4, &failed_view()), ambiguous(None));
+        assert_eq!(attribute(BUCKET, &key4, &ok_empty), ambiguous);
+        assert!(attribute(BUCKET, &key4, &ok_empty).is_unresolved());
+        assert_ne!(
+            attribute(BUCKET, &key4, &ok_empty),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+        assert_eq!(attribute(BUCKET, &key4, &failed_view()), ambiguous);
 
-        // 3. A live row claims the typed root, and its owner is the tenant the
-        //    key names: both readings agree, and the tenant is named.
+        // 3. The claiming row's owner happens to be the second segment: still
+        //    the row's owner.
         let same = CatalogView::build(
             &bases(),
             &[row(
@@ -2459,7 +2461,8 @@ mod tests {
         );
         assert_eq!(attribute(BUCKET, &key4, &same), claimed("005", &root));
 
-        // A claiming row that records no owner does not make the readings agree.
+        // A claiming row that records no owner, or conflicting owners, is read
+        // as for any claimed root.
         let ownerless = CatalogView::build(
             &bases(),
             &[row("55", "orders", None, "s3://b/data", Some((7, 5, 9)))],
@@ -2467,7 +2470,33 @@ mod tests {
         );
         assert_eq!(
             attribute(BUCKET, &key4, &ownerless),
-            ambiguous(Some(CollectionOwner::Unattributed))
+            unattributed(UnattributedReason::OwnerAbsent)
+        );
+        let mut conflicting = row(
+            "55",
+            "orders",
+            Some("globex"),
+            "s3://b/data",
+            Some((7, 5, 9)),
+        );
+        conflicting
+            .config
+            .as_mut()
+            .unwrap()
+            .tags
+            .push("tenant:owner-acme".to_string());
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &key4,
+                &CatalogView::build(&bases(), &[conflicting], CatalogRead::Succeeded)
+            ),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::ConflictingOwners {
+                    collection_id: root.clone(),
+                    tenants: vec!["globex".to_string(), "owner-acme".to_string()],
+                }
+            }
         );
 
         // Below a tenant root the key reads one way: the typed rule stands.

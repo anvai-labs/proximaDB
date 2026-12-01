@@ -1341,14 +1341,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      One shape reads two ways. A typed root at the top of its base with a fourth segment
      below it, `accounts/{a}/{n}/{c}/{x}/…`, is also the string-resolved account render
      `accounts/{account}/{tenant}/{namespace}/{collection}/…`, with `{n}` as the tenant
-     (`DrCollectionPath::root_prefix` with an account). The catalog cannot tell the readings
-     apart. The engine names a tenant only when a live row claims the typed root and that
-     row's owner is the tenant the key names; every other such key is unresolved, and never
-     a drop leftover, because step 11 deletes those. Below a tenant root,
-     `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root, the key reads
-     one way. No writer produces the account render today (`build_from_parts_with_account`
-     and `with_account` have test callers only); the rule stands until the two layouts are
-     told apart by construction. Decided 2026-12-01, review of the engine.
+     (`DrCollectionPath::root_prefix` with an account). The catalog decides. A live row
+     that claims the typed root owns the key, whatever the second segment says: the row is
+     the evidence, and the segment is a coincidence, since every three-character base62
+     string is an admissible tenant id. With no claiming row the key is unresolved, naming
+     both readings, and never a drop leftover, because step 11 deletes those and the key
+     may be a tenant's own data that only looks like a typed root. Below a tenant root,
+     `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root, the key
+     reads one way. No writer produces the account render today
+     (`build_from_parts_with_account` and `with_account` have test callers only). Decided
+     2026-12-01, review of the engine, and narrowed the same day: the first form required
+     the claiming row's owner to equal the second segment, which would have left every
+     live typed collection unattributable.
 +
      A failed catalog read, or a scan that did not cover the root, leaves its ownership
      unresolved instead. Keep live legacy objects attributed to their verified owner. An object's
