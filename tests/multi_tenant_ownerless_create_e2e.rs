@@ -237,6 +237,26 @@ async fn count_rows(client: &tokio_postgres::Client, table: &str) -> Option<i64>
     rows.first().map(|row| row.get::<_, i64>(0))
 }
 
+/// The values of the `id` column a legacy document `SELECT` returns to a
+/// session. A statement the server refuses reads as no rows: for a session
+/// that cannot resolve the collection that is the outcome under test.
+async fn document_column(client: &tokio_postgres::Client, statement: &str) -> Vec<String> {
+    let messages = match client.simple_query(statement).await {
+        Ok(messages) => messages,
+        Err(error) => {
+            eprintln!("{}: refused: {}", statement, pg_server::db_err(&error));
+            return Vec::new();
+        }
+    };
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get("id").map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The legacy `USING DOCUMENT` statement creates the collection for the tenant
 /// that ran it: a named tenant's is scoped to it, the default tenant's keeps
 /// the bare name, and neither is left where the other can read it.
@@ -290,6 +310,53 @@ async fn multi_tenant_legacy_document_create_belongs_to_the_session_tenant_e2e()
             .iter()
             .any(|name| name == &acme_table || name == &default_table),
         "globex must see neither: {globex_sees:?}"
+    );
+}
+
+/// The legacy document read resolves the collection in the session's tenant,
+/// the scope its `USING DOCUMENT` create uses. Tenant A creates a document
+/// table through pgwire, a request as A inserts through REST, and A's session
+/// reads the row back through pgwire; B's session reads none of it.
+///
+/// The table's name carries no `doc_` prefix on purpose: the legacy read
+/// strips that prefix from the table name, so only a name without one
+/// resolves the collection the create wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_tenant_legacy_document_read_is_scoped_to_the_session_tenant_e2e() {
+    let server = start_multi_tenant_server().await.expect("server start");
+    let table = server.unique_name("notes");
+
+    let acme = connect_as(&server, ACME).await.expect("connect as acme");
+    let statement = format!("CREATE TABLE {table} (id TEXT, data JSONB) USING DOCUMENT");
+    acme.simple_query(&statement)
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {}", pg_server::db_err(&error)));
+
+    let (status, body) = rest(
+        &server,
+        reqwest::Method::POST,
+        &format!("/api/v2/document-collections/{table}/documents"),
+        Some(api_key(ACME)),
+        Some(serde_json::json!({
+            "id": "d1",
+            "document": { "id": "d1", "x": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "insert as acme: {body}");
+
+    let select = format!("SELECT id FROM {table} WHERE $.x > 0");
+    assert_eq!(
+        document_column(&acme, &select).await,
+        vec!["d1".to_string()],
+        "acme reads through pgwire the row its request wrote"
+    );
+    let globex = connect_as(&server, GLOBEX)
+        .await
+        .expect("connect as globex");
+    assert!(
+        document_column(&globex, &select).await.is_empty(),
+        "globex reads none of acme's rows"
     );
 }
 
