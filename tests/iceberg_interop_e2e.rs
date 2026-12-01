@@ -234,11 +234,34 @@ async fn materialize_emits_readable_iceberg_table() {
     );
     let head = rest_metadata_location(server.rest_port, "region").await;
     let http = reqwest::Client::builder().no_proxy().build().expect("http");
-    let namespace_url = format!(
-        "http://127.0.0.1:{}/iceberg/v1/namespaces/{NAMESPACE}",
-        server.rest_port
-    );
+    let catalog_url = format!("http://127.0.0.1:{}/iceberg/v1", server.rest_port);
+    let namespace_url = format!("{catalog_url}/namespaces/{NAMESPACE}");
     let url = format!("{namespace_url}/tables/region");
+    let config: serde_json::Value = http
+        .get(format!("{catalog_url}/config"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("catalog config")
+        .error_for_status()
+        .expect("catalog config status")
+        .json()
+        .await
+        .expect("catalog config JSON");
+    let endpoints = config["endpoints"]
+        .as_array()
+        .expect("advertised endpoints");
+    assert!(
+        endpoints
+            .iter()
+            .any(|route| route == "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}")
+    );
+    assert!(
+        !endpoints
+            .iter()
+            .any(|route| route == "POST /v1/{prefix}/namespaces/{namespace}/register")
+    );
+
     // Commit is disabled for the whole operation, including valid update
     // actions that are outside the old request enum.
     for updates in [
