@@ -88,7 +88,7 @@
 //!   no key in a bucket: its WAL is a local path
 //!   (`src/services/timeseries_service.rs:133`; an object-store metadata URL
 //!   falls back to a local directory,
-//!   `src/network/shared_services.rs:2588-2604`).
+//!   `src/network/shared_services.rs:2591-2607`).
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
 //! * **The audit log is the server's own.** Production roots it at

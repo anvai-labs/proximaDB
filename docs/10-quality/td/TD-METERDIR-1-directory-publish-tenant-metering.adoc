@@ -1189,7 +1189,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
       leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
       wiring passes is the operator-rooted one
-      (`src/network/shared_services.rs:2950-2952`; `PartitionLeaseStore::log_prefix`,
+      (`src/network/shared_services.rs:2953-2955`; `PartitionLeaseStore::log_prefix`,
       `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
       `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
       fallback catalog, `_syscat/…` holds the native catalog's own control files
@@ -1300,7 +1300,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `the_graph_engine_storage_names_its_tenant`). Not a bucket key: the time-series engine
       writes its WAL to a local path only (`src/services/timeseries_service.rs:133`; an
       object-store `metadata_url` falls back to a local directory,
-      `src/network/shared_services.rs:2588-2604`).
+      `src/network/shared_services.rs:2591-2607`).
   *** _Queue._ `{root}/{topic}/{partition}/{segment:010}.qseg`, with the `.qseg.uploaded` and
       `.qseg.uploading` sidecars (`segment_key`,
       `crates/horizontal/proximadb-queue/src/layout.rs:59`; `segment_path`,
@@ -1317,7 +1317,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). By default
       this directory holds only the empty segment the constructor opens. Production
       builds that constructor, then wires the record route into the service
-      (`src/network/shared_services.rs:2647`); the route's gate is on when unset
+      (`src/network/shared_services.rs:2650`); the route's gate is on when unset
       (`src/storage/document/service.rs:154-172`); `create_collection` provisions the
       canonical collection through the route (`:993`); and an insert whose
       collection the route resolves takes the route and returns before the WAL write
