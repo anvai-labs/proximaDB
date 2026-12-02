@@ -1254,6 +1254,25 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`src/core/config.rs:412,418`). There is no queue spool separate from the queue root; the
       earlier text listed one. No tenant (a topic and a partition): unattributed, on the
       operator's line.
+  *** _Shared WAL segments._ `{metadata_url}/document_wal/wal_{index:08}.log`
+      (`DocumentService::new_with_wal`, the deprecated constructor, which production
+      builds at `src/network/shared_services.rs:2511`; the directory is composed at
+      `src/storage/document/service.rs:307`, the segment name by `wal_segment_name`,
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). Production
+      calls no other document constructor: the canonical ones, which would put a
+      tenant's documents in the record store under `data/{tenant}/…`, have no
+      production caller. So every tenant's documents are in this one directory of
+      segment files, and no key can say whose bytes a segment holds. The same shape
+      for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
+      (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
+      built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
+      `src/network/multi_server.rs:652`, which is a local directory. The engine reads
+      both layouts at any base through the builders' inverses (`is_document_wal_key`,
+      `service.rs:2466`; `is_observability_wal_key`, `storage/mod.rs:61`) and returns
+      unattributed with a reason of its own for each, so that a scan can report those
+      bytes apart from keys that merely name no tenant. Other callers of the same
+      segment writer, the ORION graph engine's WAL and the time-series engine's
+      recovery WAL, were not read in this pass.
   *** _Relational spill._
       `{PROXIMADB_RELATIONAL_SPILL_URL}/{tenant encoded}/{collection encoded}/spill-{seq:016x}.parquet`
       (`spill_partition_key`, `src/services/record_store.rs:461`, used at `:2843`; the encoding
@@ -1399,7 +1418,11 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      (`scoped_graph_id`, `src/graph/mod.rs`). A graph of the default tenant has a bare id, so its
      key names no tenant. The graph segment store's keys, under `graph-cold-seg/`, name no
      tenant: they are `seg-{seq:016x}.gcseg` and `index.bin`. Their bytes are unattributed and
-     go on the operator's line (decided 2026-11-29, part 1 of this step). An object whose key
+     go on the operator's line (decided 2026-11-29, part 1 of this step). The shared
+     document and observability WAL segments have the same decision (2026-12-01): the
+     listing cannot attribute their bytes to a tenant, so they go on the operator's
+     line, each with its own reason, until the layout changes or another source prices
+     them. An object whose key
      names no tenant, and which no live collection claims, is counted on the operator's line
      as unattributed.
      Unattributed and unresolved ownership are different states. Ownership is unresolved when a

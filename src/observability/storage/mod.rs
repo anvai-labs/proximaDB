@@ -42,6 +42,27 @@ use crate::storage::persistence::write_ahead_log::wal_operations::{
 /// - Time-series metric storage with downsampling
 /// - Trace storage with span assembly
 /// - Namespace isolation
+/// Directory, below the observability store's base, that holds the observability
+/// WAL. Every trace goes into this one directory of segments
+/// (`wal_{index:08}.log`), so no key in it says whose bytes it holds
+/// (TD-METERDIR-1 step 12).
+pub const OBSERVABILITY_WAL_DIR: &str = "observability_wal";
+
+/// `{base_path}/observability_wal`: where the observability WAL segments live.
+/// The one composer of that directory.
+pub fn observability_wal_dir(base_path: &str) -> String {
+    format!("{base_path}/{OBSERVABILITY_WAL_DIR}")
+}
+
+/// The inverse of [`observability_wal_dir`] for a key taken relative to a
+/// base: `true` when the key is `observability_wal` or lies under
+/// `observability_wal/` on a segment boundary. A shared directory: it names
+/// no tenant.
+pub fn is_observability_wal_key(key: &str) -> bool {
+    key.strip_prefix(OBSERVABILITY_WAL_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 pub struct ObservabilityStorage {
     /// Namespace configurations
     namespaces: RwLock<HashMap<String, NamespaceStorage>>,
@@ -82,7 +103,7 @@ impl ObservabilityStorage {
 
     /// Create a new observability storage with WAL support
     pub async fn new_with_wal(base_path: &str) -> Result<Self> {
-        let wal_path = format!("{}/observability_wal", base_path);
+        let wal_path = observability_wal_dir(base_path);
         let wal_writer = UnifiedWALWriter::new(wal_path.clone())
             .await
             .context("Failed to create observability WAL writer")?;

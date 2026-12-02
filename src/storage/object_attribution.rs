@@ -33,6 +33,7 @@
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
+//! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
 //! | 2 | `graph-cold/graph/{graph}/…` (default tenant, bare id) | Unattributed, `DefaultTenantGraph` | same |
@@ -59,7 +60,7 @@
 //! records no owner; when the signals disagree no tenant may resolve the row,
 //! so billing does not guess either.
 //!
-//! Three rules carry weight beyond the table:
+//! Four rules carry weight beyond the table:
 //!
 //! * **A tenant named in the key is read from the key** — through rows 2,
 //!   with two exceptions that name none. The record store writes
@@ -70,6 +71,16 @@
 //!   `data/default/…` names the tenant `default` and is that tenant's.
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
+//! * **A shared file names nobody.** Production builds the document service
+//!   on its shared WAL (`DocumentService::new_with_wal`,
+//!   `src/network/shared_services.rs:2511`): every tenant's documents go to
+//!   `{metadata_url}/document_wal/wal_{index:08}.log`. The observability
+//!   store does the same at `{metadata_url}/observability_wal/` and under
+//!   `{data_dir}/observability/`. A listing cannot split a file by tenant, so
+//!   those segments are Unattributed with their own reasons, on the operator's
+//!   line, until the layout changes or another source prices them. Documents
+//!   are NOT under `data/{tenant}/…`: the canonical constructors, which would
+//!   put them in the record store, have no production caller.
 //! * **A collection root's owner is the catalog's, not the key's.** A legacy
 //!   root names a collection id (`Collection.id`, the decimal `object_id`;
 //!   the catalog's `get_table_by_object_id` is the same lookup) and a tenant
@@ -366,6 +377,15 @@ pub enum UnattributedReason {
         /// emits it for an account.
         account_render: String,
     },
+    /// A segment of the shared document WAL (`document_wal/wal_{index:08}.log`):
+    /// every tenant's documents are in these files and no key can split them.
+    /// Not attributable per tenant; the operator's line until the layout
+    /// changes or another source prices them.
+    SharedDocumentWal,
+    /// A segment of the shared observability WAL
+    /// (`observability_wal/wal_{index:08}.log`): every trace is in these files
+    /// and no key can split them. The operator's line, as above.
+    SharedObservabilityWal,
     /// The key carries the placeholder the record store writes where no
     /// tenant was resolved (`data/default_tenant/…`). The placeholder is not
     /// a tenant, and nothing ties the object to one.
@@ -879,6 +899,19 @@ fn operator_reason(rel: &str) -> Option<OperatorReason> {
 
 /// Step 2: what the key alone settles.
 fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
+    // Shared WAL segments, at whatever base the builders put them: every
+    // tenant's documents, or every trace, in one directory of files. No key
+    // can split them, and the catalog cannot either.
+    if crate::storage::document::service::is_document_wal_key(rel) {
+        return Some(Attribution::Unattributed {
+            reason: UnattributedReason::SharedDocumentWal,
+        });
+    }
+    if crate::observability::storage::is_observability_wal_key(rel) {
+        return Some(Attribution::Unattributed {
+            reason: UnattributedReason::SharedObservabilityWal,
+        });
+    }
     // Graph cold storage, the most specific prefix first.
     if cold_segment_store::is_segment_store_key(rel) {
         return Some(Attribution::Unattributed {
@@ -1059,7 +1092,16 @@ mod tests {
     use proximadb_graph::record::{GraphEdgeKey, GraphNodeKey};
     use proximadb_proto::proximadb_v1::{CollectionConfig, StorageAssignment};
 
+    use crate::observability::storage::{
+        OBSERVABILITY_WAL_DIR, is_observability_wal_key, observability_wal_dir,
+    };
     use crate::services::record_store::object_store_write_base_path;
+    use crate::storage::document::service::{
+        DOCUMENT_WAL_DIR, document_wal_dir, is_document_wal_key,
+    };
+    use crate::storage::persistence::write_ahead_log::wal_operations::{
+        parse_wal_segment_index, wal_segment_name,
+    };
     use crate::storage::tenant::TenantContext;
 
     /// (row name, key inside the bucket, what the engine must say)
@@ -1326,6 +1368,22 @@ mod tests {
                 operator(OperatorReason::SpillMarker),
             ),
             (
+                "shared WAL: a document WAL segment below the metadata base",
+                under(
+                    META,
+                    &format!("{}/{}", DOCUMENT_WAL_DIR, wal_segment_name(0)),
+                ),
+                unattributed(UnattributedReason::SharedDocumentWal),
+            ),
+            (
+                "shared WAL: an observability WAL segment below the warehouse root",
+                under(
+                    "s3://b/warehouse",
+                    &format!("{}/{}", OBSERVABILITY_WAL_DIR, wal_segment_name(7)),
+                ),
+                unattributed(UnattributedReason::SharedObservabilityWal),
+            ),
+            (
                 "graph segment store: the index",
                 under("s3://b/graph", "graph-cold-seg/index.bin"),
                 unattributed(UnattributedReason::GraphSegmentStore),
@@ -1555,7 +1613,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 36 } else { 34 },
+            if cfg!(feature = "axis") { 38 } else { 36 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -1603,6 +1661,11 @@ mod tests {
             (
                 "fallback catalog",
                 under(META, "_syscatx/index.json"),
+                none.clone(),
+            ),
+            (
+                "shared WAL: a directory that merely shares the name",
+                under(META, "document_walx/wal_00000000.log"),
                 none.clone(),
             ),
             (
@@ -1694,7 +1757,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 23, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 24, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }
@@ -2752,6 +2815,129 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// The shared WAL segments. Production writes every tenant's documents to
+    /// one directory of `wal_{index:08}.log` segments, and every trace to
+    /// another. No key can split a file, so the segments belong to no tenant
+    /// and the catalog is never asked.
+    #[test]
+    fn shared_wal_segments_belong_to_no_tenant() {
+        // The builders, and their inverses.
+        assert_eq!(DOCUMENT_WAL_DIR, "document_wal");
+        assert_eq!(document_wal_dir("s3://b/meta"), "s3://b/meta/document_wal");
+        assert_eq!(OBSERVABILITY_WAL_DIR, "observability_wal");
+        assert_eq!(
+            observability_wal_dir("/data/observability"),
+            "/data/observability/observability_wal"
+        );
+        assert_eq!(wal_segment_name(0), "wal_00000000.log");
+        assert_eq!(wal_segment_name(u32::MAX), "wal_4294967295.log");
+        for index in [0u32, 7, 4294967295] {
+            let name = wal_segment_name(index);
+            assert_eq!(parse_wal_segment_index(&name), Some(index), "{name}");
+            assert_eq!(
+                parse_wal_segment_index(&format!("{}/{}", document_wal_dir("s3://b/meta"), name)),
+                Some(index)
+            );
+        }
+        assert_eq!(parse_wal_segment_index("wal_00000000.txt"), None);
+        assert_eq!(
+            parse_wal_segment_index("manifest_00000000000000000000.jsonl"),
+            None
+        );
+        // Pinned: the writer's own parser is lenient on the width the builder
+        // emits. `wal_0000000.log` (seven digits) reads back as segment 0. The
+        // builder is injective; its inverse admits more than the builder writes.
+        // The WAL's discovery depends on that parser, so it is not tightened
+        // here; the attribution rule keys on the directory, not the name.
+        assert_eq!(parse_wal_segment_index("wal_0000000.log"), Some(0));
+        assert_eq!(parse_wal_segment_index("wal_0.log"), Some(0));
+        for key in [
+            "document_wal",
+            "document_wal/",
+            "document_wal/wal_00000000.log",
+        ] {
+            assert!(is_document_wal_key(key), "{key}");
+        }
+        for key in [
+            "",
+            "document_walx/wal_00000000.log",
+            "data/document_wal/x",
+            "x/document_wal",
+            "/document_wal",
+            "observability_wal/wal_00000000.log",
+        ] {
+            assert!(!is_document_wal_key(key), "{key:?}");
+        }
+        assert!(is_observability_wal_key(
+            "observability_wal/wal_00000001.log"
+        ));
+        assert!(!is_observability_wal_key("document_wal/wal_00000001.log"));
+        assert!(!is_observability_wal_key("observability_walx/x"));
+
+        // Where production puts them: below the metadata URL (both), and below
+        // `{data_dir}/observability/` (the observability one, in multi-server).
+        let document = format!(
+            "{}/{}",
+            document_wal_dir("s3://b/meta"),
+            wal_segment_name(0)
+        );
+        let observability = format!(
+            "{}/{}",
+            observability_wal_dir("s3://b/ops"),
+            wal_segment_name(1)
+        );
+        assert_eq!(document, "s3://b/meta/document_wal/wal_00000000.log");
+        assert_eq!(
+            observability,
+            "s3://b/ops/observability_wal/wal_00000001.log"
+        );
+        // The fixture configures no `ops` base, so one is added here: part 2
+        // registers each root the server writes to.
+        let mut with_ops = bases();
+        with_ops.push(base("s3://b/ops", BaseRole::Other));
+        let view = CatalogView::build(&with_ops, &rows(), CatalogRead::Succeeded);
+        let failed = CatalogView::build(
+            &with_ops,
+            &[],
+            CatalogRead::Failed {
+                error: "catalog: connection refused".to_string(),
+            },
+        );
+        for (key, reason) in [
+            (key(document), UnattributedReason::SharedDocumentWal),
+            (
+                key(observability),
+                UnattributedReason::SharedObservabilityWal,
+            ),
+        ] {
+            for v in [&view, &failed] {
+                let got = attribute(BUCKET, &key, v);
+                assert_eq!(got, unattributed(reason.clone()), "{key}");
+                assert!(got.is_operator_line(), "{key}");
+                assert!(!got.is_unresolved(), "{key}");
+                assert_eq!(got.tenant_id(), None, "{key}");
+            }
+            assert_eq!(tenant_named_in_key(&key), None, "{key}");
+        }
+        // The same layouts under a storage location or a warehouse root: the
+        // rule keys on the layout, not on the base.
+        for base_url in [STORE, "s3://b/warehouse"] {
+            assert_eq!(
+                attribute(
+                    BUCKET,
+                    &under(base_url, &format!("{DOCUMENT_WAL_DIR}/wal_00000000.log")),
+                    &view
+                ),
+                unattributed(UnattributedReason::SharedDocumentWal)
+            );
+        }
+        // A tenant literally named `document_wal` keeps its own data.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/document_wal/x"), &view),
+            named("document_wal")
+        );
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────
