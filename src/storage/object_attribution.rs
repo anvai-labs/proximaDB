@@ -40,7 +40,7 @@
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
-//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner, else Unresolved `AmbiguousTypedRoot` (never a drop leftover) | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner; with no claiming row, Unattributed `AmbiguousTypedRoot` on a good read (never a drop leftover) and Unresolved on a failed one | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
@@ -86,10 +86,12 @@
 //! The catalog decides. A live row that claims the typed root owns the key:
 //! Tenant, with that row's owner, whatever the second segment says (the row
 //! is the evidence; the segment is a coincidence, for every three-character
-//! base62 string is an admissible tenant id). With no claiming row the key is
-//! Unresolved, `AmbiguousTypedRoot`, naming both readings, and never a drop
-//! leftover (step 11 deletes those): it may be a tenant's own data that only
-//! looks like a typed root. Below a tenant root,
+//! base62 string is an admissible tenant id). With no claiming row and the
+//! catalog read succeeded, the scan has established that no tenant owns the
+//! key: it is Unattributed, `AmbiguousTypedRoot`, naming both readings, on the
+//! operator's line and counted toward its alert, and never a drop leftover
+//! (step 11 deletes those): it may be a tenant's own data that only looks like
+//! a typed root. With the read failed it is Unresolved, as for any root. Below a tenant root,
 //! `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root,
 //! the key reads one way and the typed rule stands. And only when the three
 //! segments decode as ids does the key read two ways at all: a key of that
@@ -309,7 +311,7 @@ pub enum OperatorReason {
 }
 
 /// Why the scan established that no tenant owns an object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnattributedReason {
     /// A collection root, legacy or typed, that no live collection claims,
     /// with the catalog read succeeded.
@@ -329,6 +331,21 @@ pub enum UnattributedReason {
     /// `accounts/{6}/{3}/{6}/…`, whose segments do not decode as ids. It is
     /// no collection root and names no tenant; the catalog is not consulted.
     TypedShapeWithoutIdentity,
+    /// A key that reads two ways, as the typed root `accounts/{a}/{n}/{c}` of
+    /// one collection and as the string-resolved account render
+    /// `accounts/{account}/{tenant}/{namespace}/{collection}` with `{n}` as the
+    /// tenant, which no live row claims on a catalog read that succeeded. The
+    /// scan has then established that no tenant owns it: the operator's line.
+    /// Never a drop leftover (step 11 deletes those): it may be another
+    /// tenant's data that only looks like a typed root. Names both readings.
+    AmbiguousTypedRoot {
+        /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
+        /// emits it.
+        typed_root: String,
+        /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
+        /// emits it for an account.
+        account_render: String,
+    },
     /// The key carries the placeholder the record store writes where no
     /// tenant was resolved (`data/default_tenant/…`). The placeholder is not
     /// a tenant, and nothing ties the object to one.
@@ -345,19 +362,6 @@ pub enum UnresolvedReason {
     /// live row shares (two tenants' collections with one name); the scan
     /// cannot say which one owns the file.
     AmbiguousCollectionKey { collection: String },
-    /// A key reads two ways: as the typed root `accounts/{a}/{n}/{c}` of
-    /// one collection, and as the string-resolved account render
-    /// `accounts/{account}/{tenant}/{namespace}/{collection}` with `{n}` as
-    /// the tenant. No live row claims the typed root, so the catalog cannot
-    /// say which wrote it, and the engine does not guess.
-    AmbiguousTypedRoot {
-        /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
-        /// emits it.
-        typed_root: String,
-        /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
-        /// emits it for an account.
-        account_render: String,
-    },
     /// A live row claims the root but its recorded owner signals name more
     /// than one tenant. No tenant may resolve such a row; the scan does not
     /// guess either.
@@ -629,25 +633,31 @@ impl CatalogView {
                     // row is the evidence and the second segment a coincidence.
                     // The owner is read off the row as for any claimed root.
                     (Some(_), Some(owner)) => self.decide(Some(owner), &collection_id),
-                    // Two readings and no claiming row. It may be a dropped
-                    // typed collection, or another tenant's own data that only
-                    // looks like one; the catalog cannot say, so the scan does
-                    // not guess, and never calls it a drop leftover (step 11
-                    // deletes those).
-                    (Some(fourth), None) => Attribution::Unresolved {
-                        reason: UnresolvedReason::AmbiguousTypedRoot {
-                            typed_root: collection_id,
-                            // The other reading, from the builder that emits it.
-                            account_render: DrPathBuilder::build_from_parts_with_account(
-                                Some(&account),
-                                &key_tenant,
-                                &namespace,
-                                fourth,
-                                StoragePoolClass::default(),
-                            )
-                            .map(|path| path.root_prefix())
-                            .unwrap_or_default(),
+                    // Two readings and no claiming row. With the catalog read
+                    // succeeded the scan has established that no tenant owns
+                    // the object: the operator's line, with its own finding so
+                    // that a scan can tell these from other keys. Never a drop
+                    // leftover (step 11 deletes those): it may be another
+                    // tenant's data that only looks like a typed root. With the
+                    // read failed it is unresolved, as for any root.
+                    (Some(fourth), None) => match self.decide(None, &collection_id) {
+                        Attribution::Unattributed { .. } => Attribution::Unattributed {
+                            reason: UnattributedReason::AmbiguousTypedRoot {
+                                typed_root: collection_id,
+                                // The other reading, from the builder that
+                                // emits it.
+                                account_render: DrPathBuilder::build_from_parts_with_account(
+                                    Some(&account),
+                                    &key_tenant,
+                                    &namespace,
+                                    fourth,
+                                    StoragePoolClass::default(),
+                                )
+                                .map(|path| path.root_prefix())
+                                .unwrap_or_default(),
+                            },
                         },
+                        other => other,
                     },
                 }
             }
@@ -2415,8 +2425,9 @@ mod tests {
     /// ways: as the typed root of collection (a, n, c), or as the
     /// string-resolved account render with `n` as the tenant. The catalog
     /// decides. A live row that claims the typed root owns the key, whatever
-    /// the second segment says; with no claiming row the key is Unresolved,
-    /// naming both readings, and never a drop leftover.
+    /// the second segment says; with no claiming row and the read succeeded
+    /// the key is Unattributed, on the operator's line, naming both readings,
+    /// and never a drop leftover.
     #[test]
     fn a_typed_shaped_key_that_reads_two_ways_is_decided_by_the_catalog() {
         let identity = CollectionIdentity {
@@ -2437,8 +2448,8 @@ mod tests {
         .root_prefix();
         assert_eq!(render, format!("{root}orders/"));
         let key4 = under(STORE, &format!("{render}data/x.parquet"));
-        let ambiguous = Attribution::Unresolved {
-            reason: UnresolvedReason::AmbiguousTypedRoot {
+        let ambiguous = Attribution::Unattributed {
+            reason: UnattributedReason::AmbiguousTypedRoot {
                 typed_root: root.clone(),
                 account_render: render.clone(),
             },
@@ -2459,16 +2470,26 @@ mod tests {
             claimed("owner-acme", &root)
         );
 
-        // 2. No row claims the typed root: Unresolved, naming both readings,
-        //    with the read succeeded and with it failed. Never a drop leftover.
+        // 2. No row claims the typed root and the read succeeded: the scan has
+        //    established that no tenant owns it. The operator's line, naming
+        //    both readings, and never a drop leftover.
         let ok_empty = CatalogView::build(&bases(), &[], CatalogRead::Succeeded);
         assert_eq!(attribute(BUCKET, &key4, &ok_empty), ambiguous);
-        assert!(attribute(BUCKET, &key4, &ok_empty).is_unresolved());
+        assert!(attribute(BUCKET, &key4, &ok_empty).is_operator_line());
+        assert!(!attribute(BUCKET, &key4, &ok_empty).is_unresolved());
         assert_ne!(
             attribute(BUCKET, &key4, &ok_empty),
             unattributed(UnattributedReason::DropLeftover)
         );
-        assert_eq!(attribute(BUCKET, &key4, &failed_view()), ambiguous);
+        // With the read failed it is unresolved, as for any root.
+        assert_eq!(
+            attribute(BUCKET, &key4, &failed_view()),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "catalog: connection refused".to_string()
+                }
+            }
+        );
 
         // 3. The claiming row's owner happens to be the second segment: still
         //    the row's owner.

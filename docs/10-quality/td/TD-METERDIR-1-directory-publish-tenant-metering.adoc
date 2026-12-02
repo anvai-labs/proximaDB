@@ -1344,9 +1344,12 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      (`DrCollectionPath::root_prefix` with an account). The catalog decides. A live row
      that claims the typed root owns the key, whatever the second segment says: the row is
      the evidence, and the segment is a coincidence, since every three-character base62
-     string is an admissible tenant id. With no claiming row the key is unresolved, naming
-     both readings, and never a drop leftover, because step 11 deletes those and the key
-     may be a tenant's own data that only looks like a typed root. Below a tenant root,
+     string is an admissible tenant id. With no claiming row and the catalog read succeeded,
+     the scan has established that no tenant owns the object: the key is unattributed,
+     naming both readings, on the operator's line and counted toward its alert, and never a
+     drop leftover, because step 11 deletes those and the key may be a tenant's own data
+     that only looks like a typed root. With the read failed it is unresolved, as for any
+     root. Below a tenant root,
      `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root, the key
      reads one way. The two readings exist only when the three segments decode as ids. A
      key of that shape whose segments do not decode, such as `accounts/000007/web/000009/…`,
