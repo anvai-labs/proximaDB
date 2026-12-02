@@ -71,16 +71,27 @@
 //!   `data/default/…` names the tenant `default` and is that tenant's.
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
-//! * **A shared file names nobody.** Production builds the document service
-//!   on its shared WAL (`DocumentService::new_with_wal`,
-//!   `src/network/shared_services.rs:2511`): every tenant's documents go to
-//!   `{metadata_url}/document_wal/wal_{index:08}.log`. The observability
-//!   store does the same at `{metadata_url}/observability_wal/` and under
-//!   `{data_dir}/observability/`. A listing cannot split a file by tenant, so
-//!   those segments are Unattributed with their own reasons, on the operator's
-//!   line, until the layout changes or another source prices them. Documents
-//!   are NOT under `data/{tenant}/…`: the canonical constructors, which would
-//!   put them in the record store, have no production caller.
+//! * **A shared file names nobody.** A directory of segments that holds every
+//!   record of its kind cannot be split by key, so its objects are
+//!   Unattributed with their own reasons, on the operator's line: the document
+//!   service's shared WAL, `{metadata_url}/document_wal/wal_{index:08}.log`,
+//!   and the observability store's, at `{metadata_url}/observability_wal/` and
+//!   under `{data_dir}/observability/`. By default the document WAL holds only
+//!   the empty segment the constructor opens (`DocumentService::new_with_wal`,
+//!   `src/network/shared_services.rs:2511`). Production then wires the record
+//!   route into the service (`:2647`); the route's gate is on when unset
+//!   (`src/storage/document/service.rs:154-172`); and an insert whose
+//!   collection the route resolves takes the route and returns before the WAL
+//!   write (`:1137-1157`, then `src/api_handlers/record_ops_service.rs:1126-1149`
+//!   and `:772`, the vector collection's own insert at `:808`). Such a
+//!   document is stored in its own collection's storage, under a key the
+//!   catalog claims by collection id, and is the owner's. Documents reach the
+//!   shared WAL only when the service is built without the route, or when the
+//!   route is not taken: the gate is off for that collection, the collection
+//!   is not one the route resolves, or no tenant context loads
+//!   (`record_ops_service.rs:1186-1200`). The observability WAL has no such
+//!   route. Until the layouts change or another source prices them, a scan
+//!   reports those segments apart, and on the operator's line.
 //! * **A collection root's owner is the catalog's, not the key's.** A legacy
 //!   root names a collection id (`Collection.id`, the decimal `object_id`;
 //!   the catalog's `get_table_by_object_id` is the same lookup) and a tenant

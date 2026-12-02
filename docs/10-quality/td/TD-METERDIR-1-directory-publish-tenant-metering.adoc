@@ -1267,12 +1267,26 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`DocumentService::new_with_wal`, the deprecated constructor, which production
       builds at `src/network/shared_services.rs:2511`; the directory is composed at
       `src/storage/document/service.rs:307`, the segment name by `wal_segment_name`,
-      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). Production
-      calls no other document constructor: the canonical ones, which would put a
-      tenant's documents in the record store under `data/{tenant}/…`, have no
-      production caller. So every tenant's documents are in this one directory of
-      segment files, and no key can say whose bytes a segment holds. The same shape
-      for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). By default
+      this directory holds only the empty segment the constructor opens. Production
+      builds that constructor, then wires the record route into the service
+      (`src/network/shared_services.rs:2647`); the route's gate is on when unset
+      (`src/storage/document/service.rs:154-172`); `create_collection` provisions the
+      canonical collection through the route (`:993`); and an insert whose
+      collection the route resolves takes the route and returns before the WAL write
+      (`:1137-1157`, then `src/api_handlers/record_ops_service.rs:1126-1149` and
+      `:772`, the vector collection's own insert at `:808`). Such a document is
+      stored in its own collection's storage, first in the collection's WAL under the
+      write-buffer directory and, after a flush, under the collection's root in the
+      storage location, both keys the catalog claims by collection id, so it is the
+      owner's. Documents reach this directory only when the service is built without
+      the route or the route is not taken: the gate is off for the collection, the
+      collection is not one the route resolves, or no tenant context loads
+      (`record_ops_service.rs:1186-1200`). Read and run on 2026-12-02, on a real
+      server with the gate unset: after one document insert through gRPC,
+      `document_wal/wal_00000000.log` was 0 bytes, and the document's bytes were in
+      `wal/{collection id}/wal/…bcwal` under the write-buffer directory, keyed by
+      collection id. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
       (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
       built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
       `src/network/multi_server.rs:652`, which is a local directory. The engine reads
