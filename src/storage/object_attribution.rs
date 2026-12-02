@@ -40,10 +40,11 @@
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
-//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed) | catalog; at the top of a base with a fourth segment: a claiming row's owner, else Unresolved `AmbiguousTypedRoot` (never a drop leftover) | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner, else Unresolved `AmbiguousTypedRoot` (never a drop leftover) | `DrCollectionPath::parse_typed_root_prefix` |
 //! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
+//! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
 //! | 4 | anything else, elsewhere | Unattributed, `KeyNamesNoTenant` | — |
 //!
 //! "catalog" in the table means: a live row claims the root → Tenant,
@@ -90,7 +91,13 @@
 //! leftover (step 11 deletes those): it may be a tenant's own data that only
 //! looks like a typed root. Below a tenant root,
 //! `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root,
-//! the key reads one way and the typed rule stands.
+//! the key reads one way and the typed rule stands. And only when the three
+//! segments decode as ids does the key read two ways at all: a key of that
+//! shape whose segments do not decode (`accounts/{6}/{3}/{6}/…` with an id
+//! past its width's range) is no collection root, the tenant-root inverse
+//! refuses its shape, and it names no tenant. It is Unattributed,
+//! `TypedShapeWithoutIdentity`, on a good read, and Unresolved on a failed
+//! one at a collection store, as for any key the catalog could not rule on.
 //!
 //! # Precedence
 //!
@@ -318,6 +325,10 @@ pub enum UnattributedReason {
     QueueObject,
     /// The key names no tenant and no collection root.
     KeyNamesNoTenant,
+    /// A key shaped like a typed root at the top of its base,
+    /// `accounts/{6}/{3}/{6}/…`, whose segments do not decode as ids. It is
+    /// no collection root and names no tenant; the catalog is not consulted.
+    TypedShapeWithoutIdentity,
     /// The key carries the placeholder the record store writes where no
     /// tenant was resolved (`data/default_tenant/…`). The placeholder is not
     /// a tenant, and nothing ties the object to one.
@@ -772,6 +783,12 @@ fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attributi
     if let Some(root) = collection_root(role, rel, view) {
         return view.claim(root);
     }
+    // A key shaped like a typed root at the top of its base whose segments
+    // do not decode as ids (`collection_root` skipped it for that reason).
+    // No collection root and no tenant: rule four's question, its own finding.
+    if DrCollectionPath::parse_typed_root_prefix(rel).is_some() {
+        return rule_four_finding(role, view, UnattributedReason::TypedShapeWithoutIdentity);
+    }
     // 4. Nothing named it.
     rule_four(role, view)
 }
@@ -781,15 +798,22 @@ fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attributi
 /// be a collection the scan could not rule on — so a failed read leaves it
 /// unresolved. Elsewhere, and once the read succeeded, it names no tenant.
 fn rule_four(role: BaseRole, view: &CatalogView) -> Attribution {
+    rule_four_finding(role, view, UnattributedReason::KeyNamesNoTenant)
+}
+
+/// Rule four with the finding the caller has already made about the key.
+fn rule_four_finding(
+    role: BaseRole,
+    view: &CatalogView,
+    finding: UnattributedReason,
+) -> Attribution {
     match (role, view.catalog_read()) {
         (BaseRole::CollectionStore, CatalogRead::Failed { error }) => Attribution::Unresolved {
             reason: UnresolvedReason::CatalogReadFailed {
                 error: error.clone(),
             },
         },
-        _ => Attribution::Unattributed {
-            reason: UnattributedReason::KeyNamesNoTenant,
-        },
+        _ => Attribution::Unattributed { reason: finding },
     }
 }
 
@@ -2525,6 +2549,82 @@ mod tests {
                 &view
             ),
             named("005")
+        );
+    }
+
+    /// A key shaped like a typed root at the top of its base whose three
+    /// segments do not decode as ids is no collection root and names no
+    /// tenant: the typed rule skips it, the tenant-root inverse refuses its
+    /// shape, and the catalog is never consulted. On a good read it is the
+    /// operator's line with its own finding; on a failed read at a collection
+    /// store it waits for the catalog, as for any key there.
+    #[test]
+    fn a_typed_shaped_key_that_is_no_identity_names_no_tenant() {
+        // `web` decodes past u16; `500000` decodes past u32.
+        for shape in [
+            "accounts/000007/web/000009/orders/data/x.parquet",
+            "accounts/500000/005/000009/orders/data/x.parquet",
+            "accounts/000007/web/000009/",
+        ] {
+            assert!(
+                DrCollectionPath::parse_typed_root_prefix(shape).is_some(),
+                "{shape}"
+            );
+            assert!(
+                DrCollectionPath::parse_typed_root_prefix(shape)
+                    .and_then(|root| root.identity())
+                    .is_none(),
+                "{shape}"
+            );
+            let got = attribute(BUCKET, &under(STORE, shape), &view());
+            assert_eq!(
+                got,
+                unattributed(UnattributedReason::TypedShapeWithoutIdentity),
+                "{shape}"
+            );
+            assert!(got.is_operator_line(), "{shape}");
+            assert_eq!(got.tenant_id(), None, "{shape}");
+            let failed = attribute(BUCKET, &under(STORE, shape), &failed_view());
+            assert!(failed.is_unresolved(), "{shape}");
+            assert_eq!(
+                failed,
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::CatalogReadFailed {
+                        error: "catalog: connection refused".to_string()
+                    }
+                },
+                "{shape}"
+            );
+            // At a base of any other role the read does not matter.
+            let on_warehouse = under("s3://b/warehouse", shape);
+            for v in [&view(), &failed_view()] {
+                assert_eq!(
+                    attribute(BUCKET, &on_warehouse, v),
+                    unattributed(UnattributedReason::TypedShapeWithoutIdentity),
+                    "{shape}"
+                );
+            }
+        }
+        // Control: the same ids at other widths are a tenant root. (`acme01`,
+        // `web`, `ns0001` are themselves 6, 3 and 6 characters wide.)
+        assert!(
+            DrCollectionPath::parse_typed_root_prefix("accounts/acme01/web/ns0001/x").is_some()
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/warehouse", "accounts/acme01/web/ns0001/x"),
+                &view()
+            ),
+            unattributed(UnattributedReason::TypedShapeWithoutIdentity)
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under("s3://b/warehouse", "accounts/acme/web/ns/x"),
+                &view()
+            ),
+            named("web")
         );
     }
 

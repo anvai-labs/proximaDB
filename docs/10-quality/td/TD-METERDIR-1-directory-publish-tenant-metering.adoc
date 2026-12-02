@@ -1348,7 +1348,11 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      both readings, and never a drop leftover, because step 11 deletes those and the key
      may be a tenant's own data that only looks like a typed root. Below a tenant root,
      `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root, the key
-     reads one way. No writer produces the account render today
+     reads one way. The two readings exist only when the three segments decode as ids. A
+     key of that shape whose segments do not decode, such as `accounts/000007/web/000009/…`,
+     is no collection root and names no tenant: the catalog is not consulted, and the key
+     is unattributed with its own reason (`TypedShapeWithoutIdentity`) on a good read, and
+     unresolved on a failed one at a collection store. No writer produces the account render today
      (`build_from_parts_with_account` and `with_account` have test callers only). Decided
      2026-12-01, review of the engine, and narrowed the same day: the first form required
      the claiming row's owner to equal the second segment, which would have left every
