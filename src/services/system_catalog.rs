@@ -975,6 +975,12 @@ impl SystemCatalog {
         deltas: Vec<CatalogDelta>,
         touches_ids: bool,
     ) -> Result<CatalogPublication> {
+        // Waiting for the write lock can cross a fencing event.
+        anyhow::ensure!(
+            !self.is_read_only(),
+            "system catalog '{}' became read-only; route the write to the owning pod",
+            self.name
+        );
         self.check_namespace_tenant_placement(&deltas)?;
         let ops = deltas
             .iter()
@@ -1234,6 +1240,9 @@ impl SystemCatalog {
     /// - after compaction: WAL holds only `> watermark`; boot seeds from the
     ///   snapshot then replays exactly those. No loss.
     async fn checkpoint_locked(&self, cfg: &SnapshotConfig) -> Result<CatalogPublication> {
+        if self.is_read_only() {
+            return Ok(CatalogPublication::Refused);
+        }
         // TD-SPINE-2: the sharded publish path (default ON; kill switch
         // `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE` reverts to the legacy
         // whole-image branch below). Local/injected stores never support the
@@ -1356,19 +1365,22 @@ impl SystemCatalog {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        use crate::services::catalog_snapshot_store::ShardCommit;
         let committed = match cfg.store.commit_shards(generation, &shard_writes).await? {
-            crate::services::catalog_snapshot_store::ShardCommit::Committed(versions) => versions,
-            crate::services::catalog_snapshot_store::ShardCommit::Fenced => {
-                // A newer writer owns at least one shard log. Our shards did
-                // not become the named tips; do NOT publish a root over
-                // them. Step down exactly like a fenced whole-image
-                // checkpoint (reload the winner's image, go read-only).
+            ShardCommit::Committed(versions) => versions,
+            refusal @ (ShardCommit::Fenced | ShardCommit::Conflict) => {
+                // A newer shard can exist without a root naming it. Honor
+                // the fence before reloading, even if the old root is still
+                // current or its reload fails.
+                if refusal == ShardCommit::Fenced {
+                    self.read_only.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!(
                     catalog = %self.name,
                     generation,
                     store = %cfg.store.describe(),
-                    "sharded catalog checkpoint was fenced by a newer pod on a \
-                     shard log; stepping down to read-only and reloading its snapshot"
+                    ?refusal,
+                    "catalog shard publication refused; reloading the published snapshot"
                 );
                 self.reload_from_store_locked(cfg).await?;
                 return Ok(CatalogPublication::Refused);
@@ -5581,6 +5593,37 @@ mod tests {
             error.to_string().contains("could not confirm publication"),
             "{error:#}"
         );
+        assert!(
+            old.is_read_only(),
+            "a newer shard alone fences the old owner"
+        );
+        let wal_len = old.appender.read_all_entries().await?.len();
+        let retry = old
+            .set_table_property(&id, "stats.data_size_bytes", "400")
+            .await
+            .expect_err("the superseded catalog must reject the retry");
+        assert!(retry.to_string().contains("read-only"), "{retry:#}");
+        assert_eq!(old.appender.read_all_entries().await?.len(), wal_len);
+        // Exercise the same locked seams reached by work queued before
+        // the writer detected the fence.
+        let _guard = old.write_lock.lock().await;
+        let waiting_ddl = old
+            .commit_batch_locked(vec![CatalogDelta::DropTable { identifier: id }])
+            .await
+            .expect_err("queued DDL must stop before appending after fencing");
+        assert!(
+            waiting_ddl.to_string().contains("read-only"),
+            "{waiting_ddl:#}"
+        );
+        let cfg = old
+            .snapshot
+            .as_ref()
+            .context("expected object-store snapshot")?;
+        assert!(matches!(
+            old.checkpoint_locked(cfg).await?,
+            CatalogPublication::Refused
+        ));
+        assert_eq!(old.appender.read_all_entries().await?.len(), wal_len);
         Ok(())
     }
 
