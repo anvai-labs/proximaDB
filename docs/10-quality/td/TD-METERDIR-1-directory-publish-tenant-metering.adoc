@@ -1225,14 +1225,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       at `src/network/shared_services.rs:1696`), or `ivf.bin` below the catalog location of a
       projection (`manager.rs:764`), which lies under a record-store root. The key names no
       tenant. `{collection}` is the collection id on the SST path and the table name on the
-      catalog-location path. The engine resolves it by id when a live collection has that id,
-      else by name, and only a name that two live rows share under different owners, with no
-      live collection of that id, leaves the file unresolved. The id wins because the
-      index-persist root is keyed by collection id, and a collection name may be all digits
-      (`src/services/collection/manager.rs:3510` admits them): a collection named `77` must
-      not unresolve the file of the collection with id `77`. A name-keyed file sits under its
-      own collection's catalog location (`…/indexes/{projection}/ivf.bin`), where the record
-      store's rule has already claimed it by root.
+      catalog-location path. The engine resolves it by collection id alone.
+      The root is keyed by collection id, and a file keyed by name sits under its own
+      collection's catalog location (`…/indexes/{projection}/ivf.bin`,
+      `src/storage/trait_components/path_resolver.rs:865`), where the record store's rule
+      has already claimed it by root. `drop_collection` deletes no file
+      (`src/index/axis/management/manager.rs:2862`), so a key whose first segment is no live
+      id is a dropped collection's leftover: a confirmed drop leftover on a good read, and
+      unresolved on a failed one. A collection may be named like another's id
+      (`src/services/collection/manager.rs:3510` admits digit names), which is why the file
+      is never resolved by name. Decided 2026-12-02, review of the engine; an earlier form
+      of this row resolved it by name when no live collection had the id, which gave a
+      dropped collection's file to whoever was named like it.
   *** _MLflow artifacts._
       `mlflow_artifacts_v2/{length}/{hex tenant}/…` below `PROXIMADB_MLFLOW_ARTIFACTS_URL`
       (`artifact_tenant_prefix`, `src/services/mlflow_artifact_s3.rs:50`; the variable is read
