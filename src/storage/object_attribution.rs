@@ -34,6 +34,7 @@
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
+//! | 2 | `graphs/{tenant}/{graph}/data/…`, `graphs/{tenant}/{graph}/snapshots/…` (the graph engine's own data, below the collection store) | Tenant, `NamedInKey`; `graphs/{graph}/…` (default tenant, bare id) → Unattributed, `DefaultTenantGraph` | `proximadb_orion_engine::persistence::parse_graph_storage_key` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
 //! | 2 | `graph-cold/graph/{graph}/…` (default tenant, bare id) | Unattributed, `DefaultTenantGraph` | same |
@@ -69,6 +70,23 @@
 //!   the default tenant is not one case but two, as the TD decides: its graph
 //!   keeps a bare id and is Unattributed, `DefaultTenantGraph`, while
 //!   `data/default/…` names the tenant `default` and is that tenant's.
+//!   The same two outcomes hold for the graph engine's own storage, which is
+//!   not the cold store: production roots it at the graph's own storage
+//!   location when it carries one, else the first storage location
+//!   (`src/graph/service_engine_factory.rs:104-107`,
+//!   `src/network/shared_services.rs:2382-2387`) and builds the engine with
+//!   its WAL on (`src/graph/service_engine_factory.rs:124-137`,
+//!   `src/graph/service.rs:1089`), so a named tenant's graph writes
+//!   `graphs/{tenant}/{graph}/data/wal/…` and snapshots beside it
+//!   (`crates/modalities/proximadb-orion-engine/src/persistence.rs`). The
+//!   inverse beside those builders takes the longer id when two directory
+//!   names follow each other (`graphs/data/data/data/…`), for the engine
+//!   writes nothing but `wal/` below `data/`: the graph `data` of a tenant
+//!   named `data`, never the default tenant's. The time-series engine keeps
+//!   no key in a bucket: its WAL is a local path
+//!   (`src/services/timeseries_service.rs:133`; an object-store metadata URL
+//!   falls back to a local directory,
+//!   `src/network/shared_services.rs:2588-2604`).
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
 //! * **A shared file names nobody.** A directory of segments that holds every
@@ -141,8 +159,9 @@
 //!    is still the server's: the lease registry is control-plane metadata.
 //!    Within the row the most specific reason wins (system catalog, then
 //!    lease, then any operator subpath).
-//! 2. **What the key alone settles**, with no catalog: graph cold storage,
-//!    MLflow artifacts, the spill, the queue, and the tenant-named prefixes.
+//! 2. **What the key alone settles**, with no catalog: the graph engine's
+//!    own storage, graph cold storage, MLflow artifacts, the spill, the
+//!    queue, and the tenant-named prefixes.
 //!    A typed-shaped `accounts/{a}/{n}/{c}` key is NOT read as
 //!    `accounts/{account}/{tenant}/…`: the tenant-root inverse refuses the
 //!    typed shape, so such a key goes to the catalog in step 3.
@@ -697,7 +716,6 @@ impl CatalogView {
             CollectionRootRef::LegacyId { collection_id } => {
                 self.decide(self.legacy.get(collection_id), collection_id)
             }
-            #[cfg(feature = "axis")]
             // The index-persist root is keyed by collection id alone. A file
             // keyed by name sits under its own collection's catalog location,
             // where rule 3 has already claimed it by root; and `drop_collection`
@@ -903,6 +921,29 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
         return Some(Attribution::Unattributed {
             reason: UnattributedReason::SharedObservabilityWal,
         });
+    }
+    // The graph engine's own storage: a named tenant's graph is the
+    // tenant's; the default tenant's, with a bare id, names none. Same two
+    // outcomes as the cold payload store.
+    if let Some(graph) = proximadb_orion_engine::persistence::parse_graph_storage_key(rel) {
+        return Some(
+            match crate::graph::unscoped_graph_id(graph.scoped_graph_id) {
+                Some((Some(tenant), _)) => tenant_from_key_segment(tenant)
+                    .map(|tenant| Attribution::Tenant {
+                        tenant,
+                        evidence: TenantEvidence::NamedInKey,
+                    })
+                    .unwrap_or(Attribution::Unattributed {
+                        reason: UnattributedReason::KeyNamesNoTenant,
+                    }),
+                Some((None, _)) => Attribution::Unattributed {
+                    reason: UnattributedReason::DefaultTenantGraph,
+                },
+                None => Attribution::Unattributed {
+                    reason: UnattributedReason::KeyNamesNoTenant,
+                },
+            },
+        );
     }
     // Graph cold storage, the most specific prefix first.
     if cold_segment_store::is_segment_store_key(rel) {
@@ -1401,6 +1442,32 @@ mod tests {
                 ),
                 unattributed(UnattributedReason::DefaultTenantGraph),
             ),
+            // The graph engine's own storage, below the collection store.
+            (
+                "graph engine storage: a named tenant's WAL",
+                under(STORE, "graphs/acme/kg1/data/wal/wal_00000000.log"),
+                named("acme"),
+            ),
+            (
+                "graph engine storage: a named tenant's snapshot",
+                under(
+                    STORE,
+                    "graphs/acme/kg1/snapshots/graph_acme/kg1_snapshot_20260102_030405.bin.zst",
+                ),
+                named("acme"),
+            ),
+            (
+                "graph engine storage: the default tenant's bare id",
+                under(STORE, "graphs/kg0/data/wal/wal_00000000.log"),
+                unattributed(UnattributedReason::DefaultTenantGraph),
+            ),
+            // Two directory names in a row: the graph `data` of a tenant
+            // named `data`, not the default tenant's graph `data`.
+            (
+                "graph engine storage: two directory names name the tenant `data`",
+                under(STORE, "graphs/data/data/data/wal/wal_00000000.log"),
+                named("data"),
+            ),
             (
                 "mlflow artifacts",
                 under(
@@ -1605,7 +1672,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 38 } else { 36 },
+            if cfg!(feature = "axis") { 42 } else { 40 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -1704,6 +1771,11 @@ mod tests {
                 none.clone(),
             ),
             (
+                "graph engine storage: an unknown directory",
+                under(STORE, "graphs/acme/kg1/other/wal/wal_00000000.log"),
+                none.clone(),
+            ),
+            (
                 "mlflow: another root",
                 under("s3://b/mlflow", "mlflow_artifacts_v3/4/61636d65/x"),
                 none.clone(),
@@ -1749,7 +1821,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 24, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 25, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }
@@ -3064,6 +3136,92 @@ mod tests {
             attribute(BUCKET, &file("79"), &ownerless),
             unattributed(UnattributedReason::OwnerAbsent)
         );
+    }
+
+    /// The graph engine's own storage, reproduced with the real engine: a
+    /// named tenant's graph is the tenant's; the default tenant's, with a
+    /// bare id, names none. The keys are the files the engine wrote, read
+    /// through a `file://` base.
+    #[tokio::test]
+    async fn the_graph_engine_storage_names_its_tenant() {
+        use crate::graph::OrionGraphEngine;
+        use proximadb_graph_model::Node;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_url = format!("file://{}", tmp.path().display());
+        let node = |id: &str| Node {
+            id: id.to_string(),
+            labels: vec!["T".to_string()],
+            properties: std::collections::HashMap::new(),
+            embedding: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    walk(&entry.path(), out);
+                } else {
+                    out.push(entry.path());
+                }
+            }
+        }
+        let mut written = Vec::new();
+        for scoped in ["acme/kg1", "kg0"] {
+            let engine = OrionGraphEngine::with_persistence_for_graph(
+                scoped.to_string(),
+                base_url.clone(),
+                true,
+                crate::graph::unified_wal_factory(),
+            )
+            .await
+            .expect("engine with persistence");
+            engine.create_node(node("n1")).await.expect("node");
+            engine.flush_wal().await.expect("flush");
+            let dir = tmp.path().join("graphs").join(scoped);
+            let mut found = Vec::new();
+            walk(&dir, &mut found);
+            assert!(
+                !found.is_empty(),
+                "the engine wrote under {}",
+                dir.display()
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|p| p.to_string_lossy().contains("/data/wal/")),
+                "the engine's WAL is under data/wal"
+            );
+            written.extend(found);
+        }
+        let store = ConfiguredBase::from_url(&base_url, BaseRole::CollectionStore).unwrap();
+        assert_eq!(store.container, "file://");
+        let view = CatalogView::build(std::slice::from_ref(&store), &[], CatalogRead::Succeeded);
+        // The key as a `file://` store holds it: the path below the scheme,
+        // without its leading slash.
+        let root = tmp
+            .path()
+            .to_string_lossy()
+            .strip_prefix('/')
+            .unwrap_or("")
+            .to_string();
+        for path in written {
+            let key = path.to_string_lossy();
+            let key = key.strip_prefix('/').unwrap_or(&key);
+            let rel = key.strip_prefix(&root).unwrap_or(key);
+            assert!(rel.starts_with("/graphs/"), "{rel}");
+            let expected = if rel.starts_with("/graphs/acme/") {
+                named("acme")
+            } else {
+                unattributed(UnattributedReason::DefaultTenantGraph)
+            };
+            let found = attribute("file://", key, &view);
+            eprintln!("graph engine wrote {rel} -> {found:?}");
+            assert_eq!(found, expected, "{rel}");
+            assert!(!found.is_unresolved(), "{rel}");
+        }
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────

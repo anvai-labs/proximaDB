@@ -118,6 +118,102 @@ struct OrionSnapshotLegacy {
 // Use the unified GraphOperation from graph_memtable
 use proximadb_graph_model::GraphOperation;
 
+/// Directory, below a graph engine's storage base, that holds every graph's
+/// engine data: `graphs`. One graph's `data/` directory holds its WAL; its
+/// `snapshots/` directory its snapshots.
+pub const GRAPH_STORE_DIR: &str = "graphs";
+
+/// `{base}/graphs/{graph_id}/data`: one graph's engine directory, where its
+/// WAL (`wal/wal_{index:08}.log`) lives. `graph_id` is the scoped id: a bare
+/// graph id for the default tenant, `{tenant}/{graph_id}` for a named one.
+pub fn graph_data_dir(base_url: &str, graph_id: &str) -> String {
+    format!(
+        "{}/{}/{}/data",
+        base_url.trim_end_matches('/'),
+        GRAPH_STORE_DIR,
+        graph_id
+    )
+}
+
+/// `{base}/graphs/{graph_id}/snapshots`: where a graph's snapshots live.
+pub fn graph_snapshots_dir(base_url: &str, graph_id: &str) -> String {
+    format!(
+        "{}/{}/{}/snapshots",
+        base_url.trim_end_matches('/'),
+        GRAPH_STORE_DIR,
+        graph_id
+    )
+}
+
+/// Which of a graph's two directories a key is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphStorageDir {
+    /// `data/`: the engine's WAL.
+    Data,
+    /// `snapshots/`.
+    Snapshots,
+}
+
+/// What a key under a graph engine's storage base names: the inverse of
+/// [`graph_data_dir`] and [`graph_snapshots_dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphStorageKey<'a> {
+    /// The scoped graph id: `{tenant}/{graph_id}` for a named tenant, a bare
+    /// `{graph_id}` for the default tenant.
+    pub scoped_graph_id: &'a str,
+    pub dir: GraphStorageDir,
+    /// Everything below that directory; empty for the directory itself.
+    pub rest: &'a str,
+}
+
+/// Inverse of [`graph_data_dir`] and [`graph_snapshots_dir`] for a key taken
+/// relative to the storage base: `graphs/{scoped graph id}/data/…` or
+/// `graphs/{scoped graph id}/snapshots/…`.
+///
+/// The scoped id is one segment (the default tenant's bare graph id) or two
+/// (a named tenant's), and neither a tenant nor a graph id may contain `/`, so
+/// the id is read by position: the segment after it is `data` or `snapshots`.
+/// A key whose second and third segments both name a directory
+/// (`graphs/data/data/data/...`) reads two ways: the default tenant's graph
+/// `data` with a directory below its `data/`, or the graph `data` of a tenant
+/// named `data`. The engine writes nothing but `wal/` below `data/`, so only
+/// the second can be a key it wrote, and the id read is the longer one.
+/// `None` for anything else: off `graphs/`, an empty segment, no directory in
+/// the second or third segment. The key names a tenant for a named tenant's
+/// graph and none for the default tenant's (TD-METERDIR-1 step 12).
+pub fn parse_graph_storage_key(key: &str) -> Option<GraphStorageKey<'_>> {
+    let below = key.strip_prefix(GRAPH_STORE_DIR)?.strip_prefix('/')?;
+    if below.is_empty() || below.starts_with('/') {
+        return None;
+    }
+    let is_dir = |segment: &str| segment == "data" || segment == "snapshots";
+    let mut segments = below.split('/');
+    let first = segments.next()?;
+    let second = segments.next()?;
+    let third = segments.next();
+    let (scoped_len, dir_name) = match (is_dir(second), third) {
+        (true, Some(t)) if is_dir(t) => (first.len() + 1 + second.len(), t),
+        (true, _) => (first.len(), second),
+        (false, Some(t)) if is_dir(t) => (first.len() + 1 + second.len(), t),
+        (false, _) => return None,
+    };
+    let scoped_graph_id = &below[..scoped_len];
+    let rest = &below[scoped_len + 1 + dir_name.len()..];
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    let rest = rest.strip_prefix('/').unwrap_or("");
+    Some(GraphStorageKey {
+        scoped_graph_id,
+        dir: if dir_name == "data" {
+            GraphStorageDir::Data
+        } else {
+            GraphStorageDir::Snapshots
+        },
+        rest,
+    })
+}
+
 /// Persistence manager for ORION engine
 pub struct OrionPersistence {
     /// Graph ID for multi-graph support
@@ -252,11 +348,7 @@ impl OrionPersistence {
         })?;
 
         // Build graph-specific path: {base_url}/graphs/{graph_id}/data
-        let graph_path = format!(
-            "{}/graphs/{}/data",
-            base_url.trim_end_matches('/'),
-            graph_id
-        );
+        let graph_path = graph_data_dir(&base_url, &graph_id);
 
         // Create graph directory
         filesystem_factory
@@ -531,19 +623,8 @@ impl OrionPersistence {
         // Generate snapshot filename with graph ID
         let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let filename = format!("graph_{}_snapshot_{}.bin.zst", self.graph_id, timestamp);
-        let snapshot_url = format!(
-            "{}/graphs/{}/snapshots/{}",
-            self.base_url.trim_end_matches('/'),
-            self.graph_id,
-            filename
-        );
-
-        // Ensure snapshots directory exists
-        let snapshots_dir = format!(
-            "{}/graphs/{}/snapshots",
-            self.base_url.trim_end_matches('/'),
-            self.graph_id
-        );
+        let snapshots_dir = graph_snapshots_dir(&self.base_url, &self.graph_id);
+        let snapshot_url = format!("{}/{}", snapshots_dir, filename);
         self.filesystem_factory
             .create_dir_all(&snapshots_dir)
             .await
@@ -753,11 +834,7 @@ impl OrionPersistence {
     /// the snapshots directory is absent or empty (recovery then falls back to a
     /// full engine-WAL replay).
     pub async fn latest_snapshot_path(&self) -> Result<Option<String>> {
-        let snapshots_dir = format!(
-            "{}/graphs/{}/snapshots",
-            self.base_url.trim_end_matches('/'),
-            self.graph_id
-        );
+        let snapshots_dir = graph_snapshots_dir(&self.base_url, &self.graph_id);
         let entries = match self.filesystem_factory.list(&snapshots_dir).await {
             Ok(e) => e,
             Err(_) => return Ok(None),
@@ -1522,11 +1599,7 @@ impl OrionPersistence {
 
     /// Clean up old snapshots keeping only max_snapshots
     async fn cleanup_old_snapshots(&self) -> Result<()> {
-        let snapshots_dir = format!(
-            "{}/graphs/{}/snapshots",
-            self.base_url.trim_end_matches('/'),
-            self.graph_id
-        );
+        let snapshots_dir = graph_snapshots_dir(&self.base_url, &self.graph_id);
 
         // List all snapshot files
         let mut snapshots = Vec::new();
@@ -1672,5 +1745,101 @@ impl OrionPersistence {
 
         info!("Graph imported from {:?}", path.as_ref());
         Ok(())
+    }
+}
+
+/// Inverses of the two graph storage directories (TD-METERDIR-1 step 12).
+#[cfg(test)]
+mod graph_storage_key_tests {
+    use super::*;
+
+    #[test]
+    fn graph_storage_dirs_round_trip_through_their_inverse() {
+        for base in ["s3://b/data", "s3://b/data/", "/srv/graph"] {
+            let trimmed = base.trim_end_matches('/');
+            for scoped in ["acme/kg1", "kg0"] {
+                for (dir, kind) in [
+                    (graph_data_dir(base, scoped), GraphStorageDir::Data),
+                    (
+                        graph_snapshots_dir(base, scoped),
+                        GraphStorageDir::Snapshots,
+                    ),
+                ] {
+                    assert!(dir.starts_with(trimmed), "{dir}");
+                    let rel = &dir[trimmed.len()..];
+                    let rel = rel.strip_prefix('/').unwrap_or(rel);
+                    let parsed = parse_graph_storage_key(rel).expect(rel);
+                    assert_eq!(parsed.scoped_graph_id, scoped);
+                    assert_eq!(parsed.dir, kind);
+                    assert_eq!(parsed.rest, "");
+                    // An object below the directory keeps the root.
+                    let object = format!("{rel}/wal_00000000.log");
+                    let parsed = parse_graph_storage_key(&object).unwrap();
+                    assert_eq!(parsed.scoped_graph_id, scoped);
+                    assert_eq!(parsed.dir, kind);
+                    assert_eq!(parsed.rest, "wal_00000000.log");
+                }
+            }
+        }
+        assert_eq!(
+            graph_data_dir("s3://b/data", "acme/kg1"),
+            "s3://b/data/graphs/acme/kg1/data"
+        );
+        assert_eq!(
+            graph_snapshots_dir("s3://b/data", "kg0"),
+            "s3://b/data/graphs/kg0/snapshots"
+        );
+    }
+
+    #[test]
+    fn graph_storage_key_inverse_refuses_near_misses() {
+        for none in [
+            "",
+            "graphs",
+            "graphs/",
+            "graphs//data/wal/x",
+            "graphs/a/",
+            "graphs/a/other/x",
+            "graphs/a/b/other/x",
+            "graphs/a/b/c/data/x",
+            "graphsx/a/data/x",
+            "data/graphs/a/data/x",
+            "graphs/a/datax/x",
+        ] {
+            assert_eq!(parse_graph_storage_key(none), None, "{none:?}");
+        }
+        // `data` as a default-tenant graph id, and as a tenant's name.
+        assert_eq!(
+            parse_graph_storage_key("graphs/data/data/wal/x").map(|k| k.scoped_graph_id),
+            Some("data")
+        );
+        assert_eq!(
+            parse_graph_storage_key("graphs/data/kg1/snapshots/s.bin").map(|k| k.scoped_graph_id),
+            Some("data/kg1")
+        );
+        // The directory itself.
+        assert_eq!(
+            parse_graph_storage_key("graphs/a/data").map(|k| (k.scoped_graph_id, k.rest)),
+            Some(("a", ""))
+        );
+        // Two directory names in a row: the graph `data` of a tenant named
+        // `data`, never the default tenant's graph `data` with a directory
+        // below its WAL directory, which the engine does not write.
+        fn read(key: &str) -> Option<(&str, GraphStorageDir, &str)> {
+            parse_graph_storage_key(key).map(|k| (k.scoped_graph_id, k.dir, k.rest))
+        }
+        assert_eq!(
+            read("graphs/data/data/data/wal/x"),
+            Some(("data/data", GraphStorageDir::Data, "wal/x"))
+        );
+        assert_eq!(
+            read("graphs/data/data/snapshots/s.bin"),
+            Some(("data/data", GraphStorageDir::Snapshots, "s.bin"))
+        );
+        // The default tenant's graph `data`, with its WAL below `wal/`.
+        assert_eq!(
+            read("graphs/data/data/wal/wal_00000000.log"),
+            Some(("data", GraphStorageDir::Data, "wal/wal_00000000.log"))
+        );
     }
 }

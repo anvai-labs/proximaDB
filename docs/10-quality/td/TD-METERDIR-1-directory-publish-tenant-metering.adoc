@@ -1258,6 +1258,22 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`src/graph/cold_segment_store.rs:676,681`), packs records of several tenants into one
       segment and names none: unattributed, on the operator's line. So the bytes that the
       earlier text left without a tenant are decided here.
+  *** _Graph engine data._ `{storage_locations[0]}/graphs/{scoped id}/data/wal/wal_{index:08}.log`
+      and snapshots beside it, `…/snapshots/graph_{scoped id}_snapshot_{timestamp}.bin.zst`
+      (`graph_data_dir`, `graph_snapshots_dir`,
+      `crates/modalities/proximadb-orion-engine/src/persistence.rs`). The root is the graph's own
+      `storage_config.base_url` when it carries one, else the service's base storage URL
+      (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
+      else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
+      with its WAL on at `src/graph/service_engine_factory.rs:124-137` (recovery:
+      `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
+      a bare `{graph_id}` for the default one, so the key names the tenant in the first case
+      and none in the second: the tenant's, or unattributed with the graph reason, as for the
+      cold payload store. Reproduced with the real engine on 2026-12-02 (the engine's test
+      `the_graph_engine_storage_names_its_tenant`). Not a bucket key: the time-series engine
+      writes its WAL to a local path only (`src/services/timeseries_service.rs:133`; an
+      object-store `metadata_url` falls back to a local directory,
+      `src/network/shared_services.rs:2588-2604`).
   *** _Queue._ `{root}/{topic}/{partition}/{segment:010}.qseg`, with the `.qseg.uploaded` and
       `.qseg.uploading` sidecars (`segment_key`,
       `crates/horizontal/proximadb-queue/src/layout.rs:59`; `segment_path`,
