@@ -1400,7 +1400,9 @@ impl UnifiedStorageFormat for HelixEngine {
         // Create directory if it doesn't exist
         filesystem.create_dir_all(&data_dir).await?;
 
-        let file_path = compaction::sstable_path(Path::new(&data_dir), &filename);
+        let collection_dir = PathBuf::from(&data_dir);
+        let publication = self.compaction_guard(&collection_dir).lock_owned().await;
+        let file_path = compaction::sstable_path(&collection_dir, &filename);
 
         // Write unified SIMD-optimized Proxima blocks
         let bytes_written = proxima::write_helix_sstable(
@@ -1451,6 +1453,7 @@ impl UnifiedStorageFormat for HelixEngine {
             vec![file_path.to_string_lossy().to_string()],
         )
         .await;
+        drop(publication);
 
         // Update metrics
         {
@@ -1461,7 +1464,6 @@ impl UnifiedStorageFormat for HelixEngine {
         }
 
         // Trigger compaction if needed
-        let collection_dir = PathBuf::from(&data_dir);
         if self.should_compact(&collection_dir).await {
             let compactor = Arc::new(LeveledCompactor::new(
                 self.config.clone(),
@@ -1508,53 +1510,54 @@ impl UnifiedStorageFormat for HelixEngine {
         let collection_dir = PathBuf::from(&data_dir);
         let compactor = LeveledCompactor::new(
             self.config.clone(),
-            filesystem,
+            filesystem.clone(),
             collection_dir.clone(),
             self.filesystem_factory.clone(),
         );
-        let owns_collection_file =
-            |path| compaction::owns_sstable(&collection_dir, path, &self.filesystem_factory);
-        // Serialized with any flush-triggered compaction of this collection.
+        // The shared engine may have started on a different collection. Take
+        // one listing under the collection guard and compact those exact L0
+        // inputs without replacing the map entries concurrent flushes use.
         let guard = self.compaction_guard(&collection_dir);
         let _running = compaction::acquire_compaction(guard, true).await;
-
         let start = std::time::Instant::now();
 
-        // Determine which level to compact (default to L0)
-        let level_to_compact = 0; // Deferred: Use hints from params if available
-
-        // Track files being compacted for cache invalidation
-        let files_to_invalidate = {
-            let levels = self.levels.read().await;
-            levels
-                .get(&level_to_compact)
-                .map(|files| {
-                    files
-                        .iter()
-                        .filter(|f| owns_collection_file(&f.path))
-                        .map(|f| f.path.to_string_lossy().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-
-        // Perform compaction based on level
-        let (files_compacted, bytes_written) = if level_to_compact == 0 {
-            // L0 to L1: Initial clustering with PCA + Hilbert
-            compactor.compact_l0_to_l1(self.levels.clone()).await?
-        } else {
-            // Li to Li+1: Progressive refinement with liquid clustering
-            compactor
-                .compact_level_to_next(
-                    self.levels.clone(),
-                    level_to_compact,
-                    self.pca_model.clone(),
-                )
-                .await?
-        };
-
-        // The compactor already removes consumed paths and registers its
-        // outputs. Preserve any files flushed after its input snapshot.
+        let l0 = Self::retry_after_missing_segment(|_| async {
+            let mut seen = std::collections::HashSet::new();
+            let mut inputs = self
+                .discover_sstables_from_directory(&filesystem, &data_dir, false)
+                .await?;
+            inputs.retain(|segment| {
+                segment.level == 0
+                    && seen.insert(compaction::canonical_location(
+                        &segment.path,
+                        &self.filesystem_factory,
+                    ))
+            });
+            if inputs.len() >= self.config.level0_file_num_compaction_trigger {
+                for input in &mut inputs {
+                    let path = input.path.to_string_lossy();
+                    match Self::read_file_metadata_from_header(&filesystem, &path).await {
+                        Ok((range, vectors)) => {
+                            input.hilbert_range = range;
+                            input.num_vectors = vectors as usize;
+                        }
+                        Err(error) if Self::is_missing_segment(&error) => return Err(error),
+                        Err(error) => warn!(%path, %error, "Could not read HELIX compaction hints"),
+                    }
+                }
+            }
+            Ok(inputs)
+        })
+        .await?;
+        let files_to_invalidate: Vec<_> = l0
+            .iter()
+            .map(|input| input.path.to_string_lossy().into_owned())
+            .collect();
+        // Compaction itself is never replayed after an error because its
+        // output may already be durable.
+        let (files_compacted, bytes_written) = compactor
+            .compact_l0_snapshot(self.levels.clone(), l0)
+            .await?;
 
         // Also invalidate query optimizer cache for compacted files
         if !files_to_invalidate.is_empty() {
@@ -1689,7 +1692,7 @@ impl UnifiedStorageFormat for HelixEngine {
             }
         }
 
-        Self::retry_after_missing_segment(|refresh| async move {
+        Self::retry_after_missing_segment(|_| async move {
             // Calculate query hash for caching
             let query_hash = {
                 use std::collections::hash_map::DefaultHasher;
@@ -1768,70 +1771,16 @@ impl UnifiedStorageFormat for HelixEngine {
             };
 
             let read_pruning_metadata = !exact_mode && query_hilbert.is_some();
-            let fresh_listing = refresh || collection_data_dir.contains("://");
-            if !exact_mode
-                && !fresh_listing
-                && let Some(cached_results) = self
-                    .query_optimizer
-                    .optimize_query(query_hash, query_hilbert)
-                    .await
-                    .cached_result
-            {
-                debug!("Query cache hit, returning cached results");
-                return Ok(cached_results);
-            }
-
-            tracing::debug!(
-                "[HELIX] search_vectors_unified: collection_id={}, collection_data_dir={}",
-                collection_id,
-                collection_data_dir
-            );
-
-            // URL searches need a fresh listing because flush may use another
-            // engine instance. Use it only for this query: a listing may still
-            // contain files retired from the compaction map but not yet deleted.
-            let discovered_sstables = if fresh_listing {
-                self.discover_sstables_from_directory(&filesystem, &collection_data_dir, read_pruning_metadata)
-                    .await?
-            } else {
-                let levels_read = self.levels.read().await;
-                let mut cached_sstables: Vec<SStableMetadata> = Vec::new();
-                let mut seen_canonical = std::collections::HashSet::new();
-
-                for sstable in levels_read.values().flatten() {
-                    let path = sstable.path.to_string_lossy();
-                    let path = path.strip_prefix("file://").unwrap_or(&path);
-                    if path.starts_with(&collection_data_dir)
-                        && compaction::owns_sstable(
-                            Path::new(&collection_data_dir),
-                            &sstable.path,
-                            &self.filesystem_factory,
-                        )
-                        && seen_canonical.insert(compaction::canonical_location(
-                            &sstable.path,
-                            &self.filesystem_factory,
-                        ))
-                    {
-                        cached_sstables.push(sstable.clone());
-                    }
-                }
-
-                if !cached_sstables.is_empty() {
-                    // Cache hit - use cached metadata
-                    tracing::debug!(
-                        "[HELIX] Cache hit: {} SSTables for collection {}",
-                        cached_sstables.len(),
-                        collection_id
-                    );
-                    cached_sstables
-                } else {
-                    // Reader discovery is query-local. Compaction owns its level map,
-                    // and a listing can still contain sources that are being retired.
-                    drop(levels_read);
-                    self.discover_sstables_from_directory(&filesystem, &collection_data_dir, read_pruning_metadata)
-                        .await?
-                }
-            };
+            // The compaction map can contain a subset of a collection after
+            // restart or when another engine instance publishes a segment.
+            // Discover the serving inventory independently for every search.
+            let discovered_sstables = self
+                .discover_sstables_from_directory(
+                    &filesystem,
+                    &collection_data_dir,
+                    read_pruning_metadata,
+                )
+                .await?;
 
             // Prune and select SSTables to search
             let mut sstables_to_search = Vec::new();

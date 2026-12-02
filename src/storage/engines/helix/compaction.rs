@@ -67,6 +67,14 @@ impl LeveledCompactor {
             owned(levels_read.get(&0), &self.data_dir, &self.factory)
         };
 
+        self.compact_l0_snapshot(levels, l0_files).await
+    }
+
+    pub(super) async fn compact_l0_snapshot(
+        &self,
+        levels: Arc<RwLock<HashMap<usize, Vec<SStableMetadata>>>>,
+        l0_files: Vec<SStableMetadata>,
+    ) -> Result<(usize, u64)> {
         if l0_files.len() < self.config.level0_file_num_compaction_trigger {
             return Ok((0, 0));
         }
@@ -1698,6 +1706,104 @@ mod tests {
             error.downcast_ref::<FilesystemError>(),
             Some(FilesystemError::NotFound(path)) if path == "replacement.helix"
         ));
+    }
+
+    #[tokio::test]
+    async fn explicit_compaction_discovers_l0_after_shared_engine_restart() -> Result<()> {
+        use crate::core::search::SearchMode;
+        use crate::proto::proximadb_v1::{Collection, StorageAssignment};
+        use crate::storage::traits::{
+            CompactionParameters, StorageQueryContext, UnifiedStorageFormat,
+        };
+        use proximadb_search_types::search_params::SearchParams;
+
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("cold").join("data");
+        let sibling = root.path().join("cold-old").join("data");
+        tokio::fs::create_dir_all(&data).await?;
+        tokio::fs::create_dir_all(&sibling).await?;
+        let (_, filesystem) = compactor_in(&data).await;
+        let record = VectorRecord {
+            id: "record".into(),
+            vector: vec![1.0, 2.0],
+            ..Default::default()
+        };
+        let first = l0_file(
+            &filesystem,
+            &data,
+            "L0_first.helix",
+            std::slice::from_ref(&record),
+            false,
+        )
+        .await;
+        let second = l0_file(
+            &filesystem,
+            &data,
+            "L0_second.helix",
+            std::slice::from_ref(&record),
+            false,
+        )
+        .await;
+        let prior_l1 = l0_file(
+            &filesystem,
+            &data,
+            "L1_existing.helix",
+            &[VectorRecord {
+                id: "previous".into(),
+                ..record.clone()
+            }],
+            false,
+        )
+        .await;
+        let other = l0_file(&filesystem, &sibling, "L0_other.helix", &[record], false).await;
+
+        let engine = super::super::HelixEngine::new_with_orchestrator_and_filesystem(
+            "shared".into(),
+            HelixConfig {
+                level0_file_num_compaction_trigger: 2,
+                ..HelixConfig::default()
+            },
+            root.path().join("empty-engine-root"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let params = CompactionParameters {
+            collection_id: Some("cold".into()),
+            collection_config: Some(Collection {
+                id: "cold".into(),
+                storage_assignment: Some(StorageAssignment {
+                    base_location: root.path().display().to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let result = engine.do_compact(&params).await?;
+        assert_eq!(result.input_files, Some(2));
+        assert!(!first.path.exists());
+        assert!(!second.path.exists());
+        assert!(other.path.exists());
+        assert!(prior_l1.path.exists());
+        let ctx = StorageQueryContext::new(
+            Arc::new(SearchParams {
+                search_mode: SearchMode::Exact,
+                top_k: Some(10),
+                ..SearchParams::single_vector(vec![1.0, 2.0])
+            }),
+            Arc::new(params.collection_config.expect("test collection config")),
+        );
+        let hits = engine.search_vectors_unified(&ctx).await?;
+        assert!(hits.iter().any(|record| record.id == "previous"));
+        assert!(hits.iter().any(|record| record.id == "record"));
+        assert!(std::fs::read_dir(&data)?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("L1_"))
+        }));
+        Ok(())
     }
 
     #[tokio::test]

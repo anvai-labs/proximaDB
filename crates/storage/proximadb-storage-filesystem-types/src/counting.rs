@@ -176,7 +176,7 @@ impl CountingFileSystem {
 crate::forward_filesystem_impl! {
     impl FileSystem for CountingFileSystem => inner;
     forward [
-        filesystem_type, supports_mmap, write, supports_bounded_local_file_write,
+        filesystem_type, supports_mmap, write, publish_immutable_file, supports_bounded_local_file_write,
         write_local_file, write_if_absent, append, supports_append,
         supports_conditional_replace, delete, exists, metadata, list, create_dir,
         create_dir_all, copy, move_file, sync, sync_file, sync_data, open_file,

@@ -845,6 +845,70 @@ impl FileSystem for LocalFileSystem {
         Ok(())
     }
 
+    async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        let resolved_path = PathBuf::from(self.resolve_path(path)?);
+        let parent = resolved_path.parent().ok_or_else(|| {
+            FilesystemError::InvalidOperation(format!("Missing parent directory in {path}"))
+        })?;
+        // Keep in-flight files outside the directory scanned by segment readers.
+        let staging_dir = parent.join("___temp");
+        let staged_path =
+            staging_dir.join(format!("{}.tmp", proximadb_kernel::uuid::Uuid::new_v4()));
+        // Encrypt data if encryption is enabled
+        let data_to_write = if let Some(ref encryption) = self.encryption_layer {
+            match encryption.encrypt_file(path, data) {
+                Ok(encrypted) => encrypted,
+                Err(e) => {
+                    return Err(FilesystemError::Io(std::io::Error::other(format!(
+                        "Encryption failed for {}: {}",
+                        path, e
+                    ))));
+                }
+            }
+        } else {
+            data.to_vec()
+        };
+
+        fs::create_dir_all(staging_dir)
+            .await
+            .map_err(FilesystemError::Io)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)
+            .await
+            .map_err(FilesystemError::Io)?;
+        let publish: std::io::Result<()> = async {
+            file.write_all(&data_to_write).await?;
+            file.flush().await?;
+
+            #[cfg(unix)]
+            if let Some(permissions) = self.config.default_permissions {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(permissions))
+                    .await?;
+            }
+            if self.config.sync_enabled {
+                file.sync_all().await?;
+            }
+            drop(file);
+            fs::rename(&staged_path, &resolved_path).await
+        }
+        .await;
+        if let Err(error) = publish {
+            if let Err(cleanup_error) = fs::remove_file(&staged_path).await
+                && cleanup_error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(path = %staged_path.display(), %cleanup_error, "Failed to remove staged file");
+            }
+            return Err(FilesystemError::Io(error));
+        }
+        if self.config.sync_enabled {
+            sync_new_entries(&resolved_path, self.config.root_dir.as_deref(), false).await?;
+        }
+        Ok(())
+    }
+
     async fn write_if_absent(
         &self,
         path: &str,
@@ -2262,6 +2326,44 @@ mod tests {
                 path
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_write_publishes_and_syncs_the_final_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().canonicalize().unwrap();
+        let fs = LocalFileSystem::new(LocalConfig {
+            root_dir: Some(root.clone()),
+            sync_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fault_layer = Arc::new(
+            proximadb_storage_filesystem_types::faults::FaultInjectingFileSystem::new(Arc::new(fs)),
+        );
+        let fs = proximadb_storage_filesystem_types::counting::CountingFileSystem::new(
+            fault_layer,
+            Arc::new(Default::default()),
+        );
+        let before = synced_dirs_for_tests().lock().len();
+        fs.publish_immutable_file("run.helix", b"complete segment")
+            .await
+            .unwrap();
+        assert_eq!(fs.read("run.helix").await.unwrap(), b"complete segment");
+        // The stage directory also proves both decorators delegated the new
+        // operation instead of falling back to a direct write.
+        let staging_dir = root.join("___temp");
+        assert!(std::fs::read_dir(&staging_dir).unwrap().next().is_none());
+        std::fs::create_dir(root.join("blocked.helix")).unwrap();
+        assert!(
+            fs.publish_immutable_file("blocked.helix", b"cannot replace a directory")
+                .await
+                .is_err()
+        );
+        assert!(std::fs::read_dir(&staging_dir).unwrap().next().is_none());
+        assert!(synced_dirs_for_tests().lock()[before..].contains(&root));
     }
 
     #[tokio::test]

@@ -85,13 +85,10 @@ moves or deletes B's files, plus the GC tests from the #2521 round-3 design.
   It is still not invalidated by writes, because flushes run on a different
   instance. An empirical probe (flush a new exact match after warming the query)
   found the new record, so staleness did not reproduce end to end.
-* **Search file-list freshness.** URL-backed searches refresh their listing
-  because the flush path can use a separate engine instance. These listings
-  stay query-local so a search cannot re-register files already retired by
-  compaction. Direct path
-  ownership is checked on discovery, startup, point lookup and full reads.
-  Bare-path search still uses its existing cache eligibility. A shared
-  registry or invalidation on flush remains a follow-up for that shortcut.
+* **Search file-list freshness.** Searches discover a query-local inventory for both
+  bare paths and URLs. An engine's compaction map can hold only a subset of a shared
+  collection after restart. Local writers rename complete segments into the discoverable
+  namespace. Ownership remains checked on discovery, startup, point lookup and full reads.
 * `compaction_guards` gains one entry per collection and never shrinks (small;
   bounded by the number of collections ever seen).
 * A skipped flush trigger leaves >= 4 L0 files until that collection's next flush.

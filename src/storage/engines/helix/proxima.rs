@@ -618,8 +618,11 @@ pub async fn write_helix_sstable(
     // Write to filesystem
     let bytes_written = file_data.len() as u64;
     let data_bytes = file_data.freeze();
+    let target = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid HELIX segment path"))?;
     filesystem
-        .write(path.to_str().unwrap_or(""), &data_bytes, None)
+        .publish_immutable_file(target, &data_bytes)
         .await?;
 
     Ok(bytes_written)
