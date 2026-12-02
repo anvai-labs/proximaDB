@@ -42,7 +42,7 @@
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner; with no claiming row, Unattributed `AmbiguousTypedRoot` on a good read (never a drop leftover) and Unresolved on a failed one | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or name | `AxisManager::collection_of_index_persist_key` |
+//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or by name through one map; a key two live rows share is Unresolved, `AmbiguousCollectionKey` | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
@@ -60,7 +60,7 @@
 //! records no owner; when the signals disagree no tenant may resolve the row,
 //! so billing does not guess either.
 //!
-//! Four rules carry weight beyond the table:
+//! Rules and limits beyond the table:
 //!
 //! * **A tenant named in the key is read from the key** — through rows 2,
 //!   with two exceptions that name none. The record store writes
@@ -89,6 +89,10 @@
 //! * **A failed catalog read never produces `Unattributed`.** Without the
 //!   catalog the scan cannot tell a dropped collection from a live one; at a
 //!   collection store it cannot even say that a key is no collection root.
+//! * **A limit of the index-file rule.** Ids and names share one map, and a
+//!   collection name may be all digits, so a live collection NAMED `77` under
+//!   another owner leaves the file of the collection with id `77` Unresolved on
+//!   a good read. Reachable only with `PROXIMADB_INDEX_PERSIST_URL`.
 //!
 //! A fourth rule, for one shape that reads two ways. A key that starts with a
 //! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
@@ -142,8 +146,16 @@
 //! as the catalog rows record it, or a tenant root below one. Pass each such
 //! entry as its own base. A row's location below the configured base is
 //! honoured for claimed roots (ids are globally unique, so a claimed root
-//! resolves at any depth); only the classification of an *unclaimed* key
-//! depends on the base being the direct parent.
+//! resolves at any depth). The tenant-named rule runs before the catalog's,
+//! so at a parent of the store every key under `data/…` is read as the
+//! tenant-named layout, with the tenant `tenants`: a collection key
+//! `data/tenants/{t}/{id}/…` is attributed to a tenant called `tenants`,
+//! claimed or not. And a key that is no tenant-named shape has its
+//! classification depend on the base being the direct parent. One root needs
+//! its own base for that reason: the global manifest's default `wal_base` is
+//! `{first data dir}/wal`, a sub-directory of a storage location. Unless
+//! `{location}/wal` is registered as a base, `wal/global_manifest.log` is
+//! read at the storage base and does not come back as the operator's.
 //!
 //! # Encoded keys
 //!
@@ -399,8 +411,9 @@ pub enum UnresolvedReason {
     /// collection root whose live owner only the catalog can confirm.
     CatalogReadFailed { error: String },
     /// An index-persistence key names a collection key that more than one
-    /// live row shares (two tenants' collections with one name); the scan
-    /// cannot say which one owns the file.
+    /// live row shares: two tenants' collections with one name, or a
+    /// collection named like another's id (a name may be all digits). The
+    /// scan cannot say which one owns the file.
     AmbiguousCollectionKey { collection: String },
     /// A live row claims the root but its recorded owner signals name more
     /// than one tenant. No tenant may resolve such a row; the scan does not
@@ -2709,8 +2722,9 @@ mod tests {
                 );
             }
         }
-        // Control: the same ids at other widths are a tenant root. (`acme01`,
-        // `web`, `ns0001` are themselves 6, 3 and 6 characters wide.)
+        // `acme01`, `web`, `ns0001` are themselves 6, 3 and 6 characters wide:
+        // typed-shaped without an identity, the same finding.
+
         assert!(
             DrCollectionPath::parse_typed_root_prefix("accounts/acme01/web/ns0001/x").is_some()
         );
@@ -2722,6 +2736,7 @@ mod tests {
             ),
             unattributed(UnattributedReason::TypedShapeWithoutIdentity)
         );
+        // The control: the same ids at other widths are a tenant root.
         assert_eq!(
             attribute(
                 BUCKET,
@@ -2938,6 +2953,47 @@ mod tests {
             attribute(BUCKET, &under(STORE, "data/document_wal/x"), &view),
             named("document_wal")
         );
+    }
+
+    /// A limit, pinned. The index-persistence key `idx/{collection}/ivf.bin`
+    /// is looked up by id and by name through one map, and a collection name
+    /// may be all digits. So when a live collection is NAMED `77` under another
+    /// owner, the file of the collection with id `77` is unresolved on a good
+    /// read. Reachable only with `PROXIMADB_INDEX_PERSIST_URL`. A fix would
+    /// keep ids and names apart and let a live id win.
+    #[cfg(feature = "axis")]
+    #[test]
+    fn limit_an_index_file_is_unresolved_when_a_collection_is_named_like_its_id() {
+        use crate::index::axis::management::manager::AxisManager;
+        let file = key(AxisManager::index_persist_key("s3://b/idx", "77"));
+        let digit_name = vec![
+            row(
+                "77",
+                "orders",
+                Some("owner-acme"),
+                "s3://b/data/tenants/key-acme",
+                None,
+            ),
+            row("91", "77", Some("owner-d"), "s3://b/data", None),
+        ];
+        let view = CatalogView::build(&bases(), &digit_name, CatalogRead::Succeeded);
+        let got = attribute(BUCKET, &file, &view);
+        assert_eq!(
+            got,
+            Attribution::Unresolved {
+                reason: UnresolvedReason::AmbiguousCollectionKey {
+                    collection: "77".to_string()
+                }
+            }
+        );
+        assert!(got.is_unresolved());
+        // Control: without the digit name the id is claimed.
+        let view = CatalogView::build(
+            &bases(),
+            &[row("77", "orders", Some("owner-acme"), "s3://b/data", None)],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(attribute(BUCKET, &file, &view), claimed("owner-acme", "77"));
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────

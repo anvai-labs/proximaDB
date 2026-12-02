@@ -1142,9 +1142,9 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       and the `collection_{wal,data,index}_path_typed` helpers
       (`crates/storage/proximadb-storage-ports/src/path_resolver.rs:200`); the create records
       `{location}/tenants/{tenant}` as the row's `base_location`
-      (`src/services/collection/manager.rs:1835`). The key names a tenant, and that tenant is
+      (`src/services/collection/manager.rs:1926`). The key names a tenant, and that tenant is
       not the owner. `{collection}` is `Collection.id`, the decimal `object_id`
-      (`manager.rs:3935`), so the catalog's object-id index is the lookup; the object's owner is
+      (`manager.rs:4061`), so the catalog's object-id index is the lookup; the object's owner is
       the tenant the claiming row records. Read through `StoragePath::split_collection_root`,
       then claimed by id. Unclaimed with the catalog read succeeded: a drop leftover. Unclaimed
       with it failed: unresolved.
@@ -1154,7 +1154,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `src/storage/trait_components/path_resolver.rs:550`, reached through
       `collection_data_path_typed`). The layout follows `PROXIMADB_TYPED_PATHS` alone; the typed
       identity is always minted and its account is the tenant, or `default` when the request
-      had none (`manager.rs:3465`). The key names no tenant. The engine matches the object's
+      had none (`manager.rs:3556`). The key names no tenant. The engine matches the object's
       root against the typed roots built from the catalog rows, and registers a row's typed
       root whether or not the gate is on at the scan, because a restart can flip which layout
       is written.
@@ -1189,7 +1189,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
       leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
       wiring passes is the operator-rooted one
-      (`src/network/shared_services.rs:2931`; `PartitionLeaseStore::log_prefix`,
+      (`src/network/shared_services.rs:2950-2952`; `PartitionLeaseStore::log_prefix`,
       `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
       `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
       fallback catalog, `_syscat/…` holds the native catalog's own control files
@@ -1213,17 +1213,23 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `checkpoint.state` (`global_checkpoint_url`, `:51`; it was written by hand at two sites
       until 2026-12-01 and missing from this row). `wal_base` is `global_manifest_url` or the
       first data directory with `/wal` (`manifest/singleton.rs:40`). No tenant: the operator's.
+      The second is a sub-directory of a storage location. Unless part 2 registers
+      `{location}/wal` as a base of its own, `wal/global_manifest.log` is read at the storage
+      base and does not come back as the operator's (a note for part 2).
   *** _Writer-epoch control log._ `{control_url}/_control/{deployment_id}/writer/v{epoch}.manifest`
       (`control_log_prefix`, `src/cluster/writer_epoch.rs:56`; the slot name is the manifest
       committer's, as its tests pin, `crates/storage/proximadb-iceberg-engine/src/manifest/legacy_policy_tests.rs:85`).
       No tenant: the operator's.
   *** _Index persistence._ `{PROXIMADB_INDEX_PERSIST_URL}/{collection}/ivf.bin`
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`; the variable is read
-      at `src/network/shared_services.rs:1675`), or `ivf.bin` below the catalog location of a
+      at `src/network/shared_services.rs:1696`), or `ivf.bin` below the catalog location of a
       projection (`manager.rs:764`), which lies under a record-store root. The key names no
       tenant. `{collection}` is the collection id on the SST path and the table name on the
-      catalog-location path, so the engine claims the file by id or by name; a name that two
-      live rows share leaves it unresolved.
+      catalog-location path, so the engine claims the file by id or by name through one map;
+      a key that two live rows share leaves the file unresolved. A name may be all digits
+      (`src/services/collection/manager.rs:3510` admits them), so a live collection named
+      `77` under another owner leaves the file of the collection with id `77` unresolved on a
+      good read. A limit, reachable only with the opt-in root.
   *** _MLflow artifacts._
       `mlflow_artifacts_v2/{length}/{hex tenant}/…` below `PROXIMADB_MLFLOW_ARTIFACTS_URL`
       (`artifact_tenant_prefix`, `src/services/mlflow_artifact_s3.rs:50`; the variable is read
@@ -1238,7 +1244,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `crates/modalities/proximadb-graph/src/record.rs:55`; the key from
       `ColdGraphRecordStore::key_for`, `src/graph/cold_payload_store.rs:103`). The store is
       rooted at the first `storage_locations` entry, or `metadata_url` when there is none
-      (`src/network/shared_services.rs:2361`), so these keys arrive under a collection root's
+      (`src/network/shared_services.rs:2382`), so these keys arrive under a collection root's
       base. A named tenant's key names it: read from the key. The default tenant's names no
       tenant: unattributed, on the operator's line. The graph segment store,
       `graph-cold-seg/index.bin` and `graph-cold-seg/seg-{seq:016x}.gcseg`
@@ -1352,7 +1358,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _Still unverified._ The `object_store` version's own parsing of a listing (the next
       sub-item cites it), and the graph cold store's environment gate
       (`PROXIMADB_GRAPH_COLD_PAYLOADS`, seen in a log line at
-      `src/network/shared_services.rs:2435` and not read where it is tested).
+      `src/network/shared_services.rs:2456` and not read where it is tested).
   ** A listing does not return an object's storage class through the APIs in use.
      `object_store` 0.14.2 parses key, size, modification time and ETag from an S3 listing and
      drops the class (read by the census of 2026-11-29; not re-read in the pass below). The
