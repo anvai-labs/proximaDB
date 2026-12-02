@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use once_cell::sync::OnceCell;
-use proximadb_kernel::uuid::Uuid;
+use proximadb_kernel::uuid::{Uuid, hex_lower};
 use proximadb_storage_ports::StorageEventLogPort;
 use regex::Regex;
 use std::collections::HashMap;
@@ -639,6 +639,14 @@ impl Clone for CompactionCoordinator {
     }
 }
 
+proximadb_config::env_gate! {
+    /// Write longer segment suffixes after every reader supports both widths.
+    fn write_wide_segment_suffix() {
+        gate: "PROXIMADB_STORAGE_WRITE_WIDE_SEGMENT_SUFFIX",
+        default: false
+    }
+}
+
 /// High-performance filename codec with caching
 #[derive(Clone)]
 pub struct FilenameCodec {
@@ -656,13 +664,17 @@ impl FilenameCodec {
         }
     }
 
-    /// Generate optimized filename
-    /// Format: L{level}_{timestamp}_{uuid}.{extension}
-    /// Example: L0_20250814T143052_a7f3c2d1.sst
+    /// Generate a tiered filename with a legacy suffix unless wide writes are enabled.
     pub fn generate(&self, level: u32, extension: &str) -> String {
+        Self::generate_with_suffix(level, extension, write_wide_segment_suffix())
+    }
+
+    /// The wider suffix uses 60 random bits. UUIDv4 fixes its 13th hex digit.
+    fn generate_with_suffix(level: u32, extension: &str, wide: bool) -> String {
         let timestamp = Utc::now().format("%Y%m%dT%H%M%S");
-        let uuid = Uuid::new_v4().to_string()[..8].to_string();
-        format!("L{}_{}_{}.{}", level, timestamp, uuid, extension)
+        let suffix_bytes = if wide { 8 } else { 4 };
+        let suffix = hex_lower(&Uuid::new_v4().as_bytes()[..suffix_bytes]);
+        format!("L{level}_{timestamp}_{suffix}.{extension}")
     }
 
     /// Parse level from filename with caching
@@ -702,12 +714,15 @@ impl FilenameCodec {
     }
 
     /// Check if filename follows convention
+    ///
+    /// Accepts legacy 8-digit and opt-in 16-digit suffixes in both writer modes.
     pub fn is_tiered_filename(&self, filename: &str, extension: &str) -> bool {
         #[allow(clippy::panic)] // Compile-time invariant: regex pattern must be valid
-        let compile_full_regex = || match Regex::new(r"^L\d+_\d{8}T\d{6}_[a-f0-9]{8}\.\w+$") {
-            Ok(regex) => regex,
-            Err(err) => panic!("Invalid full filename regex: {err}"),
-        };
+        let compile_full_regex =
+            || match Regex::new(r"^L\d+_\d{8}T\d{6}_(?:[a-f0-9]{8}|[a-f0-9]{16})\.\w+$") {
+                Ok(regex) => regex,
+                Err(err) => panic!("Invalid full filename regex: {err}"),
+            };
         let pattern = self.full_pattern.get_or_init(compile_full_regex);
 
         pattern.is_match(filename) && filename.ends_with(&format!(".{}", extension))
@@ -1384,6 +1399,53 @@ mod tests {
         let invalid = "invalid_filename.sstable";
         assert_eq!(codec.parse_level(invalid), 0);
         assert!(!codec.is_tiered_filename(invalid, "sst"));
+    }
+
+    /// The generated suffix is 16 lowercase hex digits, and all but the
+    /// version nibble are random: 60 bits, as `generate` documents.
+    #[test]
+    fn test_filename_codec_opt_in_suffix_is_16_lowercase_hex() {
+        let codec = FilenameCodec::new();
+        for _ in 0..64 {
+            let name = FilenameCodec::generate_with_suffix(0, "pax", true);
+            let (_, suffix) = name["L0_".len()..]
+                .split_once('_')
+                .expect("a generated name carries a suffix");
+            let suffix = suffix
+                .strip_suffix(".pax")
+                .expect("a generated name carries its extension");
+            assert_eq!(suffix.len(), 16, "{name}");
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{name}"
+            );
+            // UUIDv4's fixed version nibble: the one digit that is not random.
+            assert_eq!(&suffix[12..13], "4", "{name}");
+            assert!(codec.is_tiered_filename(&name, "pax"), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_tiered_filename_discovers_mixed_writer_versions() {
+        let codec = FilenameCodec::new();
+        let old_reader =
+            Regex::new(r"^L\d+_\d{8}T\d{6}_[a-f0-9]{8}\.\w+$").expect("old discovery pattern");
+        for extension in ["sst", "pax", "arrow", "helix"] {
+            let legacy = FilenameCodec::generate_with_suffix(0, extension, false);
+            let wide = FilenameCodec::generate_with_suffix(0, extension, true);
+            assert!(old_reader.is_match(&legacy), "{legacy}");
+            assert!(!old_reader.is_match(&wide), "{wide}");
+            assert!(codec.is_tiered_filename(&legacy, extension), "{legacy}");
+            assert!(codec.is_tiered_filename(&wide, extension), "{wide}");
+        }
+        for width in [0, 1, 7, 9, 10, 11, 12, 13, 14, 15, 17, 32] {
+            let name = format!("L1_20250814T143052_{}.sst", "a".repeat(width));
+            assert!(!codec.is_tiered_filename(&name, "sst"), "{name}");
+        }
+        assert!(!codec.is_tiered_filename("L0_20250814T143052_02C4C503D66CF2D6.pax", "pax"));
+        assert!(!codec.is_tiered_filename("L0_recovery_legacy-abc.pax", "pax"));
     }
 
     #[test]
