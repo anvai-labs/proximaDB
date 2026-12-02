@@ -291,7 +291,12 @@
 //! # Contract
 //!
 //! Pure: no I/O, no async, no clocks, no globals, no environment. The same
-//! inputs give the same output, whatever the order of the catalog rows.
+//! inputs give the same output. The rows may come in any order as long as
+//! their ids are unique, as one minting sequence makes them, and the bases in
+//! any order as long as no two share a directory under different roles.
+//! Should two rows share an id, or two bases a directory, the first wins and
+//! the order does reach the result: a corrupt catalog or a misconfigured
+//! root, not a case the scan can settle.
 
 use std::collections::HashMap;
 
@@ -2356,8 +2361,10 @@ mod tests {
     }
 
     /// The same inputs give the same output, and the order of the catalog
-    /// rows and of the bases never reaches the result: no global state, no
-    /// clock, no iteration order is consulted.
+    /// rows and of the bases never reaches the result while ids are unique
+    /// and no two bases claim one directory: no global state, no clock, no
+    /// iteration order is consulted. The two exceptions are pinned below:
+    /// the first row wins, and the first base's role.
     #[test]
     fn attribution_is_deterministic_and_input_order_independent() {
         let first = view();
@@ -2370,6 +2377,57 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first, third);
         assert_eq!(*first.catalog_read(), CatalogRead::Succeeded);
+        // One exception the docs state: two rows with one id are a corrupt
+        // catalog, and the first row wins, so here the order does reach the
+        // result. Pinned so nobody reads order-independence into it.
+        let a = row("42", "x", Some("owner-1"), "s3://b/data", None);
+        let b = row("42", "x", Some("owner-2"), "s3://b/data", None);
+        let key = "data/42/x";
+        let a_then_b =
+            CatalogView::build(&bases(), &[a.clone(), b.clone()], CatalogRead::Succeeded);
+        let b_then_a = CatalogView::build(&bases(), &[b, a], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute(BUCKET, key, &a_then_b).tenant_id(),
+            Some("owner-1")
+        );
+        assert_eq!(
+            attribute(BUCKET, key, &b_then_a).tenant_id(),
+            Some("owner-2")
+        );
+        // The other: two bases on one directory under different roles are a
+        // misconfigured root, and the first base's role wins. The role is
+        // what rule four asks the catalog for.
+        let failed = || CatalogRead::Failed {
+            error: "catalog: connection refused".to_string(),
+        };
+        let twice = |roles: [BaseRole; 2]| {
+            CatalogView::build(
+                &[base(STORE, roles[0]), base(STORE, roles[1])],
+                &[],
+                failed(),
+            )
+        };
+        let key = "data/orders/x";
+        assert_eq!(
+            attribute(
+                BUCKET,
+                key,
+                &twice([BaseRole::CollectionStore, BaseRole::Other])
+            ),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "catalog: connection refused".to_string()
+                }
+            }
+        );
+        assert_eq!(
+            attribute(
+                BUCKET,
+                key,
+                &twice([BaseRole::Other, BaseRole::CollectionStore])
+            ),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
         assert_eq!(
             failed_view().catalog_read().clone(),
             CatalogRead::Failed {

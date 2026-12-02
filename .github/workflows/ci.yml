@@ -3026,10 +3026,11 @@ jobs:
   rust-integration-test-storage:
     name: Rust Integration Tests (storage)
     runs-on: ubuntu-24.04
-    # 60, like the other integration lanes. At 45 this job was cancelled
-    # twice on one pull request with identical timings: the storage tests
-    # passed after 31 and 32 minutes and the next step was cut off 11
-    # minutes in. A rerun cannot fix a limit that is reached every time.
+    # 60, like the other integration lanes. At 45 this job was cancelled in
+    # all three attempts of one pull request's run (46790144283), at 45.2,
+    # 45.2 and 45.3 minutes. The storage tests passed each time, after 30.9,
+    # 32.5 and 31.4 minutes, and the next step was cut off 13.6, 11.7 and
+    # 13.1 minutes in. A rerun cannot fix a limit that is reached every time.
     timeout-minutes: 60
     # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
     # nothing here downloads its artifact; the lane compiles its own tests
