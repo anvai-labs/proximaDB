@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
@@ -176,11 +177,27 @@ pub fn resolve_across_sstables(
         global.merge(scan.versions);
         hits.extend(scan.hits);
     }
-    let mut queue = BoundedPriorityQueue::new(k);
+    // Compaction publishes its replacement before retiring its inputs. Equal
+    // versions are copies of the same logical result and share one top-k slot.
+    let mut positions = HashMap::new();
+    let mut distinct: Vec<OptimizedSearchRecord> = Vec::new();
     for (hit, key) in hits {
-        if global.is_newest(&hit.id, &key) {
-            queue.try_insert(hit);
+        if !global.is_newest(&hit.id, &key) {
+            continue;
         }
+        if let Some(&position) = positions.get(&hit.id) {
+            let current: &mut OptimizedSearchRecord = &mut distinct[position];
+            if hit.score > current.score {
+                *current = hit;
+            }
+        } else {
+            positions.insert(hit.id.clone(), distinct.len());
+            distinct.push(hit);
+        }
+    }
+    let mut queue = BoundedPriorityQueue::new(k);
+    for hit in distinct {
+        queue.try_insert(hit);
     }
     queue.into_sorted_vec()
 }

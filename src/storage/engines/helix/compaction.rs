@@ -1726,6 +1726,9 @@ mod tests {
         let record = VectorRecord {
             id: "record".into(),
             vector: vec![1.0, 2.0],
+            timestamp: Some(500),
+            updated_at: Some(500),
+            version: Some(1),
             ..Default::default()
         };
         let first = l0_file(
@@ -1744,12 +1747,20 @@ mod tests {
             false,
         )
         .await;
+        let first_copy =
+            super::super::readers::read_sstable_records(filesystem.as_ref(), &first.path).await?;
+        let second_copy =
+            super::super::readers::read_sstable_records(filesystem.as_ref(), &second.path).await?;
+        assert_eq!(first_copy.len(), 1);
+        assert_eq!(second_copy.len(), 1);
+        assert_eq!(first_copy[0].version_key(), second_copy[0].version_key());
         let prior_l1 = l0_file(
             &filesystem,
             &data,
             "L1_existing.helix",
             &[VectorRecord {
                 id: "previous".into(),
+                vector: vec![-1.0, -2.0],
                 ..record.clone()
             }],
             false,
@@ -1804,6 +1815,29 @@ mod tests {
             );
         }
 
+        let ctx = StorageQueryContext::new(
+            Arc::new(SearchParams {
+                search_mode: SearchMode::Exact,
+                top_k: Some(2),
+                ..SearchParams::single_vector(vec![1.0, 2.0])
+            }),
+            Arc::new(
+                params
+                    .collection_config
+                    .clone()
+                    .expect("test collection config"),
+            ),
+        );
+        // Two published segments can carry the same nearest logical copy.
+        // Both neighbors must fit into the engine's top two before retirement.
+        let hits = engine.search_vectors_unified(&ctx).await?;
+        assert_eq!(
+            hits.iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["record", "previous"]
+        );
+
         let result = engine.do_compact(&params).await?;
         assert_eq!(result.input_files, Some(2));
         assert!(!first.path.exists());
@@ -1822,14 +1856,6 @@ mod tests {
                 "cache state for query {query}"
             );
         }
-        let ctx = StorageQueryContext::new(
-            Arc::new(SearchParams {
-                search_mode: SearchMode::Exact,
-                top_k: Some(10),
-                ..SearchParams::single_vector(vec![1.0, 2.0])
-            }),
-            Arc::new(params.collection_config.expect("test collection config")),
-        );
         let hits = engine.search_vectors_unified(&ctx).await?;
         assert!(hits.iter().any(|record| record.id == "previous"));
         assert!(hits.iter().any(|record| record.id == "record"));
