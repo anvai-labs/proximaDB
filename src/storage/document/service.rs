@@ -2447,7 +2447,6 @@ impl DocumentQueryService for DocumentService {
 // LOOKUP FETCHER FOR AGGREGATION PIPELINE
 // =============================================================================
 
-/// Implementation of LookupFetcher that queries the DocumentService
 /// Directory, below the document service's base, that holds the document WAL.
 /// Every tenant's documents go into this one directory of segments
 /// (`wal_{index:08}.log`), so no key in it says whose bytes it holds
@@ -2468,6 +2467,7 @@ pub fn is_document_wal_key(key: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Implementation of LookupFetcher that queries the DocumentService
 pub struct DocumentServiceLookupFetcher {
     pub service: Arc<DocumentService>,
 }

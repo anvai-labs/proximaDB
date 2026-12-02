@@ -33,15 +33,6 @@ use crate::storage::persistence::write_ahead_log::wal_operations::{
     ObservabilityOperation, UnifiedWALOperation, UnifiedWALReader, UnifiedWALWriter,
 };
 
-/// Observability storage service
-///
-/// Manages storage for logs, metrics, and traces across multiple namespaces.
-/// Features:
-/// - WAL-backed durability for all writes
-/// - Time-partitioned log storage
-/// - Time-series metric storage with downsampling
-/// - Trace storage with span assembly
-/// - Namespace isolation
 /// Directory, below the observability store's base, that holds the observability
 /// WAL. Every trace goes into this one directory of segments
 /// (`wal_{index:08}.log`), so no key in it says whose bytes it holds
@@ -63,6 +54,15 @@ pub fn is_observability_wal_key(key: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Observability storage service
+///
+/// Manages storage for logs, metrics, and traces across multiple namespaces.
+/// Features:
+/// - WAL-backed durability for all writes
+/// - Time-partitioned log storage
+/// - Time-series metric storage with downsampling
+/// - Trace storage with span assembly
+/// - Namespace isolation
 pub struct ObservabilityStorage {
     /// Namespace configurations
     namespaces: RwLock<HashMap<String, NamespaceStorage>>,

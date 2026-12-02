@@ -1274,7 +1274,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
       `src/network/multi_server.rs:652`, which is a local directory. The engine reads
       both layouts at any base through the builders' inverses (`is_document_wal_key`,
-      `service.rs:2466`; `is_observability_wal_key`, `storage/mod.rs:61`) and returns
+      `service.rs:2465`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
       unattributed with a reason of its own for each, so that a scan can report those
       bytes apart from keys that merely name no tenant. Other callers of the same
       segment writer, the ORION graph engine's WAL and the time-series engine's
