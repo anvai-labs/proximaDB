@@ -1171,7 +1171,11 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `DEFAULT_TENANT_PLACEHOLDER`, `src/services/dml/mod.rs:161`, also used by materialize).
       It is a placeholder, not a tenant, and nothing ties the object to one, so those bytes
       are unattributed, with their own reason (`is_no_tenant_placeholder`, `:719`). The earlier
-      text named that prefix; the row had dropped the consequence.
+      text named that prefix; the row had dropped the consequence. A limit of that
+      rule: the ingress admits a tenant literally named `default_tenant`, whose keys
+      cannot be told from the stand-in's, so `data/default_tenant/…` is unattributed
+      whatever the catalog says and such a tenant's record-store bytes are billed to
+      nobody.
   *** _Tenant system prefixes._ `data/{tenant}/…` and `accounts/{account}/{tenant}/…`
       (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:721`). Under them the metering
       snapshot `data/{tenant}/_metering/storage/snapshot-{secs}.json`
@@ -1294,8 +1298,22 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `ProximaObjectStore`), the Iceberg engine's manifest and metadata
       committers for warehouse tables
       (`crates/storage/proximadb-iceberg-engine`, through
-      `IcebergObjectStoreBridge::from_url`), and the MLflow artifact backend,
-      whose keys are hex and never carry a `%`. The test
+      `IcebergObjectStoreBridge::from_url`), the record store's object-store
+      writers (`ObjectStoreIcebergRecordStore::write_mutations`,
+      `src/services/record_store.rs:8114`, `data/{tenant}/{namespace}/{table}/data/…`,
+      through that same bridge), and the MLflow artifact backend, whose keys
+      are hex and never carry a `%`.
+      +
+      A twice-encoded key cannot be told from a singly encoded one. The listing
+      returns the stored string only, and `%25C3%25A9` is also what a tenant
+      literally named `%C3%A9` produces through the leaf S3 and Azure backends.
+      Only a table of which stack writes which prefix could assume one reading,
+      and the prefix alone does not give it: the tenant-system data under
+      `data/{tenant}/` is written by the leaf backends and shares that prefix
+      with the record store's `data/{tenant}/{namespace}/{table}/…` on the
+      second stack.
+      +
+      The test
       `known_wrong_second_stack_double_encoding_pin` holds today's result,
       ignored, and is the regression test once the wrapper is fixed. Residual
       of the decode itself: an id written raw that is itself a valid escape
@@ -1355,8 +1373,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      key of that shape whose segments do not decode, such as `accounts/000007/web/000009/…`,
      is no collection root and names no tenant: the catalog is not consulted, and the key
      is unattributed with its own reason (`TypedShapeWithoutIdentity`) on a good read, and
-     unresolved on a failed one at a collection store. No writer produces the account render today
-     (`build_from_parts_with_account` and `with_account` have test callers only). Decided
+     unresolved on a failed one at a collection store. The account render is written in
+     production in one form: `create_namespace_for_tenant` records the tenant as the
+     namespace's account (`create_namespace_inner`,
+     `crates/control/proximadb-catalog/src/native.rs:1748`), so with
+     `PROXIMADB_INDEX_CATALOG_PATHS` present (opt-in, off by default; read at
+     `src/network/shared_services.rs:1713`) index files land under
+     `accounts/{tenant}/{tenant}/{namespace_id}/{collection}/indexes/{projection}/`
+     (`ann_index_locations`, `src/storage/trait_components/path_resolver.rs:865`). That form
+     cannot take the typed shape: its first two segments are the same string, which would
+     have to be six and three characters wide at once. An account render with a different
+     account and 6/3/6 ids has no writer today (`build_from_parts_with_account` and
+     `with_account` have test callers only). Decided
      2026-12-01, review of the engine, and narrowed the same day: the first form required
      the claiming row's owner to equal the second segment, which would have left every
      live typed collection unattributable.

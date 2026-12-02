@@ -180,8 +180,14 @@
 //!   `ProximaObjectStore`, `data/{tenant}/_syscat/shard/…`);
 //! * the Iceberg engine's manifest and metadata committers for warehouse
 //!   tables (`crates/storage/proximadb-iceberg-engine`, reached through
-//!   `IcebergObjectStoreBridge::from_url`; `data/{tenant}/{namespace}/{table}/…`
-//!   from materialize, DDL and the table write executor);
+//!   `IcebergObjectStoreBridge::from_url`;
+//!   `data/{tenant}/{namespace}/{table}/_manifests/…` and `…/metadata/…`);
+//! * the record store's object-store writers
+//!   (`ObjectStoreIcebergRecordStore::write_mutations` and
+//!   `ObjectStoreVectorRecordStore::write_mutations` in
+//!   `src/services/record_store.rs`, which build
+//!   `data/{tenant}/{namespace}/{table}/data/{stem}.parquet` and
+//!   `…/segments/{stem}.pax` and write through that same bridge);
 //! * the MLflow artifact backend (`src/services/mlflow_artifact_s3.rs`), whose
 //!   keys are hex and so never carry a `%`.
 //!
@@ -196,6 +202,20 @@
 //! decoded, as `é`. Closing that needs tenant ids restricted at ingress to
 //! the characters the encoder leaves alone; this module does not change the
 //! validator.
+//!
+//! A twice-encoded key cannot be told from a singly encoded one. The listing
+//! returns the stored string only, and `%25C3%25A9` is also what a tenant
+//! literally named `%C3%A9` produces through the leaf S3 and Azure backends.
+//! Only a table of which stack writes which prefix could assume one reading,
+//! and the prefix alone does not give that table: the tenant-system data
+//! under `data/{tenant}/` is written by the leaf backends and shares that
+//! prefix with the record store's `data/{tenant}/{namespace}/{table}/…` on
+//! the second stack.
+//!
+//! A limit of the stand-in rule: the ingress admits a tenant literally named
+//! `default_tenant`, and `data/default_tenant/…` is Unattributed,
+//! `NoTenantResolved`, whatever the catalog says. Such a tenant's record-store
+//! bytes are billed to nobody.
 //!
 //! # Contract
 //!
