@@ -42,7 +42,7 @@
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner; with no claiming row, Unattributed `AmbiguousTypedRoot` on a good read (never a drop leftover) and Unresolved on a failed one | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by id or by name through one map; a key two live rows share is Unresolved, `AmbiguousCollectionKey` | `AxisManager::collection_of_index_persist_key` |
+//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog: by id when a live collection has that id, else by name; a name two live rows share under different owners is Unresolved, `AmbiguousCollectionKey` | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
@@ -89,10 +89,14 @@
 //! * **A failed catalog read never produces `Unattributed`.** Without the
 //!   catalog the scan cannot tell a dropped collection from a live one; at a
 //!   collection store it cannot even say that a key is no collection root.
-//! * **A limit of the index-file rule.** Ids and names share one map, and a
-//!   collection name may be all digits, so a live collection NAMED `77` under
-//!   another owner leaves the file of the collection with id `77` Unresolved on
-//!   a good read. Reachable only with `PROXIMADB_INDEX_PERSIST_URL`.
+//! * **An index file is resolved by id before name.** The index-persist root
+//!   (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by collection id, so a live
+//!   collection with that id owns the file, whatever else is named like it; a
+//!   collection name may be all digits, and a name must not unresolve another
+//!   collection's file. A name-keyed file sits under its own collection's
+//!   catalog location (`…/indexes/{projection}/ivf.bin`), where rule 3 has
+//!   already claimed it by root. Only a name that two live rows share under
+//!   different owners, with no live collection of that id, is Unresolved.
 //!
 //! A fourth rule, for one shape that reads two ways. A key that starts with a
 //! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
@@ -410,9 +414,8 @@ pub enum UnresolvedReason {
     /// The catalog read the view was built from failed, and the key may be a
     /// collection root whose live owner only the catalog can confirm.
     CatalogReadFailed { error: String },
-    /// An index-persistence key names a collection key that more than one
-    /// live row shares: two tenants' collections with one name, or a
-    /// collection named like another's id (a name may be all digits). The
+    /// An index-persistence key names a collection name that two live rows
+    /// share under different owners, and no live collection has that id. The
     /// scan cannot say which one owns the file.
     AmbiguousCollectionKey { collection: String },
     /// A live row claims the root but its recorded owner signals name more
@@ -526,8 +529,10 @@ impl ConfiguredBase {
 ///
 /// Holds, per configured base, its container, prefix and role, and the
 /// collection roots the catalog rows claim: legacy roots by collection id,
-/// typed roots by the prefix the builder emits, and index-persistence keys
-/// by collection id **and** by name. Also whether the catalog read succeeded.
+/// typed roots by the prefix the builder emits, and, for index-persistence
+/// keys, collection names (ids are already keys of the legacy map, and an
+/// index key is resolved by id before name). Also whether the catalog read
+/// succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogView {
     catalog_read: CatalogRead,
@@ -538,9 +543,11 @@ pub struct CatalogView {
     legacy: HashMap<String, CollectionOwner>,
     /// Typed root, as `DrCollectionPath::typed_root_prefix` emits it → owner.
     typed: HashMap<String, CollectionOwner>,
-    /// Collection id or name, for index-persistence keys → owner, or
-    /// ambiguous when two live rows share the key under different owners.
-    index_keys: HashMap<String, IndexKeyOwner>,
+    /// Collection name, for index-persistence keys → owner, or ambiguous
+    /// when two live rows share the name under different owners. Ids are not
+    /// in this map: they are in `legacy`, and an index-persistence key is
+    /// resolved by id before it is resolved by name.
+    index_names: HashMap<String, IndexKeyOwner>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,12 +570,12 @@ impl CatalogView {
     /// A row contributes its legacy root under its `id`, its typed root when
     /// its storage assignment carries the typed triple (registered whether or
     /// not `PROXIMADB_TYPED_PATHS` is on: a restart can flip which layout is
-    /// written, so both can hold objects), and its index-persistence keys
-    /// under its id and its name. Its owner is whatever
-    /// [`proximadb_tenant::collection_owner`] reads off it. Two bases with the
-    /// same container and prefix keep the first. Two rows that share a key
-    /// keep the first as well, except that a shared index key whose rows
-    /// record different owners becomes ambiguous.
+    /// written, so both can hold objects), and, for index-persistence keys,
+    /// its name (its id is already a key of the legacy map). Its owner is
+    /// whatever [`proximadb_tenant::collection_owner`] reads off it. Two
+    /// bases with the same container and prefix keep the first. Two rows that
+    /// share a key keep the first as well, except that a name two rows share
+    /// while recording different owners becomes ambiguous.
     pub fn build(
         bases: &[ConfiguredBase],
         rows: &[Collection],
@@ -579,7 +586,7 @@ impl CatalogView {
             bases: Vec::with_capacity(bases.len()),
             legacy: HashMap::new(),
             typed: HashMap::new(),
-            index_keys: HashMap::new(),
+            index_names: HashMap::new(),
         };
         for base in bases {
             let normalized =
@@ -619,16 +626,13 @@ impl CatalogView {
             {
                 view.typed.entry(root).or_insert_with(|| owner.clone());
             }
-            let name = row
+            if let Some(name) = row
                 .config
                 .as_ref()
                 .map(|config| config.name.trim())
-                .filter(|name| !name.is_empty());
-            for key in std::iter::once(row.id.as_str()).chain(name) {
-                if key.is_empty() {
-                    continue;
-                }
-                match view.index_keys.entry(key.to_string()) {
+                .filter(|name| !name.is_empty())
+            {
+                match view.index_names.entry(name.to_string()) {
                     Entry::Vacant(slot) => {
                         slot.insert(IndexKeyOwner::One(owner.clone()));
                     }
@@ -720,14 +724,22 @@ impl CatalogView {
                 self.decide(self.legacy.get(collection_id), collection_id)
             }
             #[cfg(feature = "axis")]
-            CollectionRootRef::IndexFile { collection } => match self.index_keys.get(collection) {
-                Some(IndexKeyOwner::One(owner)) => self.decide(Some(owner), collection),
-                Some(IndexKeyOwner::Ambiguous) => Attribution::Unresolved {
-                    reason: UnresolvedReason::AmbiguousCollectionKey {
-                        collection: collection.to_string(),
+            CollectionRootRef::IndexFile { collection } => match self.legacy.get(collection) {
+                // The index-persist root is keyed by collection id, so a live
+                // collection with that id owns the file, whatever else is
+                // named like it. A file keyed by name sits under its own
+                // collection's catalog location, where rule 3 has already
+                // claimed it by root.
+                Some(owner) => self.decide(Some(owner), collection),
+                None => match self.index_names.get(collection) {
+                    Some(IndexKeyOwner::One(owner)) => self.decide(Some(owner), collection),
+                    Some(IndexKeyOwner::Ambiguous) => Attribution::Unresolved {
+                        reason: UnresolvedReason::AmbiguousCollectionKey {
+                            collection: collection.to_string(),
+                        },
                     },
+                    None => self.decide(None, collection),
                 },
-                None => self.decide(None, collection),
             },
         }
     }
@@ -2955,18 +2967,25 @@ mod tests {
         );
     }
 
-    /// A limit, pinned. The index-persistence key `idx/{collection}/ivf.bin`
-    /// is looked up by id and by name through one map, and a collection name
-    /// may be all digits. So when a live collection is NAMED `77` under another
-    /// owner, the file of the collection with id `77` is unresolved on a good
-    /// read. Reachable only with `PROXIMADB_INDEX_PERSIST_URL`. A fix would
-    /// keep ids and names apart and let a live id win.
+    /// An index file is resolved by id before name. The index-persist root
+    /// is keyed by collection id, and a collection name may be all digits,
+    /// so a collection NAMED `77` must not unresolve the file of the
+    /// collection with id `77`. Only a name that two live rows share under
+    /// different owners, with no live collection of that id, is unresolved.
     #[cfg(feature = "axis")]
     #[test]
-    fn limit_an_index_file_is_unresolved_when_a_collection_is_named_like_its_id() {
+    fn an_index_file_is_resolved_by_id_before_name() {
         use crate::index::axis::management::manager::AxisManager;
         let file = key(AxisManager::index_persist_key("s3://b/idx", "77"));
-        let digit_name = vec![
+        let unresolved = Attribution::Unresolved {
+            reason: UnresolvedReason::AmbiguousCollectionKey {
+                collection: "77".to_string(),
+            },
+        };
+
+        // 1. A live collection has the id; another is named like it, under
+        //    another owner. The id wins.
+        let rows = vec![
             row(
                 "77",
                 "orders",
@@ -2976,24 +2995,72 @@ mod tests {
             ),
             row("91", "77", Some("owner-d"), "s3://b/data", None),
         ];
-        let view = CatalogView::build(&bases(), &digit_name, CatalogRead::Succeeded);
-        let got = attribute(BUCKET, &file, &view);
-        assert_eq!(
-            got,
-            Attribution::Unresolved {
-                reason: UnresolvedReason::AmbiguousCollectionKey {
-                    collection: "77".to_string()
-                }
-            }
-        );
-        assert!(got.is_unresolved());
-        // Control: without the digit name the id is claimed.
+        let view = CatalogView::build(&bases(), &rows, CatalogRead::Succeeded);
+        assert_eq!(attribute(BUCKET, &file, &view), claimed("owner-acme", "77"));
+
+        // 2. No live collection has the id: the one collection named `77`
+        //    owns the file.
         let view = CatalogView::build(
             &bases(),
-            &[row("77", "orders", Some("owner-acme"), "s3://b/data", None)],
+            &[row("91", "77", Some("owner-d"), "s3://b/data", None)],
             CatalogRead::Succeeded,
         );
+        assert_eq!(attribute(BUCKET, &file, &view), claimed("owner-d", "77"));
+
+        // 3. Two live collections share the name under different owners, and
+        //    neither has the id: unresolved.
+        let view = CatalogView::build(
+            &bases(),
+            &[
+                row("91", "77", Some("owner-d"), "s3://b/data", None),
+                row("92", "77", Some("owner-e"), "s3://b/data", None),
+            ],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(attribute(BUCKET, &file, &view), unresolved);
+        assert!(attribute(BUCKET, &file, &view).is_unresolved());
+
+        // The same name under one owner is that owner's.
+        let view = CatalogView::build(
+            &bases(),
+            &[
+                row("91", "77", Some("owner-d"), "s3://b/data", None),
+                row("92", "77", Some("owner-d"), "s3://b/data", None),
+            ],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(attribute(BUCKET, &file, &view), claimed("owner-d", "77"));
+
+        // The id also wins over a shared name, and over a failed read.
+        let mut rows = vec![
+            row(
+                "77",
+                "orders",
+                Some("owner-acme"),
+                "s3://b/data/tenants/key-acme",
+                None,
+            ),
+            row("91", "77", Some("owner-d"), "s3://b/data", None),
+            row("92", "77", Some("owner-e"), "s3://b/data", None),
+        ];
+        let view = CatalogView::build(&bases(), &rows, CatalogRead::Succeeded);
         assert_eq!(attribute(BUCKET, &file, &view), claimed("owner-acme", "77"));
+        rows.remove(0);
+        let view = CatalogView::build(
+            &bases(),
+            &rows,
+            CatalogRead::Failed {
+                error: "catalog: connection refused".to_string(),
+            },
+        );
+        assert!(attribute(BUCKET, &file, &view).is_unresolved());
+
+        // Nothing named or ided `77`: unclaimed, as before.
+        let empty = CatalogView::build(&bases(), &[], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute(BUCKET, &file, &empty),
+            unattributed(UnattributedReason::DropLeftover)
+        );
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────
