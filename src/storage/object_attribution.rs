@@ -489,27 +489,27 @@ pub struct ConfiguredBase {
     pub role: BaseRole,
 }
 
+/// The container as the view stores it and as [`attribute`] compares it: one
+/// trailing `/` off, except for a bare `scheme://`, which names no authority
+/// (`file://` is the filesystem root). The one place the two spellings of a
+/// container are brought together.
+pub fn normalize_container(container: &str) -> &str {
+    match container.strip_suffix('/') {
+        Some(authority) if !authority.ends_with(":/") => authority,
+        _ => container,
+    }
+}
+
 impl ConfiguredBase {
-    /// Normalize the two strings: one trailing `/` off the container, all
-    /// surrounding slashes off the prefix. A bare `scheme://` is left alone.
+    /// Normalize the two strings: the container through
+    /// [`normalize_container`], all surrounding slashes off the prefix.
     pub fn new(
         container: impl Into<String>,
         key_prefix: impl Into<String>,
         role: BaseRole,
     ) -> Self {
-        let container = container.into();
+        let container = normalize_container(&container.into()).to_string();
         let key_prefix = key_prefix.into().trim_matches('/').to_string();
-        // `scheme://` names no authority: stripped once it is `scheme:/`,
-        // which still carries that slash, and is left as it is.
-        if let Some(authority) = container.strip_suffix('/')
-            && !authority.ends_with(":/")
-        {
-            return Self {
-                container: authority.to_string(),
-                key_prefix,
-                role,
-            };
-        }
         Self {
             container,
             key_prefix,
@@ -669,7 +669,7 @@ impl CatalogView {
     /// and the key relative to it. `None` when no base of that container
     /// covers the key.
     fn base_for<'a>(&'a self, container: &str, key: &'a str) -> Option<(&'a BaseIndex, &'a str)> {
-        let container = container.strip_suffix('/').unwrap_or(container);
+        let container = normalize_container(container);
         self.bases
             .iter()
             .filter(|base| base.container == container)
@@ -2767,6 +2767,64 @@ mod tests {
                 &view()
             ),
             named("web")
+        );
+    }
+
+    /// A `file://` root matches in `attribute`, with and without its trailing
+    /// slash. `from_url` gives its container as `file://`; the comparison used
+    /// to strip that to `file:/`, so nothing under such a root was ever read.
+    #[test]
+    fn a_file_root_matches_with_and_without_its_trailing_slash() {
+        let mut roots = bases();
+        roots.push(base("file:///x/data", BaseRole::Other));
+        roots.push(base("file:///x/documents", BaseRole::Other));
+        roots.push(base("file:///x/store/", BaseRole::CollectionStore));
+        let view = CatalogView::build(&roots, &rows(), CatalogRead::Succeeded);
+        let shared = unattributed(UnattributedReason::SharedDocumentWal);
+        for container in ["file://", "file:///"] {
+            for key in [
+                "x/data/document_wal/wal_00000000.log",
+                "x/documents/document_wal/wal_00000000.log",
+            ] {
+                assert_eq!(
+                    attribute(container, key, &view),
+                    shared,
+                    "{container} {key}"
+                );
+            }
+            // A collection store on a file root is read like any other.
+            assert_eq!(
+                attribute(container, "x/store/tenants/key-acme/77/x.pax", &view),
+                claimed("owner-acme", "77"),
+                "{container}"
+            );
+            assert_eq!(
+                attribute(container, "x/store/data/acme/x", &view),
+                named("acme"),
+                "{container}"
+            );
+        }
+        // The spelling the comparison must never produce again.
+        assert_eq!(
+            attribute("file:/", "x/data/document_wal/wal_00000000.log", &view),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::NotUnderConfiguredRoot
+            }
+        );
+        // A container with an authority, with and without the slash.
+        let mut host = bases();
+        host.push(base("file://srv/x/data", BaseRole::Other));
+        let view = CatalogView::build(&host, &rows(), CatalogRead::Succeeded);
+        for container in ["file://srv", "file://srv/"] {
+            assert_eq!(
+                attribute(container, "x/data/document_wal/wal_00000000.log", &view),
+                shared,
+                "{container}"
+            );
+        }
+        assert_eq!(
+            ConfiguredBase::from_url("file:///x/data", BaseRole::Other),
+            Some(ConfiguredBase::new("file://", "x/data", BaseRole::Other))
         );
     }
 
