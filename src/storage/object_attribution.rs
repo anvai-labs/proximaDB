@@ -30,10 +30,12 @@
 //! | 1 | `_operator/leases/…`, `_catalog/leases/…` | Operator, `PartitionLease` | `PartitionLeaseStore::operator_rooted_prefix`, `DrPathBuilder::parse_partition_lease_prefix` |
 //! | 1 | `_operator/…` | Operator, `OperatorPrefix` | `DrPathBuilder::parse_operator_subprefix` |
 //! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
+//! | 1 | `auditlog/…` (the audit log) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
+//! | 2 | `tenants/{tenant}/queue/queue/{collection}/…` (the AXIS event log, with the `axis` feature) | Tenant, `NamedInKey`; `queue/queue/{collection}/…` (a base that names no tenant) → rule 3, by collection id | `eventlog::event_log::parse_event_log_key` |
 //! | 2 | `graphs/{tenant}/{graph}/data/…`, `graphs/{tenant}/{graph}/snapshots/…` (the graph engine's own data, below the collection store) | Tenant, `NamedInKey`; `graphs/{graph}/…` (default tenant, bare id) → Unattributed, `DefaultTenantGraph` | `proximadb_orion_engine::persistence::parse_graph_storage_key` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
@@ -89,6 +91,15 @@
 //!   `src/network/shared_services.rs:2588-2604`).
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
+//! * **The audit log is the server's own.** Production roots it at
+//!   `{metadata_url}/auditlog` (`src/network/shared_services.rs:2556`) and it
+//!   records who did what; it names no tenant, so it is the operator's. The
+//!   AXIS event log is the collection's: the manager roots it at the
+//!   collection's storage assignment, else at the first storage location
+//!   (`get_queue_url`, `src/index/axis/eventlog/event_log_manager.rs:268`;
+//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1785-1789`),
+//!   so its key names the tenant when the base does, and otherwise resolves
+//!   by collection id like any collection root.
 //! * **A shared file names nobody.** A directory of segments that holds every
 //!   record of its kind cannot be split by key, so its objects are
 //!   Unattributed with their own reasons, on the operator's line: the document
@@ -157,11 +168,13 @@
 //! 1. **The server's own prefixes** win over any tenant the key names. A
 //!    lease log `_operator/leases/{tenant}/{collection}/…` names a tenant and
 //!    is still the server's: the lease registry is control-plane metadata.
+//!    The audit log is the server's own record and is the server's as well.
 //!    Within the row the most specific reason wins (system catalog, then
 //!    lease, then any operator subpath).
-//! 2. **What the key alone settles**, with no catalog: the graph engine's
-//!    own storage, graph cold storage, MLflow artifacts, the spill, the
-//!    queue, and the tenant-named prefixes.
+//! 2. **What the key alone settles**, with no catalog: the graph engine's own
+//!    storage, graph cold storage, MLflow artifacts, the spill, the queue,
+//!    the AXIS event log of a named tenant's collection, and the tenant-named
+//!    prefixes.
 //!    A typed-shaped `accounts/{a}/{n}/{c}` key is NOT read as
 //!    `accounts/{account}/{tenant}/…`: the tenant-root inverse refuses the
 //!    typed shape, so such a key goes to the catalog in step 3.
@@ -385,6 +398,9 @@ pub enum OperatorReason {
     GlobalManifest,
     /// The two root marker files of an object-store relational spill.
     SpillMarker,
+    /// `auditlog/…` below the metadata base: the server's own record of who
+    /// did what.
+    AuditLog,
 }
 
 /// Why the scan established that no tenant owns an object.
@@ -895,6 +911,10 @@ fn operator_reason(rel: &str) -> Option<OperatorReason> {
     }
     // The fallback (native) catalog's own files: `_syscat/…` and the
     // name-keyed `metadata/…`.
+    // The audit log: the server's own record.
+    if crate::storage::engines::eventlog::is_audit_log_key(rel) {
+        return Some(OperatorReason::AuditLog);
+    }
     if proximadb_catalog::native::is_native_catalog_key(rel) {
         return Some(OperatorReason::FallbackCatalog);
     }
@@ -921,6 +941,24 @@ fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
         return Some(Attribution::Unattributed {
             reason: UnattributedReason::SharedObservabilityWal,
         });
+    }
+    // The AXIS event log of a named tenant's collection: the key names the
+    // tenant. A collection whose base names no tenant is resolved through the
+    // catalog by collection id, like any collection root (rule 3).
+    #[cfg(feature = "axis")]
+    if let Some(log) = crate::index::axis::eventlog::event_log::parse_event_log_key(rel)
+        && let Some(tenant) = log.tenant_id
+    {
+        return Some(
+            tenant_from_key_segment(tenant)
+                .map(|tenant| Attribution::Tenant {
+                    tenant,
+                    evidence: TenantEvidence::NamedInKey,
+                })
+                .unwrap_or(Attribution::Unattributed {
+                    reason: UnattributedReason::KeyNamesNoTenant,
+                }),
+        );
     }
     // The graph engine's own storage: a named tenant's graph is the
     // tenant's; the default tenant's, with a bare id, names none. Same two
@@ -1055,6 +1093,19 @@ fn collection_root<'a>(
     if let Some(collection) = AxisManager::collection_of_index_persist_key(rel) {
         return Some(CollectionRootRef::IndexFile { collection });
     }
+    // The event log of a collection whose base names no tenant: resolved by
+    // collection id at a collection store, like a legacy root.
+    #[cfg(feature = "axis")]
+    if role == BaseRole::CollectionStore
+        && let Some(log) = crate::index::axis::eventlog::event_log::parse_event_log_key(rel)
+        && log.tenant_id.is_none()
+        && (view.legacy.contains_key(log.collection_id)
+            || looks_like_collection_id(log.collection_id))
+    {
+        return Some(CollectionRootRef::LegacyId {
+            collection_id: log.collection_id,
+        });
+    }
     // Legacy roots are direct children of a collection store. The first
     // segment below a tenant root is a collection id when the catalog knows
     // it (any id shape a live row carries) or when it has the id shape every
@@ -1125,6 +1176,8 @@ mod tests {
     use proximadb_graph::record::{GraphEdgeKey, GraphNodeKey};
     use proximadb_proto::proximadb_v1::{CollectionConfig, StorageAssignment};
 
+    #[cfg(feature = "axis")]
+    use crate::index::axis::eventlog::event_log::{event_log_queue_url, event_log_state_path};
     use crate::observability::storage::{
         OBSERVABILITY_WAL_DIR, is_observability_wal_key, observability_wal_dir,
     };
@@ -1417,6 +1470,11 @@ mod tests {
                 unattributed(UnattributedReason::SharedObservabilityWal),
             ),
             (
+                "audit log: a sequence-keyed event",
+                under(META, "auditlog/partition_00000/event_0000000001.bin"),
+                operator(OperatorReason::AuditLog),
+            ),
+            (
                 "graph segment store: the index",
                 under("s3://b/graph", "graph-cold-seg/index.bin"),
                 unattributed(UnattributedReason::GraphSegmentStore),
@@ -1651,6 +1709,24 @@ mod tests {
         #[cfg(feature = "axis")]
         {
             cases.push((
+                "event log: a named tenant's collection",
+                under(
+                    STORE,
+                    &event_log_state_path(&event_log_queue_url("s3://b/data/tenants/acme"), "77")
+                        ["s3://b/data/".len()..],
+                ),
+                named("acme"),
+            ));
+            cases.push((
+                "event log: a collection whose base names no tenant, by id",
+                under(
+                    STORE,
+                    &event_log_state_path(&event_log_queue_url("s3://b/data"), "77")
+                        ["s3://b/data/".len()..],
+                ),
+                claimed("owner-acme", "77"),
+            ));
+            cases.push((
                 "index persistence: keyed by the collection id",
                 ivf("77"),
                 claimed("owner-acme", "77"),
@@ -1672,7 +1748,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 42 } else { 40 },
+            if cfg!(feature = "axis") { 45 } else { 41 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -1720,6 +1796,11 @@ mod tests {
             (
                 "fallback catalog",
                 under(META, "_syscatx/index.json"),
+                none.clone(),
+            ),
+            (
+                "audit log: a directory that merely shares the name",
+                under(META, "auditlogx/partition_00000/event_0000000001.bin"),
                 none.clone(),
             ),
             (
@@ -1821,7 +1902,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 25, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 26, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }
@@ -3222,6 +3303,115 @@ mod tests {
             assert_eq!(found, expected, "{rel}");
             assert!(!found.is_unresolved(), "{rel}");
         }
+    }
+
+    /// The audit log is the server's own record. The AXIS event log is the
+    /// collection's: its key names the tenant when the collection's base
+    /// does, and otherwise it is resolved by collection id, like a legacy
+    /// root, with the same guard for what may be an id.
+    #[cfg(feature = "axis")]
+    #[test]
+    fn the_audit_log_is_the_servers_and_the_event_log_is_the_collections() {
+        use crate::index::axis::eventlog::event_log::event_log_events_dir;
+        let view = view();
+        let audit = operator(OperatorReason::AuditLog);
+        for key in [
+            "auditlog",
+            "auditlog/partition_00000/event_0000000001.bin",
+            "auditlog/acme-user/event_0000000002.bin",
+            "auditlog/entity_acme_user/snapshot_0000000100.json",
+        ] {
+            for v in [&view, &failed_view()] {
+                assert_eq!(attribute(BUCKET, &under(META, key), v), audit, "{key}");
+            }
+        }
+        let none = unattributed(UnattributedReason::KeyNamesNoTenant);
+        for key in [
+            "auditlogx/partition_00000/event_0000000001.bin",
+            "x/auditlog/event_0000000001.bin",
+            "audit",
+            "",
+        ] {
+            assert_eq!(attribute(BUCKET, &under(META, key), &view), none, "{key:?}");
+        }
+
+        // A named tenant's collection: the key names the tenant, at the
+        // collection store and at any other base alike.
+        let queue = event_log_queue_url("s3://b/data/tenants/acme");
+        assert_eq!(queue, "s3://b/data/tenants/acme/queue");
+        let named_key = |collection: &str| {
+            event_log_state_path(&queue, collection)["s3://b/data/".len()..].to_string()
+        };
+        assert_eq!(named_key("77"), "tenants/acme/queue/queue/77/state.json");
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &named_key("77")), &view),
+            named("acme")
+        );
+        assert_eq!(
+            attribute(BUCKET, &under("s3://b/warehouse", &named_key("77")), &view),
+            named("acme")
+        );
+        let events = event_log_events_dir(&queue, "77");
+        let events = events["s3://b/data/".len()..].to_string();
+        assert_eq!(events, "tenants/acme/queue/queue/77/events/");
+        let first = format!("{}0001.bin", &events);
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &first), &view),
+            named("acme")
+        );
+        // A tenant the ingress would refuse names nobody.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "tenants/_op/queue/queue/77/state.json"),
+                &view
+            ),
+            none
+        );
+        // A single `queue` is not the layout: the id is read as `queue`, which
+        // is no collection id, so the key names nobody.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "tenants/acme/queue/77/state.json"),
+                &view
+            ),
+            none
+        );
+
+        // A base that names no tenant: by collection id, as a legacy root.
+        let bare = |collection: &str| {
+            event_log_state_path(&event_log_queue_url("s3://b/data"), collection)
+                ["s3://b/data/".len()..]
+                .to_string()
+        };
+        assert_eq!(bare("77"), "queue/queue/77/state.json");
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &bare("77")), &view),
+            claimed("owner-acme", "77")
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &bare("78")), &view),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &bare("78")), &failed_view()),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "catalog: connection refused".to_string()
+                }
+            }
+        );
+        // Not an id and no live row: not a collection root; rule four.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &bare("orders")), &view),
+            none
+        );
+        // The bare shape is a collection root at a collection store only.
+        assert_eq!(
+            attribute(BUCKET, &under("s3://b/warehouse", &bare("77")), &view),
+            none
+        );
     }
 
     // ── Encoded keys (see "Encoded keys" in the module docs) ───────────────

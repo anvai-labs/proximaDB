@@ -1237,6 +1237,33 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       is never resolved by name. Decided 2026-12-02, review of the engine; an earlier form
       of this row resolved it by name when no live collection had the id, which gave a
       dropped collection's file to whoever was named like it.
+  *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
+      or the same below the manager's base when the collection has no storage assignment;
+      production sets that base to the first storage location
+      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1785-1789`).
+      `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
+      `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:247`,
+      through `event_log_state_path`, line 146) the second. Production builds one
+      filesystem-backed queue per collection (`EventLogQueue::new`,
+      `event_log_manager.rs:114`) and writes its state from every event
+      (`persist_state`, `event_log.rs:392`; the staged write it tries first needs an
+      operation it never registers, `write_to_staging`,
+      `src/storage/transaction_coordinator.rs:529`, so the file is written directly).
+      The key names the tenant when the collection's base does
+      (`tenants/{tenant}/queue/queue/...`); a base that names no tenant is resolved by
+      collection id like a legacy root. Read through `parse_event_log_key`
+      (`event_log.rs:173`). A base the catalog records with a trailing slash gives
+      `base//queue`, an empty segment, which no layout reads (rule four). Only with
+      the `axis` feature.
+  *** _Audit log._ Under `{metadata_url}/auditlog/` (`join_storage_url`,
+      `src/network/shared_services.rs:2556`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
+      `{entity}/event_NNNNNNNNNN.bin` when the entity-keyed gate is on (`get_event_path_by_seq`,
+      `get_event_path`, `src/storage/engines/eventlog/mod.rs:732`, `745`), and, every
+      `snapshot_interval` events, `entity_{entity}/snapshot_NNNNNNNNNN.json`
+      (`src/storage/engines/eventlog/mod.rs:472`; `get_snapshot_path`,
+      `src/storage/engines/eventlog/snapshot.rs:348`). The server's own record of who did
+      what, naming no tenant: the operator's, the whole directory, read through
+      `is_audit_log_key` (`eventlog/mod.rs:122`).
   *** _MLflow artifacts._
       `mlflow_artifacts_v2/{length}/{hex tenant}/…` below `PROXIMADB_MLFLOW_ARTIFACTS_URL`
       (`artifact_tenant_prefix`, `src/services/mlflow_artifact_s3.rs:50`; the variable is read

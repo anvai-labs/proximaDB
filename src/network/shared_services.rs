@@ -2553,7 +2553,10 @@ impl SharedServices {
 
         // Create EventLogEngine for persistent audit trails (TD-050 Phase 5)
         debug!("🔧 SharedServices::new - Creating EventLogEngine for audit trails...");
-        let event_log_base_path = join_storage_url(&storage_config.metadata_url, "auditlog");
+        let event_log_base_path = join_storage_url(
+            &storage_config.metadata_url,
+            crate::storage::engines::eventlog::AUDIT_LOG_DIR,
+        );
         let event_log_config = crate::storage::engines::eventlog::EventLogConfig {
             base_dir: event_log_base_path,
             ..Default::default()
