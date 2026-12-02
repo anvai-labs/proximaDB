@@ -3,10 +3,11 @@
 //! This module provides efficient reading and searching of HELIX SSTables
 //! with Hilbert-based pruning and Proxima decoding.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::future::join_all;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace};
 
 use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::results::OptimizedSearchRecord;
@@ -176,11 +177,27 @@ pub fn resolve_across_sstables(
         global.merge(scan.versions);
         hits.extend(scan.hits);
     }
-    let mut queue = BoundedPriorityQueue::new(k);
+    // Compaction publishes its replacement before retiring its inputs. Equal
+    // versions are copies of the same logical result and share one top-k slot.
+    let mut positions = HashMap::new();
+    let mut distinct: Vec<OptimizedSearchRecord> = Vec::new();
     for (hit, key) in hits {
-        if global.is_newest(&hit.id, &key) {
-            queue.try_insert(hit);
+        if !global.is_newest(&hit.id, &key) {
+            continue;
         }
+        if let Some(&position) = positions.get(&hit.id) {
+            let current: &mut OptimizedSearchRecord = &mut distinct[position];
+            if hit.score > current.score {
+                *current = hit;
+            }
+        } else {
+            positions.insert(hit.id.clone(), distinct.len());
+            distinct.push(hit);
+        }
+    }
+    let mut queue = BoundedPriorityQueue::new(k);
+    for hit in distinct {
+        queue.try_insert(hit);
     }
     queue.into_sorted_vec()
 }
@@ -201,6 +218,52 @@ pub fn newest_live_copy(
         }
     })?;
     (!newest.is_dead(now_ns)).then_some(newest)
+}
+
+/// Read every row from a HELIX segment, including dead copies.
+pub(super) async fn read_sstable_records(
+    filesystem: &dyn FileSystem,
+    path: &std::path::Path,
+) -> Result<Vec<proximadb_records::ProximaRecord>> {
+    // Read file data
+    let file_data = filesystem
+        .read(path.to_str().context("invalid HELIX segment path")?)
+        .await?;
+    let mut cursor = std::io::Cursor::new(file_data);
+
+    // Skip magic and version
+    cursor.set_position(8);
+
+    // Read number of blocks
+    let mut num_blocks_bytes = [0u8; 4];
+    std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
+    let num_blocks = u32::from_le_bytes(num_blocks_bytes);
+
+    let mut records = Vec::new();
+
+    // Read blocks
+    for _ in 0..num_blocks {
+        // Read block size
+        let mut size_bytes = [0u8; 4];
+        std::io::Read::read_exact(&mut cursor, &mut size_bytes)?;
+        let block_size = u32::from_le_bytes(size_bytes) as usize;
+
+        let start = usize::try_from(cursor.position()).context("invalid HELIX block offset")?;
+        let end = start
+            .checked_add(block_size)
+            .context("invalid HELIX block size")?;
+        let block_data = cursor
+            .get_ref()
+            .get(start..end)
+            .context("truncated HELIX block")?;
+        use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+        let block = ProximaDataBlock::deserialize(block_data, None)?;
+        cursor.set_position(end as u64);
+
+        records.extend(block.records);
+    }
+
+    Ok(records)
 }
 
 /// Find a specific vector by ID
@@ -326,7 +389,8 @@ pub async fn parallel_search(
                 collection_clone.as_ref().map(|c| c.as_ref()), // Pass collection for type-safe metadata
                 &prune_config,
             )
-            .await;
+            .await
+            .with_context(|| format!("searching HELIX segment {}", sstable.path.display()));
 
             trace!("Thread {} completed in {:?}", idx, thread_start.elapsed());
             result
@@ -336,40 +400,19 @@ pub async fn parallel_search(
     // Wait for all search tasks to complete
     let results = join_all(search_tasks).await;
 
-    let mut successful_searches = 0;
-    let mut failed_searches = 0;
-
-    let mut scans = Vec::new();
-    for (idx, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(Ok(sstable_results)) => {
-                trace!(
-                    "Thread {} returned {} results",
-                    idx,
-                    sstable_results.hits.len()
-                );
-                scans.push(sstable_results);
-                successful_searches += 1;
-            }
-            Ok(Err(e)) => {
-                warn!("Thread {} failed to search SSTable: {}", idx, e);
-                failed_searches += 1;
-            }
-            Err(e) => {
-                error!("Thread {} panicked: {}", idx, e);
-                failed_searches += 1;
-            }
-        }
+    let mut scans = Vec::with_capacity(results.len());
+    for result in results {
+        // A missing segment may contain the newest version or a tombstone.
+        // Returning results from only the successful tasks can expose stale rows.
+        scans.push(result.context("joining HELIX segment search task")??);
     }
 
-    // Top-k over each id's newest copy across every SSTable.
+    let searched = scans.len();
     let all_results = resolve_across_sstables(scans, k);
-
     info!(
-        "Parallel search completed in {:?}: {} successful, {} failed, {} results",
+        "Parallel search completed in {:?}: {} segments, {} results",
         start.elapsed(),
-        successful_searches,
-        failed_searches,
+        searched,
         all_results.len()
     );
 
@@ -610,6 +653,49 @@ fn quantized_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn parallel_search_reports_a_missing_segment() -> Result<()> {
+        use crate::storage::persistence::filesystem::{
+            FilesystemConfig, FilesystemFactory, UnifiedCachingFilesystem,
+        };
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("retired.helix");
+        let factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
+        let filesystem = Arc::new(UnifiedCachingFilesystem::new(
+            factory.get_filesystem(path.to_string_lossy().as_ref())?,
+            "collection".to_string(),
+            "helix".to_string(),
+        ));
+        let segment = SStableMetadata {
+            path,
+            level: 0,
+            hilbert_range: None,
+            num_vectors: 1,
+            size_bytes: 1,
+            created_at: chrono::Utc::now(),
+            blocks: Vec::new(),
+            bloom_filter: None,
+        };
+
+        let error = parallel_search(
+            filesystem,
+            vec![segment],
+            vec![1.0],
+            None,
+            1,
+            DistanceMetric::Cosine,
+            Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            None,
+            None,
+            crate::core::search::BlockPruneConfig::default(),
+        )
+        .await
+        .expect_err("a missing segment must fail the search");
+        assert!(error.to_string().contains("retired.helix"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_query_stats() {
         let stats = HelixReaderQueryStats {

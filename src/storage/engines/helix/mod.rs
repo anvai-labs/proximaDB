@@ -122,7 +122,10 @@ use crate::proto::proximadb_v1::VectorRecord;
 use crate::services::EventLog;
 use crate::storage::common::compaction_orchestrator::FilenameCodec;
 use crate::storage::engines::constants::{ENGINE_HELIX, HELIX_FILE_EXT, HELIX_MAGIC};
-use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
+use crate::storage::persistence::filesystem::{
+    DirEntry, FileSystem, FilesystemError, FilesystemFactory, FilesystemScheme, FsResult,
+    extract_scheme,
+};
 use crate::storage::traits::{
     CompactionParameters, CompactionResult, FlushParameters, FlushResult, StorageFormatStrategy,
     StorageQueryContext, UnifiedStorageFormat,
@@ -358,6 +361,10 @@ pub struct HelixEngine {
     ///
     /// RwLock allows concurrent reads, exclusive writes
     levels: Arc<RwLock<HashMap<usize, Vec<SStableMetadata>>>>,
+    /// One compaction at a time per collection data directory
+    /// (TD-HELIX-COMPACT-SCOPE-1). Every flush past the L0 trigger used to spawn
+    /// another unsynchronized compaction over the same files.
+    compaction_guards: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 
     /// **Query Optimizer**
     ///
@@ -658,7 +665,7 @@ impl HelixEngine {
         };
 
         // Initialize levels from existing files
-        let levels = Self::load_levels(&filesystem, &data_dir).await?;
+        let levels = Self::load_levels(&filesystem, &data_dir, &filesystem_factory).await?;
 
         // Create query optimizer
         let query_optimizer = Arc::new(QueryOptimizer::new(
@@ -685,6 +692,7 @@ impl HelixEngine {
             cache_orchestrator,
             pca_model: Arc::new(RwLock::new(None)),
             levels: Arc::new(RwLock::new(levels)),
+            compaction_guards: Arc::new(dashmap::DashMap::new()),
             query_optimizer,
             event_log,
             axis_manager: None, // AXIS manager will be set externally if available
@@ -756,6 +764,7 @@ impl HelixEngine {
             crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem,
         >,
         data_dir: &Path,
+        factory: &FilesystemFactory,
     ) -> Result<HashMap<usize, Vec<SStableMetadata>>> {
         use crate::storage::persistence::filesystem::FileSystem;
 
@@ -779,22 +788,26 @@ impl HelixEngine {
         for file in files {
             let file_name = &file.name;
             if file_name.ends_with(HELIX_FILE_EXT) {
+                let Some(path) =
+                    compaction::discovered_sstable_path(data_dir, Path::new(&file.url), factory)
+                else {
+                    continue;
+                };
+                let url = path.to_string_lossy();
                 // Parse level from filename
                 let codec = FilenameCodec::new();
                 let level = codec.parse_level(file_name) as usize;
 
                 // Read Hilbert range from file footer for proper spatial pruning
-                let hilbert_range = Self::read_hilbert_range_static(filesystem, &file.url)
-                    .await
-                    .ok();
+                let hilbert_range = Self::read_hilbert_range_static(filesystem, &url).await.ok();
 
                 // Read num_vectors from file header
-                let num_vectors = Self::read_num_vectors_static(filesystem, &file.url)
+                let num_vectors = Self::read_num_vectors_static(filesystem, &url)
                     .await
                     .unwrap_or(0) as usize;
 
                 let metadata = SStableMetadata {
-                    path: PathBuf::from(&file.url),
+                    path,
                     level,
                     hilbert_range,
                     num_vectors,
@@ -880,14 +893,30 @@ impl HelixEngine {
         self.filename_codec.generate(level as u32, "helix")
     }
 
+    /// The compaction guard of one collection data directory.
+    fn compaction_guard(&self, data_dir: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+        // Canonical key: two spellings of one directory share ONE guard.
+        self.compaction_guards
+            .entry(compaction::collection_directory(
+                data_dir,
+                &self.filesystem_factory,
+            ))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Check if compaction is needed
-    async fn should_compact(&self) -> bool {
+    async fn should_compact(&self, data_dir: &std::path::Path) -> bool {
         let levels = self.levels.read().await;
 
-        // Check L0 trigger
-        if let Some(l0_files) = levels.get(&0)
-            && l0_files.len() >= self.config.level0_file_num_compaction_trigger
-        {
+        // Check L0 trigger: THIS collection's L0 files only (the level map is
+        // shared by every collection; TD-HELIX-COMPACT-SCOPE-1).
+        if compaction::l0_trigger_reached(
+            &levels,
+            data_dir,
+            self.config.level0_file_num_compaction_trigger,
+            &self.filesystem_factory,
+        ) {
             return true;
         }
 
@@ -896,8 +925,18 @@ impl HelixEngine {
             if let (Some(curr_level), Some(next_level)) =
                 (levels.get(&level), levels.get(&(level + 1)))
             {
-                let curr_size: u64 = curr_level.iter().map(|f| f.size_bytes).sum();
-                let next_size: u64 = next_level.iter().map(|f| f.size_bytes).sum();
+                // This collection's files only (#2530 review LOW-3).
+                let own = |files: &Vec<SStableMetadata>| -> u64 {
+                    files
+                        .iter()
+                        .filter(|f| {
+                            compaction::owns_sstable(data_dir, &f.path, &self.filesystem_factory)
+                        })
+                        .map(|f| f.size_bytes)
+                        .sum()
+                };
+                let curr_size: u64 = own(curr_level);
+                let next_size: u64 = own(next_level);
 
                 if next_size > 0 && (curr_size as f64 / next_size as f64) > self.config.size_ratio {
                     return true;
@@ -1020,32 +1059,46 @@ impl HelixEngine {
         Ok(())
     }
 
-    /// Discover SSTables from filesystem and read metadata including Hilbert ranges
-    /// This enables proper pruning by reading footer metadata from each file
+    async fn list_segment_directory(
+        filesystem: &dyn FileSystem,
+        data_dir: &str,
+    ) -> FsResult<Vec<DirEntry>> {
+        match filesystem.list(data_dir).await {
+            Ok(entries) => Ok(entries),
+            Err(error) => {
+                // Before the first local flush, the collection directory may not exist.
+                // A missing entry during the listing is a different error.
+                if matches!(&error, FilesystemError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+                    && matches!(extract_scheme(data_dir), Ok(FilesystemScheme::File))
+                    && matches!(
+                        filesystem.metadata(data_dir).await,
+                        Err(FilesystemError::NotFound(_))
+                    )
+                {
+                    return Ok(Vec::new());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Discover the collection's SSTables. Read headers only when the query
+    /// can use their Hilbert ranges for pruning.
     async fn discover_sstables_from_directory(
         &self,
+        filesystem: &Arc<crate::storage::persistence::filesystem::UnifiedCachingFilesystem>,
         data_dir: &str,
+        read_pruning_metadata: bool,
     ) -> Result<Vec<SStableMetadata>> {
         tracing::debug!(
             "[HELIX] discover_sstables_from_directory called with data_dir: {}",
             data_dir
         );
 
-        let filesystem = self.filesystem_for_url(data_dir, "helix-discovery")?;
-        tracing::debug!("[HELIX] Got filesystem for data_dir: {}", data_dir);
-
-        // List all .helix files in the directory
-        let dir_entries = match filesystem.list(data_dir).await {
-            Ok(entries) => {
-                tracing::debug!("[HELIX] Found {} entries in {}", entries.len(), data_dir);
-                entries
-            }
-            Err(e) => {
-                tracing::warn!("[HELIX] Failed to list directory {}: {:?}", data_dir, e);
-                // Directory might not exist yet (first query before any flushes)
-                return Ok(Vec::new());
-            }
-        };
+        // The caching wrapper prefetches metadata for every list entry. Use
+        // the underlying backend for discovery so selected reads own their I/O.
+        let listing_backend = self.filesystem_factory.get_filesystem(data_dir)?;
+        let dir_entries = Self::list_segment_directory(listing_backend.as_ref(), data_dir).await?;
 
         let mut sstables = Vec::new();
 
@@ -1059,13 +1112,21 @@ impl HelixEngine {
                 file_path
             );
 
-            // Only process .helix files
-            if !filename.ends_with(".helix") {
-                tracing::trace!("[HELIX] Skipping non-.helix file: {}", filename);
+            if entry.metadata.is_directory || !filename.ends_with(HELIX_FILE_EXT) {
                 continue;
             }
-
-            tracing::debug!("[HELIX] Found .helix file: {}", filename);
+            let Some(path) = compaction::discovered_sstable_path(
+                Path::new(data_dir),
+                Path::new(file_path),
+                &self.filesystem_factory,
+            ) else {
+                tracing::trace!(
+                    path = file_path.as_str(),
+                    "Skipping entry outside the collection SSTables"
+                );
+                continue;
+            };
+            let file_path = path.to_string_lossy();
 
             // Parse filename to extract level using FilenameCodec pattern
             // Expected format: L{level}_{timestamp}_{hash}.helix
@@ -1084,20 +1145,22 @@ impl HelixEngine {
 
             // Read both pruning range and vector count through the backend
             // selected from this collection URL.
-            let (hilbert_range, num_vectors) =
-                Self::read_file_metadata_from_header(&filesystem, file_path)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(
-                            "Failed to read HELIX metadata from {}: {}, using empty metadata",
-                            file_path, e
-                        );
+            let (hilbert_range, num_vectors) = if read_pruning_metadata {
+                match Self::read_file_metadata_from_header(filesystem, &file_path).await {
+                    Ok(metadata) => metadata,
+                    Err(error) if Self::is_missing_segment(&error) => return Err(error),
+                    Err(error) => {
+                        warn!(%file_path, %error, "Failed to read HELIX pruning metadata");
                         (None, 0)
-                    });
+                    }
+                }
+            } else {
+                (None, 0)
+            };
 
             // Create metadata with Hilbert range for pruning
             let metadata = SStableMetadata {
-                path: std::path::PathBuf::from(file_path),
+                path,
                 level,
                 hilbert_range, // Now populated from file footer
                 num_vectors: num_vectors as usize,
@@ -1116,6 +1179,31 @@ impl HelixEngine {
             data_dir
         );
         Ok(sstables)
+    }
+
+    fn is_missing_segment(error: &anyhow::Error) -> bool {
+        match error.downcast_ref::<FilesystemError>() {
+            Some(FilesystemError::NotFound(_)) => true,
+            Some(FilesystemError::Io(error)) => error.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+
+    /// Compaction publishes replacements before retiring their sources. If a
+    /// reader listed the sources and then missed one, discard its partial read
+    /// and start from a fresh listing. A second failure reaches the caller.
+    async fn retry_after_missing_segment<T, Read, ReadFuture>(mut read: Read) -> Result<T>
+    where
+        Read: FnMut(bool) -> ReadFuture,
+        ReadFuture: std::future::Future<Output = Result<T>>,
+    {
+        match read(false).await {
+            Err(error) if Self::is_missing_segment(&error) => {
+                debug!(%error, "Rediscovering HELIX segments after a listed source disappeared");
+                read(true).await
+            }
+            result => result,
+        }
     }
 }
 
@@ -1312,7 +1400,9 @@ impl UnifiedStorageFormat for HelixEngine {
         // Create directory if it doesn't exist
         filesystem.create_dir_all(&data_dir).await?;
 
-        let file_path = std::path::Path::new(&data_dir).join(&filename);
+        let collection_dir = PathBuf::from(&data_dir);
+        let publication = self.compaction_guard(&collection_dir).lock_owned().await;
+        let file_path = compaction::sstable_path(&collection_dir, &filename);
 
         // Write unified SIMD-optimized Proxima blocks
         let bytes_written = proxima::write_helix_sstable(
@@ -1363,6 +1453,7 @@ impl UnifiedStorageFormat for HelixEngine {
             vec![file_path.to_string_lossy().to_string()],
         )
         .await;
+        drop(publication);
 
         // Update metrics
         {
@@ -1373,14 +1464,22 @@ impl UnifiedStorageFormat for HelixEngine {
         }
 
         // Trigger compaction if needed
-        if self.should_compact().await {
+        if self.should_compact(&collection_dir).await {
             let compactor = Arc::new(LeveledCompactor::new(
                 self.config.clone(),
                 filesystem.clone(),
-                PathBuf::from(&data_dir),
+                collection_dir.clone(),
+                self.filesystem_factory.clone(),
             ));
             let levels = self.levels.clone();
+            let guard = self.compaction_guard(&collection_dir);
             tokio::spawn(async move {
+                // One compaction per collection at a time: if one is already
+                // running it will see these files on its next trigger.
+                let Some(_running) = compaction::acquire_compaction(guard, false).await else {
+                    debug!("HELIX: compaction already running for this collection; skipped");
+                    return;
+                };
                 if let Err(e) = compactor.compact_l0_to_l1(levels).await {
                     warn!("Background compaction failed: {}", e);
                 }
@@ -1408,58 +1507,57 @@ impl UnifiedStorageFormat for HelixEngine {
         info!("HELIX compaction started for collection {}", collection_id);
         let data_dir = self.get_data_dir_from_compaction_params(params)?;
         let filesystem = self.filesystem_for_url(&data_dir, &collection_id)?;
-        let compactor =
-            LeveledCompactor::new(self.config.clone(), filesystem, PathBuf::from(&data_dir));
-
+        let collection_dir = PathBuf::from(&data_dir);
+        let compactor = LeveledCompactor::new(
+            self.config.clone(),
+            filesystem.clone(),
+            collection_dir.clone(),
+            self.filesystem_factory.clone(),
+        );
+        // The shared engine may have started on a different collection. Take
+        // one listing under the collection guard and compact those exact L0
+        // inputs without replacing the map entries concurrent flushes use.
+        let guard = self.compaction_guard(&collection_dir);
+        let _running = compaction::acquire_compaction(guard, true).await;
         let start = std::time::Instant::now();
 
-        // Determine which level to compact (default to L0)
-        let level_to_compact = 0; // Deferred: Use hints from params if available
-
-        // Track files being compacted for cache invalidation
-        let files_to_invalidate = {
-            let levels = self.levels.read().await;
-            levels
-                .get(&level_to_compact)
-                .map(|files| {
-                    files
-                        .iter()
-                        .map(|f| f.path.to_string_lossy().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-
-        // Perform compaction based on level
-        let (files_compacted, bytes_written) = if level_to_compact == 0 {
-            // L0 to L1: Initial clustering with PCA + Hilbert
-            compactor.compact_l0_to_l1(self.levels.clone()).await?
-        } else {
-            // Li to Li+1: Progressive refinement with liquid clustering
-            compactor
-                .compact_level_to_next(
-                    self.levels.clone(),
-                    level_to_compact,
-                    self.pca_model.clone(),
-                )
-                .await?
-        };
-
-        // Invalidate SSTable metadata cache for compacted files
-        // IMPORTANT: L0 files were compacted to L1, so we must clear the cache
-        // to force rediscovery and ensure Hilbert ranges are populated
-        {
-            let mut levels_write = self.levels.write().await;
-            debug!(
-                "HELIX: Clearing SSTable metadata cache after compaction to ensure fresh discovery"
-            );
-
-            // Clear only L0 and L1 metadata to force rediscovery with Hilbert ranges
-            levels_write.remove(&0);
-            levels_write.remove(&1);
-
-            debug!("HELIX: Cache invalidated for levels 0 and 1 - will rediscover on next search");
-        }
+        let l0 = Self::retry_after_missing_segment(|_| async {
+            let mut seen = std::collections::HashSet::new();
+            let mut inputs = self
+                .discover_sstables_from_directory(&filesystem, &data_dir, false)
+                .await?;
+            inputs.retain(|segment| {
+                segment.level == 0
+                    && seen.insert(compaction::canonical_location(
+                        &segment.path,
+                        &self.filesystem_factory,
+                    ))
+            });
+            if inputs.len() >= self.config.level0_file_num_compaction_trigger {
+                for input in &mut inputs {
+                    let path = input.path.to_string_lossy();
+                    match Self::read_file_metadata_from_header(&filesystem, &path).await {
+                        Ok((range, vectors)) => {
+                            input.hilbert_range = range;
+                            input.num_vectors = vectors as usize;
+                        }
+                        Err(error) if Self::is_missing_segment(&error) => return Err(error),
+                        Err(error) => warn!(%path, %error, "Could not read HELIX compaction hints"),
+                    }
+                }
+            }
+            Ok(inputs)
+        })
+        .await?;
+        let files_to_invalidate: Vec<_> = l0
+            .iter()
+            .map(|input| input.path.to_string_lossy().into_owned())
+            .collect();
+        // Compaction itself is never replayed after an error because its
+        // output may already be durable.
+        let (files_compacted, bytes_written) = compactor
+            .compact_l0_snapshot(self.levels.clone(), l0)
+            .await?;
 
         // Also invalidate query optimizer cache for compacted files
         if !files_to_invalidate.is_empty() {
@@ -1594,414 +1692,337 @@ impl UnifiedStorageFormat for HelixEngine {
             }
         }
 
-        // ========================================================================
-        // PHASE 1: HILBERT-PRUNED SEARCH (FALLBACK)
-        // ========================================================================
-
-        // Calculate query hash for caching
-        let query_hash = {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            query_vector
-                .iter()
-                .for_each(|v| v.to_bits().hash(&mut hasher));
-            k.hash(&mut hasher);
-            hasher.finish()
-        };
-
-        // HYBRID APPROACH: Use per-collection cache with filesystem discovery
-        // Get collection's data directory
-        let collection_data_dir = self.get_data_dir_from_collection_config(&ctx.collection)?;
-        let filesystem = self.filesystem_for_url(&collection_data_dir, collection_id)?;
-
-        // Get PCA model (load from disk if not in memory)
-        let pca_model = {
-            let model_guard = self.pca_model.read().await;
-            let model_opt = model_guard.as_ref();
-            if let Some(model) = model_opt {
-                debug!(
-                    "[HELIX] Using cached PCA model from memory: version={}",
-                    model.version
-                );
-                model_guard.clone()
-            } else {
-                drop(model_guard); // Release read lock before attempting load
-
-                // Try to load persisted model for this collection
-                if let Some(loaded_model) = self
-                    .load_pca_model(&filesystem, &collection_data_dir)
-                    .await?
-                {
-                    debug!(
-                        "[HELIX] PCA model loaded from disk: version={}, n_components={}, collection={}",
-                        loaded_model.version, loaded_model.n_components, collection_id
-                    );
-                    *self.pca_model.write().await = Some(loaded_model.clone());
-                    Some(loaded_model)
-                } else {
-                    warn!(
-                        "[HELIX] No PCA model found on disk for collection: {}, Hilbert pruning will be DISABLED!",
-                        collection_id
-                    );
-                    None
-                }
-            }
-        };
-
-        // Calculate query Hilbert key if PCA model is available using configured bits
-        // IMPORTANT: Must use same bits as write path to ensure compatible Hilbert keys
-        let query_hilbert = if let Some(model) = pca_model.as_ref() {
-            // Apply the same bits capping logic as write path (do_flush)
-            // For high-dim PCA (>16 components), cap bits to prevent overflow
-            let bits = if model.n_components > 16 {
-                self.config.hilbert_bits_per_dimension.min(8)
-            } else {
-                self.config.hilbert_bits_per_dimension
+        Self::retry_after_missing_segment(|_| async move {
+            // Calculate query hash for caching
+            let query_hash = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                query_vector
+                    .iter()
+                    .for_each(|v| v.to_bits().hash(&mut hasher));
+                k.hash(&mut hasher);
+                hasher.finish()
             };
 
-            let hilbert_key = model.project_and_compute_hilbert_with_config(query_vector, bits)?;
-            debug!(
-                "[HELIX] ✅ Query Hilbert key calculated: {} (PCA model version: {}, n_components: {}, bits: {})",
-                hilbert_key, model.version, model.n_components, bits
-            );
-            Some(hilbert_key)
-        } else {
-            warn!("[HELIX] ⚠️  No PCA model available - Hilbert pruning DISABLED!");
-            None
-        };
+            // HYBRID APPROACH: Use per-collection cache with filesystem discovery
+            // Get collection's data directory
+            let collection_data_dir = self.get_data_dir_from_collection_config(&ctx.collection)?;
+            let filesystem = self.filesystem_for_url(&collection_data_dir, collection_id)?;
 
-        // Get optimization hints (cache check + prefetching)
-        let hints = self
-            .query_optimizer
-            .optimize_query(query_hash, query_hilbert)
-            .await;
-
-        // Check cache first
-        if let Some(cached_results) = hints.cached_result {
-            debug!("Query cache hit, returning cached results");
-            return Ok(cached_results);
-        }
-
-        tracing::debug!(
-            "[HELIX] search_vectors_unified: collection_id={}, collection_data_dir={}",
-            collection_id,
-            collection_data_dir
-        );
-
-        // Try to get SSTables from cache first (per-collection)
-        let discovered_sstables = {
-            let levels_read = self.levels.read().await;
-            let mut cached_sstables: Vec<SStableMetadata> = Vec::new();
-
-            // Collect all SSTables from all levels for this collection
-            for sstables in levels_read.values() {
-                for sstable in sstables {
-                    tracing::trace!(
-                        "[HELIX] Checking cached sstable: path={:?}, collection_data_dir={}",
-                        sstable.path,
-                        collection_data_dir
-                    );
-                    // Filter by collection directory to ensure collection isolation
-                    // Handle both file:// URLs and plain paths
-                    let sstable_path_str = sstable.path.to_string_lossy();
-                    let normalized_path = sstable_path_str
-                        .strip_prefix("file://")
-                        .unwrap_or(&sstable_path_str);
-
-                    if normalized_path.starts_with(&collection_data_dir) {
-                        tracing::trace!("[HELIX] Matched! Adding to cached_sstables");
-                        cached_sstables.push(sstable.clone());
-                    } else {
-                        tracing::trace!(
-                            "[HELIX] Not matched - path doesn't start with collection_data_dir"
-                        );
-                    }
-                }
-            }
-
-            if !cached_sstables.is_empty() {
-                // Cache hit - use cached metadata
-                tracing::debug!(
-                    "[HELIX] Cache hit: {} SSTables for collection {}",
-                    cached_sstables.len(),
-                    collection_id
-                );
-                cached_sstables
+            // Get PCA model (load from disk if not in memory)
+            let pca_model = if exact_mode {
+                None
             } else {
-                // Cache miss - discover from filesystem and populate cache
-                tracing::debug!(
-                    "[HELIX] Cache miss: discovering SSTables for collection {} from dir: {}",
-                    collection_id,
-                    collection_data_dir
-                );
-                drop(levels_read); // Release read lock before write
-
-                let discovered = self
-                    .discover_sstables_from_directory(&collection_data_dir)
-                    .await?;
-                tracing::debug!(
-                    "[HELIX] Discovered {} SSTables from filesystem at {}",
-                    discovered.len(),
-                    collection_data_dir
-                );
-
-                // Populate cache
-                let mut levels_write = self.levels.write().await;
-                for sstable in &discovered {
-                    let level = sstable.level;
-                    tracing::debug!(
-                        "[HELIX] Caching sstable: level={}, path={:?}",
-                        level,
-                        sstable.path
+                let model_guard = self.pca_model.read().await;
+                let model_opt = model_guard.as_ref();
+                if let Some(model) = model_opt {
+                    debug!(
+                        "[HELIX] Using cached PCA model from memory: version={}",
+                        model.version
                     );
-                    levels_write
-                        .entry(level)
-                        .or_insert_with(Vec::new)
-                        .push(sstable.clone());
-                }
-                tracing::debug!("[HELIX] Cache populated with {} SSTables", discovered.len());
-
-                discovered
-            }
-        };
-
-        // Prune and select SSTables to search
-        let mut sstables_to_search = Vec::new();
-
-        tracing::debug!(
-            "[HELIX] Pruning phase: {} discovered SSTables, query_hilbert={:?}",
-            discovered_sstables.len(),
-            query_hilbert
-        );
-        for (idx, sstable) in discovered_sstables.iter().enumerate() {
-            tracing::debug!(
-                "[HELIX] SSTable {}: hilbert_range={:?}",
-                idx,
-                sstable.hilbert_range
-            );
-            // Pruning logic based on Hilbert range
-            if let (Some(query_key), Some((min_key, max_key))) =
-                (query_hilbert, sstable.hilbert_range)
-            {
-                // Simple range check (could be more sophisticated)
-                let distance_to_range = min_key
-                    .saturating_sub(query_key)
-                    .max(query_key.saturating_sub(max_key));
-
-                tracing::debug!(
-                    "[HELIX] SSTable hilbert_range=({}, {}), query_key={}, distance={}",
-                    min_key,
-                    max_key,
-                    query_key,
-                    distance_to_range
-                );
-
-                // Skip pruning if distance is absurdly large compared to the range
-                // This handles cases where Hilbert encodings are incompatible (e.g., tests with different PCA models)
-                let range_span = max_key.saturating_sub(min_key);
-                if distance_to_range > range_span.saturating_mul(1000) {
-                    // Distance is >1000x the range - likely incompatible encodings, don't prune
-                    tracing::debug!(
-                        "[HELIX] Distance {} is >1000x range span {} - likely incompatible Hilbert encodings, including SSTable",
-                        distance_to_range,
-                        range_span
-                    );
+                    model_guard.clone()
                 } else {
-                    // Use 10x the range span as threshold for normal cases
-                    let threshold = if range_span > 0 {
-                        range_span.saturating_mul(10)
-                    } else {
-                        1000 // Fallback for zero-span ranges
-                    };
+                    drop(model_guard); // Release read lock before attempting load
 
-                    if distance_to_range > threshold {
-                        tracing::debug!(
-                            "[HELIX] Pruning SSTable (distance {} > threshold {})",
-                            distance_to_range,
-                            threshold
+                    // Try to load persisted model for this collection
+                    if let Some(loaded_model) = self
+                        .load_pca_model(&filesystem, &collection_data_dir)
+                        .await?
+                    {
+                        debug!(
+                            "[HELIX] PCA model loaded from disk: version={}, n_components={}, collection={}",
+                            loaded_model.version, loaded_model.n_components, collection_id
                         );
-                        continue;
+                        *self.pca_model.write().await = Some(loaded_model.clone());
+                        Some(loaded_model)
+                    } else {
+                        warn!(
+                            "[HELIX] No PCA model found on disk for collection: {}, Hilbert pruning will be DISABLED!",
+                            collection_id
+                        );
+                        None
                     }
                 }
-            }
+            };
 
-            tracing::debug!("[HELIX] Including SSTable in search");
-            sstables_to_search.push(sstable.clone());
-        }
+            // Calculate query Hilbert key if PCA model is available using configured bits
+            // IMPORTANT: Must use same bits as write path to ensure compatible Hilbert keys
+            let query_hilbert = if let Some(model) = pca_model.as_ref() {
+                // Apply the same bits capping logic as write path (do_flush)
+                // For high-dim PCA (>16 components), cap bits to prevent overflow
+                let bits = if model.n_components > 16 {
+                    self.config.hilbert_bits_per_dimension.min(8)
+                } else {
+                    self.config.hilbert_bits_per_dimension
+                };
 
-        // Update pruning metrics
-        let total_sstables = discovered_sstables.len().max(1);
-        let pruning_ratio = 1.0 - (sstables_to_search.len() as f64 / total_sstables as f64);
-        {
-            let mut metrics = self.metrics.write().await;
-            metrics.query_count += 1;
-            metrics.pruning_ratio_sum += pruning_ratio;
-        }
-        tracing::debug!(
-            "[HELIX] Pruning complete: {} SSTables to search (from {} discovered), pruning_ratio={:.1}%",
-            sstables_to_search.len(),
-            discovered_sstables.len(),
-            pruning_ratio * 100.0
-        );
+                let hilbert_key = model.project_and_compute_hilbert_with_config(query_vector, bits)?;
+                debug!(
+                    "[HELIX] ✅ Query Hilbert key calculated: {} (PCA model version: {}, n_components: {}, bits: {})",
+                    hilbert_key, model.version, model.n_components, bits
+                );
+                Some(hilbert_key)
+            } else {
+                if !exact_mode {
+                    warn!("[HELIX] ⚠️  No PCA model available - Hilbert pruning DISABLED!");
+                }
+                None
+            };
 
-        // Get filter expression from context for type-safe SqlValue filtering
-        let filter_expression = ctx.search_params.filter_expression.as_ref();
-
-        // CRITICAL FIX: When SearchMode::Exact is used, disable block-level pruning
-        // to ensure 100% recall. Block pruning should only happen in approximate mode.
-        let effective_block_prune = if matches!(ctx.search_params.search_mode, SearchMode::Exact) {
-            let mut config = ctx.search_params.block_prune.clone();
-            config.force_exact = true; // Disable centroid-based block pruning
-            debug!("[HELIX] SearchMode::Exact detected - forcing block-level exact search");
-            config
-        } else {
-            ctx.search_params.block_prune.clone()
-        };
-
-        // OPTIMIZATION: Route approximate searches through progressive search pipeline
-        // This provides 2-3x speedup via Binary → INT8 → FP32 filtering stages
-        if matches!(
-            ctx.search_params.search_mode,
-            SearchMode::Approximate { .. }
-        ) {
-            info!(
-                "[HELIX] Using progressive search for approximate mode ({} SSTables)",
-                sstables_to_search.len()
-            );
-
-            // Convert SStableMetadata Vec to references for progressive search
-            let results = self
-                .progressive_search_coordinator
-                .progressive_search(
-                    query_vector,
-                    query_hilbert,
-                    &sstables_to_search,
-                    k,
-                    distance_metric,
+            let read_pruning_metadata = !exact_mode && query_hilbert.is_some();
+            // The compaction map can contain a subset of a collection after
+            // restart or when another engine instance publishes a segment.
+            // Discover the serving inventory independently for every search.
+            let discovered_sstables = self
+                .discover_sstables_from_directory(
                     &filesystem,
+                    &collection_data_dir,
+                    read_pruning_metadata,
                 )
                 .await?;
 
-            // Record query execution for learning
-            let latency_ms = start.elapsed().as_millis() as u64;
-            let accessed_files: Vec<String> = sstables_to_search
-                .iter()
-                .map(|s| s.path.to_string_lossy().to_string())
-                .collect();
-            self.query_optimizer
-                .record_execution(
-                    query_hash,
-                    query_hilbert,
-                    results.clone(),
-                    accessed_files,
-                    latency_ms,
-                )
-                .await;
+            // Prune and select SSTables to search
+            let mut sstables_to_search = Vec::new();
 
             tracing::debug!(
-                "[HELIX] Progressive search complete: {} results, latency={}ms, k={}",
+                "[HELIX] Pruning phase: {} discovered SSTables, query_hilbert={:?}",
+                discovered_sstables.len(),
+                query_hilbert
+            );
+            for (idx, sstable) in discovered_sstables.iter().enumerate() {
+                tracing::debug!(
+                    "[HELIX] SSTable {}: hilbert_range={:?}",
+                    idx,
+                    sstable.hilbert_range
+                );
+                // Pruning logic based on Hilbert range
+                if read_pruning_metadata
+                    && let (Some(query_key), Some((min_key, max_key))) =
+                        (query_hilbert, sstable.hilbert_range)
+                {
+                    // Simple range check (could be more sophisticated)
+                    let distance_to_range = min_key
+                        .saturating_sub(query_key)
+                        .max(query_key.saturating_sub(max_key));
+
+                    tracing::debug!(
+                        "[HELIX] SSTable hilbert_range=({}, {}), query_key={}, distance={}",
+                        min_key,
+                        max_key,
+                        query_key,
+                        distance_to_range
+                    );
+
+                    // Skip pruning if distance is absurdly large compared to the range
+                    // This handles cases where Hilbert encodings are incompatible (e.g., tests with different PCA models)
+                    let range_span = max_key.saturating_sub(min_key);
+                    if distance_to_range > range_span.saturating_mul(1000) {
+                        // Distance is >1000x the range - likely incompatible encodings, don't prune
+                        tracing::debug!(
+                            "[HELIX] Distance {} is >1000x range span {} - likely incompatible Hilbert encodings, including SSTable",
+                            distance_to_range,
+                            range_span
+                        );
+                    } else {
+                        // Use 10x the range span as threshold for normal cases
+                        let threshold = if range_span > 0 {
+                            range_span.saturating_mul(10)
+                        } else {
+                            1000 // Fallback for zero-span ranges
+                        };
+
+                        if distance_to_range > threshold {
+                            tracing::debug!(
+                                "[HELIX] Pruning SSTable (distance {} > threshold {})",
+                                distance_to_range,
+                                threshold
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                tracing::debug!("[HELIX] Including SSTable in search");
+                sstables_to_search.push(sstable.clone());
+            }
+
+            // Update pruning metrics
+            let total_sstables = discovered_sstables.len().max(1);
+            let pruning_ratio = 1.0 - (sstables_to_search.len() as f64 / total_sstables as f64);
+            {
+                let mut metrics = self.metrics.write().await;
+                metrics.query_count += 1;
+                metrics.pruning_ratio_sum += pruning_ratio;
+            }
+            tracing::debug!(
+                "[HELIX] Pruning complete: {} SSTables to search (from {} discovered), pruning_ratio={:.1}%",
+                sstables_to_search.len(),
+                discovered_sstables.len(),
+                pruning_ratio * 100.0
+            );
+
+            // Get filter expression from context for type-safe SqlValue filtering
+            let filter_expression = ctx.search_params.filter_expression.as_ref();
+
+            // CRITICAL FIX: When SearchMode::Exact is used, disable block-level pruning
+            // to ensure 100% recall. Block pruning should only happen in approximate mode.
+            let effective_block_prune = if matches!(ctx.search_params.search_mode, SearchMode::Exact) {
+                let mut config = ctx.search_params.block_prune.clone();
+                config.force_exact = true; // Disable centroid-based block pruning
+                debug!("[HELIX] SearchMode::Exact detected - forcing block-level exact search");
+                config
+            } else {
+                ctx.search_params.block_prune.clone()
+            };
+
+            // OPTIMIZATION: Route approximate searches through progressive search pipeline
+            // This provides 2-3x speedup via Binary → INT8 → FP32 filtering stages
+            if matches!(
+                ctx.search_params.search_mode,
+                SearchMode::Approximate { .. }
+            ) {
+                info!(
+                    "[HELIX] Using progressive search for approximate mode ({} SSTables)",
+                    sstables_to_search.len()
+                );
+
+                // Convert SStableMetadata Vec to references for progressive search
+                let results = self
+                    .progressive_search_coordinator
+                    .progressive_search(
+                        query_vector,
+                        query_hilbert,
+                        &sstables_to_search,
+                        k,
+                        distance_metric,
+                        &filesystem,
+                    )
+                    .await?;
+
+                // Record query execution for learning
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let accessed_files: Vec<String> = sstables_to_search
+                    .iter()
+                    .map(|s| s.path.to_string_lossy().to_string())
+                    .collect();
+                self.query_optimizer
+                    .record_execution(
+                        query_hash,
+                        query_hilbert,
+                        results.clone(),
+                        accessed_files,
+                        latency_ms,
+                    )
+                    .await;
+
+                tracing::debug!(
+                    "[HELIX] Progressive search complete: {} results, latency={}ms, k={}",
+                    results.len(),
+                    latency_ms,
+                    k
+                );
+
+                return Ok(results);
+            }
+
+            // Decide whether to use parallel or sequential search based on config
+            let use_parallel = self.config.parallel_search_enabled
+                && sstables_to_search.len() >= self.config.parallel_search_threshold;
+
+            let (results, accessed_files) = if use_parallel {
+                info!(
+                    "Using parallel search for {} SSTables",
+                    sstables_to_search.len()
+                );
+
+                // Collect file paths before moving sstables
+                let files: Vec<String> = sstables_to_search
+                    .iter()
+                    .map(|s| s.path.to_string_lossy().to_string())
+                    .collect();
+
+                // Use the Vec directly for parallel search
+                let sstables_vec = sstables_to_search;
+
+                // Use parallel search with Hilbert key for block-level pruning
+                let results = readers::parallel_search(
+                    filesystem.clone(),
+                    sstables_vec,
+                    query_vector.to_vec(),
+                    query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
+                    k,
+                    distance_metric,
+                    self.distance_compute.clone(),
+                    filter_expression.cloned(),
+                    Some(ctx.collection.clone()), // Pass collection for type-safe metadata filtering
+                    effective_block_prune.clone(), // Pass block prune config (force_exact for Exact mode)
+                )
+                .await?;
+
+                (results, files)
+            } else {
+                info!(
+                    "Using sequential search for {} SSTables",
+                    sstables_to_search.len()
+                );
+
+                // Sequential search for small number of files.
+                let mut scans = Vec::new();
+                let mut accessed_files = Vec::new();
+
+                for sstable in sstables_to_search {
+                    accessed_files.push(sstable.path.to_string_lossy().to_string());
+
+                    let sstable_results = readers::search_sstable(
+                        &filesystem,
+                        &sstable,
+                        query_vector,
+                        query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
+                        k * 2,         // Get more candidates for better quality
+                        &distance_metric,
+                        &self.distance_compute,
+                        filter_expression, // Pass FilterExpression for type-safe filtering
+                        None,              // No specific IDs to check
+                        Some(&*ctx.collection), // Pass collection for type-safe metadata
+                        &effective_block_prune,
+                    )
+                    .await?;
+
+                    scans.push(sstable_results);
+                }
+
+                // Top-k over each id's newest copy across every SSTable
+                // (TD-ENGINE-MVCC-1).
+                let results = readers::resolve_across_sstables(scans, k);
+
+                (results, accessed_files)
+            };
+
+            // Record query execution for learning
+            let latency_ms = start.elapsed().as_millis() as u64;
+            if !exact_mode {
+                self.query_optimizer
+                    .record_execution(
+                        query_hash,
+                        query_hilbert,
+                        results.clone(),
+                        accessed_files,
+                        latency_ms,
+                    )
+                    .await;
+            }
+
+            tracing::debug!(
+                "[HELIX] Search complete: {} results, latency={}ms, k={}",
                 results.len(),
                 latency_ms,
                 k
             );
 
-            return Ok(results);
-        }
-
-        // Decide whether to use parallel or sequential search based on config
-        let use_parallel = self.config.parallel_search_enabled
-            && sstables_to_search.len() >= self.config.parallel_search_threshold;
-
-        let (results, accessed_files) = if use_parallel {
-            info!(
-                "Using parallel search for {} SSTables",
-                sstables_to_search.len()
-            );
-
-            // Collect file paths before moving sstables
-            let files: Vec<String> = sstables_to_search
-                .iter()
-                .map(|s| s.path.to_string_lossy().to_string())
-                .collect();
-
-            // Use the Vec directly for parallel search
-            let sstables_vec = sstables_to_search;
-
-            // Use parallel search with Hilbert key for block-level pruning
-            let results = readers::parallel_search(
-                filesystem.clone(),
-                sstables_vec,
-                query_vector.to_vec(),
-                query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
-                k,
-                distance_metric,
-                self.distance_compute.clone(),
-                filter_expression.cloned(),
-                Some(ctx.collection.clone()), // Pass collection for type-safe metadata filtering
-                effective_block_prune.clone(), // Pass block prune config (force_exact for Exact mode)
-            )
-            .await?;
-
-            (results, files)
-        } else {
-            info!(
-                "Using sequential search for {} SSTables",
-                sstables_to_search.len()
-            );
-
-            // Sequential search for small number of files.
-            let mut scans = Vec::new();
-            let mut accessed_files = Vec::new();
-
-            for sstable in sstables_to_search {
-                accessed_files.push(sstable.path.to_string_lossy().to_string());
-
-                let sstable_results = readers::search_sstable(
-                    &filesystem,
-                    &sstable,
-                    query_vector,
-                    query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
-                    k * 2,         // Get more candidates for better quality
-                    &distance_metric,
-                    &self.distance_compute,
-                    filter_expression, // Pass FilterExpression for type-safe filtering
-                    None,              // No specific IDs to check
-                    Some(&*ctx.collection), // Pass collection for type-safe metadata
-                    &effective_block_prune,
-                )
-                .await?;
-
-                scans.push(sstable_results);
-            }
-
-            // Top-k over each id's newest copy across every SSTable
-            // (TD-ENGINE-MVCC-1).
-            let results = readers::resolve_across_sstables(scans, k);
-
-            (results, accessed_files)
-        };
-
-        // Record query execution for learning
-        let latency_ms = start.elapsed().as_millis() as u64;
-        self.query_optimizer
-            .record_execution(
-                query_hash,
-                query_hilbert,
-                results.clone(),
-                accessed_files,
-                latency_ms,
-            )
-            .await;
-
-        tracing::debug!(
-            "[HELIX] Search complete: {} results, latency={}ms, k={}",
-            results.len(),
-            latency_ms,
-            k
-        );
-
-        Ok(results)
+            Ok(results)
+        })
+        .await
     }
 
     async fn vector_by_id(
@@ -2042,35 +2063,47 @@ impl UnifiedStorageFormat for HelixEngine {
         // Resolve the backend from this collection's assigned base path.
         let fs = self.filesystem_for_url(&data_dir, collection_id)?;
 
-        // List all SSTable files in the data directory
-        let entries = fs.list(&data_dir).await?;
+        let copies = Self::retry_after_missing_segment(|_| async {
+            // List all SSTable files in the data directory
+            let entries = Self::list_segment_directory(fs.as_ref(), &data_dir).await?;
 
-        // Each SSTable's newest copy of the id, then the newest across all of
-        // them, and only then the dead filter (TD-ENGINE-MVCC-1). Returning the
-        // first file that had the id let an older live copy win over a newer
-        // dead one listed later (review round 2).
-        let mut copies: Vec<proximadb_records::ProximaRecord> = Vec::new();
-        for entry in entries {
-            if entry.name.ends_with(".helix") || entry.name.ends_with(".sstable") {
-                let file_path = format!("{}/{}", data_dir, entry.name);
+            // Each SSTable's newest copy of the id, then the newest across all of
+            // them, and only then the dead filter (TD-ENGINE-MVCC-1). Returning the
+            // first file that had the id let an older live copy win over a newer
+            // dead one listed later (review round 2).
+            let mut copies: Vec<proximadb_records::ProximaRecord> = Vec::new();
+            for entry in entries {
+                if entry.name.ends_with(".helix") || entry.name.ends_with(".sstable") {
+                    let Some(path) = compaction::discovered_sstable_path(
+                        Path::new(&data_dir),
+                        Path::new(&entry.url),
+                        &self.filesystem_factory,
+                    ) else {
+                        continue;
+                    };
 
-                // Load SSTable metadata
-                let metadata = SStableMetadata {
-                    path: std::path::PathBuf::from(&file_path),
-                    level: 0,
-                    hilbert_range: None,
-                    num_vectors: 0,
-                    size_bytes: 0,
-                    created_at: chrono::Utc::now(),
-                    blocks: Vec::new(),
-                    bloom_filter: None,
-                };
+                    // Load SSTable metadata
+                    let metadata = SStableMetadata {
+                        path,
+                        level: 0,
+                        hilbert_range: None,
+                        num_vectors: 0,
+                        size_bytes: 0,
+                        created_at: chrono::Utc::now(),
+                        blocks: Vec::new(),
+                        bloom_filter: None,
+                    };
 
-                if let Some(copy) = readers::find_vector_by_id(&fs, &metadata, vector_id).await? {
-                    copies.push(copy);
+                    if let Some(copy) =
+                        readers::find_vector_by_id(&fs, &metadata, vector_id).await?
+                    {
+                        copies.push(copy);
+                    }
                 }
             }
-        }
+            Ok(copies)
+        })
+        .await?;
 
         let Some(record) = readers::newest_live_copy(copies, proximadb_kernel::time::now_unix_ns())
         else {
@@ -2164,47 +2197,23 @@ impl UnifiedStorageFormat for HelixEngine {
             return Ok(Vec::new());
         };
         let fs = self.filesystem_for_url(storage_url, collection_id)?;
-        // Mirrors the SST engine: a listing failure is reported, not folded into an
-        // empty result that is indistinguishable from an empty collection.
-        let mut files = Vec::new();
-        match fs.list(storage_url).await {
-            Ok(entries) => {
-                for entry in &entries {
-                    if !entry.metadata.is_directory
-                        && entry
-                            .url
-                            .ends_with(crate::storage::engines::constants::HELIX_FILE_EXT)
-                    {
-                        files.push(entry.url.clone());
-                    }
+        Self::retry_after_missing_segment(|_| async {
+            let mut all = Vec::new();
+            for entry in Self::list_segment_directory(fs.as_ref(), storage_url).await? {
+                if !entry.metadata.is_directory
+                    && entry.url.ends_with(HELIX_FILE_EXT)
+                    && let Some(path) = compaction::discovered_sstable_path(
+                        Path::new(storage_url),
+                        Path::new(&entry.url),
+                        &self.filesystem_factory,
+                    )
+                {
+                    all.extend(readers::read_sstable_records(fs.as_ref(), &path).await?);
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    "helix.read_all_records: cannot list segment directory {} ({}); \
-                     reporting no stored records for collection {} — callers will see \
-                     an empty result that reflects the listing failure, not the data",
-                    storage_url,
-                    e,
-                    collection_id
-                );
-            }
-        }
-        if files.is_empty() {
-            return Ok(Vec::new());
-        }
-        let reader =
-            crate::storage::engines::core::formats::proximablocks::block_reader::HelixBlockReader::new(
-                fs,
-                collection_id.to_string(),
-            );
-        let mut all = Vec::new();
-        for file in &files {
-            for block in reader.read_for_compaction(file).await? {
-                all.extend(block.records);
-            }
-        }
-        Ok(all)
+            Ok(all)
+        })
+        .await
     }
 
     /// Engine-level RLS predicate (Tier 1 multi-tenant safety hardening).
