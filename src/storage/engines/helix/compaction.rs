@@ -1783,12 +1783,45 @@ mod tests {
             ..Default::default()
         };
 
+        for (query, segment) in [(1, &first), (2, &prior_l1), (3, &other)] {
+            engine
+                .query_optimizer
+                .record_execution(
+                    query,
+                    None,
+                    Vec::new(),
+                    vec![format!("file://{}", segment.path.display())],
+                    25,
+                )
+                .await;
+            assert!(
+                engine
+                    .query_optimizer
+                    .optimize_query(query, None)
+                    .await
+                    .cached_result
+                    .is_some()
+            );
+        }
+
         let result = engine.do_compact(&params).await?;
         assert_eq!(result.input_files, Some(2));
         assert!(!first.path.exists());
         assert!(!second.path.exists());
         assert!(other.path.exists());
         assert!(prior_l1.path.exists());
+        for (query, should_remain_cached) in [(1, false), (2, true), (3, true)] {
+            assert_eq!(
+                engine
+                    .query_optimizer
+                    .optimize_query(query, None)
+                    .await
+                    .cached_result
+                    .is_some(),
+                should_remain_cached,
+                "cache state for query {query}"
+            );
+        }
         let ctx = StorageQueryContext::new(
             Arc::new(SearchParams {
                 search_mode: SearchMode::Exact,
@@ -2163,13 +2196,7 @@ mod tests {
             engine.contains("compaction::l0_trigger_reached("),
             "per-collection trigger"
         );
-        // do_compact's level-map invalidation and optimizer-cache invalidation
-        // are scoped to the collection; so is the size-ratio trigger (#2530 r2
-        // L-2: m7/m8/m9 survived without these).
-        assert!(
-            engine.contains(".filter(|f| owns_collection_file(&f.path))"),
-            "do_compact must invalidate only its own collection's optimizer entries"
-        );
+        // The restart test verifies optimizer invalidation against real files.
         assert!(
             engine
                 .contains("compaction::owns_sstable(data_dir, &f.path, &self.filesystem_factory)"),
