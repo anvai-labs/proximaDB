@@ -3026,7 +3026,11 @@ jobs:
   rust-integration-test-storage:
     name: Rust Integration Tests (storage)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # 60, like the other integration lanes. At 45 this job was cancelled
+    # twice on one pull request with identical timings: the storage tests
+    # passed after 31 and 32 minutes and the next step was cut off 11
+    # minutes in. A rerun cannot fix a limit that is reached every time.
+    timeout-minutes: 60
     # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
     # nothing here downloads its artifact; the lane compiles its own tests
     # from the shared dev-test rust-cache shape. The edge only serialized
