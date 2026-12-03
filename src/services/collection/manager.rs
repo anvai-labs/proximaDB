@@ -280,7 +280,7 @@ impl DataSizePass<'_> {
             return;
         };
         let Some(row) = self
-            .read_row(service, &identifier, collection_object_id, &mut taken)
+            .read_row(service, &identifier, collection_object_id)
             .await
         else {
             return;
@@ -292,7 +292,9 @@ impl DataSizePass<'_> {
         let target = target.unwrap_or_else(|| row.stored.saturating_add(delta).max(0));
         self.ledger.establish(collection_object_id, target);
         taken.settle();
-        if row.stored != target {
+        if row.stored != target || self.ledger.projection_pending(collection_object_id) {
+            self.ledger
+                .set_projection_pending(collection_object_id, true);
             self.writes.push(DataSizeRowWrite {
                 collection_object_id,
                 write: proximadb_catalog::TablePropertyWrite {
@@ -338,14 +340,12 @@ impl DataSizePass<'_> {
         }
     }
 
-    /// What the row stores, or nothing: forgotten when no row there records
-    /// exactly this collection, unprojected when it could not be read.
+    /// Read the selected row. A change after lookup leaves the target pending.
     async fn read_row(
         &mut self,
         service: &CollectionService,
         identifier: &crate::catalog::TableIdentifier,
         collection_object_id: u64,
-        taken: &mut TakenDelta<'_>,
     ) -> Option<DataSizeRow> {
         match service
             .read_data_size_row(self.catalog.as_ref(), identifier, collection_object_id)
@@ -353,8 +353,10 @@ impl DataSizePass<'_> {
         {
             Ok(row) => {
                 if row.is_none() {
-                    self.ledger.forget(collection_object_id);
-                    taken.settle();
+                    self.not_projected(
+                        collection_object_id,
+                        "the catalog row changed during the pass",
+                    );
                 }
                 row
             }
@@ -379,21 +381,22 @@ impl DataSizePass<'_> {
     /// without an in-place replace it drops the row and creates it again, which
     /// removes the row for a moment and discards its statistics.
     ///
-    /// A failed commit keeps every target: each is recorded already, and the
-    /// next pass finds its row differing and writes it again. A commit that
-    /// reports failure after its rows were applied is harmless for the same
-    /// reason: the next pass finds them equal to their targets and writes
-    /// nothing.
+    /// Retry an unconfirmed projection even when its in-memory row matches
+    /// the requested figure. A required remote snapshot may still be pending.
     async fn commit(&mut self) {
         if self.writes.is_empty() {
             return;
         }
-        let writes: Vec<proximadb_catalog::TablePropertyWrite> = self
+        let writes: Vec<_> = self
             .writes
             .iter()
-            .map(|write| write.write.clone())
+            .map(|write| (write.collection_object_id, write.write.clone()))
             .collect();
-        match self.catalog.set_table_properties(&writes).await {
+        match self
+            .catalog
+            .set_table_properties_for_collections(&writes)
+            .await
+        {
             Ok(()) => self.committed = true,
             Err(error) => {
                 let error = format!("the catalog commit failed: {error}");
@@ -2709,6 +2712,7 @@ impl CollectionService {
                     &write.collection_object_id.to_string(),
                 )
                 .await;
+                ledger.set_projection_pending(write.collection_object_id, false);
             }
         }
         // Once per pass, in total. A read-only replica answers every commit
@@ -2749,13 +2753,21 @@ impl CollectionService {
                 Self::collection_tenant_id(record).as_deref(),
                 crate::storage::metadata::collection_mapping::collection_table_identifier(config),
             );
-            if let Ok(true) = catalog.table_exists(&identifier).await {
+            if let Ok(row) = catalog.get_table(&identifier).await
+                && row
+                    .properties
+                    .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                    == Some(&collection_object_id.to_string())
+            {
                 return DataSizeRowLookup::Found(identifier);
             }
             // Renamed or dropped since the listing, or the catalog could not
             // tell: the index decides.
         }
-        match catalog.get_table_by_object_id(collection_object_id).await {
+        match catalog
+            .get_table_by_collection_id(collection_object_id)
+            .await
+        {
             Ok(Some(identifier)) => DataSizeRowLookup::Found(identifier),
             // The index is an in-memory map on every backend that mints object
             // ids, so `None` is the catalog's answer and not a failure. A
@@ -2779,7 +2791,11 @@ impl CollectionService {
             return Ok(None);
         }
         let schema = catalog.get_table(identifier).await?;
-        if schema.properties.get("collection.id") != Some(&collection_object_id.to_string()) {
+        if schema
+            .properties
+            .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+            != Some(&collection_object_id.to_string())
+        {
             return Ok(None);
         }
         Ok(Some(DataSizeRow {
@@ -4722,6 +4738,35 @@ mod tests {
                 .await?
                 .is_none()
         );
+        let adopted_collection_id = resolved.id.parse()?;
+        assert_ne!(adopted.object_id, Some(adopted_collection_id));
+        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("ordinary"),
+            Some("acme"),
+        )
+        .await?;
+        let ordinary = service
+            .collection_for_tenant("ordinary", Some("acme"))
+            .await?
+            .context("ordinary collection exists")?;
+        let ledger = AtRestLedger::default();
+        ledger.record(adopted_collection_id, 40);
+        ledger.record(ordinary.id.parse()?, 60);
+        let mut listed = [resolved, ordinary];
+        assert_eq!(
+            service
+                .apply_pending_data_size_bytes(&ledger, &mut listed)
+                .await,
+            2
+        );
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(40));
+        let ordinary_identifier =
+            TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "ordinary");
+        assert_eq!(row_figure(&catalog, &ordinary_identifier).await, Some(60));
+        ledger.record(adopted_collection_id, 2);
+        assert_eq!(service.project_data_size_bytes(&ledger).await, 0);
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(42));
         Ok(())
     }
 
@@ -5705,6 +5750,35 @@ mod tests {
         assert_eq!(row_figure(&catalog, &identifier).await, Some(400));
 
         // With nothing new and the row at target, nothing is written.
+        assert_eq!(tick(&env, &ledger).await?.0, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn data_size_bytes_retry_survives_an_already_visible_projection() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let appender = Arc::new(SwitchableAppender::new());
+        let env =
+            crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
+        let (_, object_id) = create_at_rest_collection(&env, "atrest_unconfirmed").await?;
+        let catalog = catalog_of(&env).await?;
+        let id = row_identifier("atrest_unconfirmed");
+        let ledger = AtRestLedger::default();
+        ledger.record(object_id, 400);
+
+        appender.fail_after_append.store(true, Ordering::SeqCst);
+        assert_eq!(tick(&env, &ledger).await?.0, 0);
+        appender.fail_after_append.store(false, Ordering::SeqCst);
+        // Model the visible row left by a catalog whose required remote
+        // publication failed after applying a batch.
+        catalog
+            .set_table_property(&id, DATA_SIZE_KEY, "400")
+            .await?;
+        appender.reset();
+        assert_eq!(tick(&env, &ledger).await?.0, 1);
+        assert_eq!(appender.append_calls(), 1);
+        assert_eq!(row_figure(&catalog, &id).await, Some(400));
         assert_eq!(tick(&env, &ledger).await?.0, 0);
         Ok(())
     }

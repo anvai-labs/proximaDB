@@ -112,12 +112,19 @@ pub enum ReloadOutcome {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogPublication {
+    Confirmed,
+    Refused,
+}
+
 /// File locations + cadence for the snapshot/compaction machinery. Present only
 /// when the catalog owns an on-disk WAL (via [`SystemCatalog::open`]); the
 /// injected-appender constructor ([`SystemCatalog::new`]) leaves it `None`, so
 /// snapshotting is a no-op there.
 struct SnapshotConfig {
     wal_path: PathBuf,
+    appender: Arc<crate::services::FramedTableWalAppender>,
     /// Durable home for the snapshot blob — local filesystem by default
     /// ([`LocalSnapshotStore`]) or object storage ([`ObjectStoreSnapshotStore`])
     /// for `s3/gs/az` deployments (Phase 5c).
@@ -502,6 +509,15 @@ impl SystemCatalog {
         let wal_path = wal_path.into();
         let appender = Arc::new(crate::services::FramedTableWalAppender::open(&wal_path).await?);
         let entries = appender.read_entries().await?;
+        let remote_staging = snapshot_store.requires_snapshot_on_commit();
+        let from_wal = || {
+            if !remote_staging {
+                return SystemCatalogState::from_wal_entries(&entries);
+            }
+            let state = SystemCatalogState::new();
+            state.replay_recoverable(&entries, remote_staging)?;
+            Ok::<_, anyhow::Error>(state)
+        };
 
         // TD-SPINE-2: sharded boot when the store supports it and the kill
         // switch is ON. The ROOT log's existence IS the mode — a published
@@ -563,7 +579,7 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         needs_shard_migration = claim_owner;
                         (
                             state,
@@ -589,7 +605,7 @@ impl SystemCatalog {
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
                         let published_seq = state.applied_seq();
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         replayed_root_wal = state.applied_seq() > published_seq;
                         (
                             state,
@@ -606,7 +622,7 @@ impl SystemCatalog {
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
                         let published_seq = state.applied_seq();
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         replayed_root_wal = state.applied_seq() > published_seq;
                         (
                             state,
@@ -624,17 +640,11 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         needs_shard_migration = true;
                         (state, read.version, read.generation, HashMap::new(), false)
                     }
-                    (None, None) => (
-                        SystemCatalogState::from_wal_entries(&entries)?,
-                        NO_VERSION,
-                        0,
-                        HashMap::new(),
-                        false,
-                    ),
+                    (None, None) => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                 }
             } else if snapshot_store.supports_sharded_publish() {
                 // Kill switch OFF on a store that COULD have sharding on.
@@ -661,7 +671,7 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         (
                             state,
                             legacy_read.version,
@@ -674,7 +684,7 @@ impl SystemCatalog {
                         let (state, versions) =
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         let legacy_generation =
                             legacy_read.map(|read| read.generation).unwrap_or(0);
                         needs_legacy_reseed = claim_owner;
@@ -695,16 +705,10 @@ impl SystemCatalog {
                                         snapshot_store.describe()
                                     )
                                 })?;
-                            state.replay(&entries)?;
+                            state.replay_recoverable(&entries, remote_staging)?;
                             (state, read.version, read.generation, HashMap::new(), false)
                         }
-                        None => (
-                            SystemCatalogState::from_wal_entries(&entries)?,
-                            NO_VERSION,
-                            0,
-                            HashMap::new(),
-                            false,
-                        ),
+                        None => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                     },
                 }
             } else {
@@ -714,16 +718,10 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         (state, read.version, read.generation, HashMap::new(), false)
                     }
-                    None => (
-                        SystemCatalogState::from_wal_entries(&entries)?,
-                        NO_VERSION,
-                        0,
-                        HashMap::new(),
-                        false,
-                    ),
+                    None => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                 }
             };
 
@@ -803,10 +801,11 @@ impl SystemCatalog {
             object_floor: AtomicU64::new(object_floor),
             collection_floor: AtomicU64::new(collection_floor),
             namespace_alloc: parking_lot::RwLock::new(namespace_alloc),
-            appender,
+            appender: appender.clone(),
             write_lock: tokio::sync::Mutex::new(()),
             snapshot: Some(SnapshotConfig {
                 wal_path,
+                appender,
                 store: snapshot_store,
                 threshold,
             }),
@@ -956,14 +955,48 @@ impl SystemCatalog {
     /// to check-and-insert under the same lock so two first requests for one
     /// tenant cannot receive different ids.
     async fn commit_batch_locked(&self, deltas: Vec<CatalogDelta>) -> Result<()> {
+        let touches_ids = deltas.iter().any(CatalogDelta::touches_ids_high_water);
+        self.append_catalog_batch_locked(deltas, touches_ids)
+            .await
+            .map(|_| ())
+    }
+
+    async fn append_catalog_batch_locked(
+        &self,
+        deltas: Vec<CatalogDelta>,
+        touches_ids: bool,
+    ) -> Result<CatalogPublication> {
+        // Waiting for the write lock can cross a fencing event.
+        anyhow::ensure!(
+            !self.is_read_only(),
+            "system catalog '{}' became read-only; route the write to the owning pod",
+            self.name
+        );
         self.check_namespace_tenant_placement(&deltas)?;
         let ops = deltas
             .iter()
             .map(|d| d.to_operation())
             .collect::<Result<Vec<_>>>()?;
         let entries = self.appender.append_operations(ops, None).await?;
+        if !deltas.is_empty()
+            && deltas
+                .iter()
+                .all(|delta| matches!(delta, CatalogDelta::SetTableProperty { .. }))
+        {
+            let applied_watermark = self.state.applied_seq();
+            anyhow::ensure!(
+                entries.len() == deltas.len()
+                    && entries
+                        .first()
+                        .is_some_and(|entry| entry.sequence_number > applied_watermark)
+                    && entries
+                        .windows(2)
+                        .all(|pair| pair[0].sequence_number < pair[1].sequence_number),
+                "catalog '{}' could not apply the property batch after its current WAL watermark",
+                self.name
+            );
+        }
         let applied = entries.len() as u64;
-        let touches_ids = deltas.iter().any(CatalogDelta::touches_ids_high_water);
         // TD-SPINE-2: capture the shard keys a `DropNamespace` retires
         // BEFORE the fold removes the namespace record (its tenant is the
         // shard attribution)...
@@ -1046,11 +1079,14 @@ impl SystemCatalog {
             // before acknowledging every DDL. Local catalogs retain the normal
             // threshold because their WAL itself is durable.
             if cfg.store.requires_snapshot_on_commit() || n >= cfg.threshold {
-                self.checkpoint_locked(cfg).await?;
-                self.commits_since_snapshot.store(0, Ordering::SeqCst);
+                let publication = self.checkpoint_locked(cfg).await?;
+                if publication == CatalogPublication::Confirmed {
+                    self.commits_since_snapshot.store(0, Ordering::SeqCst);
+                }
+                return Ok(publication);
             }
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     /// Retry a failed object-store publication before a control-plane caller
@@ -1194,7 +1230,10 @@ impl SystemCatalog {
     ///   (entries `<= watermark` are idempotently skipped). No loss.
     /// - after compaction: WAL holds only `> watermark`; boot seeds from the
     ///   snapshot then replays exactly those. No loss.
-    async fn checkpoint_locked(&self, cfg: &SnapshotConfig) -> Result<()> {
+    async fn checkpoint_locked(&self, cfg: &SnapshotConfig) -> Result<CatalogPublication> {
+        if self.is_read_only() {
+            return Ok(CatalogPublication::Refused);
+        }
         // TD-SPINE-2: the sharded publish path (default ON; kill switch
         // `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE` reverts to the legacy
         // whole-image branch below). Local/injected stores never support the
@@ -1235,7 +1274,7 @@ impl SystemCatalog {
                      stepping down to read-only and reloading its snapshot"
                 );
                 self.reload_from_store_locked(cfg).await?;
-                return Ok(());
+                return Ok(CatalogPublication::Refused);
             }
         }
 
@@ -1261,7 +1300,7 @@ impl SystemCatalog {
                 .collect();
             crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     /// TD-SPINE-2 (ADR-098 D1.3): the sharded checkpoint — publish ONLY the
@@ -1273,7 +1312,7 @@ impl SystemCatalog {
     /// older-but-consistent image and the owner's next publish (which
     /// re-serializes the same in-RAM shard image idempotently) heals it.
     /// **The write lock must be held.**
-    async fn checkpoint_sharded_locked(&self, cfg: &SnapshotConfig) -> Result<()> {
+    async fn checkpoint_sharded_locked(&self, cfg: &SnapshotConfig) -> Result<CatalogPublication> {
         let watermark = self.state.applied_seq();
         let generation = self.generation.load(Ordering::SeqCst);
 
@@ -1317,22 +1356,25 @@ impl SystemCatalog {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        use crate::services::catalog_snapshot_store::ShardCommit;
         let committed = match cfg.store.commit_shards(generation, &shard_writes).await? {
-            crate::services::catalog_snapshot_store::ShardCommit::Committed(versions) => versions,
-            crate::services::catalog_snapshot_store::ShardCommit::Fenced => {
-                // A newer writer owns at least one shard log. Our shards did
-                // not become the named tips; do NOT publish a root over
-                // them. Step down exactly like a fenced whole-image
-                // checkpoint (reload the winner's image, go read-only).
+            ShardCommit::Committed(versions) => versions,
+            refusal @ (ShardCommit::Fenced | ShardCommit::Conflict) => {
+                // A newer shard can exist without a root naming it. Honor
+                // the fence before reloading, even if the old root is still
+                // current or its reload fails.
+                if refusal == ShardCommit::Fenced {
+                    self.read_only.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!(
                     catalog = %self.name,
                     generation,
                     store = %cfg.store.describe(),
-                    "sharded catalog checkpoint was fenced by a newer pod on a \
-                     shard log; stepping down to read-only and reloading its snapshot"
+                    ?refusal,
+                    "catalog shard publication refused; reloading the published snapshot"
                 );
                 self.reload_from_store_locked(cfg).await?;
-                return Ok(());
+                return Ok(CatalogPublication::Refused);
             }
         };
 
@@ -1451,7 +1493,7 @@ impl SystemCatalog {
                 // A newer generation superseded this pod: the reload made it
                 // read-only (step-down), exactly as before.
                 if self.read_only.load(Ordering::SeqCst) {
-                    return Ok(());
+                    return Ok(CatalogPublication::Refused);
                 }
                 // TD-SPINE-2 R4: an equal-generation owner committed a root
                 // after this pod's coverage check, so the expected-parent CAS
@@ -1487,7 +1529,7 @@ impl SystemCatalog {
                 .collect();
             crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
         }
-        Ok(())
+        Ok(CatalogPublication::Confirmed)
     }
 
     // ── Phase 6b: cross-pod cache coherence (sinval-style invalidation) ───────
@@ -1522,7 +1564,9 @@ impl SystemCatalog {
                 // different counter space and must cross over (reload once).
                 let loaded = self.loaded_version.load(Ordering::SeqCst);
                 let loaded_is_root = self.loaded_version_is_root.load(Ordering::SeqCst);
-                if reload_needed(loaded, loaded_is_root, v, true) {
+                if reload_needed(loaded, loaded_is_root, v, true)
+                    || (self.is_read_only() && !self.pending_shards.lock().is_empty())
+                {
                     let _guard = self.write_lock.lock().await;
                     return self.reload_from_store_locked(cfg).await;
                 }
@@ -1576,7 +1620,14 @@ impl SystemCatalog {
     ) -> Result<ReloadOutcome> {
         let loaded = self.loaded_version.load(Ordering::SeqCst);
         let loaded_is_root = self.loaded_version_is_root.load(Ordering::SeqCst);
-        if !reload_needed(loaded, loaded_is_root, root_read.version, true) {
+        let superseded = root_read.generation > self.generation.load(Ordering::SeqCst);
+        let dirty = if superseded || self.is_read_only() {
+            self.pending_shards.lock().clone()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let restore_current = !dirty.is_empty() && loaded_is_root && root_read.version == loaded;
+        if !restore_current && !reload_needed(loaded, loaded_is_root, root_read.version, true) {
             // Another reload already pulled this version (or newer); never
             // reload an older root over a current one (monotonic reads).
             return Ok(ReloadOutcome::UpToDate);
@@ -1613,13 +1664,14 @@ impl SystemCatalog {
             // A whole-image reader may hold namespaces without a shard index.
             previous_accounts.extend(self.state.shard_keys());
         }
+        previous_accounts.extend(dirty.iter().cloned());
         let retired: Vec<_> = previous_accounts
             .into_iter()
             .filter(|account| !shard_index.contains_key(account))
             .collect();
         let mut changed = Vec::new();
         for (account, root_version) in &shard_index {
-            if known.get(account) == Some(root_version) {
+            if known.get(account) == Some(root_version) && !dirty.contains(account) {
                 continue;
             }
             let read = cfg.store.read_shard_version(account, *root_version).await?;
@@ -1654,7 +1706,11 @@ impl SystemCatalog {
         self.loaded_version_is_root.store(true, Ordering::SeqCst);
         self.loaded_generation
             .store(root_read.generation, Ordering::SeqCst);
-        let superseded = root_read.generation > self.generation.load(Ordering::SeqCst);
+        cfg.appender
+            .advance_sequence_floor(self.state.applied_seq());
+        if !dirty.is_empty() {
+            self.pending_shards.lock().clear();
+        }
         if superseded {
             self.read_only.store(true, Ordering::SeqCst);
         }
@@ -1756,6 +1812,8 @@ impl SystemCatalog {
         // outranks this pod's write generation, i.e. a newer pod owns the
         // catalog. Step down to read-only so we stop emitting writes the fence
         // would reject (reacquiring write ownership is the Phase 7 lease).
+        cfg.appender
+            .advance_sequence_floor(self.state.applied_seq());
         let superseded = read.generation > self.generation.load(Ordering::SeqCst);
         if superseded {
             self.read_only.store(true, Ordering::SeqCst);
@@ -1839,6 +1897,58 @@ impl SystemCatalog {
             .get_table(identifier)
             .map(|arc| (*arc).clone())
             .ok_or_else(|| anyhow!("Table '{}' not found", identifier))
+    }
+
+    /// Check the borrowed row identities under the writer lock before committing
+    /// any property. WAL replay of legacy name-only records is a separate concern.
+    async fn write_table_properties(
+        &self,
+        writes: Vec<(Option<u64>, TablePropertyWrite)>,
+    ) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' is read-only (a follower replica or superseded by a \
+                 newer pod); route the write to the owning pod",
+                self.name
+            ));
+        }
+        let _guard = self.write_lock.lock().await;
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' became read-only; route the write to the owning pod",
+                self.name
+            ));
+        }
+        for (expected, write) in &writes {
+            let row = self.require_table(&write.identifier)?;
+            if let Some(expected) = expected {
+                anyhow::ensure!(
+                    row.properties
+                        .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                        == Some(&expected.to_string()),
+                    "table '{}' no longer has collection ID {expected}",
+                    write.identifier
+                );
+            }
+        }
+        let publication = self
+            .append_catalog_batch_locked(
+                writes
+                    .into_iter()
+                    .map(|(_, write)| CatalogDelta::from(write))
+                    .collect(),
+                false,
+            )
+            .await?;
+        anyhow::ensure!(
+            publication == CatalogPublication::Confirmed,
+            "system catalog '{}' could not confirm publication of the property batch",
+            self.name
+        );
+        Ok(())
     }
 
     async fn create_namespace_inner(
@@ -2000,6 +2110,13 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
 
 #[async_trait]
 impl Catalog for SystemCatalog {
+    async fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> Result<Option<TableIdentifier>> {
+        self.state.get_table_by_collection_id(collection_id)
+    }
+
     fn identity_authority(&self) -> Option<&dyn proximadb_catalog::CatalogAuthority> {
         Some(self)
     }
@@ -2364,42 +2481,22 @@ impl Catalog for SystemCatalog {
         .await
     }
 
-    /// Field-level writes, and ONE commit for the whole batch (see the trait).
-    /// Every table is checked under the writer lock before anything is
-    /// appended, so a missing table is an error that writes nothing, and a
-    /// table dropped in between cannot turn a write into a silent no-op. The
-    /// commit is `SetTableProperty` deltas only: no `DropTable` and no
-    /// `UpsertTable`, so the rows' statistics, object ids, columns and layouts
-    /// stay exactly as they are. The commit path marks each row's account shard
-    /// dirty, so the next checkpoint republishes it.
-    ///
-    /// One commit is the point. Each commit appends to the WAL and, on an
-    /// object-store catalog, publishes a snapshot before it returns; a metering
-    /// pass that wrote its rows one at a time would pay that once per active
-    /// collection per tick.
     async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> Result<()> {
-        if writes.is_empty() {
-            return Ok(());
-        }
-        if self.read_only.load(Ordering::SeqCst) {
-            return Err(anyhow!(
-                "system catalog '{}' is read-only (a follower replica or superseded by a \
-                 newer pod); route the write to the owning pod",
-                self.name
-            ));
-        }
-        let _guard = self.write_lock.lock().await;
-        if self.read_only.load(Ordering::SeqCst) {
-            return Err(anyhow!(
-                "system catalog '{}' became read-only; route the write to the owning pod",
-                self.name
-            ));
-        }
-        for write in writes {
-            self.require_table(&write.identifier)?;
-        }
-        self.commit_batch_locked(writes.iter().cloned().map(CatalogDelta::from).collect())
+        self.write_table_properties(writes.iter().cloned().map(|write| (None, write)).collect())
             .await
+    }
+
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> Result<()> {
+        self.write_table_properties(
+            writes
+                .iter()
+                .map(|(expected, write)| (Some(*expected), write.clone()))
+                .collect(),
+        )
+        .await
     }
 
     // ── Physical/publication attributes (override the error defaults) ─────
@@ -3612,6 +3709,35 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn property_batch_below_the_watermark_cannot_report_success() -> Result<()> {
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+
+        let state = SystemCatalogState::new();
+        let id = TableIdentifier::new(nslevels(&["db"]), "items");
+        state.apply_committed(
+            100,
+            CatalogDelta::UpsertTable {
+                identifier: id.clone(),
+                schema: Box::new(vec_schema("items")),
+            },
+        );
+        let catalog = SystemCatalog::new("default", state, Arc::new(MemoryTableWalAppender::new()));
+        let key = "stats.data_size_bytes";
+        let error = catalog
+            .set_table_property(&id, key, "10")
+            .await
+            .expect_err("the unseeded appender issued a sequence below the effective watermark");
+        assert!(
+            error
+                .to_string()
+                .contains("could not apply the property batch"),
+            "{error:#}"
+        );
+        assert!(!catalog.get_table(&id).await?.properties.contains_key(key));
+        Ok(())
+    }
+
     /// `set_table_properties` is ONE commit for the whole batch: one WAL
     /// append carrying every row's `SetTableProperty`. A missing table in the
     /// batch is refused before anything is appended, so nothing is written.
@@ -3763,6 +3889,62 @@ mod tests {
             appender.calls.load(std::sync::atomic::Ordering::SeqCst) - calls_before,
             1,
             "the refused batch appended nothing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collection_conditional_property_batch_refuses_a_replacement_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cat = catalog(dir.path()).await;
+        let ns = nslevels(&["db"]);
+        let identifier = TableIdentifier::new(ns.clone(), "orders");
+        cat.create_namespace(&ns, HashMap::new()).await?;
+        let collection_schema = |collection_id: u64| {
+            let mut schema = vec_schema("orders");
+            schema.properties.insert(
+                proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY.to_string(),
+                collection_id.to_string(),
+            );
+            schema
+        };
+        let old = 41;
+        let replacement = 42;
+        cat.create_table(&identifier, collection_schema(old))
+            .await?;
+        assert!(cat.drop_table(&identifier, false).await?);
+        let replaced = cat
+            .create_table(&identifier, collection_schema(replacement))
+            .await?;
+        assert_ne!(replaced.object_id, Some(replacement));
+        let write = TablePropertyWrite {
+            identifier: identifier.clone(),
+            key: "stats.data_size_bytes".to_string(),
+            value: "400".to_string(),
+        };
+
+        let before = cat.appender.read_all_entries().await?.len();
+        let error = cat
+            .set_table_properties_for_collections(&[(old, write.clone())])
+            .await
+            .expect_err("an old collection ID cannot address the replacement");
+        assert!(
+            error.to_string().contains("no longer has collection ID"),
+            "{error:#}"
+        );
+        assert_eq!(cat.appender.read_all_entries().await?.len(), before);
+        assert!(
+            !cat.get_table(&identifier)
+                .await?
+                .properties
+                .contains_key(&write.key)
+        );
+
+        cat.set_table_properties_for_collections(&[(replacement, write.clone())])
+            .await?;
+        assert_eq!(
+            cat.get_table(&identifier).await?.properties.get(&write.key),
+            Some(&write.value)
         );
         Ok(())
     }
@@ -5430,6 +5612,168 @@ mod tests {
                 "orders"
             ))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn repeated_property_batch_publishes_after_failed_object_store_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let owner = open_owner_counting(&dir.path().join("owner.wal"), &ledger, &backing).await?;
+        owner.account_id_u32("acme").await?;
+        let ns = nslevels(&["acme", "sales"]);
+        owner
+            .create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        create_named(&owner, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns, "orders");
+        let key = "stats.data_size_bytes";
+
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(owner.set_table_property(&id, key, "400").await.is_err());
+        assert_eq!(
+            owner
+                .get_table(&id)
+                .await?
+                .properties
+                .get(key)
+                .map(String::as_str),
+            Some("400")
+        );
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+        owner.set_table_property(&id, key, "400").await?;
+
+        let fresh = open_owner_counting(&dir.path().join("fresh.wal"), &ledger, &backing).await?;
+        assert_eq!(
+            fresh
+                .get_table(&id)
+                .await?
+                .properties
+                .get(key)
+                .map(String::as_str),
+            Some("400")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn property_batch_reports_refusal_when_only_a_newer_shard_was_published() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let old = open_owner_counting(&dir.path().join("old.wal"), &ledger, &backing).await?;
+        old.account_id_u32("acme").await?;
+        let ns = nslevels(&["acme", "sales"]);
+        old.create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        create_named(&old, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns, "orders");
+
+        let newer = open_owner_counting(&dir.path().join("newer.wal"), &ledger, &backing).await?;
+        assert!(newer.generation() > old.generation());
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(
+            newer
+                .set_table_property(&id, "stats.data_size_bytes", "800")
+                .await
+                .is_err()
+        );
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+
+        let error = old
+            .set_table_property(&id, "stats.data_size_bytes", "400")
+            .await
+            .expect_err("a definitively refused shard cannot acknowledge the projection");
+        assert!(
+            error.to_string().contains("could not confirm publication"),
+            "{error:#}"
+        );
+        assert!(
+            old.is_read_only(),
+            "a newer shard alone fences the old owner"
+        );
+        assert!(
+            !old.get_table(&id)
+                .await?
+                .properties
+                .contains_key("stats.data_size_bytes"),
+            "a fenced reader must restore the published value"
+        );
+        let wal_len = old.appender.read_all_entries().await?.len();
+        let retry = old
+            .set_table_property(&id, "stats.data_size_bytes", "400")
+            .await
+            .expect_err("the superseded catalog must reject the retry");
+        assert!(retry.to_string().contains("read-only"), "{retry:#}");
+        assert_eq!(old.appender.read_all_entries().await?.len(), wal_len);
+        // Exercise the same locked seams reached by work queued before
+        // the writer detected the fence.
+        let _guard = old.write_lock.lock().await;
+        let waiting_ddl = old
+            .commit_batch_locked(vec![CatalogDelta::DropTable { identifier: id }])
+            .await
+            .expect_err("queued DDL must stop before appending after fencing");
+        assert!(
+            waiting_ddl.to_string().contains("read-only"),
+            "{waiting_ddl:#}"
+        );
+        let cfg = old
+            .snapshot
+            .as_ref()
+            .context("expected object-store snapshot")?;
+        assert!(matches!(
+            old.checkpoint_locked(cfg).await?,
+            CatalogPublication::Refused
+        ));
+        assert_eq!(old.appender.read_all_entries().await?.len(), wal_len);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_recovery_ignores_unpublished_metering_for_a_replaced_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let old_path = dir.path().join("old.wal");
+        let old = open_owner_counting(&old_path, &ledger, &backing).await?;
+        let ns = nslevels(&["acme", "sales"]);
+        old.account_id_u32("acme").await?;
+        old.create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        let first = create_named(&old, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns.clone(), "orders");
+        let key = crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY;
+        let winner = open_owner_counting(&dir.path().join("winner.wal"), &ledger, &backing).await?;
+        assert!(winner.drop_table(&id, false).await?);
+        let replacement = create_named(&winner, &ns, "orders").await?;
+        assert_ne!(first.object_id, replacement.object_id);
+        winner.set_table_property(&id, key, "22").await?;
+
+        // Simulate a pre-fix writer's persisted local retries with sequences
+        // beyond the winning root's watermark. None were published remotely.
+        let stale = CatalogDelta::SetTableProperty {
+            identifier: id.clone(),
+            key: key.to_string(),
+            value: "400".to_string(),
+        }
+        .to_operation()?;
+        let staged = old
+            .appender
+            .append_operations(vec![stale; 12], None)
+            .await?;
+        assert!(
+            staged.last().context("no staged entries")?.sequence_number
+                > winner.state.applied_seq()
+        );
+        drop(old);
+
+        let recovered = open_owner_counting(&old_path, &ledger, &backing).await?;
+        let row = recovered.get_table(&id).await?;
+        assert_eq!(row.object_id, replacement.object_id);
+        assert_eq!(row.properties.get(key).map(String::as_str), Some("22"));
         Ok(())
     }
 

@@ -62,7 +62,7 @@ use crate::schema::{apply_evolution, validate_schema};
 use crate::{
     Catalog, CatalogHealth, CatalogIndex, CatalogMlopsAssetExt, CatalogNamespace,
     CatalogPartitionSpec, CatalogSchemaEvolution, CatalogSortOrder, CatalogTableSchema,
-    CatalogTableStatistics, TableIdentifier,
+    CatalogTableStatistics, TableIdentifier, TablePropertyWrite,
 };
 
 /// Plain Rust configuration for the native catalog.
@@ -153,7 +153,8 @@ pub struct NativeCatalog {
     /// Serializes cold control-plane model registry read-modify-write commands.
     /// This avoids lost alias/evidence updates without touching the serving
     /// data path.
-    mlops_mutation_lock: Mutex<()>,
+    // Serializes property writes with name reuse on the owning Native catalog.
+    table_lifecycle_lock: Mutex<()>,
     /// u64 lets the allocator report u32 exhaustion instead of wrapping.
     account_floor: AtomicU64,
     /// ADR-031 Phase 4a: transient namespace-key → u16 map, so every collection
@@ -599,7 +600,7 @@ impl NativeCatalog {
             stable_ids: crate::id_allocator::CatalogIdService::new(),
             account_registry: DashMap::new(),
             account_registry_write_lock: Mutex::new(()),
-            mlops_mutation_lock: Mutex::new(()),
+            table_lifecycle_lock: Mutex::new(()),
             account_floor: AtomicU64::new(1),
             namespace_registry: DashMap::new(),
             namespace_floor: AtomicU32::new(1),
@@ -1060,7 +1061,7 @@ impl NativeCatalog {
                 .collect()
         };
         for ns in namespaces {
-            for name in self.io_list_json_stems(&Self::tables_dir_rel(&ns)).await {
+            for name in self.io_list_json_stems(&Self::tables_dir_rel(&ns)).await? {
                 let id = TableIdentifier::new(ns.clone(), name);
                 if let Some(meta) = read_meta!(&Self::table_metadata_rel(&id)) {
                     self.fold_identity_high_water(&meta.schema);
@@ -1073,7 +1074,7 @@ impl NativeCatalog {
 
         // 2) Oid-keyed authority files (flat, not namespace-partitioned). Recover
         // identity from each self-describing file; dedupe against the legacy scan.
-        for stem in self.io_list_json_stems(&Self::objects_dir_rel()).await {
+        for stem in self.io_list_json_stems(&Self::objects_dir_rel()).await? {
             let Ok(oid) = stem.parse::<u64>() else {
                 continue; // not an oid file (e.g. _migration.json lives elsewhere)
             };
@@ -1393,33 +1394,44 @@ impl NativeCatalog {
         }
     }
 
-    /// List the `.json` file stems directly under a key prefix.
-    async fn io_list_json_stems(&self, rel: &str) -> Vec<String> {
+    /// List JSON stems. An unavailable root is not an empty namespace.
+    async fn io_list_json_stems(&self, rel: &str) -> Result<Vec<String>> {
         let mut stems = Vec::new();
         match &self.fs {
             None => {
-                if let Ok(mut entries) = fs::read_dir(self.local_path(rel)).await {
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let path = entry.path();
-                        if path.extension().is_some_and(|ext| ext == "json")
-                            && let Some(stem) = path.file_stem()
-                        {
-                            stems.push(stem.to_string_lossy().to_string());
-                        }
+                let mut entries = match fs::read_dir(self.local_path(rel)).await {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stems),
+                    Err(error) => return Err(error.into()),
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "json")
+                        && let Some(stem) = path.file_stem()
+                    {
+                        stems.push(stem.to_string_lossy().to_string());
                     }
                 }
             }
             Some(fs) => {
-                if let Ok(entries) = fs.list(&self.fs_url(rel)).await {
-                    for entry in entries {
-                        if let Some(stem) = entry.name.strip_suffix(".json") {
-                            stems.push(stem.to_string());
-                        }
+                let entries = match fs.list(&self.fs_url(rel)).await {
+                    Ok(entries) => entries,
+                    Err(FilesystemError::NotFound(_)) => return Ok(stems),
+                    Err(FilesystemError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(stems);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                for entry in entries {
+                    if let Some(stem) = entry.name.strip_suffix(".json") {
+                        stems.push(stem.to_string());
                     }
                 }
             }
         }
-        stems
+        Ok(stems)
     }
 
     /// Backend reachability check for health reporting.
@@ -1541,6 +1553,52 @@ impl NativeCatalog {
         self.tables.write().await.insert(key, meta.clone());
 
         Ok(meta)
+    }
+
+    async fn write_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+        expected_collection_id: Option<u64>,
+    ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        if !self.table_exists(identifier).await? {
+            return Err(anyhow!("Table '{}' not found", identifier));
+        }
+        let mut meta: TableMetadata = if expected_collection_id.is_some() {
+            // A reader that opened the previous row before replacement can
+            // still fill the cache afterward. The write check needs authority.
+            let bytes = self
+                .read_table_bytes(identifier)
+                .await?
+                .ok_or_else(|| anyhow!("Table '{identifier}' not found"))?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            self.load_table(identifier).await?
+        };
+        if let Some(expected) = expected_collection_id {
+            anyhow::ensure!(
+                meta.schema
+                    .properties
+                    .get(crate::table_properties::COLLECTION_ID_PROPERTY)
+                    == Some(&expected.to_string()),
+                "table '{identifier}' no longer has collection ID {expected}"
+            );
+        }
+        meta.schema
+            .properties
+            .insert(key.to_string(), value.to_string());
+        self.save_table(&meta).await?;
+
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+
+        debug!(
+            "Set property {} on table {} of catalog {}",
+            key, identifier, self.name
+        );
+        Ok(())
     }
 
     /// Save table metadata to storage
@@ -1896,6 +1954,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         schema: CatalogTableSchema,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Validate schema
         // ADR-077 M1: normalize BEFORE validating. A creation path may legitimately
         // hand us a UNIQUE recorded only in the projection — `CREATE TABLE … UNIQUE(x)`
@@ -1957,6 +2016,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         schema: CatalogTableSchema,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut schema = schema;
         crate::schema::normalize_identity(&mut schema);
         validate_schema(&schema)?;
@@ -2031,6 +2091,7 @@ impl Catalog for NativeCatalog {
     }
 
     async fn drop_table(&self, identifier: &TableIdentifier, purge: bool) -> Result<bool> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // TD-PATH-2: persist the high-water BEFORE removing anything — the
         // dropped table's file is the only other record of its ids once the
         // index entry goes, and this process may hold mints (object-only:
@@ -2097,7 +2158,7 @@ impl Catalog for NativeCatalog {
         let mut out: Vec<TableIdentifier> = Vec::new();
         for name in self
             .io_list_json_stems(&Self::tables_dir_rel(namespace))
-            .await
+            .await?
         {
             let id = TableIdentifier::new(namespace.to_vec(), name);
             if seen.insert(id.to_fqn()) {
@@ -2151,6 +2212,7 @@ impl Catalog for NativeCatalog {
     }
 
     async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Load existing table
         let mut meta = self.load_table(from).await?;
 
@@ -2196,6 +2258,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         evolution: CatalogSchemaEvolution,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         // Apply evolution
@@ -2222,6 +2285,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         primary: Option<crate::CatalogPrimaryPod>,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Read-modify-write the per-table metadata. Mirrors the
         // evolve_schema pattern: load (cache or disk), mutate, persist,
         // invalidate. The `updated_at` bump matters so downstream
@@ -2240,6 +2304,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         layouts: Vec<crate::CatalogStorageLayout>,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Read-modify-write the per-table metadata, mirroring set_primary_pod:
         // load (cache or disk), replace storage_layouts, persist, invalidate.
         // A physical/publication attribute → no schema_version bump. The
@@ -2259,7 +2324,7 @@ impl Catalog for NativeCatalog {
         expected_revision: u64,
         mutation: crate::mlops::CatalogModelRegistryMutation,
     ) -> Result<CatalogTableSchema> {
-        let _guard = self.mlops_mutation_lock.lock().await;
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         let mut asset = meta
             .schema
@@ -2313,6 +2378,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         index: CatalogIndex,
     ) -> Result<CatalogIndex> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         // Check index doesn't exist
@@ -2360,6 +2426,7 @@ impl Catalog for NativeCatalog {
     }
 
     async fn drop_index(&self, identifier: &TableIdentifier, index_name: &str) -> Result<bool> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         let initial_len = meta.schema.indexes.len();
@@ -2421,6 +2488,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         stats: CatalogTableStatistics,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.statistics = Some(stats.clone());
         meta.updated_at = proximadb_kernel::time::now_unix_ms();
@@ -2446,22 +2514,18 @@ impl Catalog for NativeCatalog {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        if !self.table_exists(identifier).await? {
-            return Err(anyhow!("Table '{}' not found", identifier));
+        self.write_table_property(identifier, key, value, None)
+            .await
+    }
+
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> Result<()> {
+        for (expected, write) in writes {
+            self.write_table_property(&write.identifier, &write.key, &write.value, Some(*expected))
+                .await?;
         }
-        let mut meta = self.load_table(identifier).await?;
-        meta.schema
-            .properties
-            .insert(key.to_string(), value.to_string());
-        self.save_table(&meta).await?;
-
-        self.cache
-            .invalidate_table_in_catalog(&self.name, identifier);
-
-        debug!(
-            "Set property {} on table {} of catalog {}",
-            key, identifier, self.name
-        );
         Ok(())
     }
 
@@ -2482,6 +2546,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         spec: CatalogPartitionSpec,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.partition_spec = Some(spec);
         meta.updated_at = proximadb_kernel::time::now_unix_ms();
@@ -2512,6 +2577,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         order: CatalogSortOrder,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.sort_order = Some(order);
         meta.updated_at = proximadb_kernel::time::now_unix_ms();

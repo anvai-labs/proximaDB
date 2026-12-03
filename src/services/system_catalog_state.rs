@@ -613,6 +613,17 @@ impl SystemCatalogState {
     /// Fold a canonical-WAL slice into the current state (idempotent on
     /// `sequence_number`).
     pub fn replay(&self, entries: &[CanonicalWalEntry]) -> Result<()> {
+        self.replay_recoverable(entries, false)
+    }
+
+    /// Remote snapshots are the acknowledgment point for metering writes.
+    /// Their local name-only staging entries cannot identify a collection
+    /// after ownership changes, so they must not modify the recovered image.
+    pub(super) fn replay_recoverable(
+        &self,
+        entries: &[CanonicalWalEntry],
+        remote_staging: bool,
+    ) -> Result<()> {
         let mut inner = self.inner.write();
         for entry in entries {
             if entry.sequence_number <= inner.applied_seq {
@@ -620,6 +631,15 @@ impl SystemCatalogState {
             }
             if let CanonicalOperation::CatalogMutation { bytes, .. } = &entry.operation {
                 let delta = CatalogDelta::decode(bytes)?;
+                if remote_staging
+                    && matches!(
+                        &delta,
+                        CatalogDelta::SetTableProperty { key, .. }
+                            if key == crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY
+                    )
+                {
+                    continue;
+                }
                 inner.apply(delta);
                 inner.applied_seq = entry.sequence_number;
             }
@@ -654,6 +674,32 @@ impl SystemCatalogState {
     /// the catalog. The index is rebuilt from schemas on every recovery path.
     pub fn get_table_by_object_id(&self, object_id: u64) -> Option<TableIdentifier> {
         self.inner.read().object_ids.get(&object_id).cloned()
+    }
+
+    pub(super) fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> Result<Option<TableIdentifier>> {
+        let inner = self.inner.read();
+        let expected = collection_id.to_string();
+        let matches = |schema: &CatalogTableSchema| {
+            schema
+                .properties
+                .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                == Some(&expected)
+        };
+        if let Some(identifier) = inner.object_ids.get(&collection_id)
+            && inner.tables.get(identifier).is_some_and(|row| matches(row))
+        {
+            return Ok(Some(identifier.clone()));
+        }
+        let mut rows = inner.tables.iter().filter(|(_, schema)| matches(schema));
+        let first = rows.next().map(|(identifier, _)| identifier.clone());
+        anyhow::ensure!(
+            rows.next().is_none(),
+            "multiple rows have collection ID {collection_id}"
+        );
+        Ok(first)
     }
 
     /// List the tables in a namespace. Replaces `NativeCatalog`'s per-call

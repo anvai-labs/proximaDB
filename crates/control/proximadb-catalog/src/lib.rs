@@ -2655,6 +2655,46 @@ pub trait Catalog: Send + Sync {
         }
     }
 
+    /// Resolve the collection's system-owned ID, including SQL vector tables
+    /// whose table object ID was allocated before the collection was adopted.
+    async fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> anyhow::Result<Option<TableIdentifier>> {
+        if self.identity_authority().is_none() {
+            return Ok(None);
+        }
+        let expected = collection_id.to_string();
+        let id_property = table_properties::COLLECTION_ID_PROPERTY;
+        if let Some(identifier) = self.get_table_by_object_id(collection_id).await?
+            && self
+                .get_table(&identifier)
+                .await?
+                .properties
+                .get(id_property)
+                == Some(&expected)
+        {
+            return Ok(Some(identifier));
+        }
+        let mut matched = None;
+        for identifier in self.list_all_tables_in_scope(None).await? {
+            if self
+                .get_table(&identifier)
+                .await?
+                .properties
+                .get(id_property)
+                == Some(&expected)
+            {
+                anyhow::ensure!(
+                    matched.is_none(),
+                    "multiple rows have collection ID {collection_id}"
+                );
+                matched = Some(identifier);
+            }
+        }
+        Ok(matched)
+    }
+
     /// Resolve a namespace's levels from its stable catalog `object_id`
     /// (ADR-031 / TD-181) — the namespace analogue of `get_table_by_object_id`.
     /// Default `Ok(None)` for external/federated catalogs that don't mint
@@ -2814,6 +2854,20 @@ pub trait Catalog: Send + Sync {
             self.set_table_property(&write.identifier, &write.key, &write.value)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Check each named row's stable collection ID before writing its property.
+    /// Backends with a catalog writer lock hold it across the check and commit.
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            writes.is_empty(),
+            "catalog '{}' does not support collection-conditional property writes",
+            self.name()
+        );
         Ok(())
     }
 

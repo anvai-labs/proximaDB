@@ -63,6 +63,9 @@ pub enum ShardCommit {
     /// versions it does not own — step down and reload instead. Shards that
     /// did land are harmless: the root still names their predecessors.
     Fenced,
+    /// A concurrent writer claimed the successor, with no higher generation
+    /// established. Retry after reloading the published root.
+    Conflict,
 }
 
 /// Durable, atomically-replaceable home for the catalog snapshot blob.
@@ -161,9 +164,9 @@ pub trait CatalogSnapshotStore: Send + Sync {
     /// Commit the given account shards at `generation`. Each shard is its own
     /// manifest log (CAS on the successor slot, fenced on generation), so a
     /// stale writer is rejected before any root is moved. Returns the new
-    /// per-account versions, or [`ShardCommit::Fenced`] when any shard log
-    /// was claimed/fenced by a newer writer (the caller must step down, not
-    /// publish a root referencing versions it does not own).
+    /// per-account versions. A higher generation fences the caller. A
+    /// conflicting successor without a higher generation allows a retry.
+    /// Neither refusal permits publishing a root for this batch.
     async fn commit_shards(
         &self,
         _generation: u64,
@@ -687,12 +690,24 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                 CommitOutcome::Committed(version) => {
                     versions.insert(account.clone(), version);
                 }
-                // Fenced on the shard (stale generation) or lost the successor
-                // slot to a same-or-newer writer: either way this writer does
-                // not own that shard's tip, so it must not publish a root
-                // naming it. Shards that already landed are harmless — the
-                // root still references their predecessors.
-                CommitOutcome::Conflict { .. } => return Ok(ShardCommit::Fenced),
+                CommitOutcome::Conflict { latest } => {
+                    // The manifest log reports both generation rejection and
+                    // successor contention as conflicts. The conflicting tip
+                    // distinguishes lost ownership from a retryable CAS loss.
+                    if let Some(version) = latest {
+                        let (observed_generation, _) =
+                            committer.read_fenced(version).await.with_context(|| {
+                                format!(
+                                    "reading conflicting catalog shard '{account}' at {}@{version}",
+                                    self.label
+                                )
+                            })?;
+                        if observed_generation > generation {
+                            return Ok(ShardCommit::Fenced);
+                        }
+                    }
+                    return Ok(ShardCommit::Conflict);
+                }
             }
         }
         Ok(ShardCommit::Committed(versions))
@@ -1092,7 +1107,9 @@ mod tests {
             .await?
         {
             ShardCommit::Committed(versions) => versions,
-            ShardCommit::Fenced => panic!("first shard commit must land"),
+            ShardCommit::Fenced | ShardCommit::Conflict => {
+                panic!("first shard commit must land")
+            }
         };
         assert_eq!(committed["acme"], 0);
         assert_eq!(committed["globex"], 0);
