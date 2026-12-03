@@ -140,3 +140,96 @@ async fn no_collection_id_is_reissued_across_repeated_restarts() -> Result<()> {
     }
     Ok(())
 }
+
+/// A WAL appender over memory that records the `ReserveIds` deltas each
+/// commit carries and, when armed, refuses any commit that reserves a typed
+/// collection id.
+#[derive(Default)]
+struct ReservationAppender {
+    inner: crate::services::MemoryTableWalAppender,
+    reservations: std::sync::Mutex<Vec<(u64, u32)>>,
+    refuse_typed: std::sync::atomic::AtomicBool,
+}
+
+impl ReservationAppender {
+    fn reservations(&self) -> Vec<(u64, u32)> {
+        self.reservations
+            .lock()
+            .map(|reservations| reservations.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::services::record_store::TableWalAppender for ReservationAppender {
+    async fn append_operations(
+        &self,
+        operations: Vec<proximadb_storage_common::CanonicalOperation>,
+        tenant_id: Option<String>,
+    ) -> Result<Vec<proximadb_storage_common::CanonicalWalEntry>> {
+        use crate::services::system_catalog_state::CatalogDelta;
+        for operation in &operations {
+            if let proximadb_storage_common::CanonicalOperation::CatalogMutation { bytes, .. } =
+                operation
+                && let CatalogDelta::ReserveIds {
+                    object_id,
+                    collection_id,
+                } = CatalogDelta::decode(bytes)?
+            {
+                if collection_id != 0 && self.refuse_typed.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    anyhow::bail!("injected: the typed reservation is not durable");
+                }
+                if let Ok(mut reservations) = self.reservations.lock() {
+                    reservations.push((object_id, collection_id));
+                }
+            }
+        }
+        self.inner.append_operations(operations, tenant_id).await
+    }
+}
+
+/// A collection create reserves its object id and its typed collection id
+/// in ONE catalog commit, not one per id: on an object-store catalog every
+/// commit is a snapshot publish under the write lock.
+#[tokio::test]
+async fn a_create_reserves_both_ids_in_one_commit() -> Result<()> {
+    let appender = std::sync::Arc::new(ReservationAppender::default());
+    let env = crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
+    let id = create_collection_as_rest(&env, "one_commit").await?;
+    let reservations = appender.reservations();
+    assert_eq!(
+        reservations.len(),
+        1,
+        "one reservation commit per create; got {reservations:?}"
+    );
+    let (object_id, collection_id) = reservations[0];
+    assert_eq!(object_id.to_string(), id, "it reserves the collection's id");
+    assert_ne!(collection_id, 0, "and its typed collection id");
+    Ok(())
+}
+
+/// A typed reservation that is not durable refuses the create. It used to be
+/// swallowed, and the collection was created on the legacy storage path.
+#[tokio::test]
+async fn a_failed_typed_reservation_refuses_the_create() -> Result<()> {
+    let appender = std::sync::Arc::new(ReservationAppender::default());
+    let env = crate::testing::collection_service_on_system_catalog_with(appender.clone()).await?;
+    appender
+        .refuse_typed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = env.create_collection(&vector_config("refused", 4)).await;
+    let created = outcome
+        .as_ref()
+        .ok()
+        .and_then(|response| response.collection.as_ref());
+    assert!(
+        created.is_none(),
+        "the create must be refused when its typed id cannot be reserved; got {created:?}"
+    );
+    assert!(
+        env.collection("refused").await?.is_none(),
+        "no collection may exist after a refused create"
+    );
+    Ok(())
+}

@@ -452,7 +452,7 @@ impl NativeCatalog {
         let ns = self.get_namespace(&identifier.namespace).await?;
         if let Some(account) = ns.account_id.as_deref() {
             self.mint_stable_identity(account, &identifier.namespace.join("."), schema)
-                .await;
+                .await?;
         }
         Ok(())
     }
@@ -548,8 +548,12 @@ impl NativeCatalog {
         namespace_key: &str,
         existing_ns: Option<u16>,
         existing_coll: Option<u32>,
-    ) -> Option<(u32, u16, u32)> {
-        let account = self.account_u32(account_str).await?; // None → legacy
+    ) -> Result<Option<(u32, u16, u32)>> {
+        // `None` → no account → legacy. A registry write that fails is an
+        // error, never a silent fall back to the legacy path.
+        let Some(account) = self.ensure_account_u32(account_str).await? else {
+            return Ok(None);
+        };
         // TD-PATH-2: a fresh process's per-scope allocators start at 1, so a
         // scope whose tables never loaded this run would re-mint from 1 —
         // possibly a DROPPED collection's id (its `accounts/{a}/{n}/{c}` root
@@ -581,13 +585,10 @@ impl NativeCatalog {
         let coll = existing_coll.unwrap_or_else(|| self.stable_ids.mint_collection_id(account, ns));
         self.identity_hw_collection
             .fetch_max(coll, Ordering::Relaxed);
-        // Durable before the caller can stamp the id onto a schema. A failed
-        // write degrades to today's behavior (the created table's own metadata
-        // still records the id), never worse.
-        if let Err(error) = self.persist_identity_high_water().await {
-            warn!("identity high-water sidecar write failed: {error}");
-        }
-        Some((account, ns, coll))
+        // In memory only: each caller persists the high-water before the ids
+        // are used (the pre-mints before they return, fail closed; the create
+        // paths before they write the metadata carrying them).
+        Ok(Some((account, ns, coll)))
     }
 
     /// ADR-031 Phase 4a: mint the per-scope typed identity (`stable_namespace_id`
@@ -603,7 +604,7 @@ impl NativeCatalog {
         account_str: &str,
         namespace_key: &str,
         schema: &mut CatalogTableSchema,
-    ) {
+    ) -> Result<()> {
         if let Some((_acct, ns, coll)) = self
             .resolve_typed_triple(
                 account_str,
@@ -611,11 +612,12 @@ impl NativeCatalog {
                 schema.stable_namespace_id,
                 schema.stable_collection_id,
             )
-            .await
+            .await?
         {
             schema.stable_namespace_id = Some(ns);
             schema.stable_collection_id = Some(coll);
         }
+        Ok(())
     }
 
     /// ADR-031 Phase 4a: recover the per-scope allocator floors from a loaded
@@ -1875,10 +1877,31 @@ impl crate::CatalogAuthority for NativeCatalog {
         // Phase 4c pre-mint: a fresh typed triple (no existing values) via the
         // shared `resolve_typed_triple`. The caller stamps it onto the schema
         // before create_table, whose `mint_stable_identity` then preserves it
-        // (idempotent — no double-mint).
-        Ok(self
+        // (idempotent — no double-mint). It names a typed storage root before
+        // any table file records it, so it is durable before it is returned
+        // (fail closed).
+        let triple = self
             .resolve_typed_triple(account, namespace_key, None, None)
-            .await)
+            .await?;
+        if triple.is_some() {
+            self.persist_identity_high_water().await?;
+        }
+        Ok(triple)
+    }
+
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> Result<(u64, Option<(u32, u16, u32)>)> {
+        // Both ids in one sidecar write (fail closed): one tmp write + fsync +
+        // rename per create, instead of one per id.
+        let object_id = self.mint_object_id(None);
+        let triple = self
+            .resolve_typed_triple(account, namespace_key, None, None)
+            .await?;
+        self.persist_identity_high_water().await?;
+        Ok((object_id, triple))
     }
 
     async fn account_id_u32(&self, account: &str) -> Result<Option<u32>> {
@@ -2868,19 +2891,25 @@ mod tests {
 
         // No account → legacy, no typed identity (mixed-read-safe).
         let mut legacy = CatalogTableSchema::new("legacy");
-        cat.mint_stable_identity("", "ns", &mut legacy).await;
+        cat.mint_stable_identity("", "ns", &mut legacy)
+            .await
+            .expect("mint");
         assert!(legacy.stable_namespace_id.is_none());
         assert!(legacy.stable_collection_id.is_none());
 
         // Account present → per-scope compact ids minted.
         let mut a1 = CatalogTableSchema::new("a1");
-        cat.mint_stable_identity("acct", "ns1", &mut a1).await;
+        cat.mint_stable_identity("acct", "ns1", &mut a1)
+            .await
+            .expect("mint");
         assert_eq!(a1.stable_namespace_id, Some(1), "first ns in acct = 1");
         assert_eq!(a1.stable_collection_id, Some(1), "first coll = 1");
 
         // Same namespace, new collection → SAME namespace id, NEXT collection id.
         let mut a2 = CatalogTableSchema::new("a2");
-        cat.mint_stable_identity("acct", "ns1", &mut a2).await;
+        cat.mint_stable_identity("acct", "ns1", &mut a2)
+            .await
+            .expect("mint");
         assert_eq!(
             a2.stable_namespace_id,
             Some(1),
@@ -2894,7 +2923,9 @@ mod tests {
         // namespace's first collection is 3 (not 1): re-starting at 1 would
         // re-issue a dropped collection's `accounts/{a}/{n}/{c}` root.
         let mut b1 = CatalogTableSchema::new("b1");
-        cat.mint_stable_identity("acct", "ns2", &mut b1).await;
+        cat.mint_stable_identity("acct", "ns2", &mut b1)
+            .await
+            .expect("mint");
         assert_eq!(b1.stable_namespace_id, Some(2), "new ns = 2");
         assert_eq!(
             b1.stable_collection_id,
@@ -2908,7 +2939,9 @@ mod tests {
         let (cat, _d) = catalog_in_tempdir().await;
         // Same account string → same account u32 (registry lookup-or-mint).
         let mut a = CatalogTableSchema::new("a");
-        cat.mint_stable_identity("acct", "ns", &mut a).await;
+        cat.mint_stable_identity("acct", "ns", &mut a)
+            .await
+            .expect("mint");
         let acct_u32_a = cat.account_u32("acct").await.expect("account resolved");
         // A second call for the same account must NOT re-mint a different u32.
         let acct_u32_b = cat.account_u32("acct").await.expect("account resolved");
@@ -3000,7 +3033,9 @@ mod tests {
 
         // create_table's mint path: `mint_stable_identity` MUST preserve the
         // pre-stamped values (idempotent) — not re-mint new ones.
-        cat.mint_stable_identity("acct", "ns1", &mut schema).await;
+        cat.mint_stable_identity("acct", "ns1", &mut schema)
+            .await
+            .expect("mint");
         assert_eq!(
             schema.stable_namespace_id,
             Some(ns),
@@ -3215,6 +3250,32 @@ mod tests {
         assert!(
             next > reserved,
             "{next} re-issues (or precedes) the id {reserved} allocated before the restart"
+        );
+    }
+
+    /// A pre-mint whose reservation cannot be made durable is refused, never
+    /// returned (it used to warn and hand the ids out). The sidecar write is
+    /// made to fail by occupying its temp path with a directory.
+    #[tokio::test]
+    async fn a_pre_mint_whose_reservation_fails_is_refused() {
+        let (cat, dir) = catalog_in_tempdir().await;
+        // Mint the account first: its registry write is not under test.
+        crate::CatalogAuthority::account_id_u32(&cat, "acct")
+            .await
+            .expect("account");
+        std::fs::create_dir_all(dir.path().join("cat/_syscat/identity_high_water.json.tmp"))
+            .expect("block the sidecar write");
+        assert!(
+            crate::CatalogAuthority::mint_collection_typed_identity(&cat, "acct", "acct.default")
+                .await
+                .is_err(),
+            "a typed pre-mint must fail when its reservation is not durable"
+        );
+        assert!(
+            crate::CatalogAuthority::allocate_collection_identity(&cat, "acct", "acct.default")
+                .await
+                .is_err(),
+            "a collection identity must fail when its reservation is not durable"
         );
     }
 
