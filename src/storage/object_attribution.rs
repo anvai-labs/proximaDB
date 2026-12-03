@@ -79,7 +79,7 @@
 //!   location when it carries one, else the first storage location
 //!   (`src/graph/service_engine_factory.rs:104-107`,
 //!   `src/network/shared_services.rs:2382-2387`) and builds the engine with
-//!   its WAL on (`src/graph/service_engine_factory.rs:124-139`,
+//!   its WAL on (`src/graph/service_engine_factory.rs:127-139`,
 //!   `src/graph/service.rs:1089`), so a named tenant's graph writes
 //!   `graphs/{tenant}/{graph}/data/wal/…` and snapshots beside it
 //!   (`crates/modalities/proximadb-orion-engine/src/persistence.rs`). The
@@ -99,7 +99,7 @@
 //!   AXIS event log is the collection's: the manager roots it at the
 //!   collection's storage assignment, else at the first storage location
 //!   (`get_queue_url`, `src/index/axis/eventlog/event_log_manager.rs:268`;
-//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1785-1789`),
+//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`),
 //!   so its key names the tenant when the base does, and otherwise resolves
 //!   by collection id like any collection root. A base recorded with a
 //!   trailing slash gives `tenants/{tenant}//queue/queue/…`: the one empty

@@ -1272,7 +1272,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
       or the same below the manager's base when the collection has no storage assignment;
       production sets that base to the first storage location
-      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1785-1789`).
+      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`).
       `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
       `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:251`,
       through `event_log_state_path`, line 146) the second. Production builds one
@@ -1327,7 +1327,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `storage_config.base_url` when it carries one, else the service's base storage URL
       (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
       else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
-      with its WAL on at `src/graph/service_engine_factory.rs:124-139` (recovery:
+      with its WAL on at `src/graph/service_engine_factory.rs:127-139` (recovery:
       `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
       a bare `{graph_id}` for the default one, so the key names the tenant in the first case
       and none in the second: the tenant's, or unattributed with the graph reason, as for the
