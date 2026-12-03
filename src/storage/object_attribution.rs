@@ -45,7 +45,7 @@
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner; with no claiming row, Unattributed `AmbiguousTypedRoot` on a good read (never a drop leftover) and Unresolved on a failed one | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by collection id alone; no live id is a drop leftover (unresolved on a failed read) | `AxisManager::collection_of_index_persist_key` |
+//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by collection id alone; no live id claims the key: Unattributed `UnclaimedIndexFile` on a good read (never a drop leftover), Unresolved on a failed one | `AxisManager::collection_of_index_persist_key` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
@@ -129,15 +129,22 @@
 //! * **A failed catalog read never produces `Unattributed`.** Without the
 //!   catalog the scan cannot tell a dropped collection from a live one; at a
 //!   collection store it cannot even say that a key is no collection root.
-//! * **An index file is resolved by collection id alone.** The index-persist
-//!   root (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by collection id, and a
-//!   file keyed by name sits under its own collection's catalog location
-//!   (`…/indexes/{projection}/ivf.bin`), where rule 3 has already claimed it
-//!   by root. `drop_collection` deletes no file, so a key whose first segment
-//!   is no live id is a dropped collection's leftover: a confirmed drop
-//!   leftover on a good read, unresolved on a failed one. It is never resolved
-//!   by name, for a collection may be named like another's id, and a name
-//!   must not be given a dropped collection's bytes.
+//! * **An index file is the tenant's only when a live collection has that
+//!   id.** The index-persist root (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by
+//!   collection id on the SST flush path and by the spec's NAME for an
+//!   external collection (`ExternalCollectionService::build_inner`,
+//!   `src/services/external_collection/service.rs:353`, hands the manager
+//!   the name), and an external collection is a catalog table, never a
+//!   `Collection` row: the catalog view cannot claim its file. So a key that
+//!   no live id claims may be a dropped collection's file
+//!   (`drop_collection` deletes no file) or a live external collection's. It
+//!   is Unattributed with its own reason, `UnclaimedIndexFile`, on a good
+//!   read, Unresolved on a failed one, and never a drop leftover: step 11
+//!   deletes those, and nothing here can tell the two apart. It is never
+//!   resolved by name, for a collection may be named like another's id. A
+//!   name-keyed file of an ordinary collection sits under its own
+//!   collection's catalog location (`…/indexes/{projection}/ivf.bin`), where
+//!   rule 3 has already claimed it by root.
 //!
 //! A fourth rule, for one shape that reads two ways. A key that starts with a
 //! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
@@ -414,6 +421,14 @@ pub enum UnattributedReason {
     /// A collection root, legacy or typed, that no live collection claims,
     /// with the catalog read succeeded.
     DropLeftover,
+    /// A key under the index-persist root, `{collection}/ivf.bin`, that no
+    /// live collection's id claims. The root is keyed by collection id and
+    /// by the names of external collections, which the catalog view does not
+    /// hold (an external collection is a catalog table, not a `Collection`
+    /// row), so the file may be a dropped collection's or a live external
+    /// collection's. Unattributed, and never a drop leftover (step 11 deletes
+    /// those), until the scan can tell the two apart.
+    UnclaimedIndexFile,
     /// A live collection claims the root but records no owner: no tenant
     /// resolves the row, so its bytes are the operator's line.
     OwnerAbsent,
@@ -737,16 +752,38 @@ impl CatalogView {
             CollectionRootRef::LegacyId { collection_id } => {
                 self.decide(self.legacy.get(collection_id), collection_id)
             }
-            // The index-persist root is keyed by collection id alone. A file
-            // keyed by name sits under its own collection's catalog location,
-            // where rule 3 has already claimed it by root; and `drop_collection`
-            // deletes no file, so a key whose first segment is no live id is a
-            // dropped collection's leftover. It is never resolved by name: a
-            // collection may be named like another's id.
+            // The index-persist root is keyed by collection id, and also by
+            // the names of external collections: the external-collection
+            // service hands the manager the spec's name, and an external
+            // collection is a catalog table, never a `Collection` row, so no
+            // row in this view claims its file. A key no live id claims is
+            // therefore never a drop leftover (step 11 deletes those): its
+            // own reason on a good read, unresolved on a failed one. It is
+            // never resolved by name: a collection may be named like
+            // another's id.
             #[cfg(feature = "axis")]
-            CollectionRootRef::IndexFile { collection } => {
-                self.decide(self.legacy.get(collection), collection)
-            }
+            CollectionRootRef::IndexFile { collection } => match self.legacy.get(collection) {
+                Some(owner) => self.decide(Some(owner), collection),
+                None => self.unclaimed_index_file(),
+            },
+        }
+    }
+
+    /// The decision for an index-persistence key that no live collection's
+    /// id claims. Never a drop leftover, for the root also holds the files
+    /// of external collections, which this view does not hold; unattributed
+    /// with its own reason on a good read, unresolved on a failed one.
+    #[cfg(feature = "axis")]
+    fn unclaimed_index_file(&self) -> Attribution {
+        match &self.catalog_read {
+            CatalogRead::Failed { error } => Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: error.clone(),
+                },
+            },
+            CatalogRead::Succeeded => Attribution::Unattributed {
+                reason: UnattributedReason::UnclaimedIndexFile,
+            },
         }
     }
 
@@ -1737,9 +1774,9 @@ mod tests {
                 claimed("owner-acme", "77"),
             ));
             cases.push((
-                "index persistence: keyed by a name, so a leftover and never the named collection's",
+                "index persistence: keyed by a name, which no live id claims",
                 ivf("orders"),
-                unattributed(UnattributedReason::DropLeftover),
+                unattributed(UnattributedReason::UnclaimedIndexFile),
             ));
         }
         cases
@@ -2141,8 +2178,9 @@ mod tests {
         );
 
         // An index file is resolved by id alone: `idx/shared/ivf.bin` is no live
-        // id's file, whatever is named `shared`, so it is a leftover on a good
-        // read (the AXIS manager exists only with the `axis` feature).
+        // id's file, whatever is named `shared`: unattributed with its own
+        // reason on a good read, never a drop leftover (the AXIS manager
+        // exists only with the `axis` feature).
         #[cfg(feature = "axis")]
         {
             let shared = key(
@@ -2153,7 +2191,7 @@ mod tests {
             );
             assert_eq!(
                 attribute(BUCKET, &shared, &succeeded),
-                unattributed(UnattributedReason::DropLeftover)
+                unattributed(UnattributedReason::UnclaimedIndexFile)
             );
         }
 
@@ -2599,8 +2637,8 @@ mod tests {
         );
 
         // An index file keyed by a name is nobody's file: it is resolved by
-        // id alone, so a name no live id matches is a leftover, whoever is
-        // named like it and under how many owners.
+        // id alone, so a name no live id matches is unattributed with its
+        // own reason, whoever is named like it and under how many owners.
         #[cfg(feature = "axis")]
         let both = vec![
             row("91", "shared", Some("owner-c"), "s3://b/data", None),
@@ -2621,9 +2659,9 @@ mod tests {
         };
         #[cfg(feature = "axis")]
         {
-            let leftover = unattributed(UnattributedReason::DropLeftover);
-            assert_eq!(attribute(BUCKET, &file("shared"), &view), leftover);
-            assert_eq!(attribute(BUCKET, &file("split"), &view), leftover);
+            let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
+            assert_eq!(attribute(BUCKET, &file("shared"), &view), unclaimed);
+            assert_eq!(attribute(BUCKET, &file("split"), &view), unclaimed);
         }
     }
 
@@ -3192,17 +3230,136 @@ mod tests {
         );
     }
 
+    /// An index file is the tenant's only when a live collection has that
+    /// id, with the real `AxisManager` writing the files. The SST flush path
+    /// keys the manager by the collection id; the external-collection
+    /// service keys it by the spec's name
+    /// (`src/services/external_collection/service.rs:353`), and an external
+    /// collection is a catalog table that no `Collection` row holds, so the
+    /// catalog view cannot claim its file. A key no live id claims — a
+    /// dropped id's here, an external collection's name there — is
+    /// unattributed with its own reason on a good read, unresolved on a
+    /// failed one, and never a drop leftover.
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn an_index_file_is_the_tenants_only_for_a_live_collection_id() {
+        use crate::index::AxisConfig;
+        use crate::index::axis::management::manager::AxisManager;
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+        use proximadb_records::EmbeddingCell;
+        use std::sync::Arc;
+        let idx = tempfile::tempdir().expect("tempdir");
+        let url = format!("file://{}", idx.path().display());
+        let mut manager = AxisManager::new(AxisConfig::default())
+            .await
+            .expect("axis manager");
+        manager.set_filesystem_factory(Arc::new(
+            FilesystemFactory::create_default()
+                .await
+                .expect("filesystem factory"),
+        ));
+        manager.set_index_persist_url(url.clone());
+        let batch = |prefix: &str| {
+            (0..40usize)
+                .map(|i| {
+                    let mut x = vec![0.0f32; 8];
+                    x[i % 8] = 1.0;
+                    x[(i / 8 + 1) % 8] += 0.5;
+                    proximadb_records::ProximaRecord {
+                        oid: format!("{prefix}{i}"),
+                        tenant_id: "t1".to_string(),
+                        embeddings: vec![EmbeddingCell::new_fp32("t", "dense_vector", 8, x)],
+                        ..Default::default()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for keyed_by in ["77", "ext_docs", "78"] {
+            assert!(
+                manager
+                    .rebuild_and_swap_ivf_index(keyed_by, &batch(keyed_by))
+                    .await
+                    .expect("rebuild"),
+                "{keyed_by}"
+            );
+        }
+        drop(manager);
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    walk(root, &entry.path(), out);
+                } else {
+                    out.push(
+                        entry
+                            .path()
+                            .strip_prefix(root)
+                            .expect("below the root")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        let mut written = Vec::new();
+        walk(idx.path(), idx.path(), &mut written);
+        written.sort();
+        assert_eq!(written, ["77/ivf.bin", "78/ivf.bin", "ext_docs/ivf.bin"]);
+        // The key as a `file://` store holds it: the path below the scheme,
+        // without its leading slash.
+        let root = idx
+            .path()
+            .to_string_lossy()
+            .strip_prefix('/')
+            .unwrap_or("")
+            .to_string();
+        let base = ConfiguredBase::from_url(&url, BaseRole::Other).unwrap();
+        let bases = std::slice::from_ref(&base);
+        let rows = vec![row("77", "orders", Some("owner-acme"), "s3://b/data", None)];
+        let good = CatalogView::build(bases, &rows, CatalogRead::Succeeded);
+        let failed = CatalogView::build(
+            bases,
+            &rows,
+            CatalogRead::Failed {
+                error: "catalog: connection refused".to_string(),
+            },
+        );
+        let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
+        let unresolved = Attribution::Unresolved {
+            reason: UnresolvedReason::CatalogReadFailed {
+                error: "catalog: connection refused".to_string(),
+            },
+        };
+        for rel in &written {
+            let key = format!("{root}/{rel}");
+            let found = attribute("file://", &key, &good);
+            eprintln!("axis manager wrote {rel} -> {found:?}");
+            match rel.as_str() {
+                "77/ivf.bin" => assert_eq!(found, claimed("owner-acme", "77")),
+                // An external collection's name, and a dropped id.
+                _ => assert_eq!(found, unclaimed, "{rel}"),
+            }
+            assert!(!found.is_unresolved(), "{rel}");
+            if rel != "77/ivf.bin" {
+                assert_eq!(attribute("file://", &key, &failed), unresolved, "{rel}");
+            }
+        }
+    }
+
     /// An index file is resolved by collection id alone. The index-persist
     /// root is keyed by id, and `drop_collection` deletes no file, so a key
-    /// whose first segment is no live id is a dropped collection's leftover.
-    /// A collection may be named like another's id; the name is never
-    /// consulted, for it would be given the dropped collection's bytes.
+    /// whose first segment is no live id is nobody's confirmed file:
+    /// unattributed with its own reason, never a drop leftover. A collection
+    /// may be named like another's id; the name is never consulted, for it
+    /// would be given another collection's bytes.
     #[cfg(feature = "axis")]
     #[test]
     fn an_index_file_is_resolved_by_collection_id_alone() {
         use crate::index::axis::management::manager::AxisManager;
         let file = |id: &str| key(AxisManager::index_persist_key("s3://b/idx", id));
-        let leftover = unattributed(UnattributedReason::DropLeftover);
+        let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
 
         // A live collection has the id; another is named like it, under
         // another owner. The id's owner.
@@ -3223,19 +3380,19 @@ mod tests {
         );
 
         // The collection that had id 78 is dropped; a live collection is
-        // named `78`. The file is the dropped collection's leftover, on a
-        // good read, and never the named collection's.
+        // named `78`. The file is nobody's, on a good read, and never the
+        // named collection's.
         let view = CatalogView::build(
             &bases(),
             &[row("96", "78", Some("owner-d"), "s3://b/data", None)],
             CatalogRead::Succeeded,
         );
-        assert_eq!(attribute(BUCKET, &file("78"), &view), leftover);
+        assert_eq!(attribute(BUCKET, &file("78"), &view), unclaimed);
         assert_ne!(
             attribute(BUCKET, &file("78"), &view).tenant_id(),
             Some("owner-d")
         );
-        // Two live collections named `78` likewise: a leftover, and the scan
+        // Two live collections named `78` likewise: nobody's, and the scan
         // is not stopped.
         let view = CatalogView::build(
             &bases(),
@@ -3245,10 +3402,11 @@ mod tests {
             ],
             CatalogRead::Succeeded,
         );
-        assert_eq!(attribute(BUCKET, &file("78"), &view), leftover);
+        assert_eq!(attribute(BUCKET, &file("78"), &view), unclaimed);
         assert!(!attribute(BUCKET, &file("78"), &view).is_unresolved());
 
-        // A failed read cannot tell a leftover from a live collection's file.
+        // A failed read cannot tell an unclaimed file from a live
+        // collection's.
         let failed = CatalogView::build(
             &bases(),
             &[row("96", "78", Some("owner-d"), "s3://b/data", None)],

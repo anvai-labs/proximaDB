@@ -1224,19 +1224,29 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`; the variable is read
       at `src/network/shared_services.rs:1696`), or `ivf.bin` below the catalog location of a
       projection (`manager.rs:764`), which lies under a record-store root. The key names no
-      tenant. `{collection}` is the collection id on the SST path and the table name on the
-      catalog-location path. The engine resolves it by collection id alone.
-      The root is keyed by collection id, and a file keyed by name sits under its own
-      collection's catalog location (`…/indexes/{projection}/ivf.bin`,
+      tenant. `{collection}` is the collection id on the SST flush path, and the spec's NAME
+      of an external collection on the other: `ExternalCollectionService::build_inner` hands
+      the manager the name (`src/services/external_collection/service.rs:353`), through
+      `rebuild_and_swap_ivf_index` (`manager.rs:3502`) and `persist_ivf_index` (`:3580`) to
+      `index_persist_key` (`:778`). An external collection is registered in the catalog
+      manager (`service.rs:81`, `:167`) and is never a `Collection` row, so the catalog view
+      cannot claim its file. The engine therefore resolves the key by collection id alone: a
+      live collection with that id owns the file, and every other such key is Unattributed
+      with its own reason, `UnclaimedIndexFile`, on a good read and Unresolved on a failed
+      one, never a drop leftover. `drop_collection` deletes no file
+      (`src/index/axis/management/manager.rs:2862`), so the root holds a dropped
+      collection's file and a live external collection's alike, and nothing here tells them
+      apart: the price of never deleting a live tenant's file, paid until part 2 can. It is
+      never resolved by name: a collection may be named like another's id
+      (`src/services/collection/manager.rs:3510` admits digit names), which is why an
+      earlier form of this row, resolving by name when no live collection had the id, gave a
+      dropped collection's file to whoever was named like it. A name-keyed file of an
+      ordinary collection sits under its own collection's catalog location
+      (`…/indexes/{projection}/ivf.bin`,
       `src/storage/trait_components/path_resolver.rs:865`), where the record store's rule
-      has already claimed it by root. `drop_collection` deletes no file
-      (`src/index/axis/management/manager.rs:2862`), so a key whose first segment is no live
-      id is a dropped collection's leftover: a confirmed drop leftover on a good read, and
-      unresolved on a failed one. A collection may be named like another's id
-      (`src/services/collection/manager.rs:3510` admits digit names), which is why the file
-      is never resolved by name. Decided 2026-12-02, review of the engine; an earlier form
-      of this row resolved it by name when no live collection had the id, which gave a
-      dropped collection's file to whoever was named like it.
+      has already claimed it by root. Reproduced with the real `AxisManager` on 2026-12-03
+      (the engine's test `an_index_file_is_the_tenants_only_for_a_live_collection_id`,
+      after the fifth review's run). Decided 2026-12-03.
   *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
       or the same below the manager's base when the collection has no storage assignment;
       production sets that base to the first storage location
