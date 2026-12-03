@@ -1097,10 +1097,16 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   dropped collection's own objects are gone. Preserve the roots for retry if listing or
   deletion fails. The current code reports success and removes their catalog record
   even when storage cleanup reports an error. Keep that record until cleanup succeeds
-  or durably hand the roots off to an idempotent cleanup job. Before step 11 lands,
-  step 12 attributes confirmed drop leftovers to the operator. A failed catalog read
-  or an incomplete scan does not establish that a collection was dropped.
-  This change gets its own adversarial review.
+  or durably hand the roots off to an idempotent cleanup job. Cleanup deletes only
+  objects recorded at drop time as belonging to the dropped collection: the roots the
+  drop resolves from the collection's own catalog row before it removes the row, listed
+  under `{root}/`. It never deletes an object because a listing of a configured base
+  found it and the catalog does not claim it. Step 12's drop leftover is a billing
+  outcome, not a deletion verdict: a catalog read is best-effort, a live collection it
+  missed looks exactly like a dropped one, and `Attribution::may_delete_from_listing`
+  (`src/storage/object_attribution.rs`) refuses every key. Until the leak is fixed,
+  step 12 bills drop leftovers to the operator (decided 2026-12-03: bill, never
+  delete unverified). This change gets its own adversarial review.
 
 . **Compute the storage bill from a daily listing.** Answer of 2026-11-28, qualified
   2026-11-29. Once a day, list the configured roots and reconcile every object's size to
@@ -1511,34 +1517,45 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      class only for a whole bucket or account verifies the sum over every tenant, and not one
      tenant. A tenant with objects in more than one class is priced by class only when the
      first kind is available for that tenant's prefixes.
-  ** Classify confirmed drop leftovers on the operator's line until step 11 removes them.
-     An object is a confirmed drop leftover when its root is a collection root, legacy or
-     typed, and no live collection claims that root. A legacy root is claimed by the row the
-     catalog's object-id index returns for its id. A typed root carries the typed identity, and
-     the catalog has no lookup from a typed identity to a row, so the live collections' typed
-     roots are built from their catalog rows and the object's root is matched against them.
+  ** Classify drop leftovers on the operator's line (decided 2026-12-03: bill, never
+     delete unverified). An object is a drop leftover when its root is a collection root,
+     legacy or typed, no live collection claims that root, and the catalog read succeeded.
+     A legacy root is claimed by the row whose `Collection.id` is its id. A typed root
+     carries the typed identity, and the catalog has no lookup from a typed identity to a
+     row, so the live collections' typed roots are built from their catalog rows and the
+     object's root is matched against them. A claiming row owns the object only at the
+     location its storage assignment records; elsewhere the object is Unattributed,
+     `CollectionLocationMismatch`. Two rows with one id or one typed root are a corrupt
+     catalog: Unresolved, `DuplicateCollectionClaim`.
 +
-     This classifier leaves unclaimed roots unresolved. A cleanup scan must verify
-     retirement independently and rule out live objects at explicitly assigned locations
-     before it can treat any unclaimed path as a drop leftover.
+     `CatalogRead::Succeeded` means the read succeeded, not that it was a complete
+     inventory: the collection service's listing is best-effort. A live collection the read
+     missed is therefore billed to the operator for that day, which costs no tenant
+     anything. It is never deleted on that evidence: `Attribution::may_delete_from_listing`
+     refuses every key, and drop cleanup (step 11) deletes only objects recorded at drop
+     time. Billing and deletion are separate rules.
 +
-     Collection claims need a complete catalog read and a unique row whose physical
-     assignment matches the listed object. A duplicate ID or typed root, an unavailable
-     assignment, or a different bucket or prefix leaves the ownership unresolved. The
-     collection service's best-effort listing suppresses read errors and cannot establish
-     completeness for billing or deletion.
-+
-     A top-level typed root followed by a fourth segment can also name an account,
-     tenant, namespace and collection in the string-resolved layout. Both readings remain
-     unresolved even when a live row claims the typed prefix. Configured projection
-     locations can differ from the default layout, so a syntactic match cannot establish
-     which writer owns those objects. A tenant-prefixed typed root and a bare typed root
-     can be claimed at their verified physical assignment.
-+
-     Persisted AXIS layouts remain readable in builds that disable its writer feature.
-     A global IVF file requires an explicitly configured index persistence root and
-     verified external name history. A separately configured WAL or relocated projection
-     needs positive location evidence before its bytes can be assigned to a collection.
+     A top-level typed root followed by a fourth segment also reads as the string-resolved
+     account layout, with the second segment as the tenant. Every object of a typed
+     collection created without a tenant has that shape. A live row that claims the typed
+     root owns it; with no claiming row it is Unattributed, `AmbiguousTypedRoot`, and not a
+     drop leftover. `data/default_tenant/…`, which the record store and MATERIALIZE write
+     where no tenant was resolved, is Unattributed, `NoTenantResolved`. An index-persistence
+     key `{id}/ivf.bin` is its live collection's; any other is Unattributed,
+     `UnclaimedIndexFile` (it may be an external collection's name-keyed file). The opt-in
+     layouts are read by their builders' inverses: an index under the catalog's
+     `indexes/{projection}/` layout (`PROXIMADB_INDEX_CATALOG_PATHS`) by the root it lies
+     under, a MATERIALIZEd table keyed by object id (`PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS`)
+     as `data/{tenant}/…`. A key whose tenant segment decodes to two admissible tenants
+     (`AmbiguousTenantEncoding`), a graph payload that reads both as a default-tenant and a
+     named graph (`AmbiguousGraphScope`), and a key that reads both as tenant-named and as a
+     collection root below a nested store (`AmbiguousCollectionLocation`) are Unattributed.
+     On a good read, Unresolved is left for contradictory inputs only: conflicting owner
+     signals on a row, duplicate rows, two configured roles on one root that disagree, an
+     Azure container that matches two accounts, and a key under no configured base. The
+     engine's test `a_realistic_inventory_is_billable_and_bills_only_owners` builds a
+     server-like inventory with the real writers and asserts that none of its keys is
+     Unresolved on a good read and none is billed to a tenant that does not own it.
 +
      A failed catalog read, or a scan that did not cover the root, leaves its ownership
      unresolved instead. Keep live legacy objects attributed to their verified owner. An object's
@@ -1560,7 +1577,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      Unattributed and unresolved ownership are different states. Ownership is unresolved when a
      record the scan needed was unavailable, so it cannot say who owns the object. That stops
      billing from that scan. An object is unattributed when the scan established that no tenant
-     owns it, as a confirmed drop leftover or a graph of the default tenant. That is billed on
+     owns it, as a drop leftover or a graph of the default tenant. That is billed on
      the operator's line. Two more cases are unattributed: a live collection whose row records
      no owner, because the catalog then says that no tenant owns it and it is not the default
      tenant's, and a key that names no tenant and no collection root. A failed catalog read
@@ -1965,7 +1982,7 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
 * The daily listing (step 12) classifies every physical object once and reconciles the sum
   of tenant and operator bytes to an independent inventory, as step 12 defines it, over all
   configured roots. Test overlapping roots, shared graph prefixes, live legacy objects,
-  confirmed drop leftovers,
+  drop leftovers (billed to the operator, never deletable),
   and objects owned by the operator. A partial LIST or unavailable ownership record must
   prevent billing from the affected scan.
 * The class split (step 12) is verified as step 12 defines a verified class total, and the
