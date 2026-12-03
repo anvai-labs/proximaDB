@@ -280,7 +280,7 @@ impl DataSizePass<'_> {
             return;
         };
         let Some(row) = self
-            .read_row(service, &identifier, collection_object_id, &mut taken)
+            .read_row(service, &identifier, collection_object_id)
             .await
         else {
             return;
@@ -340,14 +340,12 @@ impl DataSizePass<'_> {
         }
     }
 
-    /// What the row stores, or nothing: forgotten when no row there records
-    /// exactly this collection, unprojected when it could not be read.
+    /// Read the selected row. A change after lookup leaves the target pending.
     async fn read_row(
         &mut self,
         service: &CollectionService,
         identifier: &crate::catalog::TableIdentifier,
         collection_object_id: u64,
-        taken: &mut TakenDelta<'_>,
     ) -> Option<DataSizeRow> {
         match service
             .read_data_size_row(self.catalog.as_ref(), identifier, collection_object_id)
@@ -355,8 +353,10 @@ impl DataSizePass<'_> {
         {
             Ok(row) => {
                 if row.is_none() {
-                    self.ledger.forget(collection_object_id);
-                    taken.settle();
+                    self.not_projected(
+                        collection_object_id,
+                        "the catalog row changed during the pass",
+                    );
                 }
                 row
             }
@@ -2753,13 +2753,21 @@ impl CollectionService {
                 Self::collection_tenant_id(record).as_deref(),
                 crate::storage::metadata::collection_mapping::collection_table_identifier(config),
             );
-            if let Ok(true) = catalog.table_exists(&identifier).await {
+            if let Ok(row) = catalog.get_table(&identifier).await
+                && row
+                    .properties
+                    .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                    == Some(&collection_object_id.to_string())
+            {
                 return DataSizeRowLookup::Found(identifier);
             }
             // Renamed or dropped since the listing, or the catalog could not
             // tell: the index decides.
         }
-        match catalog.get_table_by_object_id(collection_object_id).await {
+        match catalog
+            .get_table_by_collection_id(collection_object_id)
+            .await
+        {
             Ok(Some(identifier)) => DataSizeRowLookup::Found(identifier),
             // The index is an in-memory map on every backend that mints object
             // ids, so `None` is the catalog's answer and not a failure. A
@@ -4756,6 +4764,9 @@ mod tests {
         let ordinary_identifier =
             TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "ordinary");
         assert_eq!(row_figure(&catalog, &ordinary_identifier).await, Some(60));
+        ledger.record(adopted_collection_id, 2);
+        assert_eq!(service.project_data_size_bytes(&ledger).await, 0);
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(42));
         Ok(())
     }
 

@@ -676,6 +676,32 @@ impl SystemCatalogState {
         self.inner.read().object_ids.get(&object_id).cloned()
     }
 
+    pub(super) fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> Result<Option<TableIdentifier>> {
+        let inner = self.inner.read();
+        let expected = collection_id.to_string();
+        let matches = |schema: &CatalogTableSchema| {
+            schema
+                .properties
+                .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                == Some(&expected)
+        };
+        if let Some(identifier) = inner.object_ids.get(&collection_id)
+            && inner.tables.get(identifier).is_some_and(|row| matches(row))
+        {
+            return Ok(Some(identifier.clone()));
+        }
+        let mut rows = inner.tables.iter().filter(|(_, schema)| matches(schema));
+        let first = rows.next().map(|(identifier, _)| identifier.clone());
+        anyhow::ensure!(
+            rows.next().is_none(),
+            "multiple rows have collection ID {collection_id}"
+        );
+        Ok(first)
+    }
+
     /// List the tables in a namespace. Replaces `NativeCatalog`'s per-call
     /// `read_dir`.
     pub fn list_tables(&self, namespace: &[String]) -> Vec<TableIdentifier> {

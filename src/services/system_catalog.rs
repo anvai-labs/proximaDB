@@ -511,6 +511,9 @@ impl SystemCatalog {
         let entries = appender.read_entries().await?;
         let remote_staging = snapshot_store.requires_snapshot_on_commit();
         let from_wal = || {
+            if !remote_staging {
+                return SystemCatalogState::from_wal_entries(&entries);
+            }
             let state = SystemCatalogState::new();
             state.replay_recoverable(&entries, remote_staging)?;
             Ok::<_, anyhow::Error>(state)
@@ -1561,7 +1564,9 @@ impl SystemCatalog {
                 // different counter space and must cross over (reload once).
                 let loaded = self.loaded_version.load(Ordering::SeqCst);
                 let loaded_is_root = self.loaded_version_is_root.load(Ordering::SeqCst);
-                if reload_needed(loaded, loaded_is_root, v, true) {
+                if reload_needed(loaded, loaded_is_root, v, true)
+                    || (self.is_read_only() && !self.pending_shards.lock().is_empty())
+                {
                     let _guard = self.write_lock.lock().await;
                     return self.reload_from_store_locked(cfg).await;
                 }
@@ -1615,7 +1620,14 @@ impl SystemCatalog {
     ) -> Result<ReloadOutcome> {
         let loaded = self.loaded_version.load(Ordering::SeqCst);
         let loaded_is_root = self.loaded_version_is_root.load(Ordering::SeqCst);
-        if !reload_needed(loaded, loaded_is_root, root_read.version, true) {
+        let superseded = root_read.generation > self.generation.load(Ordering::SeqCst);
+        let dirty = if superseded || self.is_read_only() {
+            self.pending_shards.lock().clone()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let restore_current = !dirty.is_empty() && loaded_is_root && root_read.version == loaded;
+        if !restore_current && !reload_needed(loaded, loaded_is_root, root_read.version, true) {
             // Another reload already pulled this version (or newer); never
             // reload an older root over a current one (monotonic reads).
             return Ok(ReloadOutcome::UpToDate);
@@ -1652,13 +1664,14 @@ impl SystemCatalog {
             // A whole-image reader may hold namespaces without a shard index.
             previous_accounts.extend(self.state.shard_keys());
         }
+        previous_accounts.extend(dirty.iter().cloned());
         let retired: Vec<_> = previous_accounts
             .into_iter()
             .filter(|account| !shard_index.contains_key(account))
             .collect();
         let mut changed = Vec::new();
         for (account, root_version) in &shard_index {
-            if known.get(account) == Some(root_version) {
+            if known.get(account) == Some(root_version) && !dirty.contains(account) {
                 continue;
             }
             let read = cfg.store.read_shard_version(account, *root_version).await?;
@@ -1695,7 +1708,9 @@ impl SystemCatalog {
             .store(root_read.generation, Ordering::SeqCst);
         cfg.appender
             .advance_sequence_floor(self.state.applied_seq());
-        let superseded = root_read.generation > self.generation.load(Ordering::SeqCst);
+        if !dirty.is_empty() {
+            self.pending_shards.lock().clear();
+        }
         if superseded {
             self.read_only.store(true, Ordering::SeqCst);
         }
@@ -2095,6 +2110,13 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
 
 #[async_trait]
 impl Catalog for SystemCatalog {
+    async fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> Result<Option<TableIdentifier>> {
+        self.state.get_table_by_collection_id(collection_id)
+    }
+
     fn identity_authority(&self) -> Option<&dyn proximadb_catalog::CatalogAuthority> {
         Some(self)
     }
@@ -5672,6 +5694,13 @@ mod tests {
         assert!(
             old.is_read_only(),
             "a newer shard alone fences the old owner"
+        );
+        assert!(
+            !old.get_table(&id)
+                .await?
+                .properties
+                .contains_key("stats.data_size_bytes"),
+            "a fenced reader must restore the published value"
         );
         let wal_len = old.appender.read_all_entries().await?.len();
         let retry = old
