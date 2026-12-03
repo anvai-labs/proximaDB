@@ -105,19 +105,25 @@
 //!   Unattributed with their own reasons, on the operator's line: the document
 //!   service's shared WAL, `{metadata_url}/document_wal/wal_{index:08}.log`,
 //!   and the observability store's, at `{metadata_url}/observability_wal/` and
-//!   under `{data_dir}/observability/`. By default the document WAL holds only
-//!   the empty segment the constructor opens (`DocumentService::new_with_wal`,
-//!   `src/network/shared_services.rs:2511`). Production then wires the record
-//!   route into the service (`:2647`); the route's gate is on when unset
-//!   (`src/storage/document/service.rs:154-172`); and an insert whose
-//!   collection the route resolves takes the route and returns before the WAL
-//!   write (`:1137-1157`, then `src/api_handlers/record_ops_service.rs:1126-1149`
-//!   and `:772`, the vector collection's own insert at `:808`). Such a
-//!   document is stored in its own collection's storage, under a key the
-//!   catalog claims by collection id, and is the owner's. Documents reach the
-//!   shared WAL only when the service is built without the route, or when the
-//!   route is not taken: the gate is off for that collection, the collection
-//!   is not one the route resolves, or no tenant context loads
+//!   under `{data_dir}/observability/`. A document takes exactly one of two
+//!   paths. (1) Its collection already exists as a vector collection: the
+//!   insert takes the record route (`src/storage/document/service.rs:1137-1157`,
+//!   then `src/api_handlers/record_ops_service.rs:1126-1149` and `:772`, the
+//!   vector collection's own insert at `:808`) and is stored in that
+//!   collection's own storage, first in its WAL under the write-buffer
+//!   directory and, after a flush, under its root in the storage location,
+//!   under keys the catalog claims by collection id: the owner's. (2) Its
+//!   collection was created through the document surface (REST v2
+//!   `/api/v2/document-collections/{collection}/documents`, gRPC `CreateDocument`,
+//!   `CREATE TABLE … USING DOCUMENT`): the create provisions a canonical
+//!   collection at dimension zero (`service.rs:992-999`), the collection service
+//!   refuses that (`src/services/collection/manager.rs:1787-1792`), so the
+//!   route never resolves the collection and every insert into it stays in the
+//!   shared WAL (`service.rs:1159-1163`), one directory of segments that names
+//!   no tenant and that no listing can split. The route is wired in production
+//!   (`src/network/shared_services.rs:2649-2650`) and its gate is on when unset
+//!   (`service.rs:154-172`); it is also not taken when the gate is off for the
+//!   collection or no tenant context loads
 //!   (`record_ops_service.rs:1186-1200`). The observability WAL has no such
 //!   route. Until the layouts change or another source prices them, a scan
 //!   reports those segments apart, and on the operator's line.
@@ -460,9 +466,10 @@ pub enum UnattributedReason {
         account_render: String,
     },
     /// A segment of the shared document WAL (`document_wal/wal_{index:08}.log`):
-    /// every tenant's documents are in these files and no key can split them.
-    /// Not attributable per tenant; the operator's line until the layout
-    /// changes or another source prices them.
+    /// the documents of every collection the document surface created are in
+    /// these files, whichever tenant's, and no key can split them. Not
+    /// attributable per tenant; the operator's line until the layout changes
+    /// or another source prices them.
     SharedDocumentWal,
     /// A segment of the shared observability WAL
     /// (`observability_wal/wal_{index:08}.log`): every trace is in these files
@@ -971,9 +978,10 @@ fn operator_reason(rel: &str) -> Option<OperatorReason> {
 
 /// Step 2: what the key alone settles.
 fn key_settled(role: BaseRole, rel: &str) -> Option<Attribution> {
-    // Shared WAL segments, at whatever base the builders put them: every
-    // tenant's documents, or every trace, in one directory of files. No key
-    // can split them, and the catalog cannot either.
+    // Shared WAL segments, at whatever base the builders put them: the
+    // documents of every collection the document surface created, or every
+    // trace, in one directory of files. No key can split them, and the
+    // catalog cannot either.
     if crate::storage::document::service::is_document_wal_key(rel) {
         return Some(Attribution::Unattributed {
             reason: UnattributedReason::SharedDocumentWal,
@@ -3107,10 +3115,11 @@ mod tests {
         }
     }
 
-    /// The shared WAL segments. Production writes every tenant's documents to
-    /// one directory of `wal_{index:08}.log` segments, and every trace to
-    /// another. No key can split a file, so the segments belong to no tenant
-    /// and the catalog is never asked.
+    /// The shared WAL segments. Production writes the documents of every
+    /// collection the document surface created to one directory of
+    /// `wal_{index:08}.log` segments, and every trace to another. No key can
+    /// split a file, so the segments belong to no tenant and the catalog is
+    /// never asked.
     #[test]
     fn shared_wal_segments_belong_to_no_tenant() {
         // The builders, and their inverses.

@@ -1324,31 +1324,53 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`DocumentService::new_with_wal`, the deprecated constructor, which production
       builds at `src/network/shared_services.rs:2511`; the directory is composed at
       `src/storage/document/service.rs:307`, the segment name by `wal_segment_name`,
-      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). By default
-      this directory holds only the empty segment the constructor opens. Production
-      builds that constructor, then wires the record route into the service
-      (`src/network/shared_services.rs:2650`); the route's gate is on when unset
-      (`src/storage/document/service.rs:154-172`); `create_collection` provisions the
-      canonical collection through the route (`:993`); and an insert whose
-      collection the route resolves takes the route and returns before the WAL write
-      (`:1137-1157`, then `src/api_handlers/record_ops_service.rs:1126-1149` and
-      `:772`, the vector collection's own insert at `:808`). Such a document is
-      stored in its own collection's storage, first in the collection's WAL under the
-      write-buffer directory and, after a flush, under the collection's root in the
-      storage location, both keys the catalog claims by collection id, so it is the
-      owner's. Documents reach this directory only when the service is built without
-      the route or the route is not taken: the gate is off for the collection, the
-      collection is not one the route resolves, or no tenant context loads
-      (`record_ops_service.rs:1186-1200`). Read and run on 2026-12-02, on a real
-      server with the gate unset: after one document insert through gRPC,
-      `document_wal/wal_00000000.log` was 0 bytes, and the document's bytes were in
-      `wal/{collection id}/wal/…bcwal` under the write-buffer directory, keyed by
-      collection id. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). A document
+      takes exactly one of two paths, both read in the tree and run on a real server
+      (below).
+      (1) _Its collection already exists as a vector collection._ Production builds that
+      constructor, then wires the record route into the service
+      (`src/network/shared_services.rs:2649-2650`); the route's gate is on when unset
+      (`src/storage/document/service.rs:154-172`); and an insert whose collection the route
+      resolves (`canonical_route`, `:358-372`, which asks `collection_exists`,
+      `src/api_handlers/record_ops_service.rs:1186-1200`) takes the route and returns before
+      the WAL write (`:1137-1157`, then `record_ops_service.rs:1126-1149` and `:772`, the
+      vector collection's own insert at `:808`). Such a document is stored in its own
+      collection's storage: first in the collection's WAL under the write-buffer directory
+      and, after a flush, under the collection's root in the storage location, both keys the
+      catalog claims by collection id, so it is the owner's.
+      (2) _Its collection was created through the document surface_ — the first write into a
+      new collection through REST v2 `/api/v2/document-collections/{collection}/documents`,
+      gRPC `CreateDocument` and the other callers of `DocumentService::insert_document_record`
+      (`service.rs:1108`; `crates/platform/proximadb-api/src/rest/canonical/document.rs:327`,
+      `:501`; `src/network/grpc/v2/document_service.rs:304`; `entity_service.rs:322`;
+      `src/services/entity_orchestrator.rs:290`; `src/services/mlflow_run_store.rs:178`), or a
+      table created with `CREATE TABLE … USING DOCUMENT` (`src/network/postgres/protocol.rs:6046-6047`
+      calls the same create). `create_collection` provisions the canonical collection
+      through the route at dimension zero (`:992-999`); the collection service refuses
+      dimension zero before anything else (`src/services/collection/manager.rs:1787-1792`,
+      reached through `get_or_create_by_name`, `:1252-1298`), so the collection never exists
+      for the route and every insert into it stays in the shared WAL (`:1159-1163`), one
+      directory of segments that names no tenant and that no listing can split. The route is
+      also not taken when the gate is off for the collection or no tenant context loads
+      (`record_ops_service.rs:1186-1200`).
+      _Run_ on 2026-12-03 at head `f0530c3c0`, on a real server with the gate unset (the
+      fifth review first, then the same driver again): four document inserts into each of
+      three fresh document collections, for `acme`, `globex` and the default tenant, each
+      logged `P-Provision: canonical collection provision for '…' failed (staying on legacy
+      path): get_or_create_by_name '…' failed: Some("INVALID_DIMENSION: …")`; no `wal/{id}`
+      directory was created for them and their documents never left the shared log, whose
+      segment stayed at 0 bytes on disk (the writer buffers a segment until it rotates or is
+      flushed: `wal_operations.rs:586-588`; nothing calls the document service's `flush_wal`,
+      `service.rs:686-693`). Four inserts into a vector collection created beforehand logged
+      the same warning and were found as four `wal/{id}/wal/…bcwal` files under the
+      write-buffer directory, keyed by the collection's id. An earlier run of 2026-12-02 had
+      read a 0-byte shared segment as proof that the route was the default: it proved only
+      that the run's collection already existed. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
       (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
       built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
       `src/network/multi_server.rs:652`, which is a local directory. The engine reads
       both layouts at any base through the builders' inverses (`is_document_wal_key`,
-      `service.rs:2465`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
+      `service.rs:2467`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
       unattributed with a reason of its own for each, so that a scan can report those
       bytes apart from keys that merely name no tenant. Other callers of the same
       segment writer, the ORION graph engine's WAL and the time-series engine's

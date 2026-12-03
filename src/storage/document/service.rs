@@ -2448,9 +2448,11 @@ impl DocumentQueryService for DocumentService {
 // =============================================================================
 
 /// Directory, below the document service's base, that holds the document WAL.
-/// Every tenant's documents go into this one directory of segments
-/// (`wal_{index:08}.log`), so no key in it says whose bytes it holds
-/// (TD-METERDIR-1 step 12).
+/// The documents of every collection the document surface created go into
+/// this one directory of segments (`wal_{index:08}.log`) — such a collection
+/// is provisioned at dimension zero, which the collection service refuses, so
+/// its inserts never take the record route — whichever tenant's they are, so
+/// no key in it says whose bytes it holds (TD-METERDIR-1 step 12).
 pub const DOCUMENT_WAL_DIR: &str = "document_wal";
 
 /// `{wal_base_path}/document_wal`: where the document WAL segments live. The
