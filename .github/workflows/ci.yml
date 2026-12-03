@@ -3538,6 +3538,13 @@ jobs:
   # build, in its own job so it runs alongside the other lanes rather than
   # lengthening them. Do not add a target without running it green first;
   # the failing and vacuous never-run targets are tracked in TD-LANECOV-1.
+  # Added 2026-12-02, each run green locally first (2-3 runs): the tenant-
+  # isolation targets grpc_td121/grpc_td135/search_collection_tenant_scope/
+  # v2_metadata_filter_enforcement (12 tests, ~55 s), documents_convergence_e2e
+  # (its metering test rewritten), and tpc_perf_ledger_e2e's non-ignored tests
+  # (~8 s; includes the TD-SPINE-4 G6 evidence test
+  # manifest_levers_cut_footer_gets_over_pgwire — the advisory perf job runs
+  # only the file's --ignored harnesses).
   rust-integration-test-burndown:
     name: Rust Integration Tests (burn-down)
     runs-on: ubuntu-24.04
@@ -3626,6 +3633,7 @@ jobs:
               --test discovery_drift_watcher_e2e \
               --test discovery_job_republish_test \
               --test distance_metric_consistency_test \
+              --test documents_convergence_e2e \
               --test dual_mode_integration_test \
               --test embedded_engine_parity_test \
               --test embedded_service_profile \
@@ -3637,6 +3645,8 @@ jobs:
               --test filesystem_compat \
               --test fp16_centroid_test \
               --test grpc_methods_test \
+              --test grpc_td121_relational_tenant_isolation_e2e \
+              --test grpc_td135_relational_write_tenant_isolation_e2e \
               --test helix_integration_test \
               --test hmgi_integration_test \
               --test ivf_ingest_asymptotic_test \
@@ -3665,6 +3675,7 @@ jobs:
               --test route_cost_offline_eval \
               --test route_cost_override_pgwire_eval \
               --test route_geometry_calibration_e2e \
+              --test search_collection_tenant_scope_e2e \
               --test sks_fixtures_test \
               --test sks_integration_test \
               --test small_batch_brute_force_test \
@@ -3674,11 +3685,13 @@ jobs:
               --test test_zero_copy_verification \
               --test text_column_integration_test \
               --test tier_transition_invalidation_test \
+              --test tpc_perf_ledger_e2e \
               --test trace_lifecycle_integration_test \
               --test trace_pipeline_integration_test \
               --test transaction_integration_test \
               --test typed_memory_test \
-              --test v2_evaluation_chain_integration_test
+              --test v2_evaluation_chain_integration_test \
+              --test v2_metadata_filter_enforcement_test
 
       - name: Job timing (report)
         if: always()
