@@ -805,7 +805,7 @@ impl CatalogView {
                     || StoragePath::split_collection_root(remaining).is_some_and(|root| {
                         matches!(
                             root.rest.split('/').next(),
-                            Some("" | "data" | "wal" | "indexes" | "_branches")
+                            Some("" | "data" | "wal" | "write_buffer" | "indexes" | "_branches")
                         )
                     }))
             {
@@ -4596,12 +4596,18 @@ mod tests {
                 },
             ),
         ] {
-            assert_eq!(
-                attribute(BUCKET, "data/acme/42/data/x.pax", &catalog),
-                Attribution::Unresolved {
-                    reason: UnresolvedReason::AmbiguousCollectionLocation
-                }
-            );
+            for key in [
+                "data/acme/42/data/x.pax",
+                "data/acme/42/wal/wal_0.log",
+                "data/acme/42/write_buffer/wal_0.log",
+            ] {
+                assert_eq!(
+                    attribute(BUCKET, key, &catalog),
+                    Attribution::Unresolved {
+                        reason: UnresolvedReason::AmbiguousCollectionLocation
+                    }
+                );
+            }
         }
     }
 
