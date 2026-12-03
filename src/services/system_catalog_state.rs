@@ -613,6 +613,17 @@ impl SystemCatalogState {
     /// Fold a canonical-WAL slice into the current state (idempotent on
     /// `sequence_number`).
     pub fn replay(&self, entries: &[CanonicalWalEntry]) -> Result<()> {
+        self.replay_recoverable(entries, false)
+    }
+
+    /// Remote snapshots are the acknowledgment point for metering writes.
+    /// Their local name-only staging entries cannot identify a collection
+    /// after ownership changes, so they must not modify the recovered image.
+    pub(super) fn replay_recoverable(
+        &self,
+        entries: &[CanonicalWalEntry],
+        remote_staging: bool,
+    ) -> Result<()> {
         let mut inner = self.inner.write();
         for entry in entries {
             if entry.sequence_number <= inner.applied_seq {
@@ -620,6 +631,15 @@ impl SystemCatalogState {
             }
             if let CanonicalOperation::CatalogMutation { bytes, .. } = &entry.operation {
                 let delta = CatalogDelta::decode(bytes)?;
+                if remote_staging
+                    && matches!(
+                        &delta,
+                        CatalogDelta::SetTableProperty { key, .. }
+                            if key == crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY
+                    )
+                {
+                    continue;
+                }
                 inner.apply(delta);
                 inner.applied_seq = entry.sequence_number;
             }

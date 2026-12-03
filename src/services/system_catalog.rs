@@ -509,6 +509,12 @@ impl SystemCatalog {
         let wal_path = wal_path.into();
         let appender = Arc::new(crate::services::FramedTableWalAppender::open(&wal_path).await?);
         let entries = appender.read_entries().await?;
+        let remote_staging = snapshot_store.requires_snapshot_on_commit();
+        let from_wal = || {
+            let state = SystemCatalogState::new();
+            state.replay_recoverable(&entries, remote_staging)?;
+            Ok::<_, anyhow::Error>(state)
+        };
 
         // TD-SPINE-2: sharded boot when the store supports it and the kill
         // switch is ON. The ROOT log's existence IS the mode — a published
@@ -570,7 +576,7 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         needs_shard_migration = claim_owner;
                         (
                             state,
@@ -596,7 +602,7 @@ impl SystemCatalog {
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
                         let published_seq = state.applied_seq();
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         replayed_root_wal = state.applied_seq() > published_seq;
                         (
                             state,
@@ -613,7 +619,7 @@ impl SystemCatalog {
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
                         let published_seq = state.applied_seq();
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         replayed_root_wal = state.applied_seq() > published_seq;
                         (
                             state,
@@ -631,17 +637,11 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         needs_shard_migration = true;
                         (state, read.version, read.generation, HashMap::new(), false)
                     }
-                    (None, None) => (
-                        SystemCatalogState::from_wal_entries(&entries)?,
-                        NO_VERSION,
-                        0,
-                        HashMap::new(),
-                        false,
-                    ),
+                    (None, None) => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                 }
             } else if snapshot_store.supports_sharded_publish() {
                 // Kill switch OFF on a store that COULD have sharding on.
@@ -668,7 +668,7 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         (
                             state,
                             legacy_read.version,
@@ -681,7 +681,7 @@ impl SystemCatalog {
                         let (state, versions) =
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         let legacy_generation =
                             legacy_read.map(|read| read.generation).unwrap_or(0);
                         needs_legacy_reseed = claim_owner;
@@ -702,16 +702,10 @@ impl SystemCatalog {
                                         snapshot_store.describe()
                                     )
                                 })?;
-                            state.replay(&entries)?;
+                            state.replay_recoverable(&entries, remote_staging)?;
                             (state, read.version, read.generation, HashMap::new(), false)
                         }
-                        None => (
-                            SystemCatalogState::from_wal_entries(&entries)?,
-                            NO_VERSION,
-                            0,
-                            HashMap::new(),
-                            false,
-                        ),
+                        None => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                     },
                 }
             } else {
@@ -721,16 +715,10 @@ impl SystemCatalog {
                             .with_context(|| {
                                 format!("decoding catalog snapshot {}", snapshot_store.describe())
                             })?;
-                        state.replay(&entries)?;
+                        state.replay_recoverable(&entries, remote_staging)?;
                         (state, read.version, read.generation, HashMap::new(), false)
                     }
-                    None => (
-                        SystemCatalogState::from_wal_entries(&entries)?,
-                        NO_VERSION,
-                        0,
-                        HashMap::new(),
-                        false,
-                    ),
+                    None => (from_wal()?, NO_VERSION, 0, HashMap::new(), false),
                 }
             };
 
@@ -5712,6 +5700,51 @@ mod tests {
             CatalogPublication::Refused
         ));
         assert_eq!(old.appender.read_all_entries().await?.len(), wal_len);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_recovery_ignores_unpublished_metering_for_a_replaced_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let old_path = dir.path().join("old.wal");
+        let old = open_owner_counting(&old_path, &ledger, &backing).await?;
+        let ns = nslevels(&["acme", "sales"]);
+        old.account_id_u32("acme").await?;
+        old.create_namespace_for_tenant(&ns, HashMap::new(), Some("acme"))
+            .await?;
+        let first = create_named(&old, &ns, "orders").await?;
+        let id = TableIdentifier::new(ns.clone(), "orders");
+        let key = crate::storage::metadata::collection_mapping::DATA_SIZE_BYTES_PROPERTY;
+        let winner = open_owner_counting(&dir.path().join("winner.wal"), &ledger, &backing).await?;
+        assert!(winner.drop_table(&id, false).await?);
+        let replacement = create_named(&winner, &ns, "orders").await?;
+        assert_ne!(first.object_id, replacement.object_id);
+        winner.set_table_property(&id, key, "22").await?;
+
+        // Simulate a pre-fix writer's persisted local retries with sequences
+        // beyond the winning root's watermark. None were published remotely.
+        let stale = CatalogDelta::SetTableProperty {
+            identifier: id.clone(),
+            key: key.to_string(),
+            value: "400".to_string(),
+        }
+        .to_operation()?;
+        let staged = old
+            .appender
+            .append_operations(vec![stale; 12], None)
+            .await?;
+        assert!(
+            staged.last().context("no staged entries")?.sequence_number
+                > winner.state.applied_seq()
+        );
+        drop(old);
+
+        let recovered = open_owner_counting(&old_path, &ledger, &backing).await?;
+        let row = recovered.get_table(&id).await?;
+        assert_eq!(row.object_id, replacement.object_id);
+        assert_eq!(row.properties.get(key).map(String::as_str), Some("22"));
         Ok(())
     }
 

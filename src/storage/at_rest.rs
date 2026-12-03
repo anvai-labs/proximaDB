@@ -16,7 +16,11 @@
 //! reported since (the pending). The catalog row is the ledger's durable
 //! projection: a metering tick folds the pending delta into the target and
 //! writes a row when it differs from the target or its last durable commit
-//! remains unconfirmed. Property edits use `Catalog::set_table_properties`. Whatever
+//! remains unconfirmed. On a remote catalog a published snapshot is the
+//! durability point. Recovery ignores unpublished name-only metering WAL
+//! entries because they could address a replacement collection after failover.
+//! An interrupted projection can undercount until storage reconciliation.
+//! Property edits use `Catalog::set_table_properties_for_collections`. Whatever
 //! happens to the row, the reported figure comes from the target. So a write
 //! that fails costs nothing but a retry by the next tick, a retry cannot count
 //! a delta twice (the write is of an absolute value), and a whole-row writer
