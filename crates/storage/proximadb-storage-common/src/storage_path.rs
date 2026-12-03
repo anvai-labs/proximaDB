@@ -379,7 +379,10 @@ pub struct EventLogKey<'a> {
 /// other empty segment. The key names the tenant when the collection's base
 /// does (TD-METERDIR-1 step 12).
 pub fn parse_event_log_key(key: &str) -> Option<EventLogKey<'_>> {
-    let (tenant_id, below) = match key.strip_prefix("tenants/") {
+    let named_key = key
+        .strip_prefix("/tenants/")
+        .or_else(|| key.strip_prefix("tenants/"));
+    let (tenant_id, below) = match named_key {
         Some(below) => {
             let (tenant, below) = below.split_once('/')?;
             if tenant.is_empty() {

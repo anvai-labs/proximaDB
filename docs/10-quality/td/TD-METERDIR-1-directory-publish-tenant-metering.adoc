@@ -1510,6 +1510,10 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      the catalog has no lookup from a typed identity to a row, so the live collections' typed
      roots are built from their catalog rows and the object's root is matched against them.
 +
+     This classifier leaves unclaimed roots unresolved. A cleanup scan must verify
+     retirement independently and rule out live objects at explicitly assigned locations
+     before it can treat any unclaimed path as a drop leftover.
++
      Collection claims need a complete catalog read and a unique row whose physical
      assignment matches the listed object. A duplicate ID or typed root, an unavailable
      assignment, or a different bucket or prefix leaves the ownership unresolved. The
