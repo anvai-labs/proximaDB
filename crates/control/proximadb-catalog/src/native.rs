@@ -293,6 +293,112 @@ enum ScanMode {
     Lenient,
 }
 
+/// Directory, relative to the catalog's root, that holds the native catalog's
+/// own control files: the durable `object_id` index and object files, the
+/// account registry, the identity high-water mark and the migration marker.
+/// Every `*_rel()` below that names it composes it from this constant.
+///
+/// These are the server's own records, not a tenant's: a key under this
+/// directory names no tenant (TD-METERDIR-1 step 12).
+pub const SYSTEM_CATALOG_DIR: &str = "_syscat";
+
+/// `true` when `key`, taken relative to the catalog's root, lies under
+/// [`SYSTEM_CATALOG_DIR`] — the inverse of the `*_rel()` builders that name
+/// it. Matches on a segment boundary: `_syscat` exactly, or `_syscat/…`, so
+/// `_syscatalog/x` is not under it.
+pub fn is_system_catalog_key(key: &str) -> bool {
+    key.strip_prefix(SYSTEM_CATALOG_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Directory, relative to the catalog's root, of the native catalog's
+/// name-keyed metadata: the namespace index, the legacy table files under
+/// `metadata/tables/{namespace}/{table}.json`, and the pre-rename object
+/// index. Every builder below that names it composes it from this constant.
+///
+/// Like [`SYSTEM_CATALOG_DIR`], these are the server's own records and name
+/// no tenant (TD-METERDIR-1 step 12).
+pub const NATIVE_METADATA_DIR: &str = "metadata";
+
+/// `true` when `key`, taken relative to the catalog's root, is one of the
+/// native catalog's own files: under [`SYSTEM_CATALOG_DIR`] or under
+/// [`NATIVE_METADATA_DIR`], each on a segment boundary. The inverse of every
+/// `*_rel()` builder in this file.
+pub fn is_native_catalog_key(key: &str) -> bool {
+    [SYSTEM_CATALOG_DIR, NATIVE_METADATA_DIR].iter().any(|dir| {
+        key.strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+#[cfg(test)]
+mod system_catalog_key_tests {
+    use super::*;
+
+    /// The builders name the directory; the inverse reads every one of them
+    /// back, and refuses a near miss.
+    #[test]
+    fn every_system_catalog_key_reads_back_through_the_inverse() {
+        for rel in [
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::object_file_rel(u64::MAX),
+            NativeCatalog::objects_dir_rel(),
+            NativeCatalog::migration_marker_rel(),
+            NativeCatalog::account_registry_rel(),
+            NativeCatalog::identity_high_water_rel(),
+        ] {
+            assert!(is_system_catalog_key(&rel), "{rel}");
+        }
+        // The pre-rename index location is not under it.
+        assert_eq!(
+            NativeCatalog::legacy_object_index_rel(),
+            "metadata/object_index.json"
+        );
+        assert!(!is_system_catalog_key(
+            &NativeCatalog::legacy_object_index_rel()
+        ));
+        // The name-keyed files are the catalog's own too, through the wider inverse.
+        assert_eq!(NATIVE_METADATA_DIR, "metadata");
+        for own in [
+            NativeCatalog::legacy_object_index_rel(),
+            NativeCatalog::namespace_index_rel(),
+            NativeCatalog::table_metadata_rel(&crate::TableIdentifier::new(
+                vec!["default".to_string()],
+                "orders",
+            )),
+            NativeCatalog::tables_dir_rel(&["a".to_string(), "b".to_string()]),
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::account_registry_rel(),
+        ] {
+            assert!(is_native_catalog_key(&own), "{own}");
+        }
+        assert!(is_native_catalog_key(NATIVE_METADATA_DIR));
+        assert!(is_native_catalog_key("metadata/tables/default/orders.json"));
+        for no in [
+            "",
+            "metadatax",
+            "metadat",
+            "data/t/metadata/x",
+            "_syscatx",
+            "/metadata/x",
+        ] {
+            assert!(!is_native_catalog_key(no), "{no:?}");
+        }
+        assert!(is_system_catalog_key(SYSTEM_CATALOG_DIR));
+        assert!(is_system_catalog_key("_syscat/objects/1.json"));
+        for no in [
+            "",
+            "_syscatx",
+            "_syscatalog/x",
+            "_sysca",
+            "metadata/_syscat/x",
+            "data/t/_syscat/shard/x",
+        ] {
+            assert!(!is_system_catalog_key(no), "{no:?}");
+        }
+    }
+}
+
 impl NativeCatalog {
     /// ADR-031 / TD-181: mint a catalog `object_id` from the single system-wide
     /// sequence. Allocates a fresh id when `existing` is `None`; otherwise adopts
@@ -844,12 +950,12 @@ impl NativeCatalog {
     // restarts (a drift would silently relocate every typed-path object).
 
     fn account_registry_rel() -> String {
-        "_syscat/account_registry.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/account_registry.json")
     }
 
     /// TD-PATH-2: durable identity high-water sidecar path.
     fn identity_high_water_rel() -> String {
-        "_syscat/identity_high_water.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/identity_high_water.json")
     }
 
     /// Snapshot the identity high-water atomics to the sidecar. Called on
@@ -1144,7 +1250,7 @@ impl NativeCatalog {
 
     /// Relative key for the namespace index.
     fn namespace_index_rel() -> String {
-        "metadata/namespaces.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/namespaces.json")
     }
 
     /// TD-181 P1: relative key for the durable table object_id index. Colocated
@@ -1153,14 +1259,14 @@ impl NativeCatalog {
     /// subtree. See [`legacy_object_index_rel`](Self::legacy_object_index_rel)
     /// for the pre-rename location read as a migration fallback.
     fn object_index_rel() -> String {
-        "_syscat/index.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/index.json")
     }
 
     /// TD-181 P1: the pre-rename index location (`metadata/object_index.json`),
     /// read once as a fallback so an existing catalog migrates its index to the
     /// canonical `_syscat/` location without a rebuild scan.
     fn legacy_object_index_rel() -> String {
-        "metadata/object_index.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/object_index.json")
     }
 
     /// TD-181 P3 (S2a): relative key for an object_id-keyed table metadata file.
@@ -1168,18 +1274,18 @@ impl NativeCatalog {
     /// globally-unique `object_id`, so identical names across tenants never
     /// collide. `list_tables` resolves names through the durable index (S2b).
     fn object_file_rel(object_id: u64) -> String {
-        format!("_syscat/objects/{object_id}.json")
+        format!("{SYSTEM_CATALOG_DIR}/objects/{object_id}.json")
     }
 
     /// TD-181 P3: directory holding the oid-keyed object files, scanned to rebuild
     /// the durable index (so oid-only tables with no legacy shadow are recovered).
     fn objects_dir_rel() -> String {
-        "_syscat/objects".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/objects")
     }
 
     /// TD-181 P3 (S2a): relative key for the layout migration marker.
     fn migration_marker_rel() -> String {
-        "_syscat/_migration.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/_migration.json")
     }
 
     /// TD-181 P3 (S2a): presence-based, default-OFF gate for object_id-keyed
@@ -1209,7 +1315,7 @@ impl NativeCatalog {
     /// Relative key for a table's metadata.
     fn table_metadata_rel(identifier: &TableIdentifier) -> String {
         format!(
-            "metadata/tables/{}/{}.json",
+            "{NATIVE_METADATA_DIR}/tables/{}/{}.json",
             identifier.namespace.join("/"),
             identifier.name
         )
@@ -1230,7 +1336,7 @@ impl NativeCatalog {
 
     /// Relative key prefix for a namespace's tables directory.
     fn tables_dir_rel(namespace: &[String]) -> String {
-        format!("metadata/tables/{}", namespace.join("/"))
+        format!("{NATIVE_METADATA_DIR}/tables/{}", namespace.join("/"))
     }
 
     // ── Backend-dispatching I/O helpers ────────────────────────────────────

@@ -107,6 +107,23 @@ pub struct Event {
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
+/// Directory, below the metadata base, that holds the audit log. Production
+/// roots it at `{metadata_url}/auditlog` (`src/network/shared_services.rs`).
+/// The server's own record of who did what: it names no tenant
+/// (TD-METERDIR-1 step 12).
+pub const AUDIT_LOG_DIR: &str = "auditlog";
+
+/// `true` when `key`, taken relative to the metadata base, is `auditlog` or
+/// lies under `auditlog/` on a segment boundary: the inverse of the root's
+/// composition. Below it the engine writes
+/// `partition_{NNNNN}/event_{NNNNNNNNNN}.bin` or
+/// `{entity}/event_{NNNNNNNNNN}.bin`, and every `snapshot_interval` events
+/// `entity_{entity}/snapshot_{NNNNNNNNNN}.json`.
+pub fn is_audit_log_key(key: &str) -> bool {
+    key.strip_prefix(AUDIT_LOG_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Event log configuration
 #[derive(Debug, Clone)]
 pub struct EventLogConfig {

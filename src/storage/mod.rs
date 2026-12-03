@@ -205,6 +205,10 @@ pub mod auto_flush_driver;
 // report net byte changes to the catalog counter the storage snapshot sums.
 pub mod at_rest;
 
+// Pure attribution of one object-store key to its owner: a tenant, the
+// operator, unattributed or unresolved (TD-METERDIR-1 step 12).
+pub mod object_attribution;
+
 // Engine capabilities and supportability checks
 pub mod engine_capabilities;
 

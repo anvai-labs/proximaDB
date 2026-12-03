@@ -6555,6 +6555,7 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot 0.12.5",
  "parquet",
+ "percent-encoding",
  "prometheus",
  "prost",
  "prost-types",

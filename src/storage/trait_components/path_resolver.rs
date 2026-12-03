@@ -47,7 +47,9 @@ use dashmap::DashMap;
 use proximadb_catalog::{
     CatalogNamespace, CatalogProjectionKind, CatalogTableSchema, StoragePoolClass,
 };
+use proximadb_kernel::stable_id::{U16_BASE62_WIDTH, U32_BASE62_WIDTH};
 use proximadb_storage_common::StoragePath;
+use proximadb_storage_common::storage_path::strip_segment_prefix;
 use std::sync::Arc;
 
 // ─── Port re-exports (Slice D hoist) ───────────────────────────────────────
@@ -403,6 +405,109 @@ pub struct DrCollectionPath {
     pub typed_identity: Option<CollectionIdentity>,
 }
 
+/// What a key under a string-resolved [`DrCollectionPath::root_prefix`] names:
+/// the inverse of its legacy (`data/{tenant}/{namespace}/{collection}/`) and
+/// account (`accounts/{account}/{tenant}/{namespace}/{collection}/`) renders.
+///
+/// The tenant and account are the ones **named in the key**. For a collection
+/// root the catalog row, not the key, records the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrRootKey<'a> {
+    /// `Some` for the account-rooted render.
+    pub account_id: Option<&'a str>,
+    pub tenant_id: &'a str,
+    pub namespace_id: &'a str,
+    pub collection_id: &'a str,
+    /// Everything below the root; empty for the bare root.
+    pub rest: &'a str,
+}
+
+/// The typed collection root a key names: the inverse of
+/// [`DrCollectionPath::typed_root_prefix`]. A typed root has **no tenant
+/// segment** (the Phase 4 hierarchy collapse), so it names none; the catalog
+/// row that minted the identity is the only way from here to an owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypedRootKey<'a> {
+    /// Zero-padded base62 of the account `u32` (6 characters).
+    pub account_segment: &'a str,
+    /// Zero-padded base62 of the namespace `u16` (3 characters).
+    pub namespace_segment: &'a str,
+    /// Zero-padded base62 of the collection `u32` (6 characters).
+    pub collection_segment: &'a str,
+    /// Everything below the root; empty for the bare root.
+    pub rest: &'a str,
+}
+
+impl TypedRootKey<'_> {
+    /// The identity the three segments encode, or `None` when a segment does
+    /// not decode to its width's integer. Lets a reader reach a collection's
+    /// typed root through [`DrPathBuilder::build_from_identity`] and
+    /// [`DrCollectionPath::typed_root_prefix`] — the builders — instead of
+    /// formatting the prefix a second time.
+    pub fn identity(&self) -> Option<CollectionIdentity> {
+        let account_id =
+            u32::try_from(proximadb_kernel::base62::decode(self.account_segment).ok()?).ok()?;
+        let namespace_id =
+            u16::try_from(proximadb_kernel::base62::decode(self.namespace_segment).ok()?).ok()?;
+        let collection_id =
+            u32::try_from(proximadb_kernel::base62::decode(self.collection_segment).ok()?).ok()?;
+        Some(CollectionIdentity {
+            account_id,
+            namespace_id,
+            collection_id,
+        })
+    }
+}
+
+/// The per-tenant root a key names: the inverse of
+/// [`DrTenantSystemPath::tenant_root`] (`data/{tenant}/` or
+/// `accounts/{account}/{tenant}/`). Names the tenant in the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrTenantRootKey<'a> {
+    pub account_id: Option<&'a str>,
+    pub tenant_id: &'a str,
+    /// Everything below the tenant root; empty for the bare root.
+    pub rest: &'a str,
+}
+
+/// Split off the first `N` segments of `key`. `None` when fewer than `N`
+/// follow, or when any of them is empty — an empty segment names nothing.
+/// The remainder keeps everything past the `N`-th segment and is empty when
+/// the key is exactly `N` segments.
+pub(crate) fn take_segments<const N: usize>(key: &str) -> Option<([&str; N], &str)> {
+    let mut parts = key.splitn(N + 1, '/');
+    let mut segments = [""; N];
+    for slot in &mut segments {
+        let segment = parts.next()?;
+        if segment.is_empty() {
+            return None;
+        }
+        *slot = segment;
+    }
+    Some((segments, parts.next().unwrap_or("")))
+}
+
+/// Segment widths of the typed root, in path order (account `u32`, namespace
+/// `u16`, collection `u32`): the encoder's own constants, from the kernel crate.
+const TYPED_SEGMENT_WIDTHS: [usize; 3] = [U32_BASE62_WIDTH, U16_BASE62_WIDTH, U32_BASE62_WIDTH];
+
+/// `true` when `key` starts with a segment triple of exactly the typed widths
+/// over the base62 alphabet — the shape of `accounts/{a}/{n}/{c}`.
+pub(crate) fn is_typed_triple([account, namespace, collection]: [&str; 3]) -> bool {
+    [account, namespace, collection]
+        .into_iter()
+        .zip(TYPED_SEGMENT_WIDTHS)
+        .all(|(segment, width)| {
+            segment.len() == width && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// `true` when `key` has an empty segment: it starts with `/` or contains
+/// `//`. No builder here emits one, and no inverse reads a key that has it.
+pub(crate) fn has_empty_segment(key: &str) -> bool {
+    key.starts_with('/') || key.contains("//")
+}
+
 impl DrCollectionPath {
     /// Root prefix. Account-rooted
     /// (`accounts/<account_id>/<tenant_id>/<namespace_id>/<collection_id>/`)
@@ -447,6 +552,83 @@ impl DrCollectionPath {
             let (acct, ns, coll) = id.path_segments();
             format!("accounts/{}/{}/{}/", acct, ns, coll)
         })
+    }
+
+    /// Inverse of [`typed_root_prefix`](Self::typed_root_prefix): the typed
+    /// root a key starts with, and what follows it.
+    ///
+    /// `accounts/{account}/{namespace}/{collection}[/{rest}]`, where the three
+    /// segments have exactly the zero-padded base62 widths the builder emits
+    /// (6, 3 and 6 characters of `[0-9A-Za-z]`); otherwise `None`. The widths
+    /// are what keep this from claiming a string-resolved key, whose ids in the
+    /// same positions are arbitrary.
+    ///
+    /// Names no tenant: see [`TypedRootKey`].
+    pub fn parse_typed_root_prefix(key: &str) -> Option<TypedRootKey<'_>> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        let below = strip_segment_prefix(key, "accounts")?;
+        let ([account_segment, namespace_segment, collection_segment], rest) =
+            take_segments::<3>(below)?;
+        is_typed_triple([account_segment, namespace_segment, collection_segment]).then_some(
+            TypedRootKey {
+                account_segment,
+                namespace_segment,
+                collection_segment,
+                rest,
+            },
+        )
+    }
+
+    /// Inverse of [`root_prefix`](Self::root_prefix) for its two
+    /// string-resolved renders. `key` is relative to the directory the root
+    /// is a direct child of:
+    ///
+    /// * `data/{tenant}/{namespace}/{collection}[/{rest}]` → `account_id: None`
+    /// * `accounts/{account}/{tenant}/{namespace}/{collection}[/{rest}]`
+    ///
+    /// `None` for a typed root ([`parse_typed_root_prefix`](Self::parse_typed_root_prefix)),
+    /// for a key whose namespace or collection segment is a reserved system
+    /// segment (no builder accepts one as an id, so such a key is a tenant
+    /// system subtree), and on an empty segment.
+    pub fn parse_root_prefix(key: &str) -> Option<DrRootKey<'_>> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        if Self::parse_typed_root_prefix(key).is_some() {
+            return None;
+        }
+        let reserved = DrPathBuilder::RESERVED_SYSTEM_SEGMENTS;
+        if let Some(below) = strip_segment_prefix(key, "data") {
+            let ([tenant_id, namespace_id, collection_id], rest) = take_segments::<3>(below)?;
+            if reserved.contains(&namespace_id) || reserved.contains(&collection_id) {
+                return None;
+            }
+            return Some(DrRootKey {
+                account_id: None,
+                tenant_id,
+                namespace_id,
+                collection_id,
+                rest,
+            });
+        }
+        if let Some(below) = strip_segment_prefix(key, "accounts") {
+            let ([account_id, tenant_id, namespace_id, collection_id], rest) =
+                take_segments::<4>(below)?;
+            if reserved.contains(&namespace_id) || reserved.contains(&collection_id) {
+                return None;
+            }
+            return Some(DrRootKey {
+                account_id: Some(account_id),
+                tenant_id,
+                namespace_id,
+                collection_id,
+                rest,
+            });
+        }
+        // Neither render starts with anything else.
+        None
     }
 
     /// WAL subprefix `<root>wal/`.
@@ -541,6 +723,45 @@ impl DrTenantSystemPath {
             Some(account_id) => format!("accounts/{}/{}/", account_id, self.tenant_id),
             None => format!("data/{}/", self.tenant_id),
         }
+    }
+
+    /// Inverse of [`tenant_root`](Self::tenant_root). `key` is relative to the
+    /// directory the tenant root is a direct child of:
+    ///
+    /// * `data/{tenant}[/{rest}]`
+    /// * `accounts/{account}/{tenant}[/{rest}]`
+    ///
+    /// `None` for a typed root: `accounts/{a}/{n}/{c}` has no tenant, and
+    /// [`DrCollectionPath::parse_typed_root_prefix`](DrCollectionPath::parse_typed_root_prefix)
+    /// must be tried first. A string-resolved key whose account and tenant ids
+    /// happen to be exactly 6 and 3 base62 characters followed by a 6-character
+    /// third segment takes that shape and is refused here too — the cost of
+    /// two renders sharing the `accounts/` head; it fails closed (no tenant is
+    /// named) rather than naming the wrong one. Empty segments name nothing.
+    pub fn parse_tenant_root(key: &str) -> Option<DrTenantRootKey<'_>> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        if DrCollectionPath::parse_typed_root_prefix(key).is_some() {
+            return None;
+        }
+        if let Some(below) = strip_segment_prefix(key, "data") {
+            let (tenant_id, rest) = below.split_once('/').unwrap_or((below, ""));
+            return (!tenant_id.is_empty()).then_some(DrTenantRootKey {
+                account_id: None,
+                tenant_id,
+                rest,
+            });
+        }
+        if let Some(below) = strip_segment_prefix(key, "accounts") {
+            let ([account_id, tenant_id], rest) = take_segments::<2>(below)?;
+            return Some(DrTenantRootKey {
+                account_id: Some(account_id),
+                tenant_id,
+                rest,
+            });
+        }
+        None
     }
 
     /// Per-tenant **metering** subtree `<tenant_root>_metering/` — the durable,
@@ -1169,6 +1390,31 @@ impl DrPathBuilder {
         Ok(format!("{}{}/", Self::OPERATOR_ROOT, subpath))
     }
 
+    /// Inverse of [`operator_subprefix`](Self::operator_subprefix): the
+    /// operator subpath a key names and what follows it. `_operator/{subpath}`
+    /// names `subpath` with nothing below. `None` off the operator root, for
+    /// the bare `_operator` root, and on an empty segment. Says only that the
+    /// key is the server's own: an operator subpath names no tenant.
+    pub fn parse_operator_subprefix(key: &str) -> Option<(&str, &str)> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        let below = strip_segment_prefix(key, Self::OPERATOR_ROOT)?;
+        let (subpath, rest) = below.split_once('/').unwrap_or((below, ""));
+        (!subpath.is_empty()).then_some((subpath, rest))
+    }
+
+    /// Inverse of [`system_catalog_subprefix`](Self::system_catalog_subprefix):
+    /// what follows `_operator/catalog/`, or the whole of
+    /// [`parse_operator_subprefix`](Self::parse_operator_subprefix) for that
+    /// subpath. `None` when the key is not under it.
+    pub fn parse_system_catalog_subprefix(key: &str) -> Option<&str> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        strip_segment_prefix(key, &Self::system_catalog_subprefix())
+    }
+
     /// Control-plane subprefix for the deployment's **system catalog**:
     /// `_operator/catalog/`. The system catalog is the (currently single)
     /// `Operator`-roled catalog holding the deployment's objects until
@@ -1187,6 +1433,18 @@ impl DrPathBuilder {
     /// TBD when the partition-lease gate ships default-on (no env gate exists yet).
     pub fn partition_lease_prefix() -> String {
         "_catalog/leases/".to_string()
+    }
+
+    /// Inverse of [`partition_lease_prefix`](Self::partition_lease_prefix):
+    /// what follows `_catalog/leases/`, or `None` when the key is not under
+    /// it. The lease manifests nest `{tenant}/{collection}/_manifests/` below
+    /// the base, but they are control-plane metadata and the key stays the
+    /// server's own; it names no owner.
+    pub fn parse_partition_lease_prefix(key: &str) -> Option<&str> {
+        if has_empty_segment(key) {
+            return None;
+        }
+        strip_segment_prefix(key, &Self::partition_lease_prefix())
     }
 
     /// Relative object key of the system catalog WAL under
@@ -2107,5 +2365,404 @@ mod tests {
             DrPathBuilder::system_catalog_root_manifests_subprefix_from("_manifests"),
             "_root/"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Inverses: a key -> what it names (TD-METERDIR-1 step 12)
+    // ------------------------------------------------------------------
+
+    /// Ids `validate_id` accepts, including ones that differ only in case or
+    /// punctuation and ones that look like a path of their own.
+    const ACCEPTED_IDS: [&str; 9] = ["a_b", "a.b", ".", "ABC", "abc", "a-b", "-", "0", "_x"];
+    /// Ids `validate_id` refuses: separators, whitespace, traversal, empty,
+    /// non-ASCII and the reserved system segments.
+    const REFUSED_IDS: [&str; 11] = [
+        "a/b",
+        "a b",
+        "..",
+        "a..b",
+        "",
+        "é",
+        "a\\b",
+        "_operator",
+        "_metering",
+        "_syscat",
+        "_cache",
+    ];
+
+    #[test]
+    fn root_prefix_round_trips_every_accepted_id_and_refuses_the_rest() {
+        let pc = StoragePoolClass::default();
+        let mut roots = std::collections::HashSet::new();
+        for tenant in ACCEPTED_IDS {
+            for namespace in ACCEPTED_IDS {
+                for collection in ACCEPTED_IDS {
+                    let legacy = DrPathBuilder::build_from_parts(tenant, namespace, collection, pc)
+                        .unwrap()
+                        .root_prefix();
+                    let account = DrPathBuilder::build_from_parts_with_account(
+                        Some("acct"),
+                        tenant,
+                        namespace,
+                        collection,
+                        pc,
+                    )
+                    .unwrap()
+                    .root_prefix();
+                    // The bare root, and an object below it, read the same ids back.
+                    for (key, account_id, rest) in [
+                        (legacy.as_str(), None, ""),
+                        (
+                            format!("{legacy}segments/x.pax").as_str(),
+                            None,
+                            "segments/x.pax",
+                        ),
+                        (account.as_str(), Some("acct"), ""),
+                        (
+                            format!("{account}wal/x.log").as_str(),
+                            Some("acct"),
+                            "wal/x.log",
+                        ),
+                    ] {
+                        assert_eq!(
+                            DrCollectionPath::parse_root_prefix(key),
+                            Some(DrRootKey {
+                                account_id,
+                                tenant_id: tenant,
+                                namespace_id: namespace,
+                                collection_id: collection,
+                                rest,
+                            }),
+                            "key {key:?}"
+                        );
+                    }
+                    // Two distinct id triples never build one key.
+                    assert!(roots.insert(legacy.clone()), "collision on {legacy}");
+                    assert!(roots.insert(account.clone()), "collision on {account}");
+                }
+            }
+        }
+        for id in REFUSED_IDS {
+            assert!(
+                DrPathBuilder::build_from_parts(id, "ns", "c", pc).is_err(),
+                "{id:?}"
+            );
+            assert!(
+                DrPathBuilder::build_from_parts("t", id, "c", pc).is_err(),
+                "{id:?}"
+            );
+            assert!(
+                DrPathBuilder::build_from_parts("t", "ns", id, pc).is_err(),
+                "{id:?}"
+            );
+            assert!(
+                DrPathBuilder::build_from_parts_with_account(Some(id), "t", "ns", "c", pc).is_err(),
+                "{id:?}"
+            );
+        }
+        // The `build` route the record store takes reads back identically.
+        let built = DrPathBuilder::build(&dr_addressable_namespace(), "col_orders").unwrap();
+        assert_eq!(
+            DrCollectionPath::parse_root_prefix(&built.root_prefix()),
+            Some(DrRootKey {
+                account_id: None,
+                tenant_id: "tnt_acme",
+                namespace_id: "ns_01HX7Q8K2N5R9P3M1B2C3D4E5F",
+                collection_id: "col_orders",
+                rest: "",
+            })
+        );
+    }
+
+    #[test]
+    fn root_prefix_inverse_matches_on_segment_boundaries_and_refuses_reserved() {
+        // A root must end on a segment boundary: `data/t/ns/c` does not claim `data/t/ns/cd/x`.
+        assert_eq!(
+            DrCollectionPath::parse_root_prefix("data/t/ns/cd/x")
+                .unwrap()
+                .collection_id,
+            "cd"
+        );
+        // Too few segments name no collection root.
+        assert!(DrCollectionPath::parse_root_prefix("data/t/ns").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("data/t").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("accounts/acct/t/ns").is_none());
+        // Empty segments.
+        assert!(DrCollectionPath::parse_root_prefix("data//ns/c").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("data/t/ns/c//x").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("/data/t/ns/c").is_none());
+        // A tenant-system subtree is not a collection root.
+        assert!(DrCollectionPath::parse_root_prefix("data/t/_metering/storage/x.json").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("data/t/ns/_branches/x.json").is_none());
+        // Neither render starts with anything else.
+        assert!(DrCollectionPath::parse_root_prefix("tenants/t/77/wal/x").is_none());
+        assert!(DrCollectionPath::parse_root_prefix("catalog/x").is_none());
+    }
+
+    #[test]
+    fn typed_root_prefix_round_trips_the_identity() {
+        use proximadb_kernel::base62::decode;
+        let pc = StoragePoolClass::default();
+        for (account, namespace, collection) in [
+            (0u32, 0u16, 0u32),
+            (7, 5, 9),
+            (62, 61, 1),
+            (u32::MAX, u16::MAX, u32::MAX),
+        ] {
+            let identity = CollectionIdentity {
+                account_id: account,
+                namespace_id: namespace,
+                collection_id: collection,
+            };
+            let root = DrPathBuilder::build_from_identity(identity, pc)
+                .typed_root_prefix()
+                .unwrap();
+            for (key, rest) in [
+                (root.as_str(), ""),
+                (format!("{root}data/x.pax").as_str(), "data/x.pax"),
+            ] {
+                let parsed = DrCollectionPath::parse_typed_root_prefix(key).unwrap();
+                assert_eq!(parsed.rest, rest);
+                assert_eq!(decode(parsed.account_segment).unwrap(), u64::from(account));
+                assert_eq!(
+                    decode(parsed.namespace_segment).unwrap(),
+                    u64::from(namespace)
+                );
+                assert_eq!(
+                    decode(parsed.collection_segment).unwrap(),
+                    u64::from(collection)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_root_prefix_inverse_requires_the_exact_widths() {
+        let ok = "accounts/000007/005/000009";
+        assert!(DrCollectionPath::parse_typed_root_prefix(ok).is_some());
+        for off in [
+            "accounts/00007/005/000009",   // account too short
+            "accounts/000007/05/000009",   // namespace too short
+            "accounts/000007/005/0000090", // collection too long
+            "accounts/000007/005/00000_/", // not base62
+            "accounts/000007/005",         // no collection segment
+            "accounts/000007",             // no namespace segment
+            "accounts",                    // bare head
+            "accounts//005/000009",        // empty account
+            "account/000007/005/000009",   // not the head
+            "data/000007/005/000009",      // wrong head
+        ] {
+            assert!(
+                DrCollectionPath::parse_typed_root_prefix(off).is_none(),
+                "{off:?}"
+            );
+        }
+        // A boundary is still a boundary: the triple must end on one.
+        assert_eq!(
+            DrCollectionPath::parse_typed_root_prefix("accounts/000007/005/000009x")
+                .map(|k| k.collection_segment),
+            None
+        );
+    }
+
+    /// FINDING, pinned rather than hidden. The account render and the typed
+    /// render share the `accounts/` head, and the typed inverse recognises its
+    /// shape by segment width alone. A string-resolved root whose account,
+    /// tenant and namespace ids are exactly 6, 3 and 6 base62 characters is
+    /// therefore indistinguishable from a typed root followed by an unrelated
+    /// segment: the typed inverse claims it, and the other two refuse it. No
+    /// builder prevents those ids. The attribution engine treats the key as a
+    /// typed root, which fails closed (the catalog either claims it or the
+    /// object is left unattributed); it never names the string-resolved tenant.
+    #[test]
+    fn finding_a_string_resolved_account_root_can_take_the_typed_shape() {
+        let pc = StoragePoolClass::default();
+        let path = DrPathBuilder::build_from_parts_with_account(
+            Some("000007"),
+            "005",
+            "000009",
+            "000010",
+            pc,
+        )
+        .unwrap();
+        let key = format!("{}wal/x.log", path.root_prefix());
+        assert_eq!(
+            DrCollectionPath::parse_typed_root_prefix(&key).map(|k| (
+                k.account_segment,
+                k.namespace_segment,
+                k.collection_segment,
+                k.rest
+            )),
+            Some(("000007", "005", "000009", "000010/wal/x.log"))
+        );
+        assert!(DrCollectionPath::parse_root_prefix(&key).is_none());
+        assert!(DrTenantSystemPath::parse_tenant_root(&key).is_none());
+        // One character off in any width and the string-resolved reading returns.
+        let plain =
+            DrPathBuilder::build_from_parts_with_account(Some("acct"), "tnt", "ns", "c", pc)
+                .unwrap()
+                .root_prefix();
+        assert!(DrCollectionPath::parse_root_prefix(&plain).is_some());
+        assert!(DrCollectionPath::parse_typed_root_prefix(&plain).is_none());
+    }
+
+    #[test]
+    fn tenant_root_round_trips_every_tenant_system_subtree() {
+        for (account, tenant) in [
+            (None, "tnt_acme"),
+            (Some("acct_acme"), "tnt_acme"),
+            (None, "ABC"),
+            (None, "abc"),
+            (None, "a_b"),
+            (None, "."),
+        ] {
+            let sys = DrPathBuilder::build_tenant_system(account, tenant).unwrap();
+            for prefix in [
+                sys.tenant_root(),
+                sys.metering_subprefix(),
+                sys.trace_subprefix(),
+                sys.cache_subprefix(),
+                sys.system_catalog_shard_subprefix(),
+            ] {
+                let parsed = DrTenantSystemPath::parse_tenant_root(&prefix).unwrap();
+                assert_eq!(
+                    (parsed.account_id, parsed.tenant_id),
+                    (account, tenant),
+                    "{prefix}"
+                );
+                assert!(!parsed.rest.starts_with('/'), "{prefix}");
+            }
+        }
+        // `data/{tenant}` ends on a segment boundary: `data/abcd/x` is not tenant `abc`.
+        assert_eq!(
+            DrTenantSystemPath::parse_tenant_root("data/abcd/x").map(|k| k.tenant_id),
+            Some("abcd")
+        );
+        // A collection root below the tenant root still names the tenant.
+        assert_eq!(
+            DrTenantSystemPath::parse_tenant_root("data/t/ns_1/c/segments/x.pax")
+                .map(|k| k.tenant_id),
+            Some("t")
+        );
+    }
+
+    #[test]
+    fn tenant_root_inverse_refuses_typed_shapes_and_malformed_keys() {
+        for none in [
+            "accounts/000007/005/000009/data",
+            "accounts/000007/005/000009",
+            "data",
+            "data/",
+            "data//x",
+            "/data/t",
+            "accounts/acme",
+            "accounts//t/x",
+            "accounts/acme//x",
+            "tenants/t",
+            // A head that merely shares the head's bytes is another layout.
+            "datax/t/x",
+            "data-/t",
+            "database/t/x",
+            "accountsx/acme/t/x",
+            "accounts-/acme/t",
+        ] {
+            assert!(
+                DrTenantSystemPath::parse_tenant_root(none).is_none(),
+                "{none:?}"
+            );
+        }
+        // The heads themselves still read, on their boundary.
+        for (key, tenant) in [("data/t/x", "t"), ("accounts/acme/t/x", "t")] {
+            assert_eq!(
+                DrTenantSystemPath::parse_tenant_root(key).map(|k| k.tenant_id),
+                Some(tenant),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_prefixes_round_trip() {
+        for subpath in ["catalog", "io_trace", "warehouse", "leases", "accounts"] {
+            let prefix = DrPathBuilder::operator_subprefix(subpath).unwrap();
+            assert_eq!(
+                DrPathBuilder::parse_operator_subprefix(&prefix),
+                Some((subpath, ""))
+            );
+            assert_eq!(
+                DrPathBuilder::parse_operator_subprefix(&format!("{prefix}2026-11-29/x.jsonl")),
+                Some((subpath, "2026-11-29/x.jsonl"))
+            );
+        }
+        // The io-trace sink composes `{prefix}{date}/{file}` exactly so.
+        let trace = DrPathBuilder::operator_subprefix("io_trace").unwrap();
+        let key = format!("{trace}2026-11-29/part-0.jsonl.zst");
+        assert_eq!(
+            DrPathBuilder::parse_operator_subprefix(&key),
+            Some(("io_trace", "2026-11-29/part-0.jsonl.zst"))
+        );
+        // System catalog: the relative keys the boot path writes.
+        assert_eq!(
+            DrPathBuilder::parse_system_catalog_subprefix(
+                &DrPathBuilder::system_catalog_wal_relpath()
+            ),
+            Some("system-catalog.wal")
+        );
+        assert_eq!(
+            DrPathBuilder::parse_system_catalog_subprefix(
+                &DrPathBuilder::system_catalog_manifests_subprefix()
+            ),
+            Some("_manifests/")
+        );
+        assert_eq!(
+            DrPathBuilder::parse_system_catalog_subprefix("_operator/catalog"),
+            Some("")
+        );
+        assert_eq!(
+            DrPathBuilder::parse_system_catalog_subprefix("_operator/catalogue/x"),
+            None
+        );
+        assert_eq!(
+            DrPathBuilder::parse_system_catalog_subprefix("_operator/leases/x"),
+            None
+        );
+        // Partition leases: the declared base, and what must not match.
+        assert_eq!(
+            DrPathBuilder::parse_partition_lease_prefix(
+                "_catalog/leases/t/c/_manifests/v00000000000000000000.manifest"
+            ),
+            Some("t/c/_manifests/v00000000000000000000.manifest")
+        );
+        assert_eq!(
+            DrPathBuilder::parse_partition_lease_prefix("_catalog/leases"),
+            Some("")
+        );
+        assert_eq!(
+            DrPathBuilder::parse_partition_lease_prefix("_catalog/lease/x"),
+            None
+        );
+        assert_eq!(
+            DrPathBuilder::parse_partition_lease_prefix("_operator/catalog/x"),
+            None
+        );
+    }
+
+    #[test]
+    fn operator_prefix_inverse_refuses_near_misses() {
+        for none in [
+            "_operator",
+            "_operator/",
+            "_operator//x",
+            "_operatorx/catalog/x",
+            "_operato/catalog/x",
+            "data/_operator/x",
+            "catalog/system-catalog.wal",
+        ] {
+            assert_eq!(
+                DrPathBuilder::parse_operator_subprefix(none),
+                None,
+                "{none:?}"
+            );
+        }
     }
 }

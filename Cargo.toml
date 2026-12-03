@@ -652,6 +652,10 @@ bytes = "1.5"
 # (broken ranged GET) and the heavy aws-sdk-s3 tree. Already transitive (via
 # parquet); promoted to a direct dep. Feature-gated via the aws/azure features.
 object_store = { workspace = true }
+# Percent-decoding of stored key segments for key attribution
+# (src/storage/object_attribution.rs): object_store's `Path::from` encodes
+# every segment on the way to the store. Already transitive via object_store.
+percent-encoding = "2.3"
 # GCS stays on the google-cloud-storage SDK: object_store's GCS backend speaks
 # the XML API, which fake-gcs-server (our test emulator) does not serve, so it
 # is unverifiable locally; this SDK uses the JSON API (fake-gcs-compatible) and

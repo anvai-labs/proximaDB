@@ -453,6 +453,207 @@ fn spill_path_segment(value: &str) -> String {
     }
 }
 
+/// Key, relative to the spill root, of the partition `collection` of
+/// `tenant`: `{spill_path_segment(tenant)}/{spill_path_segment(collection)}`.
+/// The one composer of a spill partition prefix; the spill store appends the
+/// segment (`spill-{seq}.parquet`) below it. The key names the tenant in its
+/// first segment (TD-METERDIR-1 step 12).
+pub(crate) fn spill_partition_key(tenant_id: &str, collection: &str) -> String {
+    format!(
+        "{}/{}",
+        spill_path_segment(tenant_id),
+        spill_path_segment(collection)
+    )
+}
+
+/// The tenant and collection a spill partition key names, and what follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpillPartitionKey<'a> {
+    pub tenant_id: String,
+    pub collection_id: String,
+    /// Everything below the partition prefix; empty for the bare prefix.
+    pub rest: &'a str,
+}
+
+/// Inverse of [`spill_partition_key`]: `{tenant encoded}/{collection encoded}`
+/// followed by `/` and anything, or nothing. `None` for a key of fewer than
+/// two segments, an empty segment, or a segment [`spill_path_segment_decode`]
+/// refuses.
+pub(crate) fn parse_spill_partition_key(key: &str) -> Option<SpillPartitionKey<'_>> {
+    let (tenant_segment, below) = key.split_once('/')?;
+    let (collection_segment, rest) = below.split_once('/').unwrap_or((below, ""));
+    if below.starts_with('/') {
+        return None;
+    }
+    Some(SpillPartitionKey {
+        tenant_id: spill_path_segment_decode(tenant_segment)?,
+        collection_id: spill_path_segment_decode(collection_segment)?,
+        rest,
+    })
+}
+
+/// Inverse of [`spill_path_segment`]: the id an encoded segment reads back to.
+///
+/// Accepts exactly the encoder's range: `[A-Za-z0-9.-]` verbatim, `_`
+/// always followed by two uppercase hex digits, and the three navigation
+/// markers the encoder writes as `_{id}_` for an empty id, `.` and `..`:
+/// `__`, `_._` and `_.._`. The decoded id is re-encoded and must reproduce
+/// the segment, which is what refuses lowercase hex (`{:02X}` is the one
+/// form the encoder emits) and any other spelling the encoder would not
+/// have used. The encoder never emits a bare `_` outside an escape, so a
+/// marker cannot collide with an encoded id (`_` itself encodes to `_5F`).
+pub(crate) fn spill_path_segment_decode(segment: &str) -> Option<String> {
+    let decoded = match segment {
+        "__" => String::new(),
+        "_._" => ".".to_string(),
+        "_.._" => "..".to_string(),
+        _ => {
+            let bytes = segment.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                let byte = bytes[i];
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') {
+                    out.push(byte);
+                    i += 1;
+                } else if byte == b'_' {
+                    let hi = hex_digit(*bytes.get(i + 1)?)?;
+                    let lo = hex_digit(*bytes.get(i + 2)?)?;
+                    out.push(u8::try_from(hi * 16 + lo).ok()?);
+                    i += 3;
+                } else {
+                    return None;
+                }
+            }
+            String::from_utf8(out).ok()?
+        }
+    };
+    (spill_path_segment(&decoded) == segment).then_some(decoded)
+}
+
+/// One hex digit of a `_XX` escape.
+fn hex_digit(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some(u32::from(byte - b'0')),
+        b'A'..=b'F' => Some(u32::from(byte - b'A' + 10)),
+        b'a'..=b'f' => Some(u32::from(byte - b'a' + 10)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod spill_key_tests {
+    use super::*;
+
+    /// Every id the encoder accepts reads back exactly, and two ids never
+    /// encode to one segment — including the three that get a marker and one
+    /// that already looks like an encoded form.
+    #[test]
+    fn spill_path_segment_round_trips_hostile_ids() {
+        let ids = [
+            "a/b",
+            "a_b",
+            "a b",
+            ".",
+            "..",
+            "",
+            "ABC",
+            "abc",
+            "é",
+            "_",
+            "a_2Fb",
+            "._",
+            ".._",
+            "-",
+            "0",
+            "a\\b",
+            "x.y",
+            "tenant:acme",
+            "a/b_c d",
+        ];
+        let mut encoded = std::collections::HashSet::new();
+        for id in ids {
+            let segment = spill_path_segment(id);
+            assert_eq!(
+                spill_path_segment_decode(&segment).as_deref(),
+                Some(id),
+                "{id:?} -> {segment:?}"
+            );
+            assert!(encoded.insert(segment), "two ids encode to one segment");
+        }
+        assert_eq!(spill_path_segment(""), "__");
+        assert_eq!(spill_path_segment("."), "_._");
+        assert_eq!(spill_path_segment(".."), "_.._");
+        assert_eq!(spill_path_segment("a/b"), "a_2Fb");
+        assert_eq!(spill_path_segment("a_b"), "a_5Fb");
+        assert_eq!(spill_path_segment("a_2Fb"), "a_5F2Fb");
+        assert_ne!(spill_path_segment("ABC"), spill_path_segment("abc"));
+    }
+
+    #[test]
+    fn spill_path_segment_decode_refuses_what_the_encoder_does_not_write() {
+        for none in [
+            "", "a_2fb", "a_2", "a_", "_", "._", ".._", "___", "_._x", "_.._x", "x_._", "_2",
+            "a_2G", "a_2g", "a_2/", "a_é", "a b", "a/b", "a_5", "_2f", ".", "..", "a.._", "_2F_",
+            "._5",
+        ] {
+            // The three markers are the one spelling of their ids; this list
+            // holds only what the encoder does not write.
+            assert_ne!(spill_path_segment(""), none);
+            assert_ne!(spill_path_segment("."), none);
+            assert_ne!(spill_path_segment(".."), none);
+            assert_eq!(spill_path_segment_decode(none), None, "{none:?}");
+        }
+        // The escape of a separator and of the escape character itself, and
+        // an escape that reads back to an id which then re-encodes identically.
+        assert_eq!(spill_path_segment_decode("_2F").as_deref(), Some("/"));
+        assert_eq!(spill_path_segment_decode("_5F").as_deref(), Some("_"));
+        assert_eq!(spill_path_segment_decode("a_2FB").as_deref(), Some("a/B"));
+    }
+
+    #[test]
+    fn spill_partition_key_round_trips_and_needs_two_segments() {
+        for (tenant, collection) in [
+            ("acme", "orders"),
+            ("a/b", "c d"),
+            ("", "."),
+            ("é", "ABC"),
+            ("abc", "ABC"),
+        ] {
+            let prefix = spill_partition_key(tenant, collection);
+            for (key, rest) in [
+                (prefix.as_str(), ""),
+                (
+                    format!("{prefix}/spill-0000000000000001.parquet.enc").as_str(),
+                    "spill-0000000000000001.parquet.enc",
+                ),
+            ] {
+                assert_eq!(
+                    parse_spill_partition_key(key),
+                    Some(SpillPartitionKey {
+                        tenant_id: tenant.to_string(),
+                        collection_id: collection.to_string(),
+                        rest,
+                    }),
+                    "{key:?}"
+                );
+            }
+        }
+        for none in [
+            "",
+            "acme",
+            "/orders",
+            "acme/",
+            "a_2Fb/",
+            "acme//x",
+            "/x/y",
+            "a_2fb/y/z",
+        ] {
+            assert_eq!(parse_spill_partition_key(none), None, "{none:?}");
+        }
+    }
+}
+
 fn sanitize_object_path_segment(value: &str) -> String {
     let sanitized = value
         .chars()
@@ -486,7 +687,7 @@ pub(crate) fn object_store_write_base_path(
     // string-resolved path (mixed-read-safe; env gate OFF).
     let tenant_id = tenant_context
         .map(|tc| tc.tenant_id.as_str())
-        .unwrap_or("default_tenant");
+        .unwrap_or(crate::services::dml::DEFAULT_TENANT_PLACEHOLDER);
     // ADR-074 S1 (C.2): source the namespace id from the identity context
     // (threaded via the `From<&MiddlewareTenantContext>` bridge), not a hardcoded
     // storage-layer constant. `None` (single-tenant / not yet threaded) falls
@@ -509,6 +710,14 @@ pub(crate) fn object_store_write_base_path(
     .expect("DrPathBuilder failed to construct valid tenant-isolated path");
 
     dr_path.root_prefix()
+}
+
+/// The tenant segment the record store writes when no tenant was resolved is
+/// a stand-in id, not a tenant: [`crate::services::dml::DEFAULT_TENANT_PLACEHOLDER`].
+/// A key under `data/{that id}/…` therefore names no tenant (TD-METERDIR-1
+/// step 12). The inverse of that one choice of [`object_store_write_base_path`].
+pub(crate) fn is_no_tenant_placeholder(tenant_segment: &str) -> bool {
+    tenant_segment == crate::services::dml::DEFAULT_TENANT_PLACEHOLDER
 }
 
 fn mutation_kind_label(kind: TableRecordMutationKind) -> &'static str {
@@ -2631,11 +2840,7 @@ impl DirectWalTableRecordStore {
             wal_appender,
             filesystem,
             Arc::new(move |tenant_id: &str, collection: &str| {
-                format!(
-                    "{root}/{}/{}",
-                    spill_path_segment(tenant_id),
-                    spill_path_segment(collection)
-                )
+                format!("{root}/{}", spill_partition_key(tenant_id, collection))
             }),
         ))
     }

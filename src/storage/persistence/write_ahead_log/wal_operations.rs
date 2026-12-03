@@ -142,12 +142,20 @@ pub fn canonical_recovery_repopulate_enabled() -> bool {
 /// truncation) keys off this so the three paths agree on which files are
 /// segments and what their indices are — the basis for surviving a
 /// non-contiguous (post-truncation) segment layout.
-fn parse_wal_segment_index(name: &str) -> Option<u32> {
+pub fn parse_wal_segment_index(name: &str) -> Option<u32> {
     let file = name.rsplit('/').next()?;
     file.strip_prefix("wal_")?
         .strip_suffix(".log")?
         .parse::<u32>()
         .ok()
+}
+
+/// Name of one WAL segment below a `UnifiedWALWriter` base: `wal_{index:08}.log`.
+/// The one composer of that name; [`parse_wal_segment_index`] is its inverse.
+/// A segment holds the records of every collection or tenant the writer serves,
+/// so the name never says whose bytes it holds (TD-METERDIR-1 step 12).
+pub fn wal_segment_name(index: u32) -> String {
+    format!("wal_{index:08}.log")
 }
 
 /// Time-series operations for WAL
@@ -663,7 +671,11 @@ impl UnifiedWALWriter {
 
     /// Open a new WAL segment file
     async fn open_new_segment(&mut self) -> anyhow::Result<()> {
-        let filename = format!("{}/wal_{:08}.log", self.base_path, self.segment_counter);
+        let filename = format!(
+            "{}/{}",
+            self.base_path,
+            wal_segment_name(self.segment_counter)
+        );
         self.current_segment_path = Some(filename.clone());
         self.current_segment_data.clear();
 
@@ -761,7 +773,7 @@ impl UnifiedWALWriter {
         // first. The marker's segment and everything above it are kept.
         let mut reclaimed = 0u64;
         for seg in indices.into_iter().filter(|&s| s < marker_segment) {
-            let url = format!("{}/wal_{:08}.log", base_url, seg);
+            let url = format!("{}/{}", base_url, wal_segment_name(seg));
             fs.delete(&url).await?;
             reclaimed += 1;
             tracing::debug!(segment = seg, lsn, "TD-066 (d): reclaimed WAL segment");
@@ -916,7 +928,7 @@ impl UnifiedWALReader {
     /// Read all WAL entries from a segment
     pub async fn read_segment(&self, segment_number: u32) -> anyhow::Result<Vec<UnifiedWALEntry>> {
         // base_path is scheme-qualified (normalized in `new`).
-        let url = format!("{}/wal_{:08}.log", self.base_path, segment_number);
+        let url = format!("{}/{}", self.base_path, wal_segment_name(segment_number));
         let fs = self.filesystem.get_filesystem(&url)?;
 
         if !fs.exists(&url).await? {

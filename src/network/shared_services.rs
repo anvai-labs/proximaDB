@@ -2055,7 +2055,7 @@ impl SharedServices {
             "🔧 SharedServices::new - Creating SHARED GraphCollectionService instance with auto-recovery..."
         );
         let graph_metadata_url =
-            join_storage_url(&storage_config.metadata_url, "graph_collections.json");
+            crate::services::GraphCollectionService::registry_url(&storage_config.metadata_url);
         let graph_collection_service = match if graph_metadata_url.starts_with("file://") {
             crate::services::GraphCollectionService::new_with_recovery_at(std::path::PathBuf::from(
                 graph_metadata_url.trim_start_matches("file://"),
@@ -2553,7 +2553,10 @@ impl SharedServices {
 
         // Create EventLogEngine for persistent audit trails (TD-050 Phase 5)
         debug!("🔧 SharedServices::new - Creating EventLogEngine for audit trails...");
-        let event_log_base_path = join_storage_url(&storage_config.metadata_url, "auditlog");
+        let event_log_base_path = join_storage_url(
+            &storage_config.metadata_url,
+            crate::storage::engines::eventlog::AUDIT_LOG_DIR,
+        );
         let event_log_config = crate::storage::engines::eventlog::EventLogConfig {
             base_dir: event_log_base_path,
             ..Default::default()
@@ -2947,7 +2950,10 @@ impl SharedServices {
             use crate::cluster::partition_lease::{
                 DmlLockService, PartitionLeaseManager, PartitionLeaseStore,
             };
-            match PartitionLeaseStore::from_url(&storage_config.metadata_url, "_operator/leases") {
+            match PartitionLeaseStore::from_url(
+                &storage_config.metadata_url,
+                PartitionLeaseStore::operator_rooted_prefix(),
+            ) {
                 Ok(store) => {
                     let pod_id = crate::cluster::primary_pod_registry::resolve_self_pod_id(None);
                     let lease_ttl_ms = storage_config.write_lease_ttl_ms.max(2_000) as i64;

@@ -36,10 +36,6 @@ use super::{MlflowError, MlflowResult, MlflowState};
 /// (64 MiB) instead of axum's silent 2 MiB default; the rest of the API
 /// surface keeps the platform defaults.
 const ARTIFACT_BODY_LIMIT: usize = 64 * 1024 * 1024;
-/// Keeps the encoded tenant portion portable while still accommodating UUIDs
-/// and ordinary account/workspace identifiers. Artifact routes revalidate at
-/// this storage boundary instead of relying solely on middleware construction.
-const MAX_ARTIFACT_TENANT_ID_BYTES: usize = 64;
 
 #[derive(Clone)]
 struct ArtifactStore {
@@ -723,20 +719,22 @@ impl proximadb_catalog::run_store::ArtifactBackendFactory for HardenedLocalBacke
 /// common filesystem component limits. There is deliberately no legacy read
 /// fallback: the lossy v1 sanitizer made ownership of an existing colliding
 /// directory unknowable, so exposing it to any claimant would preserve the bug.
+///
+/// The encoding is the one shared with the S3 backend
+/// (`crate::services::mlflow_artifact_s3::artifact_tenant_prefix`), so the two
+/// layouts cannot drift; this boundary adds the stricter request-tenant
+/// validation on top of it.
 fn tenant_artifact_relative_root(tenant_id: &str) -> MlflowResult<std::path::PathBuf> {
     proximadb_tenant::validate_request_tenant(tenant_id)
         .map_err(|error| MlflowError::invalid(format!("invalid artifact tenant: {error}")))?;
-    if tenant_id.len() > MAX_ARTIFACT_TENANT_ID_BYTES {
-        return Err(MlflowError::invalid(format!(
-            "artifact tenant id exceeds {MAX_ARTIFACT_TENANT_ID_BYTES} UTF-8 bytes"
-        )));
-    }
-
-    let encoded = hex::encode(tenant_id.as_bytes());
-    let mut root = std::path::PathBuf::from("mlflow_artifacts_v2");
-    root.push(tenant_id.len().to_string());
-    root.push(encoded);
-    Ok(root)
+    let prefix =
+        crate::services::mlflow_artifact_s3::artifact_tenant_prefix(tenant_id).map_err(|_| {
+            MlflowError::invalid(format!(
+                "artifact tenant id exceeds {} UTF-8 bytes",
+                crate::services::mlflow_artifact_s3::MAX_ARTIFACT_TENANT_ID_BYTES
+            ))
+        })?;
+    Ok(std::path::PathBuf::from(prefix))
 }
 
 #[derive(Default, Deserialize)]
@@ -839,6 +837,42 @@ pub(super) fn model_artifact_uri(experiment_id: u64, model_id: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+
+    /// TD-METERDIR-1 step 12: the local tenant root is the shared artifact
+    /// layout. The root this store builds for a tenant reads back through the
+    /// one inverse, and this boundary still adds the stricter request-tenant
+    /// guard on top of the shared encoder.
+    #[test]
+    fn local_tenant_root_reads_back_through_the_shared_artifact_inverse() {
+        for tenant in ["acme", "a_b", "ABC", "abc", "é", "中", ".", "x.y", "-", "0"] {
+            let root = super::tenant_artifact_relative_root(tenant)
+                .ok()
+                .unwrap_or_else(|| panic!("tenant {tenant:?} must encode"))
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                root,
+                crate::services::mlflow_artifact_s3::artifact_tenant_prefix(tenant).unwrap()
+            );
+            assert_eq!(
+                crate::services::mlflow_artifact_s3::parse_artifact_tenant_prefix(&root),
+                Some((tenant.to_string(), ""))
+            );
+        }
+        for refused in ["", "_x", "a/b", "a b", "a..b"] {
+            assert!(
+                super::tenant_artifact_relative_root(refused).is_err(),
+                "{refused:?}"
+            );
+            // The shared encoder alone does not refuse these; that is why the
+            // guard stays here.
+            if !refused.is_empty() {
+                assert!(
+                    crate::services::mlflow_artifact_s3::artifact_tenant_prefix(refused).is_ok()
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn hardened_local_backend_passes_seam_conformance() {

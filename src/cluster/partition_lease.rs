@@ -56,10 +56,12 @@ use tokio::sync::RwLock;
 
 use proximadb_iceberg_engine::manifest::{CommitOutcome, ManifestCommitter};
 use proximadb_object_store::ProximaObjectStore;
+use proximadb_storage_common::storage_path::strip_segment_prefix;
 
 use crate::cluster::primary_pod_registry::{
     AssignmentReason, PrimaryPodRegistry, WriteRoutingDecision, consult_for_write,
 };
+use crate::storage::trait_components::path_resolver::{DrPathBuilder, take_segments};
 
 ////////////////////////////////////////////////////////////////////////////////
 // Unified Resource Key (Type-Agnostic Core)
@@ -1884,6 +1886,16 @@ pub struct PartitionLeaseStore {
     prefix: String,
 }
 
+/// What a lease-log key names: the inverse of
+/// [`PartitionLeaseStore::log_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseLogKey<'a> {
+    pub tenant_id: &'a str,
+    pub collection_id: &'a str,
+    /// Everything below the log prefix; empty for the bare prefix.
+    pub rest: &'a str,
+}
+
 impl PartitionLeaseStore {
     /// Build from an already-open store and the operator-rooted lease prefix.
     pub fn new(store: ProximaObjectStore, prefix: impl Into<String>) -> Self {
@@ -1901,11 +1913,55 @@ impl PartitionLeaseStore {
         Ok(Self::new(store, prefix))
     }
 
+    /// The operator subpath the lease store is rooted at.
+    pub const OPERATOR_SUBPATH: &'static str = "leases";
+
+    /// The operator-rooted prefix production opens the store with:
+    /// `_operator/leases/`. Composed from [`DrPathBuilder::OPERATOR_ROOT`]
+    /// over [`Self::OPERATOR_SUBPATH`], the same two pieces
+    /// [`DrPathBuilder::operator_subprefix`] joins, so the boot wiring and
+    /// the attribution engine read one spelling.
+    pub fn operator_rooted_prefix() -> String {
+        format!(
+            "{}{}/",
+            DrPathBuilder::OPERATOR_ROOT,
+            Self::OPERATOR_SUBPATH
+        )
+    }
+
+    /// The prefix of one partition's lease log: `{prefix}/{tenant}/{collection}/_manifests`.
+    /// The one composer of that prefix; the manifest committer appends
+    /// `/v{version:020}.manifest` below it.
+    pub fn log_prefix(prefix: &str, tenant_id: &str, collection_id: &str) -> String {
+        format!("{prefix}/{tenant_id}/{collection_id}/_manifests")
+    }
+
+    /// Inverse of [`Self::log_prefix`] for a key taken relative to the same
+    /// base as `prefix`: the `(tenant, collection)` whose lease log the key
+    /// is in, and what follows the log prefix. `None` off `prefix`, for a
+    /// bare tenant or collection segment, for a key that stops before
+    /// `_manifests`, and on an empty segment.
+    ///
+    /// The key NAMES a tenant, but the lease registry is control-plane
+    /// metadata and the object is the server's own: an attribution that
+    /// reads a tenant here must still not bill it to one (TD-METERDIR-1
+    /// step 12).
+    pub fn parse_log_key<'a>(prefix: &str, key: &'a str) -> Option<LeaseLogKey<'a>> {
+        let below = strip_segment_prefix(key, prefix)?;
+        let ([tenant_id, collection_id], rest) = take_segments(below)?;
+        let rest = strip_segment_prefix(rest, "_manifests")?;
+        Some(LeaseLogKey {
+            tenant_id,
+            collection_id,
+            rest,
+        })
+    }
+
     /// The fenced manifest committer for one partition's lease log.
     fn committer(&self, tenant_id: &str, collection_id: &str) -> ManifestCommitter {
         ManifestCommitter::new(
             self.store.clone(),
-            format!("{}/{tenant_id}/{collection_id}/_manifests", self.prefix),
+            Self::log_prefix(&self.prefix, tenant_id, collection_id),
         )
         .with_legacy_encoding(
             proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
@@ -5199,5 +5255,119 @@ mod tests {
         assert_eq!(exp_key.to_path(), "tenant1/experiment/exp1");
 
         Ok(())
+    }
+}
+
+/// TD-METERDIR-1 step 12: the lease-log prefix reads back through its
+/// inverse, and the production prefix is the one the operator root yields.
+#[cfg(test)]
+mod lease_key_tests {
+    use super::*;
+
+    #[test]
+    fn operator_rooted_prefix_is_the_operator_subpath_the_builder_yields() {
+        assert_eq!(PartitionLeaseStore::OPERATOR_SUBPATH, "leases");
+        assert_eq!(
+            PartitionLeaseStore::operator_rooted_prefix(),
+            DrPathBuilder::operator_subprefix("leases").unwrap()
+        );
+        assert_eq!(
+            PartitionLeaseStore::operator_rooted_prefix(),
+            "_operator/leases/"
+        );
+        // `new` trims the trailing slash; the store's own prefix is the same.
+        let store = PartitionLeaseStore::new(
+            ProximaObjectStore::from_url("memory://").unwrap(),
+            PartitionLeaseStore::operator_rooted_prefix(),
+        );
+        assert_eq!(store.prefix, "_operator/leases");
+    }
+
+    #[test]
+    fn lease_log_key_round_trips_and_refuses_near_misses() {
+        for (tenant, collection) in [
+            ("acme", "77"),
+            ("a_b", "orders"),
+            ("ABC", "c"),
+            ("abc", "c"),
+        ] {
+            let prefix = PartitionLeaseStore::log_prefix("_operator/leases", tenant, collection);
+            assert_eq!(
+                prefix,
+                format!("_operator/leases/{tenant}/{collection}/_manifests")
+            );
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", &prefix),
+                Some(LeaseLogKey {
+                    tenant_id: tenant,
+                    collection_id: collection,
+                    rest: ""
+                })
+            );
+            let slot = format!("{prefix}/v00000000000000000000.manifest");
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", &slot),
+                Some(LeaseLogKey {
+                    tenant_id: tenant,
+                    collection_id: collection,
+                    rest: "v00000000000000000000.manifest"
+                }),
+                "{slot}"
+            );
+        }
+        for none in [
+            "",
+            "_operator/leases",
+            "_operator/leases/",
+            "_operator/leases/acme",
+            "_operator/leases/acme/77",
+            "_operator/leases/acme/77/_manifestsx/v00000000000000000000.manifest",
+            "_operator/leases/acme/77/other/v00000000000000000000.manifest",
+            "_operator/leases//77/_manifests/x",
+            "_operator/leases/acme//_manifests/x",
+            "_operator/leasesx/acme/77/_manifests/x",
+            "_operator/catalog/acme/77/_manifests/x",
+            "leases/acme/77/_manifests/x",
+        ] {
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", none),
+                None,
+                "{none:?}"
+            );
+        }
+    }
+
+    /// FINDING, pinned rather than hidden. `log_prefix` writes a tenant id
+    /// and a collection id verbatim, as `StoragePath` does, so two pairs
+    /// that each carry a `/` build the same prefix and the inverse cannot
+    /// tell them apart. The inverse refuses such a key rather than guess:
+    /// what follows the second segment is not `_manifests`. Nothing in this
+    /// module stops the builder from writing it; the ingress guard does
+    /// (`validate_request_tenant` refuses `/` in a tenant, and a collection
+    /// id is a decimal `object_id`). If the builder ever starts escaping
+    /// ids, this test must change with it.
+    #[test]
+    fn finding_lease_log_prefix_is_not_injective_for_ids_with_a_separator() {
+        assert_eq!(
+            PartitionLeaseStore::log_prefix("_operator/leases", "a/b", "c"),
+            PartitionLeaseStore::log_prefix("_operator/leases", "a", "b/c")
+        );
+        // The inverse refuses such a key rather than guess.
+        assert_eq!(
+            PartitionLeaseStore::parse_log_key(
+                "_operator/leases",
+                "_operator/leases/a/b/c/_manifests/x"
+            ),
+            None
+        );
+        // The honest shape still reads back.
+        assert_eq!(
+            PartitionLeaseStore::parse_log_key(
+                "_operator/leases",
+                "_operator/leases/a/b/_manifests/x"
+            )
+            .map(|k| (k.tenant_id, k.collection_id)),
+            Some(("a", "b"))
+        );
     }
 }

@@ -1098,13 +1098,16 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   and the WAL and write-buffer directories (`CoreStorageConfig` and `WriteBufferUserConfig` in
   `src/core/config.rs`), the warehouse root (`PROXIMADB_WAREHOUSE_ROOT_URL`), and the queue
   root, the trace sink and the relational spill when their variables point at an object store
-  (`PROXIMADB_QUEUE_ROOT`, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
-  `PROXIMADB_RELATIONAL_SPILL_URL`). Known, prefixes not yet mapped: the global WAL manifest's
-  location (`global_manifest_url`), index persistence (`PROXIMADB_INDEX_PERSIST_URL`), MLflow
-  artifacts (`PROXIMADB_MLFLOW_ARTIFACTS_URL`) and the writer-epoch control log (`control_url`).
+  (`PROXIMADB_QUEUE_ROOT`, `PROXIMADB_QUEUE_OBJECT_ARCHIVE`,
+  `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`, `PROXIMADB_RELATIONAL_SPILL_URL`), and the roots the
+  map below adds: the global manifest's location (`global_manifest_url`), index persistence
+  (`PROXIMADB_INDEX_PERSIST_URL`), MLflow artifacts (`PROXIMADB_MLFLOW_ARTIFACTS_URL`) and the
+  writer-epoch control log (`control_url`). The map was read from the code on 2026-11-29 (part 1
+  of this step) and is the first sub-item below. The attribution engine that reads it is
+  `src/storage/object_attribution.rs`.
   A root that is not named is not scanned, its bytes are billed to nobody, and under a
-  bucket-level inventory its bytes keep the totals from matching. Finishing this list is the
-  first task below. Deduplicate physical keys across overlapping roots.
+  bucket-level inventory its bytes keep the totals from matching. Finishing this list was the
+  first task below; the map is its result. Deduplicate physical keys across overlapping roots.
   Qualify coverage against an independent inventory before using the totals for billing. An
   incomplete scan or unresolved ownership prevents billing from that scan. An independent
   inventory is a count of the objects and bytes of a bucket or container that does not come
@@ -1120,28 +1123,377 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   One S3 listing request returns up to 1,000 objects with their sizes.
   At S3 list prices for US East, 10 million objects listed daily cost about $1.50 a month.
   Each tenant's prefixes cost at least one request each.
-  ** No tenant-wide listing exists today, and the map of prefixes is not finished. Verified so
-     far: collection WAL and data use tenant-scoped roots, by default
-     `{base}/tenants/{tenant}/{collection}/`, and, with `PROXIMADB_TYPED_PATHS` set,
-     `{base}/tenants/{tenant}/accounts/{account}/{namespace}/{collection}/`. The layout follows
-     that gate alone: the typed identity is always minted, and its account is the tenant, or
-     `default` when the request had none. The
-     catalog shards and the metering snapshots use prefixes under `data/{tenant}/`, or
-     `accounts/{account}/{tenant}/` where an account is recorded; MATERIALIZEd tables
-     under `{warehouse root}/data/{tenant}/`; the record store under `data/{tenant}/`, or
-     `data/default_tenant/` when no tenant was resolved; graph cold storage under
-     `graph-cold/`, whose record keys name a named tenant and not the default one, and under
-     `graph-cold-seg/`, whose keys name none; and the operator's own data under `_operator/` and,
-     on the fallback catalog,
-     `_syscat/`. A create with no tenant writes under the raw base. With the WAL on EBS it is
-     not in the bucket, and its files carry no tenant in the key
-     (`{wal_local_dir}/{collection}/wal/`). The first task is to
-     finish this map, including the global WAL manifest, the queue spool, index files and
-     backups, and to mark every row that is not yet verified.
+  ** No tenant-wide listing exists today. The map of prefixes was read from the code on
+     2026-11-29 (part 1 of this step). Each row names its builder and the line it was read at,
+     says whether the key names a tenant, and says how the engine in
+     `src/storage/object_attribution.rs` reads it. The engine holds no key layout of its own: it
+     reads a layout only through the inverse that the builder's module exports, and a round-trip
+     test beside each builder builds a key for a tenant and reads that tenant back. Its four
+     states are distinct variants: a tenant; the operator's own data; unattributed, which the
+     scan established no tenant owns and which goes on the operator's line; and unresolved, which
+     means a record the scan needed was unavailable and stops billing from that scan. Matching
+     is on segment boundaries: `tenants/abc/` does not claim `tenants/abcd/x`, and `data/abc/`
+     does not claim `data/abcd/x`. When two rules match one key the precedence is fixed and
+     tested: the server's own prefixes, then what the key alone settles, then collection roots
+     claimed through the catalog, then everything else.
+  *** _Collection roots, legacy._ `tenants/{tenant}/{collection}/…` below a `storage_locations`
+      entry, and `{collection}/…` when the create resolved no tenant. Built by
+      `StoragePath::tenant_root_path` (`crates/storage/proximadb-storage-common/src/storage_path.rs:161`)
+      and the `collection_{wal,data,index}_path_typed` helpers
+      (`crates/storage/proximadb-storage-ports/src/path_resolver.rs:200`); the create records
+      `{location}/tenants/{tenant}` as the row's `base_location`
+      (`src/services/collection/manager.rs:1926`). The key names a tenant, and that tenant is
+      not the owner. `{collection}` is `Collection.id`, the decimal `object_id`
+      (`manager.rs:4061`), so the catalog's object-id index is the lookup; the object's owner is
+      the tenant the claiming row records. Read through `StoragePath::split_collection_root`,
+      then resolved by a unique ID and verified storage assignment. A failed
+      catalog read or an unclaimed root leaves ownership unresolved.
+  *** _Collection roots, typed._
+      `[tenants/{tenant}/]accounts/{account}/{namespace}/{collection}/…`, zero-padded base62,
+      under the same entry (`DrCollectionPath::typed_root_prefix`,
+      `src/storage/trait_components/path_resolver.rs:550`, reached through
+      `collection_data_path_typed`). The layout follows `PROXIMADB_TYPED_PATHS` alone; the typed
+      identity is always minted and its account is the tenant, or `default` when the request
+      had none (`manager.rs:3556`). The key names no tenant. The engine matches the object's
+      root against the typed roots built from the catalog rows, and registers a row's typed
+      root whether or not the gate is on at the scan, because a restart can flip which layout
+      is written.
+  *** _Record store and MATERIALIZEd tables._
+      `{warehouse root}/data/{tenant}/{namespace}/{table}/…`, or
+      `accounts/{account}/{tenant}/{namespace}/{table}/…` with an account (`DrCollectionPath::root_prefix`,
+      `path_resolver.rs:518`; written through `object_store_write_base_path`,
+      `src/services/record_store.rs:678`, and `resolve_materialize_prefix`,
+      `src/services/dml/mod.rs:350`). The tenant segment
+      includes a stand-in when no tenant was resolved. The record store and MATERIALIZE
+      use `default_tenant` (`is_no_tenant_placeholder`, `src/services/record_store.rs:719`;
+      `DEFAULT_TENANT_PLACEHOLDER`, `src/services/dml/mod.rs:161`). A real tenant may
+      have the same name, so shared record paths leave ownership unresolved. An account
+      prefix or a reserved tenant-system directory still provides tenant evidence.
+  *** _Tenant system prefixes._ `data/{tenant}/…` and `accounts/{account}/{tenant}/…`
+      (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:721`). Under them the metering
+      snapshot `data/{tenant}/_metering/storage/snapshot-{secs}.json`
+      (`ksu_snapshot_object_url`, `src/metrics/metering_writer.rs:179`, below the first
+      `storage_locations` entry) and the tenant catalog shard `data/{tenant}/_syscat/shard/`
+      (`system_catalog_tenant_shard_manifests_subprefix`, `path_resolver.rs:1523`). The key
+      names a tenant: read from the key. A tenant segment the ingress guard would refuse
+      (`_`-prefixed, `..`, empty, whitespace) names nobody and falls through.
+  *** _The operator's own prefixes._ `_operator/{subpath}/…`
+      (`DrPathBuilder::operator_subprefix`, `path_resolver.rs:1388`), which covers the system
+      catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
+      leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
+      wiring passes is the operator-rooted one
+      (`src/network/shared_services.rs:2953-2955`; `PartitionLeaseStore::log_prefix`,
+      `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
+      `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
+      fallback catalog, `_syscat/…` holds the native catalog's own control files
+      (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:302`) and
+      `metadata/…` its name-keyed ones (`NATIVE_METADATA_DIR`, `:320`): the namespace index
+      `metadata/namespaces.json` (`:1251`), the legacy table files
+      `metadata/tables/{namespace}/{table}.json` (`:1315`, `:1337`) and the pre-rename object
+      index (`:1267`). Both directories are the server's (`is_native_catalog_key`, `:326`);
+      `metadata/…` had come back unattributed until 2026-12-01. No tenant: the operator's. A
+      lease log names a tenant and is still the operator's, so this row outranks any tenant a
+      key names.
+  *** _Trace sink._ `_operator/io_trace/{date}/{file}`, and `_operator/warehouse/…` for the
+      warehouse trace (`src/observability/io_trace_sink.rs:297,483`;
+      `src/observability/io_trace_warehouse.rs:124`), under
+      `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI` (`src/core/config.rs:306`). No tenant: the
+      operator's, read by the row above.
+  *** _Global WAL manifest._ Three objects below `wal_base`:
+      `global_manifest.log`, `manifest_{min}_{max}.jsonl`
+      (`global_manifest_log_url` and `manifest_segment_url`,
+      `src/storage/persistence/write_ahead_log/manifest/service.rs:45,57`) and the checkpoint
+      `checkpoint.state` (`global_checkpoint_url`, `:51`; it was written by hand at two sites
+      until 2026-12-01 and missing from this row). `wal_base` is `global_manifest_url` or the
+      first data directory with `/wal` (`manifest/singleton.rs:40`). No tenant: the operator's.
+      The second is a sub-directory of a storage location. Unless part 2 registers
+      `{location}/wal` as a base of its own, `wal/global_manifest.log` is read at the storage
+      base and does not come back as the operator's (a note for part 2).
+  *** _Writer-epoch control log._ `{control_url}/_control/{deployment_id}/writer/v{epoch}.manifest`
+      (`control_log_prefix`, `src/cluster/writer_epoch.rs:56`; the slot name is the manifest
+      committer's, as its tests pin, `crates/storage/proximadb-iceberg-engine/src/manifest/legacy_policy_tests.rs:85`).
+      No tenant: the operator's.
+  *** _Index persistence._ `{PROXIMADB_INDEX_PERSIST_URL}/{collection}/ivf.bin`
+      (`index_persist_key`, `src/index/axis/management/manager.rs:700`; the variable is read
+      at `src/network/shared_services.rs:1696`), or `ivf.bin` below the catalog location of a
+      projection (`manager.rs:764`), which lies under a record-store root. The key names no
+      tenant. `{collection}` is the collection id on the SST flush path, and the spec's NAME
+      of an external collection on the other: `ExternalCollectionService::build_inner` hands
+      the manager the name (`src/services/external_collection/service.rs:353`), through
+      `rebuild_and_swap_ivf_index` (`manager.rs:3502`) and `persist_ivf_index` (`:3580`) to
+      `index_persist_key` (`:778`). An external collection is registered in the catalog
+      manager (`service.rs:81`, `:167`) and is never a `Collection` row, so the catalog view
+      cannot claim its file. The engine therefore resolves the key by collection id alone: a
+      live collection with that id owns the file, and every other such key is Unattributed
+      with its own reason, `UnclaimedIndexFile`, on a good read and Unresolved on a failed
+      one, never a drop leftover. `drop_collection` deletes no file
+      (`src/index/axis/management/manager.rs:2862`), so the root holds a dropped
+      collection's file and a live external collection's alike, and nothing here tells them
+      apart: the price of never deleting a live tenant's file, paid until part 2 can. It is
+      never resolved by name: a collection may be named like another's id
+      (`src/services/collection/manager.rs:3510` admits digit names), which is why an
+      earlier form of this row, resolving by name when no live collection had the id, gave a
+      dropped collection's file to whoever was named like it. A name-keyed file of an
+      ordinary collection sits under its own collection's catalog location
+      (`…/indexes/{projection}/ivf.bin`,
+      `src/storage/trait_components/path_resolver.rs:865`), where the record store's rule
+      has already claimed it by root. Reproduced with the real `AxisManager` on 2026-12-03
+      (the engine's test `an_index_file_is_the_tenants_only_for_a_live_collection_id`,
+      after the fifth review's run). Decided 2026-12-03.
+  *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
+      every graph collection of every tenant (`registry_url`, called at
+      `src/network/shared_services.rs:2058`; the object-store branch saves with
+      `write_atomic`, `src/services/graph_collection.rs:347`, and the local branch writes
+      `graph_collections.json.tmp` beside it, `:339`, and renames it over the file, `:366`).
+      The server's own record, naming no tenant: the operator's, read through
+      `is_registry_key` (`graph_collection.rs`).
+  *** _Coordination lock files._ `access.lock` — `leader.lock` in leader-follower mode —
+      at the top of every local root a process owns: the data directory, the metadata
+      directory, each storage location, the WAL write buffer and local directories, the SST
+      data and cache. The server takes them at startup
+      (`apps/proximadb-server/src/main.rs:353`,
+      `StorageOwnershipLease::acquire`, `apps/proximadb-server/src/storage_ownership.rs:19`,
+      through `FileLockSet::acquire`, one lock per root,
+      `crates/horizontal/proximadb-runtime-common/src/file_lock.rs:535`, each at
+      `{root}/access.lock`, `:307`). Process-coordination state, never data: the
+      operator's, read through `is_coordination_lock_key` (`file_lock.rs:29`; the
+      last segment, at any depth). The rule runs first: below a data-directory base the
+      write buffer's key is `data/write_buffer/access.lock`, which the tenant-named rule
+      would else read as a tenant's (the fifth review found it attributed to a tenant
+      `write_buffer`). Seen in every real-server run of 2026-12-02 and 2026-12-03, in each
+      configured root.
+  *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
+      or the same below the manager's base when the collection has no storage assignment;
+      production sets that base to the first storage location
+      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`).
+      `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
+      `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:196`,
+      through `event_log_state_path`, line 146) the second. Production builds one
+      filesystem-backed queue per collection (`EventLogQueue::new`,
+      `event_log_manager.rs:114`) and writes its state from every event
+      (`persist_state`, `event_log.rs:341`; the staged write it tries first needs an
+      operation it never registers, `write_to_staging`,
+      `src/storage/transaction_coordinator.rs:529`, so the file is written directly).
+      Read through `parse_event_log_key`
+      (`crates/storage/proximadb-storage-common/src/storage_path.rs:381`).
+      A trailing slash in the catalog base is preserved by raw GCS and may leave an
+      empty segment around the queue prefix. Attribution uses the unique catalog
+      row for the collection ID and verifies its physical assignment. The reader
+      recognizes persisted event logs even when the AXIS writer feature is disabled.
+  *** _Audit log._ Under `{metadata_url}/auditlog/` (`join_storage_url`,
+      `src/network/shared_services.rs:2556`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
+      `{entity}/event_NNNNNNNNNN.bin` when the entity-keyed gate is on (`get_event_path_by_seq`,
+      `get_event_path`, `src/storage/engines/eventlog/mod.rs:732`, `745`), and, every
+      `snapshot_interval` events, `entity_{entity}/snapshot_NNNNNNNNNN.json`
+      (`src/storage/engines/eventlog/mod.rs:472`; `get_snapshot_path`,
+      `src/storage/engines/eventlog/snapshot.rs:348`). The server's own record of who did
+      what, naming no tenant: the operator's, the whole directory, read through
+      `is_audit_log_key` (`eventlog/mod.rs:122`).
+  *** _MLflow artifacts._
+      `mlflow_artifacts_v2/{length}/{hex tenant}/…` below `PROXIMADB_MLFLOW_ARTIFACTS_URL`
+      (`artifact_tenant_prefix`, `src/services/mlflow_artifact_s3.rs:50`; the variable is read
+      at `src/network/rest/mlflow/mod.rs:49`). The length is the tenant's byte length, so one
+      tenant's prefix is never an ancestor of another's. The hardened local store writes the
+      same layout below `{data_dir}/` (`src/network/rest/mlflow/artifacts.rs:727`), which is not
+      in the bucket. Names a tenant: read from the hex.
+  *** _Graph cold storage._ `graph-cold/graph/{tenant}/{graph_id}/node/{node_id}`, or
+      `/edge/{edge_id}`, for a named tenant, and `graph-cold/graph/{graph_id}/…` for the
+      default tenant, whose id stays bare (`scoped_graph_id`, `src/graph/mod.rs:150`; the oid
+      from `GraphNodeKey::canonical_oid`,
+      `crates/modalities/proximadb-graph/src/record.rs:55`; the key from
+      `ColdGraphRecordStore::key_for`, `src/graph/cold_payload_store.rs:103`). The store is
+      rooted at the first `storage_locations` entry, or `metadata_url` when there is none
+      (`src/network/shared_services.rs:2382`), so these keys arrive under a collection root's
+      base. A named tenant's key names it: read from the key. The default tenant's names no
+      tenant: unattributed, on the operator's line. The graph segment store,
+      `graph-cold-seg/index.bin` and `graph-cold-seg/seg-{seq:016x}.gcseg`
+      (`src/graph/cold_segment_store.rs:676,681`), packs records of several tenants into one
+      segment and names none: unattributed, on the operator's line. So the bytes that the
+      earlier text left without a tenant are decided here.
+  *** _Graph engine data._ `{storage_locations[0]}/graphs/{scoped id}/data/wal/wal_{index:08}.log`
+      and snapshots beside it, `…/snapshots/graph_{scoped id}_snapshot_{timestamp}.bin.zst`
+      (`graph_data_dir`, `graph_snapshots_dir`,
+      `crates/modalities/proximadb-orion-engine/src/persistence.rs`). The root is the graph's own
+      `storage_config.base_url` when it carries one, else the service's base storage URL
+      (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
+      else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
+      with its WAL on at `src/graph/service_engine_factory.rs:127-139` (recovery:
+      `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
+      a bare `{graph_id}` for the default one, so the key names the tenant in the first case
+      and none in the second: the tenant's, or unattributed with the graph reason, as for the
+      cold payload store. Reproduced with the real engine on 2026-12-02 (the engine's test
+      `the_graph_engine_storage_names_its_tenant`). Not a bucket key: the time-series engine
+      writes its WAL to a local path only (`src/services/timeseries_service.rs:133`; an
+      object-store `metadata_url` falls back to a local directory,
+      `src/network/shared_services.rs:2591-2607`).
+  *** _Queue._ `{root}/{topic}/{partition}/{segment:010}.qseg`, with the `.qseg.uploaded` and
+      `.qseg.uploading` sidecars (`segment_key`,
+      `crates/horizontal/proximadb-queue/src/layout.rs:59`; `segment_path`,
+      `crates/horizontal/proximadb-queue/src/disk_tier.rs:252`; `archive_segment_path`,
+      `crates/horizontal/proximadb-queue/src/object_tier.rs:204`). Two roots:
+      `PROXIMADB_QUEUE_ROOT` and the object archive `PROXIMADB_QUEUE_OBJECT_ARCHIVE`
+      (`src/core/config.rs:412,418`). There is no queue spool separate from the queue root; the
+      earlier text listed one. No tenant (a topic and a partition): unattributed, on the
+      operator's line.
+  *** _Shared WAL segments._ `{metadata_url}/document_wal/wal_{index:08}.log`
+      (`DocumentService::new_with_wal`, the deprecated constructor, which production
+      builds at `src/network/shared_services.rs:2511`; the directory is composed at
+      `src/storage/document/service.rs:307`, the segment name by `wal_segment_name`,
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:677`). A document
+      takes exactly one of two paths, both read in the tree and run on a real server
+      (below).
+      (1) _Its collection already exists as a vector collection._ Production builds that
+      constructor, then wires the record route into the service
+      (`src/network/shared_services.rs:2649-2650`); the route's gate is on when unset
+      (`src/storage/document/service.rs:154-172`); and an insert whose collection the route
+      resolves (`canonical_route`, `:358-372`, which asks `collection_exists`,
+      `src/api_handlers/record_ops_service.rs:1186-1200`) takes the route and returns before
+      the WAL write (`:1137-1157`, then `record_ops_service.rs:1126-1149` and `:772`, the
+      vector collection's own insert at `:808`). Such a document is stored in its own
+      collection's storage: first in the collection's WAL under the write-buffer directory
+      and, after a flush, under the collection's root in the storage location, both keys the
+      catalog claims by collection id, so it is the owner's.
+      (2) _Its collection was created through the document surface_ — the first write into a
+      new collection through REST v2 `/api/v2/document-collections/{collection}/documents`,
+      gRPC `CreateDocument` and the other callers of `DocumentService::insert_document_record`
+      (`service.rs:1108`; `crates/platform/proximadb-api/src/rest/canonical/document.rs:327`,
+      `:501`; `src/network/grpc/v2/document_service.rs:304`; `entity_service.rs:322`;
+      `src/services/entity_orchestrator.rs:290`; `src/services/mlflow_run_store.rs:178`), or a
+      table created with `CREATE TABLE … USING DOCUMENT` (`src/network/postgres/protocol.rs:6046-6047`
+      calls the same create). `create_collection` provisions the canonical collection
+      through the route at dimension zero (`:992-999`); the collection service refuses
+      dimension zero before anything else (`src/services/collection/manager.rs:1787-1792`,
+      reached through `get_or_create_by_name`, `:1252-1298`), so the collection never exists
+      for the route and every insert into it stays in the shared WAL (`:1159-1163`), one
+      directory of segments that names no tenant and that no listing can split. The route is
+      also not taken when the gate is off for the collection or no tenant context loads
+      (`record_ops_service.rs:1186-1200`).
+      _Run_ on 2026-12-03 at head `f0530c3c0`, on a real server with the gate unset (the
+      fifth review first, then the same driver again): four document inserts into each of
+      three fresh document collections, for `acme`, `globex` and the default tenant, each
+      logged `P-Provision: canonical collection provision for '…' failed (staying on legacy
+      path): get_or_create_by_name '…' failed: Some("INVALID_DIMENSION: …")`; no `wal/{id}`
+      directory was created for them and their documents never left the shared log, whose
+      segment stayed at 0 bytes on disk (the writer buffers a segment until it rotates or is
+      flushed: `wal_operations.rs:586-588`; nothing calls the document service's `flush_wal`,
+      `service.rs:686-693`). Four inserts into a vector collection created beforehand logged
+      the same warning and were found as four `wal/{id}/wal/…bcwal` files under the
+      write-buffer directory, keyed by the collection's id. An earlier run of 2026-12-02 had
+      read a 0-byte shared segment as proof that the route was the default: it proved only
+      that the run's collection already existed. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
+      (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
+      built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
+      `src/network/multi_server.rs:652`, which is a local directory. The engine reads
+      both layouts at any base through the builders' inverses (`is_document_wal_key`,
+      `service.rs:2467`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
+      unattributed with a reason of its own for each, so that a scan can report those
+      bytes apart from keys that merely name no tenant. Other callers of the same
+      segment writer, the ORION graph engine's WAL and the time-series engine's
+      recovery WAL, were not read in this pass.
+  *** _Relational spill._
+      `{PROXIMADB_RELATIONAL_SPILL_URL}/{tenant encoded}/{collection encoded}/spill-{seq:016x}.parquet`
+      (`spill_partition_key`, `src/services/record_store.rs:461`, used at `:2843`; the encoding
+      is `spill_path_segment`, `:439`; the leaf is `spill_segment_name`,
+      `src/services/record_spill.rs:2167`), with two marker files at the root,
+      `_proximadb_spill_owner.json` and `_proximadb_spill_manifest.json`
+      (`src/services/spill_placement.rs:74,78`). This is a separate root with its own encoded
+      layout, not the record store's `data/{tenant}/`. The segment names a tenant: read from
+      the first segment. The markers name none: the operator's.
+  *** _Encoded keys._ A key is stored in the form the store's path layer gives
+      it, and the two storage stacks differ. The leaf S3 and Azure backends
+      encode once: they build `object_store::path::Path::from(key)` for every
+      get, put, delete and list (`src/storage/persistence/filesystem/aws_s3.rs:149-470`,
+      and the Azure backend likewise), and `Path::from` percent-encodes each
+      segment: a fixed ASCII set (`\`, `{`, `^`, `}`, `%`, backtick, `]`, `"`,
+      `>`, `[`, `~`, `<`, `#`, `|`, `\r`, `\n`, `*`, `?`), every non-ASCII
+      byte, and a segment that is exactly `.` or `..` (`object_store` 0.14.2,
+      `src/path/parts.rs:76-103` in the crate's own source). The leaf GCS
+      backend names objects itself and stores the raw string
+      (`src/storage/persistence/filesystem/gcs_store.rs:153`). The second
+      stack, `ProximaObjectStore`, encodes TWICE under a prefixed root:
+      `full_path` joins the base and the caller's path with
+      `Path::from(format!("{base}/{path}"))` on a path that is already encoded,
+      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:222-229`;
+      the trap <<fourthtrap>> records for deletes). Under an empty base it
+      encodes once. So one tenant is listed as `é` on one provider, as `%C3%A9`
+      on another, and as `%25C3%A9` under a prefixed root on the second stack.
+      +
+      The engine percent-decodes once, per segment, each segment it takes to be
+      a tenant, before it validates the id. That is right for the two first
+      forms. MLflow's hex and the spill's `_XX` already decode the id and are
+      not decoded again. For the third form it is wrong, and knowingly so until
+      the wrapper is fixed in its own change (the fix moves stored keys for
+      escaped ids): the engine returns the once-encoded segment as the tenant,
+      a tenant that does not exist. Tenant `é` is stored as `%25C3%25A9` and
+      read back as the tenant `%C3%A9`; `a%b` as `a%2525b`, read back as
+      `a%25b`. An id with no escaped character is unaffected. The writers that
+      go through `full_path` with a prefixed root and name a tenant in the key
+      are the graph cold payload store (`ColdGraphRecordStore::upsert_record`),
+      the catalog's tenant shard manifest log
+      (`src/services/catalog_snapshot_store.rs`, a `ManifestCommitter` over a
+      `ProximaObjectStore`), the Iceberg engine's manifest and metadata
+      committers for warehouse tables
+      (`crates/storage/proximadb-iceberg-engine`, through
+      `IcebergObjectStoreBridge::from_url`), the record store's object-store
+      writers (`ObjectStoreIcebergRecordStore::write_mutations`,
+      `src/services/record_store.rs:8114`, `data/{tenant}/{namespace}/{table}/data/…`,
+      through that same bridge), and the MLflow artifact backend, whose keys
+      are hex and never carry a `%`.
+      +
+      A twice-encoded key cannot be told from a singly encoded one. The listing
+      returns the stored string only, and `%25C3%25A9` is also what a tenant
+      literally named `%C3%A9` produces through the leaf S3 and Azure backends.
+      Only a table of which stack writes which prefix could assume one reading,
+      and the prefix alone does not give it: the tenant-system data under
+      `data/{tenant}/` is written by the leaf backends and shares that prefix
+      with the record store's `data/{tenant}/{namespace}/{table}/…` on the
+      second stack.
+      +
+      The classifier considers the raw, singly encoded and doubly encoded
+      writer forms. It returns Unresolved when more than one admitted tenant
+      could have written the stored key. Tests cover both the raw collision
+      and an actual prefixed object-store key. Separately, both guards admit
+      a tenant named `.`
+      (`validate_request_tenant`, `DrPathBuilder::validate_id`), the builders
+      then write `data/./…` and `…/tenants/./…`, the store keeps the segment as
+      `%2E`, and on a filesystem path the raw segment is a traversal step one
+      level up.
+  *** _Not object-store roots._ The cold backup writes to a local directory only and records
+      object-store roots as `uncovered` without copying them
+      (`apps/proximadb-server/src/cold_backup/mod.rs:9`). It is not a root to scan. With the
+      WAL on EBS it is not in the bucket; its key shape
+      (`{wal_local_dir}/{collection}/wal/`) was not re-read in this pass and stays unverified.
+  *** _Still unverified._ The `object_store` version's own parsing of a listing (the next
+      sub-item cites it), and the graph cold store's environment gate
+      (`PROXIMADB_GRAPH_COLD_PAYLOADS`, seen in a log line at
+      `src/network/shared_services.rs:2456` and not read where it is tested).
+  *** _Found while building this step, not changed._ (1) `save_snapshot` fails for a scoped
+      graph id on a `file://` base: the snapshot file name embeds the id's `/`
+      (`crates/modalities/proximadb-orion-engine/src/persistence.rs:625`), so the write lands
+      in a directory nobody creates (`:628-639`); older code. The engine's real-engine test
+      therefore holds a named tenant's snapshot as a constructed key only; the default
+      tenant's is a file the engine wrote. (2) The shared document WAL's segment reaches disk
+      only when the writer rotates it (64 MiB by default,
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:114-122`, `:586-588`) or on
+      `flush_wal`, which nothing calls for the document service
+      (`src/storage/document/service.rs:686-693`): in both real-server runs of 2026-12-03 it
+      stayed at 0 bytes after a graceful stop with twelve documents inserted. A durability
+      question for the document service, not a metering one. (3) Server files that still have
+      no rule and come back unattributed with `KeyNamesNoTenant`:
+      `.proximadb-durable-locations.json`, `rl_policy.json`, `route_cost_cells.json`,
+      `primary_pods/registry.json`, the `pgwire/` directory and the server log, and — where
+      the metadata base is a local backend — `system-catalog.wal` and `system-catalog.hw` at
+      its top (seen in the fifth review's listing and in the run above; their builders were
+      not read).
   ** A listing does not return an object's storage class through the APIs in use.
      `object_store` 0.14.2 parses key, size, modification time and ETag from an S3 listing and
-     drops the class. The repository's S3, Azure and GCS backends leave `storage_class` empty
-     on listed entries. Until the class of each object can be verified, use aggregate bytes for
+     drops the class (read by the census of 2026-11-29; not re-read in the pass below). The
+     repository's S3, Azure and GCS backends fill only `path`, `size`, `etag` and
+     `is_directory` on a listed entry and leave the other fields at their default
+     (`src/storage/persistence/filesystem/aws_s3.rs:476`, `azure_blob.rs:520`,
+     `gcs_store.rs:404`), so they drop the modification time along with the storage class, and
+     a listing through `FilesystemFactory` carries neither. Until the class of each object can
+     be verified, use aggregate bytes for
      reconciliation and the storage cap. A class total is verified when the independent
      inventory is a per-object inventory that gives the class of each object, so the tenant's objects can be summed by class
      from a source other than the server's scan. An inventory or a metric that reports bytes by
@@ -1153,8 +1505,31 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      typed, and no live collection claims that root. A legacy root is claimed by the row the
      catalog's object-id index returns for its id. A typed root carries the typed identity, and
      the catalog has no lookup from a typed identity to a row, so the live collections' typed
-     roots are built from their catalog rows and the object's root is matched against them. A
-     failed catalog read, or a scan that did not cover the root, leaves its ownership
+     roots are built from their catalog rows and the object's root is matched against them.
++
+     This classifier leaves unclaimed roots unresolved. A cleanup scan must verify
+     retirement independently and rule out live objects at explicitly assigned locations
+     before it can treat any unclaimed path as a drop leftover.
++
+     Collection claims need a complete catalog read and a unique row whose physical
+     assignment matches the listed object. A duplicate ID or typed root, an unavailable
+     assignment, or a different bucket or prefix leaves the ownership unresolved. The
+     collection service's best-effort listing suppresses read errors and cannot establish
+     completeness for billing or deletion.
++
+     A top-level typed root followed by a fourth segment can also name an account,
+     tenant, namespace and collection in the string-resolved layout. Both readings remain
+     unresolved even when a live row claims the typed prefix. Configured projection
+     locations can differ from the default layout, so a syntactic match cannot establish
+     which writer owns those objects. A tenant-prefixed typed root and a bare typed root
+     can be claimed at their verified physical assignment.
++
+     Persisted AXIS layouts remain readable in builds that disable its writer feature.
+     A global IVF file requires an explicitly configured index persistence root and
+     verified external name history. A separately configured WAL or relocated projection
+     needs positive location evidence before its bytes can be assigned to a collection.
++
+     A failed catalog read, or a scan that did not cover the root, leaves its ownership
      unresolved instead. Keep live legacy objects attributed to their verified owner. An object's
      verified owner is the tenant the catalog records for the collection that claims its root.
      A shared-prefix object is one whose key lies under a prefix that belongs to no single
@@ -1163,14 +1538,24 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      `graph-cold/graph/{tenant}/{graph_id}/node/{node_id}` and names the tenant
      (`scoped_graph_id`, `src/graph/mod.rs`). A graph of the default tenant has a bare id, so its
      key names no tenant. The graph segment store's keys, under `graph-cold-seg/`, name no
-     tenant: they are `seg-{seq:016x}.gcseg` and `index.bin`. Giving their bytes a tenant is
-     part of the first task. An object whose key names no tenant, and which no
-     live collection claims, is counted on the operator's line as unattributed.
+     tenant: they are `seg-{seq:016x}.gcseg` and `index.bin`. Their bytes are unattributed and
+     go on the operator's line (decided 2026-11-29, part 1 of this step). The shared
+     document and observability WAL segments have the same decision (2026-12-01): the
+     listing cannot attribute their bytes to a tenant, so they go on the operator's
+     line, each with its own reason, until the layout changes or another source prices
+     them. An object whose key
+     names no tenant, and which no live collection claims, is counted on the operator's line
+     as unattributed.
      Unattributed and unresolved ownership are different states. Ownership is unresolved when a
      record the scan needed was unavailable, so it cannot say who owns the object. That stops
      billing from that scan. An object is unattributed when the scan established that no tenant
      owns it, as a confirmed drop leftover or a graph of the default tenant. That is billed on
-     the operator's line.
+     the operator's line. Two more cases are unattributed: a live collection whose row records
+     no owner, because the catalog then says that no tenant owns it and it is not the default
+     tenant's, and a key that names no tenant and no collection root. A failed catalog read
+     never yields unattributed: an unclaimed collection root stays unresolved until the catalog
+     can be read. The rule table and the precedence of the engine are at the top of
+     `src/storage/object_attribution.rs`.
   ** Compare each tenant's total with the live counter (step 3). Log both numbers when they
      differ by more than 5% of the larger. No setting for the 5% exists yet. It is added with
      the comparison.

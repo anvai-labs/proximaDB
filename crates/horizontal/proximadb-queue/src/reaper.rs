@@ -41,10 +41,9 @@ use tracing::{debug, info, warn};
 
 use crate::QueueClient;
 use crate::fs::QueueFs;
+use crate::layout::{SEGMENT_EXT, UPLOADED_MARKER_EXT};
 use crate::topic::PartitionId;
 
-const SEGMENT_EXT: &str = "qseg";
-const UPLOADED_MARKER_EXT: &str = "uploaded";
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Reaper {

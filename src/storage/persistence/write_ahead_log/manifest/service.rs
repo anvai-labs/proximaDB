@@ -27,6 +27,81 @@ use super::types::{
     WalEntryStatus,
 };
 
+/// Name of the global manifest's own log below the WAL base.
+pub const GLOBAL_MANIFEST_FILE: &str = "global_manifest.log";
+
+/// Name of the global manifest's checkpoint below the WAL base. The server's
+/// own record of the last checkpoint; it names no tenant (TD-METERDIR-1
+/// step 12).
+pub const GLOBAL_CHECKPOINT_FILE: &str = "checkpoint.state";
+
+/// Stems of a manifest segment's name: `manifest_{min:020}_{max:020}.jsonl`.
+const MANIFEST_SEGMENT_PREFIX: &str = "manifest_";
+const MANIFEST_SEGMENT_SUFFIX: &str = ".jsonl";
+const MANIFEST_LSN_WIDTH: usize = 20;
+
+/// URL of the global manifest's log under `wal_base_url`. The one composer
+/// of that key.
+pub fn global_manifest_log_url(wal_base_url: &str) -> String {
+    format!("{wal_base_url}/{GLOBAL_MANIFEST_FILE}")
+}
+
+/// URL of the global manifest's checkpoint under `wal_base_url`. The one
+/// composer of that key.
+pub fn global_checkpoint_url(wal_base_url: &str) -> String {
+    format!("{wal_base_url}/{GLOBAL_CHECKPOINT_FILE}")
+}
+
+/// URL of the manifest segment covering LSNs `min_lsn..=max_lsn` under
+/// `wal_base_url`. The one composer of that key.
+pub fn manifest_segment_url(wal_base_url: &str, min_lsn: u64, max_lsn: u64) -> String {
+    format!(
+        "{wal_base_url}/{MANIFEST_SEGMENT_PREFIX}{min_lsn:0width$}_{max_lsn:0width$}{MANIFEST_SEGMENT_SUFFIX}",
+        width = MANIFEST_LSN_WIDTH
+    )
+}
+
+/// Which of the global manifest's three objects a key is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalManifestKey {
+    /// `global_manifest.log`
+    Log,
+    /// `manifest_{min:020}_{max:020}.jsonl`
+    Segment { min_lsn: u64, max_lsn: u64 },
+    /// `checkpoint.state`
+    Checkpoint,
+}
+
+/// Inverse of [`global_manifest_log_url`], [`manifest_segment_url`] and
+/// [`global_checkpoint_url`] for a key taken relative to the WAL base.
+/// `None` for anything else: a near miss in any of the three names, an LSN
+/// not padded to twenty digits, a non-digit, a key below any of them. The
+/// global manifest records every collection's LSN range and names no tenant;
+/// all three objects are the server's own (TD-METERDIR-1 step 12).
+pub fn parse_global_manifest_key(key: &str) -> Option<GlobalManifestKey> {
+    if key == GLOBAL_MANIFEST_FILE {
+        return Some(GlobalManifestKey::Log);
+    }
+    if key == GLOBAL_CHECKPOINT_FILE {
+        return Some(GlobalManifestKey::Checkpoint);
+    }
+    let body = key
+        .strip_prefix(MANIFEST_SEGMENT_PREFIX)?
+        .strip_suffix(MANIFEST_SEGMENT_SUFFIX)?;
+    let (min_lsn, max_lsn) = body.split_once('_')?;
+    Some(GlobalManifestKey::Segment {
+        min_lsn: parse_padded_lsn(min_lsn)?,
+        max_lsn: parse_padded_lsn(max_lsn)?,
+    })
+}
+
+/// An LSN exactly as the segment name pads it: twenty ASCII digits.
+fn parse_padded_lsn(text: &str) -> Option<u64> {
+    (text.len() == MANIFEST_LSN_WIDTH && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
 /// Configuration for the global manifest service
 #[derive(Debug, Clone)]
 pub struct GlobalManifestServiceConfig {
@@ -271,10 +346,7 @@ impl GlobalManifestService {
         // Format: manifest_{min_lsn}_{max_lsn}.jsonl
         let min_lsn = new_entries.iter().map(|e| e.global_lsn).min().unwrap_or(0);
         let max_lsn = new_entries.iter().map(|e| e.global_lsn).max().unwrap_or(0);
-        let segment_url = format!(
-            "{}/manifest_{:020}_{:020}.jsonl",
-            self.wal_base_url, min_lsn, max_lsn
-        );
+        let segment_url = manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn);
 
         // Serialize entries
         let mut content = Vec::new();
@@ -347,7 +419,7 @@ impl GlobalManifestService {
 
     /// Get the global manifest URL
     fn global_manifest_url(&self) -> String {
-        format!("{}/global_manifest.log", self.wal_base_url)
+        global_manifest_log_url(&self.wal_base_url)
     }
 
     /// Load manifest from disk
@@ -475,7 +547,7 @@ impl GlobalManifestService {
 
     /// Load checkpoint from disk
     async fn load_checkpoint(&self) -> Result<()> {
-        let url = format!("{}/checkpoint.state", self.wal_base_url);
+        let url = global_checkpoint_url(&self.wal_base_url);
         let fs = self.filesystem_factory.get_filesystem(&url)?;
 
         if !fs.exists(&url).await? {
@@ -818,7 +890,7 @@ impl GlobalManifestService {
 
     /// Save checkpoint to disk
     async fn save_checkpoint(&self, checkpoint: &GlobalCheckpoint) -> Result<()> {
-        let url = format!("{}/checkpoint.state", self.wal_base_url);
+        let url = global_checkpoint_url(&self.wal_base_url);
         let fs = self.filesystem_factory.get_filesystem(&url)?;
 
         let data =
@@ -1460,3 +1532,76 @@ mod barrier_tests {
 //         // }
 //     // }
 // }
+
+/// TD-METERDIR-1 step 12: the global manifest's two key composers read back
+/// through the one inverse, and nothing else does. The keys name no tenant.
+#[cfg(test)]
+mod manifest_key_tests {
+    use super::*;
+
+    #[test]
+    fn global_manifest_keys_round_trip() {
+        assert_eq!(
+            global_manifest_log_url("s3://bucket/wal"),
+            "s3://bucket/wal/global_manifest.log"
+        );
+        for (min_lsn, max_lsn) in [(0, 0), (1, 1), (1, 999), (u64::MAX, u64::MAX)] {
+            let url = manifest_segment_url("s3://bucket/wal", min_lsn, max_lsn);
+            assert_eq!(
+                url,
+                format!("s3://bucket/wal/manifest_{min_lsn:020}_{max_lsn:020}.jsonl")
+            );
+            let rel = &url["s3://bucket/wal/".len()..];
+            assert_eq!(
+                parse_global_manifest_key(rel),
+                Some(GlobalManifestKey::Segment { min_lsn, max_lsn }),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            parse_global_manifest_key("global_manifest.log"),
+            Some(GlobalManifestKey::Log)
+        );
+        // The checkpoint, the third object.
+        assert_eq!(
+            global_checkpoint_url("s3://bucket/wal"),
+            "s3://bucket/wal/checkpoint.state"
+        );
+        assert_eq!(
+            parse_global_manifest_key(
+                &global_checkpoint_url("s3://bucket/wal")["s3://bucket/wal/".len()..]
+            ),
+            Some(GlobalManifestKey::Checkpoint)
+        );
+        assert_eq!(
+            parse_global_manifest_key("checkpoint.state"),
+            Some(GlobalManifestKey::Checkpoint)
+        );
+    }
+
+    #[test]
+    fn global_manifest_key_inverse_refuses_near_misses() {
+        for none in [
+            "",
+            "global_manifest",
+            "global_manifest.log.bak",
+            "checkpoint.state.bak",
+            "checkpoint_state",
+            "wal/checkpoint.state",
+            "global_manifest.jsonl",
+            "Global_manifest.log",
+            "manifest_00000000000000000000.jsonl",
+            "manifest_00000000000000000000_0000000000000000000.jsonl",
+            "manifest_00000000000000000000_00000000000000000000.json",
+            "manifest_0000000000000000000x_00000000000000000000.jsonl",
+            "manifest_+0000000000000000000_00000000000000000000.jsonl",
+            "manifest_00000000000000000000_00000000000000000000_jsonl",
+            "wal/global_manifest.log",
+            "global_manifest.log/x",
+            "manifest_00000000000000000001_00000000000000000002.jsonl/x",
+            "tenants/t/77/wal/global_manifest.log",
+        ] {
+            assert_eq!(parse_global_manifest_key(none), None, "{none:?}");
+        }
+    }
+}

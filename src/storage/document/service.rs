@@ -261,7 +261,7 @@ impl DocumentService {
         record_store: Arc<dyn RecordStorage>,
         wal_base_path: &str,
     ) -> Result<Self> {
-        let wal_path = format!("{}/document_wal", wal_base_path);
+        let wal_path = document_wal_dir(wal_base_path);
         let wal_writer = UnifiedWALWriter::new(wal_path.clone())
             .await
             .context("Failed to create document WAL writer")?;
@@ -304,7 +304,7 @@ impl DocumentService {
              path is fallback-only after the ADR-055 default-ON cutover. Migrate to \
              with_canonical_record_store_and_wal (retirement tracked by TD-DOC-RETIRE-1)."
         );
-        let wal_path = format!("{}/document_wal", wal_base_path);
+        let wal_path = document_wal_dir(wal_base_path);
         let wal_writer = UnifiedWALWriter::new(wal_path.clone())
             .await
             .context("Failed to create document WAL writer")?;
@@ -2446,6 +2446,28 @@ impl DocumentQueryService for DocumentService {
 // =============================================================================
 // LOOKUP FETCHER FOR AGGREGATION PIPELINE
 // =============================================================================
+
+/// Directory, below the document service's base, that holds the document WAL.
+/// The documents of every collection the document surface created go into
+/// this one directory of segments (`wal_{index:08}.log`) — such a collection
+/// is provisioned at dimension zero, which the collection service refuses, so
+/// its inserts never take the record route — whichever tenant's they are, so
+/// no key in it says whose bytes it holds (TD-METERDIR-1 step 12).
+pub const DOCUMENT_WAL_DIR: &str = "document_wal";
+
+/// `{wal_base_path}/document_wal`: where the document WAL segments live. The
+/// one composer of that directory, used by every constructor above.
+pub fn document_wal_dir(wal_base_path: &str) -> String {
+    format!("{wal_base_path}/{DOCUMENT_WAL_DIR}")
+}
+
+/// The inverse of [`document_wal_dir`] for a key taken relative to a base:
+/// `true` when the key is `document_wal` or lies under `document_wal/` on a
+/// segment boundary. A shared directory: it names no tenant.
+pub fn is_document_wal_key(key: &str) -> bool {
+    key.strip_prefix(DOCUMENT_WAL_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// Implementation of LookupFetcher that queries the DocumentService
 pub struct DocumentServiceLookupFetcher {

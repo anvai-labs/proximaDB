@@ -38,9 +38,7 @@ use tracing::{debug, info, warn};
 
 use crate::QueueClient;
 use crate::fs::QueueFs;
-
-const SEGMENT_EXT: &str = "qseg";
-const UPLOADED_MARKER_EXT: &str = "uploaded";
+use crate::layout::{SEGMENT_EXT, UPLOADED_MARKER_EXT};
 
 /// Default scan interval. Tunable via config in a follow-up.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -207,7 +205,7 @@ impl ObjectTierUploader {
         self.archive_root
             .join(topic)
             .join(partition.to_string())
-            .join(format!("{segment_id:010}.{SEGMENT_EXT}"))
+            .join(crate::layout::segment_file_name(segment_id))
     }
 }
 
@@ -243,6 +241,51 @@ pub(crate) fn resolve_archive_root(archive: &str) -> crate::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TD-METERDIR-1 step 12: the archive path the uploader builds reads back
+    /// through the key inverse as the same topic, partition and segment. The
+    /// key names those three and no tenant.
+    #[test]
+    fn archive_segment_path_reads_back_through_the_key_inverse() {
+        let archive = tempfile::tempdir().unwrap();
+        let fs = crate::fs::LocalFs::new_arc();
+        let uploader = ObjectTierUploader::new(
+            fs.clone(),
+            fs.clone(),
+            archive.path().into(),
+            archive.path().into(),
+        );
+        for (topic, partition, segment_id) in [
+            ("t", 0, 0),
+            ("axis.events_v2", 7, 12345),
+            ("t", 1, u64::MAX),
+        ] {
+            let path = uploader.archive_segment_path(topic, partition, segment_id);
+            let rel = path
+                .strip_prefix(archive.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                rel,
+                crate::layout::segment_key(topic, partition, segment_id)
+            );
+            assert_eq!(
+                crate::layout::parse_segment_key(&rel).map(|k| (
+                    k.topic,
+                    k.partition,
+                    k.segment_id,
+                    k.object
+                )),
+                Some((
+                    topic,
+                    partition,
+                    segment_id,
+                    crate::layout::QueueSegmentObject::Segment
+                ))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn empty_bootstrap_cannot_overwrite_existing_archive() {
