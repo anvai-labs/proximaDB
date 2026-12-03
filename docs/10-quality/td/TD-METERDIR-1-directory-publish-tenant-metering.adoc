@@ -1327,7 +1327,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `storage_config.base_url` when it carries one, else the service's base storage URL
       (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
       else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
-      with its WAL on at `src/graph/service_engine_factory.rs:124-137` (recovery:
+      with its WAL on at `src/graph/service_engine_factory.rs:124-139` (recovery:
       `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
       a bare `{graph_id}` for the default one, so the key names the tenant in the first case
       and none in the second: the tenant's, or unattributed with the graph reason, as for the
@@ -1480,6 +1480,24 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       sub-item cites it), and the graph cold store's environment gate
       (`PROXIMADB_GRAPH_COLD_PAYLOADS`, seen in a log line at
       `src/network/shared_services.rs:2456` and not read where it is tested).
+  *** _Found while building this step, not changed._ (1) `save_snapshot` fails for a scoped
+      graph id on a `file://` base: the snapshot file name embeds the id's `/`
+      (`crates/modalities/proximadb-orion-engine/src/persistence.rs:625`), so the write lands
+      in a directory nobody creates (`:628-639`); older code. The engine's real-engine test
+      therefore holds a named tenant's snapshot as a constructed key only; the default
+      tenant's is a file the engine wrote. (2) The shared document WAL's segment reaches disk
+      only when the writer rotates it (64 MiB by default,
+      `src/storage/persistence/write_ahead_log/wal_operations.rs:114-122`, `:586-588`) or on
+      `flush_wal`, which nothing calls for the document service
+      (`src/storage/document/service.rs:686-693`): in both real-server runs of 2026-12-03 it
+      stayed at 0 bytes after a graceful stop with twelve documents inserted. A durability
+      question for the document service, not a metering one. (3) Server files that still have
+      no rule and come back unattributed with `KeyNamesNoTenant`:
+      `.proximadb-durable-locations.json`, `rl_policy.json`, `route_cost_cells.json`,
+      `primary_pods/registry.json`, the `pgwire/` directory and the server log, and — where
+      the metadata base is a local backend — `system-catalog.wal` and `system-catalog.hw` at
+      its top (seen in the fifth review's listing and in the run above; their builders were
+      not read).
   ** A listing does not return an object's storage class through the APIs in use.
      `object_store` 0.14.2 parses key, size, modification time and ETag from an S3 listing and
      drops the class (read by the census of 2026-11-29; not re-read in the pass below). The
