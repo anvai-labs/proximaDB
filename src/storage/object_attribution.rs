@@ -30,6 +30,8 @@
 //! | 1 | `_operator/leases/…`, `_catalog/leases/…` | Operator, `PartitionLease` | `PartitionLeaseStore::operator_rooted_prefix`, `DrPathBuilder::parse_partition_lease_prefix` |
 //! | 1 | `_operator/…` | Operator, `OperatorPrefix` | `DrPathBuilder::parse_operator_subprefix` |
 //! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
+//! | 1 | `access.lock`, `leader.lock` (the last segment, at any depth) | Operator, `CoordinationLock` | `file_lock::is_coordination_lock_key` |
+//! | 1 | `graph_collections.json` (the graph collection registry) | Operator, `GraphRegistry` | `GraphCollectionService::is_registry_key` |
 //! | 1 | `auditlog/…` (the audit log) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
@@ -184,7 +186,17 @@
 //! 1. **The server's own prefixes** win over any tenant the key names. A
 //!    lease log `_operator/leases/{tenant}/{collection}/…` names a tenant and
 //!    is still the server's: the lease registry is control-plane metadata.
-//!    The audit log is the server's own record and is the server's as well.
+//!    The audit log is the server's own record and is the server's as well,
+//!    and so are two files that name no tenant at all: the graph collection
+//!    registry, `graph_collections.json` below the metadata base (every
+//!    graph collection of every tenant in one file;
+//!    `registry_url`, `src/services/graph_collection.rs`), and the
+//!    coordination lock a process takes in every local root it owns
+//!    (`access.lock`, `leader.lock`;
+//!    `crates/horizontal/proximadb-runtime-common/src/file_lock.rs`). The
+//!    lock file is read first, at any depth: a
+//!    data-directory base covers the write-buffer root, whose lock would
+//!    else be read as a tenant's, `data/write_buffer/access.lock`.
 //!    Within the row the most specific reason wins (system catalog, then
 //!    lease, then any operator subpath).
 //! 2. **What the key alone settles**, with no catalog: the graph engine's own
@@ -425,6 +437,12 @@ pub enum OperatorReason {
     /// `auditlog/…` below the metadata base: the server's own record of who
     /// did what.
     AuditLog,
+    /// `graph_collections.json` below the metadata base: the server's
+    /// registry of every graph collection, every tenant's in one file.
+    GraphRegistry,
+    /// `access.lock` or `leader.lock`, the coordination lock a process takes
+    /// in every local root it owns.
+    CoordinationLock,
 }
 
 /// Why the scan established that no tenant owns an object.
@@ -964,6 +982,16 @@ fn rule_four_finding(
 
 /// Step 1: the server's own prefixes.
 fn operator_reason(rel: &str) -> Option<OperatorReason> {
+    // The coordination lock file, whatever base it is read under and first of
+    // all: a data-directory base covers the write-buffer root, whose lock
+    // would else be read as a tenant's (`data/write_buffer/access.lock`).
+    if proximadb_runtime_common::file_lock::is_coordination_lock_key(rel) {
+        return Some(OperatorReason::CoordinationLock);
+    }
+    // The graph collection registry: the server's own record.
+    if crate::services::graph_collection::GraphCollectionService::is_registry_key(rel) {
+        return Some(OperatorReason::GraphRegistry);
+    }
     if DrPathBuilder::parse_system_catalog_subprefix(rel).is_some() {
         return Some(OperatorReason::SystemCatalog);
     }
@@ -1545,6 +1573,21 @@ mod tests {
                 operator(OperatorReason::AuditLog),
             ),
             (
+                "graph collection registry",
+                under(META, "graph_collections.json"),
+                operator(OperatorReason::GraphRegistry),
+            ),
+            (
+                "coordination lock file: a storage location's own",
+                under(STORE, "access.lock"),
+                operator(OperatorReason::CoordinationLock),
+            ),
+            (
+                "coordination lock file: the write buffer's, below a data directory base",
+                under(STORE, "data/write_buffer/access.lock"),
+                operator(OperatorReason::CoordinationLock),
+            ),
+            (
                 "graph segment store: the index",
                 under("s3://b/graph", "graph-cold-seg/index.bin"),
                 unattributed(UnattributedReason::GraphSegmentStore),
@@ -1827,7 +1870,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 46 } else { 42 },
+            if cfg!(feature = "axis") { 49 } else { 45 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -1880,6 +1923,16 @@ mod tests {
             (
                 "audit log: a directory that merely shares the name",
                 under(META, "auditlogx/partition_00000/event_0000000001.bin"),
+                none.clone(),
+            ),
+            (
+                "graph collection registry: a name that merely starts like it",
+                under(META, "graph_collections.jsonx"),
+                none.clone(),
+            ),
+            (
+                "coordination lock file: a name that merely ends like it",
+                under(STORE, "access.lock.bak"),
                 none.clone(),
             ),
             (
@@ -1981,7 +2034,7 @@ mod tests {
                 none.clone(),
             ),
         ];
-        assert_eq!(cases.len(), 26, "the near-miss test lost or gained rows");
+        assert_eq!(cases.len(), 28, "the near-miss test lost or gained rows");
         for (name, key, expected) in &cases {
             assert_eq!(attribute(BUCKET, key, &view), *expected, "{name}: {key}");
         }
@@ -3384,6 +3437,130 @@ mod tests {
                 assert_eq!(attribute("file://", &key, &failed), unresolved, "{rel}");
             }
         }
+    }
+
+    /// Two server files that name no tenant are the operator's, through the
+    /// builders' own inverses: the graph collection registry, one file below
+    /// the metadata base, and the coordination lock, one file in every local
+    /// root a process owns. The lock is read first and at any depth: below a
+    /// data-directory base its key starts like a tenant's.
+    #[tokio::test]
+    async fn the_registry_and_the_coordination_lock_are_the_servers() {
+        use crate::services::graph_collection::GraphCollectionService;
+        use proximadb_runtime_common::file_lock::{
+            AccessMode, FileLockManager, is_coordination_lock_key,
+        };
+        assert_eq!(
+            GraphCollectionService::REGISTRY_FILE,
+            "graph_collections.json"
+        );
+        for (base, expected) in [
+            ("s3://b/meta", "s3://b/meta/graph_collections.json"),
+            ("s3://b/meta/", "s3://b/meta/graph_collections.json"),
+            ("/srv/meta", "/srv/meta/graph_collections.json"),
+        ] {
+            assert_eq!(GraphCollectionService::registry_url(base), expected);
+            assert!(GraphCollectionService::is_registry_key(
+                "graph_collections.json"
+            ));
+            assert!(GraphCollectionService::is_registry_key(
+                "graph_collections.json.tmp"
+            ));
+            for no in [
+                "",
+                "graph_collections",
+                "graph_collections.jsonx",
+                "x/graph_collections.json",
+            ] {
+                assert!(!GraphCollectionService::is_registry_key(no), "{no:?}");
+            }
+        }
+        let view = view();
+        for key in ["graph_collections.json", "graph_collections.json.tmp"] {
+            for v in [&view, &failed_view()] {
+                assert_eq!(
+                    attribute(BUCKET, &under(META, key), v),
+                    operator(OperatorReason::GraphRegistry),
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(
+            attribute(BUCKET, &under(META, "graph_collections.jsonx"), &view),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+
+        // The lock, with the real manager: it creates the file in the root.
+        let data = tempfile::tempdir().expect("tempdir");
+        let lock = FileLockManager::acquire(data.path(), AccessMode::Exclusive).expect("lock");
+        let root = data
+            .path()
+            .to_string_lossy()
+            .strip_prefix('/')
+            .unwrap_or("")
+            .to_string();
+        let mut written = Vec::new();
+        for entry in std::fs::read_dir(data.path()).expect("read dir").flatten() {
+            written.push(
+                entry
+                    .path()
+                    .strip_prefix(data.path())
+                    .expect("below the root")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        written.sort();
+        assert_eq!(written, ["access.lock"]);
+        let base = ConfiguredBase::from_url(
+            &format!("file://{}", data.path().display()),
+            BaseRole::CollectionStore,
+        )
+        .unwrap();
+        let bases = std::slice::from_ref(&base);
+        for v in [
+            CatalogView::build(bases, &[], CatalogRead::Succeeded),
+            CatalogView::build(
+                bases,
+                &[],
+                CatalogRead::Failed {
+                    error: "catalog: connection refused".to_string(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                attribute("file://", &format!("{root}/access.lock"), &v),
+                operator(OperatorReason::CoordinationLock)
+            );
+        }
+        drop(lock);
+        assert!(is_coordination_lock_key("data/write_buffer/access.lock"));
+        assert!(!is_coordination_lock_key("access.lock.bak"));
+        // Below a data-directory base the key starts like a tenant's; the
+        // lock is read first.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "data/write_buffer/access.lock"),
+                &view
+            ),
+            operator(OperatorReason::CoordinationLock)
+        );
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "access.lock"), &view),
+            operator(OperatorReason::CoordinationLock)
+        );
+        // What merely ends like it is no lock file.
+        let none = unattributed(UnattributedReason::KeyNamesNoTenant);
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "access.lock.bak"), &view),
+            none
+        );
+        // And the tenant-named rule is untouched for a real tenant.
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, "data/write_buffer/77/x.pax"), &view),
+            named("write_buffer")
+        );
     }
 
     /// A base recorded with a trailing slash gives `base//queue`, so the

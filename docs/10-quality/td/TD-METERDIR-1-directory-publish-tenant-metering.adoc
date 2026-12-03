@@ -1247,6 +1247,28 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       has already claimed it by root. Reproduced with the real `AxisManager` on 2026-12-03
       (the engine's test `an_index_file_is_the_tenants_only_for_a_live_collection_id`,
       after the fifth review's run). Decided 2026-12-03.
+  *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
+      every graph collection of every tenant (`registry_url`, called at
+      `src/network/shared_services.rs:2058`; the object-store branch saves with
+      `write_atomic`, `src/services/graph_collection.rs:347`, and the local branch writes
+      `graph_collections.json.tmp` beside it, `:339`, and renames it over the file, `:366`).
+      The server's own record, naming no tenant: the operator's, read through
+      `is_registry_key` (`graph_collection.rs`).
+  *** _Coordination lock files._ `access.lock` — `leader.lock` in leader-follower mode —
+      at the top of every local root a process owns: the data directory, the metadata
+      directory, each storage location, the WAL write buffer and local directories, the SST
+      data and cache. The server takes them at startup
+      (`apps/proximadb-server/src/main.rs:353`,
+      `StorageOwnershipLease::acquire`, `apps/proximadb-server/src/storage_ownership.rs:19`,
+      through `FileLockSet::acquire`, one lock per root,
+      `crates/horizontal/proximadb-runtime-common/src/file_lock.rs:535`, each at
+      `{root}/access.lock`, `:307`). Process-coordination state, never data: the
+      operator's, read through `is_coordination_lock_key` (`file_lock.rs:29`; the
+      last segment, at any depth). The rule runs first: below a data-directory base the
+      write buffer's key is `data/write_buffer/access.lock`, which the tenant-named rule
+      would else read as a tenant's (the fifth review found it attributed to a tenant
+      `write_buffer`). Seen in every real-server run of 2026-12-02 and 2026-12-03, in each
+      configured root.
   *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
       or the same below the manager's base when the collection has no storage assignment;
       production sets that base to the first storage location

@@ -2055,7 +2055,7 @@ impl SharedServices {
             "🔧 SharedServices::new - Creating SHARED GraphCollectionService instance with auto-recovery..."
         );
         let graph_metadata_url =
-            join_storage_url(&storage_config.metadata_url, "graph_collections.json");
+            crate::services::GraphCollectionService::registry_url(&storage_config.metadata_url);
         let graph_collection_service = match if graph_metadata_url.starts_with("file://") {
             crate::services::GraphCollectionService::new_with_recovery_at(std::path::PathBuf::from(
                 graph_metadata_url.trim_start_matches("file://"),
