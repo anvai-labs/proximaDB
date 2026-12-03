@@ -104,6 +104,21 @@ impl ColdGraphRecordStore {
         ObjectPath::from(format!("{COLD_PREFIX}/{oid}"))
     }
 
+    /// A stored key can encode both a bare graph and a tenant-scoped graph.
+    pub fn key_has_ambiguous_scope(key: &str) -> bool {
+        let Some(oid) = strip_segment_prefix(key, COLD_PREFIX) else {
+            return false;
+        };
+        let candidate = oid
+            .strip_prefix("graph/")
+            .and_then(|path| path.split('/').next());
+        candidate.is_some_and(|tenant| {
+            tenant != proximadb_tenant::DEFAULT_TENANT
+                && proximadb_tenant::validate_request_tenant(tenant).is_ok()
+                && proximadb_graph::record::canonical_oid_has_ambiguous_scope(oid)
+        })
+    }
+
     /// Inverse of [`Self::key_for`]: the tenant, graph and element a key
     /// names. `None` off `graph-cold/`, for a bare prefix, and for an oid
     /// that is not a canonical node or edge oid

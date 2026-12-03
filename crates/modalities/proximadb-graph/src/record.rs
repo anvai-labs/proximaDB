@@ -120,31 +120,35 @@ impl CanonicalOidKey<'_> {
 /// graph id deeper than two segments, an empty segment before the marker or
 /// an empty id after it returns `None`.
 pub fn parse_canonical_oid(oid: &str) -> Option<CanonicalOidKey<'_>> {
-    let below = oid.strip_prefix("graph/")?;
-    for (idx, _) in below.match_indices('/') {
-        let head = &below[..idx];
-        let tail = &below[idx + 1..];
-        // One or two segments before the marker; deeper is not a graph id.
-        if head.matches('/').count() >= 2 {
-            break;
-        }
-        match tail.split_once('/') {
-            Some(("node", node_id)) if !node_id.is_empty() => {
-                return (!head.split('/').any(str::is_empty)).then_some(CanonicalOidKey::Node {
-                    graph_id: head,
-                    node_id,
-                });
-            }
-            Some(("edge", edge_id)) if !edge_id.is_empty() => {
-                return (!head.split('/').any(str::is_empty)).then_some(CanonicalOidKey::Edge {
-                    graph_id: head,
-                    edge_id,
-                });
-            }
-            _ => continue,
-        }
-    }
-    None
+    canonical_oid_readings(oid).next()
+}
+
+/// Whether a canonical OID can refer to both a bare and a tenant-scoped graph.
+pub fn canonical_oid_has_ambiguous_scope(oid: &str) -> bool {
+    canonical_oid_readings(oid).nth(1).is_some()
+}
+
+fn canonical_oid_readings(oid: &str) -> impl Iterator<Item = CanonicalOidKey<'_>> {
+    oid.strip_prefix("graph/").into_iter().flat_map(|below| {
+        below
+            .match_indices('/')
+            .take(2)
+            .filter_map(move |(idx, _)| {
+                let graph_id = &below[..idx];
+                if graph_id.split('/').any(str::is_empty) {
+                    return None;
+                }
+                match below[idx + 1..].split_once('/') {
+                    Some(("node", node_id)) if !node_id.is_empty() => {
+                        Some(CanonicalOidKey::Node { graph_id, node_id })
+                    }
+                    Some(("edge", edge_id)) if !edge_id.is_empty() => {
+                        Some(CanonicalOidKey::Edge { graph_id, edge_id })
+                    }
+                    _ => None,
+                }
+            })
+    })
 }
 
 /// Graph node facade shape before it is written as a canonical record.

@@ -2251,6 +2251,11 @@ fn is_mangled_spill_segment(name: &str) -> bool {
     }
 }
 
+/// A provider inventory may expose the physical encrypted filename.
+pub(crate) fn is_physical_spill_key(name: &str) -> bool {
+    !name.contains('/') && (is_spill_segment(name) || is_mangled_spill_segment(name))
+}
+
 /// `true` for an object this store wrote — `spill-{seq}.parquet`.
 ///
 /// Matched by prefix and extension rather than by parsing the name, and

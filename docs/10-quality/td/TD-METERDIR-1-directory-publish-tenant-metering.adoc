@@ -1459,14 +1459,11 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       with the record store's `data/{tenant}/{namespace}/{table}/…` on the
       second stack.
       +
-      The test
-      `known_wrong_second_stack_double_encoding_pin` holds today's result,
-      ignored, and is the regression test once the wrapper is fixed. Residual
-      of the decode itself: an id written raw that is itself a valid escape
-      sequence, a tenant literally named `%C3%A9`, reads back decoded as `é`.
-      Closing it needs tenant ids restricted at ingress to the characters the
-      encoder leaves alone; that change is not made with the engine. Reported
-      with it, not fixed: both guards admit a tenant named `.`
+      The classifier considers the raw, singly encoded and doubly encoded
+      writer forms. It returns Unresolved when more than one admitted tenant
+      could have written the stored key. Tests cover both the raw collision
+      and an actual prefixed object-store key. Separately, both guards admit
+      a tenant named `.`
       (`validate_request_tenant`, `DrPathBuilder::validate_id`), the builders
       then write `data/./…` and `…/tenants/./…`, the store keeps the segment as
       `%2E`, and on a filesystem path the raw segment is a traversal step one
