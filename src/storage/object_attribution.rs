@@ -4863,6 +4863,33 @@ mod tests {
         }
     }
 
+    /// A row whose storage assignment records no location that parses as a
+    /// URL (none at all, or a bare path) keeps its claim: ids are unique,
+    /// and there is no recorded location to contradict the key. A row that
+    /// records a location claims only there.
+    #[test]
+    fn a_row_without_a_comparable_location_keeps_its_claim() {
+        let key = key(format!("{}/x.pax", legacy_dir("key-acme", "77")));
+        let mut no_assignment = row("77", "orders", Some("owner-acme"), STORE, None);
+        no_assignment.storage_assignment = None;
+        let bare_path = row("77", "orders", Some("owner-acme"), "/srv/pdb/d1", None);
+        for row in [no_assignment, bare_path] {
+            let view = CatalogView::build(&bases(), &[row], CatalogRead::Succeeded);
+            assert_eq!(attribute(BUCKET, &key, &view), claimed("owner-acme", "77"));
+        }
+        let elsewhere = CatalogView::build(
+            &bases(),
+            &[row("77", "orders", Some("owner-acme"), STORE, None)],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, &key, &elsewhere),
+            unattributed(UnattributedReason::CollectionLocationMismatch {
+                collection_id: "77".into()
+            })
+        );
+    }
+
     /// Who pays and whether a listing may delete are separate questions. A
     /// drop leftover is billed to the operator AND refused for deletion: a
     /// listing cannot tell a dropped collection's leftover from a live
