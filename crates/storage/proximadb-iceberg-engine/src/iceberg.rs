@@ -195,7 +195,9 @@ fn avro_header_entries(buf: &[u8]) -> Result<(AvroHeaderEntries, usize), Storage
 /// empty manifest); since 0.21 `into_inner()` writes the header first, so this
 /// branch is defensive. An empty `container` gets a fresh header — `avro.schema`,
 /// `avro.codec` = `null`, `user_metadata` and a new sync marker — with no data
-/// blocks, which is a valid, empty Avro object container.
+/// blocks, which is a valid, empty Avro object container. Avro 0.23 omits the
+/// codec marker for uncompressed blocks. Write it explicitly because PyIceberg
+/// treats a missing marker as gzip.
 fn with_verbatim_schema(
     container: Vec<u8>,
     schema_json: &str,
@@ -205,7 +207,7 @@ fn with_verbatim_schema(
         .map_err(|e| ser_err("avro header schema", e))?
         .to_string();
     let empty_body;
-    let (entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
+    let (mut entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
         let mut entries = vec![
             (b"avro.schema".to_vec(), Vec::new()),
             (b"avro.codec".to_vec(), b"null".to_vec()),
@@ -221,6 +223,9 @@ fn with_verbatim_schema(
         let (entries, body_start) = avro_header_entries(&container)?;
         (entries, &container[body_start..])
     };
+    if !entries.iter().any(|(key, _)| key == b"avro.codec") {
+        entries.push((b"avro.codec".to_vec(), b"null".to_vec()));
+    }
     let mut out = Vec::with_capacity(container.len() + compact.len());
     out.extend_from_slice(AVRO_MAGIC);
     write_avro_long(&mut out, entries.len() as i64);
@@ -1266,6 +1271,14 @@ mod tests {
             write_manifest_list(&[ManifestFileMeta::default()]).unwrap(),
         ] {
             let (entries, _) = avro_header_entries(&bytes).unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|(key, _)| key == b"avro.codec")
+                    .map(|(_, codec)| codec.as_slice()),
+                Some(b"null".as_slice()),
+                "PyIceberg requires an explicit uncompressed codec marker",
+            );
             let schema = entries
                 .iter()
                 .find(|(k, _)| k == b"avro.schema")

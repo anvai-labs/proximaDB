@@ -237,6 +237,15 @@ mod tests {
     #[test]
     fn the_header_says_deletes_and_every_field_carries_its_id() {
         let bytes = write_delete_manifest(&vectors(), 9, &header()).unwrap();
+        let (entries, _) = super::super::avro_header_entries(&bytes).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|(key, _)| key == b"avro.codec")
+                .map(|(_, codec)| codec.as_slice()),
+            Some(b"null".as_slice()),
+            "delete manifests preserve the explicit uncompressed codec",
+        );
         let reader = Reader::new(&bytes[..]).unwrap();
         let meta = reader.user_metadata();
         assert_eq!(meta.get("content").map(|v| &v[..]), Some(&b"deletes"[..]));
