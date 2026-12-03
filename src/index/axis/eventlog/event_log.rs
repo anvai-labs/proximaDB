@@ -132,7 +132,7 @@ pub struct EventLogQueue {
 /// manager roots it at the collection's storage assignment, else at the first
 /// storage location (`event_log_manager.rs`), and the files sit one `queue`
 /// further down, under `queue/{collection}/`.
-pub const EVENT_LOG_DIR: &str = "queue";
+pub use proximadb_storage_common::storage_path::EVENT_LOG_DIR;
 
 /// `{base}/queue`: the queue URL for a collection whose storage base is `base`.
 /// The base is taken as the catalog row records it: one with a trailing
@@ -152,62 +152,7 @@ pub fn event_log_events_dir(queue_url: &str, collection_id: &str) -> String {
     format!("{queue_url}/{EVENT_LOG_DIR}/{collection_id}/events/")
 }
 
-/// What an event-log key names, relative to a storage base: the inverse of
-/// [`event_log_queue_url`] with the collection's base as `tenants/{tenant}` or
-/// the bare location.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EventLogKey<'a> {
-    /// The tenant the collection's base names, when it names one.
-    pub tenant_id: Option<&'a str>,
-    pub collection_id: &'a str,
-    /// Everything below `queue/{collection}/`; empty for the directory itself.
-    pub rest: &'a str,
-}
-
-/// Inverse for a key taken relative to a storage location:
-/// `tenants/{tenant}/queue/queue/{collection}[/{rest}]` or
-/// `queue/queue/{collection}[/{rest}]`. The queue URL is `{base}/queue` and
-/// the files sit under `queue/{collection}/` below it, so the double `queue`
-/// is the layout. A base recorded with a trailing slash gives `base//queue`,
-/// and the key then carries that one empty segment right before the pair
-/// (`tenants/{tenant}//queue/queue/…`): it is read all the same, for the
-/// builder itself emits it, and it still names its tenant. `None` for any
-/// other empty segment. The key names the tenant when the collection's base
-/// does (TD-METERDIR-1 step 12).
-pub fn parse_event_log_key(key: &str) -> Option<EventLogKey<'_>> {
-    let (tenant_id, below) = match key.strip_prefix("tenants/") {
-        Some(below) => {
-            let (tenant, below) = below.split_once('/')?;
-            if tenant.is_empty() {
-                return None;
-            }
-            (Some(tenant), below)
-        }
-        None => (None, key),
-    };
-    // The empty segment a base with a trailing slash leaves: exactly one.
-    let below = below.strip_prefix('/').unwrap_or(below);
-    let (collection_id, rest) = parse_bare(below)?;
-    Some(EventLogKey {
-        tenant_id,
-        collection_id,
-        rest,
-    })
-}
-
-/// `queue/queue/{collection}[/{rest}]`, for a base that names no tenant.
-fn parse_bare(key: &str) -> Option<(&str, &str)> {
-    let below = key
-        .strip_prefix(EVENT_LOG_DIR)?
-        .strip_prefix('/')?
-        .strip_prefix(EVENT_LOG_DIR)?
-        .strip_prefix('/')?;
-    if below.starts_with('/') {
-        return None;
-    }
-    let (collection_id, rest) = below.split_once('/').unwrap_or((below, ""));
-    (!collection_id.is_empty()).then_some((collection_id, rest))
-}
+pub use proximadb_storage_common::storage_path::parse_event_log_key;
 
 impl EventLogQueue {
     /// Create new filesystem-based queue

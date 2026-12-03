@@ -690,7 +690,7 @@ impl AxisManager {
     }
 
     /// File name of a persisted IVF index below a collection's directory.
-    pub const IVF_INDEX_FILE: &str = "ivf.bin";
+    pub const IVF_INDEX_FILE: &str = proximadb_storage_common::storage_path::IVF_INDEX_FILE;
 
     /// Key of a collection's persisted IVF index under the object-store
     /// persistence root (`index_persist_url`): `{root}/{collection}/ivf.bin`.
@@ -713,9 +713,7 @@ impl AxisManager {
     /// who owns that collection is the catalog's to say (TD-METERDIR-1
     /// step 12).
     pub fn collection_of_index_persist_key(key: &str) -> Option<&str> {
-        let (collection, file) = key.split_once('/')?;
-        (!collection.is_empty() && !collection.contains('/') && file == Self::IVF_INDEX_FILE)
-            .then_some(collection)
+        proximadb_storage_common::storage_path::collection_of_index_persist_key(key)
     }
 
     /// ADR-023 R3 Slice 4 (convergence): resolve `(filesystem, path)` for a

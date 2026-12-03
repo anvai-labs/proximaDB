@@ -1163,19 +1163,12 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `accounts/{account}/{tenant}/{namespace}/{table}/…` with an account (`DrCollectionPath::root_prefix`,
       `path_resolver.rs:518`; written through `object_store_write_base_path`,
       `src/services/record_store.rs:678`, and `resolve_materialize_prefix`,
-      `src/services/dml/mod.rs:350`). The key names a tenant: read from the key. This is a
-      second family beside the collection roots above; the earlier text gave `data/{tenant}/`
-      for the record store without its namespace and table segments. One tenant segment names
-      nobody: where no tenant was resolved the record store writes
-      `data/default_tenant/…` (`record_store.rs:690`; the placeholder
-      `DEFAULT_TENANT_PLACEHOLDER`, `src/services/dml/mod.rs:161`, also used by materialize).
-      It is a placeholder, not a tenant, and nothing ties the object to one, so those bytes
-      are unattributed, with their own reason (`is_no_tenant_placeholder`, `:719`). The earlier
-      text named that prefix; the row had dropped the consequence. A limit of that
-      rule: the ingress admits a tenant literally named `default_tenant`, whose keys
-      cannot be told from the stand-in's, so `data/default_tenant/…` is unattributed
-      whatever the catalog says and such a tenant's record-store bytes are billed to
-      nobody.
+      `src/services/dml/mod.rs:350`). The tenant segment
+      includes a stand-in when no tenant was resolved. The record store and MATERIALIZE
+      use `default_tenant` (`is_no_tenant_placeholder`, `src/services/record_store.rs:719`;
+      `DEFAULT_TENANT_PLACEHOLDER`, `src/services/dml/mod.rs:161`). A real tenant may
+      have the same name, so shared record paths leave ownership unresolved. An account
+      prefix or a reserved tenant-system directory still provides tenant evidence.
   *** _Tenant system prefixes._ `data/{tenant}/…` and `accounts/{account}/{tenant}/…`
       (`DrTenantSystemPath::tenant_root`, `path_resolver.rs:721`). Under them the metering
       snapshot `data/{tenant}/_metering/storage/snapshot-{secs}.json`
@@ -1274,17 +1267,17 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       production sets that base to the first storage location
       (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`).
       `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
-      `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:251`,
+      `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:196`,
       through `event_log_state_path`, line 146) the second. Production builds one
       filesystem-backed queue per collection (`EventLogQueue::new`,
       `event_log_manager.rs:114`) and writes its state from every event
-      (`persist_state`, `event_log.rs:396`; the staged write it tries first needs an
+      (`persist_state`, `event_log.rs:341`; the staged write it tries first needs an
       operation it never registers, `write_to_staging`,
       `src/storage/transaction_coordinator.rs:529`, so the file is written directly).
       The key names the tenant when the collection's base does
       (`tenants/{tenant}/queue/queue/...`); a base that names no tenant is resolved by
       collection id like a legacy root. Read through `parse_event_log_key`
-      (`event_log.rs:177`). A base the catalog records with a trailing slash gives
+      (`crates/storage/proximadb-storage-common/src/storage_path.rs:381`). A base the catalog records with a trailing slash gives
       `base//queue`, so the key carries one empty segment (`tenants/{tenant}//queue/queue/{id}/state.json`).
       It is the builder's own, and the one empty-segment key the engine reads: the tenant from
       the key, the bare form by collection id. (The fifth review found the key billed to
@@ -1517,38 +1510,23 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      the catalog has no lookup from a typed identity to a row, so the live collections' typed
      roots are built from their catalog rows and the object's root is matched against them.
 +
-     One shape reads two ways. A typed root at the top of its base with a fourth segment
-     below it, `accounts/{a}/{n}/{c}/{x}/…`, is also the string-resolved account render
-     `accounts/{account}/{tenant}/{namespace}/{collection}/…`, with `{n}` as the tenant
-     (`DrCollectionPath::root_prefix` with an account). The catalog decides. A live row
-     that claims the typed root owns the key, whatever the second segment says: the row is
-     the evidence, and the segment is a coincidence, since every three-character base62
-     string is an admissible tenant id. With no claiming row and the catalog read succeeded,
-     the scan has established that no tenant owns the object: the key is unattributed,
-     naming both readings, on the operator's line and counted toward its alert, and never a
-     drop leftover, because step 11 deletes those and the key may be a tenant's own data
-     that only looks like a typed root. With the read failed it is unresolved, as for any
-     root. Below a tenant root,
-     `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root, the key
-     reads one way. The two readings exist only when the three segments decode as ids. A
-     key of that shape whose segments do not decode, such as `accounts/000007/web/000009/…`,
-     is no collection root and names no tenant: the catalog is not consulted, and the key
-     is unattributed with its own reason (`TypedShapeWithoutIdentity`) on a good read, and
-     unresolved on a failed one at a collection store. The account render is written in
-     production in one form: `create_namespace_for_tenant` records the tenant as the
-     namespace's account (`create_namespace_inner`,
-     `crates/control/proximadb-catalog/src/native.rs:1748`), so with
-     `PROXIMADB_INDEX_CATALOG_PATHS` present (opt-in, off by default; read at
-     `src/network/shared_services.rs:1713`) index files land under
-     `accounts/{tenant}/{tenant}/{namespace_id}/{collection}/indexes/{projection}/`
-     (`ann_index_locations`, `src/storage/trait_components/path_resolver.rs:865`). That form
-     cannot take the typed shape: its first two segments are the same string, which would
-     have to be six and three characters wide at once. An account render with a different
-     account and 6/3/6 ids has no writer today (`build_from_parts_with_account` and
-     `with_account` have test callers only). Decided
-     2026-12-01, review of the engine, and narrowed the same day: the first form required
-     the claiming row's owner to equal the second segment, which would have left every
-     live typed collection unattributable.
+     Collection claims need a complete catalog read and a unique row whose physical
+     assignment matches the listed object. A duplicate ID or typed root, an unavailable
+     assignment, or a different bucket or prefix leaves the ownership unresolved. The
+     collection service's best-effort listing suppresses read errors and cannot establish
+     completeness for billing or deletion.
++
+     A top-level typed root followed by a fourth segment can also name an account,
+     tenant, namespace and collection in the string-resolved layout. Both readings remain
+     unresolved even when a live row claims the typed prefix. Configured projection
+     locations can differ from the default layout, so a syntactic match cannot establish
+     which writer owns those objects. A tenant-prefixed typed root and a bare typed root
+     can be claimed at their verified physical assignment.
++
+     Persisted AXIS layouts remain readable in builds that disable its writer feature.
+     A global IVF file requires an explicitly configured index persistence root and
+     verified external name history. A separately configured WAL or relocated projection
+     needs positive location evidence before its bytes can be assigned to a collection.
 +
      A failed catalog read, or a scan that did not cover the root, leaves its ownership
      unresolved instead. Keep live legacy objects attributed to their verified owner. An object's

@@ -37,7 +37,7 @@
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
-//! | 2 | `tenants/{tenant}/queue/queue/{collection}/…`, also `tenants/{tenant}//queue/queue/{collection}/…` (the AXIS event log, with the `axis` feature) | Tenant, `NamedInKey`; `queue/queue/{collection}/…` (a base that names no tenant) → rule 3, by collection id | `eventlog::event_log::parse_event_log_key` |
+//! | 2 | `tenants/{tenant}/queue/queue/{collection}/…`, also `tenants/{tenant}//queue/queue/{collection}/…` (persisted AXIS event log, under a collection store) | Tenant, `NamedInKey`; `queue/queue/{collection}/…` (a base that names no tenant) → rule 3, by collection id | `storage_path::parse_event_log_key` |
 //! | 2 | `graphs/{tenant}/{graph}/data/…`, `graphs/{tenant}/{graph}/snapshots/…` (the graph engine's own data, below the collection store) | Tenant, `NamedInKey`; `graphs/{graph}/…` (default tenant, bare id) → Unattributed, `DefaultTenantGraph` | `proximadb_orion_engine::persistence::parse_graph_storage_key` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
@@ -45,20 +45,20 @@
 //! | 2 | `mlflow_artifacts_v2/{len}/{hex}/…` | Tenant, `NamedInKey` | `mlflow_artifact_s3::parse_artifact_tenant_prefix` |
 //! | 2 | (spill base) `{tenant}/{collection}/…` | Tenant, `NamedInKey` | `parse_spill_partition_key` |
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
-//! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; with the record store's placeholder `default_tenant` as the tenant, Unattributed, `NoTenantResolved` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
-//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment: a claiming row's owner; with no claiming row, Unattributed `AmbiguousTypedRoot` on a good read (never a drop leftover) and Unresolved on a failed one | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | `{collection}/ivf.bin` (index persistence; with the `axis` feature only, for without it the server writes no index file) | catalog, by collection id alone; no live id claims the key: Unattributed `UnclaimedIndexFile` on a good read (never a drop leftover), Unresolved on a failed one | `AxisManager::collection_of_index_persist_key` |
-//! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
+//! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; a record key that shares the stand-in namespace is Unresolved, `AmbiguousPlaceholderTenant` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
+//! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog with matching storage assignment; if it also fits the account render, Unresolved `AmbiguousTypedRoot` | `DrCollectionPath::parse_typed_root_prefix` |
+//! | 3 | `{collection}/ivf.bin` (configured index persistence root) | catalog by collection ID and verified external name history; unclaimed keys never count as drop leftovers | `storage_path::collection_of_index_persist_key` |
+//! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog by ID with matching storage assignment | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
 //! | 4 | anything else, elsewhere | Unattributed, `KeyNamesNoTenant` | — |
 //!
-//! "catalog" in the table means: a live row claims the root → Tenant,
-//! `ClaimedByCatalog`; the row records no owner → Unattributed,
-//! `OwnerAbsent`; the row's owner signals conflict → Unresolved,
-//! `ConflictingOwners`; no row claims it and the catalog read succeeded →
-//! Unattributed, `DropLeftover`; the catalog read failed → Unresolved,
-//! `CatalogReadFailed`. A row's owner is read with
+//! A catalog claim requires a complete read, a single row for the ID or typed
+//! root, and the row's physical assignment for collection objects. The index
+//! persistence root requires independent evidence from its external name
+//! history. Missing scope, duplicate rows, conflicts, and partial reads are
+//! unresolved. Unclaimed, unambiguous collection roots from a complete read
+//! can be classified as drop leftovers. A row's owner is read with
 //! [`proximadb_tenant::collection_owner`] and nothing else: the repository's
 //! one rule. The `tenant:<id>` tag records the owner; the `owner` field is an
 //! owner only under the `tenant_isolated:true` flag; a row with neither
@@ -67,13 +67,12 @@
 //!
 //! Rules and limits beyond the table:
 //!
-//! * **A tenant named in the key is read from the key** — through rows 2,
-//!   with two exceptions that name none. The record store writes
-//!   `data/default_tenant/…` where no tenant was resolved: that placeholder
-//!   is not a tenant, and the object is Unattributed, `NoTenantResolved`. And
-//!   the default tenant is not one case but two, as the TD decides: its graph
-//!   keeps a bare id and is Unattributed, `DefaultTenantGraph`, while
-//!   `data/default/…` names the tenant `default` and is that tenant's.
+//! * **A tenant named in the key is read from the key.** The record store's
+//!   stand-in and an actual tenant named `default_tenant` can write the same
+//!   record key, so those bytes stay unresolved. An account-qualified key or
+//!   reserved tenant-system prefix can still identify that tenant. A default
+//!   tenant graph keeps a bare ID and is unattributed, while `data/default/…`
+//!   names the tenant `default`.
 //!   The same two outcomes hold for the graph engine's own storage, which is
 //!   not the cold store: production roots it at the graph's own storage
 //!   location when it carries one, else the first storage location
@@ -157,23 +156,12 @@
 //!   collection's catalog location (`…/indexes/{projection}/ivf.bin`), where
 //!   rule 3 has already claimed it by root.
 //!
-//! A fourth rule, for one shape that reads two ways. A key that starts with a
-//! typed root at the top of its base, `accounts/{a}/{n}/{c}/{x}/…`, is also a
-//! string-resolved account render, `accounts/{account}/{tenant}/{namespace}/{collection}/…`,
-//! with `{n}` as the tenant (`DrCollectionPath::root_prefix` with an account).
-//! The catalog decides. A live row that claims the typed root owns the key:
-//! Tenant, with that row's owner, whatever the second segment says (the row
-//! is the evidence; the segment is a coincidence, for every three-character
-//! base62 string is an admissible tenant id). With no claiming row and the
-//! catalog read succeeded, the scan has established that no tenant owns the
-//! key: it is Unattributed, `AmbiguousTypedRoot`, naming both readings, on the
-//! operator's line and counted toward its alert, and never a drop leftover
-//! (step 11 deletes those): it may be a tenant's own data that only looks like
-//! a typed root. With the read failed it is Unresolved, as for any root. Below a tenant root,
-//! `tenants/{t}/accounts/{a}/{n}/{c}/…`, and for the bare three-segment root,
-//! the key reads one way and the typed rule stands. And only when the three
-//! segments decode as ids does the key read two ways at all: a key of that
-//! shape whose segments do not decode (`accounts/{6}/{3}/{6}/…` with an id
+//! A top-level typed prefix followed by a fourth segment can also match
+//! the string-resolved account layout. Keep both readings in
+//! `AmbiguousTypedRoot` and leave ownership unresolved even if a row claims
+//! the typed prefix. A typed root under `tenants/{tenant}`, or its bare
+//! account-rooted form, can be claimed at its verified assignment.
+//! A typed-looking shape whose segments do not decode (`accounts/{6}/{3}/{6}/…` with an id
 //! past its width's range) is no collection root, the tenant-root inverse
 //! refuses its shape, and it names no tenant. It is Unattributed,
 //! `TypedShapeWithoutIdentity`, on a good read, and Unresolved on a failed
@@ -264,28 +252,21 @@
 //! distinct admitted tenant is possible. Self-encoding layouts such as the
 //! spill and MLflow identify their tenant without this extra decode.
 //!
-//! A limit of the stand-in rule: the ingress admits a tenant literally named
-//! `default_tenant`, and `data/default_tenant/…` is Unattributed,
-//! `NoTenantResolved`, whatever the catalog says. Such a tenant's record-store
-//! bytes are billed to nobody.
-//!
 //! # Contract
 //!
-//! Pure: no I/O, no async, no clocks, no globals, no environment. The same
-//! inputs give the same output. The rows may come in any order as long as
-//! their ids are unique, as one minting sequence makes them, and the bases in
-//! any order as long as no two share a directory under different roles.
-//! Should two rows share an id, or two bases a directory, the first wins and
-//! the order does reach the result: a corrupt catalog or a misconfigured
-//! root, not a case the scan can settle.
-
+//! This classifier is pure and input-order independent. Duplicate catalog
+//! identities and conflicting configured writer roles are unresolved. Only
+//! a complete catalog inventory qualifies as a successful read. The
+//! best-effort collection service listing does not supply that guarantee.
+//!
 use std::collections::HashMap;
 
 use percent_encoding::percent_decode;
 use proximadb_catalog::StoragePoolClass;
 use proximadb_proto::proximadb_v1::Collection;
 use proximadb_storage_common::storage_path::{
-    CollectionRootKey, StoragePath, strip_segment_prefix,
+    CollectionRootKey, StoragePath, collection_of_index_persist_key, parse_event_log_key,
+    strip_segment_prefix,
 };
 use proximadb_tenant::{CollectionOwner, collection_owner, validate_request_tenant};
 
@@ -294,8 +275,6 @@ use crate::cluster::writer_epoch;
 use crate::core::stable_id::CollectionIdentity;
 use crate::graph::cold_payload_store::ColdGraphRecordStore;
 use crate::graph::cold_segment_store;
-#[cfg(feature = "axis")]
-use crate::index::axis::management::manager::AxisManager;
 use crate::services::mlflow_artifact_s3;
 use crate::services::record_store::parse_spill_partition_key;
 use crate::services::spill_placement::spill_root_marker;
@@ -424,21 +403,6 @@ pub enum UnattributedReason {
     /// `accounts/{6}/{3}/{6}/…`, whose segments do not decode as ids. It is
     /// no collection root and names no tenant; the catalog is not consulted.
     TypedShapeWithoutIdentity,
-    /// A key that reads two ways, as the typed root `accounts/{a}/{n}/{c}` of
-    /// one collection and as the string-resolved account render
-    /// `accounts/{account}/{tenant}/{namespace}/{collection}` with `{n}` as the
-    /// tenant, which no live row claims on a catalog read that succeeded. The
-    /// scan has then established that no tenant owns it: the operator's line.
-    /// Never a drop leftover (step 11 deletes those): it may be another
-    /// tenant's data that only looks like a typed root. Names both readings.
-    AmbiguousTypedRoot {
-        /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
-        /// emits it.
-        typed_root: String,
-        /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
-        /// emits it for an account.
-        account_render: String,
-    },
     /// A segment of the shared document WAL (`document_wal/wal_{index:08}.log`):
     /// the documents of every collection the document surface created are in
     /// these files, whichever tenant's, and no key can split them. Not
@@ -449,10 +413,6 @@ pub enum UnattributedReason {
     /// (`observability_wal/wal_{index:08}.log`): every trace is in these files
     /// and no key can split them. The operator's line, as above.
     SharedObservabilityWal,
-    /// The key carries the placeholder the record store writes where no
-    /// tenant was resolved (`data/default_tenant/…`). The placeholder is not
-    /// a tenant, and nothing ties the object to one.
-    NoTenantResolved,
 }
 
 /// What the scan needed and could not get.
@@ -471,8 +431,23 @@ pub enum UnresolvedReason {
         /// The tenants the signals name.
         tenants: Vec<String>,
     },
+    /// Two writer layouts can produce this key. Either may name a different owner.
+    AmbiguousTypedRoot {
+        /// The typed reading: the root as `DrCollectionPath::typed_root_prefix`
+        /// emits it.
+        typed_root: String,
+        /// The string-resolved reading: the root as `DrCollectionPath::root_prefix`
+        /// emits it for an account.
+        account_render: String,
+    },
+    /// Multiple catalog rows claim the same ID or typed root.
+    DuplicateCollectionClaim { collection_id: String },
+    /// A live row has no verified assignment at the listed location.
+    CollectionLocationMismatch { collection_id: String },
     /// A graph payload key can identify either a bare or a tenant-scoped graph.
     AmbiguousGraphScope,
+    /// A record key could be unscoped or belong to a tenant named like the placeholder.
+    AmbiguousPlaceholderTenant,
     /// Different writer encodings identify different admissible tenants.
     AmbiguousTenantEncoding,
     /// Multiple configured writers claim the same physical root and disagree.
@@ -491,8 +466,12 @@ pub enum UnresolvedReason {
 /// Whether the catalog read a [`CatalogView`] was built from succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogRead {
+    /// All relevant rows were read successfully. A best-effort listing
+    /// that suppresses namespace, row, or decoding errors does not qualify.
     Succeeded,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 /// What the server writes under one configured base. Decides which shapes a
@@ -508,13 +487,15 @@ pub enum BaseRole {
     /// The queue root (`PROXIMADB_QUEUE_ROOT`) or the queue object archive
     /// (`PROXIMADB_QUEUE_OBJECT_ARCHIVE`): `{topic}/{partition}/{segment}`.
     Queue,
+    /// The global AXIS index persistence directory, separate from collection data.
+    IndexPersistence,
     /// The relational spill root (`PROXIMADB_RELATIONAL_SPILL_URL`):
     /// `{tenant}/{collection}/spill-{seq}.parquet` and two marker files.
     RelationalSpill,
     /// Any other configured root, whose layouts are recognised by their
     /// shape alone: the warehouse root, the MLflow artifacts URL, the
     /// metadata URL, the control URL, the global manifest URL, the index
-    /// persistence URL, the trace sink URI, the graph cold root.
+    /// trace sink URI, or the graph cold root.
     Other,
 }
 
@@ -610,6 +591,27 @@ impl ConfiguredBase {
             .filter(|path| path != &base.key_prefix);
         Some(base)
     }
+
+    fn physical_prefixes(&self) -> Vec<String> {
+        let prefix = self.key_prefix.trim_matches('/');
+        let once = object_store::path::Path::from(prefix).to_string();
+        let twice = object_store::path::Path::from(once.as_str()).to_string();
+        let wrapper = self.wrapper_prefix.clone().or_else(|| {
+            object_store::path::Path::from_url_path(prefix)
+                .ok()
+                .map(|path| path.to_string())
+        });
+        let mut physical_prefixes = vec![prefix.to_string(), once];
+        if normalize_container(&self.container) != "file://" {
+            physical_prefixes.push(twice);
+        }
+        if let Some(decoded_prefix) = wrapper {
+            physical_prefixes
+                .push(object_store::path::Path::from(decoded_prefix.as_str()).to_string());
+            physical_prefixes.push(decoded_prefix);
+        }
+        physical_prefixes
+    }
 }
 
 // ─── The catalog view ─────────────────────────────────────────────────────
@@ -628,10 +630,9 @@ pub struct CatalogView {
     /// match is the most specific base.
     bases: Vec<BaseIndex>,
     /// `Collection.id` → the owner its row records.
-    legacy: HashMap<String, CollectionOwner>,
+    legacy: HashMap<String, CatalogClaim>,
     /// Typed root, as `DrCollectionPath::typed_root_prefix` emits it → owner.
-    typed: HashMap<String, CollectionOwner>,
-    #[cfg(feature = "axis")]
+    typed: HashMap<String, CatalogClaim>,
     external_index_names: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -642,6 +643,28 @@ struct BaseIndex {
     role: BaseRole,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollectionLocation {
+    container: String,
+    key_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CatalogClaim {
+    Unique {
+        owner: CollectionOwner,
+        location: Option<CollectionLocation>,
+    },
+    Duplicate,
+}
+
+fn record_claim(claims: &mut HashMap<String, CatalogClaim>, key: String, claim: CatalogClaim) {
+    claims
+        .entry(key)
+        .and_modify(|existing| *existing = CatalogClaim::Duplicate)
+        .or_insert(claim);
+}
+
 impl CatalogView {
     /// Build the view from the configured bases, the catalog's collection
     /// rows and the outcome of the read that produced them. Pure.
@@ -650,10 +673,9 @@ impl CatalogView {
     /// its storage assignment carries the typed triple (registered whether or
     /// not `PROXIMADB_TYPED_PATHS` is on: a restart can flip which layout is
     /// written, so both can hold objects). Its owner is whatever
-    /// [`proximadb_tenant::collection_owner`] reads off it. Two bases with the
-    /// same container and prefix preserve distinct writer roles. Two rows that share an id
-    /// keep the first as well; ids are minted from one sequence, so that is a
-    /// corrupt catalog and not a case the scan can settle.
+    /// [`proximadb_tenant::collection_owner`] reads off it. Bases with the same
+    /// location preserve distinct writer roles. Duplicate catalog claims
+    /// remain unresolved.
     pub fn build(
         bases: &[ConfiguredBase],
         rows: &[Collection],
@@ -664,39 +686,18 @@ impl CatalogView {
             bases: Vec::with_capacity(bases.len()),
             legacy: HashMap::new(),
             typed: HashMap::new(),
-            #[cfg(feature = "axis")]
             external_index_names: None,
         };
         for base in bases {
-            let normalized =
-                ConfiguredBase::new(base.container.clone(), base.key_prefix.clone(), base.role);
-            let once = object_store::path::Path::from(normalized.key_prefix.as_str()).to_string();
-            let twice = object_store::path::Path::from(once.as_str()).to_string();
-            let wrapper = base.wrapper_prefix.clone().or_else(|| {
-                object_store::path::Path::from_url_path(normalized.key_prefix.as_str())
-                    .ok()
-                    .map(|path| path.to_string())
-            });
-            let mut physical_prefixes = vec![normalized.key_prefix, once];
-            if normalized.container != "file://" {
-                physical_prefixes.push(twice);
-            }
-            if let Some(decoded_prefix) = wrapper {
-                physical_prefixes
-                    .push(object_store::path::Path::from(decoded_prefix.as_str()).to_string());
-                physical_prefixes.push(decoded_prefix);
-            }
-            for key_prefix in physical_prefixes {
-                if !view.bases.iter().any(|base| {
-                    base.container == normalized.container
-                        && base.key_prefix == key_prefix
-                        && base.role == normalized.role
-                }) {
-                    view.bases.push(BaseIndex {
-                        container: normalized.container.clone(),
-                        key_prefix,
-                        role: normalized.role,
-                    });
+            let container = normalize_container(&base.container);
+            for key_prefix in base.physical_prefixes() {
+                let index = BaseIndex {
+                    container: container.clone(),
+                    key_prefix,
+                    role: base.role,
+                };
+                if !view.bases.contains(&index) {
+                    view.bases.push(index);
                 }
             }
         }
@@ -710,12 +711,21 @@ impl CatalogView {
                 .then(a.role.cmp(&b.role))
         });
         for row in rows {
-            // The repository's one rule for a row's owner, and nothing else.
-            let owner = collection_owner(row);
+            let claim = CatalogClaim::Unique {
+                owner: collection_owner(row),
+                location: row.storage_assignment.as_ref().and_then(|assignment| {
+                    let base = ConfiguredBase::from_url(
+                        &assignment.base_location,
+                        BaseRole::CollectionStore,
+                    )?;
+                    Some(CollectionLocation {
+                        key_prefixes: base.physical_prefixes(),
+                        container: base.container,
+                    })
+                }),
+            };
             if !row.id.is_empty() {
-                view.legacy
-                    .entry(row.id.clone())
-                    .or_insert_with(|| owner.clone());
+                record_claim(&mut view.legacy, row.id.clone(), claim.clone());
             }
             if let Some(identity) =
                 typed_identity_from_storage_assignment(row.storage_assignment.as_ref())
@@ -723,7 +733,7 @@ impl CatalogView {
                     DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
                         .typed_root_prefix()
             {
-                view.typed.entry(root).or_insert_with(|| owner.clone());
+                record_claim(&mut view.typed, root, claim);
             }
         }
         view
@@ -738,7 +748,6 @@ impl CatalogView {
     /// can have surviving objects after removal or restart. An empty live
     /// registry alone is insufficient. An absent history or a colliding name
     /// cannot support an ownership decision for a global persistence key.
-    #[cfg(feature = "axis")]
     pub fn with_verified_external_index_names(
         mut self,
         names: impl IntoIterator<Item = String>,
@@ -766,57 +775,56 @@ impl CatalogView {
 
     /// Decide a collection root the catalog may claim. `collection_id` names
     /// the claiming row in the evidence.
-    fn claim(&self, root: CollectionRootRef<'_>) -> Attribution {
+    fn claim(&self, root: CollectionRootRef<'_>, base: &BaseIndex) -> Attribution {
+        if let CatalogRead::Failed { error } = &self.catalog_read {
+            return Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: error.clone(),
+                },
+            };
+        }
         match root {
             CollectionRootRef::Typed {
                 identity,
+                parent,
                 account_render_collection,
             } => {
-                let (account, key_tenant, namespace) = identity.path_segments();
-                let key = DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
-                    .typed_root_prefix();
-                let collection_id = key.clone().unwrap_or_default();
-                let claimed = key.as_deref().and_then(|key| self.typed.get(key));
-                match (account_render_collection, claimed) {
-                    // One reading only: the typed rule stands.
-                    (None, _) => self.decide(claimed, &collection_id),
-                    // Two readings, and a live row claims the typed root: the
-                    // row is the evidence and the second segment a coincidence.
-                    // The owner is read off the row as for any claimed root.
-                    (Some(_), Some(owner)) => self.decide(Some(owner), &collection_id),
-                    // Two readings and no claiming row. With the catalog read
-                    // succeeded the scan has established that no tenant owns
-                    // the object: the operator's line, with its own finding so
-                    // that a scan can tell these from other keys. Never a drop
-                    // leftover (step 11 deletes those): it may be another
-                    // tenant's data that only looks like a typed root. With the
-                    // read failed it is unresolved, as for any root.
-                    (Some(fourth), None) => match self.decide(None, &collection_id) {
-                        Attribution::Unattributed { .. } => Attribution::Unattributed {
-                            reason: UnattributedReason::AmbiguousTypedRoot {
-                                typed_root: collection_id,
-                                // The other reading, from the builder that
-                                // emits it.
-                                account_render: DrPathBuilder::build_from_parts_with_account(
-                                    Some(&account),
-                                    &key_tenant,
-                                    &namespace,
-                                    fourth,
-                                    StoragePoolClass::default(),
-                                )
-                                .map(|path| path.root_prefix())
-                                .unwrap_or_default(),
+                let typed_root =
+                    DrPathBuilder::build_from_identity(identity, StoragePoolClass::default())
+                        .typed_root_prefix()
+                        .unwrap_or_default();
+                if let Some(collection) = account_render_collection {
+                    let (account, tenant, namespace) = identity.path_segments();
+                    let account_render = DrPathBuilder::build_from_parts_with_account(
+                        Some(&account),
+                        &tenant,
+                        &namespace,
+                        collection,
+                        StoragePoolClass::default(),
+                    );
+                    if let Ok(account_render) = account_render {
+                        return Attribution::Unresolved {
+                            reason: UnresolvedReason::AmbiguousTypedRoot {
+                                typed_root,
+                                account_render: account_render.root_prefix(),
                             },
-                        },
-                        other => other,
-                    },
+                        };
+                    }
                 }
+                Self::decide(
+                    self.typed.get(&typed_root),
+                    &typed_root,
+                    Some((base, parent)),
+                )
             }
-            // Only an id the catalog knows or a decimal id reaches here, so an
-            // unclaimed one is a drop leftover.
-            CollectionRootRef::LegacyId { collection_id } => {
-                self.decide(self.legacy.get(collection_id), collection_id)
-            }
+            CollectionRootRef::LegacyId {
+                collection_id,
+                parent,
+            } => Self::decide(
+                self.legacy.get(collection_id),
+                collection_id,
+                Some((base, parent)),
+            ),
             // The index-persist root is keyed by collection id, and also by
             // the names of external collections: the external-collection
             // service hands the manager the spec's name, and an external
@@ -826,11 +834,7 @@ impl CatalogView {
             // own reason on a good read, unresolved on a failed one. It is
             // never resolved by name: a collection may be named like
             // another's id.
-            #[cfg(feature = "axis")]
             CollectionRootRef::IndexFile { collection } => {
-                if matches!(self.catalog_read, CatalogRead::Failed { .. }) {
-                    return self.unclaimed_index_file();
-                }
                 if self
                     .external_index_names
                     .as_ref()
@@ -841,64 +845,70 @@ impl CatalogView {
                     };
                 }
                 match self.legacy.get(collection) {
-                    Some(owner) => self.decide(Some(owner), collection),
-                    None => self.unclaimed_index_file(),
+                    Some(claim) => Self::decide(Some(claim), collection, None),
+                    None => unattributed_key(UnattributedReason::UnclaimedIndexFile),
                 }
             }
         }
     }
 
-    /// The decision for an index-persistence key that no live collection's
-    /// id claims. Never a drop leftover, for the root also holds the files
-    /// of external collections, which this view does not hold; unattributed
-    /// with its own reason on a good read, unresolved on a failed one.
-    #[cfg(feature = "axis")]
-    fn unclaimed_index_file(&self) -> Attribution {
-        match &self.catalog_read {
-            CatalogRead::Failed { error } => Attribution::Unresolved {
-                reason: UnresolvedReason::CatalogReadFailed {
-                    error: error.clone(),
+    fn decide(
+        claim: Option<&CatalogClaim>,
+        collection_id: &str,
+        scope: Option<(&BaseIndex, &str)>,
+    ) -> Attribution {
+        let Some(claim) = claim else {
+            if scope.is_some_and(|(base, _)| base.role != BaseRole::CollectionStore) {
+                return Attribution::Unresolved {
+                    reason: UnresolvedReason::CollectionLocationMismatch {
+                        collection_id: collection_id.to_string(),
+                    },
+                };
+            }
+            return Attribution::Unattributed {
+                reason: UnattributedReason::DropLeftover,
+            };
+        };
+        let CatalogClaim::Unique { owner, location } = claim else {
+            return Attribution::Unresolved {
+                reason: UnresolvedReason::DuplicateCollectionClaim {
+                    collection_id: collection_id.to_string(),
                 },
-            },
-            CatalogRead::Succeeded => Attribution::Unattributed {
-                reason: UnattributedReason::UnclaimedIndexFile,
-            },
+            };
+        };
+        if let Some((base, parent)) = scope {
+            let parent = parent.trim_end_matches('/');
+            if !location.as_ref().is_some_and(|location| {
+                container_matches(&location.container, &base.container)
+                    && location.key_prefixes.iter().any(|prefix| {
+                        if base.key_prefix.is_empty() {
+                            prefix == parent
+                        } else {
+                            strip_segment_prefix(prefix, &base.key_prefix) == Some(parent)
+                        }
+                    })
+            }) {
+                return Attribution::Unresolved {
+                    reason: UnresolvedReason::CollectionLocationMismatch {
+                        collection_id: collection_id.to_string(),
+                    },
+                };
+            }
         }
-    }
-
-    /// The decision for a collection root. `owner` is what the claiming row
-    /// records ([`proximadb_tenant::collection_owner`]), or `None` when no
-    /// row claims it: a recorded tenant → Tenant; nothing recorded →
-    /// Unattributed, the operator's line, since no tenant resolves the row;
-    /// conflicting signals → Unresolved, since no tenant may resolve the row
-    /// and billing must not guess; unclaimed with the catalog read succeeded
-    /// → Unattributed, a drop leftover; unclaimed because the read failed →
-    /// Unresolved.
-    fn decide(&self, owner: Option<&CollectionOwner>, collection_id: &str) -> Attribution {
         match owner {
-            Some(CollectionOwner::Tenant(tenant)) => Attribution::Tenant {
+            CollectionOwner::Tenant(tenant) => Attribution::Tenant {
                 tenant: tenant.clone(),
                 evidence: TenantEvidence::ClaimedByCatalog {
                     collection_id: collection_id.to_string(),
                 },
             },
-            Some(CollectionOwner::Unattributed) => Attribution::Unattributed {
+            CollectionOwner::Unattributed => Attribution::Unattributed {
                 reason: UnattributedReason::OwnerAbsent,
             },
-            Some(CollectionOwner::Conflicting(tenants)) => Attribution::Unresolved {
+            CollectionOwner::Conflicting(tenants) => Attribution::Unresolved {
                 reason: UnresolvedReason::ConflictingOwners {
                     collection_id: collection_id.to_string(),
                     tenants: tenants.clone(),
-                },
-            },
-            None => match &self.catalog_read {
-                CatalogRead::Failed { error } => Attribution::Unresolved {
-                    reason: UnresolvedReason::CatalogReadFailed {
-                        error: error.clone(),
-                    },
-                },
-                CatalogRead::Succeeded => Attribution::Unattributed {
-                    reason: UnattributedReason::DropLeftover,
                 },
             },
         }
@@ -910,6 +920,7 @@ impl CatalogView {
 enum CollectionRootRef<'a> {
     Typed {
         identity: CollectionIdentity,
+        parent: &'a str,
         /// `Some` when the key also reads as the string-resolved account
         /// render: the typed root is at the top of the base and a fourth
         /// segment follows. The value is that fourth segment, the collection
@@ -919,10 +930,8 @@ enum CollectionRootRef<'a> {
     },
     LegacyId {
         collection_id: &'a str,
+        parent: &'a str,
     },
-    /// Only with the `axis` feature: without it the server has no AXIS
-    /// manager and writes no index file.
-    #[cfg(feature = "axis")]
     IndexFile {
         collection: &'a str,
     },
@@ -955,7 +964,6 @@ pub fn attribute(container: &str, key: &str, view: &CatalogView) -> Attribution 
             reason: UnresolvedReason::NotUnderConfiguredRoot,
         };
     };
-    let is_local = base.container == "file://";
     let mut decision = None;
     let mut collection_store = false;
     for candidate in &view.bases {
@@ -965,13 +973,7 @@ pub fn attribute(container: &str, key: &str, view: &CatalogView) -> Attribution 
             continue;
         }
         collection_store |= candidate.role == BaseRole::CollectionStore;
-        let attribution = attribute_in_base(
-            candidate.role,
-            rel,
-            view,
-            is_local,
-            !candidate.key_prefix.is_empty(),
-        );
+        let attribution = attribute_in_base(candidate, rel, view);
         if attribution == rule_four(candidate.role, view) {
             continue;
         }
@@ -1021,13 +1023,10 @@ fn tenant_key_segment(rel: &str) -> Option<&str> {
         .map(|lease| lease.tenant_id)
 }
 
-fn attribute_in_base(
-    role: BaseRole,
-    rel: &str,
-    view: &CatalogView,
-    is_local: bool,
-    prefixed: bool,
-) -> Attribution {
+fn attribute_in_base(base: &BaseIndex, rel: &str, view: &CatalogView) -> Attribution {
+    let role = base.role;
+    let is_local = base.container == "file://";
+    let prefixed = !base.key_prefix.is_empty();
     // The base itself: no layout reads it. That is rule four's question, not
     // a finding.
     if rel.is_empty() {
@@ -1039,20 +1038,10 @@ fn attribute_in_base(
     // segment the builder itself emits — and still names its tenant. Such a
     // key runs rules two and three; any other goes to rule four.
     if has_empty_segment(rel) {
-        #[cfg(feature = "axis")]
-        {
-            // A configured base with a trailing separator can leave one
-            // leading separator in its relative raw GCS key.
-            let event_key = if rel.starts_with("/tenants/") {
-                &rel[1..]
-            } else {
-                rel
-            };
-            if crate::index::axis::eventlog::event_log::parse_event_log_key(event_key).is_some() {
-                return key_settled(role, event_key, prefixed)
-                    .or_else(|| collection_root(role, event_key, view).map(|root| view.claim(root)))
-                    .unwrap_or_else(|| rule_four(role, view));
-            }
+        if role == BaseRole::CollectionStore && parse_event_log_key(rel).is_some() {
+            return key_settled(role, rel, prefixed)
+                .or_else(|| collection_root(role, rel, view).map(|root| view.claim(root, base)))
+                .unwrap_or_else(|| rule_four(role, view));
         }
         return rule_four(role, view);
     }
@@ -1072,6 +1061,18 @@ fn attribute_in_base(
         }
         return rule_four(role, view);
     }
+    if role == BaseRole::Queue {
+        return if proximadb_queue::layout::parse_segment_key(rel).is_some() {
+            unattributed_key(UnattributedReason::QueueObject)
+        } else {
+            rule_four(role, view)
+        };
+    }
+    if role == BaseRole::IndexPersistence {
+        return collection_of_index_persist_key(rel)
+            .map(|collection| view.claim(CollectionRootRef::IndexFile { collection }, base))
+            .unwrap_or_else(|| rule_four(role, view));
+    }
     // 1. The server's own prefixes, most specific reason first.
     if let Some(reason) = operator_reason(rel, is_local) {
         return Attribution::Operator { reason };
@@ -1082,7 +1083,7 @@ fn attribute_in_base(
     }
     // 3. Collection roots, through the catalog.
     if let Some(root) = collection_root(role, rel, view) {
-        return view.claim(root);
+        return view.claim(root, base);
     }
     // A key shaped like a typed root at the top of its base whose segments
     // do not decode as ids (`collection_root` skipped it for that reason).
@@ -1186,8 +1187,8 @@ fn key_settled(role: BaseRole, rel: &str, prefixed: bool) -> Option<Attribution>
     // The AXIS event log of a named tenant's collection: the key names the
     // tenant. A collection whose base names no tenant is resolved through the
     // catalog by collection id, like any collection root (rule 3).
-    #[cfg(feature = "axis")]
-    if let Some(log) = crate::index::axis::eventlog::event_log::parse_event_log_key(rel)
+    if role == BaseRole::CollectionStore
+        && let Some(log) = parse_event_log_key(rel)
         && let Some(tenant) = log.tenant_id
     {
         return Some(tenant_segment_attribution(tenant));
@@ -1237,24 +1238,22 @@ fn key_settled(role: BaseRole, rel: &str, prefixed: bool) -> Option<Attribution>
     {
         return Some(named(&tenant));
     }
-    // The queue: a segment, one of its sidecars, or nothing the queue wrote.
-    if role == BaseRole::Queue {
-        let written = proximadb_queue::layout::parse_segment_key(rel).is_some();
-        return Some(Attribution::Unattributed {
-            reason: if written {
-                UnattributedReason::QueueObject
-            } else {
-                UnattributedReason::KeyNamesNoTenant
-            },
-        });
-    }
     // A tenant the key names outright — except the record store's
     // stand-in id for "no tenant was resolved", which is not a tenant.
     tenant_key_segment(rel).map(|segment| match tenant_segment_attribution(segment) {
         Attribution::Tenant { tenant, .. }
-            if crate::services::record_store::is_no_tenant_placeholder(&tenant) =>
+            if crate::services::record_store::is_no_tenant_placeholder(&tenant)
+                && DrTenantSystemPath::parse_tenant_root(rel).is_some_and(|root| {
+                    root.account_id.is_none()
+                        && !matches!(
+                            root.rest.split('/').next(),
+                            Some("_metering" | "_trace" | "_cache")
+                        )
+                }) =>
         {
-            unattributed_key(UnattributedReason::NoTenantResolved)
+            Attribution::Unresolved {
+                reason: UnresolvedReason::AmbiguousPlaceholderTenant,
+            }
         }
         outcome => outcome,
     })
@@ -1273,6 +1272,7 @@ fn collection_root<'a>(
             .and_then(|root| root.identity())
             .map(|identity| CollectionRootRef::Typed {
                 identity,
+                parent: &rel[..rel.len() - key.len()],
                 account_render_collection: None,
             })
     };
@@ -1289,25 +1289,25 @@ fn collection_root<'a>(
     {
         return Some(CollectionRootRef::Typed {
             identity,
+            parent: "",
             account_render_collection: parsed.rest.split('/').next().filter(|s| !s.is_empty()),
         });
     }
-    // Index persistence: `{collection}/ivf.bin`, keyed by the collection's id or its name.
-    #[cfg(feature = "axis")]
-    if let Some(collection) = AxisManager::collection_of_index_persist_key(rel) {
-        return Some(CollectionRootRef::IndexFile { collection });
+    // An IVF file outside a verified index root lacks writer provenance.
+    if collection_of_index_persist_key(rel).is_some() {
+        return None;
     }
     // The event log of a collection whose base names no tenant: resolved by
     // collection id at a collection store, like a legacy root.
-    #[cfg(feature = "axis")]
     if role == BaseRole::CollectionStore
-        && let Some(log) = crate::index::axis::eventlog::event_log::parse_event_log_key(rel)
+        && let Some(log) = parse_event_log_key(rel)
         && log.tenant_id.is_none()
         && (view.legacy.contains_key(log.collection_id)
             || looks_like_collection_id(log.collection_id))
     {
         return Some(CollectionRootRef::LegacyId {
             collection_id: log.collection_id,
+            parent: "",
         });
     }
     // Legacy roots are direct children of a collection store. The first
@@ -1320,7 +1320,12 @@ fn collection_root<'a>(
             StoragePath::split_collection_root(rel)
         && (view.legacy.contains_key(collection_id) || looks_like_collection_id(collection_id))
     {
-        return Some(CollectionRootRef::LegacyId { collection_id });
+        let parent = StoragePath::split_tenant_prefix(rel)
+            .map_or("", |(_, below)| &rel[..rel.len() - below.len()]);
+        return Some(CollectionRootRef::LegacyId {
+            collection_id,
+            parent,
+        });
     }
     None
 }
@@ -1409,10 +1414,11 @@ fn named(tenant: &str) -> Attribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "axis")]
+    use crate::index::axis::management::manager::AxisManager;
 
     fn test_view(bases: &[ConfiguredBase], rows: &[Collection], read: CatalogRead) -> CatalogView {
         let view = CatalogView::build(bases, rows, read);
-        #[cfg(feature = "axis")]
         let view = view.with_verified_external_index_names([]);
         view
     }
@@ -1505,7 +1511,7 @@ mod tests {
             base("s3://b/mlflow", BaseRole::Other),
             base(META, BaseRole::Other),
             base("s3://b/control", BaseRole::Other),
-            base("s3://b/idx", BaseRole::Other),
+            base("s3://b/idx", BaseRole::IndexPersistence),
             base("s3://b/graph", BaseRole::Other),
             base("s3://b/spill", BaseRole::RelationalSpill),
             base("s3://b/queue", BaseRole::Queue),
@@ -1532,7 +1538,7 @@ mod tests {
                 "101",
                 "wide",
                 Some("owner-e"),
-                "s3://b/data",
+                "s3://b/data/tenants/key-e",
                 Some((u32::MAX, u16::MAX, u32::MAX)),
             ),
         ]
@@ -1635,7 +1641,8 @@ mod tests {
         };
         // Nothing is pushed without the `axis` feature.
         #[cfg_attr(not(feature = "axis"), allow(unused_mut))]
-        let mut cases = vec![
+        let mut cases =
+            vec![
             (
                 "operator prefix: the io-trace sink",
                 under(
@@ -1974,7 +1981,7 @@ mod tests {
             (
                 "record store: written where no tenant was resolved",
                 under(STORE, &format!("{no_tenant}data/x.parquet")),
-                unattributed(UnattributedReason::NoTenantResolved),
+                Attribution::Unresolved { reason: UnresolvedReason::AmbiguousPlaceholderTenant },
             ),
         ];
         // The index-persistence rows need the AXIS manager, which exists only
@@ -1994,10 +2001,10 @@ mod tests {
                 "event log: a collection whose base names no tenant, by id",
                 under(
                     STORE,
-                    &event_log_state_path(&event_log_queue_url("s3://b/data"), "77")
+                    &event_log_state_path(&event_log_queue_url("s3://b/data"), "99")
                         ["s3://b/data/".len()..],
                 ),
-                claimed("owner-acme", "77"),
+                claimed("owner-c", "99"),
             ));
             cases.push((
                 "event log: a base recorded with a trailing slash still names the tenant",
@@ -2664,25 +2671,20 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first, third);
         assert_eq!(*first.catalog_read(), CatalogRead::Succeeded);
-        // One exception the docs state: two rows with one id are a corrupt
-        // catalog, and the first row wins, so here the order does reach the
-        // result. Pinned so nobody reads order-independence into it.
         let a = row("42", "x", Some("owner-1"), "s3://b/data", None);
         let b = row("42", "x", Some("owner-2"), "s3://b/data", None);
         let key = "data/42/x";
         let a_then_b = test_view(&bases(), &[a.clone(), b.clone()], CatalogRead::Succeeded);
         let b_then_a = test_view(&bases(), &[b, a], CatalogRead::Succeeded);
-        assert_eq!(
-            attribute(BUCKET, key, &a_then_b).tenant_id(),
-            Some("owner-1")
-        );
-        assert_eq!(
-            attribute(BUCKET, key, &b_then_a).tenant_id(),
-            Some("owner-2")
-        );
-        // The other: two bases on one directory under different roles are a
-        // misconfigured root, and the first base's role wins. The role is
-        // what rule four asks the catalog for.
+        assert_eq!(a_then_b, b_then_a);
+        let duplicate = Attribution::Unresolved {
+            reason: UnresolvedReason::DuplicateCollectionClaim {
+                collection_id: "42".into(),
+            },
+        };
+        assert_eq!(attribute(BUCKET, key, &a_then_b), duplicate);
+        assert_eq!(attribute(BUCKET, key, &b_then_a), duplicate);
+
         let failed = || CatalogRead::Failed {
             error: "catalog: connection refused".to_string(),
         };
@@ -2986,22 +2988,14 @@ mod tests {
         );
     }
 
-    /// A key that starts with a typed root at the top of its base reads two
-    /// ways: as the typed root of collection (a, n, c), or as the
-    /// string-resolved account render with `n` as the tenant. The catalog
-    /// decides. A live row that claims the typed root owns the key, whatever
-    /// the second segment says; with no claiming row and the read succeeded
-    /// the key is Unattributed, on the operator's line, naming both readings,
-    /// and never a drop leftover.
     #[test]
-    fn a_typed_shaped_key_that_reads_two_ways_is_decided_by_the_catalog() {
+    fn ambiguous_collection_keys_and_unverified_catalog_claims_stay_unresolved() {
         let identity = CollectionIdentity {
             account_id: 7,
             namespace_id: 5,
             collection_id: 9,
         };
         let root = typed_root(identity);
-        // The string-resolved builder, with the same three ids and a fourth.
         let render = DrPathBuilder::build_from_parts_with_account(
             Some("000007"),
             "005",
@@ -3012,138 +3006,123 @@ mod tests {
         .unwrap()
         .root_prefix();
         assert_eq!(render, format!("{root}orders/"));
-        let key4 = under(STORE, &format!("{render}data/x.parquet"));
-        let ambiguous = Attribution::Unattributed {
-            reason: UnattributedReason::AmbiguousTypedRoot {
+        let ambiguous = Attribution::Unresolved {
+            reason: UnresolvedReason::AmbiguousTypedRoot {
                 typed_root: root.clone(),
                 account_render: render.clone(),
             },
         };
-
-        // 1. A live row claims the typed root, and its owner is not the second
-        //    segment. The row is the evidence; the segment is a coincidence.
-        let view = view();
-        assert_eq!(
-            attribute(BUCKET, &key4, &view),
-            claimed("owner-acme", &root)
-        );
-        assert!(!attribute(BUCKET, &key4, &view).is_unresolved());
-        // The same at a base of any other role.
-        let on_warehouse = under("s3://b/warehouse", &format!("{render}data/x.parquet"));
-        assert_eq!(
-            attribute(BUCKET, &on_warehouse, &view),
-            claimed("owner-acme", &root)
-        );
-
-        // 2. No row claims the typed root and the read succeeded: the scan has
-        //    established that no tenant owns it. The operator's line, naming
-        //    both readings, and never a drop leftover.
-        let ok_empty = test_view(&bases(), &[], CatalogRead::Succeeded);
-        assert_eq!(attribute(BUCKET, &key4, &ok_empty), ambiguous);
-        assert!(attribute(BUCKET, &key4, &ok_empty).is_operator_line());
-        assert!(!attribute(BUCKET, &key4, &ok_empty).is_unresolved());
-        assert_ne!(
-            attribute(BUCKET, &key4, &ok_empty),
-            unattributed(UnattributedReason::DropLeftover)
-        );
-        // With the read failed it is unresolved, as for any root.
-        assert_eq!(
-            attribute(BUCKET, &key4, &failed_view()),
-            Attribution::Unresolved {
-                reason: UnresolvedReason::CatalogReadFailed {
-                    error: "catalog: connection refused".to_string()
-                }
-            }
-        );
-
-        // 3. The claiming row's owner happens to be the second segment: still
-        //    the row's owner.
-        let same = test_view(
-            &bases(),
+        let mut configured = bases();
+        configured.push(base("s3://b/other-store", BaseRole::CollectionStore));
+        configured.push(base("s3://other/data", BaseRole::CollectionStore));
+        let available = test_view(&configured, &rows(), CatalogRead::Succeeded);
+        let same_location = test_view(
+            &configured,
             &[row(
-                "55",
+                "77",
                 "orders",
-                Some("005"),
-                "s3://b/data",
+                Some("owner-acme"),
+                STORE,
                 Some((7, 5, 9)),
             )],
             CatalogRead::Succeeded,
         );
-        assert_eq!(attribute(BUCKET, &key4, &same), claimed("005", &root));
-
-        // A claiming row that records no owner, or conflicting owners, is read
-        // as for any claimed root.
-        let ownerless = test_view(
-            &bases(),
-            &[row("55", "orders", None, "s3://b/data", Some((7, 5, 9)))],
-            CatalogRead::Succeeded,
-        );
-        assert_eq!(
-            attribute(BUCKET, &key4, &ownerless),
-            unattributed(UnattributedReason::OwnerAbsent)
-        );
-        let mut conflicting = row(
-            "55",
-            "orders",
-            Some("globex"),
-            "s3://b/data",
-            Some((7, 5, 9)),
-        );
-        conflicting
-            .config
-            .as_mut()
-            .unwrap()
-            .tags
-            .push("tenant:owner-acme".to_string());
-        assert_eq!(
-            attribute(
-                BUCKET,
-                &key4,
-                &test_view(&bases(), &[conflicting], CatalogRead::Succeeded)
-            ),
-            Attribution::Unresolved {
-                reason: UnresolvedReason::ConflictingOwners {
-                    collection_id: root.clone(),
-                    tenants: vec!["globex".to_string(), "owner-acme".to_string()],
-                }
+        let empty = test_view(&configured, &[], CatalogRead::Succeeded);
+        for store in [STORE, "s3://b/warehouse"] {
+            let key = under(store, &format!("{render}data/x.parquet"));
+            for catalog in [&available, &same_location, &empty] {
+                assert_eq!(attribute(BUCKET, &key, catalog), ambiguous);
             }
+        }
+
+        let assigned_typed = format!("data/tenants/key-acme/{root}wal/x.log");
+        let assigned_legacy = "data/tenants/key-acme/77/data/x.pax";
+        assert_eq!(
+            attribute(BUCKET, &assigned_typed, &available),
+            claimed("owner-acme", &root)
+        );
+        assert_eq!(
+            attribute(BUCKET, assigned_legacy, &available),
+            claimed("owner-acme", "77")
         );
 
-        // Below a tenant root the key reads one way: the typed rule stands.
-        assert_eq!(
-            attribute(
+        for (container, key, id) in [
+            (
                 BUCKET,
-                &format!("data/tenants/key-acme/{root}wal/x.log"),
-                &view
+                format!("other-store/tenants/key-acme/{root}wal/x.log"),
+                root.as_str(),
             ),
+            (
+                BUCKET,
+                format!("data/tenants/key-b/{root}wal/x.log"),
+                root.as_str(),
+            ),
+            (BUCKET, under(STORE, &root), root.as_str()),
+            (BUCKET, "data/77/data/x.pax".into(), "77"),
+            (
+                BUCKET,
+                "other-store/tenants/key-acme/77/data/x.pax".into(),
+                "77",
+            ),
+            ("s3://other", assigned_legacy.into(), "77"),
+        ] {
+            assert_eq!(
+                attribute(container, &key, &available),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::CollectionLocationMismatch {
+                        collection_id: id.into()
+                    },
+                },
+                "{container}/{key}"
+            );
+        }
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &root), &same_location),
             claimed("owner-acme", &root)
         );
-        // So does the bare three-segment root, which has no account reading.
-        assert_eq!(
-            attribute(BUCKET, &under(STORE, &root), &view),
-            claimed("owner-acme", &root)
+
+        let partial = test_view(
+            &configured,
+            &rows(),
+            CatalogRead::Failed {
+                error: "incomplete inventory".into(),
+            },
         );
+        for key in [
+            assigned_typed.as_str(),
+            assigned_legacy,
+            "data/tenants/key-b/88/data/x.pax",
+            "idx/77/ivf.bin",
+        ] {
+            assert_eq!(
+                attribute(BUCKET, key, &partial),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::CatalogReadFailed {
+                        error: "incomplete inventory".into()
+                    }
+                }
+            );
+        }
+
+        let mut duplicate = rows();
+        duplicate.push(row(
+            "178",
+            "other",
+            Some("different"),
+            STORE,
+            Some((7, 5, 9)),
+        ));
+        let duplicate = test_view(&configured, &duplicate, CatalogRead::Succeeded);
         assert_eq!(
-            attribute(BUCKET, &under(STORE, "accounts/000001/002/000003/"), &view),
-            unattributed(UnattributedReason::DropLeftover)
-        );
-        // And a typed shape that is not exact is neither reading.
-        assert_eq!(
-            attribute(
-                BUCKET,
-                &under(STORE, "accounts/000007/005/0000090/orders/data/x.parquet"),
-                &view
-            ),
-            named("005")
+            attribute(BUCKET, &assigned_typed, &duplicate),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::DuplicateCollectionClaim {
+                    collection_id: root
+                },
+            }
         );
     }
 
-    /// A key shaped like a typed root at the top of its base whose three
-    /// segments do not decode as ids is no collection root and names no
-    /// tenant: the typed rule skips it, the tenant-root inverse refuses its
-    /// shape, and the catalog is never consulted. On a good read it is the
-    /// operator's line with its own finding; on a failed read at a collection
-    /// store it waits for the catalog, as for any key there.
     #[test]
     fn a_typed_shaped_key_that_is_no_identity_names_no_tenant() {
         // `web` decodes past u16; `500000` decodes past u32.
@@ -3225,7 +3204,13 @@ mod tests {
         roots.push(base("file:///x/data", BaseRole::Other));
         roots.push(base("file:///x/documents", BaseRole::Other));
         roots.push(base("file:///x/store/", BaseRole::CollectionStore));
-        let view = test_view(&roots, &rows(), CatalogRead::Succeeded);
+        let mut collections = rows();
+        collections[0]
+            .storage_assignment
+            .as_mut()
+            .unwrap()
+            .base_location = "file:///x/store/tenants/key-acme".into();
+        let view = test_view(&roots, &collections, CatalogRead::Succeeded);
         let shared = unattributed(UnattributedReason::SharedDocumentWal);
         for container in ["file://", "file:///"] {
             for key in [
@@ -3302,15 +3287,46 @@ mod tests {
             let got = attribute(BUCKET, &key, &view);
             assert_eq!(
                 got,
-                unattributed(UnattributedReason::NoTenantResolved),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::AmbiguousPlaceholderTenant
+                },
                 "{key}"
             );
             assert_eq!(got.tenant_id(), None, "{key}");
-            assert!(got.is_operator_line(), "{key}");
-            assert!(!got.is_unresolved(), "{key}");
+            assert!(got.is_unresolved(), "{key}");
+            assert!(!got.is_operator_line(), "{key}");
             // The placeholder is ASCII: the store's encoder leaves it alone.
             assert_eq!(encoded(&key), key);
         }
+        let tenant = "default_tenant";
+        let reserved = DrPathBuilder::build_tenant_system(None, tenant).unwrap();
+        for prefix in [
+            reserved.metering_subprefix(),
+            reserved.trace_subprefix(),
+            reserved.cache_subprefix(),
+        ] {
+            assert_eq!(
+                attribute(BUCKET, &under(STORE, &format!("{prefix}snapshot")), &view),
+                named(tenant)
+            );
+        }
+        let account = DrPathBuilder::build_from_parts_with_account(
+            Some("acct"),
+            tenant,
+            "ns_1",
+            "orders",
+            pc(),
+        )
+        .unwrap()
+        .root_prefix();
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, &format!("{account}data/x.parquet")),
+                &view
+            ),
+            named(tenant)
+        );
         // The diagnostic still reports the segment literally.
         assert_eq!(
             tenant_named_in_key("data/default_tenant/x").as_deref(),
@@ -3497,7 +3513,6 @@ mod tests {
     #[tokio::test]
     async fn an_index_file_is_the_tenants_only_for_a_live_collection_id() {
         use crate::index::AxisConfig;
-        use crate::index::axis::management::manager::AxisManager;
         use crate::storage::persistence::filesystem::FilesystemFactory;
         use proximadb_records::EmbeddingCell;
         use std::sync::Arc;
@@ -3568,7 +3583,7 @@ mod tests {
             .strip_prefix('/')
             .unwrap_or("")
             .to_string();
-        let base = ConfiguredBase::from_url(&url, BaseRole::Other).unwrap();
+        let base = ConfiguredBase::from_url(&url, BaseRole::IndexPersistence).unwrap();
         let bases = std::slice::from_ref(&base);
         let rows = vec![row("77", "orders", Some("owner-acme"), "s3://b/data", None)];
         let good = test_view(bases, &rows, CatalogRead::Succeeded)
@@ -3749,10 +3764,9 @@ mod tests {
             attribute(BUCKET, &under(STORE, &named_key("77")), &view),
             named("acme")
         );
-        // Whatever else the base is.
         assert_eq!(
             attribute(BUCKET, &under("s3://b/warehouse", &named_key("77")), &view),
-            named("acme")
+            unattributed(UnattributedReason::KeyNamesNoTenant)
         );
         // A tenant the ingress would refuse names nobody.
         assert_eq!(
@@ -3765,11 +3779,11 @@ mod tests {
         );
         // A location recorded with a trailing slash: the bare key is resolved
         // by collection id at a collection store, as the unslashed one is.
-        let bare = event_log_state_path(&event_log_queue_url("s3://b/data/"), "77");
-        assert_eq!(bare, "s3://b/data//queue/queue/77/state.json");
+        let bare = event_log_state_path(&event_log_queue_url("s3://b/data/"), "99");
+        assert_eq!(bare, "s3://b/data//queue/queue/99/state.json");
         let bare = key(&bare);
-        assert_eq!(bare, "data//queue/queue/77/state.json");
-        assert_eq!(attribute(BUCKET, &bare, &view), claimed("owner-acme", "77"));
+        assert_eq!(bare, "data//queue/queue/99/state.json");
+        assert_eq!(attribute(BUCKET, &bare, &view), claimed("owner-c", "99"));
         assert_eq!(
             attribute(BUCKET, &bare, &failed_view()),
             Attribution::Unresolved {
@@ -3812,7 +3826,6 @@ mod tests {
     #[cfg(feature = "axis")]
     #[test]
     fn an_index_file_is_resolved_by_collection_id_alone() {
-        use crate::index::axis::management::manager::AxisManager;
         let file = |id: &str| key(AxisManager::index_persist_key("s3://b/idx", id));
         let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
 
@@ -4070,8 +4083,8 @@ mod tests {
         };
         assert_eq!(bare("77"), "queue/queue/77/state.json");
         assert_eq!(
-            attribute(BUCKET, &under(STORE, &bare("77")), &view),
-            claimed("owner-acme", "77")
+            attribute(BUCKET, &under(STORE, &bare("99")), &view),
+            claimed("owner-c", "99")
         );
         assert_eq!(
             attribute(BUCKET, &under(STORE, &bare("78")), &view),
@@ -4384,10 +4397,41 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "axis")]
+    #[test]
+    fn persisted_axis_layouts_stay_recognizable_without_the_writer_feature() {
+        let catalog = view();
+        assert_eq!(
+            attribute(
+                BUCKET,
+                "data/tenants/acme/queue/queue/77/state.json",
+                &catalog
+            ),
+            named("acme")
+        );
+        assert_eq!(
+            attribute(BUCKET, "data/queue/queue/99/state.json", &catalog),
+            claimed("owner-c", "99")
+        );
+        assert_eq!(
+            attribute(BUCKET, "idx/77/ivf.bin", &catalog),
+            claimed("owner-acme", "77")
+        );
+        assert_eq!(
+            attribute(BUCKET, "data/123/ivf.bin", &catalog),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+        for topic in ["metadata", "auditlog", "document_wal", "graph-cold-seg"] {
+            let relative = proximadb_queue::layout::segment_key(topic, 0, 1);
+            assert_eq!(
+                attribute(BUCKET, &format!("queue/{relative}"), &catalog),
+                unattributed(UnattributedReason::QueueObject)
+            );
+        }
+    }
+
     #[test]
     fn external_index_names_can_collide_with_regular_ids() {
-        let store = ConfiguredBase::from_url("s3://b/index", BaseRole::Other).unwrap();
+        let store = ConfiguredBase::from_url("s3://b/index", BaseRole::IndexPersistence).unwrap();
         let collection = row("77", "ordinary", Some("acme"), "s3://b/data", None);
         let no_registry = CatalogView::build(&[store], &[collection], CatalogRead::Succeeded);
         let expected = Attribution::Unresolved {
