@@ -763,6 +763,7 @@ jobs:
               - 'tests/common/integration_test_helpers.rs'
               - 'src/index/**'
               - 'src/storage/engines/**'
+              - 'crates/storage/proximadb-sst-engine/**'
               - 'crates/binding/proximadb-embedded/Cargo.toml'
               - 'crates/binding/proximadb-embedded/src/**'
               - 'crates/binding/proximadb-embedded/tests/engine_ttl_conformance_test.rs'
