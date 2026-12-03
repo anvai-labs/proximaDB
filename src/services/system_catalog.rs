@@ -2903,6 +2903,33 @@ mod tests {
         Ok(())
     }
 
+    /// The typed collection pre-mint names a typed storage root before any
+    /// row records it; its collection id is reserved durably the same way.
+    #[tokio::test]
+    async fn a_pre_minted_typed_collection_id_is_not_reissued_after_a_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("catalog.wal");
+        let reserved = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            CatalogAuthority::mint_collection_typed_identity(&cat, "acct", "acct.default")
+                .await?
+                .map(|(_, _, collection)| collection)
+                .ok_or_else(|| anyhow!("no typed identity minted"))?
+        };
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let next =
+            CatalogAuthority::mint_collection_typed_identity(&reopened, "acct", "acct.default")
+                .await?
+                .map(|(_, _, collection)| collection)
+                .ok_or_else(|| anyhow!("no typed identity minted after the restart"))?;
+        assert!(
+            next > reserved,
+            "{next} re-issues the typed collection id {reserved} pre-minted before the restart"
+        );
+        Ok(())
+    }
+
     /// The reservation survives a checkpoint that compacts the WAL past it:
     /// the snapshot carries the high-water.
     #[tokio::test]
