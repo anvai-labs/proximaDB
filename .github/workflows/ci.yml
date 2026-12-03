@@ -2597,6 +2597,16 @@ jobs:
         # warning.
         run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
 
+      - name: Verify PerBatch fsync survives SIGKILL (real server)
+        env:
+          RUST_MIN_STACK: "8388608"
+        # ADR-069 D5 / TD-WAL-1 S5: N PerBatch-fsynced batches, SIGKILL the
+        # server mid-stream, restart on the same volume, every fsynced record
+        # is readable (RPO 0). The SIGKILL test is #[ignore]d (it spawns the
+        # server subprocess), so --include-ignored; it ran in no lane before
+        # 2026-12-02. Green 3/3 locally (~13 s of test time).
+        run: cargo test -p proximadb-server --test wal_fsync_crash_recovery -- --include-ignored --test-threads=1
+
       - name: Server binary unit tests
         env:
           RUST_MIN_STACK: "8388608"

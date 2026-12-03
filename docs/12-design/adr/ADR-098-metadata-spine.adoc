@@ -379,7 +379,7 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | G6
 | Manifests are planning data
 | File pruning from manifest stats; manifest cache; plan-time stats from manifests
-| Pruning and the manifest cache are **met** (`spine4_manifest_levers_footer_gets_pgwire`). Plan-time stats are **not met**: with lazy footers, `ObjectStoreParquetTable::statistics()` returns `None` until every footer is resolved (`src/datafusion/engine_adapters/object_store_parquet_reader.rs`).
+| Pruning and the manifest cache are **met** (`spine4_manifest_levers_footer_gets_pgwire`). Its test, `manifest_levers_cut_footer_gets_over_pgwire` (`tests/tpc_perf_ledger_e2e.rs`), ran in no CI lane until 2026-12-02 (the only CI call of that file ran `--ignored` tests only); it now runs in the gating burn-down lane, beside the unit test `lazy_footers_skip_files_the_manifest_prunes` (`src/datafusion/engine_adapters/object_store_parquet_reader.rs`, unit lane). Plan-time stats are **not met**: with lazy footers, `ObjectStoreParquetTable::statistics()` returns `None` until every footer is resolved (`src/datafusion/engine_adapters/object_store_parquet_reader.rs`).
 | link:../../10-quality/td/TD-PLANSTATS-1-plan-time-table-statistics-from-manifests.adoc[TD-PLANSTATS-1] (new) owns whole-table plan-time statistics, for Parquet/Iceberg from manifest `ColumnFileStats` and for PAX from directory entries. TD-SPINE-4 F1 (route shape from manifest counts) is related. ADR-050 D2, ADR-042 and ADR-037 wording corrected 2026-11-25.
 
 | G7
@@ -403,7 +403,7 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | G10
 | One durability contract (D3)
 | Per-mode ratchet; crash-recovery and object-store restart suites green; TD-WAL-1 soak
-| The per-mode ratchet is **met** (`spine5_local_scheme_infers_local_volume_with_default_root`, `spine5_object_scheme_infers_serverless_without_local_root`, `spine5_declared_mode_wins_over_inference` in `src/storage/persistence/write_ahead_log/config.rs`; upgrade ratchet `spine5_legacy_root_wal_replays_after_the_default_root_move`). The Azurite object-store restart suite and `cold_backup_restore` passed in CI run 45465402994 (#2573 head `9c1b51e4c`). `wal_fsync_crash_recovery` runs in no CI lane. Open PR #2575 fixes two macOS cold-backup restore-path failures. The TD-WAL-1 soak has not run.
+| The per-mode ratchet is **met** (`spine5_local_scheme_infers_local_volume_with_default_root`, `spine5_object_scheme_infers_serverless_without_local_root`, `spine5_declared_mode_wins_over_inference` in `src/storage/persistence/write_ahead_log/config.rs`; upgrade ratchet `spine5_legacy_root_wal_replays_after_the_default_root_move`). The Azurite object-store restart suite and `cold_backup_restore` passed in CI run 45465402994 (#2573 head `9c1b51e4c`). `wal_fsync_crash_recovery` ran in no CI lane until 2026-12-02; it now runs in the gating `rust-build` job with `--include-ignored` (green 3/3 locally, ~13 s). #2575 (merged 2026-11-26, `2f53f0e3a`) fixed the two macOS cold-backup restore-path failures. The TD-WAL-1 soak has not run.
 | link:../../10-quality/td/TD-SPINE-5-declared-durability-mode.adoc[TD-SPINE-5] (Partial). Soak: TD-WAL-1.
 
 | G11
