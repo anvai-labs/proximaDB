@@ -508,6 +508,7 @@ async fn documents_tenant_stamp_hybrid_tenant_filter_and_ack_contract() {
     let prefix = "/api/v2/hybrid";
     let probe = http
         .post(format!("{base}{prefix}/index"))
+        .header("X-Tenant-ID", "demo1")
         .json(&json!({
             "collection": collection,
             "documents": [

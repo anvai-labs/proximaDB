@@ -67,14 +67,22 @@ fn run_fixture_process(test: &str) -> bool {
     if std::env::var(FIXTURE).as_deref() == Ok(test) {
         return false;
     }
-    let status = Command::new(std::env::current_exe().expect("test executable"))
+    let output = Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", test, "--nocapture"])
         .env(FIXTURE, test)
         .env("PROXIMADB_DOC_CANONICAL_VECTOR", "on")
         .env("PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS", "1")
-        .status()
+        .output()
         .expect("start isolated document fixture");
-    assert!(status.success(), "{test} fixture exited with {status}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+        "{test} fixture exited with {}
+{stdout}
+{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
     true
 }
 

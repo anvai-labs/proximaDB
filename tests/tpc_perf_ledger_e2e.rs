@@ -49,8 +49,9 @@
 //! (`tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`) — the repo's
 //! integration tests are self-contained by convention; keep them in sync.
 
+use std::process::Command;
 #[cfg(not(feature = "duckdb"))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
