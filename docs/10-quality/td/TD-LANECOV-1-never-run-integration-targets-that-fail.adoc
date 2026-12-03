@@ -75,7 +75,7 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
   `test_record_store_route` is one empty placeholder. Wiring them would let the
   ratchet certify coverage that checks nothing, so they stay on the baseline.
   Owner decision: implement, or delete with sign-off.
-* `abac_vector_pushdown_integration_test` compiles out without `abac-policy` and still needs feature-enabled CI coverage. The authorization lane runs `abac_rest_record_search_integration_test` with that feature.
+* `abac_vector_pushdown_integration_test` compiles out without `abac-policy`. Wired 2026-12-02 into the authorization lane's `--features abac-policy` run (7 tests, 2/2 green locally); that lane runs when `authz_changes` matches.
 * `cdc_rest_changefeed_e2e`: requires `cdc-kafka`.
 * 43 targets that need external services, are cfg-gated or `#[ignore]`d.
 
