@@ -2728,10 +2728,18 @@ fn run_ledger_fixture(test: &str, mode: &str, vars: &[(&str, Option<&str>)]) {
             }
         }
     }
-    let status = command.status().expect("start isolated ledger fixture");
+    let output = command.output().expect("start isolated ledger fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
     assert!(
-        status.success(),
-        "{test} fixture {mode} exited with {status}"
+        output.status.success()
+            && stdout.lines().any(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            }),
+        "{test} fixture {mode} did not execute successfully: {}",
+        output.status,
     );
 }
 

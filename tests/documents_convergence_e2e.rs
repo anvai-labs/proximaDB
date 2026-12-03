@@ -76,7 +76,10 @@ fn run_fixture_process(test: &str) -> bool {
         .expect("start isolated document fixture");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+        output.status.success()
+            && stdout.lines().any(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            }),
         "{test} fixture exited with {}
 {stdout}
 {}",
