@@ -1146,8 +1146,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       not the owner. `{collection}` is `Collection.id`, the decimal `object_id`
       (`manager.rs:4061`), so the catalog's object-id index is the lookup; the object's owner is
       the tenant the claiming row records. Read through `StoragePath::split_collection_root`,
-      then claimed by id. Unclaimed with the catalog read succeeded: a drop leftover. Unclaimed
-      with it failed: unresolved.
+      then resolved by a unique ID and verified storage assignment. A failed
+      catalog read or an unclaimed root leaves ownership unresolved.
   *** _Collection roots, typed._
       `[tenants/{tenant}/]accounts/{account}/{namespace}/{collection}/…`, zero-padded base62,
       under the same entry (`DrCollectionPath::typed_root_prefix`,
@@ -1274,15 +1274,12 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`persist_state`, `event_log.rs:341`; the staged write it tries first needs an
       operation it never registers, `write_to_staging`,
       `src/storage/transaction_coordinator.rs:529`, so the file is written directly).
-      The key names the tenant when the collection's base does
-      (`tenants/{tenant}/queue/queue/...`); a base that names no tenant is resolved by
-      collection id like a legacy root. Read through `parse_event_log_key`
-      (`crates/storage/proximadb-storage-common/src/storage_path.rs:381`). A base the catalog records with a trailing slash gives
-      `base//queue`, so the key carries one empty segment (`tenants/{tenant}//queue/queue/{id}/state.json`).
-      It is the builder's own, and the one empty-segment key the engine reads: the tenant from
-      the key, the bare form by collection id. (The fifth review found the key billed to
-      nobody; the engine had sent every empty-segment key to rule four.) Only with the
-      `axis` feature.
+      Read through `parse_event_log_key`
+      (`crates/storage/proximadb-storage-common/src/storage_path.rs:381`).
+      A trailing slash in the catalog base is preserved by raw GCS and may leave an
+      empty segment around the queue prefix. Attribution uses the unique catalog
+      row for the collection ID and verifies its physical assignment. The reader
+      recognizes persisted event logs even when the AXIS writer feature is disabled.
   *** _Audit log._ Under `{metadata_url}/auditlog/` (`join_storage_url`,
       `src/network/shared_services.rs:2556`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
       `{entity}/event_NNNNNNNNNN.bin` when the entity-keyed gate is on (`get_event_path_by_seq`,

@@ -786,12 +786,30 @@ impl CatalogView {
         {
             return true;
         }
+        let tenant_system = DrTenantSystemPath::parse_tenant_root(rel).is_some_and(|root| {
+            matches!(
+                root.rest.split('/').next(),
+                Some("_metering" | "_trace" | "_cache")
+            )
+        });
         rel.match_indices('/').any(|(end, _)| {
             let (parent, remaining) = (&rel[..end], &rel[end + 1..]);
-            if collection_root(BaseRole::CollectionStore, remaining, self).is_none()
-                && parse_event_log_key(remaining).is_none()
-            {
+            let root = collection_root(BaseRole::CollectionStore, remaining, self);
+            let event_log = parse_event_log_key(remaining).is_some();
+            if root.is_none() && !event_log {
                 return false;
+            }
+            if !tenant_system
+                && (event_log
+                    || matches!(root, Some(CollectionRootRef::Typed { .. }))
+                    || StoragePath::split_collection_root(remaining).is_some_and(|root| {
+                        matches!(
+                            root.rest.split('/').next(),
+                            Some("" | "data" | "wal" | "indexes" | "_branches")
+                        )
+                    }))
+            {
+                return true;
             }
             let prefix = if base.key_prefix.is_empty() {
                 parent.to_string()
@@ -4564,13 +4582,27 @@ mod tests {
             "s3://b/data/acme",
             None,
         );
-        let catalog = test_view(&[ancestor], &[nested], CatalogRead::Succeeded);
-        assert_eq!(
-            attribute(BUCKET, "data/acme/42/data/x.pax", &catalog),
-            Attribution::Unresolved {
-                reason: UnresolvedReason::AmbiguousCollectionLocation
-            }
-        );
+        for catalog in [
+            test_view(
+                std::slice::from_ref(&ancestor),
+                &[nested],
+                CatalogRead::Succeeded,
+            ),
+            test_view(
+                &[ancestor],
+                &[],
+                CatalogRead::Failed {
+                    error: "incomplete".into(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                attribute(BUCKET, "data/acme/42/data/x.pax", &catalog),
+                Attribution::Unresolved {
+                    reason: UnresolvedReason::AmbiguousCollectionLocation
+                }
+            );
+        }
     }
 
     #[test]
