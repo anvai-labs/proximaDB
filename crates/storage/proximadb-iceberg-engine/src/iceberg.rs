@@ -486,7 +486,8 @@ pub fn write_manifest(
 ) -> Result<Vec<u8>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest writer", e))?;
     let user_metadata: Vec<(String, String)> = header
         .map(|h| {
             vec![
@@ -541,8 +542,10 @@ pub fn write_manifest(
 pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest value", e))?;
@@ -582,7 +585,8 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
 pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest-list writer", e))?;
     for m in manifests {
         let mf = AvroManifestFile {
             manifest_path: m.manifest_path.clone(),
@@ -614,8 +618,10 @@ pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, St
 pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFileMeta>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest-list reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest-list reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest-list value", e))?;
