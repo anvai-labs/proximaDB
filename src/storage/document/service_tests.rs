@@ -1970,6 +1970,17 @@ async fn a_failed_local_document_write_is_not_persisted_later() {
     std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o644))
         .expect("make the segment writable again");
     assert!(failed.is_err(), "the failed append is reported");
+    // A failed append can leave part of its frame behind (here: a size header
+    // promising 16 bytes, then 3). Nothing may be appended after it.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .expect("open the segment");
+        file.write_all(&[16, 0, 0, 0, 1, 2, 3])
+            .expect("leave a torn frame");
+    }
     first
         .insert_document(
             "docs",
