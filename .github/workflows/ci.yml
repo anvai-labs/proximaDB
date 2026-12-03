@@ -3693,6 +3693,16 @@ jobs:
               --test v2_evaluation_chain_integration_test \
               --test v2_metadata_filter_enforcement_test
 
+      - name: Run proximadb-catalog crate tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # The catalog crate's own unit and integration tests
+        # (crates/control/proximadb-catalog: 520 tests, ~7 s of test time)
+        # ran in no lane before 2026-12-02: the unit lane runs the root crate
+        # only, and the advisory affected-leaf lane is not gating. Green
+        # locally 2/2 before being added.
+        run: cargo nextest run -p proximadb-catalog --retries 0
+
       - name: Job timing (report)
         if: always()
         run: |
