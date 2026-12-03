@@ -424,12 +424,10 @@ impl NativeCatalog {
                 let id = self.object_id_allocator.allocate();
                 self.identity_hw_object.fetch_max(id, Ordering::Relaxed);
                 // TD-PATH-2 reserved-id guard: the high-water is raised in-memory above
-                // the minted id; the sidecar persists at the next durability
-                // point. A crash between mint and that write CAN re-issue the
-                // id — the create path builds directories BEFORE the catalog
-                // commit — so this window is REAL and UNBOUND. Full
-                // reservation persistence (sidecar write at mint time) is the
-                // open design item.
+                // the minted id. Every caller persists the sidecar before the
+                // id is used: `allocate_object_id` (whose id names storage
+                // before any table file records it) before it returns, and
+                // the create paths before they write the metadata carrying it.
                 id
             }
         }
@@ -1859,7 +1857,14 @@ impl crate::CatalogAuthority for NativeCatalog {
     async fn allocate_object_id(&self) -> Result<u64> {
         // Collection lifecycle and ordinary catalog DDL must draw from one
         // authority. The later create_table adopts this id via mint_object_id.
-        Ok(self.mint_object_id(None))
+        let id = self.mint_object_id(None);
+        // Durable before the id is used: the collection create path builds
+        // storage under it before any table file records it, so a restart in
+        // that window must not re-issue it. Fail closed: an id whose
+        // reservation is not durable is never handed out. Cost: one sidecar
+        // write (tmp write + fsync + rename) per allocation.
+        self.persist_identity_high_water().await?;
+        Ok(id)
     }
 
     async fn mint_collection_typed_identity(
@@ -3189,6 +3194,27 @@ mod tests {
             c.object_id.expect("obj c") > dropped_object,
             "object_id re-issues (or precedes) the dropped table's {}",
             dropped_object
+        );
+    }
+
+    /// An object id handed out by `allocate_object_id` is reserved durably
+    /// before it is returned: a collection's storage is built under it before
+    /// any row records it, so a restart in that window (simulated here by
+    /// never creating the row) must not re-issue it.
+    #[tokio::test]
+    async fn an_allocated_object_id_is_not_reissued_after_a_restart() {
+        let (cat, dir) = catalog_in_tempdir().await;
+        let reserved = crate::CatalogAuthority::allocate_object_id(&cat)
+            .await
+            .expect("allocate");
+        drop(cat);
+        let reopened = reopen_same_dir(&dir).await;
+        let next = crate::CatalogAuthority::allocate_object_id(&reopened)
+            .await
+            .expect("allocate after restart");
+        assert!(
+            next > reserved,
+            "{next} re-issues (or precedes) the id {reserved} allocated before the restart"
         );
     }
 

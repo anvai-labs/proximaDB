@@ -2013,7 +2013,20 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         // Reserve from the exact sequence create_table uses. The later create
         // adopts this caller-supplied id, so collection lifecycle cannot race a
         // relational DDL path through an independent process-global allocator.
-        self.mint_object_id(None)
+        let object_id = self.mint_object_id(None)?;
+        // Durable before the id is used. The floor recovered at boot comes
+        // from what the WAL records, and the caller builds storage under this
+        // id before its row commits; a relational table's backing collection
+        // never records it as an object id at all (only as the table row's
+        // `collection.id` property). Without this append a restart re-issued
+        // the id to the next collection. Cost: one WAL append + fsync (and on
+        // an object-store catalog the snapshot publish every commit makes).
+        self.commit(CatalogDelta::ReserveIds {
+            object_id,
+            collection_id: 0,
+        })
+        .await?;
+        Ok(object_id)
     }
     async fn mint_collection_typed_identity(
         &self,
@@ -2024,8 +2037,20 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         if account.is_empty() {
             return Ok(None);
         }
-        self.resolve_typed_triple(account, namespace_key, None, None)
-            .await
+        let minted = self
+            .resolve_typed_triple(account, namespace_key, None, None)
+            .await?;
+        // The pre-mint names the typed storage root before the row commits:
+        // reserve the collection id durably first, as `allocate_object_id`
+        // does for the object id.
+        if let Some((_, _, collection_id)) = minted {
+            self.commit(CatalogDelta::ReserveIds {
+                object_id: 0,
+                collection_id,
+            })
+            .await?;
+        }
+        Ok(minted)
     }
     /// Mint-or-return the durable tenant/account stable id through the same
     /// canonical WAL as every other SystemCatalog mutation. This is the normal
@@ -2843,6 +2868,58 @@ mod tests {
         assert!(
             idc > dropped_id,
             "{idc} re-issues (or precedes) the dropped table's id {dropped_id}"
+        );
+        Ok(())
+    }
+
+    /// An object id handed out by `allocate_object_id` is reserved durably
+    /// before it is returned. The collection create path builds storage
+    /// directories under the id before any catalog row records it, and a
+    /// relational table's backing collection records it only as a property;
+    /// a restart in either window (a crash before the row commits is
+    /// simulated here by never committing one) must not re-issue it.
+    #[tokio::test]
+    async fn an_allocated_object_id_is_not_reissued_after_a_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("catalog.wal");
+        let reserved = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            CatalogAuthority::allocate_object_id(&cat).await?
+        };
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let next = CatalogAuthority::allocate_object_id(&reopened).await?;
+        assert!(
+            next > reserved,
+            "{next} re-issues (or precedes) the id {reserved} allocated before the restart"
+        );
+        // A table created after the restart mints above it too.
+        let ns = nslevels(&["t"]);
+        reopened
+            .create_namespace(&ns, std::collections::HashMap::new())
+            .await?;
+        let table = create_named(&reopened, &ns, "a").await?;
+        assert!(table.object_id.is_some_and(|id| id > next));
+        Ok(())
+    }
+
+    /// The reservation survives a checkpoint that compacts the WAL past it:
+    /// the snapshot carries the high-water.
+    #[tokio::test]
+    async fn an_allocated_object_id_survives_a_checkpoint_and_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let reserved = {
+            let cat = catalog(dir.path()).await;
+            let id = CatalogAuthority::allocate_object_id(&cat).await?;
+            cat.checkpoint().await?;
+            id
+        };
+        let reopened = catalog(dir.path()).await;
+        let next = CatalogAuthority::allocate_object_id(&reopened).await?;
+        assert!(
+            next > reserved,
+            "{next} re-issues the id {reserved} allocated before the checkpoint and restart"
         );
         Ok(())
     }
