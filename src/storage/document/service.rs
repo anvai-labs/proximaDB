@@ -575,12 +575,23 @@ impl DocumentService {
         Ok(())
     }
 
-    /// Write operation to WAL (if enabled)
+    /// Write operation to WAL (if enabled), durable before it returns.
+    ///
+    /// `UnifiedWALWriter::append` only buffers the frame in memory; the buffer
+    /// reaches the log when it is flushed or a segment rolls. Every caller
+    /// acknowledges its write once this returns, so the frame is flushed here:
+    /// on `file://` an append plus fsync of the segment, on an object store a
+    /// PUT of the segment image. Without it a restart lost every acknowledged
+    /// collection and document still in the buffer.
     async fn write_to_wal(&self, operation: DocumentOperation) -> Result<()> {
         let mut wal_guard = self.wal_writer.lock().await;
         if let Some(ref mut writer) = *wal_guard {
             let wal_op = UnifiedWALOperation::DocumentOp(operation);
             writer.append(wal_op).await?;
+            writer
+                .flush()
+                .await
+                .context("Failed to make the document WAL entry durable")?;
         }
         Ok(())
     }

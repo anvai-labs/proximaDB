@@ -1687,3 +1687,80 @@ async fn scoped_document_collections_isolate_by_tenant_with_auto_provision() {
         "same clean collection + doc id isolate by tenant"
     );
 }
+
+/// An acknowledged document write survives a restart with no explicit flush.
+///
+/// The server builds this service with `new_with_wal` (the legacy
+/// `document_wal`), and a collection created through the document surface
+/// stays on that path. Its writer buffered every append in memory until a
+/// segment rolled, and nothing flushed it at shutdown, so a restart found a
+/// zero-byte log and lost the collection and its documents. The restart here
+/// drops the service without calling `flush_wal`, as a crash would.
+#[tokio::test]
+#[allow(deprecated)] // the server's own constructor, until TD-DOC-RETIRE-1 P2
+async fn an_acknowledged_document_write_survives_a_restart_without_a_flush() {
+    let temp_dir = tempfile::tempdir().expect("temp wal dir");
+    let wal_base_path = temp_dir.path().to_str().expect("utf-8 temp path");
+    let engine = || -> Arc<dyn UnifiedStorageFormat> { Arc::new(MockStorageEngine) };
+
+    let first = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("document service");
+    first
+        .create_collection(
+            "smoke_docs",
+            DocumentCollectionConfig {
+                name: "smoke_docs".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create collection");
+    for (id, title) in [("d1", "first"), ("d2", "second")] {
+        first
+            .insert_document(
+                "smoke_docs",
+                Some(id),
+                make_document(vec![("title", sql_string(title))]),
+            )
+            .await
+            .expect("insert");
+    }
+    assert!(
+        first
+            .delete_document("smoke_docs", "d2")
+            .await
+            .expect("delete"),
+        "d2 is deleted before the restart"
+    );
+    drop(first);
+
+    let restarted = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("restart from wal");
+    assert!(
+        restarted
+            .get_collection("smoke_docs")
+            .await
+            .expect("get collection")
+            .is_some(),
+        "the collection created before the restart is lost"
+    );
+    let d1 = restarted
+        .get_document("smoke_docs", "d1", None)
+        .await
+        .expect("get d1");
+    assert_eq!(
+        d1.map(|record| record.id),
+        Some("d1".to_string()),
+        "the document inserted before the restart is lost"
+    );
+    assert!(
+        restarted
+            .get_document("smoke_docs", "d2", None)
+            .await
+            .expect("get d2")
+            .is_none(),
+        "the document deleted before the restart came back"
+    );
+}
