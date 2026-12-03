@@ -463,6 +463,12 @@ pub struct UnifiedWALWriter {
 
     /// Segment counter
     segment_counter: u32,
+
+    /// Whether the buffer holds frames no flush has made durable. An
+    /// object-store flush uploads the whole segment image, so a flush with
+    /// nothing new (e.g. the one a roll makes after a durable append) is
+    /// skipped rather than re-uploading an unchanged image.
+    segment_dirty: bool,
 }
 
 impl UnifiedWALWriter {
@@ -474,7 +480,15 @@ impl UnifiedWALWriter {
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create filesystem: {}", e))?,
         );
+        Self::new_with_filesystem(base_path, filesystem).await
+    }
 
+    /// A writer over an existing filesystem factory (one whose backends a
+    /// caller chose, e.g. a test object store).
+    pub async fn new_with_filesystem(
+        base_path: String,
+        filesystem: Arc<FilesystemFactory>,
+    ) -> anyhow::Result<Self> {
         // Ensure base directory exists. If caller passed a URL, don't prefix again.
         let base_url = if base_path.contains("://") {
             base_path.clone()
@@ -521,7 +535,8 @@ impl UnifiedWALWriter {
         // Recover the allocator from frame contents; otherwise every reopen
         // restarts at zero and duplicates sequence numbers within one WAL.
         if max_segment_index.is_some() {
-            let reader = UnifiedWALReader::new(base_url.clone()).await?;
+            let reader =
+                UnifiedWALReader::new_with_filesystem(base_url.clone(), filesystem.clone());
             if let Some(last_seq) = reader
                 .read_all()
                 .await?
@@ -559,11 +574,73 @@ impl UnifiedWALWriter {
             current_segment_data: Vec::new(),
             max_segment_size: graph_wal_segment_size_bytes(),
             segment_counter,
+            segment_dirty: false,
         })
+    }
+
+    /// Cap each segment at `bytes` instead of the graph WAL default. On an
+    /// object store every flush uploads the whole current segment, so the cap
+    /// bounds the bytes uploaded per flush.
+    pub fn with_max_segment_size(mut self, bytes: usize) -> Self {
+        self.max_segment_size = bytes.max(1);
+        self
+    }
+
+    /// The segment size cap in bytes.
+    pub fn max_segment_size(&self) -> usize {
+        self.max_segment_size
+    }
+
+    /// Append an operation and make it durable before returning; on failure
+    /// nothing of it survives.
+    ///
+    /// Frames buffered by earlier [`Self::append`] calls are flushed first,
+    /// so a failure concerns this frame alone. If the flush fails the frame is
+    /// removed from the buffer — otherwise the next successful flush would
+    /// persist a write its caller was told had failed. On a local segment a
+    /// failed append may have left a partial frame at the segment's end, so
+    /// the writer also moves to a new segment: the reader stops at a torn
+    /// tail and resumes with the next segment, and no later frame is ever
+    /// appended after the torn bytes. (A frame whose bytes all reached disk
+    /// but whose fsync then failed has an unknown outcome, as in any WAL.) An
+    /// object-store segment is replaced whole by each flush, so the previous
+    /// image stays the durable one.
+    pub async fn append_durable(&mut self, operation: UnifiedWALOperation) -> anyhow::Result<u64> {
+        self.flush_current_segment().await?;
+        let (seq, mark, _) = self.push_frame(operation).await?;
+        if let Err(error) = self.flush_current_segment().await {
+            // Everything before `mark` was durable (flushed above), so the
+            // buffer goes back to exactly that.
+            self.current_segment_data.truncate(mark);
+            self.segment_dirty = false;
+            if self.base_path.starts_with("file://") {
+                self.segment_counter += 1;
+                self.current_segment_path = None;
+                self.current_segment_data.clear();
+            }
+            return Err(error);
+        }
+        Ok(seq)
     }
 
     /// Append an operation to the WAL
     pub async fn append(&mut self, operation: UnifiedWALOperation) -> anyhow::Result<u64> {
+        let (seq, _, requires_fsync) = self.push_frame(operation).await?;
+        // If requires immediate fsync, flush to disk
+        if requires_fsync {
+            self.flush_current_segment().await?;
+        }
+        Ok(seq)
+    }
+
+    /// Serialize `operation` into the current segment's buffer (rolling the
+    /// segment first when it would exceed the cap). Returns the frame's
+    /// sequence number, the buffer length before the frame, and whether the
+    /// frame asks for an immediate fsync.
+    async fn push_frame(
+        &mut self,
+        operation: UnifiedWALOperation,
+    ) -> anyhow::Result<(u64, usize, bool)> {
         use std::sync::atomic::Ordering;
 
         // fetch_add returns the old value before incrementing
@@ -593,18 +670,16 @@ impl UnifiedWALWriter {
         }
 
         // Append to buffer
+        let mark = self.current_segment_data.len();
         // Write size header (4 bytes)
         self.current_segment_data
             .extend_from_slice(&(size as u32).to_le_bytes());
         // Write serialized entry
         self.current_segment_data.extend_from_slice(&serialized);
+        self.segment_dirty = true;
 
-        // If requires immediate fsync, flush to disk
-        if entry.metadata.as_ref().is_some_and(|m| m.requires_fsync) {
-            self.flush_current_segment().await?;
-        }
-
-        Ok(seq)
+        let requires_fsync = entry.metadata.as_ref().is_some_and(|m| m.requires_fsync);
+        Ok((seq, mark, requires_fsync))
     }
 
     /// Flush any buffered WAL entries to disk
@@ -629,6 +704,9 @@ impl UnifiedWALWriter {
 
     /// Flush current segment to disk
     async fn flush_current_segment(&mut self) -> anyhow::Result<()> {
+        if !self.segment_dirty {
+            return Ok(());
+        }
         if let Some(ref path) = self.current_segment_path
             && !self.current_segment_data.is_empty()
         {
@@ -642,8 +720,10 @@ impl UnifiedWALWriter {
                 // read-modify-write here: cached reads can lag behind recent
                 // writes, and rewriting the segment risks dropping entries
                 // that were already durable.
+                // `append` fsyncs the file it wrote (`sync_all` on the same
+                // descriptor, when the backend's sync is enabled); a second
+                // `sync_file` reopened the file only to fsync it again.
                 fs.append(&url, &self.current_segment_data).await?;
-                fs.sync_file(&url).await?;
 
                 // Clear buffer after successful write
                 self.current_segment_data.clear();
@@ -666,6 +746,7 @@ impl UnifiedWALWriter {
                 // segment image until rotation.
             }
         }
+        self.segment_dirty = false;
         Ok(())
     }
 
@@ -909,7 +990,12 @@ impl UnifiedWALReader {
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create filesystem: {}", e))?,
         );
+        Ok(Self::new_with_filesystem(base_path, filesystem))
+    }
 
+    /// A reader over an existing filesystem factory (one whose backends a
+    /// caller chose, e.g. a test object store).
+    pub fn new_with_filesystem(base_path: String, filesystem: Arc<FilesystemFactory>) -> Self {
         // Normalize to a scheme-qualified url once, mirroring the writer:
         // object-store bases (s3://, adls://, …) pass through untouched
         // (TD-OBJSTORE-1, #960).
@@ -919,10 +1005,10 @@ impl UnifiedWALReader {
             format!("file://{}", base_path)
         };
 
-        Ok(Self {
+        Self {
             base_path: base_url,
             filesystem,
-        })
+        }
     }
 
     /// Read all WAL entries from a segment
