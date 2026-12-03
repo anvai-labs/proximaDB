@@ -168,24 +168,28 @@ pub struct EventLogKey<'a> {
 /// `tenants/{tenant}/queue/queue/{collection}[/{rest}]` or
 /// `queue/queue/{collection}[/{rest}]`. The queue URL is `{base}/queue` and
 /// the files sit under `queue/{collection}/` below it, so the double `queue`
-/// is the layout. `None` otherwise, and on an empty segment. The key names
-/// the tenant when the collection's base does (TD-METERDIR-1 step 12).
+/// is the layout. A base recorded with a trailing slash gives `base//queue`,
+/// and the key then carries that one empty segment right before the pair
+/// (`tenants/{tenant}//queue/queue/…`): it is read all the same, for the
+/// builder itself emits it, and it still names its tenant. `None` for any
+/// other empty segment. The key names the tenant when the collection's base
+/// does (TD-METERDIR-1 step 12).
 pub fn parse_event_log_key(key: &str) -> Option<EventLogKey<'_>> {
-    if let Some(below) = key.strip_prefix("tenants/") {
-        let (tenant, below) = below.split_once('/')?;
-        if tenant.is_empty() {
-            return None;
+    let (tenant_id, below) = match key.strip_prefix("tenants/") {
+        Some(below) => {
+            let (tenant, below) = below.split_once('/')?;
+            if tenant.is_empty() {
+                return None;
+            }
+            (Some(tenant), below)
         }
-        let (collection_id, rest) = parse_bare(below)?;
-        return Some(EventLogKey {
-            tenant_id: Some(tenant),
-            collection_id,
-            rest,
-        });
-    }
-    let (collection_id, rest) = parse_bare(key)?;
+        None => (None, key),
+    };
+    // The empty segment a base with a trailing slash leaves: exactly one.
+    let below = below.strip_prefix('/').unwrap_or(below);
+    let (collection_id, rest) = parse_bare(below)?;
     Some(EventLogKey {
-        tenant_id: None,
+        tenant_id,
         collection_id,
         rest,
     })
@@ -671,6 +675,40 @@ mod event_log_key_tests {
                     "{key}"
                 );
             }
+        }
+    }
+
+    /// A base recorded with a trailing slash leaves one empty segment before
+    /// the pair. The inverse reads through it, and only through one, so that
+    /// a key the builder wrote still names its tenant.
+    #[test]
+    fn event_log_key_inverse_reads_the_empty_segment_a_slashed_base_leaves() {
+        let queue = event_log_queue_url("s3://b/data/tenants/acme/");
+        assert_eq!(queue, "s3://b/data/tenants/acme//queue");
+        let state = event_log_state_path(&queue, "77");
+        assert_eq!(state, "s3://b/data/tenants/acme//queue/queue/77/state.json");
+        let parsed = parse_event_log_key(state.strip_prefix("s3://b/data/").unwrap()).unwrap();
+        assert_eq!(
+            (parsed.tenant_id, parsed.collection_id, parsed.rest),
+            (Some("acme"), "77", "state.json")
+        );
+        // A location recorded with a trailing slash, as a base above it sees
+        // the key.
+        let state = event_log_state_path(&event_log_queue_url("s3://b/data/"), "77");
+        assert_eq!(state, "s3://b/data//queue/queue/77/state.json");
+        let parsed = parse_event_log_key("/queue/queue/77/state.json").unwrap();
+        assert_eq!(
+            (parsed.tenant_id, parsed.collection_id, parsed.rest),
+            (None, "77", "state.json")
+        );
+        for none in [
+            "tenants/acme///queue/queue/77/state.json",
+            "//queue/queue/77/state.json",
+            "tenants/acme//queue/77/state.json",
+            "/x/queue/queue/77/state.json",
+            "tenants/acme//other/queue/queue/77/state.json",
+        ] {
+            assert_eq!(parse_event_log_key(none), None, "{none:?}");
         }
     }
 

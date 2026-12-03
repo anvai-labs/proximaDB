@@ -35,7 +35,7 @@
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
-//! | 2 | `tenants/{tenant}/queue/queue/{collection}/…` (the AXIS event log, with the `axis` feature) | Tenant, `NamedInKey`; `queue/queue/{collection}/…` (a base that names no tenant) → rule 3, by collection id | `eventlog::event_log::parse_event_log_key` |
+//! | 2 | `tenants/{tenant}/queue/queue/{collection}/…`, also `tenants/{tenant}//queue/queue/{collection}/…` (the AXIS event log, with the `axis` feature) | Tenant, `NamedInKey`; `queue/queue/{collection}/…` (a base that names no tenant) → rule 3, by collection id | `eventlog::event_log::parse_event_log_key` |
 //! | 2 | `graphs/{tenant}/{graph}/data/…`, `graphs/{tenant}/{graph}/snapshots/…` (the graph engine's own data, below the collection store) | Tenant, `NamedInKey`; `graphs/{graph}/…` (default tenant, bare id) → Unattributed, `DefaultTenantGraph` | `proximadb_orion_engine::persistence::parse_graph_storage_key` |
 //! | 2 | `graph-cold-seg/…` | Unattributed, `GraphSegmentStore` | `cold_segment_store::is_segment_store_key` |
 //! | 2 | `graph-cold/graph/{tenant}/{graph}/…` | Tenant, `NamedInKey` | `ColdGraphRecordStore::parse_key` |
@@ -99,7 +99,10 @@
 //!   (`get_queue_url`, `src/index/axis/eventlog/event_log_manager.rs:268`;
 //!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1785-1789`),
 //!   so its key names the tenant when the base does, and otherwise resolves
-//!   by collection id like any collection root.
+//!   by collection id like any collection root. A base recorded with a
+//!   trailing slash gives `tenants/{tenant}//queue/queue/…`: the one empty
+//!   segment a builder emits is read through, so the tenant is still read
+//!   from the key.
 //! * **A shared file names nobody.** A directory of segments that holds every
 //!   record of its kind cannot be split by key, so its objects are
 //!   Unattributed with their own reasons, on the operator's line: the document
@@ -197,7 +200,10 @@
 //!
 //! Matching is on segment boundaries everywhere (`tenants/abc/` never claims
 //! `tenants/abcd/x`; `data/abc/` never claims `data/abcd/x`), and a key with
-//! an empty segment matches nothing.
+//! an empty segment matches nothing but the AXIS event log: its queue URL
+//! keeps a trailing slash on a base recorded with one (`base//queue`), that
+//! one empty segment is the builder's own, and the key still names its
+//! tenant.
 //!
 //! # Bases
 //!
@@ -891,9 +897,23 @@ pub fn tenant_named_in_key(rel: &str) -> Option<String> {
 }
 
 fn attribute_in_base(role: BaseRole, rel: &str, view: &CatalogView) -> Attribution {
-    // The base itself, or a key with an empty segment: no layout reads it.
-    // That is rule four's question, not a finding.
-    if rel.is_empty() || has_empty_segment(rel) {
+    // The base itself: no layout reads it. That is rule four's question, not
+    // a finding.
+    if rel.is_empty() {
+        return rule_four(role, view);
+    }
+    // A key with an empty segment matches no layout, with one exception: the
+    // AXIS event log's. Its queue URL is `{base}/queue`, so a base recorded
+    // with a trailing slash gives `base//queue`, and its key carries an empty
+    // segment the builder itself emits — and still names its tenant. Such a
+    // key runs rules two and three; any other goes to rule four.
+    if has_empty_segment(rel) {
+        #[cfg(feature = "axis")]
+        if crate::index::axis::eventlog::event_log::parse_event_log_key(rel).is_some() {
+            return key_settled(role, rel)
+                .or_else(|| collection_root(role, rel, view).map(|root| view.claim(root)))
+                .unwrap_or_else(|| rule_four(role, view));
+        }
         return rule_four(role, view);
     }
     // 1. The server's own prefixes, most specific reason first.
@@ -1777,6 +1797,15 @@ mod tests {
                 claimed("owner-acme", "77"),
             ));
             cases.push((
+                "event log: a base recorded with a trailing slash still names the tenant",
+                under(
+                    STORE,
+                    &event_log_state_path(&event_log_queue_url("s3://b/data/tenants/acme/"), "77")
+                        ["s3://b/data/".len()..],
+                ),
+                named("acme"),
+            ));
+            cases.push((
                 "index persistence: keyed by the collection id",
                 ivf("77"),
                 claimed("owner-acme", "77"),
@@ -1798,7 +1827,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 45 } else { 41 },
+            if cfg!(feature = "axis") { 46 } else { 42 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {
@@ -3354,6 +3383,73 @@ mod tests {
             if rel != "77/ivf.bin" {
                 assert_eq!(attribute("file://", &key, &failed), unresolved, "{rel}");
             }
+        }
+    }
+
+    /// A base recorded with a trailing slash gives `base//queue`, so the
+    /// event log's key carries one empty segment. It is the builder's own,
+    /// and the key still names its tenant: the empty-segment guard must not
+    /// hide it. The keys come from the builders, as the queue writes them.
+    #[cfg(feature = "axis")]
+    #[test]
+    fn an_event_log_base_recorded_with_a_trailing_slash_still_names_its_tenant() {
+        use crate::index::axis::eventlog::event_log::{event_log_queue_url, event_log_state_path};
+        let view = view();
+        let named_key = |collection: &str| {
+            event_log_state_path(
+                &event_log_queue_url("s3://b/data/tenants/acme/"),
+                collection,
+            )["s3://b/data/".len()..]
+                .to_string()
+        };
+        assert_eq!(named_key("77"), "tenants/acme//queue/queue/77/state.json");
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &named_key("77")), &view),
+            named("acme")
+        );
+        // Whatever else the base is.
+        assert_eq!(
+            attribute(BUCKET, &under("s3://b/warehouse", &named_key("77")), &view),
+            named("acme")
+        );
+        // A tenant the ingress would refuse names nobody.
+        assert_eq!(
+            attribute(
+                BUCKET,
+                &under(STORE, "tenants/_op//queue/queue/77/state.json"),
+                &view
+            ),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+        // A location recorded with a trailing slash: the bare key is resolved
+        // by collection id at a collection store, as the unslashed one is.
+        let bare = event_log_state_path(&event_log_queue_url("s3://b/data/"), "77");
+        assert_eq!(bare, "s3://b/data//queue/queue/77/state.json");
+        let bare = key(&bare);
+        assert_eq!(bare, "data//queue/queue/77/state.json");
+        assert_eq!(attribute(BUCKET, &bare, &view), claimed("owner-acme", "77"));
+        assert_eq!(
+            attribute(BUCKET, &bare, &failed_view()),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "catalog: connection refused".to_string()
+                }
+            }
+        );
+        assert_eq!(
+            attribute(BUCKET, &under("s3://b/warehouse", &bare), &view),
+            unattributed(UnattributedReason::KeyNamesNoTenant)
+        );
+        // A second empty segment is nobody's key.
+        for none in [
+            "tenants/acme///queue/queue/77/state.json",
+            "//queue/queue/77/state.json",
+        ] {
+            assert_eq!(
+                attribute(BUCKET, &under(STORE, none), &view),
+                unattributed(UnattributedReason::KeyNamesNoTenant),
+                "{none}"
+            );
         }
     }
 
