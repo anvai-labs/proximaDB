@@ -348,57 +348,188 @@ async fn canonical_document_survives_restart_via_vector_wal() {
     );
 }
 
-/// Metering plumbing: a document written on the canonical route flows through the metered
-/// vector-write service (`handle_record_batch_for_tenant`) — the same path REST v2 records use —
-/// closing the billing gap where the legacy gRPC/DocumentService WAL path was unmetered.
+/// Metering: a document written on the canonical route is billed to its tenant.
 ///
-/// What is asserted: the gRPC write succeeds through the metered service AND the Prometheus
-/// consumption surface (`/metrics/prometheus`) is live and serving the consumption metric family
-/// after the write. What is NOT asserted here: a per-write counter delta — the per-query io_trace
-/// is task-local (not observable across the server task boundary) and consumption is metered at
-/// flush / object-store / egress boundaries, not per un-flushed insert. The precise per-write
-/// signal is emitted by the shared vector-write path (covered where that path is metered); this
-/// test guards that documents ride that metered path and the endpoint is wired.
-#[tokio::test]
-async fn canonical_document_write_rides_the_metered_path() {
+/// The canonical route persists the document through the shared record/vector write path
+/// (`handle_record_batch_for_tenant`), so its bytes reach the same per-tenant storage
+/// figure every other record does: the WAL flush funnel reports the published segment bytes to
+/// the at-rest ledger, and the storage metering tick folds them into the collection's catalog
+/// stats and the `proximadb_storage_bytes_seconds{tenant_id=...}` gauge. The legacy
+/// `document_wal` path feeds none of that, which is the billing gap this route closes.
+///
+/// Asserted, for a named tenant:
+/// * after the write and before any flush, the tenant's figure is 0 (a write lands in the
+///   memtable; storage is metered at flush), which is the negative control;
+/// * after a flush, the tenant's figure equals the `.pax` segment bytes the flush wrote, both
+///   in the catalog stats a client reads over REST and in the Prometheus gauge.
+///
+/// The metering tick reads its interval once at boot; nextest runs this test in its own
+/// process, so it owns the variable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canonical_document_write_is_metered_to_its_tenant() {
+    const TENANT: &str = "acme";
+    // SAFETY (edition 2024): set before the server boots; one test per process (nextest).
+    unsafe { std::env::set_var("PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS", "1") };
     let server = start_server().await.expect("server start");
     let collection = server.unique_name("metdocs");
-    let _gate = GateGuard::on(&collection);
     let (http, base) = server.rest_client().expect("http client");
 
     let create = http
         .post(format!("{base}/api/v2/collections"))
+        .header("X-Tenant-ID", TENANT)
         .json(&json!({"name": collection, "dimension": 8, "engine": "sst"}))
         .send()
         .await
         .expect("create collection");
     assert!(create.status().is_success(), "create: {}", create.status());
 
-    let mut client =
-        ProximaDocumentServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
-            .await
-            .expect("gRPC connect");
-    client
-        .create_document(CreateDocumentRequest {
-            collection_id: collection.clone(),
-            id: "billed-1".to_string(),
-            ..Default::default()
-        })
-        .await
-        .expect("gRPC CreateDocument on canonical route");
-
-    // The metered write completed (above). The consumption telemetry surface must be live and
-    // serving after it — the per-tenant consumption metric family is registered and exported.
-    let scrape = http
-        .get(format!("{base}/metrics/prometheus"))
+    // A document ingested over REST v2 rides `handle_record_batch_for_tenant`, the metered
+    // record-write path. (A gRPC `CreateDocument` carries no vector; a flush of a collection
+    // holding only such a document publishes no segment, so it has no at-rest bytes to meter:
+    // see TD-LANECOV-1.)
+    let ingest = http
+        .post(format!("{base}/api/v2/collections/{collection}/documents"))
+        .header("X-Tenant-ID", TENANT)
+        .header("X-Embed-Source", "sdk-vector")
+        .header("X-Ingest-Mode", "sync")
+        .json(&json!({
+            "records": [{
+                "id": "billed-1",
+                "vector": [0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                "metadata": {"title": "Billed"}
+            }]
+        }))
         .send()
         .await
-        .expect("scrape /metrics/prometheus")
-        .text()
-        .await
-        .expect("metrics body");
+        .expect("ingest document");
     assert!(
-        scrape.contains("proximadb_storage_bytes"),
-        "the consumption metric family should be live on /metrics/prometheus after a metered write"
+        ingest.status().is_success(),
+        "document ingest: {} {:?}",
+        ingest.status(),
+        ingest.text().await.ok()
     );
+
+    // Negative control: unflushed, the tenant holds no bytes at rest. Let at least two
+    // metering ticks pass so a figure, had the write produced one, would show.
+    sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(
+        storage_size_bytes(&http, &base, TENANT, &collection).await,
+        0,
+        "an unflushed write holds no bytes at rest"
+    );
+    assert!(
+        pax_segment_bytes(server.data_dir()) == 0,
+        "no segment exists before the flush"
+    );
+
+    server
+        .db()
+        .force_flush_collection(&collection)
+        .await
+        .expect("flush the document's collection");
+    let segment_bytes = pax_segment_bytes(server.data_dir());
+    assert!(
+        segment_bytes > 0,
+        "the flush published no .pax segment; files under the data dir: {:?}",
+        all_files(server.data_dir())
+    );
+
+    // The metering tick, not this test, folds the flush's delta into the figure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let stats = storage_size_bytes(&http, &base, TENANT, &collection).await;
+        let scrape = http
+            .get(format!("{base}/metrics/prometheus"))
+            .send()
+            .await
+            .expect("scrape /metrics/prometheus")
+            .text()
+            .await
+            .expect("metrics body");
+        let gauge = storage_gauge(&scrape, TENANT);
+        let seen = (stats, gauge);
+        if stats == segment_bytes as i64 && gauge == Some(segment_bytes as f64) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tenant's storage figure did not reach the flushed segment bytes \
+             ({segment_bytes}) within 15s: (catalog stats, gauge) = {seen:?}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `stats.storage_size_bytes` of `tenant`'s `collection`, as a client reads it over REST.
+async fn storage_size_bytes(
+    http: &reqwest::Client,
+    base: &str,
+    tenant: &str,
+    collection: &str,
+) -> i64 {
+    let response = http
+        .get(format!("{base}/api/v2/collections/{collection}"))
+        .header("X-Tenant-ID", tenant)
+        .send()
+        .await
+        .expect("get collection");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.expect("collection body");
+    assert!(status.is_success(), "get collection: {status} {body}");
+    body["stats"]["storage_size_bytes"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no stats.storage_size_bytes in {body}"))
+}
+
+/// The `proximadb_storage_bytes_seconds` gauge sample for `tenant` in a Prometheus scrape.
+fn storage_gauge(scrape: &str, tenant: &str) -> Option<f64> {
+    let label = format!("tenant_id=\"{tenant}\"");
+    scrape
+        .lines()
+        .filter(|line| line.starts_with("proximadb_storage_bytes_seconds{"))
+        .find(|line| line.contains(&label))
+        .and_then(|line| line.rsplit(' ').next())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Total bytes of every `.pax` segment under `root`.
+fn pax_segment_bytes(root: &Path) -> u64 {
+    fn visit(path: &Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, total);
+            } else if path.extension().is_some_and(|ext| ext == "pax") {
+                *total += std::fs::metadata(&path).map_or(0, |m| m.len());
+            }
+        }
+    }
+    let mut total = 0;
+    visit(root, &mut total);
+    total
+}
+
+/// Every file under `root`, for failure messages.
+fn all_files(root: &Path) -> Vec<String> {
+    fn visit(path: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else {
+                let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+                out.push(format!("{} ({len} B)", path.display()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, &mut out);
+    out.sort();
+    out
 }
