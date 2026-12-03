@@ -387,12 +387,16 @@ impl DataSizePass<'_> {
         if self.writes.is_empty() {
             return;
         }
-        let writes: Vec<proximadb_catalog::TablePropertyWrite> = self
+        let writes: Vec<_> = self
             .writes
             .iter()
-            .map(|write| write.write.clone())
+            .map(|write| (write.collection_object_id, write.write.clone()))
             .collect();
-        match self.catalog.set_table_properties(&writes).await {
+        match self
+            .catalog
+            .set_table_properties_for_collections(&writes)
+            .await
+        {
             Ok(()) => self.committed = true,
             Err(error) => {
                 let error = format!("the catalog commit failed: {error}");
@@ -2779,7 +2783,11 @@ impl CollectionService {
             return Ok(None);
         }
         let schema = catalog.get_table(identifier).await?;
-        if schema.properties.get("collection.id") != Some(&collection_object_id.to_string()) {
+        if schema
+            .properties
+            .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+            != Some(&collection_object_id.to_string())
+        {
             return Ok(None);
         }
         Ok(Some(DataSizeRow {
@@ -4722,6 +4730,32 @@ mod tests {
                 .await?
                 .is_none()
         );
+        let adopted_collection_id = resolved.id.parse()?;
+        assert_ne!(adopted.object_id, Some(adopted_collection_id));
+        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("ordinary"),
+            Some("acme"),
+        )
+        .await?;
+        let ordinary = service
+            .collection_for_tenant("ordinary", Some("acme"))
+            .await?
+            .context("ordinary collection exists")?;
+        let ledger = AtRestLedger::default();
+        ledger.record(adopted_collection_id, 40);
+        ledger.record(ordinary.id.parse()?, 60);
+        let mut listed = [resolved, ordinary];
+        assert_eq!(
+            service
+                .apply_pending_data_size_bytes(&ledger, &mut listed)
+                .await,
+            2
+        );
+        assert_eq!(row_figure(&catalog, &identifier).await, Some(40));
+        let ordinary_identifier =
+            TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "ordinary");
+        assert_eq!(row_figure(&catalog, &ordinary_identifier).await, Some(60));
         Ok(())
     }
 

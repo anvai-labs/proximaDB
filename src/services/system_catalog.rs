@@ -1896,6 +1896,58 @@ impl SystemCatalog {
             .ok_or_else(|| anyhow!("Table '{}' not found", identifier))
     }
 
+    /// Check the borrowed row identities under the writer lock before committing
+    /// any property. WAL replay of legacy name-only records is a separate concern.
+    async fn write_table_properties(
+        &self,
+        writes: Vec<(Option<u64>, TablePropertyWrite)>,
+    ) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' is read-only (a follower replica or superseded by a \
+                 newer pod); route the write to the owning pod",
+                self.name
+            ));
+        }
+        let _guard = self.write_lock.lock().await;
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' became read-only; route the write to the owning pod",
+                self.name
+            ));
+        }
+        for (expected, write) in &writes {
+            let row = self.require_table(&write.identifier)?;
+            if let Some(expected) = expected {
+                anyhow::ensure!(
+                    row.properties
+                        .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                        == Some(&expected.to_string()),
+                    "table '{}' no longer has collection ID {expected}",
+                    write.identifier
+                );
+            }
+        }
+        let publication = self
+            .append_catalog_batch_locked(
+                writes
+                    .into_iter()
+                    .map(|(_, write)| CatalogDelta::from(write))
+                    .collect(),
+                false,
+            )
+            .await?;
+        anyhow::ensure!(
+            publication == CatalogPublication::Confirmed,
+            "system catalog '{}' could not confirm publication of the property batch",
+            self.name
+        );
+        Ok(())
+    }
+
     async fn create_namespace_inner(
         &self,
         namespace: &[String],
@@ -2419,42 +2471,22 @@ impl Catalog for SystemCatalog {
         .await
     }
 
-    /// Apply only requested properties under the writer lock. Preserve the
-    /// existing field-only WAL delta so replay cannot replace or restore a
-    /// table schema after a fenced writer restarts.
     async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> Result<()> {
-        if writes.is_empty() {
-            return Ok(());
-        }
-        if self.read_only.load(Ordering::SeqCst) {
-            return Err(anyhow!(
-                "system catalog '{}' is read-only (a follower replica or superseded by a \
-                 newer pod); route the write to the owning pod",
-                self.name
-            ));
-        }
-        let _guard = self.write_lock.lock().await;
-        if self.read_only.load(Ordering::SeqCst) {
-            return Err(anyhow!(
-                "system catalog '{}' became read-only; route the write to the owning pod",
-                self.name
-            ));
-        }
-        for write in writes {
-            self.require_table(&write.identifier)?;
-        }
-        let publication = self
-            .append_catalog_batch_locked(
-                writes.iter().cloned().map(CatalogDelta::from).collect(),
-                false,
-            )
-            .await?;
-        anyhow::ensure!(
-            publication == CatalogPublication::Confirmed,
-            "system catalog '{}' could not confirm publication of the property batch",
-            self.name
-        );
-        Ok(())
+        self.write_table_properties(writes.iter().cloned().map(|write| (None, write)).collect())
+            .await
+    }
+
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> Result<()> {
+        self.write_table_properties(
+            writes
+                .iter()
+                .map(|(expected, write)| (Some(*expected), write.clone()))
+                .collect(),
+        )
+        .await
     }
 
     // ── Physical/publication attributes (override the error defaults) ─────
@@ -3847,6 +3879,62 @@ mod tests {
             appender.calls.load(std::sync::atomic::Ordering::SeqCst) - calls_before,
             1,
             "the refused batch appended nothing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collection_conditional_property_batch_refuses_a_replacement_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cat = catalog(dir.path()).await;
+        let ns = nslevels(&["db"]);
+        let identifier = TableIdentifier::new(ns.clone(), "orders");
+        cat.create_namespace(&ns, HashMap::new()).await?;
+        let collection_schema = |collection_id: u64| {
+            let mut schema = vec_schema("orders");
+            schema.properties.insert(
+                proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY.to_string(),
+                collection_id.to_string(),
+            );
+            schema
+        };
+        let old = 41;
+        let replacement = 42;
+        cat.create_table(&identifier, collection_schema(old))
+            .await?;
+        assert!(cat.drop_table(&identifier, false).await?);
+        let replaced = cat
+            .create_table(&identifier, collection_schema(replacement))
+            .await?;
+        assert_ne!(replaced.object_id, Some(replacement));
+        let write = TablePropertyWrite {
+            identifier: identifier.clone(),
+            key: "stats.data_size_bytes".to_string(),
+            value: "400".to_string(),
+        };
+
+        let before = cat.appender.read_all_entries().await?.len();
+        let error = cat
+            .set_table_properties_for_collections(&[(old, write.clone())])
+            .await
+            .expect_err("an old collection ID cannot address the replacement");
+        assert!(
+            error.to_string().contains("no longer has collection ID"),
+            "{error:#}"
+        );
+        assert_eq!(cat.appender.read_all_entries().await?.len(), before);
+        assert!(
+            !cat.get_table(&identifier)
+                .await?
+                .properties
+                .contains_key(&write.key)
+        );
+
+        cat.set_table_properties_for_collections(&[(replacement, write.clone())])
+            .await?;
+        assert_eq!(
+            cat.get_table(&identifier).await?.properties.get(&write.key),
+            Some(&write.value)
         );
         Ok(())
     }

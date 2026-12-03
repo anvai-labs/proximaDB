@@ -13,6 +13,9 @@
 
 use std::collections::HashMap;
 
+/// Stable collection identity stored on a catalog row, including adopted DDL rows.
+pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
+
 /// Set on every catalog entry the collection writer creates or updates.
 pub const COLLECTION_PROVENANCE_PROPERTY: &str = "collection.provenance";
 /// The only value of [`COLLECTION_PROVENANCE_PROPERTY`].

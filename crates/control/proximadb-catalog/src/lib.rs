@@ -2817,6 +2817,20 @@ pub trait Catalog: Send + Sync {
         Ok(())
     }
 
+    /// Check each named row's stable collection ID before writing its property.
+    /// Backends with a catalog writer lock hold it across the check and commit.
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            writes.is_empty(),
+            "catalog '{}' does not support collection-conditional property writes",
+            self.name()
+        );
+        Ok(())
+    }
+
     // Partitioning (default: not supported)
     async fn get_partition_spec(
         &self,

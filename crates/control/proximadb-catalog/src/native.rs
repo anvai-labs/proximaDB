@@ -62,7 +62,7 @@ use crate::schema::{apply_evolution, validate_schema};
 use crate::{
     Catalog, CatalogHealth, CatalogIndex, CatalogMlopsAssetExt, CatalogNamespace,
     CatalogPartitionSpec, CatalogSchemaEvolution, CatalogSortOrder, CatalogTableSchema,
-    CatalogTableStatistics, TableIdentifier,
+    CatalogTableStatistics, TableIdentifier, TablePropertyWrite,
 };
 
 /// Plain Rust configuration for the native catalog.
@@ -1543,6 +1543,41 @@ impl NativeCatalog {
         Ok(meta)
     }
 
+    async fn write_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+        expected_collection_id: Option<u64>,
+    ) -> Result<()> {
+        if !self.table_exists(identifier).await? {
+            return Err(anyhow!("Table '{}' not found", identifier));
+        }
+        let mut meta = self.load_table(identifier).await?;
+        if let Some(expected) = expected_collection_id {
+            anyhow::ensure!(
+                meta.schema
+                    .properties
+                    .get(crate::table_properties::COLLECTION_ID_PROPERTY)
+                    == Some(&expected.to_string()),
+                "table '{identifier}' no longer has collection ID {expected}"
+            );
+        }
+        meta.schema
+            .properties
+            .insert(key.to_string(), value.to_string());
+        self.save_table(&meta).await?;
+
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+
+        debug!(
+            "Set property {} on table {} of catalog {}",
+            key, identifier, self.name
+        );
+        Ok(())
+    }
+
     /// Save table metadata to storage
     async fn save_table(&self, meta: &TableMetadata) -> Result<()> {
         let identifier = TableIdentifier::new(
@@ -2446,22 +2481,18 @@ impl Catalog for NativeCatalog {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        if !self.table_exists(identifier).await? {
-            return Err(anyhow!("Table '{}' not found", identifier));
+        self.write_table_property(identifier, key, value, None)
+            .await
+    }
+
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> Result<()> {
+        for (expected, write) in writes {
+            self.write_table_property(&write.identifier, &write.key, &write.value, Some(*expected))
+                .await?;
         }
-        let mut meta = self.load_table(identifier).await?;
-        meta.schema
-            .properties
-            .insert(key.to_string(), value.to_string());
-        self.save_table(&meta).await?;
-
-        self.cache
-            .invalidate_table_in_catalog(&self.name, identifier);
-
-        debug!(
-            "Set property {} on table {} of catalog {}",
-            key, identifier, self.name
-        );
         Ok(())
     }
 
