@@ -6,16 +6,16 @@
 //! `DocumentService` wrote to their own `document_wal` — so a document written on one
 //! surface was invisible on the other. This suite proves the convergence:
 //!
-//! - **Gate ON** (`PROXIMADB_DOC_CANONICAL_VECTOR` = collection): a document ingested via
+//! - **Gate ON** (`PROXIMADB_DOC_CANONICAL_VECTOR=on`): a document ingested via
 //!   REST v2 is visible to a gRPC `GetDocument` — one store, cross-surface. This is the
 //!   headline convergence claim.
 //! - **Legacy path** (non-canonical collection, or kill-switch): the gRPC/`DocumentService` legacy path round-trips unchanged
-//!   (create → get), proving the default-OFF gate preserves today's behavior.
+//!   (create → get), proving pure-document collections retain the legacy fallback.
 //!
-//! One ProximaDB boot per process (the WAL manifest is a set-once singleton); nextest runs
-//! each test in its own process, so the per-test env gate + boot are isolated.
+//! Each test starts a fixture process with its own environment and WAL manifest singleton.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use proximadb::core::Config;
@@ -61,31 +61,32 @@ async fn start_on(data: &Path) -> anyhow::Result<TestPgServer> {
     Ok(server)
 }
 
-/// Scope the process-global gate to `collection` for the test; removes it on drop.
-struct GateGuard;
-impl GateGuard {
-    fn on(collection: &str) -> Self {
-        // SAFETY (edition 2024): nextest runs each test in its own process, so this env
-        // mutation is single-threaded for the process.
-        unsafe { std::env::set_var("PROXIMADB_DOC_CANONICAL_VECTOR", collection) };
-        Self
+/// Start each fixture with its environment set before Rust or Tokio starts.
+fn run_fixture_process(test: &str) -> bool {
+    const FIXTURE: &str = "DOCUMENT_CONVERGENCE_FIXTURE";
+    if std::env::var(FIXTURE).as_deref() == Ok(test) {
+        return false;
     }
-}
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        unsafe { std::env::remove_var("PROXIMADB_DOC_CANONICAL_VECTOR") };
-    }
+    let status = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env(FIXTURE, test)
+        .env("PROXIMADB_DOC_CANONICAL_VECTOR", "on")
+        .env("PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS", "1")
+        .status()
+        .expect("start isolated document fixture");
+    assert!(status.success(), "{test} fixture exited with {status}");
+    true
 }
 
 /// Gate ON: a REST-v2-ingested document is visible to a gRPC `GetDocument` — one store,
 /// cross-surface (the headline convergence claim).
 #[tokio::test]
 async fn rest_ingested_document_is_visible_via_grpc_when_gate_on() {
+    if run_fixture_process("rest_ingested_document_is_visible_via_grpc_when_gate_on") {
+        return;
+    }
     let server = start_server().await.expect("server start");
-    // Collision-free collection name; the gate is read per-call, so setting it
-    // after start is fine.
     let collection = server.unique_name("convdocs");
-    let _gate = GateGuard::on(&collection);
     let (http, base) = server.rest_client().expect("http client");
 
     // Create the vector collection the document route resolves against.
@@ -146,6 +147,10 @@ async fn rest_ingested_document_is_visible_via_grpc_when_gate_on() {
 /// default-ON does not hard-fail pure-document collections.
 #[tokio::test]
 async fn grpc_document_round_trips_on_legacy_path_for_non_canonical_collection() {
+    if run_fixture_process("grpc_document_round_trips_on_legacy_path_for_non_canonical_collection")
+    {
+        return;
+    }
     let server = start_server().await.expect("server start");
     let collection = server.unique_name("legacydocs");
     let mut client =
@@ -180,9 +185,13 @@ async fn grpc_document_round_trips_on_legacy_path_for_non_canonical_collection()
 /// (vector *search* won't surface them, but get/scan/query do).
 #[tokio::test]
 async fn pure_metadata_grpc_document_round_trips_on_canonical_route_when_gate_on() {
+    if run_fixture_process(
+        "pure_metadata_grpc_document_round_trips_on_canonical_route_when_gate_on",
+    ) {
+        return;
+    }
     let server = start_server().await.expect("server start");
     let collection = server.unique_name("metadocs");
-    let _gate = GateGuard::on(&collection);
     let (http, base) = server.rest_client().expect("http client");
 
     // The canonical route resolves against a real vector collection. A metadata-only document
@@ -267,6 +276,9 @@ async fn pure_metadata_grpc_document_round_trips_on_canonical_route_when_gate_on
 /// restart (the plan's "restart → docs survive via the vector WAL" verification point).
 #[tokio::test]
 async fn canonical_document_survives_restart_via_vector_wal() {
+    if run_fixture_process("canonical_document_survives_restart_via_vector_wal") {
+        return;
+    }
     // Externally owned data dir: it must survive the first server generation
     // (the shared harness drops its own tempdir with the server).
     let data = TempDir::new().expect("restart data dir");
@@ -274,7 +286,6 @@ async fn canonical_document_survives_restart_via_vector_wal() {
     // Name is fixed for the whole test so it stays stable across the restart,
     // which rebinds fresh ports. The gate stays ON throughout.
     let collection = server.unique_name("recdocs");
-    let _gate = GateGuard::on(&collection);
     let (http, base) = server.rest_client().expect("http client");
 
     let create = http
@@ -363,13 +374,13 @@ async fn canonical_document_survives_restart_via_vector_wal() {
 /// * after a flush, the tenant's figure equals the `.pax` segment bytes the flush wrote, both
 ///   in the catalog stats a client reads over REST and in the Prometheus gauge.
 ///
-/// The metering tick reads its interval once at boot; nextest runs this test in its own
-/// process, so it owns the variable.
+/// The fixture process configures the metering tick before startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_document_write_is_metered_to_its_tenant() {
+    if run_fixture_process("canonical_document_write_is_metered_to_its_tenant") {
+        return;
+    }
     const TENANT: &str = "acme";
-    // SAFETY (edition 2024): set before the server boots; one test per process (nextest).
-    unsafe { std::env::set_var("PROXIMADB_METERING_KSU_GAUGE_INTERVAL_SECS", "1") };
     let server = start_server().await.expect("server start");
     let collection = server.unique_name("metdocs");
     let (http, base) = server.rest_client().expect("http client");
@@ -409,18 +420,44 @@ async fn canonical_document_write_is_metered_to_its_tenant() {
         ingest.text().await.ok()
     );
 
-    // Negative control: unflushed, the tenant holds no bytes at rest. Let at least two
-    // metering ticks pass so a figure, had the write produced one, would show.
-    sleep(Duration::from_millis(2_500)).await;
+    let mut client =
+        ProximaDocumentServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
+            .await
+            .expect("gRPC connect");
+    let mut request = tonic::Request::new(GetDocumentRequest {
+        collection_id: collection.clone(),
+        id: "billed-1".into(),
+    });
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", TENANT.parse().expect("tenant metadata"));
+    let document = client
+        .get_document(request)
+        .await
+        .expect("gRPC reads the REST-ingested document")
+        .into_inner()
+        .document
+        .expect("document visible through the canonical facade");
+    assert_eq!(document.id, "billed-1");
+
+    // Observe the meter's first sample before asserting the preflush state.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(bytes) = scrape_storage_gauge(&http, &base, TENANT).await {
+            assert_eq!(bytes, 0.0, "unflushed bytes must not be billed");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no tenant meter sample"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
     assert_eq!(
         storage_size_bytes(&http, &base, TENANT, &collection).await,
-        0,
-        "an unflushed write holds no bytes at rest"
+        0
     );
-    assert!(
-        pax_segment_bytes(server.data_dir()) == 0,
-        "no segment exists before the flush"
-    );
+    assert_eq!(pax_segment_bytes(server.data_dir()), 0);
 
     server
         .db()
@@ -438,15 +475,7 @@ async fn canonical_document_write_is_metered_to_its_tenant() {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let stats = storage_size_bytes(&http, &base, TENANT, &collection).await;
-        let scrape = http
-            .get(format!("{base}/metrics/prometheus"))
-            .send()
-            .await
-            .expect("scrape /metrics/prometheus")
-            .text()
-            .await
-            .expect("metrics body");
-        let gauge = storage_gauge(&scrape, TENANT);
+        let gauge = scrape_storage_gauge(&http, &base, TENANT).await;
         let seen = (stats, gauge);
         if stats == segment_bytes as i64 && gauge == Some(segment_bytes as f64) {
             break;
@@ -479,6 +508,20 @@ async fn storage_size_bytes(
     body["stats"]["storage_size_bytes"]
         .as_i64()
         .unwrap_or_else(|| panic!("no stats.storage_size_bytes in {body}"))
+}
+
+async fn scrape_storage_gauge(http: &reqwest::Client, base: &str, tenant: &str) -> Option<f64> {
+    let scrape = http
+        .get(format!("{base}/metrics/prometheus"))
+        .send()
+        .await
+        .expect("scrape /metrics/prometheus")
+        .error_for_status()
+        .expect("metrics endpoint status")
+        .text()
+        .await
+        .expect("metrics body");
+    storage_gauge(&scrape, tenant)
 }
 
 /// The `proximadb_storage_bytes_seconds` gauge sample for `tenant` in a Prometheus scrape.

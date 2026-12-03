@@ -758,6 +758,11 @@ jobs:
             # the #1430 lesson, where a recall lane skipped on the very PR that
             # broke recall because the changed path matched no filter.
             authz_changes:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'tests/common/integration_test_helpers.rs'
+              - 'src/index/**'
+              - 'src/storage/engines/**'
               - 'crates/binding/proximadb-embedded/Cargo.toml'
               - 'crates/binding/proximadb-embedded/src/**'
               - 'crates/binding/proximadb-embedded/tests/engine_ttl_conformance_test.rs'
@@ -2597,11 +2602,11 @@ jobs:
         # warning.
         run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
 
-      - name: Verify PerBatch fsync survives SIGKILL (real server)
+      - name: Verify acknowledged PerBatch writes survive server SIGKILL
         env:
           RUST_MIN_STACK: "8388608"
         # ADR-069 D5 / TD-WAL-1 S5: N PerBatch-fsynced batches, SIGKILL the
-        # server mid-stream, restart on the same volume, every fsynced record
+        # server mid-stream, restart on the same volume, every acknowledged record
         # is readable (RPO 0). The SIGKILL test is #[ignore]d (it spawns the
         # server subprocess), so --include-ignored; it ran in no lane before
         # 2026-12-02. Green 3/3 locally (~13 s of test time).
@@ -3290,7 +3295,7 @@ jobs:
           status=0
           output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test abac_vector_pushdown_integration_test --test auth_failclosed_e2e --test multi_tenant_ownerless_create_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
           echo "$output"
-          if echo "$output" | grep -qE "running 0 tests"; then
+          if grep -qE "running 0 tests" <<< "$output"; then
             echo "::error::the authz e2e suite compiled to ZERO tests - the abac-policy feature is not enabled, so this job verified nothing."
             exit 1
           fi

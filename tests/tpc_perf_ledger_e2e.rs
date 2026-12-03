@@ -2711,6 +2711,29 @@ fn ledger_output_is_prepared_before_measurements() {
     assert!(prepare_ledger_output(&format!("{path}/")).is_err());
 }
 
+/// Re-execute the current fixture with fixed process settings.
+fn run_ledger_fixture(test: &str, mode: &str, vars: &[(&str, Option<&str>)]) {
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env("TPC_LEDGER_TEST_FIXTURE", mode);
+    for (name, value) in vars {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    let status = command.status().expect("start isolated ledger fixture");
+    assert!(
+        status.success(),
+        "{test} fixture {mode} exited with {status}"
+    );
+}
+
 /// TD-OLAP-6 regression: MATERIALIZE must publish CLUSTERED row groups.
 /// With sort-on-materialize (heuristic key = first DATE column) and a small
 /// row-group cap, each row group's date bounds must be tight and the group
@@ -2721,9 +2744,15 @@ fn ledger_output_is_prepared_before_measurements() {
 async fn materialize_publishes_clustered_row_groups() {
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
-    // Force multiple row groups at this small scale (writer default 65,536).
-    // Safe under nextest's process-per-test isolation.
-    unsafe { std::env::set_var("PROXIMADB_MATERIALIZE_ROW_GROUP_ROWS", "4096") };
+    const FIXTURE: &str = "materialize_publishes_clustered_row_groups";
+    if std::env::var("TPC_LEDGER_TEST_FIXTURE").as_deref() != Ok(FIXTURE) {
+        run_ledger_fixture(
+            FIXTURE,
+            FIXTURE,
+            &[("PROXIMADB_MATERIALIZE_ROW_GROUP_ROWS", Some("4096"))],
+        );
+        return;
+    }
 
     let server = TestPgServer::start().await.expect("server start");
     // Override the process billing observer (installed by db.start()) with
@@ -2840,6 +2869,24 @@ async fn manifest_levers_cut_footer_gets_over_pgwire() {
         "PROXIMADB_OLAP_MANIFEST_PRUNE_DISABLE",
         "PROXIMADB_OLAP_LAZY_FOOTER_DISABLE",
     ];
+    const FIXTURE: &str = "manifest_levers_cut_footer_gets_over_pgwire";
+    let kill = match std::env::var("TPC_LEDGER_TEST_FIXTURE").as_deref() {
+        Ok("manifest_eager") => true,
+        Ok("manifest_lazy") => false,
+        _ => {
+            run_ledger_fixture(
+                FIXTURE,
+                "manifest_eager",
+                &KILL_SWITCHES.map(|key| (key, Some("1"))),
+            );
+            run_ledger_fixture(
+                FIXTURE,
+                "manifest_lazy",
+                &KILL_SWITCHES.map(|key| (key, None)),
+            );
+            return;
+        }
+    };
     let server = TestPgServer::start().await.expect("server start");
     io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
         CAPTURE.lock().expect("capture lock").push(snap.clone());
@@ -2890,19 +2937,6 @@ async fn manifest_levers_cut_footer_gets_over_pgwire() {
             0,
         ),
     ];
-    let set_switches = |on: bool| {
-        // SAFETY: nextest runs this test in its own process; the switches are
-        // read per table open, between queries.
-        unsafe {
-            for k in KILL_SWITCHES {
-                if on {
-                    std::env::set_var(k, "1");
-                } else {
-                    std::env::remove_var(k);
-                }
-            }
-        }
-    };
     let answer = |msgs: &[SimpleQueryMessage]| -> Vec<String> {
         msgs.iter()
             .filter_map(|m| match m {
@@ -2916,69 +2950,57 @@ async fn manifest_levers_cut_footer_gets_over_pgwire() {
             })
             .collect()
     };
-    let mut results: std::collections::HashMap<(&str, bool), Vec<String>> =
-        std::collections::HashMap::new();
-    for kill in [true, false] {
-        set_switches(kill);
-        let mode = if kill {
-            "before(kill-switches)"
-        } else {
-            "after(levers on)"
-        };
-        for (name, sql, lazy_footers, pruned) in queries {
-            for temperature in ["first", "repeat"] {
-                CAPTURE.lock().expect("lock").clear();
-                let msgs = client
-                    .simple_query(sql)
-                    .await
-                    .unwrap_or_else(|e| panic!("{name}: {}", pg_server::db_err(&e)));
-                let mut snap = IoTraceSnapshot::default();
-                for _ in 0..200 {
-                    if let Some(s) = CAPTURE.lock().expect("lock").pop() {
-                        snap = s;
-                        break;
-                    }
-                    sleep(Duration::from_millis(5)).await;
+    let mut results = std::collections::HashMap::new();
+    let mode = if kill {
+        "before(kill-switches)"
+    } else {
+        "after(levers on)"
+    };
+    for (name, sql, lazy_footers, pruned) in queries {
+        for temperature in ["first", "repeat"] {
+            CAPTURE.lock().expect("lock").clear();
+            let msgs = client
+                .simple_query(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {}", pg_server::db_err(&e)));
+            let mut snap = IoTraceSnapshot::default();
+            for _ in 0..200 {
+                if let Some(s) = CAPTURE.lock().expect("lock").pop() {
+                    snap = s;
+                    break;
                 }
-                eprintln!(
-                    "TD-SPINE-4 evidence {mode} {name} {temperature}: get_ops={} list_ops={} \
-                     range_gets={} bytes_read={} footer_reads={} files_pruned={} \
-                     manifest_cache hit/miss={}/{}",
-                    snap.get_ops,
-                    snap.list_ops,
-                    snap.range_gets,
-                    snap.bytes_read,
-                    snap.parquet_footer_reads,
-                    snap.manifest_files_pruned,
-                    snap.manifest_cache_hits,
-                    snap.manifest_cache_misses,
+                sleep(Duration::from_millis(5)).await;
+            }
+            eprintln!(
+                "TD-SPINE-4 evidence {mode} {name} {temperature}: get_ops={} list_ops={} \
+                 range_gets={} bytes_read={} footer_reads={} files_pruned={} \
+                 manifest_cache hit/miss={}/{}",
+                snap.get_ops,
+                snap.list_ops,
+                snap.range_gets,
+                snap.bytes_read,
+                snap.parquet_footer_reads,
+                snap.manifest_files_pruned,
+                snap.manifest_cache_hits,
+                snap.manifest_cache_misses,
+            );
+            let rows = answer(&msgs);
+            let previous = results.entry(name).or_insert_with(|| rows.clone());
+            assert_eq!(previous, &rows, "{name}: repeat changed the answer");
+            if kill {
+                assert_eq!(snap.parquet_footer_reads, 4, "{name}: eager reads all four");
+                assert_eq!(snap.manifest_files_pruned, 0, "{name}: pruning off");
+            } else {
+                assert_eq!(
+                    snap.parquet_footer_reads, lazy_footers,
+                    "{name}: lazy footers read only the kept files + the schema source"
                 );
-                let rows = answer(&msgs);
-                let previous = results.entry((name, kill)).or_insert_with(|| rows.clone());
-                assert_eq!(previous, &rows, "{name}: repeat changed the answer");
-                if kill {
-                    assert_eq!(snap.parquet_footer_reads, 4, "{name}: eager reads all four");
-                    assert_eq!(snap.manifest_files_pruned, 0, "{name}: pruning off");
-                } else {
-                    assert_eq!(
-                        snap.parquet_footer_reads, lazy_footers,
-                        "{name}: lazy footers read only the kept files + the schema source"
-                    );
-                    assert_eq!(
-                        snap.manifest_files_pruned, pruned,
-                        "{name}: files pruned by manifest bounds"
-                    );
-                }
+                assert_eq!(
+                    snap.manifest_files_pruned, pruned,
+                    "{name}: files pruned by manifest bounds"
+                );
             }
         }
-    }
-    set_switches(false);
-    for (name, _, _, _) in queries {
-        assert_eq!(
-            results[&(name, true)],
-            results[&(name, false)],
-            "{name}: the levers must not change the answer"
-        );
     }
     // Absolute answers for every query (SUM(v), COUNT(*)), v = id % 7.
     let expect = |ids: std::ops::RangeInclusive<i64>| {
@@ -2986,9 +3008,9 @@ async fn manifest_levers_cut_footer_gets_over_pgwire() {
         let sum: i64 = ids.map(|id| id % 7).sum();
         vec![format!("{sum},{count}")]
     };
-    assert_eq!(results[&("first_file", false)], expect(1..=250));
-    assert_eq!(results[&("last_file", false)], expect(751..=1000));
-    assert_eq!(results[&("all_files", false)], expect(1..=1000));
+    assert_eq!(results["first_file"], expect(1..=250));
+    assert_eq!(results["last_file"], expect(751..=1000));
+    assert_eq!(results["all_files"], expect(1..=1000));
 }
 
 /// ADR-098 M5 emulator leg (TD-SPINE-4): the SAME manifest-lever evidence as

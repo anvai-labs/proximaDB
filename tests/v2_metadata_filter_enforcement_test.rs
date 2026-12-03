@@ -239,36 +239,26 @@ async fn v2_metadata_filter_is_enforced_on_all_paths() {
     // ── Path B: hybrid search with a {field: value} filter ──────────────────
     // BM25 has no metadata of its own; the filter is enforced by re-checking
     // each candidate's record metadata. The text leg must not leak acctB.
-    //
-    // The hybrid routes are mounted under different prefixes depending on build
-    // wiring (v1 on the server binary, v2 in the router source); auto-discover
-    // the one this harness serves and skip if neither is mounted, so this test
-    // never goes red for a routing/harness reason unrelated to the filter fix.
-    let mut hybrid_prefix: Option<&str> = None;
-    for prefix in ["/api/v1/hybrid", "/api/v2/hybrid"] {
-        let probe = http
-            .post(format!("{base}{prefix}/index"))
-            .json(&json!({
-                "collection": collection,
-                "documents": [
-                    { "id": "a1", "text": "alpha" },
-                    { "id": "a2", "text": "alpha" },
-                    { "id": "b1", "text": "alpha" }
-                ]
-            }))
-            .send()
-            .await
-            .expect("hybrid index probe");
-        if probe.status().is_success() {
-            hybrid_prefix = Some(prefix);
-            break;
-        }
-    }
-
-    let Some(prefix) = hybrid_prefix else {
-        eprintln!("hybrid routes not mounted in this harness; skipping hybrid leg");
-        return;
-    };
+    let prefix = "/api/v2/hybrid";
+    let probe = http
+        .post(format!("{base}{prefix}/index"))
+        .json(&json!({
+            "collection": collection,
+            "documents": [
+                { "id": "a1", "text": "alpha" },
+                { "id": "a2", "text": "alpha" },
+                { "id": "b1", "text": "alpha" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("hybrid index probe");
+    let status = probe.status();
+    assert!(
+        status.is_success(),
+        "hybrid index: {status} {:?}",
+        probe.text().await.ok()
+    );
 
     let hybrid_search = |filters: Option<serde_json::Value>| {
         let http = http.clone();
@@ -514,31 +504,26 @@ async fn documents_tenant_stamp_hybrid_tenant_filter_and_ack_contract() {
 
     // ── #949: REST JSON hybrid path with a tenant_id filter.
     // Feed the in-process BM25 index (the /documents surface intentionally
-    // does not — see SUPPORTED_SURFACE), discovering the mounted prefix the
-    // same way the account-filter test above does.
-    let mut hybrid_prefix: Option<&str> = None;
-    for prefix in ["/api/v1/hybrid", "/api/v2/hybrid"] {
-        let probe = http
-            .post(format!("{base}{prefix}/index"))
-            .json(&json!({
-                "collection": collection,
-                "documents": [
-                    { "id": "d1", "text": "alpha quantum widget" },
-                    { "id": "d2", "text": "alpha quantum gadget" }
-                ]
-            }))
-            .send()
-            .await
-            .expect("hybrid index probe");
-        if probe.status().is_success() {
-            hybrid_prefix = Some(prefix);
-            break;
-        }
-    }
-    let Some(prefix) = hybrid_prefix else {
-        eprintln!("hybrid routes not mounted in this harness; skipping hybrid leg");
-        return;
-    };
+    // does not — see SUPPORTED_SURFACE).
+    let prefix = "/api/v2/hybrid";
+    let probe = http
+        .post(format!("{base}{prefix}/index"))
+        .json(&json!({
+            "collection": collection,
+            "documents": [
+                { "id": "d1", "text": "alpha quantum widget" },
+                { "id": "d2", "text": "alpha quantum gadget" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("hybrid index probe");
+    let status = probe.status();
+    assert!(
+        status.is_success(),
+        "hybrid index: {status} {:?}",
+        probe.text().await.ok()
+    );
 
     let tenant_hybrid_search = |tenant_filter: Option<&str>| {
         let http = http.clone();
