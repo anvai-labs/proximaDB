@@ -336,30 +336,32 @@ gives the same observability without a flag day (owner decision).
 
 This ledger supersedes the "Gate" column of <<_sequencing_and_gates>> wherever the two differ. It
 lists the program's long-term goals (G1–G16, from the 2026-11-19 checkpoint's thought experiments)
-with the gate each one needs. The status column describes develop @ `ea77dea50`. A result that
-exists only in an open PR is marked as such and does not count as met on develop. Ledger ids
+with the gate each one needs. The status column describes develop @ `8c6790165` (re-baselined
+2026-12-02 from `ea77dea50`: #2575 merged 2026-11-26 as `2f53f0e3a`, so the rows that cited it as
+an open PR now cite its ledger entries). A result that exists only in an open PR is marked as
+such and does not count as met on develop. Ledger ids
 refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 [cols="1,3,3,5,3", options="header"]
 |===
-| # | Goal | Gate | Status @ `ea77dea50` | Owner / correction
+| # | Goal | Gate | Status @ `8c6790165` | Owner / correction
 
 | G1
 | Cold vector query in 1–2 dependent waves (the turbopuffer bar)
 | Object-cold p50 waves ≤ 2 at SIFT1M
-| Not met on develop. The D8 run measured p50 = 3 waves (`paxdir_d8_defaults_on_sift1m`, MinIO + Toxiproxy, 2026-10-25). Open PR #2575 measures 2 waves object-cold (post-write / local-warm / object-cold = 1 / 1 / 2) on a 2-segment MinIO SIFT1M bed, recall@100. Emulator only; real cloud pending.
+| Not met on develop. The D8 run measured p50 = 3 waves (`paxdir_d8_defaults_on_sift1m`, MinIO + Toxiproxy, 2026-10-25). #2575 (merged 2026-11-26, `2f53f0e3a`) measured 2 waves object-cold (post-write / local-warm / object-cold = 1 / 1 / 2) on a settled 2-segment MinIO SIFT1M bed, recall@100 ≥ 0.9881 (`m5_sift1m_minio_request_counts_at_flush`); the wave count is unchanged by injected RTT up to 150 ms (`m5_sift1m_minio_rtt_ladder`). Emulator only, so the gate stays not met until real cloud confirms it.
 | TD-PAXMETA-1. Real-cloud confirmation: Runbook (M5).
 
 | G2
 | Collection-level questions read no footers (L1)
 | Cold metadata GETs = 0 with a valid directory
-| **Met.** Azurite 20 → 0 GETs (10 segments) and 40 → 0 (20 segments), `paxmeta1_directory_at_flush_request_counts_azurite`. Local SIFT1M, 50 uncompacted segments: 100 → 0, `sift1m_uncompacted_file_directory_at_flush`.
+| **Met.** Azurite 20 → 0 GETs (10 segments) and 40 → 0 (20 segments), `paxmeta1_directory_at_flush_request_counts_azurite`. Local SIFT1M, 50 uncompacted segments: 100 → 0, `sift1m_uncompacted_file_directory_at_flush`. Its CI test runs only in the medium-tier job `sift-object-store-request-counts` (develop→qa promotions and dispatch, never feat→develop). The last run found (`gh run list`, 2026-12-02) is the job's only run so far: run 44788449721, a dispatch on 2026-11-20 (success); no develop→qa promotion has run since the job was added.
 | TD-PAXMETA-1
 
 | G3
 | Cold request count low enough for request-priced egress
 | The checkpoint's "~82 → ≤ 6 GETs/q" was a model that conflated waves with requests
-| Not met at ≤ 6. Compacted SIFT1M object-cold: 19.55 req/q (`paxdir_d8_defaults_on_sift1m`); 18.69 req/q (18.64 GET/q) in open PR #2575. Uncompacted 50-segment steady state: 154.63 ranged GETs/q (`sift1m_uncompacted_file_directory_at_flush`, TD-SIFTCOMPACT-1).
+| Not met at ≤ 6. Compacted SIFT1M object-cold: 19.55 req/q (`paxdir_d8_defaults_on_sift1m`); 18.69 req/q (18.64 GET/q) on the 2-segment MinIO bed (`m5_sift1m_minio_request_counts_at_flush`, #2575, merged). Uncompacted 50-segment steady state: 154.63 ranged GETs/q (`sift1m_uncompacted_file_directory_at_flush`, TD-SIFTCOMPACT-1).
 | **Re-scoped.** ≤ 6 is dropped as a GA gate (it is a waves target in disguise). New gate: compacted object-cold ≤ 20 req/q, ratcheted (already the D8 harness ceiling, `--object-cold-max-requests 20`), plus a cost-per-query ledger entry (TD-PAXMETA-1; recorded in its link:../../10-quality/td/TD-PAXMETA-1-collection-level-segment-facts.adoc#acceptance-rescope-2026-11-25[Acceptance re-scope (2026-11-25)]). Going below 20 is owned by link:../../10-quality/td/TD-COLDREQ-1-cold-probe-request-coalescing.adoc[TD-COLDREQ-1]. The best measured arm so far is 13.169 req/q from widening the range-coalescing cap alone (4 → 16 MiB, `tier1_e1_fixed_object_cap_sweep`; waves p50 3, recall ≥ 0.9822). Cap widening and per-cell probe coalescing are candidate levers, not prerequisites.
 
 | G4
@@ -437,6 +439,6 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | G16
 | Real-cloud latency (Runbook)
 | `cloud_latency`, `object_store_latency_floor` and Iceberg planning GETs measured on real S3/Azure
-| Both ledger entries are `unverified`. `object_store_latency_floor` is the CLOUD floor and stays `unverified`; PR #2575's MinIO emulator latency-floor figures live only in `m5_object_store_latency_floor_minio`, which cannot be cited as a cloud floor.
+| Both ledger entries are `unverified`. `object_store_latency_floor` is the CLOUD floor and stays `unverified`; #2575's (merged) MinIO emulator latency-floor figures live only in `m5_object_store_latency_floor_minio`, which cannot be cited as a cloud floor.
 | Owner (not a TD): the Runbook (M5) row of <<_sequencing_and_gates>>. Real-cloud confirmation needs credentials.
 |===
