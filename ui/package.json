@@ -8,19 +8,19 @@
     "@monaco-editor/react": "^4.6.0",
     "axios": "^1.21.1",
     "cytoscape": "^3.35.0",
-    "monaco-editor": "0.57.0",
+    "monaco-editor": "0.58.0",
     "react": "^17.0.0",
     "react-dom": "^17.0.0",
-    "recharts": "^3.11.0"
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
     "@types/cytoscape": "^3.31.0",
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.4",
     "@types/react": "^17.0.0",
     "@types/react-dom": "^17.0.0",
     "@vitejs/plugin-react": "^6.3.0",
     "typescript": "^5.9.3",
-    "vite": "^8.3.8"
+    "vite": "^8.4.0"
   },
   "overrides": {
     "react-redux": "8.1.3",
