@@ -173,7 +173,12 @@
 //!   a nested store is the catalog's to settle. Those are Unresolved,
 //!   `CatalogReadFailed`. A key whose outcome needs no catalog (a
 //!   tenant-named key, a shared segment, an index-persistence key, a key
-//!   naming nothing outside a collection store) keeps its outcome.
+//!   naming nothing outside a collection store) keeps its outcome. "Needed"
+//!   is judged from what the scan can see: a failed read carries no rows, so
+//!   a storage location never registered as a base, nested inside another,
+//!   cannot be detected, and a tenant-named key under it keeps its tenant.
+//!   Registering every storage location as a base is what makes that case
+//!   Unresolved.
 //! * **An index-persistence file is never billed to a tenant.** The root
 //!   (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by collection id on the SST
 //!   flush path and by the spec's NAME for an external collection
