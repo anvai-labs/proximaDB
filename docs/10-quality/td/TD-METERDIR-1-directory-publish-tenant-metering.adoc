@@ -479,7 +479,7 @@ during this check and it directly understates GB-month.
   (`src/storage/persistence/write_ahead_log/recovery_manager.rs:1068`) and bulk ingest
   (`src/storage/engines/core/ops/bulk_ingest.rs:95`); the metering tick folds the pending deltas
   into the catalog field through `CollectionService::apply_pending_data_size_bytes`
-  (`src/services/collection/manager.rs:2585`). The bullets below describe the code before #2594.
+  (`src/services/collection/manager.rs:2588`). The bullets below describe the code before #2594.
 * There is a second path meant to do the same job: `MetadataOperation::UpdateStats`, handled in
   `src/storage/metadata/atomic.rs` and `store.rs`. That operation is never constructed in
   production code, so the path is unreachable. The REST layer documents the stats update as
