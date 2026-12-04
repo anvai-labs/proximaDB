@@ -1,0 +1,38 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEARCH-4: the per-query AXIS coverage check re-reads uncovered segments whole
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Priority | MEDIUM-HIGH on object storage for orchestrated (AXIS) collections. The cost is hidden: it runs before the search and is not part of the search's own read plan.
+| Component | `src/storage/engines/sst/search/mod.rs` (`ensure_axis_index_from_sst` called before every orchestrated search at :1216 and :3085; the check at :1272; `durable_vector_count_for_rebuild` reads a segment whole at :1408–:1425 when its directory facts are absent)
+| Relates to | TD-PAXMETA-1 (directory facts), TD-SEARCH-3, TD-112 (lazy AXIS rebuild), the co-design mandate
+| Found | 2026-12-04, non-functional audit of develop `c675efc1c` (batch 4); verified by reading the code, not measured
+|===
+
+== Observation
+
+Before every orchestrated search, `ensure_axis_index_from_sst` decides whether the in-memory
+AXIS store covers the durable segments. When the store already holds vectors it lists the
+segments and counts their rows with `durable_vector_count_for_rebuild`. A `.pax` segment whose
+listing entry matches recorded directory facts costs nothing; any other segment is read whole
+(`fs.read_resident`) and scanned block by block to count rows (`:1408`–`:1425`). The result is
+not remembered, so the next query repeats it. When the rebuild is then skipped (coarse
+RaBitQ-PAX without an f32 tier, `:1340`), the uncovered state persists and every query pays
+again.
+
+== Impact (estimated, not measured)
+
+Per orchestrated query: 1 LIST (cached for its TTL) + one whole-object GET per segment without
+directory facts. With 20 such segments of 4 MB that is 80 MB read per query, all before the
+search starts.
+
+== Acceptance criteria
+
+1. The coverage verdict is cached per (collection, listing generation) and invalidated on
+   publication, so a warm query issues no read for it.
+2. Row counts for segments without directory facts come from the footer (ranged read), never
+   a whole-object read.
+3. A request-count test pins 0 extra GETs on the second query against an unchanged listing.
