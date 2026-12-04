@@ -142,6 +142,20 @@ impl ExternalCollection {
         }
     }
 
+    /// The key this collection's index is managed under in AXIS (the
+    /// in-memory IVF index and routing strategy, the persisted
+    /// `{root}/{key}/ivf.bin`, and the BM25 map): its registry id.
+    ///
+    /// Never the spec name. Names are not validated and are unique only per
+    /// tenant, while AXIS keys regular collections by their decimal id in the
+    /// same key space: an external collection named `77` replaced collection
+    /// 77's index, and two tenants' same-named external collections shared
+    /// one. The `ext_<uuid>` id is unique, never reused, and cannot be a
+    /// decimal collection id.
+    pub fn index_key(&self) -> &str {
+        &self.id
+    }
+
     /// Whether a request acting as `tenant` may see this collection.
     pub fn visible_to(&self, tenant: &str) -> bool {
         proximadb_tenant::resolve_request_tenant(self.tenant.as_deref()) == tenant

@@ -1271,6 +1271,16 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `AxisManager` (the engine's test `an_index_persistence_file_is_never_billed_to_a_tenant`,
       which writes collection 77's file and then an external collection's file under the
       name `77`).
+      _Changed 2026-12-04 (fix batch 3):_ an external collection's index is now keyed by its
+      registry id (`ext_<32 hex>`, `ExternalCollection::index_key`,
+      `src/services/external_collection/types.rs`), not by its name, for the build, the
+      routing strategy, the search, the BM25 map and the persisted file, so an external
+      collection named `77` no longer writes collection 77's key and two tenants'
+      same-named external collections no longer share one. The key shape is unchanged
+      (`{key}/ivf.bin`, which `collection_of_index_persist_key` already inverts) and so is
+      the decision above: no key under this root is billed to a tenant. A name-keyed
+      external file is now only a pre-change leftover; an external collection built before
+      the change must be built again (pre-GA break, no migration).
   *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
       every graph collection of every tenant (`registry_url`, called at
       `src/network/shared_services.rs:2058`; the object-store branch saves with
