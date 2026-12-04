@@ -645,3 +645,42 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
     );
     assert!(!listed_collections(&server, GLOBEX).await.contains(&table));
 }
+
+/// `CREATE TABLE IF NOT EXISTS` is a no-op only when the session's own
+/// tenant has the table. A name another tenant holds is refused with 42P07
+/// (the REST 409), in a message that does not name the other tenant; it
+/// used to succeed and create nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_tenant_create_if_not_exists_on_a_foreign_name_is_refused_e2e() {
+    let server = start_multi_tenant_server().await.expect("server start");
+    let table = server.unique_name("vec_ine");
+    let statement =
+        format!("CREATE TABLE IF NOT EXISTS {table} (id TEXT, embedding VECTOR(3)) USING VECTOR");
+
+    let acme = connect_as(&server, ACME).await.expect("connect as acme");
+    for attempt in ["create", "repeat"] {
+        acme.simple_query(&statement)
+            .await
+            .unwrap_or_else(|error| panic!("acme {attempt}: {}", pg_server::db_err(&error)));
+    }
+
+    let globex = connect_as(&server, GLOBEX)
+        .await
+        .expect("connect as globex");
+    let error = globex
+        .simple_query(&statement)
+        .await
+        .expect_err("globex cannot take acme's name");
+    let db = error.as_db_error().expect("a server error");
+    assert_eq!(db.code().code(), "42P07", "{}", db.message());
+    assert!(!db.message().contains(ACME), "{}", db.message());
+    let (status, _) = rest(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v2/collections/{table}"),
+        Some(api_key(GLOBEX)),
+        None,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+}

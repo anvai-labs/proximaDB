@@ -241,3 +241,168 @@ async fn missing_table_and_column_have_their_own_sqlstates() {
         "the existing row reads back"
     );
 }
+
+/// The rows of a simple-protocol answer.
+fn simple_rows(messages: &[tokio_postgres::SimpleQueryMessage]) -> Vec<Vec<Option<String>>> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Comment-only statements (pgx `Ping()` sends `-- ping`) are empty
+/// queries, not errors; a comment before a statement and enclosing
+/// parentheses do not change how it routes. Both protocols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn comments_and_parentheses_do_not_change_what_a_statement_is() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+
+    for sql in ["-- ping", "/* c */", "  /* a /* nested */ b */ -- x\n", ";"] {
+        let messages = client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?} must be an empty query: {e:?}"));
+        assert!(simple_rows(&messages).is_empty(), "{sql:?}");
+        client
+            .execute(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?} (extended) must be an empty query: {e:?}"));
+    }
+    let table = unique("sqlstate_c");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY); INSERT INTO {table} (id) VALUES (1)"
+        ))
+        .await
+        .expect("create and fill table");
+    for sql in [
+        format!("-- c\nSELECT id FROM {table}"),
+        format!("/* c */ SELECT id FROM {table}"),
+        format!("/* a /* nested */ b */ SELECT id FROM {table}"),
+        format!("(SELECT id FROM {table})"),
+        format!("((SELECT id FROM {table}))"),
+    ] {
+        let sql = sql.as_str();
+        let messages = client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?}: {e:?}"));
+        assert_eq!(
+            simple_rows(&messages),
+            vec![vec![Some("1".to_string())]],
+            "{sql:?}"
+        );
+        let rows = client
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?} (extended): {e:?}"));
+        assert_eq!(rows.len(), 1, "{sql:?} (extended)");
+    }
+    // FROM-less SELECTs over the simple protocol (the extended protocol
+    // does not describe a FROM-less SELECT, a gap that predates this test).
+    for sql in ["-- c\nSELECT 1", "/* c */ SELECT 1", "(SELECT 1)"] {
+        let messages = client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?}: {e:?}"));
+        assert_eq!(
+            simple_rows(&messages),
+            vec![vec![Some("1".to_string())]],
+            "{sql:?}"
+        );
+    }
+    // A comment does not hide an unknown word.
+    let (code, message) = simple_error(&client, "-- c\nFOO BAR").await;
+    assert_eq!(code, "42601", "{message}");
+}
+
+/// `SHOW` and `version()` over the extended protocol: Describe reports the
+/// one text column Execute sends (JDBC `getTransactionIsolation` sends
+/// `SHOW TRANSACTION ISOLATION LEVEL`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn show_and_version_describe_the_column_they_return() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for (sql, column) in [
+        ("SHOW server_version", "server_version"),
+        ("SHOW TRANSACTION ISOLATION LEVEL", "transaction_isolation"),
+        ("SHOW search_path", "search_path"),
+        ("SELECT version()", "version"),
+    ] {
+        let rows = client
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql:?} (extended): {e:?}"));
+        assert_eq!(rows.len(), 1, "{sql:?}");
+        assert_eq!(rows[0].columns().len(), 1, "{sql:?}");
+        assert_eq!(rows[0].columns()[0].name(), column, "{sql:?}");
+        let value: String = rows[0].get(0);
+        assert!(!value.is_empty(), "{sql:?}");
+    }
+    // `SET TIME ZONE` is PostgreSQL syntax; it is accepted on both paths.
+    client
+        .simple_query("SET TIME ZONE 'UTC'")
+        .await
+        .expect("SET TIME ZONE (simple)");
+    client
+        .execute("SET TIME ZONE 'UTC'", &[])
+        .await
+        .expect("SET TIME ZONE (extended)");
+}
+
+/// The SQLSTATE comes from what failed, not from words inside a value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_names_in_writes_and_ddl_and_values_that_look_like_errors() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("sqlstate_w");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, name TEXT); \
+             INSERT INTO {table} (id, name) VALUES (1, 'a')"
+        ))
+        .await
+        .expect("create and fill table");
+
+    for sql in [
+        format!("INSERT INTO {table} (id, nosuch_col) VALUES (2, 'x')"),
+        format!("ALTER TABLE {table} DROP COLUMN nosuch_col"),
+    ] {
+        let (code, message) = simple_error(&client, &sql).await;
+        assert_eq!(code, "42703", "{sql:?}: {message}");
+    }
+    // A value that reads like an error message is not one.
+    let sql = format!("INSERT INTO {table} (id, name) VALUES ('table not found', 'x')");
+    let (code, message) = simple_error(&client, &sql).await;
+    assert!(
+        code != "42P01" && code != "42703",
+        "{sql:?}: {code} {message}"
+    );
+    let sql = format!("INSERT INTO {table} (id, name) VALUES ('column not found: x', 'x')");
+    let (code, message) = simple_error(&client, &sql).await;
+    assert!(
+        code != "42P01" && code != "42703",
+        "{sql:?}: {code} {message}"
+    );
+    // Division by zero is never a missing column (PostgreSQL's 22012 is not
+    // produced yet; see the report of fix batch 3).
+    match client.simple_query("SELECT 1/0").await {
+        Ok(messages) => eprintln!(
+            "SQLSTATE SELECT 1/0 answered rows: {:?}",
+            simple_rows(&messages)
+        ),
+        Err(error) => {
+            let db = error.as_db_error().expect("a server error");
+            eprintln!("SQLSTATE SELECT 1/0: {} {}", db.code().code(), db.message());
+            assert_ne!(db.code().code(), "42703", "SELECT 1/0: {}", db.message());
+        }
+    }
+}

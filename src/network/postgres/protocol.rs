@@ -421,40 +421,85 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
     }) {
         return "53000";
     }
-    proximadb_catalog::relational::find_relational_constraint_violation(err)
-        .map(|violation| violation.sqlstate())
+    if let Some(violation) =
+        proximadb_catalog::relational::find_relational_constraint_violation(err)
+    {
+        return violation.sqlstate();
+    }
+    // A table the tenant cannot see reads as missing (typed); otherwise a
+    // missing column or table is read from the producers' own messages.
+    if proximadb_catalog::TableNotVisible::is(err) {
+        return "42P01";
+    }
+    err.chain()
+        .find_map(|cause| not_found_sqlstate(&cause.to_string()))
         .unwrap_or(fallback)
 }
 
-/// The SQLSTATE of a missing column (42703) or a missing table (42P01),
-/// read from an execution error's message; `None` for any other error.
+/// The SQLSTATE of a missing column (42703) or a missing table (42P01) for
+/// one error message, `None` for any other.
 ///
-/// The executors report these as text (the relational frontend's
-/// `column not found: …` / `table not found: …`, the legacy readers'
-/// `Table 'x' does not exist`, DataFusion's `No field named …`), so this is
-/// the one place that reads them; every generic error site asks it before
-/// falling back to XX000. A column is checked first: its message may also
-/// name the table.
+/// The executors report these as text, so the match is anchored on the
+/// WHOLE message in the exact shapes their producers write (the DML/DDL
+/// services' `Table 'x' does not exist` / `Column 'x' does not exist [in
+/// table 'y']`, the catalog's `Column 'x' not found [in table 'y']`, the
+/// relational frontend's `table not found: x` /
+/// `column not found: x`, DataFusion's `Schema error: No field named …`,
+/// PostgreSQL's `relation "x" does not exist`). A word inside a user value
+/// (`'table not found'` in a failed INSERT) never matches: the message must
+/// BE the producer's, from its first character.
 fn not_found_sqlstate(message: &str) -> Option<&'static str> {
-    let lower = message.to_ascii_lowercase();
-    let column_missing = lower.contains("column not found")
-        || lower.contains("no field named")
-        || lower.contains("unknown column")
-        || lower.contains("not found in schema")
-        || (lower.contains("column") && lower.contains("does not exist"));
-    if column_missing {
-        return Some("42703");
-    }
-    let table_missing = lower.contains("table not found")
-        || lower.contains("relation not found")
-        || lower.contains("collection not found")
-        || ((lower.contains("table") || lower.contains("relation"))
-            && lower.contains("does not exist"));
-    table_missing.then_some("42P01")
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            let ident = r#"[^'"\s]+"#;
+            [
+                (
+                    format!(r#"^(?i:column) '{ident}' does not exist( (in|on) table '{ident}')?$"#),
+                    "42703",
+                ),
+                (
+                    format!(r#"^vector column '{ident}' does not exist on table '{ident}'$"#),
+                    "42703",
+                ),
+                (format!(r#"^column not found: {ident}$"#), "42703"),
+                (
+                    format!(r#"^Column '{ident}' not found( in table '{ident}'| in schema)?$"#),
+                    "42703",
+                ),
+                (
+                    format!(r#"^column "{ident}"( of relation "{ident}")? does not exist$"#),
+                    "42703",
+                ),
+                (r"^Schema error: No field named ".to_string(), "42703"),
+                (format!(r#"^Table '{ident}' does not exist$"#), "42P01"),
+                (format!(r#"^table not found: {ident}$"#), "42P01"),
+                (format!(r#"^relation "{ident}" does not exist$"#), "42P01"),
+            ]
+            .into_iter()
+            .filter_map(|(pattern, code)| regex::Regex::new(&pattern).ok().map(|re| (re, code)))
+            .collect()
+        });
+    let message = message.trim();
+    PATTERNS
+        .iter()
+        .find(|(re, _)| re.is_match(message))
+        .map(|(_, code)| *code)
 }
 
-/// [`not_found_sqlstate`], else XX000 (internal error).
-fn execution_error_sqlstate(message: &str) -> &'static str {
+/// The SQLSTATE of an execution error: the first cause in its chain that is
+/// a missing column or table (see [`not_found_sqlstate`]), else XX000.
+/// Only the classification reads the chain; the client is sent the error's
+/// own message, never its internal causes.
+fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
+    error
+        .chain()
+        .find_map(|cause| not_found_sqlstate(&cause.to_string()))
+        .unwrap_or("XX000")
+}
+
+/// [`not_found_sqlstate`] for an error that reaches the wire as text only
+/// (the relational pipeline's message), else XX000.
+fn message_error_sqlstate(message: &str) -> &'static str {
     not_found_sqlstate(message).unwrap_or("XX000")
 }
 
@@ -682,6 +727,172 @@ fn classify_transaction_statement(query: &str) -> Option<TransactionStatement> {
             ))
         }
         _ => None,
+    }
+}
+
+/// `sql` without its leading whitespace and SQL comments: `-- …` to the end
+/// of the line and `/* … */` blocks, which nest as in PostgreSQL. An
+/// unterminated block is left in place for the dispatcher to reject.
+///
+/// Health checks send comment-only statements (pgx `Ping()` sends
+/// `-- ping`), and tools prefix statements with comments; the dispatcher
+/// classifies by the first word, so it must see past them.
+fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = match after.find('\n') {
+                Some(end) => &after[end + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let bytes = rest.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = None;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            match end {
+                Some(end) => {
+                    rest = &rest[end..];
+                    continue;
+                }
+                None => return rest,
+            }
+        }
+        return rest;
+    }
+}
+
+/// Whether `sql` holds no statement once comments, whitespace and the
+/// terminating `;` are gone: PostgreSQL answers it with EmptyQueryResponse.
+fn is_empty_sql_statement(sql: &str) -> bool {
+    strip_leading_sql_comments(sql)
+        .trim_start_matches(';')
+        .trim()
+        .is_empty()
+}
+
+/// `sql` with one pair of parentheses removed when they enclose the whole
+/// statement (`(SELECT 1)`), repeatedly; quoted parentheses do not count.
+fn unwrap_parenthesized_statement(sql: &str) -> &str {
+    let mut current = sql.trim().trim_end_matches(';').trim_end();
+    loop {
+        if !current.starts_with('(') || !current.ends_with(')') {
+            return current;
+        }
+        let mut depth = 0i32;
+        let mut in_quote = false;
+        let mut closes_at_end = false;
+        for (index, ch) in current.char_indices() {
+            match ch {
+                '\'' => in_quote = !in_quote,
+                '(' if !in_quote => depth += 1,
+                ')' if !in_quote => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes_at_end = index + 1 == current.len();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            return current;
+        }
+        current = current[1..current.len() - 1].trim();
+    }
+}
+
+/// The statement the dispatcher routes: leading comments stripped and an
+/// enclosing pair of parentheses removed.
+fn dispatchable_statement(sql: &str) -> &str {
+    unwrap_parenthesized_statement(strip_leading_sql_comments(sql))
+}
+
+const PGWIRE_SERVER_VERSION: &str = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
+
+/// A query the dispatcher answers with one text value before any executor
+/// runs (`SHOW` translated to `SELECT … AS server_version`, `version()`,
+/// `current_schema()`, …). One classifier serves Execute and Describe, so
+/// the extended protocol describes the column Execute sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleValueQuery {
+    ServerVersion,
+    Version,
+    Encoding,
+    TimeZone,
+    SearchPath,
+    CurrentSchema,
+    CurrentDatabase,
+    CurrentUser,
+    MaxIndexKeys,
+    DefaultTransactionIsolation,
+}
+
+impl SingleValueQuery {
+    /// Classify an upper-cased statement (first match wins, as Execute
+    /// always dispatched them).
+    fn classify(upper: &str) -> Option<Self> {
+        let select = upper.starts_with("SELECT");
+        if upper.contains("AS SERVER_VERSION") {
+            Some(Self::ServerVersion)
+        } else if upper.contains("VERSION()") {
+            Some(Self::Version)
+        } else if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
+            Some(Self::Encoding)
+        } else if upper.contains("AS TIMEZONE") {
+            Some(Self::TimeZone)
+        } else if upper.contains("AS SEARCH_PATH") {
+            Some(Self::SearchPath)
+        } else if select && upper.contains("CURRENT_SCHEMA()") {
+            Some(Self::CurrentSchema)
+        } else if select && upper.contains("CURRENT_DATABASE()") {
+            Some(Self::CurrentDatabase)
+        } else if select && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER")) {
+            Some(Self::CurrentUser)
+        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS") && upper.contains("MAX_INDEX_KEYS")
+        {
+            Some(Self::MaxIndexKeys)
+        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS")
+            && upper.contains("DEFAULT_TRANSACTION_ISOLATION")
+        {
+            Some(Self::DefaultTransactionIsolation)
+        } else {
+            None
+        }
+    }
+
+    /// The name of the one text column the answer carries.
+    fn column(self) -> &'static str {
+        match self {
+            Self::ServerVersion => "server_version",
+            Self::Version => "version",
+            Self::Encoding => "encoding",
+            Self::TimeZone => "timezone",
+            Self::SearchPath => "search_path",
+            Self::CurrentSchema => "current_schema",
+            Self::CurrentDatabase => "current_database",
+            Self::CurrentUser => "current_user",
+            Self::MaxIndexKeys | Self::DefaultTransactionIsolation => "setting",
+        }
     }
 }
 
@@ -2239,8 +2450,18 @@ impl PostgresProtocol {
 
     /// Handle simple query
     async fn handle_query(&mut self, body: &[u8]) -> Result<()> {
-        let query = self.parse_cstring(body)?;
-        debug!("Received query: {}", query);
+        let raw_query = self.parse_cstring(body)?;
+        debug!("Received query: {}", raw_query);
+        // Leading comments are not part of the statement (pgx `Ping()`
+        // sends `-- ping`); a query with no statement left is answered
+        // with EmptyQueryResponse, as PostgreSQL does.
+        if is_empty_sql_statement(&raw_query) {
+            self.send_empty_query_response().await?;
+            self.send_ready_for_query(self.transaction_status_byte().await)
+                .await?;
+            return Ok(());
+        }
+        let query = strip_leading_sql_comments(&raw_query).to_string();
 
         // ADR-018 P2.D (TD-076): classify once; real control executes,
         // recognized-but-unsupported forms fail closed with the reason.
@@ -2348,6 +2569,11 @@ impl PostgresProtocol {
         // classification + abort-on-error remain, so the historical
         // silent-INSERT-drop bug stays fixed by construction.
         for statement in statements {
+            if is_empty_sql_statement(&statement) {
+                self.send_empty_query_response().await?;
+                continue;
+            }
+            let statement = strip_leading_sql_comments(&statement).to_string();
             // Control statements execute inline (no per-statement RFQ; the
             // batch sends one at the end from the session status byte).
             match classify_transaction_statement(&statement) {
@@ -2413,8 +2639,8 @@ impl PostgresProtocol {
                 // (review S4a F2).
                 Ok(Err(e)) if e.downcast_ref::<AtomicCommitFatal>().is_some() => return Err(e),
                 Ok(Err(e)) => {
-                    let message = format!("execution failed: {e:#}");
-                    self.send_error("ERROR", execution_error_sqlstate(&message), &message)
+                    let message = format!("execution failed: {e}");
+                    self.send_error("ERROR", execution_error_sqlstate(&e), &message)
                         .await?;
                     self.transaction_fail_if_active().await;
                     break;
@@ -3109,6 +3335,18 @@ impl PostgresProtocol {
             .unwrap_or(rest)
             .trim_start();
 
+        // `SET TIME ZONE value` is PostgreSQL's spelling of
+        // `SET timezone = value`.
+        if rest.len() > "TIME ZONE ".len()
+            && rest[.."TIME ZONE ".len()].eq_ignore_ascii_case("TIME ZONE ")
+        {
+            let value = rest["TIME ZONE ".len()..].trim();
+            if value.is_empty() {
+                return Err(anyhow!("missing SET TIME ZONE value"));
+            }
+            return Ok(("timezone".to_string(), Self::strip_set_value_literal(value)));
+        }
+
         // Both separators found OUTSIDE quotes (a quoted name may contain
         // ' TO '; a quoted value may contain '='), then split at whichever
         // comes first — mis-splitting garbles the name and silently skips
@@ -3224,6 +3462,10 @@ impl PostgresProtocol {
         query: &str,
         controls: ExecutionControls,
     ) -> Result<()> {
+        if is_empty_sql_statement(query) {
+            return self.send_empty_query_response().await;
+        }
+        let query = dispatchable_statement(query);
         let upper = query.to_uppercase();
 
         // ADR-018 P2.D: the extended protocol honors the same control
@@ -3275,71 +3517,34 @@ impl PostgresProtocol {
             }
         }
 
-        // Handle SHOW commands converted to SELECT
-        if upper.contains("AS SERVER_VERSION") {
-            return self
-                .send_single_value_result(
-                    "server_version",
-                    "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)",
-                )
-                .await;
-        }
-        if upper.contains("VERSION()") {
-            return self
-                .send_single_value_result(
-                    "version",
-                    "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)",
-                )
-                .await;
-        }
-        if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
-            return self.send_single_value_result("encoding", "UTF8").await;
-        }
-        if upper.contains("AS TIMEZONE") {
-            return self.send_single_value_result("timezone", "UTC").await;
-        }
-        if upper.contains("AS SEARCH_PATH") {
-            // TD-064 S1: reflect the connection's effective schema (namespace),
-            // honoring `SET search_path`, rather than a hardcoded `public`.
-            let schema = self.session.read().await.current_schema();
-            return self.send_single_value_result("search_path", &schema).await;
-        }
-        if upper.starts_with("SELECT") && upper.contains("CURRENT_SCHEMA()") {
-            let schema = self.session.read().await.current_schema();
-            return self
-                .send_single_value_result("current_schema", &schema)
-                .await;
-        }
-        if upper.starts_with("SELECT") && upper.contains("CURRENT_DATABASE()") {
-            // TD-064 S1: reflect the connection's catalog (`database` == account
-            // == tenant). Fall back to the conventional `postgres` default when
-            // the client sent no database on startup.
-            let database = {
-                let session = self.session.read().await;
-                session
+        // Handle SHOW commands converted to SELECT, and the other one-value
+        // queries drivers send. Describe reports the same column
+        // (`SingleValueQuery::column`), so both protocols agree.
+        if let Some(single) = SingleValueQuery::classify(&upper) {
+            let value = match single {
+                SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
+                    PGWIRE_SERVER_VERSION.to_string()
+                }
+                SingleValueQuery::Encoding => "UTF8".to_string(),
+                SingleValueQuery::TimeZone => "UTC".to_string(),
+                // TD-064 S1: reflect the connection's effective schema
+                // (namespace), honoring `SET search_path`.
+                SingleValueQuery::SearchPath | SingleValueQuery::CurrentSchema => {
+                    self.session.read().await.current_schema()
+                }
+                // TD-064 S1: the connection's catalog (`database` == account
+                // == tenant), else the conventional `postgres`.
+                SingleValueQuery::CurrentDatabase => self
+                    .session
+                    .read()
+                    .await
                     .catalog_tenant()
-                    .unwrap_or_else(|| "postgres".to_string())
+                    .unwrap_or_else(|| "postgres".to_string()),
+                SingleValueQuery::CurrentUser => "postgres".to_string(),
+                SingleValueQuery::MaxIndexKeys => "32".to_string(),
+                SingleValueQuery::DefaultTransactionIsolation => "read committed".to_string(),
             };
-            return self
-                .send_single_value_result("current_database", &database)
-                .await;
-        }
-        if upper.starts_with("SELECT")
-            && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER"))
-        {
-            return self
-                .send_single_value_result("current_user", "postgres")
-                .await;
-        }
-        if upper.contains("FROM PG_CATALOG.PG_SETTINGS") {
-            if upper.contains("MAX_INDEX_KEYS") {
-                return self.send_single_value_result("setting", "32").await;
-            }
-            if upper.contains("DEFAULT_TRANSACTION_ISOLATION") {
-                return self
-                    .send_single_value_result("setting", "read committed")
-                    .await;
-            }
+            return self.send_single_value_result(single.column(), &value).await;
         }
 
         if upper.starts_with("EXPLAIN") {
@@ -3591,8 +3796,7 @@ impl PostgresProtocol {
                                 )
                             } else {
                                 warn!("DdlService execution failed: {e:#}");
-                                let message = format!("DDL failed: {e}");
-                                (execution_error_sqlstate(&message), message)
+                                (execution_error_sqlstate(&e), format!("DDL failed: {e}"))
                             };
                             return self.send_error("ERROR", sqlstate, &message).await;
                         }
@@ -6165,7 +6369,27 @@ impl PostgresProtocol {
             Err(e) => {
                 // ADR-018 Phase 2: Only suppress "already exists" error if IF NOT EXISTS was specified
                 if if_not_exists && e.to_string().contains("already exists") {
-                    self.send_command_complete("CREATE TABLE").await
+                    // Collection names are unique across tenants
+                    // (TD-COLLNAME-1): IF NOT EXISTS is a no-op only when
+                    // THIS tenant has the table. A name another tenant holds
+                    // is refused like the REST 409, without naming it.
+                    let own = self
+                        .collection_port
+                        .get_collection(table_name, Some(&tenant))
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if own {
+                        self.send_command_complete("CREATE TABLE").await
+                    } else {
+                        self.send_error(
+                            "ERROR",
+                            "42P07",
+                            &format!("relation \"{table_name}\" already exists"),
+                        )
+                        .await
+                    }
                 } else {
                     warn!("Failed to create collection '{}': {}", table_name, e);
                     self.send_error("ERROR", "42P07", &format!("Failed to create table: {}", e))
@@ -6696,8 +6920,11 @@ impl PostgresProtocol {
                                 // TD-DML-1: an integrity violation (INSERT or any
                                 // UPSERT spelling) carries its own SQLSTATE
                                 // (23505/23503/23514/21000) so drivers can key
-                                // on it.
-                                let code = dml_error_sqlstate(&e, "42P01");
+                                // on it. A missing table or column has its own
+                                // class; anything else is an internal error (the
+                                // old 42P01 catch-all called a bad value a
+                                // missing table).
+                                let code = dml_error_sqlstate(&e, "XX000");
                                 self.send_error(
                                     "ERROR",
                                     code,
@@ -7525,6 +7752,38 @@ impl PostgresProtocol {
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
     async fn describe_select_shape(&self, query: &str) -> DescribedShape {
+        // Describe what Execute will run: Execute routes the statement
+        // without its leading comments or enclosing parentheses, and runs a
+        // `SHOW` as the `SELECT` the translator makes of it.
+        let query = dispatchable_statement(query);
+        let translated_show;
+        let query = if query.to_ascii_uppercase().starts_with("SHOW ") {
+            match self.translator.translate(query) {
+                Ok(translated) => {
+                    translated_show = translated;
+                    if SingleValueQuery::classify(&translated_show.to_ascii_uppercase()).is_none()
+                        && let Some((column, _)) =
+                            Self::extract_simple_constant_select(&translated_show)
+                    {
+                        // `SELECT '<value>' AS <setting>`: one text column.
+                        return DescribedShape::Fields(vec![(
+                            FieldDescription::new(&column, PgType::Text),
+                            PgType::Text,
+                        )]);
+                    }
+                    translated_show.as_str()
+                }
+                Err(_) => return DescribedShape::Unknown,
+            }
+        } else {
+            query
+        };
+        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase()) {
+            return DescribedShape::Fields(vec![(
+                FieldDescription::new(single.column(), PgType::Text),
+                PgType::Text,
+            )]);
+        }
         match crate::network::postgres::pgvector_params::described_result_fields(query) {
             Ok(fields) if !fields.is_empty() => {
                 return DescribedShape::Fields(
@@ -8058,8 +8317,8 @@ impl PostgresProtocol {
             // connection on every Execute-time error; the simple path has
             // always answered XX000 and kept it open).
             Err(error) => {
-                let message = format!("execution failed: {error:#}");
-                self.send_error("ERROR", execution_error_sqlstate(&message), &message)
+                let message = format!("execution failed: {error}");
+                self.send_error("ERROR", execution_error_sqlstate(&error), &message)
                     .await?;
                 self.transaction_fail_if_active().await;
                 Ok(())
@@ -8378,7 +8637,7 @@ impl PostgresProtocol {
         } else if let Some(message) = message.strip_prefix("0A000: ") {
             self.send_error("ERROR", "0A000", message).await
         } else {
-            self.send_error("ERROR", execution_error_sqlstate(message), message)
+            self.send_error("ERROR", message_error_sqlstate(message), message)
                 .await
         }
     }
@@ -8647,6 +8906,14 @@ impl PostgresProtocol {
         self.write_buffer.put_i32(len as i32);
         self.write_buffer.put_slice(tag.as_bytes());
         self.write_buffer.put_u8(0);
+        self.flush_write_buffer().await
+    }
+
+    /// Send EmptyQueryResponse: the answer to a query that holds no
+    /// statement (only whitespace, comments or `;`).
+    async fn send_empty_query_response(&mut self) -> Result<()> {
+        self.write_buffer.put_u8(b'I');
+        self.write_buffer.put_i32(4);
         self.flush_write_buffer().await
     }
 
