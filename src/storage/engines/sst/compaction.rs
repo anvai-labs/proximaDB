@@ -1769,8 +1769,13 @@ impl Compaction {
         let mut best: Option<(std::path::PathBuf, u64)> = None;
         for path in &follow_up.input_files {
             let url = path.to_string_lossy();
-            match super::flush::untrained_segment_size_on(&self.filesystem_factory, &url, min_bytes)
-                .await
+            match super::flush::untrained_segment_size_on(
+                &self.filesystem_factory,
+                &url,
+                None,
+                min_bytes,
+            )
+            .await
             {
                 Ok(Some(size)) => {
                     // Tie-break on path so the choice is deterministic.

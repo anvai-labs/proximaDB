@@ -734,11 +734,19 @@ impl UnifiedTransactionCoordinator {
         // Clean up staging directory. Best-effort (TD-FLUSH-6): every staged
         // segment has already been moved to the final prefix above — the move
         // loop returns `Err` on the first failure, so reaching here means the
-        // commit is already durable. On object stores the staging "directory"
-        // is a *prefix* with no blob of its own, so once the move loop drains
-        // it the delete returns NotFound (404); that is the expected end state,
-        // not a failure. Object-store orphans can remain if cleanup fails.
-        if metadata.operation_type != TransactionStageType::Custom("preserve_staging".to_string()) {
+        // commit is already durable. Only a local base has a real staging
+        // directory to remove. On an object store the staging "directory" is a
+        // *prefix* with no object of its own, and every backend's `delete`
+        // removes exactly one key (S3/Azure/GCS), so the request could only
+        // ever 404: it is skipped there — one DELETE saved per commit.
+        let staging_is_object_prefix =
+            crate::storage::engines::sst::staged_write::StagedSegmentWrite::is_remote_target(
+                &metadata.staging_url,
+            );
+        if !staging_is_object_prefix
+            && metadata.operation_type
+                != TransactionStageType::Custom("preserve_staging".to_string())
+        {
             if let Err(e) = self.filesystem.delete(&metadata.staging_url).await {
                 warn!(
                     staging_url = %metadata.staging_url,
@@ -755,17 +763,6 @@ impl UnifiedTransactionCoordinator {
 
         // Remove from active operations using DashMap
         self.active_operations.remove(operation_id);
-
-        // List the final directory to confirm files are there
-        trace!(
-            "Listing final directory after operation: {}",
-            metadata.final_url
-        );
-        if let Ok(final_entries) = self.filesystem.list(&metadata.final_url).await {
-            debug!("Found {} files in final location", final_entries.len());
-            // Individual file listing removed - way too verbose for production
-            // Use trace if needed for deep debugging
-        }
 
         debug!("Atomic operation completed: {}", operation_id);
         Ok(())

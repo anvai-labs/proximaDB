@@ -1734,6 +1734,112 @@ mod tests {
         }));
     }
 
+    /// The object-store requests one SST flush costs, pinned per kind:
+    /// 3 PUT (staging, final, centroid directory), 2 ranged GET (directory
+    /// build), 3 LIST, 1 DELETE (the staged object's own key), 0 HEAD.
+    ///
+    /// Four requests that bought nothing are gone (before: 3/0/2/2/4/2): a
+    /// HEAD of the staged segment for a size the upload had just reported
+    /// (and an `entries * 1024` guess, metered and billed, when that HEAD
+    /// failed); a DELETE of the staging prefix, which owns no object on
+    /// S3/Azure/GCS and so could only 404; a LIST of the final prefix whose
+    /// only consumer was a debug line; and the training arm's HEAD of each L0
+    /// segment, whose size the listing it walks already carries. The reported
+    /// bytes are the published object's exact length.
+    #[tokio::test]
+    async fn one_object_store_flush_issues_no_head_prefix_delete_or_debug_list() {
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
+
+        let store = TestObjectStore::new();
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", store.clone());
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(1);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4343;
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://flush-requests".to_string();
+        flush_plan.collection_identity = None;
+        let directory = format!("s3://flush-requests/{collection_object_id}/data");
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush succeeds")
+        .expect("a batch was published");
+
+        let requests = store.requests();
+        let count = |kind: RequestKind| requests.iter().filter(|r| r.kind == kind).count();
+        let ledger: Vec<String> = requests
+            .iter()
+            .map(|r| format!("{:?} {} {}", r.kind, r.path, r.bytes))
+            .collect();
+        eprintln!("flush request ledger:\n{}", ledger.join("\n"));
+
+        let [final_key]: [String; 1] = store
+            .keys_under(&directory)
+            .into_iter()
+            .filter(|path| path.ends_with(".pax") && !path.contains("/__flush/"))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("exactly one published segment");
+        assert_eq!(
+            outcome.bytes,
+            store.object(&final_key).expect("published bytes").len() as u64,
+            "the flush reports the published segment's exact size"
+        );
+
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.kind == RequestKind::Head && r.path.contains("/__flush/")),
+            "no HEAD of the staged segment: {ledger:#?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.kind == RequestKind::Delete
+                && r.path.contains("/__flush/")
+                && !r.path.ends_with(".pax")),
+            "no DELETE of the staging prefix: {ledger:#?}"
+        );
+        assert_eq!(
+            (
+                count(RequestKind::Put),
+                count(RequestKind::Get),
+                count(RequestKind::RangeGet),
+                count(RequestKind::Head),
+                count(RequestKind::List),
+                count(RequestKind::Delete),
+            ),
+            (3, 0, 2, 0, 3, 1),
+            "requests per kind (PUT, GET, ranged GET, HEAD, LIST, DELETE): {ledger:#?}"
+        );
+    }
+
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and
     /// survive the rebuilt minimal config DTO — the DTO-drop class this trio
     /// exists to catch (a flushed collection that drops its pool silently

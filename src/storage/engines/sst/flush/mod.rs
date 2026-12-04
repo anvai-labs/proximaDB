@@ -627,35 +627,26 @@ impl SstEngine {
             && crate::storage::engines::sst::staged_write::StagedSegmentWrite::is_remote_target(
                 &staging_url,
             );
-        let retained = if remote_pax {
-            staged
+        //
+        // The segment's byte count is the one the publication itself reports:
+        // the local file's size (stat of the staged file before its rename) or
+        // the bytes the bounded upload sent. No HEAD of the staging key: it
+        // cost one object-store request per flush, and when it failed the flush
+        // reported `entries * 1024` instead — an estimate that reached the
+        // write-bytes meter and the at-rest counter (`flush_materializer`).
+        let (retained, bytes_written) = if remote_pax {
+            let bytes = staged
                 .upload_bounded_retaining_local(&self.filesystem_port())
                 .await
                 .context("Failed to upload PAX to its staging key")?;
-            Some(staged)
+            (Some(staged), bytes)
         } else {
-            staged
+            let bytes = staged
                 .finalize(&self.filesystem_port())
                 .await
                 .context("Failed to publish staged segment")?;
-            None
+            (None, bytes)
         };
-
-        // Get actual bytes written from the filesystem
-        let fs = self.filesystem().get_filesystem(&staging_url)?;
-        let file_metadata = fs.metadata(&staging_url).await.unwrap_or_else(|_| {
-            crate::storage::persistence::filesystem::FileMetadata {
-                path: staging_url.clone(),
-                size: entries_written * 1024, // Estimate if metadata unavailable
-                created: None,
-                modified: None,
-                is_directory: false,
-                permissions: None,
-                etag: None,
-                storage_class: None,
-            }
-        });
-        let bytes_written = file_metadata.size;
 
         let publication_invalidation =
             crate::storage::engines::sst::search::SegmentListingPublicationGuard::new(
@@ -667,7 +658,9 @@ impl SstEngine {
             // The deterministic segment object is the recovery commit record.
             // Create-only publication closes the crash window between flush and
             // WAL retirement without a second marker object.
-            let staged_bytes = fs
+            let staged_bytes = self
+                .filesystem()
+                .get_filesystem(&staging_url)?
                 .read(&staging_url)
                 .await
                 .context("reading staged recovery segment")?;
@@ -1290,7 +1283,13 @@ impl SstEngine {
             if !path.url.ends_with(".pax") || !is_l0_segment_url(&path.url) {
                 continue;
             }
-            if let Ok(true) = self.segment_is_untrained(&path.url, min_bytes).await {
+            // The listing already carries the size: a segment below the floor
+            // costs no request, and one above it skips the stat (one HEAD per
+            // L0 segment per flush before).
+            if let Ok(true) = self
+                .segment_is_untrained(&path.url, path.size_bytes, min_bytes)
+                .await
+            {
                 tracing::info!(
                     segment = %path.url,
                     "TD-COMPACT-5: untrained L0 segment above size floor — arming training compaction"
@@ -1302,9 +1301,15 @@ impl SstEngine {
     }
 
     /// TD-COMPACT-5: is this segment untrained (no A0 coarse directory) and
-    /// big enough to be worth a training pass? One stat + one 72-byte read.
-    async fn segment_is_untrained(&self, path: &str, min_bytes: u64) -> Result<bool> {
-        segment_is_untrained_on(self.filesystem(), path, min_bytes).await
+    /// big enough to be worth a training pass? One 72-byte read, plus a stat
+    /// when `listed_size` is unknown.
+    async fn segment_is_untrained(
+        &self,
+        path: &str,
+        listed_size: Option<u64>,
+        min_bytes: u64,
+    ) -> Result<bool> {
+        segment_is_untrained_on(self.filesystem(), path, listed_size, min_bytes).await
     }
 }
 
@@ -1323,39 +1328,49 @@ pub(crate) fn training_compaction_min_bytes() -> u64 {
 /// The size of `path` when it is an untrained segment worth promoting (no A0
 /// coarse directory and at least `min_bytes`), else `None`. Callers that pick
 /// a promotion candidate need the size too, for the task's `input_bytes`.
+/// `listed_size` is the size a directory listing reported for this immutable
+/// object; when given, no stat (HEAD) is issued.
 pub(crate) async fn untrained_segment_size_on(
     filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
     path: &str,
+    listed_size: Option<u64>,
     min_bytes: u64,
 ) -> Result<Option<u64>> {
     use proximadb_storage_common::segment_layout::{SEG_HEADER_PREFIX_LEN, SegmentHeaderPrefix};
     let fs = filesystem.get_filesystem(path)?;
-    let meta = fs.metadata(path).await?;
-    if meta.size < min_bytes {
+    let size = match listed_size {
+        Some(size) => size,
+        None => fs.metadata(path).await?.size,
+    };
+    if size < min_bytes {
         return Ok(None);
     }
     let header_bytes = fs
-        .read_range(path, 0, (SEG_HEADER_PREFIX_LEN as u64).min(meta.size))
+        .read_range(path, 0, (SEG_HEADER_PREFIX_LEN as u64).min(size))
         .await?;
     Ok(match SegmentHeaderPrefix::parse(&header_bytes) {
-        Ok(h) if h.a0_len == 0 => Some(meta.size),
+        Ok(h) if h.a0_len == 0 => Some(size),
         _ => None,
     })
 }
 
 /// TD-COMPACT-5: is this segment untrained (no A0 coarse directory) and at
-/// least `min_bytes`? One stat + one 72-byte read. Defined ONCE, as the
+/// least `min_bytes`? One 72-byte read, plus a stat when `listed_size` is
+/// unknown. Defined ONCE, as the
 /// boolean view of [`untrained_segment_size_on`], so the flush trigger and
 /// the compaction worker's floor bound cannot disagree on what "untrained"
 /// means (#2418 review round 16).
 pub(crate) async fn segment_is_untrained_on(
     filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
     path: &str,
+    listed_size: Option<u64>,
     min_bytes: u64,
 ) -> Result<bool> {
-    Ok(untrained_segment_size_on(filesystem, path, min_bytes)
-        .await?
-        .is_some())
+    Ok(
+        untrained_segment_size_on(filesystem, path, listed_size, min_bytes)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Whether a segment URL names an L0 file the compaction executor can act
@@ -2758,7 +2773,7 @@ mod tests {
         let storage_url = data_dir.to_str().unwrap();
         assert!(
             engine
-                .segment_is_untrained(flushed.to_str().unwrap(), 0)
+                .segment_is_untrained(flushed.to_str().unwrap(), None, 0)
                 .await
                 .unwrap(),
             "a flush-written L0 carries no A0 directory (the premise)"
