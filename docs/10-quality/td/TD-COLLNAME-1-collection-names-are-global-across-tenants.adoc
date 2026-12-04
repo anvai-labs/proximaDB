@@ -9,7 +9,7 @@
 |===
 | Field | Value
 | Status | **Open.** Fix batch 3 (2026-12-03) made the refusal a 409 instead of a 500 and left the name space global; the per-tenant name space below is not built.
-| Relates to | TD-CAT-2b (`PROXIMADB_CATALOG_TENANT_NAMESPACES`), link:TD-COLLID-1-duplicate-collection-id-rows-stay-hidden.adoc[TD-COLLID-1], TD-064 (pgwire tenant-prefixed tables), link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1]
+| Relates to | TD-CAT-2 (its `PROXIMADB_CATALOG_TENANT_NAMESPACES` slice), link:TD-COLLID-1-duplicate-collection-id-rows-stay-hidden.adoc[TD-COLLID-1], TD-064 (pgwire tenant-prefixed tables), link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1]
 |===
 
 == Finding (smoke of a multi-tenant server)
@@ -50,7 +50,7 @@ Scoping only the existence check would make things worse:
 
 == What closing it takes
 
-. Key collection assets by tenant for every named tenant (promote TD-CAT-2b), with a
+. Key collection assets by tenant for every named tenant (promote the `PROXIMADB_CATALOG_TENANT_NAMESPACES` slice of TD-CAT-2), with a
   read fallback for assets written under the bare key.
 . Resolve a name only within a tenant: a tenant-scoped `read_collection_asset`, and every
   resolver above either takes the request tenant or resolves ids only.
