@@ -426,6 +426,38 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
         .unwrap_or(fallback)
 }
 
+/// The SQLSTATE of a missing column (42703) or a missing table (42P01),
+/// read from an execution error's message; `None` for any other error.
+///
+/// The executors report these as text (the relational frontend's
+/// `column not found: …` / `table not found: …`, the legacy readers'
+/// `Table 'x' does not exist`, DataFusion's `No field named …`), so this is
+/// the one place that reads them; every generic error site asks it before
+/// falling back to XX000. A column is checked first: its message may also
+/// name the table.
+fn not_found_sqlstate(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    let column_missing = lower.contains("column not found")
+        || lower.contains("no field named")
+        || lower.contains("unknown column")
+        || lower.contains("not found in schema")
+        || (lower.contains("column") && lower.contains("does not exist"));
+    if column_missing {
+        return Some("42703");
+    }
+    let table_missing = lower.contains("table not found")
+        || lower.contains("relation not found")
+        || lower.contains("collection not found")
+        || ((lower.contains("table") || lower.contains("relation"))
+            && lower.contains("does not exist"));
+    table_missing.then_some("42P01")
+}
+
+/// [`not_found_sqlstate`], else XX000 (internal error).
+fn execution_error_sqlstate(message: &str) -> &'static str {
+    not_found_sqlstate(message).unwrap_or("XX000")
+}
+
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
 /// CONTINUE IDENTITY] [CASCADE | RESTRICT]` statement, or `None` when `query`
 /// is not a TRUNCATE.
@@ -650,6 +682,72 @@ fn classify_transaction_statement(query: &str) -> Option<TransactionStatement> {
             ))
         }
         _ => None,
+    }
+}
+
+/// What the dispatcher does with a statement no executor claimed.
+///
+/// The dispatcher used to answer `OK` to every such statement, so a typo
+/// (`SELEC * FROM emp`) or a statement ProximaDB does not implement read as
+/// a success that did nothing. Only the session statements drivers and
+/// pools send on their own are still accepted, each with PostgreSQL's
+/// command tag; everything else is an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnroutedStatement {
+    /// The empty string the translator leaves for a `SET` inside a batch.
+    Empty,
+    /// `SET name = value` / `SET name TO value` (the extended protocol).
+    Set,
+    /// `SHOW name` (the extended protocol; the simple path translates it).
+    Show,
+    /// Accepted without effect, answered with this command tag:
+    /// connection-reset and maintenance statements whose effect ProximaDB
+    /// has no state for (`RESET`, `DISCARD`, `DEALLOCATE`, `CLOSE`,
+    /// `UNLISTEN`, `ANALYZE`, `VACUUM`).
+    Accepted(&'static str),
+    /// A PostgreSQL statement ProximaDB does not implement (SQLSTATE 0A000).
+    Unsupported(String),
+    /// Not a statement ProximaDB or PostgreSQL knows (SQLSTATE 42601).
+    Unrecognized(String),
+}
+
+/// Classify a statement that reached the end of the dispatcher.
+fn classify_unrouted_statement(query: &str) -> UnroutedStatement {
+    let normalized = query.trim().trim_end_matches(';').trim();
+    let upper = normalized.to_ascii_uppercase();
+    let mut words = upper.split_whitespace();
+    let Some(first) = words.next() else {
+        return UnroutedStatement::Empty;
+    };
+    let second = words.next().unwrap_or_default();
+    let first_word = normalized
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    match first {
+        "SET" => UnroutedStatement::Set,
+        "SHOW" => UnroutedStatement::Show,
+        "RESET" => UnroutedStatement::Accepted("RESET"),
+        "DISCARD" => UnroutedStatement::Accepted(if second == "ALL" {
+            "DISCARD ALL"
+        } else {
+            "DISCARD"
+        }),
+        "DEALLOCATE" => UnroutedStatement::Accepted(if second == "ALL" {
+            "DEALLOCATE ALL"
+        } else {
+            "DEALLOCATE"
+        }),
+        "CLOSE" => UnroutedStatement::Accepted("CLOSE CURSOR"),
+        "UNLISTEN" => UnroutedStatement::Accepted("UNLISTEN"),
+        "ANALYZE" | "ANALYSE" => UnroutedStatement::Accepted("ANALYZE"),
+        "VACUUM" => UnroutedStatement::Accepted("VACUUM"),
+        "VALUES" | "TABLE" | "CALL" | "DO" | "MERGE" | "GRANT" | "REVOKE" | "LOCK" | "DECLARE"
+        | "FETCH" | "MOVE" | "LISTEN" | "NOTIFY" | "PREPARE" | "EXECUTE" | "REFRESH"
+        | "REINDEX" | "CLUSTER" | "COMMENT" | "CHECKPOINT" | "LOAD" | "SECURITY" | "IMPORT"
+        | "REASSIGN" | "SAVEPOINT" | "RELEASE" => UnroutedStatement::Unsupported(first_word),
+        _ => UnroutedStatement::Unrecognized(first_word),
     }
 }
 
@@ -2315,7 +2413,8 @@ impl PostgresProtocol {
                 // (review S4a F2).
                 Ok(Err(e)) if e.downcast_ref::<AtomicCommitFatal>().is_some() => return Err(e),
                 Ok(Err(e)) => {
-                    self.send_error("ERROR", "XX000", &format!("execution failed: {}", e))
+                    let message = format!("execution failed: {e:#}");
+                    self.send_error("ERROR", execution_error_sqlstate(&message), &message)
                         .await?;
                     self.transaction_fail_if_active().await;
                     break;
@@ -3492,7 +3591,8 @@ impl PostgresProtocol {
                                 )
                             } else {
                                 warn!("DdlService execution failed: {e:#}");
-                                ("XX000", format!("DDL failed: {e}"))
+                                let message = format!("DDL failed: {e}");
+                                (execution_error_sqlstate(&message), message)
                             };
                             return self.send_error("ERROR", sqlstate, &message).await;
                         }
@@ -3549,8 +3649,62 @@ impl PostgresProtocol {
             return self.execute_copy(query).await;
         }
 
-        // Handle other commands
-        self.send_command_complete("OK").await
+        // Every executor above declined the statement.
+        self.execute_unrouted_statement(query, controls).await
+    }
+
+    /// Answer a statement no executor claimed: the session statements
+    /// drivers send are accepted (see [`UnroutedStatement`]); anything else
+    /// is an error, never a silent `OK`.
+    async fn execute_unrouted_statement(
+        &mut self,
+        query: &str,
+        controls: ExecutionControls,
+    ) -> Result<()> {
+        match classify_unrouted_statement(query) {
+            UnroutedStatement::Empty => self.send_command_complete("OK").await,
+            UnroutedStatement::Set => match self.execute_set_parameter(query).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.send_error("ERROR", "42601", &format!("SET failed: {e}"))
+                        .await
+                }
+            },
+            UnroutedStatement::Show => {
+                let translated = self.translator.translate(query)?;
+                if translated
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT")
+                {
+                    Box::pin(self.execute_query_with_controls_inner(&translated, controls)).await
+                } else {
+                    self.send_error(
+                        "ERROR",
+                        "42601",
+                        &format!("syntax error: cannot read setting from {query:?}"),
+                    )
+                    .await
+                }
+            }
+            UnroutedStatement::Accepted(tag) => self.send_command_complete(tag).await,
+            UnroutedStatement::Unsupported(word) => {
+                self.send_error(
+                    "ERROR",
+                    "0A000",
+                    &format!("{word} statements are not supported"),
+                )
+                .await
+            }
+            UnroutedStatement::Unrecognized(word) => {
+                self.send_error(
+                    "ERROR",
+                    "42601",
+                    &format!("syntax error at or near \"{word}\""),
+                )
+                .await
+            }
+        }
     }
 
     async fn ensure_relational_backing_collection(
@@ -3613,6 +3767,25 @@ impl PostgresProtocol {
                 let msg = e.to_string();
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("already exists") || msg.contains("COLLECTION_EXISTS") {
+                    // Collection names are unique across tenants: a name
+                    // another tenant holds leaves this table without a
+                    // backing collection, so it is absent from this
+                    // tenant's REST list (TD-COLLNAME-1). Say so.
+                    if tenant_id.is_some()
+                        && matches!(
+                            self.collection_port
+                                .get_collection(table_name, tenant_id)
+                                .await,
+                            Ok(None)
+                        )
+                    {
+                        warn!(
+                            table = %table_name,
+                            tenant = ?tenant_id,
+                            "relational table created without a backing collection: \
+                             the collection name is held by another tenant (TD-COLLNAME-1)"
+                        );
+                    }
                     Ok(())
                 } else {
                     warn!(
@@ -7885,7 +8058,8 @@ impl PostgresProtocol {
             // connection on every Execute-time error; the simple path has
             // always answered XX000 and kept it open).
             Err(error) => {
-                self.send_error("ERROR", "XX000", &format!("execution failed: {error}"))
+                let message = format!("execution failed: {error:#}");
+                self.send_error("ERROR", execution_error_sqlstate(&message), &message)
                     .await?;
                 self.transaction_fail_if_active().await;
                 Ok(())
@@ -8204,7 +8378,8 @@ impl PostgresProtocol {
         } else if let Some(message) = message.strip_prefix("0A000: ") {
             self.send_error("ERROR", "0A000", message).await
         } else {
-            self.send_error("ERROR", "XX000", message).await
+            self.send_error("ERROR", execution_error_sqlstate(message), message)
+                .await
         }
     }
 

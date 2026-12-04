@@ -2069,3 +2069,75 @@ fn a_spill_backlog_refusal_is_a_retryable_insufficient_resources_error() {
         "42P01"
     );
 }
+
+/// A statement no executor claims is an error, except the session
+/// statements drivers and pools send on their own (asyncpg's reset batch,
+/// pgbouncer/Npgsql `DISCARD ALL`, JDBC `SET`), which keep PostgreSQL's tags.
+#[test]
+fn unrouted_statements_are_errors_unless_drivers_send_them() {
+    use UnroutedStatement as U;
+    assert_eq!(
+        classify_unrouted_statement("SELEC * FROM emp"),
+        U::Unrecognized("SELEC".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("foo bar;"),
+        U::Unrecognized("foo".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("LISTEN chan"),
+        U::Unsupported("LISTEN".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("values (1)"),
+        U::Unsupported("values".to_string())
+    );
+    assert_eq!(classify_unrouted_statement(""), U::Empty);
+    assert_eq!(classify_unrouted_statement("  ;"), U::Empty);
+    assert_eq!(
+        classify_unrouted_statement("SET extra_float_digits = 3"),
+        U::Set
+    );
+    assert_eq!(classify_unrouted_statement("show server_version"), U::Show);
+    for (sql, tag) in [
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("discard plans", "DISCARD"),
+        ("RESET ALL", "RESET"),
+        ("DEALLOCATE ALL", "DEALLOCATE ALL"),
+        ("DEALLOCATE s1", "DEALLOCATE"),
+        ("CLOSE ALL", "CLOSE CURSOR"),
+        ("UNLISTEN *", "UNLISTEN"),
+        ("ANALYZE", "ANALYZE"),
+        ("VACUUM t", "VACUUM"),
+    ] {
+        assert_eq!(classify_unrouted_statement(sql), U::Accepted(tag), "{sql}");
+    }
+}
+
+/// Missing columns and tables have their own SQLSTATEs; other execution
+/// errors stay XX000.
+#[test]
+fn missing_column_and_table_errors_map_to_their_sqlstates() {
+    for message in [
+        "column not found: t.nosuch",
+        "Schema error: No field named nosuch. Valid fields are t.id.",
+        "Column 'nosuch' was not found in schema [\"id\"]",
+        "column \"nosuch\" of relation \"t\" does not exist",
+    ] {
+        assert_eq!(execution_error_sqlstate(message), "42703", "{message}");
+    }
+    for message in [
+        "table not found: nosuch",
+        "Table 'nosuch' does not exist",
+        "relation \"nosuch\" does not exist",
+        "Collection not found: nosuch",
+    ] {
+        assert_eq!(execution_error_sqlstate(message), "42P01", "{message}");
+    }
+    for message in [
+        "division by zero",
+        "duplicate key value violates unique constraint",
+    ] {
+        assert_eq!(execution_error_sqlstate(message), "XX000", "{message}");
+    }
+}
