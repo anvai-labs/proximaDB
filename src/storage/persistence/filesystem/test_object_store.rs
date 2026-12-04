@@ -63,6 +63,7 @@ pub(crate) struct TestObjectStore {
     state: Mutex<State>,
     upload_count: AtomicUsize,
     failing_upload: AtomicUsize,
+    fail_next_write: std::sync::atomic::AtomicBool,
 }
 
 impl TestObjectStore {
@@ -71,6 +72,7 @@ impl TestObjectStore {
             state: Mutex::new(State::default()),
             upload_count: AtomicUsize::new(0),
             failing_upload: AtomicUsize::new(0),
+            fail_next_write: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -108,6 +110,11 @@ impl TestObjectStore {
     /// Reject one numbered bounded upload before any bytes become visible.
     pub(crate) fn fail_upload_number(&self, number: usize) {
         self.failing_upload.store(number, Ordering::SeqCst);
+    }
+
+    /// Reject the next single-request `write` before any bytes become visible.
+    pub(crate) fn fail_next_write(&self) {
+        self.fail_next_write.store(true, Ordering::SeqCst);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -182,6 +189,12 @@ impl FileSystem for TestObjectStore {
     }
 
     async fn write(&self, path: &str, data: &[u8], _options: Option<FileOptions>) -> FsResult<()> {
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            self.record(RequestKind::FailedUpload, path, 0);
+            return Err(FilesystemError::Network(format!(
+                "test object store: write of {path} failed before it completed"
+            )));
+        }
         let bytes = data.len() as u64;
         self.state().objects.insert(path.to_string(), data.to_vec());
         self.record(RequestKind::Put, path, bytes);

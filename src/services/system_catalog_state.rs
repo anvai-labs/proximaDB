@@ -54,6 +54,14 @@ pub enum CatalogDelta {
     UpsertNamespace { namespace: Box<CatalogNamespace> },
     /// Drop a namespace and all of its tables.
     DropNamespace { levels: Vec<String> },
+    /// Reserve ids handed out before any row records them. Folds into the
+    /// identity high-water only, so the ids stay retired across a restart and
+    /// a compaction. `allocate_object_id` and the typed collection pre-mint
+    /// commit one before returning: a collection's storage is built under its
+    /// id before its row commits, and a relational table's backing collection
+    /// records its id only as a property of the table row. Zero reserves
+    /// nothing in that field.
+    ReserveIds { object_id: u64, collection_id: u32 },
     /// Create or replace a table/collection.
     UpsertTable {
         identifier: TableIdentifier,
@@ -100,6 +108,7 @@ impl CatalogDelta {
                 format!("ns:{}", namespace.levels.join("."))
             }
             CatalogDelta::DropNamespace { levels } => format!("ns-delete:{}", levels.join(".")),
+            CatalogDelta::ReserveIds { .. } => "reserve-ids".to_string(),
             CatalogDelta::UpsertTable { identifier, .. } => {
                 format!("table:{}", identifier.to_fqn())
             }
@@ -427,6 +436,16 @@ impl CatalogInner {
             }
             CatalogDelta::UpsertStatistics { identifier, stats } => {
                 self.statistics.insert(identifier, *stats);
+            }
+            CatalogDelta::ReserveIds {
+                object_id,
+                collection_id,
+            } => {
+                self.ids_high_water.merge_max(IdsHighWater {
+                    object_id,
+                    collection_id,
+                    namespace_id: 0,
+                });
             }
             CatalogDelta::SetTableProperty {
                 identifier,

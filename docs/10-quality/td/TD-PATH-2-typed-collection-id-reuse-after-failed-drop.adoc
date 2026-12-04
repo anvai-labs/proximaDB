@@ -1,5 +1,5 @@
 = TD-PATH-2: A typed collection id can be reused after a failed drop, so the new collection inherits the old one's segments
-:status: Partial — durable identity high-water shipped for BOTH catalogs (#2316 SystemCatalog, #2336 NativeCatalog); older-binary publishers addressed for both (fix/tdpath2-older-binary-publishers: SystemCatalog durable high-water sidecar + eager NativeCatalog typed-id fold + writer-version stamp); reserved-uncommitted ids remain
+:status: Partial — durable identity high-water shipped for BOTH catalogs (#2316 SystemCatalog, #2336 NativeCatalog); older-binary publishers addressed for both (fix/tdpath2-older-binary-publishers: SystemCatalog durable high-water sidecar + eager NativeCatalog typed-id fold + writer-version stamp); reserved-uncommitted ids closed by reservation at allocation (see that section); the old-binary interregnum residual remains
 :filed: 2026-10-30
 :priority: P2 — latent while `PROXIMADB_TYPED_PATHS` is default-off; P1 before it defaults on
 
@@ -107,6 +107,41 @@ Rollback (new → old) is the asymmetric direction and the one that can destroy 
   mixed windows applies. Between two aware opens, a second old-binary mint can also still
   collide with a live-but-unloaded collection before any aware open re-bounds — bounded by
   "run one aware binary open after any rollback window before trusting new mints".
+
+== Reservation at allocation (fix/catalog-id-and-document-wal-durability, 2026-12-03)
+
+Closes the "reserved-but-uncommitted ids" item above, and a second, worse path the
+smoke test found: a relational table's backing collection records its id only as
+the table row's `collection.id` property, never as an object id, so the boot floor
+(`max_object_id() + 1`) re-issued it after ANY restart, graceful or not.
+
+* `CatalogAuthority::allocate_collection_identity(account, namespace_key)` mints a
+  new collection's `object_id` and its typed triple and reserves both durably in
+  ONE write before returning. `CollectionService` uses it for every create (the
+  REST create and the pgwire backing collection share the path). Fail closed: an
+  id whose reservation is not durable is never returned, and the create is
+  refused (it used to fall back to the legacy storage path when the typed
+  pre-mint failed).
+* `SystemCatalog`: one `CatalogDelta::ReserveIds { object_id, collection_id }`
+  commit, folded into `IdsHighWater` (carried by snapshots, so it survives WAL
+  compaction). Per create, on top of the row commit: local = one WAL append +
+  fsync + the high-water sidecar write; object store = one snapshot publish
+  (measured by `a_collection_identity_is_reserved_in_one_publish`).
+* `NativeCatalog`: one high-water sidecar write (tmp + fsync + rename), fail
+  closed; `allocate_object_id` and `mint_collection_typed_identity` also persist
+  before returning.
+
+=== Declared break: catalog WAL format
+
+`CatalogDelta::ReserveIds` is a new variant of the system catalog WAL delta. A
+binary built before it cannot decode a WAL (or replay a delta) that contains one
+and fails to open the catalog; there is no gate (pre-GA: breaks are documented,
+not gated). Rolling back across this change therefore needs a checkpoint first
+(the snapshot carries only the high-water, which older binaries ignore) — or a
+catalog WAL with no `ReserveIds` entry since the last checkpoint.
+
+Catalogs damaged before this fix (two rows claiming one collection id) are not
+repaired here: link:TD-COLLID-1-duplicate-collection-id-rows-stay-hidden.adoc[TD-COLLID-1].
 
 == Not in scope
 

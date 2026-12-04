@@ -283,6 +283,30 @@ pub(crate) async fn collection_service_in_tempdir() -> anyhow::Result<CatalogBac
     service_over(temp_dir, catalog_manager, wal_path).await
 }
 
+impl CatalogBackedService {
+    /// A restart of a [`collection_service_in_tempdir`] service: the service
+    /// and the catalog are dropped, the system catalog is reopened from its
+    /// WAL, and a new service is built over the same tempdir. Only what the
+    /// catalog made durable survives, exactly as across a server restart.
+    pub(crate) async fn restarted(self) -> anyhow::Result<CatalogBackedService> {
+        let CatalogBackedService {
+            temp_dir,
+            service,
+            catalog_manager,
+            wal_path,
+        } = self;
+        drop(service);
+        drop(catalog_manager);
+        let system_catalog =
+            crate::services::system_catalog::SystemCatalog::open("default", &wal_path).await?;
+        let catalog_manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
+        catalog_manager
+            .register(std::sync::Arc::new(system_catalog))
+            .await?;
+        service_over(temp_dir, catalog_manager, wal_path).await
+    }
+}
+
 /// The default backend's type over an injected WAL appender (no on-disk WAL),
 /// for tests that need the catalog's commits to fail or to be inspected.
 pub(crate) async fn collection_service_on_system_catalog_with(

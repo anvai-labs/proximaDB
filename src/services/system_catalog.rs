@@ -2013,7 +2013,20 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         // Reserve from the exact sequence create_table uses. The later create
         // adopts this caller-supplied id, so collection lifecycle cannot race a
         // relational DDL path through an independent process-global allocator.
-        self.mint_object_id(None)
+        let object_id = self.mint_object_id(None)?;
+        // Durable before the id is used. The floor recovered at boot comes
+        // from what the WAL records, and the caller builds storage under this
+        // id before its row commits; a relational table's backing collection
+        // never records it as an object id at all (only as the table row's
+        // `collection.id` property). Without this append a restart re-issued
+        // the id to the next collection. Cost: one WAL append + fsync (and on
+        // an object-store catalog the snapshot publish every commit makes).
+        self.commit(CatalogDelta::ReserveIds {
+            object_id,
+            collection_id: 0,
+        })
+        .await?;
+        Ok(object_id)
     }
     async fn mint_collection_typed_identity(
         &self,
@@ -2024,8 +2037,49 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         if account.is_empty() {
             return Ok(None);
         }
-        self.resolve_typed_triple(account, namespace_key, None, None)
-            .await
+        let minted = self
+            .resolve_typed_triple(account, namespace_key, None, None)
+            .await?;
+        // The pre-mint names the typed storage root before the row commits:
+        // reserve the collection id durably first, as `allocate_object_id`
+        // does for the object id.
+        if let Some((_, _, collection_id)) = minted {
+            self.commit(CatalogDelta::ReserveIds {
+                object_id: 0,
+                collection_id,
+            })
+            .await?;
+        }
+        Ok(minted)
+    }
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> Result<(u64, Option<(u32, u16, u32)>)> {
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "system catalog '{}' is read-only; collection ids must be allocated on the owning pod",
+                self.name
+            ));
+        }
+        // Both ids a collection create needs, reserved by ONE commit: on an
+        // object-store catalog every commit is a snapshot publish under the
+        // write lock, so one reservation per id would double that cost.
+        let object_id = self.mint_object_id(None)?;
+        let account = account.trim();
+        let typed = if account.is_empty() {
+            None
+        } else {
+            self.resolve_typed_triple(account, namespace_key, None, None)
+                .await?
+        };
+        self.commit(CatalogDelta::ReserveIds {
+            object_id,
+            collection_id: typed.map_or(0, |(_, _, collection_id)| collection_id),
+        })
+        .await?;
+        Ok((object_id, typed))
     }
     /// Mint-or-return the durable tenant/account stable id through the same
     /// canonical WAL as every other SystemCatalog mutation. This is the normal
@@ -2843,6 +2897,122 @@ mod tests {
         assert!(
             idc > dropped_id,
             "{idc} re-issues (or precedes) the dropped table's id {dropped_id}"
+        );
+        Ok(())
+    }
+
+    /// An object id handed out by `allocate_object_id` is reserved durably
+    /// before it is returned. The collection create path builds storage
+    /// directories under the id before any catalog row records it, and a
+    /// relational table's backing collection records it only as a property;
+    /// a restart in either window (a crash before the row commits is
+    /// simulated here by never committing one) must not re-issue it.
+    #[tokio::test]
+    async fn an_allocated_object_id_is_not_reissued_after_a_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("catalog.wal");
+        let reserved = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            CatalogAuthority::allocate_object_id(&cat).await?
+        };
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let next = CatalogAuthority::allocate_object_id(&reopened).await?;
+        assert!(
+            next > reserved,
+            "{next} re-issues (or precedes) the id {reserved} allocated before the restart"
+        );
+        // A table created after the restart mints above it too.
+        let ns = nslevels(&["t"]);
+        reopened
+            .create_namespace(&ns, std::collections::HashMap::new())
+            .await?;
+        let table = create_named(&reopened, &ns, "a").await?;
+        assert!(table.object_id.is_some_and(|id| id > next));
+        Ok(())
+    }
+
+    /// The typed collection pre-mint names a typed storage root before any
+    /// row records it; its collection id is reserved durably the same way.
+    #[tokio::test]
+    async fn a_pre_minted_typed_collection_id_is_not_reissued_after_a_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("catalog.wal");
+        let reserved = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            CatalogAuthority::mint_collection_typed_identity(&cat, "acct", "acct.default")
+                .await?
+                .map(|(_, _, collection)| collection)
+                .ok_or_else(|| anyhow!("no typed identity minted"))?
+        };
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let next =
+            CatalogAuthority::mint_collection_typed_identity(&reopened, "acct", "acct.default")
+                .await?
+                .map(|(_, _, collection)| collection)
+                .ok_or_else(|| anyhow!("no typed identity minted after the restart"))?;
+        assert!(
+            next > reserved,
+            "{next} re-issues the typed collection id {reserved} pre-minted before the restart"
+        );
+        Ok(())
+    }
+
+    /// On a local catalog a create's reservation is ONE WAL append (one
+    /// fsync, one sidecar write): both ids ride the same `ReserveIds` delta.
+    #[tokio::test]
+    async fn a_collection_identity_is_one_wal_append() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let appender = Arc::new(crate::services::MemoryTableWalAppender::new());
+        let cat = SystemCatalog::new(
+            "default",
+            crate::services::system_catalog_state::SystemCatalogState::new(),
+            appender.clone(),
+        );
+        CatalogAuthority::account_id_u32(&cat, "acct").await?;
+        let before = appender.entries().await.len();
+        let (object_id, typed) =
+            CatalogAuthority::allocate_collection_identity(&cat, "acct", "acct.default").await?;
+        let entries = appender.entries().await;
+        assert_eq!(entries.len() - before, 1, "one WAL append per create");
+        let typed = typed.ok_or_else(|| anyhow!("typed identity minted"))?;
+        assert!(object_id > 0);
+        // A restart from that one entry retires both ids.
+        let state = crate::services::system_catalog_state::SystemCatalogState::new();
+        for entry in entries {
+            if let proximadb_storage_common::CanonicalOperation::CatalogMutation { bytes, .. } =
+                entry.operation
+            {
+                state.apply_committed(entry.sequence_number, CatalogDelta::decode(&bytes)?);
+            }
+        }
+        assert!(state.max_object_id().is_some_and(|id| id >= object_id));
+        assert!(
+            state
+                .max_collection_id_ever()
+                .is_some_and(|id| id >= typed.2)
+        );
+        Ok(())
+    }
+
+    /// The reservation survives a checkpoint that compacts the WAL past it:
+    /// the snapshot carries the high-water.
+    #[tokio::test]
+    async fn an_allocated_object_id_survives_a_checkpoint_and_restart() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let reserved = {
+            let cat = catalog(dir.path()).await;
+            let id = CatalogAuthority::allocate_object_id(&cat).await?;
+            cat.checkpoint().await?;
+            id
+        };
+        let reopened = catalog(dir.path()).await;
+        let next = CatalogAuthority::allocate_object_id(&reopened).await?;
+        assert!(
+            next > reserved,
+            "{next} re-issues the id {reserved} allocated before the checkpoint and restart"
         );
         Ok(())
     }
@@ -4553,6 +4723,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct IoLedger {
         fail_root_puts: AtomicBool,
+        /// LIST / DELETE / COPY requests (PUTs and GETs are recorded below).
+        other_requests: AtomicU64,
         puts: std::sync::Mutex<Vec<(String, usize)>>,
         gets: std::sync::Mutex<Vec<String>>,
     }
@@ -4589,6 +4761,14 @@ mod tests {
         fn reset(&self) {
             self.puts.lock().expect("puts lock").clear();
             self.gets.lock().expect("gets lock").clear();
+            self.other_requests.store(0, Ordering::SeqCst);
+        }
+
+        /// Every request since the last reset.
+        fn requests(&self) -> u64 {
+            self.puts.lock().expect("puts lock").len() as u64
+                + self.gets.lock().expect("gets lock").len() as u64
+                + self.other_requests.load(Ordering::SeqCst)
         }
     }
 
@@ -4653,6 +4833,7 @@ mod tests {
             >,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
         {
+            self.ledger.other_requests.fetch_add(1, Ordering::SeqCst);
             self.inner.delete_stream(paths)
         }
         fn list(
@@ -4660,12 +4841,14 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
+            self.ledger.other_requests.fetch_add(1, Ordering::SeqCst);
             self.inner.list(prefix)
         }
         async fn list_with_delimiter(
             &self,
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
+            self.ledger.other_requests.fetch_add(1, Ordering::SeqCst);
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy_opts(
@@ -4674,6 +4857,7 @@ mod tests {
             to: &object_store::path::Path,
             options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
+            self.ledger.other_requests.fetch_add(1, Ordering::SeqCst);
             self.inner.copy_opts(from, to, options).await
         }
     }
@@ -4724,6 +4908,46 @@ mod tests {
             ),
         );
         SystemCatalog::open_with_snapshot_store("default", wal, store).await
+    }
+
+    /// A collection create's reservation costs ONE commit on an object-store
+    /// catalog, whose every commit publishes a snapshot under the write lock:
+    /// reserving the object id and the typed collection id together costs
+    /// exactly what reserving the object id alone costs. The counts printed
+    /// are the before/after figures (before = one reservation per id).
+    #[tokio::test]
+    async fn a_collection_identity_is_reserved_in_one_publish() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let ledger = Arc::new(IoLedger::default());
+        let owner = open_owner_counting(&dir.path().join("owner.wal"), &ledger, &backing).await?;
+        // The account's one-time registry mint is not part of a create's cost.
+        CatalogAuthority::account_id_u32(&owner, "acct").await?;
+        CatalogAuthority::allocate_collection_identity(&owner, "acct", "acct.default").await?;
+
+        ledger.reset();
+        CatalogAuthority::allocate_object_id(&owner).await?;
+        let object_only = ledger.requests();
+        ledger.reset();
+        CatalogAuthority::mint_collection_typed_identity(&owner, "acct", "acct.default").await?;
+        let typed_only = ledger.requests();
+        ledger.reset();
+        let (_, typed) =
+            CatalogAuthority::allocate_collection_identity(&owner, "acct", "acct.default").await?;
+        let combined = ledger.requests();
+        eprintln!(
+            "object-store catalog requests per create: before {} (object {object_only} + typed \
+             {typed_only}), after {combined}",
+            object_only + typed_only
+        );
+        assert!(typed.is_some(), "the typed identity is minted");
+        assert!(object_only > 0, "a reservation is published");
+        assert_eq!(
+            combined, object_only,
+            "both ids are reserved by one publish, not one per id"
+        );
+        Ok(())
     }
 
     /// Seed two accounts of very different sizes: `big` with `big_tables`

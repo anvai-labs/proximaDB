@@ -2338,6 +2338,20 @@ pub trait CatalogAuthority: Send + Sync {
         namespace_key: &str,
     ) -> anyhow::Result<Option<(u32, u16, u32)>>;
 
+    /// Mint everything a new collection is created under — its `object_id`
+    /// and, when `account` is non-empty, its typed triple (as
+    /// [`Self::mint_collection_typed_identity`]) — and reserve both durably
+    /// in ONE write before returning. Storage is built under these ids before
+    /// any row records them, so a restart must not re-issue them; one
+    /// reservation instead of one per id keeps a create to a single extra
+    /// commit. Fails closed: an id whose reservation is not durable is never
+    /// returned.
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> anyhow::Result<(u64, Option<(u32, u16, u32)>)>;
+
     /// Lookup-or-mint the durable account stable id. `None` only for an
     /// empty/absent account.
     async fn account_id_u32(&self, account: &str) -> anyhow::Result<Option<u32>>;
@@ -2485,6 +2499,22 @@ pub trait Catalog: Send + Sync {
                     .mint_collection_typed_identity(account, namespace_key)
                     .await
             }
+            None => Ok(None),
+        }
+    }
+    /// [`CatalogAuthority::allocate_collection_identity`] on an identity
+    /// authority; `None` when this catalog has none (callers fall back to the
+    /// compatibility allocator, as for [`Self::allocate_object_id`]).
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> anyhow::Result<Option<(u64, Option<(u32, u16, u32)>)>> {
+        match self.identity_authority() {
+            Some(authority) => authority
+                .allocate_collection_identity(account, namespace_key)
+                .await
+                .map(Some),
             None => Ok(None),
         }
     }

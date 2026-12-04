@@ -1817,9 +1817,8 @@ impl CollectionService {
         }
 
         // Create proto collection directly - no Avro conversion needed!
-        // Collection IDs are UUIDs. Legacy base62/time IDs remain resolvable from older metadata,
-        // but new catalog assets use opaque UUID identity and keep names as stable logical aliases.
-        let uuid = self.generate_unique_collection_id().await?;
+        // The collection id (and its typed identity) is minted below, after
+        // admission and before any storage is built under it.
         // TD-COLLTIME-1: Collection.created_at/updated_at are Unix epoch
         // MILLISECONDS (documented on the proto field); this `now` feeds only
         // those two fields. Was timestamp_micros() — rendered as year 58784.
@@ -1898,15 +1897,15 @@ impl CollectionService {
         // path is byte-identical legacy (mixed-read-safe per-collection).
         //
         // The account string is derived from the tenant context inside
-        // `mint_typed_identity_for_collection` (Phase 4 collapses tenant into
+        // `mint_collection_identity` (Phase 4 collapses tenant into
         // account; see the helper for the rationale + the Phase 5 forward-note).
         // ADR-0083 rev2 D3: the composite is ALWAYS minted (not env-gated) —
         // it is the sole collection identity. The PATH layout stays env-gated
         // (typed_paths_enabled), but the composite on StorageAssignment is
         // always Some so admission/flush/compaction can key on it.
-        let typed_identity = self
-            .mint_typed_identity_for_collection(tenant_context, &enriched_config.name, &uuid)
-            .await;
+        let (uuid, typed_identity) = self
+            .mint_collection_identity(tenant_context, &enriched_config.name)
+            .await?;
 
         // TD-TIER-1 SC3-2: a PERFORMANCE create acquires its reservation from
         // the default pool before any collection-KEYED durable side effect
@@ -3536,66 +3535,68 @@ impl CollectionService {
         Ok(())
     }
 
-    /// ADR-031 Phase 4c: pre-mint the typed collection identity
-    /// `(account_u32, namespace_u16, collection_u32)` for a collection being
-    /// created, BEFORE storage-dir creation. The catalog mints the triple from
-    /// the SAME `stable_ids` allocators that `create_table`→`mint_stable_identity`
-    /// later hits, so the values are preserved (idempotent — no double-mint).
+    /// Mint a new collection's id and its typed identity
+    /// `(account_u32, namespace_u16, collection_u32)`, BEFORE storage-dir
+    /// creation.
     ///
-    /// Returns `None` when:
-    /// * no `catalog_manager` is configured (no catalog to mint against), or
-    /// * the tenant context carries no `account_id` (single-tenant / anonymous —
-    ///   the typed path is account-rooted, so no account ⇒ no typed path), or
-    /// * the catalog returns `None` (e.g. account registry lookup fails).
+    /// ADR-031: the collection id is the catalog's stable `object_id` (u64)
+    /// as a decimal string, drawn from the one sequence relational DDL also
+    /// uses. An identity authority mints both and reserves them durably in
+    /// ONE catalog commit (`allocate_collection_identity`): storage is built
+    /// under them before any row records them, so a restart must never
+    /// re-issue them. A failed reservation refuses the create; it never falls
+    /// back to the legacy storage path.
     ///
-    /// `None` ⇒ the caller uses legacy byte-identical paths (mixed-read-safe).
-    async fn mint_typed_identity_for_collection(
+    /// The account is the owning tenant (ADR-031 Phase 4 collapses tenant
+    /// into account; ADR-0083 rev2 D3 assigns "default" when there is no
+    /// tenant context, so the composite is always minted). The namespace key
+    /// is derived the same way `collection_table_identifier` scopes the
+    /// asset, so the pre-minted namespace u16 matches the schema's namespace.
+    ///
+    /// A catalog that is no identity authority (federated/external) keeps the
+    /// compatibility allocator; no catalog at all means no typed identity.
+    async fn mint_collection_identity(
         &self,
         tenant_context: Option<&crate::storage::tenant::TenantContext>,
         collection_name: &str,
-        _collection_id: &str,
-    ) -> Option<CollectionIdentity> {
-        let catalog_manager = self.catalog_manager.as_ref()?;
-        // The account string is the SaaS billing/isolation tier — the top of the
-        // typed path (`accounts/{base62}/…`). ADR-031 Phase 4 collapses the
-        // tenant tier into the account, so the collection's owning TENANT (the
-        // `tenant_context.tenant_id`, mirroring `collection_tenant_id` /
-        // `tenant_id_of`) serves as the account string for typed-path minting.
-        // `None` when no tenant context ⇒ single-tenant/anonymous ⇒ no typed
-        // path (legacy, mixed-read-safe). NOTE: the network-layer
-        // `MiddlewareTenantContext.account_id` is a separate (Phase 5) field not
-        // threaded to the storage-layer `StorageTenantContext` yet; when it is,
-        // prefer it here. Until then the tenant IS the account (Phase 4 collapse).
-        // ADR-0083 rev2 D3: always mint — assign "default" account for
-        // embedded/single-tenant paths (no tenant_context). The composite is
-        // the sole collection identity, so it must be Some on every create.
+    ) -> Result<(String, Option<CollectionIdentity>)> {
+        let Some(catalog_manager) = self.catalog_manager.as_ref() else {
+            return Ok((generate_numeric_collection_id(), None));
+        };
         let account = tenant_context
             .map(|ctx| ctx.tenant_id.as_str())
             .filter(|a| !a.is_empty())
             .unwrap_or("default");
-        // Derive the namespace_key the SAME way `upsert_collection_catalog_asset`
-        // → `collection_table_identifier` scopes the asset: parse the qualified
-        // name, default the namespace to `["default"]` when bare (mirrors
-        // `collection_table_identifier`). Joined on '.' → the catalog namespace
-        // key, so the pre-minted namespace u16 matches the schema's landing ns.
         let parsed = crate::catalog::TableIdentifier::parse(collection_name);
         let namespace_key = if parsed.namespace.is_empty() {
             "default".to_string()
         } else {
             parsed.namespace.join(".")
         };
-
-        let catalog = catalog_manager.default_catalog().await.ok()?;
-        let triple = catalog
-            .mint_collection_typed_identity(account, &namespace_key)
-            .await
-            .ok()
-            .flatten()?;
-        Some(CollectionIdentity {
+        let to_identity = |triple: (u32, u16, u32)| CollectionIdentity {
             account_id: triple.0,
             namespace_id: triple.1,
             collection_id: triple.2,
-        })
+        };
+
+        let catalog = catalog_manager.default_catalog().await?;
+        if let Some((object_id, triple)) = catalog
+            .allocate_collection_identity(account, &namespace_key)
+            .await?
+        {
+            return Ok((object_id.to_string(), triple.map(to_identity)));
+        }
+
+        // Compatibility for federated/external catalogs that do not own a
+        // native object-id sequence. Refresh the legacy allocator from any
+        // observable persisted floor before minting locally.
+        if let Some(max_object_id) = catalog.max_object_id().await? {
+            recover_collection_id_floor(max_object_id);
+        }
+        let triple = catalog
+            .mint_collection_typed_identity(account, &namespace_key)
+            .await?;
+        Ok((generate_numeric_collection_id(), triple.map(to_identity)))
     }
 
     /// Create storage directories for a new collection
@@ -4025,37 +4026,6 @@ impl CollectionService {
             return Ok(Vec::new());
         };
         read_collections_from_catalog(catalog_manager).await
-    }
-
-    /// Generate unique collection ID using UUIDs.
-    ///
-    /// Base62 timestamp IDs are still accepted as legacy identifiers by lookup paths, but new
-    /// catalog assets use UUID strings so identity is opaque, non-time-leaking, and compatible
-    /// with catalog/schema UUID fields across SDKs and embedded mode.
-    async fn generate_unique_collection_id(&self) -> Result<String> {
-        // ADR-031: the collection ID is the stable object_id (u64) as a decimal
-        // string — NOT a UUID. When xCatalog is wired, its object-id sequence is
-        // the one authority shared with relational DDL. This avoids the
-        // time-of-check/time-of-use race inherent in sampling max_object_id and
-        // then minting from an independent collection allocator.
-        if let Some(catalog_manager) = &self.catalog_manager {
-            let catalog = catalog_manager.default_catalog().await?;
-            if let Some(object_id) = catalog.allocate_object_id().await? {
-                return Ok(object_id.to_string());
-            }
-
-            // Compatibility for federated/external catalogs that do not own a
-            // native object-id sequence. Refresh the legacy allocator from any
-            // observable persisted floor before minting locally.
-            if let Some(max_object_id) = catalog.max_object_id().await? {
-                recover_collection_id_floor(max_object_id);
-            }
-        }
-
-        // No native catalog authority: retain the legacy monotonic allocator.
-        // base62 is reserved for path segments only (DrCollectionPath), not the
-        // collection.id variable.
-        Ok(generate_numeric_collection_id())
     }
 }
 
