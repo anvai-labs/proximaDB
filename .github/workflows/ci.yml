@@ -758,6 +758,12 @@ jobs:
             # the #1430 lesson, where a recall lane skipped on the very PR that
             # broke recall because the changed path matched no filter.
             authz_changes:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'tests/common/integration_test_helpers.rs'
+              - 'src/index/**'
+              - 'src/storage/engines/**'
+              - 'crates/storage/proximadb-sst-engine/**'
               - 'crates/binding/proximadb-embedded/Cargo.toml'
               - 'crates/binding/proximadb-embedded/src/**'
               - 'crates/binding/proximadb-embedded/tests/engine_ttl_conformance_test.rs'
@@ -2597,6 +2603,16 @@ jobs:
         # warning.
         run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
 
+      - name: Verify acknowledged PerBatch writes survive server SIGKILL
+        env:
+          RUST_MIN_STACK: "8388608"
+        # ADR-069 D5 / TD-WAL-1 S5: N PerBatch-fsynced batches, SIGKILL the
+        # server mid-stream, restart on the same volume, every acknowledged record
+        # is readable (RPO 0). The SIGKILL test is #[ignore]d (it spawns the
+        # server subprocess), so --include-ignored; it ran in no lane before
+        # 2026-12-02. Green 3/3 locally (~13 s of test time).
+        run: cargo test -p proximadb-server --test wal_fsync_crash_recovery -- --include-ignored --test-threads=1
+
       - name: Server binary unit tests
         env:
           RUST_MIN_STACK: "8388608"
@@ -3278,9 +3294,9 @@ jobs:
           # is swallowed and the job reports red with no diagnostic — which is
           # exactly what happened on the first run of this lane.
           status=0
-          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test auth_failclosed_e2e --test multi_tenant_ownerless_create_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
+          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test abac_vector_pushdown_integration_test --test auth_failclosed_e2e --test multi_tenant_ownerless_create_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
           echo "$output"
-          if echo "$output" | grep -qE "running 0 tests"; then
+          if grep -qE "running 0 tests" <<< "$output"; then
             echo "::error::the authz e2e suite compiled to ZERO tests - the abac-policy feature is not enabled, so this job verified nothing."
             exit 1
           fi
@@ -3538,6 +3554,13 @@ jobs:
   # build, in its own job so it runs alongside the other lanes rather than
   # lengthening them. Do not add a target without running it green first;
   # the failing and vacuous never-run targets are tracked in TD-LANECOV-1.
+  # Added 2026-12-02, each run green locally first (2-3 runs): the tenant-
+  # isolation targets grpc_td121/grpc_td135/search_collection_tenant_scope/
+  # v2_metadata_filter_enforcement (12 tests, ~55 s), documents_convergence_e2e
+  # (its metering test rewritten), and tpc_perf_ledger_e2e's non-ignored tests
+  # (~8 s; includes the TD-SPINE-4 G6 evidence test
+  # manifest_levers_cut_footer_gets_over_pgwire — the advisory perf job runs
+  # only the file's --ignored harnesses).
   rust-integration-test-burndown:
     name: Rust Integration Tests (burn-down)
     runs-on: ubuntu-24.04
@@ -3626,6 +3649,7 @@ jobs:
               --test discovery_drift_watcher_e2e \
               --test discovery_job_republish_test \
               --test distance_metric_consistency_test \
+              --test documents_convergence_e2e \
               --test dual_mode_integration_test \
               --test embedded_engine_parity_test \
               --test embedded_service_profile \
@@ -3637,6 +3661,8 @@ jobs:
               --test filesystem_compat \
               --test fp16_centroid_test \
               --test grpc_methods_test \
+              --test grpc_td121_relational_tenant_isolation_e2e \
+              --test grpc_td135_relational_write_tenant_isolation_e2e \
               --test helix_integration_test \
               --test hmgi_integration_test \
               --test ivf_ingest_asymptotic_test \
@@ -3665,6 +3691,7 @@ jobs:
               --test route_cost_offline_eval \
               --test route_cost_override_pgwire_eval \
               --test route_geometry_calibration_e2e \
+              --test search_collection_tenant_scope_e2e \
               --test sks_fixtures_test \
               --test sks_integration_test \
               --test small_batch_brute_force_test \
@@ -3674,11 +3701,23 @@ jobs:
               --test test_zero_copy_verification \
               --test text_column_integration_test \
               --test tier_transition_invalidation_test \
+              --test tpc_perf_ledger_e2e \
               --test trace_lifecycle_integration_test \
               --test trace_pipeline_integration_test \
               --test transaction_integration_test \
               --test typed_memory_test \
-              --test v2_evaluation_chain_integration_test
+              --test v2_evaluation_chain_integration_test \
+              --test v2_metadata_filter_enforcement_test
+
+      - name: Run proximadb-catalog crate tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # The catalog crate's own unit and integration tests
+        # (crates/control/proximadb-catalog: 520 tests, ~7 s of test time)
+        # ran in no lane before 2026-12-02: the unit lane runs the root crate
+        # only, and the advisory affected-leaf lane is not gating. Green
+        # locally 2/2 before being added.
+        run: cargo nextest run -p proximadb-catalog --retries 0
 
       - name: Job timing (report)
         if: always()

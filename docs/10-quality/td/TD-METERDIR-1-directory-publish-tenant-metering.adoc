@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter defects, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure does not move for data written through the server, so that storage is not charged to the tenant that used it; that is fix step 3 and comes first. <<doubleupload>> records that a staged flush writes each segment's bytes twice, provider spend no meter would create or remove. WAL-driven PAX flushes to an object store use staging while the shared publication contract is being qualified. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter defects: GETs-total, the counter the code documents as a billing input, counts N GETs for a multi-range read where the provider may serve fewer, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative), and its seven questions were answered the same day; see <<decision>>. The WAL goes on EBS by default. The storage bill is computed from a daily listing of each tenant's prefixes. A collection created without a tenant is refused on a multi-tenant server. A free tenant gets a fixed monthly budget. Fix steps 12 to 16 carry what the answers add, and they re-scope steps 3 and 4. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
+| Status | **Open. Priority raised: it carries two at-rest billing defects, two read-meter defects, a storage leak, and a cost finding.** Fix steps 1 and 2 are done (2026-11-28) and were corrected after review. <<atrest>> records that the per-tenant at-rest figure did not move for data written through the server, so that storage was not charged to the tenant that used it; fix step 3 repaired the live gauge (#2594, `0bea9f445`, merged 2026-11-29), with the gap that compaction outside the SST engine (HELIX) still reports nothing. Fix step 14 (ownerless creates) merged in #2600 (`cb0f615ae`, 2026-12-01); its operator-as-owner acceptance bullet moved to step 10. <<doubleupload>> records that a staged flush writes each segment's bytes twice, provider spend no meter would create or remove. WAL-driven PAX flushes to an object store use staging while the shared publication contract is being qualified. <<earlydelete>> records where the early-deletion charge really arises, which is a later compaction on a young tiered object, and not a tier change. <<readmeters>> records two read-meter defects: GETs-total, the counter the code documents as a billing input, counts N GETs for a multi-range read where the provider may serve fewer, and LISTs are counted per call on S3 and Azure but per page on GCS. <<sqltables>> records a second billing defect: plain SQL tables never enter the at-rest snapshot, so their Parquet and Iceberg bytes appear in no tenant's figure. <<dropleak>> records a storage leak: dropping a collection deletes none of its storage objects on an object store, and reports success. <<dropfixwarn>> records that the obvious fixes for it are unsafe: the legacy collection root is a string prefix of other collections' roots, and on GCS the listing does not delimit it, so removing the broken gate would delete sibling collections whose id shares the prefix. On S3 and Azure the listing does delimit it. Direction was given 2026-11-28 (meter every provider-billed operation, risk conservative), and its seven questions were answered the same day; see <<decision>>. The WAL goes on EBS by default. The storage bill is computed from a daily listing of each tenant's prefixes. A collection created without a tenant is refused on a multi-tenant server. A free tenant gets a fixed monthly budget. Fix steps 12 to 16 carry what the answers add, and they re-scope steps 3 and 4. Filed 2026-11-25 by the ADR-098 scope reconciliation, Completion ledger G9. It started as follow-up **F-tenant** in link:TD-PAXMETA-1-collection-level-segment-facts.adoc[TD-PAXMETA-1] (review L3, 2026-11-21). Scope widened 2026-11-25 (review of #2576) from the directory publish to every directory and segment publish I/O on flush and compaction. Scope widened again 2026-11-28 to every physical provider request on both storage stacks, plus the at-rest counter. TD-PAXMETA-1 points here (pointer added by #2575).
 | Priority | **P1.** This is a mandate gap, not polish, and it now carries a billing defect: see <<atrest>>. Co-design mandates #3 and #5 require every I/O boundary to carry `TenantContext` and every dimension to be metered per tenant. Since the flush-time publish was flipped default ON (2026-11-21, commit `2eff9dc5d`), every PAX flush does this I/O.
 | Component | The full list is the <<census>> table. The sites that issue billable provider requests: the atomic commit, `finalize_atomic_operation` in `src/storage/transaction_coordinator.rs`, which on the staged path issues the LISTs, the whole-object GET, the second upload and the DELETEs (see <<doubleupload>>); the upload of the segment, resolved in `crates/storage/proximadb-sst-engine/src/staged_write.rs`, to its staging key, and the HEAD of the uploaded file that follows it in `src/storage/engines/sst/flush/mod.rs`; the DELETE of superseded compaction inputs, `retire_compaction_input` in `src/storage/engines/sst/compaction.rs`; the flush directory publish, `refresh_directory_after_flush` in `src/storage/engines/sst/flush/mod.rs`; the compaction directory publish, `refresh_centroid_directory` in `compaction.rs`; and the directory load in `shared_collection_model`. Publisher: `publish_centroid_directory` and `publish_centroid_directory_bounded` in `src/storage/engines/sst/centroid_directory_publisher.rs`, which takes its filesystem from its caller. Billing module: `src/metrics/consumption_metrics.rs`. At-rest defect: `stats.data_size_bytes`, written only by `CollectionService::update_stats` in `src/services/collection/manager.rs`, and read by `aggregate_tenant_storage`.
 | Authority | CLAUDE.md co-design mandates #3 and #5; link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D2 (publish at flush and compaction) and Completion ledger G9.
@@ -472,7 +472,14 @@ during this check and it directly understates GB-month.
 * That field is created as `0` (`src/services/collection/manager.rs`, collection creation).
 * Its only writer is `CollectionService::update_stats`, and the only production caller of that
   method is the embedded binding (`crates/binding/proximadb-embedded/src/lib.rs`). The server
-  does not call it.
+  does not call it. *Corrected 2026-12-02 (fixed by step 3, #2594):* the server now has a
+  writer. `crate::storage::at_rest::record_collection_bytes` is called from the WAL flush funnel
+  (`src/storage/flush_materializer.rs:789`), SST compaction
+  (`src/storage/engines/sst/compaction.rs:2836`), recovery materialization
+  (`src/storage/persistence/write_ahead_log/recovery_manager.rs:1068`) and bulk ingest
+  (`src/storage/engines/core/ops/bulk_ingest.rs:95`); the metering tick folds the pending deltas
+  into the catalog field through `CollectionService::apply_pending_data_size_bytes`
+  (`src/services/collection/manager.rs:2588`). The bullets below describe the code before #2594.
 * There is a second path meant to do the same job: `MetadataOperation::UpdateStats`, handled in
   `src/storage/metadata/atomic.rs` and `store.rs`. That operation is never constructed in
   production code, so the path is unreachable. The REST layer documents the stats update as
@@ -994,14 +1001,18 @@ design record, not in this TD.
   per tenant through active or captured traces. Writes are billed as engine estimates.
   Automatic flushes lack a billing trace and logical read counters can undercount provider requests.
 . **Fix the at-rest counter.** See <<atrest>>. Give the server a writer for the catalog record's
-  `stats.data_size_bytes`, so the per-tenant snapshot reflects server-ingested data. In progress
-  (2026-11-28), scoped as follows, each limit found by a census of the paths that change a
-  collection's bytes:
-** **It covers flush and compaction for the default engine.** That is where most of a vector
-   collection's bytes change. It does not cover compaction for other engines, the small
-   per-collection objects (the ArrowBlock index sidecar, directory objects, deletion-vector
-   files), recovery re-flushes or bulk ingest that bypass the flush funnel. Those are named as
-   gaps in that PR.
+  `stats.data_size_bytes`, so the per-tenant snapshot reflects server-ingested data. DONE:
+  merged in #2594 (`0bea9f445`, 2026-11-29). Scoped as follows, each limit found by a census of
+  the paths that change a collection's bytes:
+** **It covers flush, SST compaction, recovery materialization and bulk ingest.** The WAL flush
+   funnel, SST compaction, recovery re-flushes and bulk ingest all report their published (or
+   retired) bytes (`src/storage/at_rest.rs`; call sites in `flush_materializer.rs`,
+   `sst/compaction.rs`, `recovery_manager.rs` and `core/ops/bulk_ingest.rs`). It does not cover
+   compaction in the other engines: HELIX compaction (`src/storage/engines/helix/compaction.rs`)
+   reports nothing, so a compacted HELIX collection's figure keeps its pre-compaction bytes. It
+   does not cover the small per-collection objects either (the ArrowBlock index sidecar,
+   directory objects, deletion-vector files). (Corrected 2026-12-02: an earlier version of this
+   bullet said recovery re-flushes and bulk ingest were not covered; #2594 covers both.)
 ** **The existing stats writer is not safe for this.** `update_stats` reads through the hot
    cache and bumps no corpus version, so two updates inside the cache window overwrite each
    other, and each call replaces the whole catalog record. The fix writes the one field in
@@ -1689,7 +1700,10 @@ What follows from that:
   2026-11-28. First enumerate every path that creates a collection or a table and record which
   of them stamp the owner. Then each of them fails with a clear error when no tenant resolves.
   System collections record the operator as owner. A single-tenant server is unchanged. Older
-  unowned collections keep the backfill.
+  unowned collections keep the backfill. DONE: merged in #2600 (`cb0f615ae`, 2026-12-01),
+  except "system collections record the operator as owner", which is not met and is moved to
+  step 10 (see *Operator (`system`)* below: the system has no identifier for the operator
+  account).
 +
 *Census of 2026-11-29, read from the code at `0bea9f445`, corrected on 2026-12-01 after the
 first review of #2600.* A creation path is a way a collection-service collection, a document
@@ -1968,8 +1982,10 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   override allows explicit `local_volume` startup with a mount warning.
   Verify the writer uses the placement that the boot check validated.
 * Ownerless create (step 14): on a multi-tenant server every creation path fails without a
-  tenant, and the test enumerates the paths. A single-tenant server still creates. A system
-  collection records the operator as owner.
+  tenant, and the test enumerates the paths. A single-tenant server still creates. (Met by
+  #2600.) [line-through]#A system collection records the operator as owner.# Moved to step 10
+  (2026-12-02): not met by #2600, because the system has no identifier for the operator
+  account; step 14's *Operator (`system`)* paragraph defers it there.
 * Free-tier budget (step 15): a `tier1` tenant just under every cap is served. One over each
   cap in turn is refused at admission with the upgrade error. For the storage cap, a tenant
   over it on the counter and under it on the listing is refused, and so is one over it on the
