@@ -64,7 +64,8 @@
 //! | 2 | (queue base) `{topic}/{partition}/…` | Unattributed, `QueueObject` | `proximadb_queue::layout::parse_segment_key` |
 //! | 2 | `data/{tenant}/…`, `accounts/{account}/{tenant}/…` | Tenant, `NamedInKey`; `data/default_tenant/…` (the record store's and MATERIALIZE's stand-in for "no tenant resolved"), except its `_metering`/`_trace`/`_cache` subtrees → Unattributed, `NoTenantResolved`; a segment that decodes to two admissible tenants → Unattributed, `AmbiguousTenantEncoding`; a key that also reads as a collection root below a nested store → Unattributed, `AmbiguousCollectionLocation` | `DrTenantSystemPath::parse_tenant_root`, `record_store::is_no_tenant_placeholder` |
 //! | 3 | `[tenants/{t}/]accounts/{a}/{n}/{c}/…` (typed, the segments decoding as ids) | catalog; at the top of a base with a fourth segment and no claiming row → Unattributed, `AmbiguousTypedRoot` (never a drop leftover) | `DrCollectionPath::parse_typed_root_prefix` |
-//! | 3 | (index-persistence base) `{collection}/ivf.bin` | catalog, by collection id alone (no location check); no live id → Unattributed, `UnclaimedIndexFile` (never a drop leftover) | `storage_path::collection_of_index_persist_key` |
+//! | 2 | (index-persistence base) `{collection}/ivf.bin` | Unattributed, `IndexPersistKeyAmbiguous`, on any read (the catalog is not consulted) | `storage_path::collection_of_index_persist_key` |
+//! | 3 | (collection-WAL base) `{collection}/wal/…` | catalog, by collection id alone (no location to compare) | `WriteAheadLogDiskManager::collection_wal_url` |
 //! | 3 | (collection store) `tenants/{t}/{id}/…`, `{id}/…`, `id` known to the catalog or decimal | catalog, by id | `StoragePath::split_collection_root` |
 //! | 4 | anything else, at a collection store (the base itself, an empty segment, a first segment that is neither a known nor a decimal id) | read failed → Unresolved, `CatalogReadFailed`; read succeeded → Unattributed, `KeyNamesNoTenant` | — |
 //! | 4 | `accounts/{6}/{3}/{6}/…` whose segments do not decode as ids | read failed at a collection store → Unresolved, `CatalogReadFailed`; otherwise Unattributed, `TypedShapeWithoutIdentity` | `DrCollectionPath::parse_typed_root_prefix`, `TypedRootKey::identity` |
@@ -78,7 +79,7 @@
 //! `DuplicateCollectionClaim`; the claiming row records another location
 //! than the one the key lies under → Unattributed,
 //! `CollectionLocationMismatch` (a row with no location to compare keeps its
-//! claim, for ids are unique); no row claims it → Unattributed,
+//! claim at a collection store, for ids are unique, and nowhere else); no row claims it → Unattributed,
 //! `DropLeftover`. On a failed read every such key is Unresolved,
 //! `CatalogReadFailed`. A drop leftover is billed to the operator and never
 //! deletable (see "Billing is not deletion"). A row's owner is read with
@@ -164,22 +165,27 @@
 //!   the catalog's `get_table_by_object_id` is the same lookup) and a tenant
 //!   that was resolved at create time. The tenant that owns the bytes is the
 //!   one the claiming row records. A typed root carries no tenant at all.
-//! * **A failed catalog read never produces `Unattributed`.** Without the
-//!   catalog the scan cannot tell a dropped collection from a live one; at a
-//!   collection store it cannot even say that a key is no collection root.
-//! * **An index file is the tenant's only when a live collection has that
-//!   id.** The index-persist root (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by
-//!   collection id on the SST flush path and by the spec's NAME for an
-//!   external collection (`ExternalCollectionService::build_inner`,
+//! * **A failed catalog read never produces `Unattributed` for a key the
+//!   catalog was needed for.** Without the catalog the scan cannot tell a
+//!   dropped collection from a live one; at a collection store or a
+//!   collection-WAL base it cannot even say that a key is no collection
+//!   root; and a tenant-named key that also reads as a collection root below
+//!   a nested store is the catalog's to settle. Those are Unresolved,
+//!   `CatalogReadFailed`. A key whose outcome needs no catalog (a
+//!   tenant-named key, a shared segment, an index-persistence key, a key
+//!   naming nothing outside a collection store) keeps its outcome.
+//! * **An index-persistence file is never billed to a tenant.** The root
+//!   (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by collection id on the SST
+//!   flush path and by the spec's NAME for an external collection
+//!   (`ExternalCollectionService::build_inner`,
 //!   `src/services/external_collection/service.rs:353`, hands the manager
-//!   the name), and an external collection is a catalog table, never a
-//!   `Collection` row: the catalog view cannot claim its file. So a key that
-//!   no live id claims may be a dropped collection's file
-//!   (`drop_collection` deletes no file) or a live external collection's. It
-//!   is Unattributed with its own reason, `UnclaimedIndexFile`, on a good
-//!   read, Unresolved on a failed one, and not a drop leftover, for nothing
-//!   here can tell the two apart. It is never resolved by name, for a
-//!   collection may be named like another's id. An index file outside the
+//!   `ec.spec.name`, which nothing validates and which is unique only per
+//!   tenant). The key cannot tell an id from a name: an external collection
+//!   named `77` writes the very key collection 77 writes. So every
+//!   `{collection}/ivf.bin` there is Unattributed,
+//!   `IndexPersistKeyAmbiguous`, on any read: the catalog is not consulted.
+//!   Index files are small, and the operator absorbs them until the key is
+//!   fixed where it is built. An index file outside the
 //!   index-persistence base (`PROXIMADB_INDEX_CATALOG_PATHS`, or an explicit
 //!   `projection.location`) is read by the layout it lies in, like any
 //!   other key: below a collection root it is that root's
@@ -228,7 +234,8 @@
 //!    Before row 1, a base of a single-writer role reads only its writer's
 //!    layout: a spill base its partitions and markers, a queue base its
 //!    segments, an index-persistence base `{collection}/ivf.bin`, and a
-//!    collection store its event-log keys (resolved by collection id).
+//!    collection store its event-log keys (resolved by collection id). After
+//!    row 1, a collection-WAL base reads `{collection}/wal/…`, by id.
 //! 2. **What the key alone settles**, with no catalog: the shared WAL
 //!    segments, the graph engine's own storage, graph cold storage, MLflow
 //!    artifacts, and the tenant-named prefixes.
@@ -251,11 +258,20 @@
 //! that it lies under. A [`BaseRole::CollectionStore`] base is the directory
 //! whose direct children are collection roots: a `storage_locations` entry.
 //! Pass each such entry as its own base, and each other root the server
-//! writes (the global manifest's `{first data dir}/wal` among them). Two
-//! bases on one directory under different roles both read the key; if they
-//! disagree it is Unresolved, `ConflictingBaseRoles`. A listing container
-//! without an Azure account that matches bases of two accounts is
-//! Unresolved, `AmbiguousContainer`.
+//! writes (the global manifest's `{first data dir}/wal` among them, and the
+//! local-volume WAL root as [`BaseRole::CollectionWal`]). Two bases on one
+//! directory under different roles both read the key; if they disagree it
+//! is Unresolved, `ConflictingBaseRoles`. A listing container without an
+//! Azure account that matches bases of two accounts is Unresolved,
+//! `AmbiguousContainer`. Two different rows on one collection id or typed
+//! root are Unresolved, `DuplicateCollectionClaim`; the same row listed
+//! twice is one claim.
+//!
+//! **What the caller (step 12, part 2) must do** to keep those three
+//! unreachable in a working deployment: list only the configured bases,
+//! name each configured directory under one role, list Azure containers
+//! with their account, and pass the catalog rows as the catalog holds them,
+//! each once.
 //!
 //! A base that is an ancestor of a collection store reads keys below the
 //! store as tenant-named layouts. Two such readings are refused, as
@@ -494,14 +510,16 @@ pub enum UnattributedReason {
     /// nested store (`data/tenants/{t}/{id}/…`, or a row's assignment nested
     /// under the base). Billing never picks one.
     AmbiguousCollectionLocation,
-    /// A key under the index-persist root, `{collection}/ivf.bin`, that no
-    /// live collection's id claims. The root is keyed by collection id and
-    /// by the names of external collections, which the catalog view does not
-    /// hold (an external collection is a catalog table, not a `Collection`
-    /// row), so the file may be a dropped collection's or a live external
-    /// collection's. Unattributed with this reason, not a drop leftover,
-    /// until the scan can tell the two apart.
-    UnclaimedIndexFile,
+    /// A key under the index-persistence root, `{collection}/ivf.bin`. The
+    /// root is keyed by collection id on the SST flush path and by an
+    /// external collection's NAME on the other, the name is not validated or
+    /// scoped by tenant, and the key cannot tell an id from a name: an
+    /// external collection named `77` writes the same key as collection 77.
+    /// So no such key is billed to a tenant, whatever the catalog says; the
+    /// catalog is not consulted, and the outcome is the same on a failed
+    /// read. Index files are small; the operator absorbs them until the
+    /// collision is fixed where the key is built.
+    IndexPersistKeyAmbiguous,
     /// A live collection claims the root but records no owner: no tenant
     /// resolves the row, so its bytes are the operator's line.
     OwnerAbsent,
@@ -590,6 +608,13 @@ pub enum BaseRole {
     Queue,
     /// The global AXIS index persistence directory, separate from collection data.
     IndexPersistence,
+    /// The local-volume WAL root (`wal_local_dir`, else `{data_dir}/wal`):
+    /// `{collection_id}/wal/…` per collection
+    /// (`WriteAheadLogDiskManager::collection_wal_url`), and the global
+    /// manifest beside them. A collection's WAL is claimed by its id alone:
+    /// the row records the storage location, never the WAL root, so there is
+    /// no location to compare.
+    CollectionWal,
     /// The relational spill root (`PROXIMADB_RELATIONAL_SPILL_URL`):
     /// `{tenant}/{collection}/spill-{seq}.parquet` and two marker files.
     RelationalSpill,
@@ -762,10 +787,17 @@ enum CatalogClaim {
     Duplicate,
 }
 
+/// Record one row's claim. The same row listed twice (same id, owner and
+/// location) is one claim; two different rows on one key are a corrupt
+/// catalog.
 fn record_claim(claims: &mut HashMap<String, CatalogClaim>, key: String, claim: CatalogClaim) {
     claims
         .entry(key)
-        .and_modify(|existing| *existing = CatalogClaim::Duplicate)
+        .and_modify(|existing| {
+            if *existing != claim {
+                *existing = CatalogClaim::Duplicate;
+            }
+        })
         .or_insert(claim);
 }
 
@@ -972,19 +1004,20 @@ impl CatalogView {
                 collection_id,
                 Some((base, parent)),
             ),
-            // The index-persist root is keyed by collection id, and also by
-            // the names of external collections: the external-collection
-            // service hands the manager the spec's name, and an external
-            // collection is a catalog table, never a `Collection` row, so no
-            // row in this view claims its file. A key no live id claims is
-            // therefore not a drop leftover: its own reason on a good read.
-            // It is never resolved by name: a collection may be named like
-            // another's id.
-            CollectionRootRef::IndexFile { collection } => match self.legacy.get(collection) {
-                Some(claim) => Self::decide(Some(claim), collection, None),
-                None => unattributed_key(UnattributedReason::UnclaimedIndexFile),
-            },
         }
+    }
+
+    /// A collection's WAL under the local-volume WAL root: the catalog by id,
+    /// with no location to compare (see [`BaseRole::CollectionWal`]).
+    fn claim_wal(&self, collection_id: &str) -> Attribution {
+        if let CatalogRead::Failed { error } = &self.catalog_read {
+            return Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: error.clone(),
+                },
+            };
+        }
+        Self::decide(self.legacy.get(collection_id), collection_id, None)
     }
 
     fn decide(
@@ -1010,17 +1043,24 @@ impl CatalogView {
         };
         // The row records where the collection writes; an object of that id
         // anywhere else is not that collection's. A row that records no
-        // location it can be checked against keeps its claim: ids are unique.
-        if let (Some((base, parent)), Some(location)) = (scope, location.as_ref()) {
+        // location it can be checked against keeps its claim at a collection
+        // store, for ids are unique, and nowhere else: at a base of another
+        // role nothing places the collection there.
+        if let Some((base, parent)) = scope {
             let parent = parent.trim_end_matches('/');
-            let here = location.container == base.container
-                && location.key_prefixes.iter().any(|prefix| {
-                    if base.key_prefix.is_empty() {
-                        prefix == parent
-                    } else {
-                        strip_segment_prefix(prefix, &base.key_prefix) == Some(parent)
-                    }
-                });
+            let here = match location.as_ref() {
+                Some(location) => {
+                    location.container == base.container
+                        && location.key_prefixes.iter().any(|prefix| {
+                            if base.key_prefix.is_empty() {
+                                prefix == parent
+                            } else {
+                                strip_segment_prefix(prefix, &base.key_prefix) == Some(parent)
+                            }
+                        })
+                }
+                None => base.role == BaseRole::CollectionStore,
+            };
             if !here {
                 return unattributed_key(UnattributedReason::CollectionLocationMismatch {
                     collection_id: collection_id.to_string(),
@@ -1063,9 +1103,6 @@ enum CollectionRootRef<'a> {
     LegacyId {
         collection_id: &'a str,
         parent: &'a str,
-    },
-    IndexFile {
-        collection: &'a str,
     },
 }
 
@@ -1203,19 +1240,48 @@ fn attribute_in_base(base: &BaseIndex, rel: &str, view: &CatalogView) -> Attribu
             rule_four(role, view)
         };
     }
+    // The index-persistence root: a collection id and an external
+    // collection's name write the same key, so the key names nobody, and the
+    // catalog is not consulted (see `IndexPersistKeyAmbiguous`).
     if role == BaseRole::IndexPersistence {
-        return collection_of_index_persist_key(rel)
-            .map(|collection| view.claim(CollectionRootRef::IndexFile { collection }, base))
-            .unwrap_or_else(|| rule_four(role, view));
+        return if collection_of_index_persist_key(rel).is_some() {
+            unattributed_key(UnattributedReason::IndexPersistKeyAmbiguous)
+        } else {
+            rule_four(role, view)
+        };
     }
     // 1. The server's own prefixes, most specific reason first.
     if let Some(reason) = operator_reason(rel, is_local) {
         return Attribution::Operator { reason };
     }
+    // The local-volume WAL root: `{collection_id}/wal/…`, by id alone.
+    if role == BaseRole::CollectionWal {
+        return match rel.split_once('/') {
+            Some((collection_id, rest))
+                if rest.starts_with("wal/")
+                    && (view.legacy.contains_key(collection_id)
+                        || looks_like_collection_id(collection_id)) =>
+            {
+                view.claim_wal(collection_id)
+            }
+            _ => rule_four(role, view),
+        };
+    }
     // A scan of an ancestor may see a nested collection writer as a generic
     // DrPath key. Its namespace and table slots can contain the same IDs.
+    // The other reading is a collection root, which only the catalog
+    // settles: on a failed read the key is unresolved.
     if tenant_key_segment(rel).is_some() && view.has_competing_collection_layout(base, rel) {
-        return unattributed_key(UnattributedReason::AmbiguousCollectionLocation);
+        return match view.catalog_read() {
+            CatalogRead::Failed { error } => Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: error.clone(),
+                },
+            },
+            CatalogRead::Succeeded => {
+                unattributed_key(UnattributedReason::AmbiguousCollectionLocation)
+            }
+        };
     }
     // 2. What the key alone settles.
     if let Some(attribution) = key_settled(rel, prefixed) {
@@ -1250,11 +1316,13 @@ fn rule_four_finding(
     finding: UnattributedReason,
 ) -> Attribution {
     match (role, view.catalog_read()) {
-        (BaseRole::CollectionStore, CatalogRead::Failed { error }) => Attribution::Unresolved {
-            reason: UnresolvedReason::CatalogReadFailed {
-                error: error.clone(),
-            },
-        },
+        (BaseRole::CollectionStore | BaseRole::CollectionWal, CatalogRead::Failed { error }) => {
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: error.clone(),
+                },
+            }
+        }
         _ => Attribution::Unattributed { reason: finding },
     }
 }
@@ -2119,14 +2187,14 @@ mod tests {
                 claimed("owner-acme", "77"),
             ));
             cases.push((
-                "index persistence: keyed by the collection id",
+                "index persistence: keyed by a live collection's id, never billed",
                 ivf("77"),
-                claimed("owner-acme", "77"),
+                unattributed(UnattributedReason::IndexPersistKeyAmbiguous),
             ));
             cases.push((
                 "index persistence: keyed by a name, which no live id claims",
                 ivf("orders"),
-                unattributed(UnattributedReason::UnclaimedIndexFile),
+                unattributed(UnattributedReason::IndexPersistKeyAmbiguous),
             ));
         }
         cases
@@ -2539,10 +2607,9 @@ mod tests {
             claimed("owner-acme", "77")
         );
 
-        // An index file is resolved by id alone: `idx/shared/ivf.bin` is no live
-        // id's file, whatever is named `shared`: unattributed with its own
-        // reason on a good read, never a drop leftover (the AXIS manager
-        // exists only with the `axis` feature).
+        // An index-persistence file is never billed to a tenant: its key
+        // cannot tell a collection id from an external collection's name (the
+        // AXIS manager exists only with the `axis` feature).
         #[cfg(feature = "axis")]
         {
             let shared = key(
@@ -2553,7 +2620,7 @@ mod tests {
             );
             assert_eq!(
                 attribute(BUCKET, &shared, &succeeded),
-                unattributed(UnattributedReason::UnclaimedIndexFile)
+                unattributed(UnattributedReason::IndexPersistKeyAmbiguous)
             );
         }
 
@@ -2927,10 +2994,11 @@ mod tests {
             attribute(BUCKET, &typed, &view),
             claimed("owner-acme", "accounts/000007/005/000009/")
         );
+        // The index-persistence file of the same id is never the row's.
         #[cfg(feature = "axis")]
         assert_eq!(
             attribute(BUCKET, &index, &view),
-            claimed("owner-acme", "77")
+            unattributed(UnattributedReason::IndexPersistKeyAmbiguous)
         );
 
         // 2. An `owner` field without the isolation flag is a display value,
@@ -2985,7 +3053,10 @@ mod tests {
         assert!(attribute(BUCKET, &legacy, &view).is_unresolved());
         assert!(!attribute(BUCKET, &legacy, &view).is_operator_line());
         #[cfg(feature = "axis")]
-        assert_eq!(attribute(BUCKET, &index, &view), expected);
+        assert_eq!(
+            attribute(BUCKET, &index, &view),
+            unattributed(UnattributedReason::IndexPersistKeyAmbiguous)
+        );
         assert_eq!(
             attribute(BUCKET, &typed, &view),
             Attribution::Unresolved {
@@ -2996,9 +3067,8 @@ mod tests {
             }
         );
 
-        // An index file keyed by a name is nobody's file: it is resolved by
-        // id alone, so a name no live id matches is unattributed with its
-        // own reason, whoever is named like it and under how many owners.
+        // An index file keyed by a name is nobody's file, whoever is named
+        // like it and under how many owners: no index-persistence key is billed.
         #[cfg(feature = "axis")]
         let both = vec![
             row("91", "shared", Some("owner-c"), "s3://b/data", None),
@@ -3019,7 +3089,7 @@ mod tests {
         };
         #[cfg(feature = "axis")]
         {
-            let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
+            let unclaimed = unattributed(UnattributedReason::IndexPersistKeyAmbiguous);
             assert_eq!(attribute(BUCKET, &file("shared"), &view), unclaimed);
             assert_eq!(attribute(BUCKET, &file("split"), &view), unclaimed);
         }
@@ -3238,7 +3308,6 @@ mod tests {
             assigned_typed.as_str(),
             assigned_legacy,
             "data/tenants/key-b/88/data/x.pax",
-            "idx/77/ivf.bin",
         ] {
             assert_eq!(
                 attribute(BUCKET, key, &partial),
@@ -3671,19 +3740,18 @@ mod tests {
         );
     }
 
-    /// An index file is the tenant's only when a live collection has that
-    /// id, with the real `AxisManager` writing the files. The SST flush path
-    /// keys the manager by the collection id; the external-collection
-    /// service keys it by the spec's name
-    /// (`src/services/external_collection/service.rs:353`), and an external
-    /// collection is a catalog table that no `Collection` row holds, so the
-    /// catalog view cannot claim its file. A key no live id claims — a
-    /// dropped id's here, an external collection's name there — is
-    /// unattributed with its own reason on a good read, unresolved on a
-    /// failed one, and never a drop leftover.
+    /// An index-persistence file is never billed to a tenant, with the real
+    /// `AxisManager` writing the files. The SST flush path keys the manager
+    /// by the collection id; the external-collection service keys it by the
+    /// spec's NAME (`src/services/external_collection/service.rs:353`), which
+    /// nothing validates. An external collection named `77` therefore writes
+    /// the very key collection 77 does, and the key cannot say which: with a
+    /// live row 77 owned by acme, the file is still not acme's. Unattributed
+    /// with its own reason, on a good read and on a failed one alike (the
+    /// catalog is not consulted).
     #[cfg(feature = "axis")]
     #[tokio::test]
-    async fn an_index_file_is_the_tenants_only_for_a_live_collection_id() {
+    async fn an_index_persistence_file_is_never_billed_to_a_tenant() {
         use crate::index::AxisConfig;
         use crate::storage::persistence::filesystem::FilesystemFactory;
         use proximadb_records::EmbeddingCell;
@@ -3714,7 +3782,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        for keyed_by in ["77", "ext_docs", "78"] {
+        // Collection 77's own file, then an external collection named `77`
+        // (the name the external-collection service hands the manager),
+        // then another external name and a dropped id.
+        for keyed_by in ["77", "77", "ext_docs", "78"] {
             assert!(
                 manager
                     .rebuild_and_swap_ivf_index(keyed_by, &batch(keyed_by))
@@ -3766,24 +3837,14 @@ mod tests {
                 error: "catalog: connection refused".to_string(),
             },
         );
-        let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
-        let unresolved = Attribution::Unresolved {
-            reason: UnresolvedReason::CatalogReadFailed {
-                error: "catalog: connection refused".to_string(),
-            },
-        };
+        let ambiguous = unattributed(UnattributedReason::IndexPersistKeyAmbiguous);
         for rel in &written {
             let key = format!("{root}/{rel}");
             let found = attribute("file://", &key, &good);
             eprintln!("axis manager wrote {rel} -> {found:?}");
-            match rel.as_str() {
-                "77/ivf.bin" => assert_eq!(found, claimed("owner-acme", "77")),
-                // An external collection's name, and a dropped id.
-                _ => assert_eq!(found, unclaimed, "{rel}"),
-            }
-            if rel != "77/ivf.bin" {
-                assert_eq!(attribute("file://", &key, &failed), unresolved, "{rel}");
-            }
+            assert_eq!(found, ambiguous, "{rel}");
+            assert_ne!(found.tenant_id(), Some("owner-acme"), "{rel}");
+            assert_eq!(attribute("file://", &key, &failed), ambiguous, "{rel}");
         }
     }
 
@@ -3988,92 +4049,6 @@ mod tests {
                 "{none}"
             );
         }
-    }
-
-    /// An index file is resolved by collection id alone. The index-persist
-    /// root is keyed by id, and `drop_collection` deletes no file, so a key
-    /// whose first segment is no live id is nobody's confirmed file:
-    /// unattributed with its own reason, never a drop leftover. A collection
-    /// may be named like another's id; the name is never consulted, for it
-    /// would be given another collection's bytes.
-    #[cfg(feature = "axis")]
-    #[test]
-    fn an_index_file_is_resolved_by_collection_id_alone() {
-        let file = |id: &str| key(AxisManager::index_persist_key("s3://b/idx", id));
-        let unclaimed = unattributed(UnattributedReason::UnclaimedIndexFile);
-
-        // A live collection has the id; another is named like it, under
-        // another owner. The id's owner.
-        let rows = vec![
-            row(
-                "77",
-                "orders",
-                Some("owner-acme"),
-                "s3://b/data/tenants/key-acme",
-                None,
-            ),
-            row("91", "77", Some("owner-d"), "s3://b/data", None),
-        ];
-        let view = CatalogView::build(&bases(), &rows, CatalogRead::Succeeded);
-        assert_eq!(
-            attribute(BUCKET, &file("77"), &view),
-            claimed("owner-acme", "77")
-        );
-
-        // The collection that had id 78 is dropped; a live collection is
-        // named `78`. The file is nobody's, on a good read, and never the
-        // named collection's.
-        let view = CatalogView::build(
-            &bases(),
-            &[row("96", "78", Some("owner-d"), "s3://b/data", None)],
-            CatalogRead::Succeeded,
-        );
-        assert_eq!(attribute(BUCKET, &file("78"), &view), unclaimed);
-        assert_ne!(
-            attribute(BUCKET, &file("78"), &view).tenant_id(),
-            Some("owner-d")
-        );
-        // Two live collections named `78` likewise: nobody's, and the scan
-        // is not stopped.
-        let view = CatalogView::build(
-            &bases(),
-            &[
-                row("96", "78", Some("owner-d"), "s3://b/data", None),
-                row("97", "78", Some("owner-e"), "s3://b/data", None),
-            ],
-            CatalogRead::Succeeded,
-        );
-        assert_eq!(attribute(BUCKET, &file("78"), &view), unclaimed);
-        assert!(!attribute(BUCKET, &file("78"), &view).is_unresolved());
-
-        // A failed read cannot tell an unclaimed file from a live
-        // collection's.
-        let failed = CatalogView::build(
-            &bases(),
-            &[row("96", "78", Some("owner-d"), "s3://b/data", None)],
-            CatalogRead::Failed {
-                error: "catalog: connection refused".to_string(),
-            },
-        );
-        assert_eq!(
-            attribute(BUCKET, &file("78"), &failed),
-            Attribution::Unresolved {
-                reason: UnresolvedReason::CatalogReadFailed {
-                    error: "catalog: connection refused".to_string()
-                }
-            }
-        );
-        // A live id with no owner, or conflicting owners, is read as for any
-        // claimed root.
-        let ownerless = CatalogView::build(
-            &bases(),
-            &[row("79", "x", None, "s3://b/data", None)],
-            CatalogRead::Succeeded,
-        );
-        assert_eq!(
-            attribute(BUCKET, &file("79"), &ownerless),
-            unattributed(UnattributedReason::OwnerAbsent)
-        );
     }
 
     /// The graph engine's own storage, reproduced with the real engine: a
@@ -4636,18 +4611,45 @@ mod tests {
     #[test]
     fn ancestor_inventory_does_not_bill_a_nested_collection_as_a_tenant_path() {
         let ancestor = base("s3://b", BaseRole::CollectionStore);
-        let partial = CatalogRead::Failed {
-            error: "incomplete".into(),
-        };
-        for read in [CatalogRead::Succeeded, partial] {
-            let catalog = CatalogView::build(std::slice::from_ref(&ancestor), &rows(), read);
-            assert_eq!(
-                attribute(BUCKET, "data/tenants/key-acme/77/data/x.pax", &catalog),
-                Attribution::Unattributed {
-                    reason: UnattributedReason::AmbiguousCollectionLocation
+        let key = "data/tenants/key-acme/77/data/x.pax";
+        // On a good read the two readings are a finding; on a failed read the
+        // collection-root reading is the catalog's to settle: unresolved.
+        let good = CatalogView::build(
+            std::slice::from_ref(&ancestor),
+            &rows(),
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute(BUCKET, key, &good),
+            Attribution::Unattributed {
+                reason: UnattributedReason::AmbiguousCollectionLocation
+            }
+        );
+        let failed = CatalogView::build(
+            std::slice::from_ref(&ancestor),
+            &rows(),
+            CatalogRead::Failed {
+                error: "incomplete".into(),
+            },
+        );
+        assert_eq!(
+            attribute(BUCKET, key, &failed),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::CatalogReadFailed {
+                    error: "incomplete".into()
                 }
-            );
-        }
+            }
+        );
+        // At an ancestor of another role, the same.
+        let other = base("s3://b", BaseRole::Other);
+        let failed_other = CatalogView::build(
+            std::slice::from_ref(&other),
+            &[],
+            CatalogRead::Failed {
+                error: "incomplete".into(),
+            },
+        );
+        assert!(attribute(BUCKET, key, &failed_other).is_unresolved());
         let nested = row(
             "42",
             "nested",
@@ -4708,7 +4710,7 @@ mod tests {
         );
         assert_eq!(
             attribute(BUCKET, "idx/77/ivf.bin", &catalog),
-            claimed("owner-acme", "77")
+            unattributed(UnattributedReason::IndexPersistKeyAmbiguous)
         );
         // An index file outside the index-persistence root is read by the
         // layout it lies in, like any other key there.
@@ -4744,35 +4746,36 @@ mod tests {
         }
     }
 
-    /// The index-persistence root is resolved by collection id alone, with
-    /// no list of external collections' names: no source can produce one. A
-    /// live id is its row's owner's; anything else is nobody's, on a good
-    /// read, with its own reason, and unresolved on a failed one.
+    /// Every `{collection}/ivf.bin` under the index-persistence base is
+    /// Unattributed, `IndexPersistKeyAmbiguous`: whether a live collection
+    /// has that id, another is named like it, the row records no owner, or
+    /// the catalog read failed. The catalog is never consulted there.
     #[test]
-    fn an_index_persistence_key_needs_no_external_name_list() {
+    fn an_index_persistence_key_is_never_billed_whatever_the_catalog_says() {
         let store = ConfiguredBase::from_url("s3://b/index", BaseRole::IndexPersistence).unwrap();
-        let collection = row("77", "ordinary", Some("acme"), "s3://b/data", None);
-        let view = CatalogView::build(
-            std::slice::from_ref(&store),
-            &[collection],
+        let ambiguous = unattributed(UnattributedReason::IndexPersistKeyAmbiguous);
+        let rows = vec![
+            row("77", "ordinary", Some("acme"), "s3://b/data", None),
+            row("91", "77", Some("globex"), "s3://b/data", None),
+            row("79", "x", None, "s3://b/data", None),
+        ];
+        for read in [
             CatalogRead::Succeeded,
-        );
-        assert_eq!(
-            attribute("s3://b", "index/77/ivf.bin", &view),
-            claimed("acme", "77")
-        );
-        assert_eq!(
-            attribute("s3://b", "index/ext_docs/ivf.bin", &view),
-            unattributed(UnattributedReason::UnclaimedIndexFile)
-        );
-        let failed = CatalogView::build(
-            &[store],
-            &[],
             CatalogRead::Failed {
                 error: "down".into(),
             },
-        );
-        assert!(attribute("s3://b", "index/77/ivf.bin", &failed).is_unresolved());
+        ] {
+            let view = CatalogView::build(std::slice::from_ref(&store), &rows, read);
+            for name in ["77", "79", "ext_docs", "123456"] {
+                let key = format!("index/{name}/ivf.bin");
+                assert_eq!(attribute("s3://b", &key, &view), ambiguous, "{key}");
+            }
+            // Anything else at that base is rule four's, which reads nothing.
+            assert_eq!(
+                attribute("s3://b", "index/77/ivf.json", &view),
+                unattributed(UnattributedReason::KeyNamesNoTenant)
+            );
+        }
     }
 
     #[test]
@@ -4890,6 +4893,84 @@ mod tests {
         );
     }
 
+    /// A typed claim from a row whose storage assignment is a bare path
+    /// (no location to compare) is accepted only at a collection store. At a
+    /// base of another role nothing places the collection there: a key of
+    /// the account-render shape under the warehouse is not billed to the
+    /// typed row's owner.
+    #[test]
+    fn a_location_less_typed_row_claims_only_at_a_collection_store() {
+        let victim = row(
+            "31",
+            "orders",
+            Some("victim"),
+            "/srv/pdb/d1",
+            Some((1, 2, 3)),
+        );
+        let view = CatalogView::build(&bases(), &[victim], CatalogRead::Succeeded);
+        let root = typed_root(CollectionIdentity {
+            account_id: 1,
+            namespace_id: 2,
+            collection_id: 3,
+        });
+        assert_eq!(root, "accounts/000001/002/000003/");
+        let on_warehouse = under("s3://b/warehouse", &format!("{root}orders/data/x.parquet"));
+        let got = attribute(BUCKET, &on_warehouse, &view);
+        assert_eq!(
+            got,
+            unattributed(UnattributedReason::CollectionLocationMismatch {
+                collection_id: root.clone()
+            })
+        );
+        assert_ne!(got.tenant_id(), Some("victim"));
+        assert_eq!(
+            attribute(BUCKET, &under(STORE, &format!("{root}data/x.pax")), &view),
+            claimed("victim", &root)
+        );
+    }
+
+    /// The same row listed twice is one claim, not a corrupt catalog; two
+    /// rows on one id that differ in owner or location still are.
+    #[test]
+    fn the_same_row_listed_twice_is_one_claim() {
+        let acme = row(
+            "77",
+            "orders",
+            Some("owner-acme"),
+            "s3://b/data/tenants/key-acme",
+            None,
+        );
+        let key = key(format!("{}/x.pax", legacy_dir("key-acme", "77")));
+        let twice = CatalogView::build(
+            &bases(),
+            &[acme.clone(), acme.clone()],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(attribute(BUCKET, &key, &twice), claimed("owner-acme", "77"));
+        // Rows that differ only where billing does not look (a name) give
+        // the same claim; a different owner is a different row.
+        let mut renamed = acme.clone();
+        renamed.config.as_mut().unwrap().name = "renamed".into();
+        let same = CatalogView::build(&bases(), &[acme.clone(), renamed], CatalogRead::Succeeded);
+        assert_eq!(attribute(BUCKET, &key, &same), claimed("owner-acme", "77"));
+        let other = row(
+            "77",
+            "orders",
+            Some("owner-b"),
+            "s3://b/data/tenants/key-acme",
+            None,
+        );
+        let two = CatalogView::build(&bases(), &[acme, other], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute(BUCKET, &key, &two),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::DuplicateCollectionClaim {
+                    collection_id: "77".into()
+                }
+            }
+        );
+    }
+
     /// Who pays and whether a listing may delete are separate questions. A
     /// drop leftover is billed to the operator AND refused for deletion: a
     /// listing cannot tell a dropped collection's leftover from a live
@@ -4975,13 +5056,19 @@ mod tests {
         let warehouse = url("warehouse");
         let wal = url("wal");
         let index_root = url("axis_indexes");
+        let spill = url("spill");
+        let queue = url("queue");
+        let mlflow = url("mlflow");
         let bases = vec![
             base(&data_dir, BaseRole::Other),
             base(&store, BaseRole::CollectionStore),
             base(&metadata, BaseRole::Other),
             base(&warehouse, BaseRole::Other),
-            base(&wal, BaseRole::Other),
+            base(&wal, BaseRole::CollectionWal),
             base(&index_root, BaseRole::IndexPersistence),
+            base(&spill, BaseRole::RelationalSpill),
+            base(&queue, BaseRole::Queue),
+            base(&mlflow, BaseRole::Other),
         ];
 
         // The rows as the collection manager's create records them: the
@@ -5085,6 +5172,15 @@ mod tests {
         assert_eq!(lock_keys.len(), 2, "{written:?}");
 
         let claimed_101 = claimed("acme", "101");
+        // The local-volume WAL, through the disk manager's own builder.
+        let wal_disk = crate::storage::persistence::write_ahead_log::disk_manager::WriteAheadLogDiskManager::new(
+            Arc::new(
+                FilesystemFactory::create_default()
+                    .await
+                    .expect("filesystem factory"),
+            ),
+            &wal,
+        );
         let globex_root = typed_root(globex_id);
         let no_tenant = object_store_write_base_path(&CatalogTableSchema::new("orders"), None);
         let acme_sql = object_store_write_base_path(
@@ -5284,6 +5380,73 @@ mod tests {
                 )),
                 named("acme"),
             ),
+            // The local-volume WAL (`{data_dir}/wal/{id}/wal/…`): by id.
+            (
+                "local-volume WAL manifest of a tenant's collection",
+                fkey(&wal_disk.manifest_url("101")),
+                claimed_101.clone(),
+            ),
+            (
+                "local-volume WAL segment of a tenant's collection",
+                fkey(&format!(
+                    "{}{}",
+                    wal_disk.collection_wal_url("101"),
+                    wal_segment_name(0)
+                )),
+                claimed_101.clone(),
+            ),
+            (
+                "local-volume WAL of a dropped collection",
+                fkey(&wal_disk.manifest_url("104")),
+                unattributed(UnattributedReason::DropLeftover),
+            ),
+            // The spill, the queue, MLflow, observability, the catalog shard.
+            (
+                "relational spill partition of a tenant",
+                fkey(&format!(
+                    "{spill}/{}/spill-0000000000000001.parquet",
+                    spill_partition_key("acme", "orders")
+                )),
+                named("acme"),
+            ),
+            (
+                "relational spill owner marker",
+                fkey(&format!("{spill}/{OWNER_MARKER}")),
+                operator(OperatorReason::SpillMarker),
+            ),
+            (
+                "queue segment",
+                fkey(&format!(
+                    "{queue}/{}",
+                    proximadb_queue::layout::segment_key("events", 3, 7)
+                )),
+                unattributed(UnattributedReason::QueueObject),
+            ),
+            (
+                "MLflow artifact of a tenant",
+                fkey(&format!(
+                    "{mlflow}/{}/exp/run/metrics/x",
+                    artifact_tenant_prefix("acme").unwrap()
+                )),
+                named("acme"),
+            ),
+            (
+                "shared observability WAL",
+                fkey(&format!(
+                    "{}/{}",
+                    observability_wal_dir(&metadata),
+                    wal_segment_name(0)
+                )),
+                unattributed(UnattributedReason::SharedObservabilityWal),
+            ),
+            (
+                "catalog shard manifest of a tenant",
+                fkey(&format!(
+                    "{metadata}/{}v00000000000000000000.manifest",
+                    DrPathBuilder::system_catalog_tenant_shard_manifests_subprefix("acme").unwrap()
+                )),
+                named("acme"),
+            ),
             // The server's own.
             (
                 "audit log",
@@ -5340,11 +5503,10 @@ mod tests {
         for key in &written {
             let expected = if key.ends_with(".lock") {
                 operator(OperatorReason::CoordinationLock)
-            } else if key.ends_with("/101/ivf.bin") {
-                claimed_101.clone()
             } else {
+                // Collection 101's file included: never billed.
                 assert!(key.ends_with("/ivf.bin"), "{key}");
-                unattributed(UnattributedReason::UnclaimedIndexFile)
+                unattributed(UnattributedReason::IndexPersistKeyAmbiguous)
             };
             inventory.push(("written by a real writer", key.clone(), expected));
         }
@@ -5383,7 +5545,6 @@ mod tests {
                     reason: UnattributedReason::DropLeftover
                         | UnattributedReason::OwnerAbsent
                         | UnattributedReason::AmbiguousTypedRoot { .. }
-                        | UnattributedReason::UnclaimedIndexFile
                         | UnattributedReason::CollectionLocationMismatch { .. }
                 }
             );
@@ -5398,7 +5559,7 @@ mod tests {
                 "{owner} is billed for something"
             );
         }
-        assert_eq!(inventory.len(), 34, "{inventory:#?}");
+        assert_eq!(inventory.len(), 43, "{inventory:#?}");
     }
 
     /// Every regular file below `dir`, recursively.
