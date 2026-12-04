@@ -400,9 +400,19 @@ impl ExternalCollectionService {
         Ok(())
     }
 
-    /// Whether the external collection whose index key
-    /// ([`ExternalCollection::index_key`]) is `index_key` has a built BM25 index.
-    pub fn has_fulltext_index(&self, index_key: &str) -> bool {
+    /// Whether the external collection named `collection_name` (the
+    /// user-facing name), as the request's scope resolves it, has a built
+    /// BM25 index. The name is resolved to its entry first
+    /// ([`Self::visible_by_name`]) and the index looked up by that entry's
+    /// [`ExternalCollection::index_key`], so one tenant's name never reads
+    /// another tenant's index.
+    pub fn has_fulltext_index(&self, collection_name: &str) -> bool {
+        self.visible_by_name(collection_name)
+            .is_some_and(|ec| self.has_fulltext_index_key(ec.index_key()))
+    }
+
+    /// Whether a BM25 index is built under `index_key`.
+    fn has_fulltext_index_key(&self, index_key: &str) -> bool {
         self.fulltext_indexes
             .read()
             .map(|m| m.contains_key(index_key))
@@ -413,7 +423,7 @@ impl ExternalCollectionService {
     /// it already exists — survives restarts where the in-memory map
     /// dropped but the source data is still on disk.
     fn ensure_fulltext_index(&self, ec: &ExternalCollection) -> Result<()> {
-        if self.has_fulltext_index(ec.index_key()) {
+        if self.has_fulltext_index_key(ec.index_key()) {
             return Ok(());
         }
         self.build_fulltext_index(ec)
@@ -520,7 +530,7 @@ impl ExternalCollectionService {
         // Fuse only with a non-empty text query AND a built BM25 index; otherwise
         // return vector-only (current behaviour).
         let text_query = match text_query {
-            Some(t) if !t.trim().is_empty() && self.has_fulltext_index(ec.index_key()) => t,
+            Some(t) if !t.trim().is_empty() && self.has_fulltext_index_key(ec.index_key()) => t,
             _ => {
                 let mut hits = vector_hits;
                 hits.truncate(k);
@@ -675,6 +685,29 @@ impl ExternalCollectionService {
     }
 
     /// The external collection `id` when the scope in force may see it.
+    /// Resolve a user-facing external-collection NAME in the scope in
+    /// force: a tenant request sees only its own tenant's entry of that
+    /// name; internal execution resolves the name only when exactly one
+    /// entry has it (two tenants may share a name, and internal code must
+    /// not pick one); no scope resolves nothing.
+    fn visible_by_name(&self, name: &str) -> Option<ExternalCollection> {
+        match crate::query::request_scope::current_scope() {
+            Some(crate::query::request_scope::RequestScope::Tenant(tenant)) => {
+                self.registry.get_by_name(name, &tenant)
+            }
+            Some(crate::query::request_scope::RequestScope::Internal(_)) => {
+                let mut matches = self
+                    .registry
+                    .list_all()
+                    .into_iter()
+                    .filter(|ec| ec.spec.name == name);
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            }
+            None => None,
+        }
+    }
+
     fn visible(&self, id: &str) -> Option<ExternalCollection> {
         let ec = self.registry.get(id)?;
         match crate::query::request_scope::current_scope() {
@@ -1327,7 +1360,7 @@ mod tests {
                 .await
                 .unwrap();
             svc.build(&ec.id).await.unwrap();
-            assert!(svc.has_fulltext_index(ec.index_key()));
+            assert!(svc.has_fulltext_index("ext_docs"));
 
             // Without text_column → no BM25 index.
             let svc2 = ExternalCollectionService::new(
@@ -1348,7 +1381,7 @@ mod tests {
                 .await
                 .unwrap();
             svc2.build(&ec2.id).await.unwrap();
-            assert!(!svc2.has_fulltext_index(ec2.index_key()));
+            assert!(!svc2.has_fulltext_index("ext_plain"));
 
             let _ = std::fs::remove_file(&path);
         })
@@ -1449,7 +1482,7 @@ mod tests {
             let svc2 =
                 ExternalCollectionService::new(registry, cat, axis).with_axis_runtime_enabled(true);
             assert!(
-                !svc2.has_fulltext_index(ec.index_key()),
+                !svc2.has_fulltext_index("ext_docs"),
                 "fresh service starts without BM25"
             );
 
@@ -1463,7 +1496,7 @@ mod tests {
             // The first hybrid query lazily rebuilt the BM25 index from the source,
             // so fusion still surfaces the lexical-only match.
             assert!(
-                svc2.has_fulltext_index(ec.index_key()),
+                svc2.has_fulltext_index("ext_docs"),
                 "first hybrid query rebuilt the BM25 index"
             );
             let ids: Vec<&str> = hybrid.iter().map(|h| h.id.as_str()).collect();
@@ -1670,5 +1703,75 @@ mod tests {
             let _ = std::fs::remove_file(&globex_path);
         })
         .await
+    }
+
+    /// `has_fulltext_index` takes the user-facing NAME and resolves it within
+    /// the request's tenant before touching the BM25 map: acme's name finds
+    /// acme's index, globex's same name finds globex's (none built), and an
+    /// internal lookup of a name two tenants share resolves to neither.
+    #[tokio::test]
+    #[serial]
+    async fn fulltext_lookup_by_name_resolves_within_the_request_tenant() {
+        let acme_path = fixture_path();
+        write_meta_fixture(&acme_path, 20, 20);
+        let globex_path = fixture_path();
+        write_parquet_fixture(&globex_path, 20, 20);
+        let svc = ExternalCollectionService::new(
+            Arc::new(ExternalCollectionRegistry::new()),
+            catalog_manager_with_default().await,
+            axis_manager().await,
+        )
+        .with_axis_runtime_enabled(true);
+        crate::query::request_scope::with_internal_scope("test", async {
+            let acme = svc
+                .register(
+                    ExternalCollectionSpec::parquet(
+                        "shared_text",
+                        acme_path.to_str().unwrap(),
+                        "id",
+                        "vector",
+                        20,
+                    )
+                    .with_text_column("text"),
+                    proximadb_tenant::RequestTenant::Named("acme"),
+                )
+                .await
+                .expect("acme registers");
+            let globex = svc
+                .register(
+                    ExternalCollectionSpec::parquet(
+                        "shared_text",
+                        globex_path.to_str().unwrap(),
+                        "id",
+                        "vector",
+                        20,
+                    ),
+                    proximadb_tenant::RequestTenant::Named("globex"),
+                )
+                .await
+                .expect("globex registers the same name");
+            svc.build(&acme.id).await.expect("acme build");
+            svc.build(&globex.id).await.expect("globex build");
+            assert!(
+                !svc.has_fulltext_index("shared_text"),
+                "an internal lookup of a shared name picks neither tenant"
+            );
+        })
+        .await;
+        assert!(
+            crate::query::request_scope::with_request_tenant("acme", async {
+                svc.has_fulltext_index("shared_text")
+            })
+            .await
+        );
+        assert!(
+            !crate::query::request_scope::with_request_tenant("globex", async {
+                svc.has_fulltext_index("shared_text")
+            })
+            .await,
+            "globex's name must not find acme's BM25 index"
+        );
+        let _ = std::fs::remove_file(&acme_path);
+        let _ = std::fs::remove_file(&globex_path);
     }
 }
