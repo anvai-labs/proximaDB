@@ -1253,17 +1253,17 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`, used at `:776`; the
       variable is read at `src/network/shared_services.rs:1696`), or `ivf.bin` below the
       catalog location of a projection (`manager.rs:762`). The key names no tenant.
-      `{collection}` is the collection id on the SST flush path, and the spec's NAME of an
-      external collection on the other: `ExternalCollectionService::build_inner` hands the
-      manager `ec.spec.name` (`src/services/external_collection/service.rs:353`), through
+      `{collection}` is the collection id on the SST flush path, and an external
+      collection's registry id `ext_<32 hex>` on the other since 2026-12-04 (its spec NAME
+      before; files written then remain): `ExternalCollectionService::build_inner` hands the
+      manager `ec.index_key()` (`src/services/external_collection/service.rs`), through
       `rebuild_and_swap_ivf_index` (`manager.rs:3500`) and its call of `persist_ivf_index`
       (`:3578`; the function at `:808`) to `index_persist_key` (`:776`). The key cannot tell
-      an id from a name: an external collection named `77` writes the very key collection 77
-      writes. So no key under this root is billed to a tenant (decided 2026-12-03): every
+      an id from a pre-change name: an external collection named `77` wrote the very key
+      collection 77 writes. So no key under this root is billed to a tenant (decided 2026-12-03): every
       `{collection}/ivf.bin` there is Unattributed, `IndexPersistKeyAmbiguous`, and the
       engine does not consult the catalog for it, so a failed read changes nothing. Index
-      files are small; the operator absorbs them until the collision below is fixed where
-      the key is built. `drop_collection` deletes no file (`manager.rs:2860`). A file under
+      files are small; the operator absorbs them. `drop_collection` deletes no file (`manager.rs:2860`). A file under
       a projection's catalog location (`PROXIMADB_INDEX_CATALOG_PATHS`,
       `…/indexes/{projection}/ivf.bin`, `src/storage/trait_components/path_resolver.rs:865`)
       is not under this root and is read by the layout it lies in: below a collection root,

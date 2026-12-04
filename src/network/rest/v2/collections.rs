@@ -3958,7 +3958,10 @@ mod tests {
     /// REST create takes) is a 409.
     #[test]
     fn create_collection_port_error_for_a_taken_name_is_a_conflict() {
-        let port_error = anyhow::anyhow!("collection 'symbols' already exists (COLLECTION_EXISTS)");
+        // Only the code: the mapper must recognise it without the wording.
+        let port_error = anyhow::anyhow!(
+            "create_collection returned no collection: error_code=Some(\"COLLECTION_EXISTS\")"
+        );
         match collection_create_error("symbols", port_error) {
             ApiError::AlreadyExists(message) => assert!(message.contains("symbols")),
             other => panic!("expected AlreadyExists, got {other:?}"),

@@ -6599,10 +6599,6 @@ mod tests {
         }
     }
 
-    /// Collection resolution is scoped to the request tenant: a collection
-    /// created through the port records its creator as owner, resolves for that
-    /// tenant (by name and object id), and is absent for every other tenant —
-    /// in get, list, update and delete alike.
     /// A taken name comes back from the port as an "already exists" error,
     /// which every surface maps to its conflict answer (REST 409); it was an
     /// opaque "returned no collection" error, which REST answered with 500.
@@ -6630,6 +6626,10 @@ mod tests {
         Ok(())
     }
 
+    /// Collection resolution is scoped to the request tenant: a collection
+    /// created through the port records its creator as owner, resolves for that
+    /// tenant (by name and object id), and is absent for every other tenant —
+    /// in get, list, update and delete alike.
     #[tokio::test]
     async fn port_resolution_is_scoped_to_the_request_tenant() -> Result<()> {
         use proximadb_runtime::CollectionPort;
