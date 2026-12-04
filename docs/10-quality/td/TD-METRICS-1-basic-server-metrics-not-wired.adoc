@@ -35,6 +35,11 @@ registers no `vectors_total`/`collections_total`.) **Fix**: real prometheus coun
 seams — `vectors_total`, `collections_total`.
 
 === `/metrics/json` struct fields
+
+Audit note (2026-12-04): the collectors behind it still serve constants — see
+link:TD-METRICS-4-rest-traffic-not-metered-per-tenant.adoc[TD-METRICS-4] for the cited lines
+and for the REST middleware's missing tenant attribution.
+
 `SystemMetrics`/`QueryMetrics`/`StorageMetrics` structs remain (served by `/metrics/json`) until wired
 or retired (see TD-METRICS-2).
 
