@@ -110,7 +110,8 @@ fn collection_op_error(op: &str, collection_id: &str, e: anyhow::Error) -> ApiEr
 /// Map a collection-create error: a name collision reads as 409
 /// AlreadyExists, anything else a 500 with context.
 fn collection_create_error(collection_name: &str, e: impl std::fmt::Display) -> ApiError {
-    if e.to_string().contains("already exists") {
+    let message = e.to_string();
+    if message.contains("already exists") || message.contains("COLLECTION_EXISTS") {
         ApiError::AlreadyExists(format!("Collection '{collection_name}' already exists"))
     } else {
         ApiError::Internal(format!("Failed to create collection: {e}"))
@@ -3950,6 +3951,21 @@ mod tests {
                 assert!(message.contains("symbols"));
             }
             other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    /// The error the collection port returns for a taken name (the path a
+    /// REST create takes) is a 409.
+    #[test]
+    fn create_collection_port_error_for_a_taken_name_is_a_conflict() {
+        let port_error = anyhow::anyhow!("collection 'symbols' already exists (COLLECTION_EXISTS)");
+        match collection_create_error("symbols", port_error) {
+            ApiError::AlreadyExists(message) => assert!(message.contains("symbols")),
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        match collection_create_error("symbols", "catalog write failed") {
+            ApiError::Internal(_) => {}
+            other => panic!("expected Internal, got {other:?}"),
         }
     }
 

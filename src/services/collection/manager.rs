@@ -6603,6 +6603,33 @@ mod tests {
     /// created through the port records its creator as owner, resolves for that
     /// tenant (by name and object id), and is absent for every other tenant —
     /// in get, list, update and delete alike.
+    /// A taken name comes back from the port as an "already exists" error,
+    /// which every surface maps to its conflict answer (REST 409); it was an
+    /// opaque "returned no collection" error, which REST answered with 500.
+    #[tokio::test]
+    async fn port_create_of_a_taken_name_is_an_already_exists_error() -> Result<()> {
+        use proximadb_runtime::CollectionPort;
+        let (service, _dir) = service_with_catalog().await?;
+        CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
+            .await
+            .context("first create")?;
+        for tenant in ["acme", "globex"] {
+            let error = CollectionPort::create_collection(
+                &service,
+                scope_config("taken_name"),
+                Some(tenant),
+            )
+            .await
+            .expect_err("a taken name is refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("already exists") && message.contains("taken_name"),
+                "{tenant}: {message}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn port_resolution_is_scoped_to_the_request_tenant() -> Result<()> {
         use proximadb_runtime::CollectionPort;
@@ -8537,6 +8564,15 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         let resp = self
             .create_collection_for_request(&config, request_tenant)
             .await?;
+        // A taken name is the caller's conflict, not a server failure: say
+        // "already exists" so every surface maps it to its conflict status
+        // (REST 409, pgwire's idempotent backing-collection create).
+        if resp.error_code.as_deref() == Some("COLLECTION_EXISTS") {
+            anyhow::bail!(
+                "collection '{}' already exists (COLLECTION_EXISTS)",
+                config.name
+            );
+        }
         resp.collection.ok_or_else(|| {
             anyhow::anyhow!(
                 "create_collection returned no collection: error_code={:?}",
