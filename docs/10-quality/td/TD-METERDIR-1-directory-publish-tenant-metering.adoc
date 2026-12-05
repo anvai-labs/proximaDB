@@ -1280,7 +1280,13 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`{key}/ivf.bin`, which `collection_of_index_persist_key` already inverts) and so is
       the decision above: no key under this root is billed to a tenant. A name-keyed
       external file is now only a pre-change leftover; an external collection built before
-      the change must be built again (pre-GA break, no migration).
+      the change must be built again (pre-GA break, no migration). One consequence: a
+      projection's catalog location is resolved through a catalog table
+      (`CatalogIndexLocationResolver::resolve_index_location`, called with the index key,
+      `src/catalog/index_location_resolver.rs:48`), and an `ext_…` key names none. With
+      `PROXIMADB_INDEX_CATALOG_PATHS` on, a collection's index lies under its catalog
+      location, and an external collection's always stays under this root, on the
+      operator's line. Write and read take the same path.
   *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
       every graph collection of every tenant (`registry_url`, called at
       `src/network/shared_services.rs:2058`; the object-store branch saves with
