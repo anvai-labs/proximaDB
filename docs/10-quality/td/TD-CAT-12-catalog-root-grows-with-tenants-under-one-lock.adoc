@@ -113,10 +113,19 @@ count at 1 instead of 8. `concurrent_sql_and_fast_lane_writes_are_all_counted`: 
 12. `concurrent_sql_inserts_are_all_counted` is the positive control and passed before the
 change.
 
-Now every statistics writer goes through `CatalogManager::modify_statistics`
-(`crates/control/proximadb-catalog/src/manager.rs:298`): a per-table lock held for the
-read-modify-write only, never across the data write, and never for another table's writer.
-In this process only — the catalog's publication fence governs other pods.
+Now every writer that derives statistics from the ones it reads goes through
+`CatalogManager::modify_statistics` (`crates/control/proximadb-catalog/src/manager.rs:304`): a
+per-table lock held for the read-modify-write only, never across the data write, and never for
+another table's writer. In this process only — the catalog's publication fence governs other
+pods. A writer that replaces the record without reading it does not take that lock; the next
+section covers those.
+
+Two limits of the lock, found in its review (2026-12-05) and left as they are:
+
+* A request whose task is dropped while it waits on the statistics lock loses its increment;
+  nothing retries it. Whether a client disconnect drops that task was not checked.
+* The lock registry keeps one entry per table ever locked and never releases it, as the
+  op-lock registry does: TD-LOCKREG-1.
 
 === Full-replace writers (characterised, not changed)
 

@@ -155,6 +155,7 @@ pub struct CatalogManager {
     /// Per-table locks for the read-modify-write of a table's statistics
     /// ([`Self::modify_statistics`]). Every writer that derives new statistics
     /// from the ones it reads takes the table's lock here; see the method.
+    /// Like `op_locks`, the registry never releases an entry (TD-LOCKREG-1).
     statistics_locks: TableOpLockRegistry,
     /// Object-store catalog filesystem resolver (injected by the root
     /// composition root; `None` for local-only setups). Dissolves the
@@ -279,10 +280,11 @@ impl CatalogManager {
     ///
     /// `update_statistics` replaces the whole record, so every writer that
     /// derives new statistics from the ones it reads — a DML statement adding
-    /// its rows, a transaction's commit applying what its statements queued, a
-    /// bulk write replacing the record — must come through here. Two such
-    /// writers that read outside this lock read the same record, and whichever
-    /// writes last silently drops the other's change.
+    /// its rows, a transaction's commit applying what its statements queued —
+    /// must come through here. Two such writers that read outside this lock
+    /// read the same record, and whichever writes last silently drops the
+    /// other's change. A writer that replaces the record without reading it
+    /// (a bulk load) takes no delta from it and does not take this lock.
     ///
     /// The lock belongs to this table alone (other tables never wait on it) and
     /// is held for the read-modify-write only: a caller computes what its data
@@ -290,8 +292,12 @@ impl CatalogManager {
     /// write. It is a leaf: nothing here takes a table op-lock or a DML lease,
     /// so a caller may hold either (a DML statement holds both).
     ///
-    /// A failed read or write is returned and leaves the record as it was: a
-    /// read that fails never turns into a write of default values.
+    /// A failed read is returned and leaves the record as it was: a read that
+    /// fails never turns into a write of default values. A failed write is
+    /// returned too, and is not what it seems on every catalog: the system
+    /// catalog applies the commit in memory and to its local WAL before it
+    /// publishes, so a failed publication leaves the record changed there,
+    /// ahead of the published snapshot.
     ///
     /// In this process only. A writer in another pod is not excluded by this
     /// lock; the catalog's own publication fence governs that.
