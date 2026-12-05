@@ -209,6 +209,11 @@ pub mod at_rest;
 // operator, unattributed or unresolved (TD-METERDIR-1 step 12).
 pub mod object_attribution;
 
+// The daily storage listing: every object under every configured object-store
+// root, totalled per tenant through the attribution engine (TD-METERDIR-1
+// step 12, part 2).
+pub mod storage_listing;
+
 // Engine capabilities and supportability checks
 pub mod engine_capabilities;
 
