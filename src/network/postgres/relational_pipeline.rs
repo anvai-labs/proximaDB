@@ -48,11 +48,12 @@ use proximadb_relational_reader::{ReaderCapabilities, ReaderError, RelationalRea
 use proximadb_relational_types::{ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema};
 use sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind, Query as SqlQuery,
-    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value,
+    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value, Visit,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::core::search::VectorFreshnessMode;
@@ -821,6 +822,257 @@ fn populate_olap_result_cache(
 }
 
 // =========================================================================
+// FROM-less SELECT: evaluated by the DataFusion engine
+// =========================================================================
+
+/// `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`: the opt-out that forces pgwire's
+/// legacy path.
+fn relational_pipeline_disabled() -> bool {
+    std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
+        .ok()
+        .as_deref()
+        == Some("0")
+}
+
+/// Whether this build evaluates a FROM-less SELECT with the DataFusion engine.
+/// It takes the engine (`datafusion-integration`, on by default) and the
+/// pipeline itself: with the opt-out above set, pgwire answers such a
+/// statement with its text echo, as it always did.
+pub(super) fn constant_selects_are_evaluated() -> bool {
+    cfg!(feature = "datafusion-integration") && !relational_pipeline_disabled()
+}
+
+/// The table functions the DataFusion floor registers. Each reads a
+/// collection, so a FROM-less SELECT that calls one is never a constant select.
+const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
+    "vector_search",
+    "graph_traverse",
+    "timeseries_range",
+    "documents",
+];
+
+/// Is `sql` a constant select — a SELECT that reads no relation?
+///
+/// True for exactly one `Query` whose every `SELECT` has no `FROM` and names
+/// no relation anywhere, directly or inside an expression:
+///
+/// - no subquery at any depth (a scalar subquery, `EXISTS`, `IN (SELECT …)`,
+///   a CTE, a function argument), which can read a relation;
+/// - no `FROM` item, table function call or wildcard (`*`, `t.*`) and no
+///   qualified reference (`t.col`) — each names a relation;
+/// - a plain `SELECT` body, or a set operation of those (`SELECT 1 UNION
+///   SELECT 2`); `VALUES`, `TABLE` and data-changing bodies are not evaluated
+///   here.
+///
+/// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
+/// resolve without a `FROM`; the engine answers it, with PostgreSQL's 42703.
+/// Also true for a `SELECT` with no `FROM` keyword that does not parse: the
+/// engine reports the syntax error (42601). Everything else is false and keeps
+/// the path it had.
+pub(super) fn is_constant_select(sql: &str) -> bool {
+    let statements = match Parser::parse_sql(&GenericDialect {}, sql) {
+        Ok(statements) => statements,
+        Err(_) => return select_without_from_keyword(sql),
+    };
+    matches!(
+        statements.as_slice(),
+        [Statement::Query(query)] if query_names_no_relation(query)
+    )
+}
+
+/// `SELECT` is the first word and no `FROM` keyword appears outside string
+/// literals and comments — a statement that did not parse cannot be walked,
+/// so its words decide whether it was a FROM-less SELECT.
+fn select_without_from_keyword(sql: &str) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    let mut keywords = tokens.into_iter().filter_map(|token| match token {
+        Token::Word(word) => Some(word.keyword),
+        _ => None,
+    });
+    keywords.next() == Some(Keyword::SELECT) && !keywords.any(|keyword| keyword == Keyword::FROM)
+}
+
+fn query_names_no_relation(query: &SqlQuery) -> bool {
+    // Clauses a FROM-less SELECT never has: a CTE names relations for its
+    // body, and row locks, dialect settings, a format clause and pipe
+    // operators belong to other dialects' table reads.
+    if query.with.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return false;
+    }
+    if !matches!(
+        query.body.as_ref(),
+        SetExpr::Select(_) | SetExpr::SetOperation { .. }
+    ) {
+        return false;
+    }
+    query.visit(&mut RelationNames { queries: 0 }).is_continue()
+}
+
+/// The sqlparser walk of [`query_names_no_relation`]: it stops at the first
+/// node that is, or names, a relation.
+struct RelationNames {
+    /// Queries entered so far; only the outermost is the candidate.
+    queries: usize,
+}
+
+impl RelationNames {
+    fn select_names_no_from(select: &sqlparser::ast::Select) -> bool {
+        select.from.is_empty()
+            && select.into.is_none()
+            && select.lateral_views.is_empty()
+            && select.prewhere.is_none()
+            && select.connect_by.is_empty()
+            && select.cluster_by.is_empty()
+            && select.distribute_by.is_empty()
+            && select.sort_by.is_empty()
+            && select.exclude.is_none()
+            && select.value_table_mode.is_none()
+            && select.projection.iter().all(|item| {
+                !matches!(
+                    item,
+                    SelectItem::Wildcard { .. } | SelectItem::QualifiedWildcard(..)
+                )
+            })
+    }
+}
+
+impl sqlparser::ast::Visitor for RelationNames {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &SqlQuery) -> ControlFlow<()> {
+        // A query anywhere but the outermost position is a subquery, and a
+        // subquery can read a relation.
+        let outermost = self.queries == 0;
+        self.queries += 1;
+        if outermost {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_select(&mut self, select: &sqlparser::ast::Select) -> ControlFlow<()> {
+        if Self::select_names_no_from(select) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            // `t.col` names the relation it qualifies.
+            SqlExpr::CompoundIdentifier(_) => ControlFlow::Break(()),
+            SqlExpr::Function(function) if calls_table_function(function) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn calls_table_function(function: &sqlparser::ast::Function) -> bool {
+    let Some(sqlparser::ast::ObjectNamePart::Identifier(part)) = function.name.0.last() else {
+        return true;
+    };
+    REGISTERED_TABLE_FUNCTIONS
+        .iter()
+        .any(|registered| part.value.eq_ignore_ascii_case(registered))
+}
+
+/// Evaluate a FROM-less SELECT with the DataFusion engine. It resolves no
+/// table, so nothing is scoped to a tenant; it consults no cache and stamps
+/// none (no write can change the answer, and a tenant-keyed entry for a
+/// tenant-independent statement has nothing to invalidate it).
+#[cfg(feature = "datafusion-integration")]
+async fn run_constant_select(
+    sql: &str,
+    identity: &OwnedPortIdentity,
+    controls: ExecutionControls,
+) -> Result<ExecutionPipelineResult, String> {
+    use crate::query::execution::datafusion_engine::constant_select;
+
+    // Observable under a shape class of its own: a statement that reads no
+    // table must not land in a table-backed shape's cost cells.
+    crate::observability::io_trace::record_route(
+        CONSTANT_SELECT_SHAPE_CLASS,
+        &crate::query::compute_scheduler::backend_label(
+            &crate::query::table_write_plan::ComputeBackend::DataFusionLocal,
+        ),
+    );
+    match constant_select::execute(sql, identity, controls).await {
+        Ok(result) => Ok(result),
+        Err(error) => Err(coded_error(error.sqlstate(), error.into_message())),
+    }
+}
+
+/// The io_trace route class of a FROM-less SELECT.
+#[cfg(feature = "datafusion-integration")]
+const CONSTANT_SELECT_SHAPE_CLASS: &str = "olap/table-less";
+
+/// The result columns (name, type) of a FROM-less SELECT as Execute emits
+/// them, planned — not run — with the engine that runs it. For `Describe`.
+#[cfg(feature = "datafusion-integration")]
+pub(super) async fn describe_constant_select(
+    sql: &str,
+    identity: PortIdentity<'_>,
+) -> Result<Vec<(String, ProximaType)>, String> {
+    crate::query::execution::datafusion_engine::constant_select::describe(
+        sql,
+        &identity.into_owned(),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Carry a SQLSTATE through the pipeline's text error channel:
+/// `"<SQLSTATE>: <message>"`. PostgreSQL codes an engine failure by its class,
+/// which `not_found_sqlstate` cannot read back from every engine's message;
+/// the code travels in front of the message instead, and the wire sends both.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) fn coded_error(sqlstate: &str, message: impl std::fmt::Display) -> String {
+    format!("{sqlstate}: {message}")
+}
+
+/// The `("<SQLSTATE>", "<message>")` a pipeline error was built with by
+/// [`coded_error`] — the `0A000: …` form included — or `None` for any other
+/// message. A SQLSTATE is five characters of digits and upper-case letters
+/// whose class, the first two, is written the way PostgreSQL writes its
+/// classes: two digits, `0` and a letter, or `XX`. A message that merely
+/// starts with a five-letter word and a colon (`ERROR: …`) is not read as one.
+pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
+    let (code, message) = message.split_once(": ")?;
+    let is_sqlstate = code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && is_sqlstate_class(&code[..2]);
+    is_sqlstate.then_some((code, message))
+}
+
+/// Whether a two-character prefix is written like a PostgreSQL SQLSTATE
+/// class: two digits (`22012`), `0` and an upper-case letter (`0A000`), or
+/// `XX` (`XX000`).
+fn is_sqlstate_class(class: &str) -> bool {
+    class == "XX"
+        || class.bytes().all(|b| b.is_ascii_digit())
+        || (class.starts_with('0') && class[1..].bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+// =========================================================================
 // Public entry point
 // =========================================================================
 
@@ -913,10 +1165,19 @@ pub async fn try_run_select(
     }
 
     // ADR-018 Phase 2: Allow opting out with explicit "0" value
-    let disable_pipeline = std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
-        .ok()
-        .as_deref()
-        == Some("0");
+    let disable_pipeline = relational_pipeline_disabled();
+
+    // A SELECT that reads no relation (`SELECT 1 + 1`, `SELECT now()`) is the
+    // engine's to evaluate, for every surface that reaches this seam. It comes
+    // before any table is resolved: there is none to resolve, none to scope to
+    // a tenant (a governed identity is answered too — no row exists for a
+    // policy to filter), and no cache to consult (see `run_constant_select`).
+    // A FROM-less SELECT that names a relation — `SELECT (SELECT max(id) FROM
+    // t)` — is not a constant select and keeps the path below.
+    #[cfg(feature = "datafusion-integration")]
+    if !disable_pipeline && is_constant_select(sql) {
+        return Some(run_constant_select(sql, &identity, controls).await);
+    }
 
     // TD-OLAP-4 result-path probe: time ALL of `try_run_select` before execution
     // — including the path-1 engine-catalog `lower_sql` attempt below, which a
@@ -5417,11 +5678,7 @@ mod route_explain_tests {
 /// legacy single-table reader. Mirrors `try_run_select`'s gate — same dialect,
 /// same opt-out — so `Describe` can follow the route `Execute` takes.
 pub(super) fn select_engages_relational_engine(sql: &str) -> bool {
-    if std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
-        .ok()
-        .as_deref()
-        == Some("0")
-    {
+    if relational_pipeline_disabled() {
         return false;
     }
     match Parser::parse_sql(&GenericDialect {}, sql) {
@@ -5667,12 +5924,6 @@ fn query_reads_only_bound_relations(query: &SqlQuery) -> bool {
 /// a CTE reference (the query names no catalog table), or a subquery / join of
 /// those, and at least one function is read.
 fn query_reads_only_table_functions(query: &SqlQuery) -> bool {
-    const REGISTERED: [&str; 4] = [
-        "vector_search",
-        "graph_traverse",
-        "timeseries_range",
-        "documents",
-    ];
     fn factor(f: &TableFactor, found: &mut bool) -> bool {
         match f {
             TableFactor::Table {
@@ -5681,7 +5932,7 @@ fn query_reads_only_table_functions(query: &SqlQuery) -> bool {
                 ..
             } => {
                 let registered = name.0.len() == 1
-                    && REGISTERED
+                    && REGISTERED_TABLE_FUNCTIONS
                         .iter()
                         .any(|r| name.to_string().eq_ignore_ascii_case(r));
                 *found |= registered;
@@ -7618,6 +7869,88 @@ mod tests {
             rendered.contains('-'),
             "UUID must be dashed (Postgres format)"
         );
+    }
+
+    /// A FROM-less SELECT is the engine's to evaluate; one that names a
+    /// relation is not, and keeps the path it had.
+    #[test]
+    fn constant_select_is_one_query_that_names_no_relation() {
+        for sql in [
+            "SELECT 1",
+            "select 1 + 1 as two",
+            "SELECT 'abc', NULL, 2 > 1 WHERE false ORDER BY 1 LIMIT 1",
+            "SELECT abs(-1), now()",
+            "SELECT $1 + 1",
+            "SELECT 1 UNION SELECT 2 ORDER BY 1",
+            "SELECT nosuch_col",
+            "SELECT 1;",
+        ] {
+            assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT (SELECT max(id) FROM t)",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
+            "SELECT 1 UNION SELECT id FROM t",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "SELECT t.col",
+            "SELECT t.*",
+            "SELECT *",
+            "SELECT vector_search('c', '[1]', 5)",
+            "SELECT 1 + graph_traverse('g', 'a', 'edge', 2)",
+            "SELECT timeseries_range('c', 0, 1) + documents('c')",
+            "VALUES (1)",
+            "TABLE t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM t WHERE",
+            "SELECT 'unterminated",
+            "SHOW server_version",
+        ] {
+            assert!(!is_constant_select(sql), "not a constant select: {sql}");
+        }
+        // A FROM-less SELECT that is not valid SQL is the engine's to reject
+        // (42601): `FROM` inside a literal is not a FROM clause.
+        for sql in ["SELECT 1 +", "SELECT 1 WHERE", "SELECT ('a FROM b') ||"] {
+            assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+    }
+
+    #[test]
+    fn coded_errors_carry_their_sqlstate_in_front_of_the_message() {
+        assert_eq!(
+            split_coded_error("22012: division by zero"),
+            Some(("22012", "division by zero"))
+        );
+        // The form the pipeline's own refusals already use, and an
+        // unclassified engine failure.
+        for (code, message) in [
+            ("0A000", "pinned external read is unavailable"),
+            ("XX000", "Internal error: something failed"),
+        ] {
+            assert_eq!(
+                split_coded_error(&format!("{code}: {message}")),
+                Some((code, message)),
+                "{code}"
+            );
+        }
+        for message in [
+            "division by zero",
+            "22012 division by zero",
+            "22012:division by zero",
+            "2201: too short",
+            "2a012: lower case",
+            "execution failed: Table 't' does not exist",
+            // Five upper-case letters and a colon are not a SQLSTATE: the
+            // class is not written like one.
+            "ERROR: relation does not exist",
+            "FALSE: not a code",
+            "XA000: not the internal class",
+            "A0000: letter first",
+            "0a000: lower-case letter after zero",
+        ] {
+            assert_eq!(split_coded_error(message), None, "{message}");
+        }
     }
 }
 

@@ -967,7 +967,18 @@ impl QueryFacadeAdapter {
         {
             return match outcome {
                 Ok(result) => Ok(pipeline_result_to_sql_result(result)),
-                Err(msg) => Err(anyhow!("Relational query execution failed: {msg}")),
+                // An engine failure the pipeline classified carries its
+                // SQLSTATE in front of its message
+                // (`relational_pipeline::coded_error`); name both.
+                Err(message) => Err(
+                    match crate::network::postgres::relational_pipeline::split_coded_error(&message)
+                    {
+                        Some((code, message)) => anyhow!(
+                            "Relational query execution failed: {message} (SQLSTATE {code})"
+                        ),
+                        None => anyhow!("Relational query execution failed: {message}"),
+                    },
+                ),
             };
         }
 

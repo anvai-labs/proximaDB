@@ -3611,7 +3611,13 @@ impl PostgresProtocol {
                     )
                     .await;
             }
-            if let Some((column, value)) = Self::extract_simple_constant_select(query) {
+            // A FROM-less SELECT was the relational pipeline's to evaluate
+            // above. Only a build without the DataFusion engine, or one with
+            // the pipeline forced off, has no evaluator for it: there pgwire
+            // answers with the statement's text, as it always did.
+            if !super::relational_pipeline::constant_selects_are_evaluated()
+                && let Some((column, value)) = Self::extract_simple_constant_select(query)
+            {
                 return self.send_single_value_result(&column, &value).await;
             }
 
@@ -4102,27 +4108,33 @@ impl PostgresProtocol {
         done
     }
 
+    /// The identity a SELECT on this connection runs under. TD-ABAC-10b: the
+    /// one startup identity intact. The fallback is tenant-only for
+    /// pre-startup/internal test sessions; it has no subject and therefore
+    /// remains an explicit system passthrough.
+    async fn select_identity(&self) -> proximadb_runtime::OwnedPortIdentity {
+        let read_tenant = self.pgwire_resolve_read_tenant().await;
+        let session_identity = self.session.read().await.identity.clone();
+        session_identity
+            .as_ref()
+            .map(proximadb_runtime::PortIdentity::from)
+            .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&read_tenant))
+            .into_owned()
+    }
+
     /// Try to materialize a SELECT through the relational execution seam.
     async fn try_run_relational_select_pipeline(
         &self,
         query: &str,
         controls: ExecutionControls,
     ) -> Option<Result<ExecutionPipelineResult, String>> {
-        let read_tenant = self.pgwire_resolve_read_tenant().await;
         // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
         // structural key component / a short-circuit. The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
         // to the pre-cache behavior.
         let namespace = self.session.read().await.current_schema();
         let olap_cache = super::relational_pipeline::olap_result_cache();
-        // TD-ABAC-10b: carry the one startup identity intact. The fallback is
-        // tenant-only for pre-startup/internal test sessions; it has no subject
-        // and therefore remains an explicit system passthrough.
-        let session_identity = self.session.read().await.identity.clone();
-        let identity = session_identity
-            .as_ref()
-            .map(proximadb_runtime::PortIdentity::from)
-            .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&read_tenant));
+        let identity = self.select_identity().await;
         super::relational_pipeline::try_run_select(
             query,
             self.dml_service.as_ref(),
@@ -4134,7 +4146,7 @@ impl PostgresProtocol {
             self.graph_service
                 .clone()
                 .map(|g| g as Arc<dyn proximadb_graph_query::service::GraphQueryReadService>),
-            identity,
+            identity.as_borrowed(),
             controls,
             // pgwire keeps simple single-table SELECTs on its hardened legacy
             // path; only relational-engaging shapes go through this pipeline.
@@ -4622,6 +4634,12 @@ impl PostgresProtocol {
         after_limit[..limit_end].trim().parse().ok()
     }
 
+    /// The one text column a `SELECT` with no `FROM` is answered with when no
+    /// engine evaluates it: `(column, value)` are read off the statement's
+    /// text, not computed. That is the `SHOW` translation (`SELECT '<value>'
+    /// AS <setting>`), and — in a build without the DataFusion engine, or with
+    /// the relational pipeline forced off — a user's FROM-less SELECT. The
+    /// default build evaluates the latter (`relational_pipeline::is_constant_select`).
     fn extract_simple_constant_select(query: &str) -> Option<(String, String)> {
         let trimmed = query.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
@@ -7835,6 +7853,14 @@ impl PostgresProtocol {
         if Self::is_pre_dispatch_special(&upper) {
             return DescribedShape::Unknown;
         }
+        // A FROM-less SELECT that names no relation is evaluated by the engine
+        // (`relational_pipeline::is_constant_select`): its columns are the
+        // engine's plan of it — the plan Execute runs. It needs no DML service.
+        if super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(query)
+        {
+            return self.describe_constant_select(query).await;
+        }
         let Some(dml_service) = self.dml_service.clone() else {
             return DescribedShape::Unknown;
         };
@@ -7976,6 +8002,77 @@ impl PostgresProtocol {
                     .collect(),
             ),
             Err(_) => DescribedShape::Unknown,
+        }
+    }
+
+    /// Describe a FROM-less SELECT: plan it with the engine that executes it.
+    ///
+    /// Describe(statement) runs before Bind, so a `$N` parameter is unknown
+    /// here and is planned as NULL, which keeps the column list and the types
+    /// the engine infers around it (`$1::INTEGER + 1` is a number). Bind then
+    /// resolves the bound statement's own columns for the portal
+    /// (`bound_constant_select_shape`). A statement that does not plan is
+    /// described as unknown; Execute sends the engine's error.
+    async fn describe_constant_select(&self, query: &str) -> DescribedShape {
+        let placeholders =
+            crate::network::postgres::pgvector_params::infer_param_types(query).len();
+        let planned = if placeholders == 0 {
+            query.to_string()
+        } else {
+            match self.bind_parameters(query, &vec![None; placeholders], &[], &[]) {
+                Ok(planned) => planned,
+                Err(_) => return DescribedShape::Unknown,
+            }
+        };
+        let identity = self.select_identity().await;
+        match super::relational_pipeline::describe_constant_select(&planned, identity.as_borrowed())
+            .await
+        {
+            Ok(columns) => DescribedShape::Fields(
+                columns
+                    .into_iter()
+                    .map(|(name, column_type)| {
+                        let pg = super::relational_pipeline::pg_type_for(&column_type);
+                        (FieldDescription::new(&name, pg.clone()), pg)
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    target: "proximadb::pgwire::describe",
+                    %error,
+                    "a FROM-less SELECT did not plan; Execute reports the engine's error"
+                );
+                DescribedShape::Unknown
+            }
+        }
+    }
+
+    /// The columns of a FROM-less SELECT after Bind, for a statement that has
+    /// parameters: its shape was planned at Parse with every parameter NULL,
+    /// and the values now bound type the columns. `None` leaves the Parse-time
+    /// shape in place (no parameters, a shape that was unknown at Parse, or a
+    /// bound statement that does not plan — Execute reports that error).
+    async fn bound_constant_select_shape(
+        &self,
+        statement_query: &str,
+        bound_query: &str,
+        param_values: &[Option<Vec<u8>>],
+        described_at_parse: &[FieldDescription],
+    ) -> Option<(Vec<FieldDescription>, Vec<PgType>)> {
+        if param_values.is_empty()
+            || described_at_parse.is_empty()
+            || !super::relational_pipeline::constant_selects_are_evaluated()
+            || !super::relational_pipeline::is_constant_select(statement_query)
+        {
+            return None;
+        }
+        match self.describe_select_shape(bound_query).await {
+            DescribedShape::Fields(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                Some((fields, types))
+            }
+            _ => None,
         }
     }
 
@@ -8170,6 +8267,17 @@ impl PostgresProtocol {
                 // 22P03 = invalid_binary_representation.
                 return self.send_error("ERROR", "22P03", &format!("{}", e)).await;
             }
+        };
+
+        // A FROM-less SELECT with parameters was planned at Parse with every
+        // parameter NULL. Describe(portal) and the binary cell encoding follow
+        // the bound statement: its columns are what Execute emits.
+        let (stmt_fields, stmt_field_types) = match self
+            .bound_constant_select_shape(&stmt_query, &bound_query, &param_values, &stmt_fields)
+            .await
+        {
+            Some((fields, types)) => (fields, types),
+            None => (stmt_fields, stmt_field_types),
         };
 
         // Create portal
@@ -8659,8 +8767,11 @@ impl PostgresProtocol {
         if message.contains("query execution was cancelled") {
             self.send_error("ERROR", "57014", "canceling statement due to user request")
                 .await
-        } else if let Some(message) = message.strip_prefix("0A000: ") {
-            self.send_error("ERROR", "0A000", message).await
+        } else if let Some((code, message)) = super::relational_pipeline::split_coded_error(message)
+        {
+            // An engine failure the pipeline classified: its SQLSTATE travels in
+            // front of its message (`relational_pipeline::coded_error`).
+            self.send_error("ERROR", code, message).await
         } else {
             self.send_error("ERROR", message_error_sqlstate(message), message)
                 .await
