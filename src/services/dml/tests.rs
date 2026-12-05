@@ -7658,6 +7658,310 @@ async fn insert_marks_statistics_with_last_analyzed_timestamp() {
     );
 }
 
+// ── Catalog cost of one write statement's statistics ────────────────────────
+
+/// A SQL table on the server's default backend, `SystemCatalog`, opened the way
+/// `SharedServices::new` opens it for an object-store metadata URL: local WAL,
+/// snapshot published to the object store on every commit
+/// (`requires_snapshot_on_commit`). The catalog sits behind
+/// [`crate::testing::HookedCatalog`], which counts its statistics reads and
+/// writes; the object store is a [`crate::testing::CountingStore`].
+struct StatementCostFixture {
+    /// Keeps the catalog WAL and the table WAL alive.
+    _temp_dir: tempfile::TempDir,
+    manager: Arc<CatalogManager>,
+    /// The `SystemCatalog` itself, without the counting decorator.
+    inner: Arc<dyn proximadb_catalog::Catalog>,
+    counter: Arc<crate::testing::StatisticsCounter>,
+    ledger: Arc<crate::testing::IoLedger>,
+    dml: Arc<DmlService>,
+    parser: crate::query::sql_frontend::SqlFrontendParser,
+}
+
+/// What one write statement cost the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatementCatalogCost {
+    /// `get_statistics` calls.
+    reads: usize,
+    /// `update_statistics` calls: each is one catalog commit (`UpsertStatistics`).
+    commits: usize,
+    /// Requests to the snapshot store's object store — the snapshot
+    /// publications those commits trigger.
+    object_store_requests: u64,
+}
+
+impl StatementCostFixture {
+    async fn new() -> Self {
+        use crate::services::record_store::DirectWalTableRecordStore;
+        use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+        use crate::storage::trait_components::path_resolver::DrPathBuilder;
+        use crate::testing::{CountingStore, HookedCatalog, IoLedger, StatisticsCounter};
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = temp_dir.path().join("catalog").join("system-catalog.wal");
+        std::fs::create_dir_all(wal_path.parent().expect("parent")).expect("catalog dir");
+        let ledger = Arc::new(IoLedger::default());
+        let snapshot_store = Arc::new(
+            crate::services::catalog_snapshot_store::ObjectStoreSnapshotStore::new(
+                proximadb_object_store::ProximaObjectStore::new(Arc::new(CountingStore {
+                    inner: Arc::new(object_store::memory::InMemory::new()),
+                    ledger: ledger.clone(),
+                })),
+                "memory:///",
+                DrPathBuilder::system_catalog_manifests_subprefix(),
+            ),
+        );
+        let system_catalog =
+            crate::services::system_catalog::SystemCatalog::open_with_snapshot_store(
+                "default",
+                &wal_path,
+                snapshot_store,
+            )
+            .await
+            .expect("open object-store system catalog");
+        let inner: Arc<dyn proximadb_catalog::Catalog> = Arc::new(system_catalog);
+        let counter = Arc::new(StatisticsCounter::default());
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .register(Arc::new(HookedCatalog {
+                inner: inner.clone(),
+                hooks: counter.clone(),
+            }))
+            .await
+            .expect("register default catalog");
+
+        DdlService::new(manager.clone())
+            .execute(DdlStatement::CreateNamespace {
+                namespace: vec!["default".to_string()],
+                if_not_exists: true,
+                properties: HashMap::new(),
+            })
+            .await
+            .expect("create namespace");
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        DdlService::new(manager.clone())
+            .execute(
+                parser
+                    .parse_ddl(
+                        "CREATE TABLE cost_tbl (id TEXT NOT NULL, note TEXT, n INTEGER, \
+                         PRIMARY KEY (id));",
+                    )
+                    .expect("parse ddl")
+                    .expect("ddl"),
+            )
+            .await
+            .expect("create table");
+
+        let dml = Arc::new(DmlService::with_record_store_and_table_write_executor(
+            manager.clone(),
+            Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                Arc::new(
+                    FramedTableWalAppender::open(temp_dir.path().join("cost.wal"))
+                        .await
+                        .expect("open table WAL"),
+                ),
+            )),
+            Arc::new(PlannedOnlyTableWriteExecutor::new()),
+        ));
+        Self {
+            _temp_dir: temp_dir,
+            manager,
+            inner,
+            counter,
+            ledger,
+            dml,
+            parser,
+        }
+    }
+
+    /// Zero the counters, run `statement`, and read them back. `statement`
+    /// owns what it runs against; nothing of this fixture is borrowed by it.
+    async fn cost_of<Fut>(&self, statement: Fut) -> StatementCatalogCost
+    where
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.counter.reset();
+        self.ledger.reset();
+        statement.await;
+        StatementCatalogCost {
+            reads: self.counter.gets(),
+            commits: self.counter.updates(),
+            object_store_requests: self.ledger.requests(),
+        }
+    }
+
+    /// What ONE statistics commit costs the object store: a commit issued
+    /// directly on the catalog (so it passes no counter) with the request
+    /// ledger zeroed. The control the statement costs are compared to.
+    async fn one_commit_requests(&self) -> u64 {
+        let (_, table_id) = self
+            .manager
+            .resolve_table("cost_tbl")
+            .await
+            .expect("resolve");
+        let mut stats = self.statistics().await;
+        stats.row_count += 1;
+        let inner = self.inner.clone();
+        self.cost_of(async move {
+            inner
+                .update_statistics(&table_id, stats)
+                .await
+                .expect("control commit");
+        })
+        .await
+        .object_store_requests
+    }
+
+    /// The catalog cost of one autocommit single-row INSERT.
+    async fn insert_cost(&self, id: &str, note: Option<&str>, n: i64) -> StatementCatalogCost {
+        let dml = self.dml.clone();
+        let statement = self.insert(id, note, n);
+        self.cost_of(async move {
+            dml.execute(statement).await.expect("insert");
+        })
+        .await
+    }
+
+    /// The catalog cost of one transaction running `statements`.
+    async fn transaction_cost(&self, statements: Vec<DmlStatement>) -> StatementCatalogCost {
+        let dml = self.dml.clone();
+        self.cost_of(async move {
+            commit_atomically(&dml, statements).await;
+        })
+        .await
+    }
+
+    fn insert(&self, id: &str, note: Option<&str>, n: i64) -> DmlStatement {
+        let note = note.map_or("NULL".to_string(), |note| format!("'{note}'"));
+        self.parser
+            .parse_dml(&format!(
+                "INSERT INTO cost_tbl (id, note, n) VALUES ('{id}', {note}, {n});"
+            ))
+            .expect("parse insert")
+            .expect("dml")
+    }
+
+    /// The table's statistics, read on the catalog itself — not through the
+    /// counting decorator, so the counters and the read gate stay untouched.
+    async fn statistics(&self) -> CatalogTableStatistics {
+        let (_, table_id) = self
+            .manager
+            .resolve_table("cost_tbl")
+            .await
+            .expect("resolve");
+        self.inner
+            .get_statistics(&table_id)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// Prints what single-row INSERTs cost the catalog on an object-store
+/// deployment: one autocommit INSERT with a NULL and one without, one INSERT
+/// inside a transaction, and three. The pins live in
+/// `one_insert_is_one_catalog_commit`; this is the measurement both the before
+/// and the after tree run.
+#[tokio::test]
+async fn insert_statistics_cost_is_measured() {
+    let fx = StatementCostFixture::new().await;
+
+    // Control: one statistics commit, issued directly on the catalog.
+    let one_commit_requests = fx.one_commit_requests().await;
+
+    let with_null = fx.insert_cost("m1", None, 1).await;
+    let without_null = fx.insert_cost("m2", Some("x"), 2).await;
+    let one_statement_txn = fx.transaction_cost(vec![fx.insert("m3", None, 3)]).await;
+    let three_statement_txn = fx
+        .transaction_cost(vec![
+            fx.insert("m4", None, 4),
+            fx.insert("m5", Some("y"), 5),
+            fx.insert("m6", None, 6),
+        ])
+        .await;
+    eprintln!(
+        "one statistics commit (control): {} object-store requests",
+        one_commit_requests
+    );
+    for (what, cost) in [
+        ("autocommit INSERT, one NULL", with_null),
+        ("autocommit INSERT, no NULL", without_null),
+        ("transaction, one INSERT", one_statement_txn),
+        ("transaction, three INSERTs", three_statement_txn),
+    ] {
+        eprintln!(
+            "{what}: {} catalog commits, {} get_statistics, {} object-store requests",
+            cost.commits, cost.reads, cost.object_store_requests
+        );
+    }
+    assert!(
+        one_commit_requests > 0,
+        "an object-store catalog publishes a snapshot on every commit"
+    );
+}
+
+/// Run `statements` as one atomic transaction (what a pgwire `COMMIT` runs).
+async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
+    let unit: Vec<_> = statements
+        .into_iter()
+        .map(|statement| crate::services::atomic_txn::AtomicStatement {
+            statement,
+            tenant: None,
+            table: "cost_tbl".to_string(),
+        })
+        .collect();
+    crate::services::atomic_txn::execute_atomically(dml, &unit, None)
+        .await
+        .expect("transaction commits");
+}
+
+/// SQL single-row INSERTs alone, landing at once on one table: the positive
+/// control for the two tests above. An INSERT holds the table's op-lock across
+/// its statistics, so SQL writers were serialised among themselves before the
+/// statistics lock existed; the loss those tests reproduce needs a writer that
+/// holds no op-lock.
+#[tokio::test]
+async fn concurrent_sql_inserts_are_all_counted() {
+    const SQL_INSERTS: u64 = 8;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: 2,
+        window: std::time::Duration::from_millis(60),
+    });
+    let mut writes = Vec::new();
+    for i in 0..SQL_INSERTS {
+        let dml = fx.dml.clone();
+        let statement = fx.insert(&format!("s{i}"), None, i as i64);
+        writes.push(tokio::spawn(async move {
+            dml.execute(statement).await.expect("insert");
+        }));
+    }
+    for write in writes {
+        write.await.expect("insert task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before.row_count + SQL_INSERTS,
+        "every concurrent SQL INSERT is counted"
+    );
+    let nulls_before = before
+        .column_stats
+        .get("note")
+        .and_then(|column| column.null_count)
+        .unwrap_or(0);
+    assert_eq!(
+        after
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(nulls_before + SQL_INSERTS),
+        "each concurrent INSERT's NULL is counted once"
+    );
+}
+
 #[test]
 fn sql_like_fast_paths_match_dp() {
     // Each case is (value, pattern). The fast path and DP must agree.
