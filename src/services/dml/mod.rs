@@ -1013,35 +1013,100 @@ pub struct DmlService {
     retained_dml_guards: Option<Arc<parking_lot::Mutex<Vec<DmlLockGuard>>>>,
 }
 
-/// A catalog-statistics update captured during a staged transaction, applied
-/// by [`DmlService::apply_deferred_stats`] only once the commit is durable.
+/// One write statement's effect on its table's catalog statistics: every
+/// family the write path maintains, carried together, so a statement is ONE
+/// read-modify-write of the statistics record — one `get_statistics`, one
+/// `update_statistics`, hence one catalog commit.
+///
+/// The families fold in the order they were committed one at a time before
+/// (row count, NULL counts, min/max, NDV) with the same arithmetic; the NDV cap
+/// reads the row count the first step just wrote, which is what the separate
+/// NDV commit used to read back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StatisticsDelta {
+    /// Signed change to the table's row count: inserted rows, minus deleted rows.
+    pub row_delta: i64,
+    /// `(column, NULL values this statement wrote for it)` — INSERT only; a
+    /// table's NULL counts only grow.
+    pub null_counts: Vec<(String, u64)>,
+    /// `column → (minimum, maximum)` of the statement's values, as the sortable
+    /// strings of [`DmlService::value_to_minmax_string`]; merged into the
+    /// table's widening bounds.
+    pub column_minmax: HashMap<String, (String, String)>,
+    /// `column → distinct values in this statement`: an additive estimate into
+    /// the table's `distinct_count`.
+    pub column_ndv: HashMap<String, u64>,
+}
+
+impl StatisticsDelta {
+    /// A row-count change alone: a DELETE, an UPSERT's inserted rows, the
+    /// rows of a fast-lane record batch.
+    fn rows(row_delta: i64) -> Self {
+        Self {
+            row_delta,
+            ..Default::default()
+        }
+    }
+
+    /// Fold this statement into the table's statistics record, stamping it
+    /// `now_ms`. Pure: the read and the write around it belong to the caller.
+    fn apply_to(&self, stats: &mut CatalogTableStatistics, now_ms: i64) {
+        // 1. Row count, saturating at both ends.
+        stats.row_count = if self.row_delta >= 0 {
+            stats.row_count.saturating_add(self.row_delta as u64)
+        } else {
+            stats
+                .row_count
+                .saturating_sub(self.row_delta.unsigned_abs())
+        };
+        // 2. NULL counts. A column without a NULL in this statement gets no entry.
+        for (column, null_delta) in &self.null_counts {
+            if *null_delta > 0 {
+                let column_stats = stats.column_stats.entry(column.clone()).or_default();
+                column_stats.null_count = Some(
+                    column_stats
+                        .null_count
+                        .unwrap_or(0)
+                        .saturating_add(*null_delta),
+                );
+            }
+        }
+        // 3. Min/max: the table's bounds only widen.
+        for (column, (batch_min, batch_max)) in &self.column_minmax {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            column_stats.min_value = Some(match column_stats.min_value.take() {
+                Some(existing) if existing <= *batch_min => existing,
+                _ => batch_min.clone(),
+            });
+            column_stats.max_value = Some(match column_stats.max_value.take() {
+                Some(existing) if existing >= *batch_max => existing,
+                _ => batch_max.clone(),
+            });
+        }
+        // 4. NDV: the batch's distinct count added to the table's estimate,
+        //    capped at the row count as just updated (never below one).
+        let row_count_cap = stats.row_count.max(1);
+        for (column, batch_ndv) in &self.column_ndv {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            let new_ndv = column_stats
+                .distinct_count
+                .unwrap_or(0)
+                .saturating_add(*batch_ndv);
+            column_stats.distinct_count = Some(new_ndv.min(row_count_cap));
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+    }
+}
+
+/// A statement's [`StatisticsDelta`] captured during a staged transaction,
+/// applied by [`DmlService::apply_deferred_stats`] only once the commit is
+/// durable.
 #[derive(Debug, Clone)]
-pub enum DeferredStatBump {
-    RowCount {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        delta: i64,
-    },
-    NullCounts {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        columns: Vec<String>,
-        null_counts: Vec<u64>,
-    },
-    MinMax {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        column_minmax: HashMap<String, (String, String)>,
-    },
-    Ndv {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        ndv_per_column: HashMap<String, u64>,
-    },
+pub struct DeferredStatBump {
+    table: String,
+    /// The tenant the write acted as; the table resolves within it.
+    tenant: Option<String>,
+    delta: StatisticsDelta,
 }
 
 /// ADR-025: `DmlService` is the authoritative post-snapshot delta source for the
@@ -1464,56 +1529,18 @@ impl DmlService {
         }
     }
 
-    /// Apply statistics bumps queued by a committed transaction, in order.
+    /// Apply the statistics each statement of a committed transaction queued,
+    /// in statement order: one read-modify-write commit per statement.
     /// Best-effort, like every statistics update (planner-only, never data).
     pub async fn apply_deferred_stats(&self, bumps: Vec<DeferredStatBump>) {
-        for bump in bumps {
-            match bump {
-                DeferredStatBump::RowCount {
-                    table,
-                    tenant,
-                    delta,
-                } => {
-                    self.bump_row_count_stats(&table, tenant.as_deref(), delta)
-                        .await
-                }
-                DeferredStatBump::NullCounts {
-                    table,
-                    tenant,
-                    columns,
-                    null_counts,
-                } => {
-                    self.bump_column_null_counts(&table, tenant.as_deref(), &columns, &null_counts)
-                        .await
-                }
-                DeferredStatBump::MinMax {
-                    table,
-                    tenant,
-                    column_minmax,
-                } => {
-                    self.bump_column_minmax(&table, tenant.as_deref(), column_minmax)
-                        .await
-                }
-                DeferredStatBump::Ndv {
-                    table,
-                    tenant,
-                    ndv_per_column,
-                } => {
-                    self.bump_column_ndv(&table, tenant.as_deref(), ndv_per_column)
-                        .await
-                }
-            }
-        }
-    }
-
-    /// Queue `bump` when this is a transaction fork; `false` ⇒ apply it now.
-    fn defer_stat(&self, bump: impl FnOnce() -> DeferredStatBump) -> bool {
-        match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(bump());
-                true
-            }
-            None => false,
+        for DeferredStatBump {
+            table,
+            tenant,
+            delta,
+        } in bumps
+        {
+            self.apply_statistics_delta(&table, tenant.as_deref(), delta)
+                .await;
         }
     }
 
@@ -5616,14 +5643,20 @@ impl DmlService {
             "Inserted rows"
         );
 
+        // One statement, one statistics commit: every family this write moved.
         let stats_tenant = tenant_context.map(|t| t.tenant_id.as_str());
-        self.bump_row_count_stats(table_name, stats_tenant, num_records as i64)
-            .await;
-        self.bump_column_null_counts(table_name, stats_tenant, columns, &null_counts_per_column)
-            .await;
-        self.bump_column_minmax(table_name, stats_tenant, column_minmax)
-            .await;
-        self.bump_column_ndv(table_name, stats_tenant, column_ndv)
+        let statistics_delta = StatisticsDelta {
+            row_delta: num_records as i64,
+            null_counts: columns
+                .iter()
+                .cloned()
+                .zip(null_counts_per_column)
+                .filter(|(_, nulls)| *nulls > 0)
+                .collect(),
+            column_minmax,
+            column_ndv,
+        };
+        self.apply_statistics_delta(table_name, stats_tenant, statistics_delta)
             .await;
 
         let result =
@@ -7450,6 +7483,54 @@ impl DmlService {
             .as_millis() as i64
     }
 
+    /// Apply one statement's statistics delta to its table: ONE read, ONE
+    /// mutation, ONE catalog commit, ONE corpus-version bump.
+    ///
+    /// In a transaction fork the delta is queued as a [`DeferredStatBump`]
+    /// instead, for [`Self::apply_deferred_stats`] once the commit is durable.
+    /// Errors are non-fatal: they are logged as warnings and do not fail the
+    /// operation.
+    ///
+    /// The read-modify-write runs under the table's statistics lock
+    /// ([`CatalogManager::modify_statistics`]). A DML statement already holds
+    /// the table's op-lock, but a fast-lane record batch holds no lock while it
+    /// bumps the same record: unlocked, two writers read the same statistics and
+    /// whichever writes last drops the other's increment. The lock is taken
+    /// here, after the data write, and covers the statistics only.
+    async fn apply_statistics_delta(
+        &self,
+        table_name: &str,
+        tenant: Option<&str>,
+        delta: StatisticsDelta,
+    ) {
+        if let Some(queue) = &self.deferred_stats {
+            queue.lock().push(DeferredStatBump {
+                table: table_name.to_string(),
+                tenant: tenant.map(str::to_string),
+                delta,
+            });
+            return;
+        }
+        let Ok((catalog, table_id)) = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, tenant)
+            .await
+        else {
+            return;
+        };
+        let now_ms = Self::now_unix_ms();
+        let applied = self
+            .catalog_manager
+            .modify_statistics(&catalog, &table_id, |stats| delta.apply_to(stats, now_ms))
+            .await;
+        match applied {
+            Ok(()) => Self::bump_corpus_version_for_stats(&table_id).await,
+            Err(e) => {
+                warn!(table = %table_name, error = %e, "Failed to update statistics after DML")
+            }
+        }
+    }
+
     /// Increment or decrement the row count in catalog statistics after a successful write.
     /// Errors are non-fatal: they are logged as warnings and do not fail the operation.
     /// Called by DML paths and by fast-lane (gRPC/REST/Arrow Flight) write paths for
@@ -7460,32 +7541,8 @@ impl DmlService {
         tenant: Option<&str>,
         delta: i64,
     ) {
-        if self.defer_stat(|| DeferredStatBump::RowCount {
-            table: table_name.to_string(),
-            tenant: tenant.map(str::to_string),
-            delta,
-        }) {
-            return;
-        }
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        stats.row_count = if delta >= 0 {
-            stats.row_count.saturating_add(delta as u64)
-        } else {
-            stats.row_count.saturating_sub(delta.unsigned_abs())
-        };
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update row-count statistics after DML");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
+        self.apply_statistics_delta(table_name, tenant, StatisticsDelta::rows(delta))
+            .await;
     }
 
     /// Bump the process-wide corpus_version after a successful stats
@@ -7506,50 +7563,6 @@ impl DmlService {
             version,
             "🔄 corpus_version bumped after stats refresh"
         );
-    }
-
-    /// Increment per-column null counts in catalog statistics after a successful INSERT.
-    /// `null_counts[i]` is the number of NULL values for `columns[i]` in the inserted batch.
-    /// Errors are non-fatal. Called only from the INSERT path (null counts grow monotonically).
-    async fn bump_column_null_counts(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        columns: &[String],
-        null_counts: &[u64],
-    ) {
-        if columns.is_empty() || null_counts.iter().all(|&c| c == 0) {
-            return;
-        }
-        if self.defer_stat(|| DeferredStatBump::NullCounts {
-            table: table_name.to_string(),
-            tenant: tenant.map(str::to_string),
-            columns: columns.to_vec(),
-            null_counts: null_counts.to_vec(),
-        }) {
-            return;
-        }
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        for (col_name, &null_delta) in columns.iter().zip(null_counts.iter()) {
-            if null_delta > 0 {
-                let col_stats = stats.column_stats.entry(col_name.clone()).or_default();
-                col_stats.null_count =
-                    Some(col_stats.null_count.unwrap_or(0).saturating_add(null_delta));
-            }
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column-null statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
     }
 
     /// Convert a `ProximaValue` to a lexicographically sortable string for min/max tracking.
@@ -7602,55 +7615,6 @@ impl DmlService {
         minmax
     }
 
-    /// Merge per-column batch min/max into `CatalogTableStatistics.column_stats[col].min_value`
-    /// / `max_value`. Errors are non-fatal (logged as warnings).
-    async fn bump_column_minmax(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        column_minmax: HashMap<String, (String, String)>,
-    ) {
-        if column_minmax.is_empty() {
-            return;
-        }
-        let column_minmax = match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(DeferredStatBump::MinMax {
-                    table: table_name.to_string(),
-                    tenant: tenant.map(str::to_string),
-                    column_minmax,
-                });
-                return;
-            }
-            None => column_minmax,
-        };
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        for (col, (batch_min, batch_max)) in column_minmax {
-            let col_stats = stats.column_stats.entry(col).or_default();
-            col_stats.min_value = Some(match col_stats.min_value.take() {
-                Some(existing) if existing <= batch_min => existing,
-                _ => batch_min,
-            });
-            col_stats.max_value = Some(match col_stats.max_value.take() {
-                Some(existing) if existing >= batch_max => existing,
-                _ => batch_max,
-            });
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column min/max statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
-    }
-
     /// Convert a `ProximaValue` to a string key suitable for distinct-value counting.
     /// Covers a wider set than `value_to_minmax_string` (includes Float, Bool).
     fn value_to_ndv_key(value: &ProximaValue) -> Option<String> {
@@ -7673,7 +7637,7 @@ impl DmlService {
     fn compute_column_ndv_from_records(records: &[ProximaRecord]) -> HashMap<String, u64> {
         // HLL sketch per column instead of an exact HashSet<String> holding
         // EVERY distinct value (unbounded memory for high-cardinality
-        // columns on large batches). The consumer (`bump_column_ndv`)
+        // columns on large batches). The consumer (`StatisticsDelta::apply_to`)
         // already merges batches additively as an estimate — "seed NDV
         // before ANALYZE" — so the sketch's small relative error is within
         // the design's approximation.
@@ -7697,56 +7661,6 @@ impl DmlService {
             .into_iter()
             .map(|(col, sketch)| (col, sketch.estimate()))
             .collect()
-    }
-
-    /// Merge per-column distinct counts from a batch into `CatalogColumnStatistics.distinct_count`.
-    ///
-    /// Uses an additive estimate (assumes no overlap between batches), capped at the current
-    /// table row count. This matches how simple columnar stats systems seed NDV before ANALYZE.
-    /// Errors are non-fatal (logged as warnings).
-    async fn bump_column_ndv(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        ndv_per_column: HashMap<String, u64>,
-    ) {
-        if ndv_per_column.is_empty() {
-            return;
-        }
-        let ndv_per_column = match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(DeferredStatBump::Ndv {
-                    table: table_name.to_string(),
-                    tenant: tenant.map(str::to_string),
-                    ndv_per_column,
-                });
-                return;
-            }
-            None => ndv_per_column,
-        };
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        let row_count_cap = stats.row_count.max(1);
-        for (col, batch_ndv) in ndv_per_column {
-            let col_stats = stats.column_stats.entry(col).or_default();
-            let new_ndv = col_stats
-                .distinct_count
-                .unwrap_or(0)
-                .saturating_add(batch_ndv);
-            col_stats.distinct_count = Some(new_ndv.min(row_count_cap));
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column NDV statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
     }
 
     /// Validate a batch of `ProximaRecord`s against the xCatalog schema for `collection_name`.

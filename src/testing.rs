@@ -388,3 +388,618 @@ pub(crate) async fn collection_service_on_native_catalog() -> anyhow::Result<Cat
         .await?;
     service_over(temp_dir, catalog_manager, std::path::PathBuf::new()).await
 }
+
+// ── Object-store request ledger ─────────────────────────────────────────────
+
+/// Records every PUT (path + byte length) and GET (path) a catalog snapshot
+/// publish issues against a real in-memory backend, so per-commit cost is
+/// asserted against actual object-store traffic, never against helper calls.
+///
+/// Shared by the catalog's own sharded-publish tests and by the DML statistics
+/// tests, which count what one write statement costs on an object-store catalog.
+#[derive(Debug, Default)]
+pub(crate) struct IoLedger {
+    /// When set, a PUT under `_root/` fails: the injected root-write fault.
+    pub(crate) fail_root_puts: std::sync::atomic::AtomicBool,
+    /// LIST / DELETE / COPY requests (PUTs and GETs are recorded below).
+    pub(crate) other_requests: std::sync::atomic::AtomicU64,
+    /// Every PUT as `(path, byte length)`.
+    pub(crate) puts: std::sync::Mutex<Vec<(String, usize)>>,
+    /// Every GET as `path`.
+    pub(crate) gets: std::sync::Mutex<Vec<String>>,
+}
+
+impl IoLedger {
+    pub(crate) fn put_bytes_matching(&self, needle: &str) -> usize {
+        self.puts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(path, _)| path.contains(needle))
+            .map(|(_, len)| *len)
+            .sum()
+    }
+
+    pub(crate) fn put_paths_matching(&self, needle: &str) -> usize {
+        self.puts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(path, _)| path.contains(needle))
+            .count()
+    }
+
+    pub(crate) fn get_count_matching(&self, needle: &str) -> usize {
+        self.gets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|path| path.contains(needle))
+            .count()
+    }
+
+    /// Forget every request recorded so far.
+    pub(crate) fn reset(&self) {
+        self.puts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.gets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.other_requests
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Every request since the last [`Self::reset`].
+    pub(crate) fn requests(&self) -> u64 {
+        self.puts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len() as u64
+            + self
+                .gets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len() as u64
+            + self
+                .other_requests
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An in-memory object store that records every request in an [`IoLedger`].
+#[derive(Debug)]
+pub(crate) struct CountingStore {
+    /// The real backend, shareable between two catalogs opened on one store.
+    pub(crate) inner: std::sync::Arc<object_store::memory::InMemory>,
+    /// What this store has been asked so far.
+    pub(crate) ledger: std::sync::Arc<IoLedger>,
+}
+
+impl std::fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CountingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        use std::sync::atomic::Ordering;
+        if path.as_ref().contains("_root/") && self.ledger.fail_root_puts.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "CountingStore",
+                source: Box::new(std::io::Error::other("injected root write failure")),
+            });
+        }
+        self.ledger
+            .puts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((path.to_string(), payload.content_length()));
+        self.inner.put_opts(path, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.ledger
+            .gets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(path.to_string());
+        self.inner.get_opts(path, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.ledger
+            .other_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.ledger
+            .other_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.ledger
+            .other_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.ledger
+            .other_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+// ── Catalog decorator with statistics hooks ─────────────────────────────────
+
+/// The two `Catalog` calls a write statement's statistics cost is made of.
+/// Every other `Catalog` method of a [`HookedCatalog`] is forwarded unchanged.
+#[async_trait::async_trait]
+pub(crate) trait StatisticsHooks: Send + Sync {
+    /// A statistics read. Default: forward.
+    async fn get_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableStatistics> {
+        inner.get_statistics(identifier).await
+    }
+
+    /// A statistics write. Default: forward.
+    async fn update_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+        stats: proximadb_catalog::CatalogTableStatistics,
+    ) -> anyhow::Result<()> {
+        inner.update_statistics(identifier, stats).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: StatisticsHooks + ?Sized> StatisticsHooks for std::sync::Arc<T> {
+    async fn get_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableStatistics> {
+        (**self).get_statistics(inner, identifier).await
+    }
+
+    async fn update_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+        stats: proximadb_catalog::CatalogTableStatistics,
+    ) -> anyhow::Result<()> {
+        (**self).update_statistics(inner, identifier, stats).await
+    }
+}
+
+/// A `Catalog` that forwards every call to `inner`, except the two statistics
+/// calls, which go through `hooks`. One forwarding impl, shared: a test counts
+/// or delays statistics reads and writes without a second copy of the trait.
+pub(crate) struct HookedCatalog<H> {
+    pub(crate) inner: std::sync::Arc<dyn proximadb_catalog::Catalog>,
+    pub(crate) hooks: H,
+}
+
+#[async_trait::async_trait]
+impl<H: StatisticsHooks> proximadb_catalog::Catalog for HookedCatalog<H> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn catalog_type(&self) -> &str {
+        self.inner.catalog_type()
+    }
+    fn identity_authority(&self) -> Option<&dyn proximadb_catalog::CatalogAuthority> {
+        self.inner.identity_authority()
+    }
+    async fn create_namespace(
+        &self,
+        namespace: &[String],
+        properties: StdHashMap<String, String>,
+    ) -> anyhow::Result<proximadb_catalog::CatalogNamespace> {
+        self.inner.create_namespace(namespace, properties).await
+    }
+    async fn create_namespace_for_tenant(
+        &self,
+        namespace: &[String],
+        properties: StdHashMap<String, String>,
+        tenant: Option<&str>,
+    ) -> anyhow::Result<proximadb_catalog::CatalogNamespace> {
+        self.inner
+            .create_namespace_for_tenant(namespace, properties, tenant)
+            .await
+    }
+    async fn drop_namespace(&self, namespace: &[String], cascade: bool) -> anyhow::Result<bool> {
+        self.inner.drop_namespace(namespace, cascade).await
+    }
+    async fn list_namespaces(
+        &self,
+        parent: Option<&[String]>,
+    ) -> anyhow::Result<Vec<proximadb_catalog::CatalogNamespace>> {
+        self.inner.list_namespaces(parent).await
+    }
+    async fn namespace_exists(&self, namespace: &[String]) -> anyhow::Result<bool> {
+        self.inner.namespace_exists(namespace).await
+    }
+    async fn get_namespace(
+        &self,
+        namespace: &[String],
+    ) -> anyhow::Result<proximadb_catalog::CatalogNamespace> {
+        self.inner.get_namespace(namespace).await
+    }
+    async fn account_id_u32(&self, account: &str) -> anyhow::Result<Option<u32>> {
+        self.inner.account_id_u32(account).await
+    }
+    fn account_id_u32_lookup(&self, account: &str) -> Option<u32> {
+        self.inner.account_id_u32_lookup(account)
+    }
+    async fn max_object_id(&self) -> anyhow::Result<Option<u64>> {
+        self.inner.max_object_id().await
+    }
+    async fn allocate_object_id(&self) -> anyhow::Result<Option<u64>> {
+        self.inner.allocate_object_id().await
+    }
+    async fn mint_collection_typed_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> anyhow::Result<Option<(u32, u16, u32)>> {
+        self.inner
+            .mint_collection_typed_identity(account, namespace_key)
+            .await
+    }
+    async fn update_namespace_properties(
+        &self,
+        namespace: &[String],
+        updates: StdHashMap<String, String>,
+        removals: Vec<String>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .update_namespace_properties(namespace, updates, removals)
+            .await
+    }
+    async fn create_table_inner(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        schema: proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.create_table_inner(identifier, schema).await
+    }
+    fn require_object_id(
+        &self,
+        verb: &str,
+        identifier: &proximadb_catalog::TableIdentifier,
+        written: &proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<()> {
+        self.inner.require_object_id(verb, identifier, written)
+    }
+    async fn replace_table_inner(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        schema: proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.replace_table_inner(identifier, schema).await
+    }
+    async fn drop_table(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        purge: bool,
+    ) -> anyhow::Result<bool> {
+        self.inner.drop_table(identifier, purge).await
+    }
+    async fn list_tables(
+        &self,
+        namespace: &[String],
+    ) -> anyhow::Result<Vec<proximadb_catalog::TableIdentifier>> {
+        self.inner.list_tables(namespace).await
+    }
+    async fn table_exists(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<bool> {
+        self.inner.table_exists(identifier).await
+    }
+    async fn get_table(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.get_table(identifier).await
+    }
+    async fn list_all_tables_in_scope(
+        &self,
+        scope: Option<&[String]>,
+    ) -> anyhow::Result<Vec<proximadb_catalog::TableIdentifier>> {
+        self.inner.list_all_tables_in_scope(scope).await
+    }
+    async fn get_table_by_object_id(
+        &self,
+        object_id: u64,
+    ) -> anyhow::Result<Option<proximadb_catalog::TableIdentifier>> {
+        self.inner.get_table_by_object_id(object_id).await
+    }
+    async fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> anyhow::Result<Option<proximadb_catalog::TableIdentifier>> {
+        self.inner.get_table_by_collection_id(collection_id).await
+    }
+    async fn get_namespace_by_object_id(
+        &self,
+        object_id: u64,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        self.inner.get_namespace_by_object_id(object_id).await
+    }
+    async fn resolve_embedding_model_binding(
+        &self,
+        binding: &proximadb_catalog::CatalogEmbeddingConfig,
+        policy: &proximadb_catalog::mlops::CatalogModelUsePolicy,
+    ) -> anyhow::Result<proximadb_catalog::mlops::CatalogResolvedEmbeddingModel> {
+        self.inner
+            .resolve_embedding_model_binding(binding, policy)
+            .await
+    }
+    async fn rename_table(
+        &self,
+        from: &proximadb_catalog::TableIdentifier,
+        to: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<()> {
+        self.inner.rename_table(from, to).await
+    }
+    async fn evolve_schema(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        evolution: proximadb_catalog::CatalogSchemaEvolution,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.evolve_schema(identifier, evolution).await
+    }
+    async fn get_schema_version(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<i32> {
+        self.inner.get_schema_version(identifier).await
+    }
+    async fn get_schema_by_version(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        version: i32,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.get_schema_by_version(identifier, version).await
+    }
+    async fn create_index(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        index: proximadb_catalog::CatalogIndex,
+    ) -> anyhow::Result<proximadb_catalog::CatalogIndex> {
+        self.inner.create_index(identifier, index).await
+    }
+    async fn drop_index(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        index_name: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.drop_index(identifier, index_name).await
+    }
+    async fn list_indexes(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<Vec<proximadb_catalog::CatalogIndex>> {
+        self.inner.list_indexes(identifier).await
+    }
+    async fn get_statistics(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableStatistics> {
+        self.hooks.get_statistics(&self.inner, identifier).await
+    }
+    async fn update_statistics(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        stats: proximadb_catalog::CatalogTableStatistics,
+    ) -> anyhow::Result<()> {
+        self.hooks
+            .update_statistics(&self.inner, identifier, stats)
+            .await
+    }
+    async fn get_partition_spec(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<Option<proximadb_catalog::CatalogPartitionSpec>> {
+        self.inner.get_partition_spec(identifier).await
+    }
+    async fn update_partition_spec(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        spec: proximadb_catalog::CatalogPartitionSpec,
+    ) -> anyhow::Result<()> {
+        self.inner.update_partition_spec(identifier, spec).await
+    }
+    async fn get_sort_order(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<Option<proximadb_catalog::CatalogSortOrder>> {
+        self.inner.get_sort_order(identifier).await
+    }
+    async fn update_sort_order(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        order: proximadb_catalog::CatalogSortOrder,
+    ) -> anyhow::Result<()> {
+        self.inner.update_sort_order(identifier, order).await
+    }
+    async fn set_primary_pod(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        primary: Option<proximadb_catalog::CatalogPrimaryPod>,
+    ) -> anyhow::Result<()> {
+        self.inner.set_primary_pod(identifier, primary).await
+    }
+    async fn set_storage_layouts(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        layouts: Vec<proximadb_catalog::CatalogStorageLayout>,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.set_storage_layouts(identifier, layouts).await
+    }
+    async fn apply_model_registry_mutation(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        expected_revision: u64,
+        mutation: proximadb_catalog::mlops::CatalogModelRegistryMutation,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner
+            .apply_model_registry_mutation(identifier, expected_revision, mutation)
+            .await
+    }
+    async fn health_check(&self) -> anyhow::Result<proximadb_catalog::CatalogHealth> {
+        self.inner.health_check().await
+    }
+    async fn close(&self) -> anyhow::Result<()> {
+        self.inner.close().await
+    }
+}
+
+/// Counts a catalog's statistics reads and writes, and can hold each read open
+/// for a while so concurrent read-modify-write statements overlap.
+#[derive(Debug, Default)]
+pub(crate) struct StatisticsCounter {
+    /// `get_statistics` calls since the last [`Self::reset`].
+    gets: std::sync::atomic::AtomicUsize,
+    /// `update_statistics` calls since the last [`Self::reset`].
+    updates: std::sync::atomic::AtomicUsize,
+    /// The armed read gate and the readers currently held by it.
+    read_gate: parking_lot::Mutex<Option<(ReadGate, std::sync::Arc<ReadGateState>)>>,
+}
+
+/// How long a statistics read is held open: until `rendezvous` reads of the
+/// same armed gate are waiting at once (then all of them proceed, having read
+/// nothing yet) or `window` elapses, whichever comes first.
+///
+/// Readers that cannot overlap — because a lock lets only one read-modify-write
+/// in at a time — never reach `rendezvous`, so each is held for `window`: a
+/// test pays `reads * window` once its subject is serialised.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadGate {
+    pub(crate) rendezvous: usize,
+    pub(crate) window: std::time::Duration,
+}
+
+impl StatisticsCounter {
+    /// Zero both counters.
+    pub(crate) fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.gets.store(0, Ordering::SeqCst);
+        self.updates.store(0, Ordering::SeqCst);
+    }
+
+    /// `get_statistics` calls since the last [`Self::reset`].
+    pub(crate) fn gets(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `update_statistics` calls since the last [`Self::reset`].
+    pub(crate) fn updates(&self) -> usize {
+        self.updates.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hold every later `get_statistics` open per `gate`. Arming a gate starts
+    /// its rendezvous count from zero.
+    pub(crate) fn set_read_gate(&self, gate: ReadGate) {
+        *self.read_gate.lock() = Some((gate, std::sync::Arc::new(ReadGateState::default())));
+    }
+
+    /// Stop holding reads open.
+    pub(crate) fn clear_read_gate(&self) {
+        *self.read_gate.lock() = None;
+    }
+}
+
+/// The readers one armed [`ReadGate`] is holding.
+#[derive(Debug, Default)]
+struct ReadGateState {
+    waiting: std::sync::atomic::AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl StatisticsHooks for StatisticsCounter {
+    async fn get_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableStatistics> {
+        use std::sync::atomic::Ordering;
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        let armed = self.read_gate.lock().clone();
+        if let Some((gate, state)) = armed {
+            hold_read(state, gate).await;
+        }
+        inner.get_statistics(identifier).await
+    }
+
+    async fn update_statistics(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+        stats: proximadb_catalog::CatalogTableStatistics,
+    ) -> anyhow::Result<()> {
+        self.updates
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        inner.update_statistics(identifier, stats).await
+    }
+}
+
+/// Hold one statistics read open per `gate` (see [`ReadGate`]).
+async fn hold_read(state: std::sync::Arc<ReadGateState>, gate: ReadGate) {
+    use std::sync::atomic::Ordering;
+    // Registered before this reader counts itself, so a release triggered by
+    // that very count cannot be missed for lack of a waiter.
+    let notified = state.release.notified();
+    tokio::pin!(notified);
+    let waiting = state.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+    if waiting >= gate.rendezvous {
+        state.release.notify_waiters();
+    }
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep(gate.window) => {}
+    }
+    state.waiting.fetch_sub(1, Ordering::SeqCst);
+}

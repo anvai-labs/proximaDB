@@ -33,3 +33,127 @@ includes the slowest checkpoint in the queue.
    objects), or the measured numbers justify keeping it.
 3. DDL for different accounts does not serialize on one lock beyond the commit of the shared
    WAL entry.
+
+== 2026-12-05 — statistics commits per write statement
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Change | One catalog statistics commit per write statement, the read-modify-write serialised per table. Measured before and after on `3fe08d2dc`.
+| Component | `src/services/dml/mod.rs` (`StatisticsDelta` at :1026, `apply_statistics_delta` at :7500, `apply_deferred_stats` at :1535); `crates/control/proximadb-catalog/src/manager.rs` (`modify_statistics` at :298); the cost itself is in `src/services/system_catalog.rs` (`update_statistics` at :2508, publish-on-commit at :1081)
+|===
+
+=== What it cost
+
+After a successful INSERT the DML service applied its statistics as four separate
+read-modify-writes of the one `CatalogTableStatistics` record: row count, NULL counts,
+min/max, NDV. Each was one `get_statistics` and one `update_statistics`, and
+`update_statistics` is one catalog commit (`CatalogDelta::UpsertStatistics`, which replaces
+the whole record — `src/services/system_catalog_state.rs:437`). On an object-store
+catalog `requires_snapshot_on_commit()` is true (`src/services/catalog_snapshot_store.rs:580`),
+so each of those commits also ran `checkpoint_sharded_locked`
+(`src/services/system_catalog.rs:1315`): the account's shard, the root and the
+identity sidecar, under the pod-wide `write_lock` this document is about.
+
+Measured by `insert_statistics_cost_is_measured` (`src/services/dml/tests.rs`) on
+`SystemCatalog` opened the way `SharedServices::new` opens an object-store deployment
+(`src/network/shared_services.rs:1060`), with every request counted at the object
+store. One statistics commit is 18 object-store requests.
+
+[cols="3,1,1,1",options="header"]
+|===
+| Statement | Catalog commits (before → after) | `get_statistics` (before → after) | Object-store requests (before → after)
+
+| autocommit single-row INSERT, one NULL
+| 4 → 1
+| 4 → 1
+| 72 → 18
+
+| autocommit single-row INSERT, no NULL
+| 3 → 1
+| 3 → 1
+| 54 → 18
+
+| transaction, one INSERT
+| 4 → 1
+| 4 → 1
+| 72 → 18
+
+| transaction, three INSERTs
+| 11 → 3
+| 11 → 3
+| 198 → 54
+|===
+
+A transaction paid per family because its statements' bumps were queued one family at a
+time and applied after the commit (`apply_deferred_stats`).
+
+=== What changed
+
+One statement is one read, one mutation, one commit and one corpus-version bump, wherever a
+statement's statistics are applied: the immediate path (`execute_insert`,
+`src/services/dml/mod.rs:5648`), the transaction path (`apply_deferred_stats`,
+still one commit per statement, after the commit is durable) and the fast-lane write path
+(`bump_row_count_stats`, which `record_ops_service.rs:680` calls). The families
+fold in their former order with their former arithmetic; nothing changes in what is stored.
+Still one `UpsertStatistics` per commit, no new delta variant, no change to the snapshot rule.
+
+=== The read-modify-write was not serialised for every writer
+
+`update_statistics` replaces the whole record, so two writers that read the same statistics
+lose the one that writes last. A writer was serialised only by the table's op-lock, which a
+SQL INSERT (`src/services/dml/mod.rs:5538`), an UPSERT (`:6801`), a DELETE
+and a transaction's commit (`src/services/atomic_txn.rs:257`) hold across their
+statistics. A fast-lane record batch (REST, gRPC, Arrow Flight) holds no op-lock while it
+bumps the same record (`src/api_handlers/record_ops_service.rs:680`).
+
+`concurrent_fast_lane_writes_are_all_counted` makes the overlap certain with a read gate
+instead of a timing race: without the lock, eight concurrent fast-lane writes leave the row
+count at 1 instead of 8. `concurrent_sql_and_fast_lane_writes_are_all_counted`: 7 instead of
+12. `concurrent_sql_inserts_are_all_counted` is the positive control and passed before the
+change.
+
+Now every writer that derives statistics from the ones it reads goes through
+`CatalogManager::modify_statistics` (`crates/control/proximadb-catalog/src/manager.rs:304`): a
+per-table lock held for the read-modify-write only, never across the data write, and never for
+another table's writer. In this process only — the catalog's publication fence governs other
+pods. A writer that replaces the record without reading it does not take that lock; the next
+section covers those.
+
+Two limits of the lock, found in its review (2026-12-05) and left as they are:
+
+* A request whose task is dropped while it waits on the statistics lock loses its increment;
+  nothing retries it. Whether a client disconnect drops that task was not checked.
+* The lock registry keeps one entry per table ever locked and never releases it, as the
+  op-lock registry does: TD-LOCKREG-1.
+
+=== Full-replace writers (characterised, not changed)
+
+* No ANALYZE handler writes `CatalogTableStatistics` on this tree.
+* `CatalogBulkWriteService::prepare_bulk_write` (`src/services/operations/catalog_bulk_write.rs:272`,
+  `compute_statistics` at `:547`) replaces the record with `row_count = this batch's
+  records` and empty column statistics. The Arrow Flight write path calls it
+  (`src/network/arrow_ipc/service.rs:1200`) and then runs the same batch through the
+  fast lane, whose delta adds those rows again. By reading the code; not executed here.
+* The replace does not take the statistics lock, so an in-flight delta can overwrite it, or be
+  overwritten by it. A replace computed from a read taken outside the lock — what an ANALYZE
+  that scans the table would do — has a hazard a lock cannot fix: deltas for batches committed
+  between its read point and its write are in neither its scan nor the record it installs.
+  They need an epoch on the record (a delta tagged with the epoch current at its statement's
+  commit, dropped only once a replace fully covers that epoch). Not built.
+
+=== Remaining scope (next step)
+
+On object-store catalogs each statistics commit still publishes a snapshot: one publication
+(18 requests) per INSERT statement under the pod-wide lock, and a single-row INSERT
+workload is still one publication per row. Publishing statistics once per period, or with the
+next DDL commit of the account, needs two decisions first:
+
+1. *What may be lost when a pod is replaced.* There the local catalog WAL is a staging log and
+   only the published snapshot survives, so unpublished statistics return to their last
+   published value: row counts drift from the data until the next ANALYZE or refresh. No reader
+   answers a query from these numbers today — they feed the write-plan route explanation
+   (`src/query/table_write_plan.rs:1104`) and its freshness strings — so the loss is
+   bounded to planner hints, and that has to be stated as the contract, not assumed.
+2. *The repair path.* A periodic publish needs ANALYZE to recompute a table's statistics,
+   which does not exist yet (see above).

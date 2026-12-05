@@ -119,7 +119,11 @@ mod tests {
              ownership rule on its result",
         ),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
-        ("src/services/dml/tests.rs", 24, "unit tests"),
+        (
+            "src/services/dml/tests.rs",
+            26,
+            "unit tests; two resolve the statistics-cost table without a tenant",
+        ),
         (
             "src/services/external_collection/service.rs",
             2,
