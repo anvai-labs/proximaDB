@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way).
+| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way). A FROM-less SELECT is evaluated since 2026-12-05 — planned by the engine, described, typed and failed with PostgreSQL's code (see "FROM-less SELECT" below); (a) does not apply to it.
 | Priority | **HIGH** — JDBC, asyncpg, psycopg 3 and most ORMs use the extended protocol, so most real clients fail; ADR-096 makes pgwire the front door.
 | Component | pgwire extended protocol (`Describe` for portals and statements, `src/network/postgres/protocol.rs`)
 | Relates to | ADR-096, TD-102 (extended protocol, Slice A), roadmap v0.5
@@ -51,6 +51,63 @@ Workarounds for psycopg 3: `prepare_threshold=None` keeps unparameterized querie
   0A000 on a difference, before any DataRow (the RowDescription it suppresses, and the
   portal-paging pipeline route).
 * Execute dispatches on the trimmed bound query, as the simple protocol does.
+
+== FROM-less SELECT (2026-12-05)
+
+A `SELECT` without a `FROM` was never evaluated over pgwire. The relational pipeline declined
+it (`query_engages_relational_engine` is false for a plain SELECT), and the dispatcher answered
+with the statement's text: `SELECT 1/0` returned the string `1/0` as a row, `SELECT 2 + 2`
+returned `2 + 2`, in one text column at most. Over the extended protocol Describe reported zero
+columns and Execute sent one — remaining item (a), reachable by `SELECT 1` itself.
+
+Fixed at the pipeline seam pgwire, REST, gRPC and MCP share
+(`relational_pipeline::is_constant_select`, `run_constant_select`,
+`describe_constant_select`), pinned by `tests/pgwire_sqlstate_e2e.rs` and the in-process
+transport parity test (`tests/integration/query_facade/test_sql_transport_rendering_parity.rs`):
+
+* A single query whose every `SELECT` has no `FROM` and names no relation is planned and run by
+  the DataFusion engine with no table source — the OLAP floor's own session, planner and result
+  conversion, with no table provider, no vector or graph port, and no cache. "Names no
+  relation" is decided by an AST walk: no subquery at any depth (scalar, `EXISTS`,
+  `IN (SELECT …)`, a CTE, a function argument), no `FROM` item, table function call, wildcard or
+  qualified reference. A set operation of such SELECTs (`SELECT 1 UNION SELECT 2`) is evaluated;
+  `VALUES`, `TABLE` and data-changing bodies are not. A bare identifier (`SELECT nosuch_col`)
+  is left to the engine, which answers 42703 as PostgreSQL does.
+* Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
+  so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
+  unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
+  says `?column?` — as every DataFusion-routed pipeline answer does.
+* Describe plans the statement at Parse. Describe(statement) precedes Bind, so a `$N`
+  parameter is planned as NULL there (the column list and the types inferred around it), and
+  Bind resolves the bound statement's own columns for Describe(portal) and the binary cell
+  encoding. Describe(statement), Describe(portal) and Execute agree.
+* A failure carries PostgreSQL's code, read from the DataFusion error's kind: `22012` division
+  by zero, `42601` syntax error, `42883` undefined function (a failure DataFusion reports by
+  message only), `42703` unknown column; the other Arrow and DataFusion kinds map to their
+  PostgreSQL classes (`22003`, `22P02`, `22000`, `22023`, `53200`, `0A000`, `57014`), anything
+  else is `XX000` with the engine's message. The code reaches the wire through the pipeline's
+  text error channel (`coded_error`), which `send_relational_error` splits.
+
+Remaining after this fix:
+
+* A FROM-less SELECT that names a relation (`SELECT (SELECT max(id) FROM t)`) is not a constant
+  select and keeps its path — and that path is broken on both protocols, independently of this
+  fix: the shared relational frontend declines every FROM-less outer SELECT (`SELECT without
+  FROM`), and pgwire's legacy path then reads the statement off its text — the table name
+  includes the closing parenthesis (42P01, `Table 't)' does not exist`), and `SELECT 1 WHERE
+  EXISTS (SELECT 1 FROM t)` is read as a column list (42703, `Column '1' does not exist`).
+  Lowering a FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work
+  that would close it.
+* A parameter is bound as a quoted text literal, server-wide, so `$1 + 1` reaches the engine as
+  `'41' + 1` and fails (XX000, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
+  types`) where PostgreSQL computes with the parameter's type; cast the parameter
+  (`$1::INTEGER + 1`). Describe of a parameterised FROM-less SELECT plans every parameter as
+  NULL and Bind resolves the bound statement's columns, so the three messages agree either way.
+* Integer overflow is not detected (`2147483647 + 1` is `2147483648`; PostgreSQL answers 22003),
+  and values of types the pipeline has no PostgreSQL type for (interval, time, arrays, numeric)
+  come back as text.
+* A build without `datafusion-integration` has no engine for the statement and keeps the text
+  answer, as does `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`.
 
 == Original fix proposal
 
