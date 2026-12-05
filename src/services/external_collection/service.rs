@@ -684,7 +684,6 @@ impl ExternalCollectionService {
         }
     }
 
-    /// The external collection `id` when the scope in force may see it.
     /// Resolve a user-facing external-collection NAME in the scope in
     /// force: a tenant request sees only its own tenant's entry of that
     /// name; internal execution resolves the name only when exactly one
@@ -708,6 +707,7 @@ impl ExternalCollectionService {
         }
     }
 
+    /// The external collection `id` when the scope in force may see it.
     fn visible(&self, id: &str) -> Option<ExternalCollection> {
         let ec = self.registry.get(id)?;
         match crate::query::request_scope::current_scope() {
