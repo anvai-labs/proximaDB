@@ -84,7 +84,8 @@ pub struct ExternalCollectionService {
     #[cfg(feature = "axis")]
     axis_runtime_enabled: bool,
     /// F5 Slice 3: per-collection BM25 inverted index over the source text
-    /// column (keyed by collection name). In-memory; built on `build`/`refresh`.
+    /// column, keyed by the entry's index key (its registry id). In-memory;
+    /// built on `build`/`refresh`.
     fulltext_indexes: Arc<RwLock<HashMap<String, FullTextIndex>>>,
 }
 
@@ -1142,7 +1143,7 @@ mod tests {
                 error.to_string().contains("enable_axis_indexes=true"),
                 "runtime policy must fail before the missing source is read: {error:#}"
             );
-            assert!(!axis.has_served_index("disabled_ext").await);
+            assert!(!axis.has_served_index(ec.index_key()).await);
         })
         .await
     }
@@ -1722,7 +1723,7 @@ mod tests {
             axis_manager().await,
         )
         .with_axis_runtime_enabled(true);
-        crate::query::request_scope::with_internal_scope("test", async {
+        let acme_id = crate::query::request_scope::with_internal_scope("test", async {
             let acme = svc
                 .register(
                     ExternalCollectionSpec::parquet(
@@ -1752,10 +1753,19 @@ mod tests {
                 .expect("globex registers the same name");
             svc.build(&acme.id).await.expect("acme build");
             svc.build(&globex.id).await.expect("globex build");
+            // Two tenants hold this name, so an internal lookup must pick
+            // neither. Assert the resolution itself, not only the BM25 answer:
+            // globex's entry has no text column, so a lookup that wrongly
+            // returned the first match would still answer false below.
             assert!(
-                !svc.has_fulltext_index("shared_text"),
+                svc.visible_by_name("shared_text").is_none(),
                 "an internal lookup of a shared name picks neither tenant"
             );
+            assert!(
+                !svc.has_fulltext_index("shared_text"),
+                "an internal lookup of a shared name reads no tenant's BM25 index"
+            );
+            acme.id
         })
         .await;
         assert!(
@@ -1771,6 +1781,12 @@ mod tests {
             .await,
             "globex's name must not find acme's BM25 index"
         );
+        // Outside any request scope nothing resolves, by name or by id.
+        assert!(
+            svc.visible_by_name("shared_text").is_none(),
+            "no scope resolves no name"
+        );
+        assert!(svc.visible(&acme_id).is_none(), "no scope resolves no id");
         let _ = std::fs::remove_file(&acme_path);
         let _ = std::fs::remove_file(&globex_path);
     }

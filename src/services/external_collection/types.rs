@@ -49,7 +49,8 @@ pub enum ExternalCollectionStatus {
 /// record oid and its dense embedding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalCollectionSpec {
-    /// Logical collection name (also the catalog table name + index key).
+    /// Logical collection name (also the catalog table name). The index key
+    /// is the entry's registry id, see `ExternalCollection::index_key`.
     pub name: String,
     /// Source location (filesystem path or directory of Parquet files).
     pub location: String,
