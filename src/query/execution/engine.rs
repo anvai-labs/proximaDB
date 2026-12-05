@@ -90,6 +90,17 @@ pub enum ExecutionError {
     Planning(String),
     #[error("query execution error: {0}")]
     Execution(String),
+    /// The DataFusion engine's own failure at `phase` of a statement (`sql`,
+    /// `collect`, ...), kept as the typed error so a protocol surface can
+    /// classify it by its kind instead of by its message text. It displays
+    /// exactly the text `Execution` carried for the same failure.
+    #[cfg(feature = "datafusion-integration")]
+    #[error("query execution error: {phase}: {source}")]
+    DataFusion {
+        phase: &'static str,
+        #[source]
+        source: Box<datafusion::error::DataFusionError>,
+    },
     #[error("result conversion error: {0}")]
     ResultConversion(String),
     #[error("query execution was cancelled")]

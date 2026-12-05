@@ -118,6 +118,17 @@ fn default_identity() -> proximadb_tenant::ResolvedRequestIdentity {
 
 /// REST leg: real v2 router, tower oneshot POST /sql.
 async fn rest_sql(state: &AppState, sql: &str) -> serde_json::Value {
+    let (status, body) = rest_sql_status(state, sql).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "REST leg must return 200, got {status}: {body}"
+    );
+    body
+}
+
+/// The REST leg's status and JSON body, for statements that must fail.
+async fn rest_sql_status(state: &AppState, sql: &str) -> (StatusCode, serde_json::Value) {
     let router = create_v2_router()
         .with_state(state.clone())
         .layer(axum::Extension(default_identity()));
@@ -139,13 +150,9 @@ async fn rest_sql(state: &AppState, sql: &str) -> serde_json::Value {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "REST leg must return 200, got {status}: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    serde_json::from_slice(&bytes).expect("SqlResponse JSON")
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("REST body is not JSON ({e}): {bytes:?}"));
+    (status, body)
 }
 
 /// gRPC leg: real v2 record service, direct tonic call.
@@ -172,6 +179,9 @@ fn typed_to_json(tv: &proximadb::proto::proximadb_v2::TypedValue) -> serde_json:
         Some(TV::IntegerValue(i)) => json!(i),
         Some(TV::FloatValue(d)) => json!(d),
         Some(TV::BooleanValue(b)) => json!(b),
+        // SQL NULL on the gRPC wire. `IsNull(false)` is not a value the gRPC
+        // boundary accepts, so it still falls through and fails loudly.
+        Some(TV::IsNull(true)) => serde_json::Value::Null,
         None => serde_json::Value::Null,
         other => json!(format!("{other:?}")), // non-scalar: FAILS LOUDLY by design — extend this matcher before seeding non-scalar types
     }
@@ -504,6 +514,66 @@ async fn plain_sql_runs_through_the_scheduler_on_every_in_process_surface() {
             "metrics.execution_time_ms must be a timed u64: {envelope}"
         );
     }
+}
+
+/// A SELECT without a FROM is evaluated on every in-process SQL leg. The
+/// relational pipeline answers it with the DataFusion engine (`try_run_select`
+/// is the seam REST, gRPC, the canonical /sql port and MCP share), so each
+/// renders the engine's rows — where each used to fall through to the legacy
+/// facade, which answered nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn from_less_select_is_evaluated_on_every_in_process_sql_leg() {
+    let (state, services, _temp) = build_port_stack().await;
+
+    let select = "SELECT 1 + 1 AS two, 'x' AS letter, NULL AS nothing";
+    let columns = ["two", "letter", "nothing"];
+    let expected = vec![vec!["2".to_string(), "x".to_string(), String::new()]];
+
+    // Reference: the api_handlers spine (REST v2 /sql).
+    let rest = rest_sql(&state, select).await;
+    let reference = rows_of(&rest, "rows", &columns);
+    assert_eq!(
+        reference, expected,
+        "REST /api/v2/sql must evaluate a FROM-less SELECT: {rest}"
+    );
+
+    // Canonical /sql (unified query port → scheduler decision path).
+    let canonical = canonical_port_sql(&state, select).await;
+    assert_leg(
+        &reference,
+        &rows_of(&canonical, "rows", &columns),
+        "canonical /sql (port)",
+    );
+
+    // gRPC (api_handlers spine).
+    let grpc = grpc_sql(&services, select).await;
+    let grpc_rows: Vec<Vec<String>> = grpc
+        .rows
+        .iter()
+        .map(|row| cells_of(&grpc_row_to_json(row), &columns))
+        .collect();
+    assert_leg(&reference, &grpc_rows, "gRPC");
+
+    // MCP (unified query port → scheduler decision path).
+    let port = state.unified_query_port.clone().expect("port wired");
+    let mcp = mcp_search(services.api_handlers.clone(), port.clone(), select)
+        .await
+        .expect("MCP search must serve a FROM-less SELECT");
+    assert_leg(
+        &reference,
+        &rows_of(&mcp, "records", &columns),
+        "MCP search (port)",
+    );
+
+    // A FROM-less SELECT that fails is an error on the authority — named by
+    // the engine and carrying its SQLSTATE — never an empty success.
+    let (status, failure) = rest_sql_status(&state, "SELECT 1/0").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failure}");
+    let rendered = failure.to_string();
+    assert!(
+        rendered.contains("division by zero") && rendered.contains("22012"),
+        "the REST error must carry the engine's message and SQLSTATE: {rendered}"
+    );
 }
 
 /// HIGH-1 (round-1 review), every probe: raw text containing extension
