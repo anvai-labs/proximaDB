@@ -181,16 +181,15 @@
 //!   Unresolved.
 //! * **An index-persistence file is never billed to a tenant.** The root
 //!   (`PROXIMADB_INDEX_PERSIST_URL`) is keyed by collection id on the SST
-//!   flush path and by the spec's NAME for an external collection
-//!   (`ExternalCollectionService::build_inner`,
-//!   `src/services/external_collection/service.rs:353`, hands the manager
-//!   `ec.spec.name`, which nothing validates and which is unique only per
-//!   tenant). The key cannot tell an id from a name: an external collection
-//!   named `77` writes the very key collection 77 writes. So every
-//!   `{collection}/ivf.bin` there is Unattributed,
-//!   `IndexPersistKeyAmbiguous`, on any read: the catalog is not consulted.
-//!   Index files are small, and the operator absorbs them until the key is
-//!   fixed where it is built. An index file outside the
+//!   flush path and by the registry id (`ext_<32 hex>`,
+//!   `ExternalCollection::index_key`) for an external collection. Before
+//!   2026-12-04 an external collection was keyed by its NAME, so the root may
+//!   still hold such files, and a name can equal a collection id (an
+//!   external collection named `77` wrote collection 77's key). The key
+//!   cannot say which of these wrote it, so every `{collection}/ivf.bin`
+//!   there is Unattributed, `IndexPersistKeyAmbiguous`, on any read: the
+//!   catalog is not consulted. Index files are small, and the operator
+//!   absorbs them. An index file outside the
 //!   index-persistence base (`PROXIMADB_INDEX_CATALOG_PATHS`, or an explicit
 //!   `projection.location`) is read by the layout it lies in, like any
 //!   other key: below a collection root it is that root's
@@ -517,13 +516,13 @@ pub enum UnattributedReason {
     AmbiguousCollectionLocation,
     /// A key under the index-persistence root, `{collection}/ivf.bin`. The
     /// root is keyed by collection id on the SST flush path and by an
-    /// external collection's NAME on the other, the name is not validated or
-    /// scoped by tenant, and the key cannot tell an id from a name: an
-    /// external collection named `77` writes the same key as collection 77.
-    /// So no such key is billed to a tenant, whatever the catalog says; the
-    /// catalog is not consulted, and the outcome is the same on a failed
-    /// read. Index files are small; the operator absorbs them until the
-    /// collision is fixed where the key is built.
+    /// external collection's registry id (`ext_<32 hex>`) on the other;
+    /// files written before 2026-12-04 by an external collection are keyed
+    /// by its NAME, which is not validated, can equal a collection id, and is
+    /// not scoped by tenant. The key cannot say which wrote it, so no such
+    /// key is billed to a tenant, whatever the catalog says; the catalog is
+    /// not consulted, and the outcome is the same on a failed read. Index
+    /// files are small; the operator absorbs them.
     IndexPersistKeyAmbiguous,
     /// A live collection claims the root but records no owner: no tenant
     /// resolves the row, so its bytes are the operator's line.
@@ -1245,9 +1244,9 @@ fn attribute_in_base(base: &BaseIndex, rel: &str, view: &CatalogView) -> Attribu
             rule_four(role, view)
         };
     }
-    // The index-persistence root: a collection id and an external
-    // collection's name write the same key, so the key names nobody, and the
-    // catalog is not consulted (see `IndexPersistKeyAmbiguous`).
+    // The index-persistence root: collection ids, external registry ids and
+    // pre-change external names share one key space, so the key names
+    // nobody, and the catalog is not consulted (see `IndexPersistKeyAmbiguous`).
     if role == BaseRole::IndexPersistence {
         return if collection_of_index_persist_key(rel).is_some() {
             unattributed_key(UnattributedReason::IndexPersistKeyAmbiguous)
@@ -2613,7 +2612,8 @@ mod tests {
         );
 
         // An index-persistence file is never billed to a tenant: its key
-        // cannot tell a collection id from an external collection's name (the
+        // cannot tell a collection id from an external collection's key (a
+        // registry id, or a name for a file written before 2026-12-04; the
         // AXIS manager exists only with the `axis` feature).
         #[cfg(feature = "axis")]
         {
@@ -3747,11 +3747,12 @@ mod tests {
 
     /// An index-persistence file is never billed to a tenant, with the real
     /// `AxisManager` writing the files. The SST flush path keys the manager
-    /// by the collection id; the external-collection service keys it by the
-    /// spec's NAME (`src/services/external_collection/service.rs:353`), which
-    /// nothing validates. An external collection named `77` therefore writes
-    /// the very key collection 77 does, and the key cannot say which: with a
-    /// live row 77 owned by acme, the file is still not acme's. Unattributed
+    /// by the collection id; the external-collection service now keys it by
+    /// the registry id (`ext_<32 hex>`), but a file it wrote before
+    /// 2026-12-04 is keyed by the spec's NAME, which nothing validates: an
+    /// external collection named `77` wrote the very key collection 77 does,
+    /// and the key cannot say which. With a live row 77 owned by acme, the
+    /// file is still not acme's. Unattributed
     /// with its own reason, on a good read and on a failed one alike (the
     /// catalog is not consulted).
     #[cfg(feature = "axis")]
@@ -3787,9 +3788,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // Collection 77's own file, then an external collection named `77`
-        // (the name the external-collection service hands the manager),
-        // then another external name and a dropped id.
+        // Collection 77's own file, then a pre-2026-12-04 external
+        // collection named `77` (the service then keyed by name), then
+        // another external key and a dropped id.
         for keyed_by in ["77", "77", "ext_docs", "78"] {
             assert!(
                 manager

@@ -1253,17 +1253,17 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`, used at `:776`; the
       variable is read at `src/network/shared_services.rs:1696`), or `ivf.bin` below the
       catalog location of a projection (`manager.rs:762`). The key names no tenant.
-      `{collection}` is the collection id on the SST flush path, and the spec's NAME of an
-      external collection on the other: `ExternalCollectionService::build_inner` hands the
-      manager `ec.spec.name` (`src/services/external_collection/service.rs:353`), through
+      `{collection}` is the collection id on the SST flush path, and an external
+      collection's registry id `ext_<32 hex>` on the other since 2026-12-04 (its spec NAME
+      before; files written then remain): `ExternalCollectionService::build_inner` hands the
+      manager `ec.index_key()` (`src/services/external_collection/service.rs`), through
       `rebuild_and_swap_ivf_index` (`manager.rs:3500`) and its call of `persist_ivf_index`
       (`:3578`; the function at `:808`) to `index_persist_key` (`:776`). The key cannot tell
-      an id from a name: an external collection named `77` writes the very key collection 77
-      writes. So no key under this root is billed to a tenant (decided 2026-12-03): every
+      an id from a pre-change name: an external collection named `77` wrote the very key
+      collection 77 writes. So no key under this root is billed to a tenant (decided 2026-12-03): every
       `{collection}/ivf.bin` there is Unattributed, `IndexPersistKeyAmbiguous`, and the
       engine does not consult the catalog for it, so a failed read changes nothing. Index
-      files are small; the operator absorbs them until the collision below is fixed where
-      the key is built. `drop_collection` deletes no file (`manager.rs:2860`). A file under
+      files are small; the operator absorbs them. `drop_collection` deletes no file (`manager.rs:2860`). A file under
       a projection's catalog location (`PROXIMADB_INDEX_CATALOG_PATHS`,
       `…/indexes/{projection}/ivf.bin`, `src/storage/trait_components/path_resolver.rs:865`)
       is not under this root and is read by the layout it lies in: below a collection root,
@@ -1271,6 +1271,22 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `AxisManager` (the engine's test `an_index_persistence_file_is_never_billed_to_a_tenant`,
       which writes collection 77's file and then an external collection's file under the
       name `77`).
+      _Changed 2026-12-04 (fix batch 3):_ an external collection's index is now keyed by its
+      registry id (`ext_<32 hex>`, `ExternalCollection::index_key`,
+      `src/services/external_collection/types.rs`), not by its name, for the build, the
+      routing strategy, the search, the BM25 map and the persisted file, so an external
+      collection named `77` no longer writes collection 77's key and two tenants'
+      same-named external collections no longer share one. The key shape is unchanged
+      (`{key}/ivf.bin`, which `collection_of_index_persist_key` already inverts) and so is
+      the decision above: no key under this root is billed to a tenant. A name-keyed
+      external file is now only a pre-change leftover; an external collection built before
+      the change must be built again (pre-GA break, no migration). One consequence: a
+      projection's catalog location is resolved through a catalog table
+      (`CatalogIndexLocationResolver::resolve_index_location`, called with the index key,
+      `src/catalog/index_location_resolver.rs:48`), and an `ext_…` key names none. With
+      `PROXIMADB_INDEX_CATALOG_PATHS` on, a collection's index lies under its catalog
+      location, and an external collection's always stays under this root, on the
+      operator's line. Write and read take the same path.
   *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
       every graph collection of every tenant (`registry_url`, called at
       `src/network/shared_services.rs:2058`; the object-store branch saves with

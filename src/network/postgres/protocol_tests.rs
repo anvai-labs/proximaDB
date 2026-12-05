@@ -2069,3 +2069,136 @@ fn a_spill_backlog_refusal_is_a_retryable_insufficient_resources_error() {
         "42P01"
     );
 }
+
+/// A statement no executor claims is an error, except the session
+/// statements drivers and pools send on their own (asyncpg's reset batch,
+/// pgbouncer/Npgsql `DISCARD ALL`, JDBC `SET`), which keep PostgreSQL's tags.
+#[test]
+fn unrouted_statements_are_errors_unless_drivers_send_them() {
+    use UnroutedStatement as U;
+    assert_eq!(
+        classify_unrouted_statement("SELEC * FROM emp"),
+        U::Unrecognized("SELEC".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("foo bar;"),
+        U::Unrecognized("foo".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("LISTEN chan"),
+        U::Unsupported("LISTEN".to_string())
+    );
+    assert_eq!(
+        classify_unrouted_statement("values (1)"),
+        U::Unsupported("values".to_string())
+    );
+    assert_eq!(classify_unrouted_statement(""), U::Empty);
+    assert_eq!(classify_unrouted_statement("  ;"), U::Empty);
+    assert_eq!(
+        classify_unrouted_statement("SET extra_float_digits = 3"),
+        U::Set
+    );
+    assert_eq!(classify_unrouted_statement("show server_version"), U::Show);
+    for (sql, tag) in [
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("discard plans", "DISCARD"),
+        ("RESET ALL", "RESET"),
+        ("DEALLOCATE ALL", "DEALLOCATE ALL"),
+        ("DEALLOCATE s1", "DEALLOCATE"),
+        ("CLOSE ALL", "CLOSE CURSOR"),
+        ("UNLISTEN *", "UNLISTEN"),
+        ("ANALYZE", "ANALYZE"),
+        ("VACUUM t", "VACUUM"),
+    ] {
+        assert_eq!(classify_unrouted_statement(sql), U::Accepted(tag), "{sql}");
+    }
+}
+
+/// Missing columns and tables have their own SQLSTATEs, matched on the
+/// producers' whole messages; a value that merely contains such words, and
+/// every other error, stays XX000.
+#[test]
+fn missing_column_and_table_errors_map_to_their_sqlstates() {
+    for message in [
+        "column not found: t.nosuch",
+        "Schema error: No field named nosuch. Valid fields are t.id.",
+        "Column 'nosuch' does not exist",
+        "Column 'nosuch' does not exist in table 't'",
+        "column 'nosuch' does not exist on table 't'",
+        "Column 'nosuch' not found",
+        "Column 'nosuch' not found in table 't'",
+        "column \"nosuch\" of relation \"t\" does not exist",
+    ] {
+        assert_eq!(message_error_sqlstate(message), "42703", "{message}");
+    }
+    for message in [
+        "table not found: nosuch",
+        "Table 'nosuch' does not exist",
+        "relation \"nosuch\" does not exist",
+    ] {
+        assert_eq!(message_error_sqlstate(message), "42P01", "{message}");
+    }
+    for message in [
+        "division by zero",
+        "duplicate key value violates unique constraint",
+        "invalid INT value 'table not found'",
+        "cannot parse 'column not found: x' as INT",
+        "table 'x' not found in schema",
+        "Table 'a b' does not exist",
+    ] {
+        assert_eq!(message_error_sqlstate(message), "XX000", "{message}");
+    }
+    // The chain is read for the classification only.
+    let wrapped = anyhow::anyhow!("Table 'nosuch' does not exist").context("INSERT into nosuch");
+    assert_eq!(execution_error_sqlstate(&wrapped), "42P01");
+    assert_eq!(
+        execution_error_sqlstate(&anyhow::anyhow!("value 'Table x does not exist'")),
+        "XX000"
+    );
+}
+
+#[test]
+fn leading_comments_and_enclosing_parentheses_are_not_the_statement() {
+    assert_eq!(strip_leading_sql_comments("-- ping"), "");
+    assert_eq!(strip_leading_sql_comments("/* c */"), "");
+    assert_eq!(strip_leading_sql_comments("-- c\nSELECT 1"), "SELECT 1");
+    assert_eq!(
+        strip_leading_sql_comments(" /* a /* b */ c */ -- d\n SELECT 1"),
+        "SELECT 1"
+    );
+    assert_eq!(strip_leading_sql_comments("/* open"), "/* open");
+    assert!(is_empty_sql_statement("-- ping"));
+    assert!(is_empty_sql_statement(" ; "));
+    assert!(!is_empty_sql_statement("-- c\nSELECT 1"));
+    assert_eq!(dispatchable_statement("((SELECT 1));"), "SELECT 1");
+    assert_eq!(
+        dispatchable_statement("(SELECT 1) UNION (SELECT 2)"),
+        "(SELECT 1) UNION (SELECT 2)"
+    );
+    assert_eq!(dispatchable_statement("(SELECT ')')"), "SELECT ')'");
+}
+
+#[test]
+fn single_value_queries_name_their_column_and_set_time_zone_parses() {
+    for (sql, column) in [
+        ("SELECT '16.0' AS SERVER_VERSION", "server_version"),
+        ("SELECT VERSION()", "version"),
+        ("SELECT 'public' AS SEARCH_PATH", "search_path"),
+        ("SELECT CURRENT_SCHEMA()", "current_schema"),
+    ] {
+        assert_eq!(
+            SingleValueQuery::classify(sql).map(SingleValueQuery::column),
+            Some(column),
+            "{sql}"
+        );
+    }
+    assert_eq!(SingleValueQuery::classify("SELECT 1"), None);
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET TIME ZONE 'UTC'").unwrap(),
+        ("timezone".to_string(), "UTC".to_string())
+    );
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET SESSION TIME ZONE 'Europe/Paris'").unwrap(),
+        ("timezone".to_string(), "Europe/Paris".to_string())
+    );
+}
