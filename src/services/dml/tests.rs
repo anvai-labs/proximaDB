@@ -7900,6 +7900,333 @@ async fn insert_statistics_cost_is_measured() {
     );
 }
 
+/// One INSERT statement is ONE catalog commit: one `get_statistics`, one
+/// `update_statistics` — with a NULL or without, in autocommit or as a
+/// transaction's only statement. On an object-store catalog every statistics
+/// commit publishes a snapshot (`requires_snapshot_on_commit`), so the commit
+/// count is also the number of publications; the control is one statistics
+/// commit issued directly. A transaction pays once per statement, not once per
+/// statistics family.
+#[tokio::test]
+async fn one_insert_is_one_catalog_commit() {
+    let fx = StatementCostFixture::new().await;
+    let one_commit = fx.one_commit_requests().await;
+    assert!(
+        one_commit > 0,
+        "an object-store catalog publishes a snapshot on every commit"
+    );
+
+    let with_null = fx.insert_cost("p1", None, 1).await;
+    let without_null = fx.insert_cost("p2", Some("x"), 2).await;
+    let one_statement_txn = fx.transaction_cost(vec![fx.insert("p3", None, 3)]).await;
+    for (what, cost) in [
+        ("autocommit INSERT, one NULL", with_null),
+        ("autocommit INSERT, no NULL", without_null),
+        ("transaction, one INSERT", one_statement_txn),
+    ] {
+        assert_eq!(
+            (cost.reads, cost.commits),
+            (1, 1),
+            "{what}: one statistics read, one catalog commit"
+        );
+        assert_eq!(
+            cost.object_store_requests, one_commit,
+            "{what}: exactly one snapshot publication"
+        );
+    }
+
+    let three_statement_txn = fx
+        .transaction_cost(vec![
+            fx.insert("p4", None, 4),
+            fx.insert("p5", Some("y"), 5),
+            fx.insert("p6", None, 6),
+        ])
+        .await;
+    assert_eq!(
+        (three_statement_txn.reads, three_statement_txn.commits),
+        (3, 3),
+        "a transaction is one commit per statement"
+    );
+    assert_eq!(
+        three_statement_txn.object_store_requests,
+        3 * one_commit,
+        "one snapshot publication per statement"
+    );
+
+    // Every family still moved: the record carries all four.
+    let stats = fx.statistics().await;
+    assert_eq!(stats.row_count, 1 + 6, "the control's row plus six INSERTs");
+    assert_eq!(
+        stats
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(4),
+        "the NULL counts of the INSERTs that wrote one"
+    );
+    let n = stats.column_stats.get("n").expect("n has statistics");
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count
+        ),
+        (sortable(1).as_deref(), sortable(6).as_deref(), Some(6)),
+        "min/max widened and NDV accumulated"
+    );
+}
+
+/// The one-commit fold is the four read-modify-writes it replaced, arithmetic
+/// for arithmetic. `legacy` is those helpers' arithmetic, applied one family at
+/// a time as four separate commits were; any sequence of statements must leave
+/// the same record either way.
+#[test]
+fn statistics_delta_fold_matches_the_four_helpers_it_replaced() {
+    use proximadb_catalog::CatalogColumnStatistics;
+    use std::collections::HashMap;
+
+    fn same_column(left: &CatalogColumnStatistics, right: &CatalogColumnStatistics) -> bool {
+        left.null_count == right.null_count
+            && left.min_value == right.min_value
+            && left.max_value == right.max_value
+            && left.distinct_count == right.distinct_count
+            && left.avg_size_bytes == right.avg_size_bytes
+    }
+
+    fn same_columns(
+        left: &HashMap<String, CatalogColumnStatistics>,
+        right: &HashMap<String, CatalogColumnStatistics>,
+    ) -> bool {
+        left.len() == right.len()
+            && left.iter().all(|(column, stats)| {
+                right
+                    .get(column)
+                    .is_some_and(|other| same_column(stats, other))
+            })
+    }
+
+    fn same_record(left: &CatalogTableStatistics, right: &CatalogTableStatistics) -> bool {
+        left.row_count == right.row_count
+            && left.size_bytes == right.size_bytes
+            && left.file_count == right.file_count
+            && left.last_analyzed_ms == right.last_analyzed_ms
+            && same_columns(&left.column_stats, &right.column_stats)
+    }
+
+    fn legacy(stats: &mut CatalogTableStatistics, delta: &StatisticsDelta, now_ms: i64) {
+        // bump_row_count_stats
+        stats.row_count = if delta.row_delta >= 0 {
+            stats.row_count.saturating_add(delta.row_delta as u64)
+        } else {
+            stats
+                .row_count
+                .saturating_sub(delta.row_delta.unsigned_abs())
+        };
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_null_counts
+        for (column, null_delta) in &delta.null_counts {
+            if *null_delta > 0 {
+                let column_stats = stats.column_stats.entry(column.clone()).or_default();
+                column_stats.null_count = Some(
+                    column_stats
+                        .null_count
+                        .unwrap_or(0)
+                        .saturating_add(*null_delta),
+                );
+            }
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_minmax
+        for (column, (batch_min, batch_max)) in &delta.column_minmax {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            column_stats.min_value = Some(match column_stats.min_value.take() {
+                Some(existing) if existing <= *batch_min => existing,
+                _ => batch_min.clone(),
+            });
+            column_stats.max_value = Some(match column_stats.max_value.take() {
+                Some(existing) if existing >= *batch_max => existing,
+                _ => batch_max.clone(),
+            });
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_ndv
+        let row_count_cap = stats.row_count.max(1);
+        for (column, batch_ndv) in &delta.column_ndv {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            let new_ndv = column_stats
+                .distinct_count
+                .unwrap_or(0)
+                .saturating_add(*batch_ndv);
+            column_stats.distinct_count = Some(new_ndv.min(row_count_cap));
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+    }
+
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+
+    // An INSERT into an empty table moves every family.
+    let mut stats = CatalogTableStatistics::default();
+    StatisticsDelta {
+        row_delta: 1,
+        null_counts: vec![("note".to_string(), 1), ("n".to_string(), 0)],
+        column_minmax: HashMap::from([(
+            "n".to_string(),
+            (format!("{:+020}", 10i64), format!("{:+020}", 20i64)),
+        )]),
+        column_ndv: HashMap::from([("n".to_string(), 1), ("id".to_string(), 1)]),
+    }
+    .apply_to(&mut stats, 7);
+    assert_eq!(stats.row_count, 1);
+    assert_eq!(stats.last_analyzed_ms, Some(7));
+    let n = stats.column_stats.get("n").expect("n has statistics");
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count,
+            n.null_count
+        ),
+        (
+            sortable(10).as_deref(),
+            sortable(20).as_deref(),
+            Some(1),
+            None
+        ),
+        "bounds from the batch, NDV capped at the one row, no entry for a \
+         column that wrote no NULL"
+    );
+    assert_eq!(
+        stats
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(1)
+    );
+    assert_eq!(
+        stats
+            .column_stats
+            .get("id")
+            .and_then(|column| column.distinct_count),
+        Some(1)
+    );
+
+    // A row-count-only delta (a DELETE) leaves the column statistics alone and
+    // only refreshes the stamp.
+    let before = stats.column_stats.clone();
+    StatisticsDelta::rows(-1).apply_to(&mut stats, 9);
+    assert_eq!(stats.row_count, 0, "a DELETE back to zero");
+    assert_eq!(stats.last_analyzed_ms, Some(9));
+    assert!(same_columns(&stats.column_stats, &before));
+
+    // Saturates: never below zero, never past u64::MAX.
+    StatisticsDelta::rows(-5).apply_to(&mut stats, 10);
+    assert_eq!(
+        stats.row_count, 0,
+        "a DELETE of more rows than the table has"
+    );
+    stats.row_count = u64::MAX;
+    StatisticsDelta::rows(1).apply_to(&mut stats, 11);
+    assert_eq!(stats.row_count, u64::MAX, "the row count cannot overflow");
+
+    // Min/max only widen.
+    let mut stats = CatalogTableStatistics::default();
+    stats.column_stats.insert(
+        "name".to_string(),
+        CatalogColumnStatistics {
+            min_value: Some("alice".to_string()),
+            max_value: Some("charlie".to_string()),
+            ..Default::default()
+        },
+    );
+    StatisticsDelta {
+        column_minmax: HashMap::from([(
+            "name".to_string(),
+            ("bob".to_string(), "dave".to_string()),
+        )]),
+        ..Default::default()
+    }
+    .apply_to(&mut stats, 12);
+    let name = stats.column_stats.get("name").expect("name has statistics");
+    assert_eq!(
+        (name.min_value.as_deref(), name.max_value.as_deref()),
+        (Some("alice"), Some("dave")),
+        "the smaller min stays, the larger max wins"
+    );
+
+    // NDV is additive, capped at the row count the same statement just wrote.
+    let mut stats = CatalogTableStatistics {
+        row_count: 2,
+        column_stats: HashMap::from([(
+            "c".to_string(),
+            CatalogColumnStatistics {
+                distinct_count: Some(2),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    StatisticsDelta {
+        row_delta: 3,
+        column_ndv: HashMap::from([("c".to_string(), 5)]),
+        ..Default::default()
+    }
+    .apply_to(&mut stats, 13);
+    assert_eq!(
+        stats
+            .column_stats
+            .get("c")
+            .and_then(|column| column.distinct_count),
+        Some(5),
+        "2 + 5, capped at the 5 rows"
+    );
+
+    // Any statement sequence: the fold equals the four commits it replaced.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let mut folded = CatalogTableStatistics::default();
+    let mut committed = CatalogTableStatistics::default();
+    let mut rng = Lcg(0x5eed);
+    for _ in 0..500 {
+        let delta = StatisticsDelta {
+            row_delta: (rng.next() % 7) as i64 - 2,
+            null_counts: vec![
+                ("note".to_string(), rng.next() % 3),
+                ("n".to_string(), rng.next() % 2),
+            ],
+            column_minmax: HashMap::from([(
+                "n".to_string(),
+                (
+                    format!("{:+020}", rng.next() % 100),
+                    format!("{:+020}", rng.next() % 100),
+                ),
+            )]),
+            column_ndv: HashMap::from([
+                ("n".to_string(), rng.next() % 5),
+                ("id".to_string(), rng.next() % 2),
+            ]),
+        };
+        let now_ms = 1_700_000_000_000 + (rng.next() % 1_000) as i64;
+        delta.apply_to(&mut folded, now_ms);
+        legacy(&mut committed, &delta, now_ms);
+        assert!(
+            same_record(&folded, &committed),
+            "the fold left a different record than four commits:\n{:?}\n{:?}",
+            folded,
+            committed
+        );
+    }
+    assert!(folded.row_count > 0, "the sequence left rows behind");
+}
+
 /// Run `statements` as one atomic transaction (what a pgwire `COMMIT` runs).
 async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
     let unit: Vec<_> = statements
@@ -7913,6 +8240,113 @@ async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>)
     crate::services::atomic_txn::execute_atomically(dml, &unit, None)
         .await
         .expect("transaction commits");
+}
+
+/// `WRITES` fast-lane single-row writes (a REST/gRPC/Flight record batch each)
+/// land at once on one table. A fast-lane write takes no table op-lock: its
+/// `bump_row_count_stats` after the WAL append (`record_ops_service.rs`,
+/// `bump_batch_row_count`) is a read-modify-write of the one statistics record
+/// every other writer of the table is reading too.
+///
+/// The read gate makes the overlap certain instead of timing-dependent: each
+/// statistics read waits until all `WRITES` are reading at once, so unlocked
+/// readers all read the same base. Readers that a lock serialises never meet,
+/// so each waits the gate's window instead and the test takes
+/// `WRITES * window`.
+#[tokio::test]
+async fn concurrent_fast_lane_writes_are_all_counted() {
+    const WRITES: u64 = 8;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await.row_count;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: WRITES as usize,
+        window: std::time::Duration::from_millis(120),
+    });
+    let mut writes = Vec::new();
+    for _ in 0..WRITES {
+        writes.push(tokio::spawn({
+            let dml = fx.dml.clone();
+            async move { dml.bump_row_count_stats("cost_tbl", None, 1).await }
+        }));
+    }
+    for write in writes {
+        write.await.expect("fast-lane statistics task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before + WRITES,
+        "every concurrent fast-lane write is counted"
+    );
+}
+
+/// SQL single-row INSERTs and fast-lane single-row writes land at once on one
+/// table. An INSERT holds the table's op-lock, so INSERTs serialise among
+/// themselves — but a fast-lane write takes no op-lock, and both write the
+/// same row count, null counts, min/max and NDV record.
+#[tokio::test]
+async fn concurrent_sql_and_fast_lane_writes_are_all_counted() {
+    const SQL_INSERTS: u64 = 6;
+    const FAST_LANE_WRITES: u64 = 6;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: 2,
+        window: std::time::Duration::from_millis(60),
+    });
+    let mut writes = Vec::new();
+    for _ in 0..FAST_LANE_WRITES {
+        writes.push(tokio::spawn({
+            let dml = fx.dml.clone();
+            async move { dml.bump_row_count_stats("cost_tbl", None, 1).await }
+        }));
+    }
+    for i in 0..SQL_INSERTS {
+        let dml = fx.dml.clone();
+        let statement = fx.insert(&format!("c{i}"), None, i as i64);
+        writes.push(tokio::spawn(async move {
+            dml.execute(statement).await.expect("insert");
+        }));
+    }
+    for write in writes {
+        write.await.expect("statistics task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before.row_count + SQL_INSERTS + FAST_LANE_WRITES,
+        "every concurrent SQL INSERT and fast-lane write is counted"
+    );
+    let nulls_before = before
+        .column_stats
+        .get("note")
+        .and_then(|column| column.null_count)
+        .unwrap_or(0);
+    assert_eq!(
+        after
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(nulls_before + SQL_INSERTS),
+        "each concurrent INSERT's NULL is counted once"
+    );
+    let n = after.column_stats.get("n").expect("n has statistics");
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count
+        ),
+        (
+            sortable(0).as_deref(),
+            sortable(SQL_INSERTS as i64 - 1).as_deref(),
+            Some(SQL_INSERTS)
+        ),
+        "min/max widened and NDV accumulated across the concurrent INSERTs"
+    );
 }
 
 /// SQL single-row INSERTs alone, landing at once on one table: the positive
