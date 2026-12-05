@@ -196,8 +196,9 @@ mod tests {
         ("src/services/snapshot/coordinator.rs", 1, "unit test"),
         (
             "src/storage/persistence/write_ahead_log/mod.rs",
-            2,
-            "internal WAL/recovery catalog walk",
+            3,
+            "internal catalog reads no request reaches: the recovery lookup, the flush-side \
+             listing, and the by-id resolution on the inline flush and the auto-flush tick",
         ),
     ];
 
