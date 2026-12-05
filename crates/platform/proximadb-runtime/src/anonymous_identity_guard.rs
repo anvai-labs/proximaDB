@@ -1706,9 +1706,15 @@ mod tests {
         assert_eq!(stale.len(), 1, "{stale:#?}");
         assert!(stale[0].contains("none found"), "{stale:#?}");
 
-        let unlisted = list_problems(&uses(&[("b", 1)]), &uses(&[("a", 3)]));
+        let unlisted = list_problems(&uses(&[("a", 3), ("b", 1)]), &uses(&[("a", 3)]));
         assert_eq!(unlisted.len(), 1, "{unlisted:#?}");
         assert!(unlisted[0].contains("unlisted"), "{unlisted:#?}");
+
+        // Uses moved to a new file: both discrepancies are reported.
+        let moved = list_problems(&uses(&[("b", 3)]), &uses(&[("a", 3)]));
+        assert_eq!(moved.len(), 2, "{moved:#?}");
+        assert!(moved.iter().any(|p| p.contains("unlisted")), "{moved:#?}");
+        assert!(moved.iter().any(|p| p.contains("none found")), "{moved:#?}");
     }
 
     #[test]
