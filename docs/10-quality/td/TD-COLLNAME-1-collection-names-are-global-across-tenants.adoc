@@ -45,6 +45,13 @@ Scoping only the existence check would make things worse:
   (`get_collection_internal` when no tenant), `src/core/search/search_interface.rs`,
   `src/query/facade/strategies/vector.rs`, `src/services/operations/vectors/{legacy,resolver}.rs`,
   and the name-keyed id cache in `RecordOpsService::resolve_collection_id_cached`.
+. The storage side has one too: `resolve_collection_meta_from_catalog`
+  (`src/storage/persistence/write_ahead_log/mod.rs`) takes the identifier a write or a flush
+  used and, when the resolver does not know it as a table name, walks every namespace of the
+  default catalog and matches by id or by name. The batch write calls it for the base
+  location, and `flush_collection` (the API trigger) calls it with the request's identifier.
+  Found on 2026-12-05 while listing that read in the runtime crate's anonymous-identity
+  guard, which names this TD as its reason.
 . The unit test `tenant_namespaces_isolate_same_named_namespace` records the design as it
   stands: "the service dedupes by name".
 

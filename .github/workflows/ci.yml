@@ -3720,6 +3720,18 @@ jobs:
         # locally 2/2 before being added.
         run: cargo nextest run -p proximadb-catalog --retries 0
 
+      - name: Run proximadb-runtime crate tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # The runtime crate's unit tests hold the tenant-boundary guards: every
+        # unscoped table resolution and every direct default-catalog read must
+        # be listed with a reason (anonymous_identity_guard.rs). No gating lane
+        # ran them for a change outside this crate before 2026-12-05: the unit
+        # lane runs the root crate only, and the advisory affected-leaf lane is
+        # not gating. A red guard therefore stayed unseen on develop after
+        # #2614. Green locally before being added.
+        run: cargo nextest run -p proximadb-runtime --retries 0
+
       - name: Job timing (report)
         if: always()
         run: |
