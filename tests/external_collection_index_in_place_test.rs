@@ -144,7 +144,10 @@ async fn external_parquet_indexed_in_place_and_searchable_without_copy() {
             // Build the ProximaDB-owned index in place.
             let count = svc.build(&ec.id).await.unwrap();
             assert_eq!(count, 40);
-            assert!(axis.has_ivf_index("ext_papers").await);
+            // Internal: the AXIS manager is keyed by the entry's index key
+            // (its registry id), never by the user-facing name.
+            assert!(axis.has_ivf_index(ec.index_key()).await);
+            assert!(!axis.has_ivf_index("ext_papers").await);
             let built = svc.get(&ec.id).unwrap();
             assert_eq!(built.status, ExternalCollectionStatus::Ready);
             assert_eq!(built.indexed_record_count, 40);
