@@ -1846,7 +1846,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
      *** _Tests._ Seventeen unit tests in the module
-     (`src/storage/storage_listing.rs:1414`), run by the root unit lane with
+     (`src/storage/storage_listing.rs:1522`), run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
      inventory from the same builders on an object-store bucket (the engine's
@@ -1854,9 +1854,9 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      against a table labelled without the engine. Each test's doc comment names
      the assertion that fails without the behaviour it pins.
 +
-     _Mutation probes_ (2026-12-05; each applied to the committed module alone, run with
-     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, sixteen tests each time,
-     then reverted; the tests that went red):
+     _Mutation probes_ (run on 2026-12-06 against the final module; each applied alone, run with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, seventeen tests each
+     time, then reverted; the tests that went red):
 +
      * deduplication off: `totals_are_exact_on_a_realistic_inventory`,
        `an_object_under_a_nested_root_is_counted_once`,
@@ -1872,13 +1872,16 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
        `a_repeated_continuation_fails_the_root`, `a_root_that_fails_midway_keeps_what_it_listed`
        and `the_request_count_equals_the_requests_the_lister_made`;
      * a failed catalog read no longer blocks billing:
-       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved` and
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
        `the_result_is_plain_data`;
      * requests not counted: nine tests, among them
        `the_request_count_equals_the_requests_the_lister_made` and
        `the_object_store_lister_lists_a_real_root_through_the_store`;
      * a `file://` root always scanned: `a_file_root_is_skipped_by_default_and_scanned_when_asked`;
-     * a role conflict not reported: `two_roles_on_one_directory_are_reported`.
+     * a role conflict not reported: `two_roles_on_one_directory_are_reported`;
+     * a location no listed root covers no longer blocking billing:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`.
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
      b); the daily schedule; the operator endpoint and the metrics (slice c). No
