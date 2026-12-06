@@ -1658,7 +1658,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      `ENVIRONMENT_KEYS` (`:117`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses is kept and reported,
      never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1283`) returns a `StorageScan` (`:1137`): each tenant's
+     options)` (`:1283`) returns a `StorageScanResult` (`:1137`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
      sample of each; `billable` with its `blockers` (`:977`), empty exactly when
@@ -1826,7 +1826,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      path that carries a scheme (`src/services/collection/storage_class.rs:469-540`). Nothing
      confines that choice to the configured roots. The catalog records where each collection
      is, so the scan checks every row against the directories it lists: a location none of
-     them covers is reported in `StorageScan::uncovered_locations` and is a blocker, because
+     them covers is reported in `StorageScanResult::uncovered_locations` and is a blocker, because
      its bytes are in no total and a reader could not tell that from a tenant that has none
      (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`).
      +

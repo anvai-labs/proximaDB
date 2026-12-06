@@ -50,7 +50,7 @@
 //! root is skipped unless [`ScanOptions::include_file_roots`] is set; a bare
 //! path (no `scheme://`) is never listed. Nothing configured is dropped
 //! silently: every root appears exactly once in a scan, either in
-//! [`StorageScan::roots`] or in [`StorageScan::skipped`] with its reason.
+//! [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`] with its reason.
 //!
 //! # Pages and requests
 //!
@@ -69,7 +69,7 @@
 //!
 //! # What makes a scan billable
 //!
-//! [`StorageScan::billable`] is `true` exactly when [`StorageScan::blockers`]
+//! [`StorageScanResult::billable`] is `true` exactly when [`StorageScanResult::blockers`]
 //! is empty. A blocker is a root that failed to list (the other roots are still
 //! totalled), a failed catalog read, a directory two configured roles name, an
 //! unresolved key (a record the scan needed was unavailable), a collection the
@@ -82,14 +82,14 @@
 //! sources. An object under a root nested inside another is counted once.
 //! Every listed object is totalled, including those a root returned before a
 //! later page failed, so the result carries the identity a reader can check:
-//! the sum of the roots' objects minus [`StorageScan::duplicates`] equals
-//! [`StorageScan::total`].
+//! the sum of the roots' objects minus [`StorageScanResult::duplicates`] equals
+//! [`StorageScanResult::total`].
 //!
 //! A collection can be given a location of its creator's choosing when it is
 //! created, and nothing confines that choice to the configured roots. The
 //! catalog records where each collection is, so the scan checks every row
 //! against the directories it lists: a location none of them covers is
-//! reported in [`StorageScan::uncovered_locations`] and is a blocker, because
+//! reported in [`StorageScanResult::uncovered_locations`] and is a blocker, because
 //! its bytes are in no total and a reader could not tell that from a tenant
 //! that has none.
 //!
@@ -147,7 +147,7 @@ const MAX_UNSOLVED_KEYS_PER_REASON: usize = 8;
 /// which key layouts a base is read as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RootRole {
+pub enum ListingRootRole {
     /// A `storage_locations` entry: the directory whose direct children are
     /// collection roots.
     CollectionStore,
@@ -164,7 +164,7 @@ pub enum RootRole {
     Other,
 }
 
-impl From<BaseRole> for RootRole {
+impl From<BaseRole> for ListingRootRole {
     fn from(role: BaseRole) -> Self {
         match role {
             BaseRole::CollectionStore => Self::CollectionStore,
@@ -261,7 +261,7 @@ pub struct RoleConflict {
     /// The directory's prefix inside it.
     pub key_prefix: String,
     /// The distinct roles, sorted.
-    pub roles: Vec<RootRole>,
+    pub roles: Vec<ListingRootRole>,
     /// Every configuration entry that names the directory.
     pub sources: Vec<String>,
 }
@@ -523,7 +523,7 @@ struct Directory {
     /// The URL of the first entry that names the directory, to open it by.
     url: String,
     sources: Vec<String>,
-    roles: Vec<RootRole>,
+    roles: Vec<ListingRootRole>,
 }
 
 impl Directory {
@@ -547,7 +547,7 @@ impl Directory {
                     roles: Vec::new(),
                 });
             directory.sources.push(root.source.clone());
-            let role = RootRole::from(root.role);
+            let role = ListingRootRole::from(root.role);
             if !directory.roles.contains(&role) {
                 directory.roles.push(role);
             }
@@ -1016,7 +1016,7 @@ pub enum Blocker {
         /// The directory's prefix.
         key_prefix: String,
         /// The roles, sorted.
-        roles: Vec<RootRole>,
+        roles: Vec<ListingRootRole>,
         /// The configuration entries that name the directory.
         sources: Vec<String>,
     },
@@ -1101,7 +1101,7 @@ pub struct ScannedRoot {
     /// Every configuration entry that names the directory.
     pub sources: Vec<String>,
     /// The roles those entries give it, sorted.
-    pub roles: Vec<RootRole>,
+    pub roles: Vec<ListingRootRole>,
     /// The listing requests the scan made for this directory.
     pub requests: u64,
     /// Every object the listing returned, including those under a root
@@ -1137,7 +1137,7 @@ pub struct SkippedRoot {
     /// The root as configured.
     pub url: String,
     /// The role the configuration gives it.
-    pub role: RootRole,
+    pub role: ListingRootRole,
     /// Why it was not listed.
     pub reason: SkipReason,
     /// What its reader refused about it, when something did.
@@ -1172,7 +1172,7 @@ pub struct CatalogInput<'a> {
 /// Every object the scan listed is totalled exactly once, under the tenant
 /// the attribution engine names, on the operator's line, or as unresolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageScan {
+pub struct StorageScanResult {
     /// When the scan started.
     pub started_at: DateTime<Utc>,
     /// When the scan finished.
@@ -1385,7 +1385,7 @@ pub async fn scan(
     catalog: CatalogInput<'_>,
     mut now: impl FnMut() -> DateTime<Utc> + Send,
     options: ScanOptions,
-) -> StorageScan {
+) -> StorageScanResult {
     let started_at = now();
     let catalog_report = CatalogReport {
         state: match &catalog.read {
@@ -1396,7 +1396,7 @@ pub async fn scan(
         },
         rows: catalog.rows.len(),
     };
-    let mut result = StorageScan {
+    let mut result = StorageScanResult {
         started_at,
         finished_at: started_at,
         billable: false,
@@ -1428,7 +1428,7 @@ pub async fn scan(
             Some(reason) => result.skipped.push(SkippedRoot {
                 source: root.source.clone(),
                 url: root.url.clone(),
-                role: RootRole::from(root.role),
+                role: ListingRootRole::from(root.role),
                 reason,
                 detail: root.problem.clone(),
             }),
@@ -2732,7 +2732,7 @@ mod tests {
             vec![RoleConflict {
                 container: BUCKET.to_string(),
                 key_prefix: "d1".to_string(),
-                roles: vec![RootRole::CollectionStore, RootRole::Other],
+                roles: vec![ListingRootRole::CollectionStore, ListingRootRole::Other],
                 sources: vec![
                     "store".to_string(),
                     "metadata".to_string(),
@@ -2754,7 +2754,7 @@ mod tests {
         assert!(scan.blockers.contains(&Blocker::ConflictingRoles {
             container: BUCKET.to_string(),
             key_prefix: "d1".to_string(),
-            roles: vec![RootRole::CollectionStore, RootRole::Other],
+            roles: vec![ListingRootRole::CollectionStore, ListingRootRole::Other],
             sources: vec![
                 "store".to_string(),
                 "metadata".to_string(),
@@ -2766,7 +2766,7 @@ mod tests {
         assert_eq!(scan.roots[0].sources.len(), 3);
         assert_eq!(
             scan.roots[0].roles,
-            vec![RootRole::CollectionStore, RootRole::Other]
+            vec![ListingRootRole::CollectionStore, ListingRootRole::Other]
         );
         assert_eq!(lister.calls(), 1);
     }
@@ -2808,14 +2808,14 @@ mod tests {
                 SkippedRoot {
                     source: "store".to_string(),
                     url: "file:///srv/pdb/d1".to_string(),
-                    role: RootRole::CollectionStore,
+                    role: ListingRootRole::CollectionStore,
                     reason: SkipReason::FileRoot,
                     detail: None,
                 },
                 SkippedRoot {
                     source: "buffer".to_string(),
                     url: "/srv/pdb/write_buffer".to_string(),
-                    role: RootRole::Other,
+                    role: ListingRootRole::Other,
                     reason: SkipReason::LocalPath,
                     detail: None,
                 },
@@ -3508,7 +3508,7 @@ mod tests {
         assert_eq!(value["roots"][0]["sources"][0], "store");
         let text = serde_json::to_string(&scan).expect("serializes");
         assert!(text.contains("\"started_at\""));
-        let back: StorageScan = serde_json::from_str(&text).expect("deserializes");
+        let back: StorageScanResult = serde_json::from_str(&text).expect("deserializes");
         assert_eq!(back, scan);
     }
 
