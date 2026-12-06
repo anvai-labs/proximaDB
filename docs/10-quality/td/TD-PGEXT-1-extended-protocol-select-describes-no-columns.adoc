@@ -70,9 +70,16 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   conversion, with no table provider, no vector or graph port, and no cache. "Names no
   relation" is decided by an AST walk: no subquery at any depth (scalar, `EXISTS`,
   `IN (SELECT …)`, a CTE, a function argument), no `FROM` item, table function call, wildcard or
-  qualified reference. A set operation of such SELECTs (`SELECT 1 UNION SELECT 2`) is evaluated;
-  `VALUES`, `TABLE` and data-changing bodies are not. A bare identifier (`SELECT nosuch_col`)
+  qualified reference. A set operation of such SELECTs (`SELECT 1 UNION SELECT 2`) is evaluated,
+  and so is one with a `VALUES` operand (`SELECT 1 UNION VALUES (2)`); a `TABLE t` operand, a
+  `VALUES` statement and data-changing bodies are not. A bare identifier (`SELECT nosuch_col`)
   is left to the engine, which answers 42703 as PostgreSQL does.
+* A FROM-less SELECT that names a relation, a wildcard or a subquery is not evaluated. Over
+  pgwire it is an error on both protocols (0A000, saying why), never an empty answer: before
+  this fix the dispatcher answered it with its text, and with that answer gone it fell through
+  to the dispatcher's default, an empty result that reads as success
+  (`tests/pgwire_sqlstate_e2e.rs`, `a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answer`).
+  The other surfaces already answered it with an error.
 * Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
   so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
   unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
@@ -80,10 +87,16 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
 * Describe plans the statement at Parse. Describe(statement) precedes Bind, so a `$N`
   parameter is planned as NULL there (the column list and the types inferred around it), and
   Bind resolves the bound statement's own columns for Describe(portal) and the binary cell
-  encoding. Describe(statement), Describe(portal) and Execute agree.
+  encoding. Describe(statement), Describe(portal) and Execute agree. That is read off the wire
+  (`the_portal_of_a_parameterised_from_less_select_is_described_as_it_is_executed`), because
+  tokio-postgres never asks for a portal to be described. A statement written inside
+  parentheses is unwrapped before Parse, Bind and Execute alike: keyed on the text as written,
+  Bind once skipped the unwrapping and Execute refused `(SELECT $1::INTEGER)` with 0A000.
 * A failure carries PostgreSQL's code, read from the DataFusion error's kind: `22012` division
-  by zero, `42601` syntax error, `42883` undefined function (a failure DataFusion reports by
-  message only), `42703` unknown column; the other Arrow and DataFusion kinds map to their
+  by zero, `42601` syntax error, `42703` unknown column, and `42883` for three planning
+  failures DataFusion reports by message only: a function it does not know, one called with
+  argument types it has no overload for, and operands no operator takes together. The other
+  Arrow and DataFusion kinds map to their
   PostgreSQL classes (`22003`, `22P02`, `22000`, `22023`, `53200`, `0A000`, `57014`), anything
   else is `XX000` with the engine's message. The code reaches the wire through the pipeline's
   text error channel (`coded_error`), which `send_relational_error` splits.
@@ -99,13 +112,27 @@ Remaining after this fix:
   Lowering a FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work
   that would close it.
 * A parameter is bound as a quoted text literal, server-wide, so `$1 + 1` reaches the engine as
-  `'41' + 1` and fails (XX000, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
+  `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
   types`) where PostgreSQL computes with the parameter's type; cast the parameter
   (`$1::INTEGER + 1`). Describe of a parameterised FROM-less SELECT plans every parameter as
   NULL and Bind resolves the bound statement's columns, so the three messages agree either way.
-* Integer overflow is not detected (`2147483647 + 1` is `2147483648`; PostgreSQL answers 22003),
-  and values of types the pipeline has no PostgreSQL type for (interval, time, arrays, numeric)
-  come back as text.
+* Integer overflow is not detected: `2147483647 + 1` is `2147483648` (widened), and a sum past
+  the 64-bit range wraps in silence (`9223372036854775807 + 1` is `-9223372036854775808`);
+  PostgreSQL answers 22003 for both. The engine's arithmetic on table data behaves the same
+  way, outside this fix. Values of types the pipeline has no PostgreSQL type for (interval, time,
+  numeric) come back as text; an array or a map literal is not planned (0A000).
+* Further from PostgreSQL, measured with the engine on 2026-12-06: the special float values
+  come back as the text `inf`, `-inf` and `NaN`; `chr(0)` returns a cell holding a NUL byte;
+  two columns with one name are refused; `SELECT now()` is described as `timestamp` without a
+  time zone. None is specific to a FROM-less SELECT: they are the engine's answers for table
+  data too.
+* `SHOW TRANSACTION ISOLATION` and `SHOW TIME ZONE`, which PostgreSQL accepts, are missing from
+  the SHOW translation table, and the statement they translate to does not parse. Before this
+  fix the dispatcher answered with a row holding an empty string; it is now 42601.
+* Found while building this fix, not changed: `pgvector_params::infer_param_types` allocates one
+  type per placeholder index with no upper bound, so a statement that names `$(N)` for a huge
+  N makes the server grow a vector to N entries at Parse
+  (`src/network/postgres/pgvector_params.rs:23-48`). Read, not run.
 * A build without `datafusion-integration` has no engine for the statement and keeps the text
   answer, as does `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`.
 
