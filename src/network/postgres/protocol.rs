@@ -8036,12 +8036,11 @@ impl PostgresProtocol {
     /// described as unknown; Execute sends the engine's error.
     #[cfg(feature = "datafusion-integration")]
     async fn describe_constant_select(&self, query: &str) -> DescribedShape {
-        let placeholders =
-            crate::network::postgres::pgvector_params::infer_param_types(query).len();
-        let planned = if placeholders == 0 {
+        let parameters = crate::network::postgres::pgvector_params::infer_param_types(query).len();
+        let planned = if parameters == 0 {
             query.to_string()
         } else {
-            match self.bind_parameters(query, &vec![None; placeholders], &[], &[]) {
+            match self.bind_parameters(query, &vec![None; parameters], &[], &[]) {
                 Ok(planned) => planned,
                 Err(_) => return DescribedShape::Unknown,
             }

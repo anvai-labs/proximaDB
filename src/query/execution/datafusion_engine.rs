@@ -1792,8 +1792,11 @@ pub(crate) mod constant_select {
         use super::*;
         use proximadb_data_model::ProximaValue;
 
+        /// A tenant-scoped identity: a constant select reads no table, but a
+        /// test should not lean on the tenant-less default the repository's
+        /// identity guard lists.
         fn identity() -> OwnedPortIdentity {
-            OwnedPortIdentity::default()
+            proximadb_runtime::PortIdentity::for_tenant("constant-select-test").into_owned()
         }
 
         fn run<F: std::future::Future>(future: F) -> F::Output {
