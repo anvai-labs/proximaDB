@@ -970,6 +970,11 @@ impl sqlparser::ast::Visitor for RelationNames {
         }
     }
 
+    /// A second line behind [`Self::select_names_no_from`]. A table factor
+    /// sits under a `FROM` item, and a subquery is refused whole, so with
+    /// those two in place no walk of a statement reaches this. It is kept for
+    /// a parser that puts one somewhere new: removed alone, it turns no test
+    /// red.
     fn pre_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
         ControlFlow::Break(())
     }
