@@ -6273,6 +6273,14 @@ mod tests {
             "SELECT * FROM t WHERE",
             "SELECT 'unterminated",
             "SHOW server_version",
+            // A plain column list and an aggregate name the relation too.
+            "SELECT id FROM t",
+            "SELECT count(*) FROM t",
+            // A subquery is refused at any depth, although none of these
+            // reads a relation: each keeps the path it had.
+            "SELECT (SELECT 1)",
+            "SELECT 1 WHERE EXISTS (SELECT 1)",
+            "SELECT 1 IN (SELECT 1)",
         ] {
             assert!(!is_constant_select(sql), "not a constant select: {sql}");
         }
