@@ -1,7 +1,7 @@
 #[cfg(feature = "datafusion-integration")]
-use crate::query::execution::engine::RowLimitMode;
-#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::normalize_table_key;
+#[cfg(feature = "datafusion-integration")]
+use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
 use crate::query::execution::engine::{
     ExecutionEngine, ExecutionError, ExecutionPipelineResult, ExecutionStreamResult,
     QueryExecutionContext,
@@ -418,10 +418,9 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => ctx
-                .sql(sql)
-                .await
-                .map_err(|e| ExecutionError::Execution(format!("sql: {e}")))?,
+            None if pinned_uses_engine_sql => {
+                ctx.sql(sql).await.map_err(|e| datafusion_error("sql", e))?
+            }
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -429,7 +428,7 @@ impl DataFusionLocalEngine {
                 );
                 ctx.execute_logical_plan(plan)
                     .await
-                    .map_err(|e| ExecutionError::Execution(format!("execute logical plan: {e}")))?
+                    .map_err(|e| datafusion_error("execute logical plan", e))?
             }
             None => {
                 tracing::debug!(
@@ -472,7 +471,7 @@ impl DataFusionLocalEngine {
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
                 ctx.sql(&repaired)
                     .await
-                    .map_err(|e| ExecutionError::Execution(format!("sql: {e}")))?
+                    .map_err(|e| datafusion_error("sql", e))?
             }
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
@@ -501,15 +500,26 @@ impl DataFusionLocalEngine {
         // `_ctx` is held until after collection: the frame's table providers were
         // resolved against this session.
         let (_ctx, df) = self.prepare_dataframe(sql, &context).await?;
+        Self::collect_frame(df, &context.controls).await
+    }
+
+    /// Collect a planned frame into rows under `controls`: the tail of the
+    /// materialized OLAP path, shared with the FROM-less SELECT
+    /// (`constant_select::execute`), so both convert a result and report a
+    /// failure the same way. The frame's session must outlive this call.
+    async fn collect_frame(
+        df: datafusion::prelude::DataFrame,
+        controls: &ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, ExecutionError> {
         let arrow_schema = df.schema().as_arrow().clone();
         let batches = df
             .collect()
             .await
-            .map_err(|e| ExecutionError::Execution(format!("collect: {e}")))?;
-        context.controls.check_cancelled()?;
+            .map_err(|e| datafusion_error("collect", e))?;
+        controls.check_cancelled()?;
         let result = record_batches_to_pipeline_result(&arrow_schema, &batches);
-        match context.controls.row_limit_mode {
-            RowLimitMode::Error => result.enforce_row_limit(context.controls.max_rows),
+        match controls.row_limit_mode {
+            RowLimitMode::Error => result.enforce_row_limit(controls.max_rows),
             RowLimitMode::Truncate => Ok(result),
         }
     }
@@ -535,7 +545,7 @@ impl DataFusionLocalEngine {
         let batch_stream = df
             .execute_stream()
             .await
-            .map_err(|e| ExecutionError::Execution(format!("execute_stream: {e}")))?;
+            .map_err(|e| datafusion_error("execute_stream", e))?;
 
         // Stream state: the session (held alive for the stream's lifetime), the
         // DataFusion batch stream, a row buffer drained from each batch, the count
@@ -556,7 +566,7 @@ impl DataFusionLocalEngine {
                     match batch_stream.next().await {
                         Some(Ok(batch)) => buffer.extend(record_batch_to_rows(&batch)),
                         Some(Err(e)) => {
-                            return Err(ExecutionError::Execution(format!("scan: {e}")));
+                            return Err(datafusion_error("scan", e));
                         }
                         None => return Ok(None),
                     }
@@ -1251,6 +1261,396 @@ pub(crate) fn arrow_type_to_proxima(
     }
 }
 
+/// A DataFusion failure as the typed [`ExecutionError::DataFusion`]: the same
+/// text `Execution` carried before the split, with the engine's own error kept
+/// as the source so a caller can classify it by its kind.
+#[cfg(feature = "datafusion-integration")]
+fn datafusion_error(
+    phase: &'static str,
+    error: datafusion::error::DataFusionError,
+) -> ExecutionError {
+    ExecutionError::DataFusion {
+        phase,
+        source: Box::new(error),
+    }
+}
+
+/// A SELECT without a FROM (`SELECT 1 + 1`): evaluated by the engine with no
+/// table source.
+///
+/// The caller (`relational_pipeline::is_constant_select`) proves the statement
+/// names no relation. This module plans and runs it with the OLAP floor's own
+/// session and planner — [`DataFusionLocalEngine::prepare_dataframe`],
+/// [`DataFusionLocalEngine::collect_frame`] and the shared result conversion —
+/// and classifies a failure for a PostgreSQL wire.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) mod constant_select {
+    use super::{DataFusionLocalEngine, arrow_schema_to_relational};
+    use crate::query::execution::engine::{
+        ExecutionControls, ExecutionError, ExecutionPipelineResult, QueryExecutionContext,
+    };
+    use crate::query::table_write_plan::ComputeBackend;
+    use arrow_schema::ArrowError;
+    use datafusion::error::DataFusionError;
+    use proximadb_data_model::ProximaType;
+    use proximadb_runtime::OwnedPortIdentity;
+
+    /// The result columns (name, type) of a FROM-less SELECT, read from the
+    /// plan of it — the columns Execute emits. Plans, never runs.
+    pub(crate) async fn describe(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+    ) -> Result<Vec<(String, ProximaType)>, DataFusionSqlError> {
+        let (session, frame) = plan(sql, identity, ExecutionControls::default()).await?;
+        drop(session);
+        Ok(arrow_schema_to_relational(frame.schema().as_arrow())
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.ty))
+            .collect())
+    }
+
+    /// Evaluate a FROM-less SELECT and convert its rows like every other
+    /// DataFusion answer.
+    pub(crate) async fn execute(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+        controls: ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, DataFusionSqlError> {
+        let started = std::time::Instant::now();
+        let outcome = async {
+            // The session is held until after collection: the frame was planned
+            // against it.
+            let (_session, frame) = plan(sql, identity, controls.clone()).await?;
+            DataFusionLocalEngine::collect_frame(frame, &controls).await
+        }
+        .await;
+        // ADR-030 / TD-158: time the execution so the billing observer can
+        // attribute compute to this engine at scope close (no-op outside a trace).
+        crate::observability::io_trace::record_compute_ms(
+            &crate::query::compute_scheduler::backend_label(&ComputeBackend::DataFusionLocal),
+            started.elapsed().as_millis() as u64,
+        );
+        outcome.map_err(DataFusionSqlError::from)
+    }
+
+    /// Plan `sql` with the OLAP floor's session and planner, and nothing to
+    /// read: no catalog table, no pinned provider, and no vector or graph port,
+    /// so the two cross-modal table functions that need a port are not
+    /// registered. The session's own functions are pure row-wise kernels, and
+    /// a table function is reachable only through a `FROM`, which the caller
+    /// (`relational_pipeline::is_constant_select`) has refused.
+    async fn plan(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+        controls: ExecutionControls,
+    ) -> Result<
+        (
+            datafusion::prelude::SessionContext,
+            datafusion::prelude::DataFrame,
+        ),
+        ExecutionError,
+    > {
+        let context = QueryExecutionContext {
+            identity: identity.clone(),
+            // The shared relational frontend declines every FROM-less SELECT;
+            // the engine's own SQL planner is the one that evaluates it.
+            allow_engine_sql_fallback: true,
+            controls,
+            ..Default::default()
+        };
+        DataFusionLocalEngine.prepare_dataframe(sql, &context).await
+    }
+
+    /// A DataFusion failure classified for a PostgreSQL wire: the SQLSTATE of
+    /// its kind, and the message to send with it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct DataFusionSqlError {
+        sqlstate: &'static str,
+        message: String,
+    }
+
+    impl DataFusionSqlError {
+        pub(crate) fn sqlstate(&self) -> &'static str {
+            self.sqlstate
+        }
+
+        pub(crate) fn into_message(self) -> String {
+            self.message
+        }
+
+        /// PostgreSQL's classification, read from the error's KIND wherever
+        /// DataFusion has one: its SQL parser's rejection is a syntax error
+        /// (42601); an Arrow arithmetic fault keeps Arrow's own distinction
+        /// between division by zero (22012), an overflow (22003) and any other
+        /// computation fault of the user's data (22000); a value that cannot be
+        /// cast or parsed is an invalid text representation (22P02); an
+        /// exhausted resource is 53200. Two failures DataFusion reports by
+        /// message only are recognised by that message, anchored at its first
+        /// character: an undefined function (`Invalid function '…'`, 42883) and
+        /// an unknown column (42703). Anything else is XX000, with the engine's
+        /// own message.
+        fn classify(error: &DataFusionError) -> Self {
+            match error {
+                DataFusionError::Context(_, inner) => Self::classify(inner),
+                DataFusionError::Diagnostic(_, inner) => Self::classify(inner),
+                DataFusionError::Shared(inner) => Self::classify(inner),
+                DataFusionError::Collection(errors) => match errors.first() {
+                    Some(first) => Self::classify(first),
+                    None => Self::unclassified(error),
+                },
+                DataFusionError::SQL(parser, _) => Self::syntax_error(parser),
+                DataFusionError::ArrowError(arrow, _) => Self::classify_arrow(arrow, error),
+                DataFusionError::SchemaError(schema, _) => Self::classify_schema(schema, error),
+                DataFusionError::Plan(message) => Self::classify_plan(message, error),
+                DataFusionError::NotImplemented(message) => Self::feature_not_supported(message),
+                DataFusionError::ExecutionJoin(join) if join.is_cancelled() => Self::cancelled(),
+                DataFusionError::ResourcesExhausted(message) => {
+                    Self::with_message("53200", message)
+                }
+                other => Self::unclassified(other),
+            }
+        }
+
+        /// DataFusion's SQL parser rejected the statement. The SQLSTATE says it
+        /// in PostgreSQL's words; the message keeps the parser's own detail.
+        fn syntax_error(parser: &sqlparser::parser::ParserError) -> Self {
+            let detail = parser.to_string();
+            let detail = detail.strip_prefix("sql parser error: ").unwrap_or(&detail);
+            Self {
+                sqlstate: "42601",
+                message: format!("syntax error: {detail}"),
+            }
+        }
+
+        fn classify_arrow(arrow: &ArrowError, whole: &DataFusionError) -> Self {
+            match arrow {
+                ArrowError::DivideByZero => Self {
+                    sqlstate: "22012",
+                    message: "division by zero".to_string(),
+                },
+                ArrowError::ArithmeticOverflow(message) => Self::with_message("22003", message),
+                ArrowError::CastError(message) | ArrowError::ParseError(message) => {
+                    Self::with_message("22P02", message)
+                }
+                ArrowError::ComputeError(message) => Self::with_message("22000", message),
+                ArrowError::InvalidArgumentError(message) => Self::with_message("22023", message),
+                ArrowError::MemoryError(message) => Self::with_message("53200", message),
+                ArrowError::NotYetImplemented(message) => Self::feature_not_supported(message),
+                _ => Self::unclassified(whole),
+            }
+        }
+
+        fn classify_schema(
+            schema: &datafusion::common::SchemaError,
+            whole: &DataFusionError,
+        ) -> Self {
+            match schema {
+                datafusion::common::SchemaError::FieldNotFound { field, .. } => Self {
+                    sqlstate: "42703",
+                    message: format!("column \"{}\" does not exist", field.flat_name()),
+                },
+                datafusion::common::SchemaError::AmbiguousReference { field } => Self {
+                    sqlstate: "42702",
+                    message: format!("column reference \"{}\" is ambiguous", field.flat_name()),
+                },
+                _ => Self::unclassified(whole),
+            }
+        }
+
+        /// Three planning errors are reported by message only, and each has
+        /// PostgreSQL's code for "no such function or operator for these
+        /// types" (42883): `Invalid function '…'`, a function DataFusion does
+        /// not know; `Function '…' expects … No function matches the given
+        /// name and argument types …`, one it knows with other argument types;
+        /// and `Cannot coerce … to valid types`, operands no operator or
+        /// function takes together. Every other planning error stays XX000
+        /// with the engine's message.
+        fn classify_plan(message: &str, whole: &DataFusionError) -> Self {
+            match message
+                .strip_prefix("Invalid function '")
+                .and_then(|rest| rest.split_once('\''))
+            {
+                Some((name, _)) => Self {
+                    sqlstate: "42883",
+                    message: format!("function {name} does not exist"),
+                },
+                None if message.starts_with("Function '")
+                    && message
+                        .contains("No function matches the given name and argument types") =>
+                {
+                    Self::with_message("42883", message)
+                }
+                None if message.starts_with("Cannot coerce ") => {
+                    Self::with_message("42883", message)
+                }
+                None => Self::unclassified(whole),
+            }
+        }
+
+        fn feature_not_supported(message: &str) -> Self {
+            Self {
+                sqlstate: "0A000",
+                message: message.to_string(),
+            }
+        }
+
+        fn cancelled() -> Self {
+            Self {
+                sqlstate: "57014",
+                message: "canceling statement due to user request".to_string(),
+            }
+        }
+
+        fn with_message(sqlstate: &'static str, message: &str) -> Self {
+            Self {
+                sqlstate,
+                message: message.to_string(),
+            }
+        }
+
+        fn unclassified(error: &DataFusionError) -> Self {
+            Self {
+                sqlstate: "XX000",
+                message: error.to_string(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for DataFusionSqlError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}: {}", self.sqlstate, self.message)
+        }
+    }
+
+    impl From<ExecutionError> for DataFusionSqlError {
+        fn from(error: ExecutionError) -> Self {
+            match error {
+                ExecutionError::Cancelled => Self::cancelled(),
+                ExecutionError::DataFusion { source, .. } => Self::classify(&source),
+                other => Self::with_message("XX000", &other.to_string()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use proximadb_data_model::ProximaValue;
+
+        fn identity() -> OwnedPortIdentity {
+            OwnedPortIdentity::default()
+        }
+
+        fn run<F: std::future::Future>(future: F) -> F::Output {
+            crate::query::execution::test_runtime::run_sync(future)
+        }
+
+        #[test]
+        fn constant_select_is_evaluated_and_described_as_the_engine_types_it() {
+            run(async {
+                let result = execute(
+                    "SELECT 1 + 1 AS two, 'x' AS letter",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .expect("the engine evaluates a FROM-less SELECT");
+                let columns: Vec<(&str, &ProximaType)> = result
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.as_str(), &c.ty))
+                    .collect();
+                assert_eq!(
+                    columns,
+                    vec![
+                        ("two", &ProximaType::Int64),
+                        ("letter", &ProximaType::String)
+                    ]
+                );
+                assert_eq!(
+                    result.rows,
+                    vec![vec![
+                        ProximaValue::Int64(2),
+                        ProximaValue::String("x".to_string())
+                    ]]
+                );
+
+                let described = describe("SELECT NULL AS nothing, 1.5", &identity())
+                    .await
+                    .expect("a FROM-less SELECT plans");
+                assert_eq!(
+                    described,
+                    vec![
+                        ("nothing".to_string(), ProximaType::String),
+                        ("Float64(1.5)".to_string(), ProximaType::Float64)
+                    ]
+                );
+
+                // A NULL literal is a NULL cell, not an empty string: its column
+                // has the NULL type, which `SELECT` alone produces.
+                let null = execute(
+                    "SELECT NULL AS nothing",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .expect("the engine evaluates SELECT NULL");
+                assert_eq!(null.rows, vec![vec![ProximaValue::Null]]);
+                assert_eq!(null.schema.columns[0].ty, ProximaType::String);
+            });
+        }
+
+        #[test]
+        fn constant_select_failures_are_classified_by_kind() {
+            run(async {
+                let failure = |sql: &'static str| async move {
+                    execute(sql, &identity(), ExecutionControls::default())
+                        .await
+                        .err()
+                        .unwrap_or_else(|| panic!("{sql:?} must fail"))
+                };
+                let division = failure("SELECT 1/0").await;
+                assert_eq!(division.sqlstate(), "22012");
+                assert_eq!(division.into_message(), "division by zero");
+
+                let unknown_function = failure("SELECT nosuch_function(1)").await;
+                assert_eq!(unknown_function.sqlstate(), "42883");
+                assert_eq!(
+                    unknown_function.into_message(),
+                    "function nosuch_function does not exist"
+                );
+
+                let syntax = failure("SELECT 1 +").await;
+                assert_eq!(syntax.sqlstate(), "42601", "{syntax}");
+                assert!(syntax.into_message().starts_with("syntax error: "));
+
+                let unknown_column = failure("SELECT nosuch_col").await;
+                assert_eq!(unknown_column.sqlstate(), "42703", "{unknown_column}");
+                assert_eq!(
+                    unknown_column.into_message(),
+                    "column \"nosuch_col\" does not exist"
+                );
+
+                // A function that exists with other argument types, and two
+                // operands no operator takes together: PostgreSQL codes both
+                // 42883, with the engine's own detail kept.
+                let other_argument_types = failure("SELECT abs('5')").await;
+                assert_eq!(other_argument_types.sqlstate(), "42883");
+                let detail = other_argument_types.into_message();
+                assert!(
+                    detail.contains("abs") && detail.contains("No function matches"),
+                    "{detail}"
+                );
+
+                let incoercible = failure("SELECT 1 + '1'").await;
+                assert_eq!(incoercible.sqlstate(), "42883", "{incoercible}");
+            });
+        }
+    }
+}
+
 #[cfg(feature = "datafusion-integration")]
 fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
     let columns: Vec<ColumnInfo> = arrow_schema
@@ -1314,6 +1714,9 @@ fn arrow_cell_to_proxima(
         };
     }
     match array.data_type() {
+        // A NULL-typed column (`SELECT NULL`) is null in every row, but carries
+        // no validity buffer, so `is_null` above does not see it.
+        D::Null => Some(ProximaValue::Null),
         D::Boolean => v!(BooleanArray, ProximaValue::Boolean),
         D::Int8 => v!(Int8Array, ProximaValue::Int8),
         D::Int16 => v!(Int16Array, ProximaValue::Int16),
