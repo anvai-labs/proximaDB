@@ -27,8 +27,8 @@
 //!
 //! | Root | Read at | Role | Written under it by |
 //! |---|---|---|---|
-//! | each `storage_locations[i].url` | `src/core/config.rs:926`; `src/network/shared_services.rs:1335` (WAL directories), `:1788` (event log), `:2383` (graph) | [`BaseRole::CollectionStore`] | the collection create, `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`); the typed and legacy path builders |
-//! | `storage.metadata_url` | `src/core/config.rs:929` | [`BaseRole::Other`] | the graph registry (`src/services/graph_collection.rs:161`), the shared document WAL (`src/storage/document/service.rs:2503`), the observability WAL (`src/observability/storage/mod.rs:44`), the tenant catalog shard (`src/storage/trait_components/path_resolver.rs:1523`), the metering snapshot (`src/metrics/metering_writer.rs:179`) |
+//! | each `storage_locations[i].url` | `src/core/config.rs:926`; `src/network/shared_services.rs:1335` (WAL directories), `:1788` (event log), `:2383` (graph) | [`BaseRole::CollectionStore`] | the collection create, `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`); the typed and legacy path builders; below the first entry, the metering snapshot (`src/database.rs:415`, `src/metrics/metering_writer.rs:179`) |
+//! | `storage.metadata_url` | `src/core/config.rs:929` | [`BaseRole::Other`] | the graph registry (`src/services/graph_collection.rs:161`), the shared document WAL (`src/storage/document/service.rs:2503`), the observability WAL (`src/observability/storage/mod.rs:44`), the tenant catalog shard (`src/storage/trait_components/path_resolver.rs:1523`) |
 //! | `storage.wal_config.write_buffer_directory` | `src/core/config.rs:1293` | [`BaseRole::Other`] | the first data directory when no storage location is set (`src/core/config.rs:1518`); the coordination lock (`apps/proximadb-server/src/storage_ownership.rs:99`) |
 //! | the WAL root: `PROXIMADB_WAL_LOCAL_DIR`, else `wal_local_dir`, else `file://{data_dir}/wal` in `local_volume` | `src/storage/persistence/write_ahead_log/mod.rs:133`, `:152`; the default at `write_ahead_log/config.rs:142` | [`BaseRole::CollectionWal`] | `WriteAheadLogDiskManager::collection_wal_url` and `manifest_url` (`write_ahead_log/disk_manager.rs:175`, `:220`) |
 //! | `wal_config.global_manifest_url`, else `{first data directory}/wal` | `src/core/config.rs:1297`; `write_ahead_log/manifest/singleton.rs:40-53` | [`BaseRole::Other`] | the global WAL manifest's log, segments and checkpoint (`write_ahead_log/manifest/service.rs:45`, `:51`, `:57`) |
@@ -72,8 +72,9 @@
 //! [`StorageScan::billable`] is `true` exactly when [`StorageScan::blockers`]
 //! is empty. A blocker is a root that failed to list (the other roots are still
 //! totalled), a failed catalog read, a directory two configured roles name, an
-//! unresolved key (a record the scan needed was unavailable), or a scan that
-//! listed no root at all. An unattributed key is not a blocker: the scan
+//! unresolved key (a record the scan needed was unavailable), a collection the
+//! catalog records at a location no listed root covers, or a scan that listed
+//! no root at all. An unattributed key is not a blocker: the scan
 //! established no tenant owns it, and it goes on the operator's line.
 //!
 //! The scan lists **directories**, not configuration entries: entries that
@@ -83,6 +84,14 @@
 //! later page failed, so the result carries the identity a reader can check:
 //! the sum of the roots' objects minus [`StorageScan::duplicates`] equals
 //! [`StorageScan::total`].
+//!
+//! A collection can be given a location of its creator's choosing when it is
+//! created, and nothing confines that choice to the configured roots. The
+//! catalog records where each collection is, so the scan checks every row
+//! against the directories it lists: a location none of them covers is
+//! reported in [`StorageScan::uncovered_locations`] and is a blocker, because
+//! its bytes are in no total and a reader could not tell that from a tenant
+//! that has none.
 //!
 //! # Not built here
 //!
@@ -1011,8 +1020,37 @@ pub enum Blocker {
         /// The configuration entries that name the directory.
         sources: Vec<String>,
     },
+    /// The catalog records a collection at a location that no root listed in
+    /// this scan covers. The scan did not list it, so its bytes are in no
+    /// total.
+    UncoveredLocation {
+        /// The location as the row records it.
+        location: String,
+        /// The ids of the collections recorded there.
+        collections: Vec<String>,
+    },
     /// No root was listed, so the scan vouches for nothing.
     NothingListed,
+}
+
+/// A storage location the catalog records for a collection that no root
+/// listed in the scan covers.
+///
+/// A collection may be given a location of its creator's choosing when it is
+/// created (`CollectionService::create_collection_inner` takes
+/// `storage_config.storage_path`), and nothing confines that choice to the
+/// configured roots. The bytes under such a location are in no total, and no
+/// reader of the result can tell that from a tenant that simply has none.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UncoveredLocation {
+    /// The location as the row records it.
+    pub location: String,
+    /// The bucket or container, as the listing names it.
+    pub container: String,
+    /// The prefix inside it.
+    pub key_prefix: String,
+    /// The ids of the collections recorded there, each once.
+    pub collections: Vec<String>,
 }
 
 /// The outcome of the catalog read a scan was given, as plain data.
@@ -1151,6 +1189,9 @@ pub struct StorageScan {
     pub roots: Vec<ScannedRoot>,
     /// The configured roots it did not list, and why.
     pub skipped: Vec<SkippedRoot>,
+    /// Locations the catalog records for collections that no root listed in
+    /// this scan covers. Each is a blocker.
+    pub uncovered_locations: Vec<UncoveredLocation>,
     /// The listing requests the scan made through the lister, over every
     /// root and every page. With [`ObjectStoreLister`] each is at least one
     /// provider request.
@@ -1233,6 +1274,64 @@ impl Totals {
     }
 }
 
+/// The object-store locations the catalog records for collections that no
+/// directory the scan lists covers, by location, each with the collections
+/// recorded there.
+///
+/// A location is covered when some listed directory is the whole of its
+/// container or a prefix of it at a segment boundary: then every key under
+/// the location was listed. A location the rows cannot vouch for (the read
+/// failed) is not looked for: the failed read is its own blocker. A location
+/// that is not on an object store is not looked for either: the scan does not
+/// bill a local disk.
+fn uncovered_locations(
+    catalog: &CatalogInput<'_>,
+    directories: &BTreeMap<(String, String), Directory>,
+) -> Vec<UncoveredLocation> {
+    let mut uncovered: BTreeMap<String, UncoveredLocation> = BTreeMap::new();
+    if !matches!(catalog.read, CatalogRead::Succeeded) {
+        return Vec::new();
+    }
+    for row in catalog.rows {
+        let Some(assignment) = &row.storage_assignment else {
+            continue;
+        };
+        let recorded = StorageRoot::new(
+            "collection row",
+            &assignment.base_location,
+            BaseRole::CollectionStore,
+        );
+        if recorded.kind != RootKind::ObjectStore {
+            continue;
+        }
+        let Some(base) = &recorded.base else {
+            continue;
+        };
+        let covered = directories.keys().any(|(container, prefix)| {
+            *container == base.container
+                && (prefix.is_empty()
+                    || base.key_prefix == *prefix
+                    || base.key_prefix.starts_with(&format!("{prefix}/")))
+        });
+        if covered {
+            continue;
+        }
+        let location = recorded.url.trim().to_string();
+        let entry = uncovered
+            .entry(location.clone())
+            .or_insert_with(|| UncoveredLocation {
+                location,
+                container: base.container.clone(),
+                key_prefix: base.key_prefix.clone(),
+                collections: Vec::new(),
+            });
+        if !row.id.is_empty() && !entry.collections.contains(&row.id) {
+            entry.collections.push(row.id.clone());
+        }
+    }
+    uncovered.into_values().collect()
+}
+
 /// List one directory to its last page, totalling every object it returns.
 async fn list_directory(
     lister: &dyn Lister,
@@ -1306,6 +1405,7 @@ pub async fn scan(
         catalog: catalog_report,
         roots: Vec::new(),
         skipped: Vec::new(),
+        uncovered_locations: Vec::new(),
         requests: 0,
         total: Line::default(),
         duplicates: Line::default(),
@@ -1354,6 +1454,7 @@ pub async fn scan(
             sources: conflict.sources,
         });
     }
+    let uncovered = uncovered_locations(&catalog, &directories);
     for ((container, key_prefix), directory) in directories {
         let mut report = ScannedRoot {
             container: container.clone(),
@@ -1389,6 +1490,12 @@ pub async fn scan(
             error: error.clone(),
         });
     }
+    for location in &uncovered {
+        result.blockers.push(Blocker::UncoveredLocation {
+            location: location.location.clone(),
+            collections: location.collections.clone(),
+        });
+    }
     for (reason, line) in &totals.unresolved.by_reason {
         result.blockers.push(Blocker::UnresolvedKey {
             reason: *reason,
@@ -1405,6 +1512,7 @@ pub async fn scan(
     result.tenants = totals.tenants;
     result.operator = totals.operator;
     result.unresolved = totals.unresolved;
+    result.uncovered_locations = uncovered;
     result.billable = result.blockers.is_empty();
     result.finished_at = now();
     result
@@ -3402,5 +3510,121 @@ mod tests {
         assert!(text.contains("\"started_at\""));
         let back: StorageScan = serde_json::from_str(&text).expect("deserializes");
         assert_eq!(back, scan);
+    }
+
+    /// A collection the catalog records at a location no listed root covers is
+    /// reported, and makes the scan unbillable: the scan did not list its
+    /// bytes.
+    ///
+    /// Fails without the report at
+    /// `assert_eq!(scan.uncovered_locations, …)`; without the blocker at
+    /// `assert!(scan.blockers.contains(…))` and `assert!(!scan.billable)`;
+    /// without the coverage test at `assert!(!scan.billable)` for the rows
+    /// under configured roots, which must leave the scan billable.
+    #[tokio::test]
+    async fn a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan() {
+        let bases = roots(vec![
+            root("store", "s3://b/d1", BaseRole::CollectionStore),
+            root("elsewhere", "s3://b/other", BaseRole::Other),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.put("d1/77/seg-1.pax", 500);
+        lister.put("other/x.bin", 11);
+
+        // A row under a configured root, and one on the operator's disk: both
+        // leave the scan billable.
+        let covered = vec![
+            row("77", "orders", Some("acme"), "s3://b/d1", None),
+            row(
+                "78",
+                "local",
+                Some("acme"),
+                "file:///var/lib/proximadb/d",
+                None,
+            ),
+        ];
+        let covered_scan = scan(
+            &bases,
+            &lister,
+            succeeded(&covered),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(covered_scan.billable, "{:?}", covered_scan.blockers);
+        assert!(covered_scan.uncovered_locations.is_empty());
+
+        // A row at a location of its creator's choosing: in another bucket,
+        // and beside a configured root rather than under it.
+        let rows = vec![
+            row("77", "orders", Some("acme"), "s3://b/d1", None),
+            row(
+                "91",
+                "brought",
+                Some("globex"),
+                "s3://tenant-bucket/globex/coll",
+                None,
+            ),
+            row("92", "sibling", Some("acme"), "s3://b/d1x/coll", None),
+            row("93", "sibling-2", Some("acme"), "s3://b/d1x/coll", None),
+        ];
+        let uncovered_scan = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(!uncovered_scan.billable);
+        assert_eq!(
+            uncovered_scan.uncovered_locations,
+            vec![
+                UncoveredLocation {
+                    location: "s3://b/d1x/coll".to_string(),
+                    container: "s3://b".to_string(),
+                    key_prefix: "d1x/coll".to_string(),
+                    collections: vec!["92".to_string(), "93".to_string()],
+                },
+                UncoveredLocation {
+                    location: "s3://tenant-bucket/globex/coll".to_string(),
+                    container: "s3://tenant-bucket".to_string(),
+                    key_prefix: "globex/coll".to_string(),
+                    collections: vec!["91".to_string()],
+                },
+            ]
+        );
+        assert!(
+            uncovered_scan
+                .blockers
+                .contains(&Blocker::UncoveredLocation {
+                    location: "s3://tenant-bucket/globex/coll".to_string(),
+                    collections: vec!["91".to_string()],
+                })
+        );
+
+        // The rows cannot vouch for anything after a failed read: that is its
+        // own blocker, and nothing is looked for.
+        let failed_read_scan = scan(
+            &bases,
+            &lister,
+            CatalogInput {
+                rows: &rows,
+                read: CatalogRead::Failed {
+                    error: "catalog unavailable".to_string(),
+                },
+            },
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(failed_read_scan.uncovered_locations.is_empty());
+        assert!(
+            failed_read_scan
+                .blockers
+                .contains(&Blocker::CatalogReadFailed {
+                    error: "catalog unavailable".to_string()
+                })
+        );
     }
 }

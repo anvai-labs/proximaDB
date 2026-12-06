@@ -1678,14 +1678,14 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      base at `src/network/shared_services.rs:1335`, `:1788` and `:2383`. Role
      `CollectionStore`. Written under it by the collection create through
      `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`)
-     and by the typed and legacy path builders.
+     and by the typed and legacy path builders; below the first entry, the metering
+     snapshot (`src/database.rs:415`, `src/metrics/metering_writer.rs:179`).
      +
      `storage.metadata_url`: read at `src/core/config.rs:929`. Role `Other`.
      Written under it by the graph registry (`src/services/graph_collection.rs:161`),
      the shared document WAL (`src/storage/document/service.rs:2503`), the
-     observability WAL (`src/observability/storage/mod.rs:44`), the tenant catalog
-     shard (`src/storage/trait_components/path_resolver.rs:1523`) and the metering
-     snapshot (`src/metrics/metering_writer.rs:179`).
+     observability WAL (`src/observability/storage/mod.rs:44`) and the tenant catalog
+     shard (`src/storage/trait_components/path_resolver.rs:1523`).
      +
      `storage.wal_config.write_buffer_directory`: read at `src/core/config.rs:1293`.
      Role `Other`.
@@ -1819,7 +1819,33 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      boot record names it the effective WAL root
      (`apps/proximadb-server/src/durable_locations.rs:180-187`) while the WAL
      writer places a collection's WAL under its catalog base.
-     *** _Tests._ Sixteen unit tests in the module
+     _Locations no configured root covers._ A collection may be given a location of its
+     creator's choosing when it is created: `create_collection_inner` takes
+     `storage_config.storage_path` when it is set
+     (`src/services/collection/manager.rs:1828-1835`), and the performance admission accepts any
+     path that carries a scheme (`src/services/collection/storage_class.rs:469-540`). Nothing
+     confines that choice to the configured roots. The catalog records where each collection
+     is, so the scan checks every row against the directories it lists: a location none of
+     them covers is reported in `StorageScan::uncovered_locations` and is a blocker, because
+     its bytes are in no total and a reader could not tell that from a tenant that has none
+     (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`).
+     +
+     _Found while building this slice, not changed._
+     (1) A graph's storage root is taken from the request
+     (`collection.storage_config.base_url`, `src/graph/service_engine_factory.rs:104-106`,
+     unvalidated), and the scan is told of no graph's location: a graph written outside
+     every configured root is in no total and is not reported. Closing it takes the graph
+     registry as an input to the scan, or a refusal at admission.
+     (2) _Decision for the owner:_ whether a tenant may keep a collection in a bucket of its
+     own. If it may, the operator does not pay for that storage and must not bill it; until
+     each such location is added to the configured roots or declared the tenant's own, the
+     blocker stands.
+     (3) A collection's vector WAL before its flush lies at
+     `{write-buffer directory}/wal/{collection id}/wal/*.bcwal` when no storage location is
+     configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
+     comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
+     rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
+     *** _Tests._ Seventeen unit tests in the module
      (`src/storage/storage_listing.rs:1414`), run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
