@@ -3659,6 +3659,26 @@ impl PostgresProtocol {
                 };
             }
 
+            // A SELECT with no FROM is the engine's when it names no relation
+            // (above). One that names a relation, a wildcard or a subquery is
+            // not evaluated anywhere: the shared frontend declines it and the
+            // single-table path below reads a table name off the text it does
+            // not have. It must not fall through to the empty answer below,
+            // which reads as a successful query that returned nothing.
+            if super::relational_pipeline::constant_selects_are_evaluated()
+                && Self::extract_simple_constant_select(dispatchable_statement(query)).is_some()
+            {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "SELECT without FROM is supported only for an expression that names no \
+                         relation: this statement names a relation, a wildcard or a subquery, \
+                         which the engine does not lower without a FROM (TD-PGEXT-1).",
+                    )
+                    .await;
+            }
+
             // Default: return empty result for unknown queries
             return self.send_empty_result().await;
         }
@@ -7856,6 +7876,7 @@ impl PostgresProtocol {
         // A FROM-less SELECT that names no relation is evaluated by the engine
         // (`relational_pipeline::is_constant_select`): its columns are the
         // engine's plan of it — the plan Execute runs. It needs no DML service.
+        #[cfg(feature = "datafusion-integration")]
         if super::relational_pipeline::constant_selects_are_evaluated()
             && super::relational_pipeline::is_constant_select(query)
         {
@@ -8013,6 +8034,7 @@ impl PostgresProtocol {
     /// resolves the bound statement's own columns for the portal
     /// (`bound_constant_select_shape`). A statement that does not plan is
     /// described as unknown; Execute sends the engine's error.
+    #[cfg(feature = "datafusion-integration")]
     async fn describe_constant_select(&self, query: &str) -> DescribedShape {
         let placeholders =
             crate::network::postgres::pgvector_params::infer_param_types(query).len();
@@ -8053,6 +8075,11 @@ impl PostgresProtocol {
     /// and the values now bound type the columns. `None` leaves the Parse-time
     /// shape in place (no parameters, a shape that was unknown at Parse, or a
     /// bound statement that does not plan — Execute reports that error).
+    ///
+    /// Both texts are taken as the dispatcher runs them: leading comments and
+    /// an enclosing pair of parentheses removed. Describe planned that form
+    /// at Parse, and Execute runs it; a statement written `(SELECT $1)` is the
+    /// same statement to all three.
     async fn bound_constant_select_shape(
         &self,
         statement_query: &str,
@@ -8060,14 +8087,18 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         described_at_parse: &[FieldDescription],
     ) -> Option<(Vec<FieldDescription>, Vec<PgType>)> {
+        let statement = dispatchable_statement(statement_query);
         if param_values.is_empty()
             || described_at_parse.is_empty()
             || !super::relational_pipeline::constant_selects_are_evaluated()
-            || !super::relational_pipeline::is_constant_select(statement_query)
+            || !super::relational_pipeline::is_constant_select(statement)
         {
             return None;
         }
-        match self.describe_select_shape(bound_query).await {
+        match self
+            .describe_select_shape(dispatchable_statement(bound_query))
+            .await
+        {
             DescribedShape::Fields(fields) => {
                 let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
                 Some((fields, types))

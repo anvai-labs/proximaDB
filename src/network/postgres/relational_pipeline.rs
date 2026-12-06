@@ -860,9 +860,10 @@ const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
 ///   a CTE, a function argument), which can read a relation;
 /// - no `FROM` item, table function call or wildcard (`*`, `t.*`) and no
 ///   qualified reference (`t.col`) — each names a relation;
-/// - a plain `SELECT` body, or a set operation of those (`SELECT 1 UNION
-///   SELECT 2`); `VALUES`, `TABLE` and data-changing bodies are not evaluated
-///   here.
+/// - a plain `SELECT` body, or a set operation whose every operand is a plain
+///   `SELECT` or a `VALUES` list (`SELECT 1 UNION SELECT 2`, `SELECT 1 UNION
+///   VALUES (2)`); a `TABLE t` operand, a `VALUES` statement and
+///   data-changing bodies are not evaluated here;
 ///
 /// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
 /// resolve without a `FROM`; the engine answers it, with PostgreSQL's 42703.
@@ -913,10 +914,25 @@ fn query_names_no_relation(query: &SqlQuery) -> bool {
     if !matches!(
         query.body.as_ref(),
         SetExpr::Select(_) | SetExpr::SetOperation { .. }
-    ) {
+    ) || !body_names_no_relation(query.body.as_ref())
+    {
         return false;
     }
     query.visit(&mut RelationNames { queries: 0 }).is_continue()
+}
+
+/// Whether a set-operation tree holds only plain `SELECT`s and `VALUES`
+/// lists. The walk below stops at a subquery, a `FROM` item and a table
+/// function, but it has no stop for `TABLE t` used as an operand of a set
+/// operation (`SELECT 1 UNION TABLE t`), which reads a relation; this does.
+fn body_names_no_relation(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) | SetExpr::Values(_) => true,
+        SetExpr::SetOperation { left, right, .. } => {
+            body_names_no_relation(left) && body_names_no_relation(right)
+        }
+        _ => false,
+    }
 }
 
 /// The sqlparser walk of [`query_names_no_relation`]: it stops at the first
@@ -7887,6 +7903,7 @@ mod tests {
             "SELECT abs(-1), now()",
             "SELECT $1 + 1",
             "SELECT 1 UNION SELECT 2 ORDER BY 1",
+            "SELECT 1 UNION VALUES (2)",
             "SELECT nosuch_col",
             "SELECT 1;",
         ] {
@@ -7897,6 +7914,10 @@ mod tests {
             "SELECT (SELECT max(id) FROM t)",
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
             "SELECT 1 UNION SELECT id FROM t",
+            // `TABLE t` reads a relation wherever it is an operand.
+            "SELECT 1 UNION TABLE t",
+            "SELECT 1 UNION ALL TABLE sch.t",
+            "SELECT 1 UNION SELECT 2 UNION TABLE information_schema.tables",
             "WITH c AS (SELECT 1) SELECT 2",
             "SELECT t.col",
             "SELECT t.*",

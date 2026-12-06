@@ -1590,7 +1590,10 @@ pub(crate) mod constant_select {
 
     /// Plan `sql` with the OLAP floor's session and planner, and nothing to
     /// read: no catalog table, no pinned provider, and no vector or graph port,
-    /// so none of the cross-modal table functions that need a port is registered.
+    /// so the two cross-modal table functions that need a port are not
+    /// registered. The session's own functions are pure row-wise kernels, and
+    /// a table function is reachable only through a `FROM`, which the caller
+    /// (`relational_pipeline::is_constant_select`) has refused.
     async fn plan(
         sql: &str,
         identity: &OwnedPortIdentity,
@@ -1709,9 +1712,14 @@ pub(crate) mod constant_select {
             }
         }
 
-        /// `Invalid function '…'` is how DataFusion reports a function it does
-        /// not know (a planning error; there is no kind for it): 42883. Every
-        /// other planning error stays XX000 with the engine's message.
+        /// Three planning errors are reported by message only, and each has
+        /// PostgreSQL's code for "no such function or operator for these
+        /// types" (42883): `Invalid function '…'`, a function DataFusion does
+        /// not know; `Function '…' expects … No function matches the given
+        /// name and argument types …`, one it knows with other argument types;
+        /// and `Cannot coerce … to valid types`, operands no operator or
+        /// function takes together. Every other planning error stays XX000
+        /// with the engine's message.
         fn classify_plan(message: &str, whole: &DataFusionError) -> Self {
             match message
                 .strip_prefix("Invalid function '")
@@ -1721,6 +1729,15 @@ pub(crate) mod constant_select {
                     sqlstate: "42883",
                     message: format!("function {name} does not exist"),
                 },
+                None if message.starts_with("Function '")
+                    && message
+                        .contains("No function matches the given name and argument types") =>
+                {
+                    Self::with_message("42883", message)
+                }
+                None if message.starts_with("Cannot coerce ") => {
+                    Self::with_message("42883", message)
+                }
                 None => Self::unclassified(whole),
             }
         }
@@ -1869,6 +1886,20 @@ pub(crate) mod constant_select {
                     unknown_column.into_message(),
                     "column \"nosuch_col\" does not exist"
                 );
+
+                // A function that exists with other argument types, and two
+                // operands no operator takes together: PostgreSQL codes both
+                // 42883, with the engine's own detail kept.
+                let other_argument_types = failure("SELECT abs('5')").await;
+                assert_eq!(other_argument_types.sqlstate(), "42883");
+                let detail = other_argument_types.into_message();
+                assert!(
+                    detail.contains("abs") && detail.contains("No function matches"),
+                    "{detail}"
+                );
+
+                let incoercible = failure("SELECT 1 + '1'").await;
+                assert_eq!(incoercible.sqlstate(), "42883", "{incoercible}");
             });
         }
     }
