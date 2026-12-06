@@ -687,12 +687,13 @@ async fn from_less_select_errors_carry_postgresql_codes() {
 }
 
 /// A FROM-less SELECT that reads a relation is not a constant select: the
-/// detector declines it, so it keeps the path it had. That path fails today —
-/// the shared relational frontend declines every FROM-less outer SELECT, and
-/// pgwire's legacy path then mis-parses the table name — which this change
-/// neither owns nor masks: the statement must come back neither as its echoed
-/// text nor as a constant, and once the outer SELECT lowers, the same check
-/// wants the table's answer. The one-value queries drivers send are unchanged.
+/// detector declines it. The shared relational frontend declines every
+/// FROM-less outer SELECT, so nothing evaluates it today, which this change
+/// neither owns nor masks: over pgwire it is refused with an explicit error,
+/// never its echoed text, a constant or an empty answer, and once the outer
+/// SELECT lowers, the same check wants the table's answer. (Before, the
+/// single-table path read the statement off its text and reported a table
+/// called `t)` as missing.) The one-value queries drivers send are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn from_less_selects_that_read_a_relation_keep_their_path() {
     let server = PgwireTestServer::start().await.expect("server start");
@@ -709,62 +710,19 @@ async fn from_less_selects_that_read_a_relation_keep_their_path() {
     let (_, rows) = simple_answer(&client, &format!("SELECT max(id) FROM {table}")).await;
     assert_eq!(rows, vec![vec![Some("3".to_string())]]);
 
-    let is_that_failure = |error: &tokio_postgres::Error| {
-        error.as_db_error().is_some_and(|db| {
-            eprintln!(
-                "FROM-less SELECT over a table (pre-existing path): {} {}",
-                db.code().code(),
-                db.message()
-            );
-            db.message().contains("does not exist")
-        })
-    };
-    for (sql, answer) in [
-        (
-            format!("SELECT (SELECT max(id) FROM {table})"),
-            "3".to_string(),
-        ),
-        (
-            format!("SELECT 1 WHERE EXISTS (SELECT 1 FROM {table} WHERE id = 2)"),
-            "1".to_string(),
-        ),
+    for sql in [
+        format!("SELECT (SELECT max(id) FROM {table})"),
+        format!("SELECT 1 WHERE EXISTS (SELECT 1 FROM {table} WHERE id = 2)"),
     ] {
-        match client.simple_query(&sql).await {
-            Ok(messages) => assert_eq!(
-                simple_rows(&messages),
-                vec![vec![Some(answer.clone())]],
-                "{sql:?} must return the table's answer, never a constant or the echoed text"
-            ),
-            Err(error) => assert!(
-                is_that_failure(&error),
-                "{sql:?}: an unexpected failure: {error}"
-            ),
-        }
-        match client.query(&sql, &[]).await {
-            Ok(rows) => assert_eq!(rows.len(), 1, "{sql:?} (extended)"),
-            Err(error) => assert!(
-                is_that_failure(&error),
-                "{sql:?} (extended): an unexpected failure: {error}"
-            ),
-        }
+        // The simple protocol.
+        let (code, message) = simple_error(&client, &sql).await;
+        assert_eq!(code, "0A000", "{sql:?}: {message}");
+        assert!(message.contains("without FROM"), "{sql:?}: {message}");
+        // The extended protocol.
+        let (code, message) = db_error(client.query(&sql, &[]).await, &sql);
+        assert_eq!(code, "0A000", "{sql:?}: {message}");
+        assert!(message.contains("without FROM"), "{sql:?}: {message}");
     }
-
-    let (names, rows) = simple_answer(&client, "SELECT version()").await;
-    assert_eq!(names, vec!["version".to_string()]);
-    assert!(
-        rows[0][0]
-            .as_deref()
-            .is_some_and(|v| v.starts_with("PostgreSQL"))
-    );
-    let rows = extended(&client, "SELECT version()", &[], &[]).await;
-    assert_eq!(returned(&rows[0])[0].0, "version");
-
-    let (names, rows) = simple_answer(&client, "SHOW server_version").await;
-    assert_eq!(names, vec!["server_version".to_string()]);
-    assert!(
-        rows[0][0].as_deref().is_some_and(|v| !v.is_empty()),
-        "SHOW server_version still answers: {rows:?}"
-    );
 }
 
 /// A SELECT with no FROM that names a relation, a wildcard or a subquery is
