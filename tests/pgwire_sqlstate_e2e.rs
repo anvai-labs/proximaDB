@@ -454,10 +454,15 @@ fn returned(row: &tokio_postgres::Row) -> Vec<(String, Type)> {
         .collect()
 }
 
-/// Runs `sql` over the extended protocol (Parse with `param_types`, Describe
-/// (statement), Bind, Describe(portal), Execute) and checks that Describe
-/// reported exactly the columns of the returned rows — the shape a client
-/// decodes by.
+/// Runs `sql` over the extended protocol as tokio-postgres does: Parse with
+/// `param_types` and Describe(statement), then Bind, Execute. The client
+/// library never asks for a portal to be described
+/// (`the_portal_of_a_parameterised_from_less_select_is_described_as_it_is_executed`
+/// goes to the wire for that), and a returned row's columns are the
+/// statement's, so comparing them would compare a value with itself. What the
+/// callers check instead: Describe(statement) reported columns
+/// (`described(&statement)` against a literal), and each value reads back at
+/// the type it was described with.
 async fn extended(
     client: &tokio_postgres::Client,
     sql: &str,
@@ -473,18 +478,10 @@ async fn extended(
         !described.is_empty(),
         "{sql:?}: Describe(statement) must report the columns Execute sends"
     );
-    let rows = client
+    client
         .query(&statement, params)
         .await
-        .unwrap_or_else(|e| panic!("{sql:?} (extended): {e:?}"));
-    for row in &rows {
-        assert_eq!(
-            returned(row),
-            described,
-            "{sql:?}: Execute must send the columns Describe reported"
-        );
-    }
-    rows
+        .unwrap_or_else(|e| panic!("{sql:?} (extended): {e:?}"))
 }
 
 /// An integer literal is Int64 in the engine, so PostgreSQL's `bigint` (int8)
@@ -676,9 +673,17 @@ async fn from_less_select_errors_carry_postgresql_codes() {
     let (code, message) = simple_error(&client, "SELECT nosuch_col").await;
     assert_eq!(code, "42703", "{message}");
 
+    // A function that exists with other argument types, and two operands no
+    // operator takes together: PostgreSQL codes both as an undefined function.
+    for sql in ["SELECT abs('5')", "SELECT 1 + '1'"] {
+        let (code, message) = simple_error(&client, sql).await;
+        assert_eq!(code, "42883", "{sql:?}: {message}");
+    }
+
     // The connection is still usable.
     let rows = extended(&client, "SELECT 1", &[], &[]).await;
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, i64>(0), 1);
 }
 
 /// A FROM-less SELECT that reads a relation is not a constant select: the
@@ -760,4 +765,358 @@ async fn from_less_selects_that_read_a_relation_keep_their_path() {
         rows[0][0].as_deref().is_some_and(|v| !v.is_empty()),
         "SHOW server_version still answers: {rows:?}"
     );
+}
+
+/// A SELECT with no FROM that names a relation, a wildcard or a subquery is
+/// not evaluated: the engine lowers no FROM-less outer SELECT that does. It is
+/// an error on both protocols, never an empty answer that reads as success.
+/// Before the engine evaluated FROM-less SELECTs the dispatcher answered such a
+/// statement with its text; once that answer was gone the statement fell
+/// through to the dispatcher's default, an empty result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answer() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+
+    for sql in [
+        "SELECT *",
+        "SELECT t.col",
+        "SELECT (SELECT 1)",
+        "SELECT 1 WHERE EXISTS (SELECT 1)",
+        "SELECT 1 IN (SELECT 1)",
+        "SELECT 1 UNION TABLE t",
+        "SELECT vector_search('c', '[1]', 5)",
+    ] {
+        let (code, message) = simple_error(&client, sql).await;
+        assert_eq!(code, "0A000", "{sql:?}: {message}");
+        assert!(message.contains("without FROM"), "{sql:?}: {message}");
+        let (code, message) = db_error(client.query(sql, &[]).await, sql);
+        assert_eq!(code, "0A000", "{sql:?}: {message}");
+    }
+
+    // The connection is still usable, and a constant SELECT is still evaluated.
+    let rows = extended(&client, "SELECT 1", &[], &[]).await;
+    assert_eq!(rows[0].get::<_, i64>(0), 1);
+}
+
+// ─── The wire itself ───────────────────────────────────────────────────────
+// tokio-postgres never asks for a portal to be described, so the agreement of
+// Describe(portal) with Execute is read off the wire.
+
+/// A raw frontend connection: frontend messages go as they are given, and
+/// backend messages are read back in order until the server is ready again.
+struct RawConn(tokio::net::TcpStream);
+
+impl RawConn {
+    /// Connect and start up as the test server's user and database.
+    async fn connect(server: &PgwireTestServer) -> Self {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.pg_port))
+            .await
+            .expect("raw connect");
+        let mut startup = Vec::new();
+        put_i32(&mut startup, 0);
+        put_i32(&mut startup, 196_608);
+        startup.extend_from_slice(b"user\0postgres\0database\0proximadb\0\0");
+        let length = startup.len() as i32;
+        startup[0..4].copy_from_slice(&length.to_be_bytes());
+        stream.write_all(&startup).await.expect("startup message");
+        let mut conn = Self(stream);
+        let messages = conn.read_until_ready().await;
+        assert!(
+            first_error(&messages).is_none(),
+            "startup was refused: {messages:?}"
+        );
+        conn
+    }
+
+    /// Write the frontend messages, then Sync, and read to ReadyForQuery.
+    async fn round_trip(&mut self, messages: &[(u8, Vec<u8>)]) -> Vec<(u8, Vec<u8>)> {
+        use tokio::io::AsyncWriteExt;
+        for (tag, body) in messages {
+            let mut wire = vec![*tag];
+            put_i32(&mut wire, body.len() as i32 + 4);
+            wire.extend_from_slice(body);
+            self.0.write_all(&wire).await.expect("frontend message");
+        }
+        let mut sync = vec![b'S'];
+        put_i32(&mut sync, 4);
+        self.0.write_all(&sync).await.expect("Sync");
+        self.read_until_ready().await
+    }
+
+    async fn read_until_ready(&mut self) -> Vec<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut messages = Vec::new();
+        loop {
+            let mut tag = [0u8; 1];
+            self.0.read_exact(&mut tag).await.expect("message tag");
+            let mut length = [0u8; 4];
+            self.0
+                .read_exact(&mut length)
+                .await
+                .expect("message length");
+            let length = i32::from_be_bytes(length);
+            let mut body = vec![0u8; (length - 4).max(0) as usize];
+            self.0.read_exact(&mut body).await.expect("message body");
+            let ready = tag[0] == b'Z';
+            messages.push((tag[0], body));
+            if ready {
+                return messages;
+            }
+        }
+    }
+}
+
+fn cstr(text: &str) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+fn put_i16(into: &mut Vec<u8>, value: i16) {
+    into.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_i32(into: &mut Vec<u8>, value: i32) {
+    into.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Parse, into the unnamed statement, with the parameter types given by OID.
+fn parse(query: &str, param_types: &[Type]) -> (u8, Vec<u8>) {
+    let mut body = cstr("");
+    body.extend(cstr(query));
+    put_i16(&mut body, param_types.len() as i16);
+    for ty in param_types {
+        put_i32(&mut body, ty.oid() as i32);
+    }
+    (b'P', body)
+}
+
+/// Describe the unnamed statement (`b'S'`) or the unnamed portal (`b'P'`).
+fn describe(kind: u8) -> (u8, Vec<u8>) {
+    (b'D', vec![kind, 0])
+}
+
+/// Bind the unnamed statement to the unnamed portal: text parameters, and
+/// `formats` as the result format codes (none asks for text everywhere).
+fn bind(params: &[Option<&str>], formats: &[i16]) -> (u8, Vec<u8>) {
+    let mut body = cstr("");
+    body.extend(cstr(""));
+    put_i16(&mut body, 0);
+    put_i16(&mut body, params.len() as i16);
+    for param in params {
+        match param {
+            Some(text) => {
+                put_i32(&mut body, text.len() as i32);
+                body.extend_from_slice(text.as_bytes());
+            }
+            None => put_i32(&mut body, -1),
+        }
+    }
+    put_i16(&mut body, formats.len() as i16);
+    for format in formats {
+        put_i16(&mut body, *format);
+    }
+    (b'B', body)
+}
+
+/// Execute the unnamed portal without a row limit.
+fn execute() -> (u8, Vec<u8>) {
+    let mut body = cstr("");
+    put_i32(&mut body, 0);
+    (b'E', body)
+}
+
+fn read_cstr(body: &[u8], at: &mut usize) -> String {
+    let end = body[*at..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .expect("a terminated string")
+        + *at;
+    let text = String::from_utf8_lossy(&body[*at..end]).into_owned();
+    *at = end + 1;
+    text
+}
+
+fn read_i16(body: &[u8], at: &mut usize) -> i16 {
+    let value = i16::from_be_bytes(body[*at..*at + 2].try_into().expect("an i16"));
+    *at += 2;
+    value
+}
+
+fn read_i32(body: &[u8], at: &mut usize) -> i32 {
+    let value = i32::from_be_bytes(body[*at..*at + 4].try_into().expect("an i32"));
+    *at += 4;
+    value
+}
+
+/// The fields of a RowDescription: name, type OID, format code.
+fn row_fields(body: &[u8]) -> Vec<(String, i32, i16)> {
+    let mut at = 0;
+    let count = read_i16(body, &mut at);
+    (0..count)
+        .map(|_| {
+            let name = read_cstr(body, &mut at);
+            read_i32(body, &mut at);
+            read_i16(body, &mut at);
+            let oid = read_i32(body, &mut at);
+            read_i16(body, &mut at);
+            read_i32(body, &mut at);
+            let format = read_i16(body, &mut at);
+            (name, oid, format)
+        })
+        .collect()
+}
+
+/// The cells of a DataRow as sent; `None` is a NULL.
+fn data_row(body: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut at = 0;
+    let count = read_i16(body, &mut at);
+    (0..count)
+        .map(|_| {
+            let length = read_i32(body, &mut at);
+            if length < 0 {
+                None
+            } else {
+                let cell = body[at..at + length as usize].to_vec();
+                at += length as usize;
+                Some(cell)
+            }
+        })
+        .collect()
+}
+
+/// The SQLSTATE and message of the first ErrorResponse.
+fn first_error(messages: &[(u8, Vec<u8>)]) -> Option<(String, String)> {
+    let (_, body) = messages.iter().find(|(tag, _)| *tag == b'E')?;
+    let mut at = 0;
+    let mut code = String::new();
+    let mut message = String::new();
+    while body[at] != 0 {
+        let field = body[at];
+        at += 1;
+        let text = read_cstr(body, &mut at);
+        if field == b'C' {
+            code = text;
+        } else if field == b'M' {
+            message = text;
+        }
+    }
+    Some((code, message))
+}
+
+/// Every RowDescription, in the order the server sent them.
+fn row_descriptions(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<(String, i32, i16)>> {
+    messages
+        .iter()
+        .filter(|(tag, _)| *tag == b'T')
+        .map(|(_, body)| row_fields(body))
+        .collect()
+}
+
+/// Every DataRow, in the order the server sent them.
+fn data_rows(messages: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<Vec<u8>>>> {
+    messages
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| data_row(body))
+        .collect()
+}
+
+/// A column without its name: the two descriptions of a parameterised
+/// statement may name an unaliased column differently (the statement is
+/// planned with the parameter as NULL before Bind), and must still agree on
+/// its type and format.
+fn types_and_formats(fields: &[(String, i32, i16)]) -> Vec<(i32, i16)> {
+    fields
+        .iter()
+        .map(|(_, oid, format)| (*oid, *format))
+        .collect()
+}
+
+/// Describe(portal) reports the columns Execute sends. The portal is described
+/// from the statement with its values bound, so this holds for a parameterised
+/// statement, for one written inside parentheses (the dispatcher unwraps
+/// them, and Parse, Bind and Execute must agree on that), and for a binary
+/// result. Planned with its parameter as NULL, an unaliased column of a
+/// parameterised statement had no name to keep, and Execute used to refuse
+/// the parenthesised form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_portal_of_a_parameterised_from_less_select_is_described_as_it_is_executed() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let int4 = Type::INT4.oid() as i32;
+    let int8 = Type::INT8.oid() as i32;
+
+    // A constant: both descriptions are the engine's, and the row is one cell.
+    let messages = conn
+        .round_trip(&[
+            parse("SELECT 1", &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    let shapes = row_descriptions(&messages);
+    assert_eq!(shapes.len(), 2, "{messages:?}");
+    assert_eq!(shapes[0], shapes[1]);
+    assert_eq!(types_and_formats(&shapes[0]), vec![(int8, 0)]);
+    assert_eq!(data_rows(&messages), vec![vec![Some(b"1".to_vec())]]);
+    assert!(first_error(&messages).is_none(), "{messages:?}");
+
+    // A parameterised statement, named: text results. The parameter is cast
+    // to a 32-bit integer, and the literal widens the sum to a 64-bit one.
+    let messages = conn
+        .round_trip(&[
+            parse("SELECT $1::INTEGER + 1 AS next", &[Type::INT4]),
+            describe(b'S'),
+            bind(&[Some("41")], &[]),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    let shapes = row_descriptions(&messages);
+    assert_eq!(shapes.len(), 2, "{messages:?}");
+    assert_eq!(shapes[0], shapes[1], "the two descriptions disagree");
+    assert_eq!(shapes[1], vec![("next".to_string(), int8, 0)]);
+    assert_eq!(data_rows(&messages), vec![vec![Some(b"42".to_vec())]]);
+    assert!(first_error(&messages).is_none(), "{messages:?}");
+
+    // The same, binary: the portal's format code and the cell both are.
+    let messages = conn
+        .round_trip(&[
+            parse("SELECT $1::INTEGER + 1 AS next", &[Type::INT4]),
+            bind(&[Some("41")], &[1]),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    assert_eq!(
+        row_descriptions(&messages),
+        vec![vec![("next".to_string(), int8, 1)]]
+    );
+    assert_eq!(
+        data_rows(&messages),
+        vec![vec![Some(42_i64.to_be_bytes().to_vec())]]
+    );
+    assert!(first_error(&messages).is_none(), "{messages:?}");
+
+    // Inside parentheses, and unaliased: the type and the value survive Bind.
+    let messages = conn
+        .round_trip(&[
+            parse("(SELECT $1::INTEGER)", &[Type::INT4]),
+            describe(b'S'),
+            bind(&[Some("7")], &[]),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    let shapes = row_descriptions(&messages);
+    assert_eq!(shapes.len(), 2, "{messages:?}");
+    assert_eq!(types_and_formats(&shapes[0]), vec![(int4, 0)]);
+    assert_eq!(types_and_formats(&shapes[1]), vec![(int4, 0)]);
+    assert_eq!(data_rows(&messages), vec![vec![Some(b"7".to_vec())]]);
+    assert!(first_error(&messages).is_none(), "{messages:?}");
 }
