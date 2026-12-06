@@ -3621,6 +3621,26 @@ impl PostgresProtocol {
                 return self.send_single_value_result(&column, &value).await;
             }
 
+            // A SELECT with no FROM is the engine's when it names no relation
+            // (above). One that names a relation, a wildcard or a subquery is
+            // not evaluated anywhere: the shared frontend declines it and the
+            // single-table path below reads a table name off the text it does
+            // not have. It must not fall through to the empty answer below,
+            // which reads as a successful query that returned nothing.
+            if super::relational_pipeline::constant_selects_are_evaluated()
+                && super::relational_pipeline::is_from_less_select(dispatchable_statement(query))
+            {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "SELECT without FROM is supported only for an expression that names no \
+                         relation: this statement names a relation, a wildcard or a subquery, \
+                         which the engine does not lower without a FROM (TD-PGEXT-1).",
+                    )
+                    .await;
+            }
+
             // TD-REL-LOWER-1: the legacy path below is SINGLE-TABLE only — its
             // `FROM <token>` extraction misparses a multi-table FROM
             // (`customer,` / `(select` become "table names") and then fails
@@ -3657,26 +3677,6 @@ impl PostgresProtocol {
                         self.execute_relational_query(query, &table_name).await
                     }
                 };
-            }
-
-            // A SELECT with no FROM is the engine's when it names no relation
-            // (above). One that names a relation, a wildcard or a subquery is
-            // not evaluated anywhere: the shared frontend declines it and the
-            // single-table path below reads a table name off the text it does
-            // not have. It must not fall through to the empty answer below,
-            // which reads as a successful query that returned nothing.
-            if super::relational_pipeline::constant_selects_are_evaluated()
-                && Self::extract_simple_constant_select(dispatchable_statement(query)).is_some()
-            {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "0A000",
-                        "SELECT without FROM is supported only for an expression that names no \
-                         relation: this statement names a relation, a wildcard or a subquery, \
-                         which the engine does not lower without a FROM (TD-PGEXT-1).",
-                    )
-                    .await;
             }
 
             // Default: return empty result for unknown queries

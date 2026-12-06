@@ -786,6 +786,17 @@ async fn a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answe
         "SELECT 1 IN (SELECT 1)",
         "SELECT 1 UNION TABLE t",
         "SELECT vector_search('c', '[1]', 5)",
+        // Whether a statement has a FROM is the parse tree's to say. A text
+        // reader took a newline after SELECT for another statement, and the
+        // word FROM in a comment or a literal for a clause.
+        "SELECT\n(SELECT 1)",
+        "SELECT\t*",
+        "SELECT/**/(SELECT 1)",
+        "SELECT * -- FROM probe_t",
+        "SELECT (SELECT 1) /* FROM */",
+        "SELECT t.col || ' FROM '",
+        "SELECT (SELECT 1) AS \" FROM \"",
+        "SELECT * INTO x",
     ] {
         let (code, message) = simple_error(&client, sql).await;
         assert_eq!(code, "0A000", "{sql:?}: {message}");

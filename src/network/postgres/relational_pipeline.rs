@@ -1084,6 +1084,45 @@ pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
     is_sqlstate.then_some((code, message))
 }
 
+/// Is `sql` one `SELECT` with no `FROM`?
+///
+/// The AST's answer, where pgwire's text reader sees a newline or a tab after
+/// `SELECT` as some other statement, and the word `FROM` inside a string
+/// literal or a comment as a `FROM` clause. The operands of a set operation are
+/// followed into their parentheses; a subquery is not entered, because its
+/// `FROM` is not the statement's. A `TABLE t` or a `VALUES` list used as an
+/// operand has no `FROM` either. A statement that does not parse, that is not
+/// one query, that carries a `WITH` clause (which names relations for its
+/// body), or whose body is not a `SELECT` (a `VALUES` or `TABLE` statement, a
+/// data-changing one), is not one: those keep the path they had.
+pub(super) fn is_from_less_select(sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return false;
+    };
+    matches!(
+        statements.as_slice(),
+        [Statement::Query(query)]
+            if query.with.is_none()
+                && matches!(
+                    query.body.as_ref(),
+                    SetExpr::Select(_) | SetExpr::SetOperation { .. }
+                )
+                && body_has_no_from(query.body.as_ref())
+    )
+}
+
+fn body_has_no_from(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.from.is_empty(),
+        SetExpr::SetOperation { left, right, .. } => {
+            body_has_no_from(left) && body_has_no_from(right)
+        }
+        SetExpr::Query(query) => body_has_no_from(query.body.as_ref()),
+        SetExpr::Table(_) | SetExpr::Values(_) => true,
+        _ => false,
+    }
+}
+
 /// Whether a two-character prefix is written like a PostgreSQL SQLSTATE
 /// class: two digits (`22012`), `0` and an upper-case letter (`0A000`), or
 /// `XX` (`XX000`).
@@ -7947,6 +7986,48 @@ mod tests {
         // (42601): `FROM` inside a literal is not a FROM clause.
         for sql in ["SELECT 1 +", "SELECT 1 WHERE", "SELECT ('a FROM b') ||"] {
             assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+    }
+
+    /// Whether a statement has a `FROM` is the parse tree's to say. The text
+    /// reader this replaces saw a newline after `SELECT` as another statement
+    /// and the word `FROM` in a literal or a comment as a clause. A statement
+    /// the parser does not accept is not decided here: the engine reports the
+    /// syntax error.
+    #[test]
+    fn a_from_less_select_is_decided_by_the_parse_tree() {
+        for sql in [
+            "SELECT *",
+            "SELECT t.col",
+            "SELECT (SELECT max(id) FROM t)",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
+            "SELECT * -- FROM probe_t",
+            "SELECT t.col || ' FROM '",
+            "SELECT (SELECT 1) /* FROM */",
+            "SELECT * INTO out",
+            "SELECT\n*",
+            "SELECT\t(SELECT 1)",
+            "SELECT/**/(SELECT 1)",
+        ] {
+            assert!(is_from_less_select(sql), "FROM-less: {sql:?}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT 1 UNION SELECT id FROM t",
+            "SELECT * FROM (VALUES (1)) v",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "SELECT 1; SELECT (SELECT 2)",
+            "VALUES (1)",
+            "TABLE t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1 FROM",
+            "SELECT 1 FOR UPDATE",
+            "SHOW server_version",
+        ] {
+            assert!(
+                !is_from_less_select(sql),
+                "has a FROM, is not one query, or does not parse: {sql:?}"
+            );
         }
     }
 
