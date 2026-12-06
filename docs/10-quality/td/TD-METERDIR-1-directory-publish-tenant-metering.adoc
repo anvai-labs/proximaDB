@@ -1642,6 +1642,251 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      differ by more than 5% of the larger. No setting for the 5% exists yet. It is added with
      the comparison.
   ** How a storage cap uses the counter and the listing is set in step 15.
+  ** _Part 2, slice a: the scan._ Built 2026-12-05 in `src/storage/storage_listing.rs`:
+     a library with injected inputs. It names every root this step names, lists
+     each directory once, hands every key to the engine
+     (`src/storage/object_attribution.rs`) and totals the bytes per tenant. It
+     has no schedule, no endpoint and no persisted result. The four duties the
+     engine's docs give this caller are met: only configured directories are
+     listed (the production lister refuses any other), two configured roles on
+     one directory are a blocker, the listing container is passed to the engine
+     with its account, and the catalog rows are the caller's parameter.
+     +
+     _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
+     (`src/storage/storage_listing.rs:278`) names every root with the engine's
+     role for it, reading the environment through an injected lookup:
+     `ENVIRONMENT_KEYS` (`:117`) lists the eleven variables it consults, and the
+     slice adds none. A value a root's own reader refuses is kept and reported,
+     never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
+     options)` (`:1283`) returns a `StorageScanResult` (`:1137`): each tenant's
+     objects and bytes; the operator's line, split into what the server owns and
+     what no tenant owns, each by reason; the unresolved keys by reason, with a
+     sample of each; `billable` with its `blockers` (`:977`), empty exactly when
+     the scan is billable; and what a bill needs to be trusted, namely every
+     listed root's objects, bytes and requests, the roots skipped and why, the
+     catalog's state, and the start and finish times. The types are plain data
+     and serialize with `serde`. `Lister` (`:636`) is the scan's only I/O:
+     `list` returns a `ListedPage` with an optional continuation, which the scan
+     follows to the last page (`:1237`). `ObjectStoreLister::open(&roots)`
+     (`:688`) is the production lister, one `ProximaObjectStore` per configured
+     directory.
+     *** _Where each root is read, and what was confirmed written under it._
+     The module's documentation holds the same list as a table.
+     +
+     Each entry of `storage.storage_locations`: read at `src/core/config.rs:926`,
+     and taken as the WAL data directories, the event log's base and the graph
+     base at `src/network/shared_services.rs:1335`, `:1788` and `:2383`. Role
+     `CollectionStore`. Written under it by the collection create through
+     `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`)
+     and by the typed and legacy path builders; below the first entry, the metering
+     snapshot (`src/database.rs:415`, `src/metrics/metering_writer.rs:179`).
+     +
+     `storage.metadata_url`: read at `src/core/config.rs:929`. Role `Other`.
+     Written under it by the graph registry (`src/services/graph_collection.rs:161`),
+     the shared document WAL (`src/storage/document/service.rs:2503`), the
+     observability WAL (`src/observability/storage/mod.rs:44`) and the tenant catalog
+     shard (`src/storage/trait_components/path_resolver.rs:1523`).
+     +
+     `storage.wal_config.write_buffer_directory`: read at `src/core/config.rs:1293`.
+     Role `Other`.
+     +
+     The WAL root, `PROXIMADB_WAL_LOCAL_DIR`, else `wal_local_dir`, else
+     `file://{data_dir}/wal` in `local_volume` and none in
+     `object_store_serverless`: read at
+     `src/storage/persistence/write_ahead_log/mod.rs:133` and `:152`, the default
+     at `src/storage/persistence/write_ahead_log/config.rs:142`. Role
+     `CollectionWal`. Written under it by
+     `WriteAheadLogDiskManager::collection_wal_url` and `manifest_url`
+     (`src/storage/persistence/write_ahead_log/disk_manager.rs:175`, `:220`).
+     +
+     The global manifest's base, `wal_config.global_manifest_url`, else the first
+     data directory with `/wal`: read at `src/core/config.rs:1297` and
+     `src/storage/persistence/write_ahead_log/manifest/singleton.rs:40-53`. Role
+     `Other`. Written under it by the manifest's log, segments and checkpoint
+     (`src/storage/persistence/write_ahead_log/manifest/service.rs:45`, `:51`,
+     `:57`).
+     +
+     The warehouse root, `PROXIMADB_WAREHOUSE_ROOT_URL`, else
+     `file://{data_dir}/warehouse`: resolved at
+     `src/network/shared_services.rs:166-220`. Role `Other`. Written under it by
+     the record store (`src/services/record_store.rs:678`) and MATERIALIZE
+     (`src/services/dml/mod.rs:350`).
+     +
+     The queue root and the object archive, `PROXIMADB_QUEUE_ROOT` and
+     `PROXIMADB_QUEUE_OBJECT_ARCHIVE`, else `[queue]`: read at
+     `src/core/config.rs:412` and `:418`. Role `Queue`. Written under them by
+     `proximadb_queue::layout::segment_key`
+     (`crates/horizontal/proximadb-queue/src/layout.rs:59`).
+     +
+     The trace sink's object store, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
+     else `[observability.io_trace_sink].object_store_uri`: read at
+     `src/core/config.rs:306`. Role `Other`. Written under it by the sink
+     (`src/observability/io_trace_sink.rs:298`) and its warehouse
+     (`src/observability/io_trace_warehouse.rs:124`).
+     +
+     The relational spill, `PROXIMADB_RELATIONAL_SPILL_URL`: read at
+     `src/services/spill_placement.rs:61`, `:495` and `:530`. Role
+     `RelationalSpill`. Written under it by `spill_partition_key`
+     (`src/services/record_store.rs:461`).
+     +
+     Index persistence, `PROXIMADB_INDEX_PERSIST_URL`, else
+     `{data_dir}/axis_indexes`: read at `src/network/shared_services.rs:1696`, the
+     default at `:1698`. Role `IndexPersistence`. Written under it by
+     `index_persist_key` (`src/index/axis/management/manager.rs:700`).
+     +
+     MLflow artifacts, `PROXIMADB_MLFLOW_ARTIFACTS_URL`: read at
+     `src/network/rest/mlflow/mod.rs:49`. Role `Other`. Written under it by
+     `artifact_tenant_prefix` (`src/services/mlflow_artifact_s3.rs:50`).
+     +
+     The writer-epoch control log, `[oltp.durable_volume].control_url`, else
+     `PROXIMADB_OLTP_CONTROL_URL`: read at `src/core/config.rs:103` and `:134`.
+     It is not a field of `CoreStorageConfig`, as the text above placed it, but
+     of `[oltp.durable_volume]`, and it exists only with a durable volume. Role
+     `Other`. Written under it by `control_log_prefix`
+     (`src/cluster/writer_epoch.rs:56`).
+     +
+     `global_manifest_url` and `wal_local_dir` are likewise fields of
+     `WriteBufferUserConfig` (`src/core/config.rs:1297`, `:1307`), reached as
+     `storage.wal_config`.
+     *** _Decisions taken while building it._
+     The note above, that `wal/global_manifest.log` is read at the storage base
+     unless part 2 registers `{location}/wal` as a base of its own, is closed:
+     the manifest's fallback base is registered.
+     +
+     Four roots take their environment through resolvers that read it inside
+     `src/core/config.rs` or through a process-wide cache
+     (`QueueRuntimeConfig::resolve`, `IoTraceSinkConfig::try_resolve`,
+     `OltpConfig::resolve_durable_volume`, `local_wal_dir_env`), so they cannot
+     be given an injected lookup. `from_config` folds the same env-over-TOML
+     precedence for those four and cites the line of each. They are mirrors: a
+     change to one of those precedences must be made there too. An
+     injected-lookup form of those resolvers, as `resolve_warehouse_root` has,
+     would remove the mirrors.
+     +
+     A local directory is the operator's disk. A `file://` root is skipped unless
+     `ScanOptions::include_file_roots` is set; a local path with no `scheme://`
+     is never listed. Nothing configured is dropped: every root appears exactly
+     once in a result, listed or skipped with its reason.
+     +
+     The scan lists directories, not configuration entries. Entries that name one
+     directory are listed once and reported under all their sources. An object
+     under a root nested inside another is counted once, and the result carries
+     the identity a reader can check: what the roots returned is the total plus
+     the repeats.
+     +
+     The request count is the number of listing requests made through the
+     `Lister`. `ProximaObjectStore::list` drains the stream that the
+     `object_store` crate paginates internally
+     (`crates/storage/proximadb-object-store/src/lib.rs:467-478`), so the
+     production lister returns a whole root as one page and the scan does not
+     page twice. With that lister the count is a lower bound on the provider's
+     own requests: one a root, at least.
+     +
+     A scan is unbillable for a root that failed to list, a failed catalog read,
+     two roles on one directory, an unresolved key, or a scan that listed no
+     root at all. The other roots are still totalled when one fails, and so are
+     the objects a root returned before a later page failed. The last blocker is
+     this slice's addition to the four the text above implies: an empty scan
+     must not read as a bill of zero.
+     +
+     No `TenantContext` enters the scan. The listing is an operator's read of
+     every tenant's key names and sizes: it isolates no tenant and is billed to
+     none, and the repository has no operator `TenantContext` to carry (the
+     operator is a role on `UnifiedUserContext`). The isolation that applies is
+     structural: the lister refuses every directory the configuration does not
+     name. Slice c must put the scan behind the operator role and meter its
+     requests to the operator.
+     *** _Left out, or not confirmed._
+     `sst_config.data_directory` is not registered. Both cloud presets set it to
+     the storage location's URL (`config/cloud-object-store-volume.toml:74`,
+     `config/cloud-object-store.toml:58`), and no writer in `src/` reads it: the
+     loader resolves it (`src/core/config_loader.rs:452`) and the ownership plan
+     lists it (`apps/proximadb-server/src/storage_ownership.rs:106`). A writer
+     found under it would be a root to add.
+     +
+     `server.data_dir` is a local path and is not registered. Its two children
+     that can sit on an object store are reached through their own defaults
+     instead: the warehouse and index persistence.
+     +
+     Three registered roots have no writer under every configuration. The trace
+     sink's object store is collected whenever its URI is configured, enabled or
+     not: the sink writes nothing while disabled (`src/core/config.rs:251`), and
+     segments written while it was enabled remain. The MLflow root is written
+     only in a build with the `aws` feature
+     (`src/services/mlflow_artifact_s3.rs:458`). The serverless preset's
+     write-buffer directory, `…/wal` (`config/cloud-object-store.toml:48`), is
+     registered because it is configured; no writer under it was found, and the
+     boot record names it the effective WAL root
+     (`apps/proximadb-server/src/durable_locations.rs:180-187`) while the WAL
+     writer places a collection's WAL under its catalog base.
+     _Locations no configured root covers._ A collection may be given a location of its
+     creator's choosing when it is created: `create_collection_inner` takes
+     `storage_config.storage_path` when it is set
+     (`src/services/collection/manager.rs:1828-1835`), and the performance admission accepts any
+     path that carries a scheme (`src/services/collection/storage_class.rs:469-540`). Nothing
+     confines that choice to the configured roots. The catalog records where each collection
+     is, so the scan checks every row against the directories it lists: a location none of
+     them covers is reported in `StorageScanResult::uncovered_locations` and is a blocker, because
+     its bytes are in no total and a reader could not tell that from a tenant that has none
+     (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`).
+     +
+     _Found while building this slice, not changed._
+     (1) A graph's storage root is taken from the request
+     (`collection.storage_config.base_url`, `src/graph/service_engine_factory.rs:104-106`,
+     unvalidated), and the scan is told of no graph's location: a graph written outside
+     every configured root is in no total and is not reported. Closing it takes the graph
+     registry as an input to the scan, or a refusal at admission.
+     (2) _Decision for the owner:_ whether a tenant may keep a collection in a bucket of its
+     own. If it may, the operator does not pay for that storage and must not bill it; until
+     each such location is added to the configured roots or declared the tenant's own, the
+     blocker stands.
+     (3) A collection's vector WAL before its flush lies at
+     `{write-buffer directory}/wal/{collection id}/wal/*.bcwal` when no storage location is
+     configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
+     comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
+     rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
+     *** _Tests._ Seventeen unit tests in the module
+     (`src/storage/storage_listing.rs:1522`), run by the root unit lane with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
+     `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
+     inventory from the same builders on an object-store bucket (the engine's
+     fixture is private to its own test module) and checks each tenant's bytes
+     against a table labelled without the engine. Each test's doc comment names
+     the assertion that fails without the behaviour it pins.
++
+     _Mutation probes_ (run on 2026-12-06 against the final module; each applied alone, run with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, seventeen tests each
+     time, then reverted; the tests that went red):
++
+     * deduplication off: `totals_are_exact_on_a_realistic_inventory`,
+       `an_object_under_a_nested_root_is_counted_once`,
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved` and
+       `a_repeated_continuation_fails_the_root`;
+     * a failed root no longer blocks billing:
+       `a_root_that_fails_to_list_does_not_abort_the_others`,
+       `a_root_that_fails_midway_keeps_what_it_listed` and
+       `a_repeated_continuation_fails_the_root`;
+     * an unresolved key no longer blocks billing: `an_unresolved_key_makes_the_scan_unbillable`
+       and `the_result_is_plain_data`;
+     * only the first page listed: `a_listing_longer_than_one_page_is_listed_completely`,
+       `a_repeated_continuation_fails_the_root`, `a_root_that_fails_midway_keeps_what_it_listed`
+       and `the_request_count_equals_the_requests_the_lister_made`;
+     * a failed catalog read no longer blocks billing:
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
+       `the_result_is_plain_data`;
+     * requests not counted: nine tests, among them
+       `the_request_count_equals_the_requests_the_lister_made` and
+       `the_object_store_lister_lists_a_real_root_through_the_store`;
+     * a `file://` root always scanned: `a_file_root_is_skipped_by_default_and_scanned_when_asked`;
+     * a role conflict not reported: `two_roles_on_one_directory_are_reported`;
+     * a location no listed root covers no longer blocking billing:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`.
+     *** _Not built in this slice._ The independent inventory and the 5% coverage
+     check; the comparison of each tenant's total with the live counter (slice
+     b); the daily schedule; the operator endpoint and the metrics (slice c). No
+     result is persisted: slice c decides where it goes. Until an inventory is
+     configured, no storage bill is produced from the listing, as above.
 . **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
   Answer of 2026-11-28, qualified 2026-11-29. The EC2, EKS and ECS-on-EC2 presets set
   `durability_mode = "local_volume"`,
