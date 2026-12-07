@@ -901,13 +901,8 @@ fn select_without_from_keyword(sql: &str) -> bool {
 }
 
 fn query_names_no_relation(query: &SqlQuery) -> bool {
-    // Clauses a FROM-less SELECT never has: a CTE names relations for its
-    // body, and row locks, dialect settings, a format clause and pipe
-    // operators belong to other dialects' table reads. Of these the generic
-    // parser accepts pipe operators alone (`SELECT 1 |> WHERE 1 = 1`); the
-    // other four are a second line behind its syntax error, and removed
-    // alone each turns no test red.
-    // A CTE names relations for its body, and a pipe operator is another
+    // Clauses a FROM-less SELECT never has. A CTE names relations for its
+    // body, and a pipe operator is another
     // dialect's table read (`SELECT 1 |> WHERE 1 = 1`, the one of those the
     // generic parser accepts). Row locks, `FOR UPDATE`, dialect settings and
     // a format clause are not looked for: the generic parser accepts none of

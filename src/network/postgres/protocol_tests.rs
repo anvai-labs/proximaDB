@@ -392,7 +392,7 @@ fn substitute_placeholders_handles_two_digit_indices() {
     // The old ordered str::replace turned "$10" into "<val1>0"; verify each
     // placeholder is matched by its full digit run.
     let rendered: Vec<Option<String>> = (1..=12).map(|n| Some(format!("v{n}"))).collect();
-    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered);
+    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]);
     assert_eq!(out, "a='v1' b='v10' c='v11' d='v2' e='v12'");
 }
 
@@ -400,11 +400,11 @@ fn substitute_placeholders_handles_two_digit_indices() {
 fn substitute_placeholders_null_and_escaping_and_literals() {
     let rendered = vec![None, Some("O'Brien".to_string())];
     // $1 -> NULL (unquoted); $2 -> quoted with '' escaping.
-    let out = substitute_placeholders("x=$1, y=$2", &rendered);
+    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]);
     assert_eq!(out, "x=NULL, y='O''Brien'");
 
     // A `$1` inside a single-quoted string literal must NOT be substituted.
-    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered);
+    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]);
     assert_eq!(out2, "SELECT '$1', 'O''Brien'");
 
     // A substituted value that itself contains `$2` is not re-substituted.
@@ -412,7 +412,7 @@ fn substitute_placeholders_null_and_escaping_and_literals() {
         Some("has $2 inside".to_string()),
         Some("second".to_string()),
     ];
-    let out3 = substitute_placeholders("$1 | $2", &rendered2);
+    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]);
     assert_eq!(out3, "'has $2 inside' | 'second'");
 }
 
@@ -2242,6 +2242,36 @@ fn a_parse_message_is_counted_by_its_top_level_semicolons() {
     );
 }
 
+/// The dispatcher's text rules read a statement outside its string literals,
+/// quoted identifiers and comments: every other token as written, a run of
+/// whitespace as one.
+#[test]
+fn a_value_is_not_a_statement() {
+    let screened = |sql: &str| PostgresProtocol::screened(sql).trim().to_string();
+    assert_eq!(
+        screened("INSERT INTO t (id, name) VALUES (1, 'FROM PG_CATALOG.x')"),
+        "INSERT INTO t (id, name) VALUES (1, )"
+    );
+    assert_eq!(
+        screened(
+            "SELECT 'a' AS \"FROM PG_CATALOG\", \"version()\" FROM t -- version()\nWHERE n = 'pg_catalog.pg_index'"
+        ),
+        "SELECT AS , FROM t WHERE n ="
+    );
+    assert_eq!(
+        screened("SELECT $$a;b$$::TEXT, E'it\\'s'"),
+        "SELECT ::TEXT,"
+    );
+    // Words, numbers and operators are kept as written.
+    assert_eq!(screened("SELECT\n  version()"), "SELECT version()");
+    assert_eq!(
+        screened("select $1::INTEGER + 2.5 FROM t.x WHERE a<>b"),
+        "select $1::INTEGER + 2.5 FROM t.x WHERE a<>b"
+    );
+    // Text that does not tokenize is returned as it is.
+    assert_eq!(screened("select  'unterminated"), "select  'unterminated");
+}
+
 #[test]
 fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     // What the translator makes of a `SHOW`: one text column, named by its
@@ -2264,20 +2294,25 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
         ),
         (
             "SELECT 'UTF8' AS CLIENT_ENCODING",
-            SingleValueQuery::Encoding,
-            "encoding",
+            SingleValueQuery::ClientEncoding,
+            "client_encoding",
+        ),
+        (
+            "SELECT 'UTF8' AS SERVER_ENCODING",
+            SingleValueQuery::ServerEncoding,
+            "server_encoding",
         ),
     ] {
         assert_eq!(single.column(), column, "{sql}");
         assert_eq!(SingleValueQuery::classify(sql, true), Some(single), "{sql}");
         assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
     }
-    // Read in any statement: drivers send these as they are.
+    // The statements drivers send, whole: nothing more is answered by them.
     for (sql, single) in [
         ("SELECT VERSION()", SingleValueQuery::Version),
         ("SELECT CURRENT_SCHEMA()", SingleValueQuery::CurrentSchema),
         (
-            "SELECT CURRENT_DATABASE()",
+            "SELECT CURRENT_DATABASE() ;",
             SingleValueQuery::CurrentDatabase,
         ),
         ("SELECT SESSION_USER", SingleValueQuery::CurrentUser),
@@ -2288,6 +2323,19 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
             "{sql}"
         );
         assert_eq!(SingleValueQuery::classify(sql, true), Some(single), "{sql}");
+    }
+    // The name in any other statement is a name. (The caller screens string
+    // literals out first: `a_value_is_not_a_statement`.)
+    for sql in [
+        "SELECT VERSION() FROM t",
+        "SELECT 1, VERSION()",
+        "INSERT INTO t VALUES (1, VERSION())",
+        "UPDATE t SET name = VERSION()",
+        "EXPLAIN SELECT VERSION()",
+        "SELECT CURRENT_SCHEMA() || $1",
+    ] {
+        assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
+        assert_eq!(SingleValueQuery::classify(sql, true), None, "{sql}");
     }
     assert_eq!(SingleValueQuery::classify("SELECT 1", true), None);
     assert_eq!(SingleValueQuery::classify("SELECT 1", false), None);

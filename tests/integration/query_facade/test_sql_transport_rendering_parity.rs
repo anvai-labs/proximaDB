@@ -388,14 +388,15 @@ async fn mcp_search(
         .map_err(|error| format!("{} (code {})", error.message, error.code))
 }
 
-/// Render one JSON row object into ordered cells for the named columns.
+/// Render one JSON row object into ordered cells for the named columns. SQL
+/// NULL is its own cell (`<NULL>`), apart from the empty string.
 fn cells_of(row: &serde_json::Value, columns: &[&str]) -> Vec<String> {
     columns
         .iter()
         .map(|column| {
             let cell = &row[*column];
             match cell {
-                serde_json::Value::Null => String::new(),
+                serde_json::Value::Null => "<NULL>".to_string(),
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             }
@@ -525,9 +526,14 @@ async fn plain_sql_runs_through_the_scheduler_on_every_in_process_surface() {
 async fn from_less_select_is_evaluated_on_every_in_process_sql_leg() {
     let (state, services, _temp) = build_port_stack().await;
 
-    let select = "SELECT 1 + 1 AS two, 'x' AS letter, NULL AS nothing";
-    let columns = ["two", "letter", "nothing"];
-    let expected = vec![vec!["2".to_string(), "x".to_string(), String::new()]];
+    let select = "SELECT 1 + 1 AS two, 'x' AS letter, NULL AS nothing, '' AS empty";
+    let columns = ["two", "letter", "nothing", "empty"];
+    let expected = vec![vec![
+        "2".to_string(),
+        "x".to_string(),
+        "<NULL>".to_string(),
+        String::new(),
+    ]];
 
     // Reference: the api_handlers spine (REST v2 /sql).
     let rest = rest_sql(&state, select).await;

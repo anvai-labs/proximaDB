@@ -48,6 +48,19 @@ pub fn infer_param_types(query: &str) -> Vec<PgType> {
         .collect()
 }
 
+/// The highest `$N` a statement names, read with [`infer_param_types`]'s own
+/// scan of the text and allocating nothing. A Parse of `SELECT $50000000` made
+/// the server grow one entry per index below it.
+pub fn highest_parameter_index(query: &str) -> Option<usize> {
+    let re = match regex::Regex::new(r"\$(\d+)") {
+        Ok(re) => re,
+        Err(_) => return None,
+    };
+    re.captures_iter(query)
+        .filter_map(|caps| caps.get(1).and_then(|g| g.as_str().parse::<usize>().ok()))
+        .max()
+}
+
 /// Result columns a prepared statement will return, for Describe(statement)
 /// (TD-102). Projection is parsed by the same typed pgvector lowerer that executes
 /// the query, keeping extended-protocol Describe consistent with emitted DataRows.

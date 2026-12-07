@@ -829,6 +829,9 @@ fn dispatchable_statement(sql: &str) -> &str {
 
 const PGWIRE_SERVER_VERSION: &str = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
 
+/// The parameters a Bind message can carry: its count is sixteen bits.
+const MAX_PARAMETERS: usize = u16::MAX as usize;
+
 /// A query the dispatcher answers with one text value before any executor
 /// runs (`SHOW` translated to `SELECT … AS server_version`, `version()`,
 /// `current_schema()`, …). One classifier serves Execute and Describe, so
@@ -837,7 +840,8 @@ const PGWIRE_SERVER_VERSION: &str = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire com
 enum SingleValueQuery {
     ServerVersion,
     Version,
-    Encoding,
+    ServerEncoding,
+    ClientEncoding,
     TimeZone,
     SearchPath,
     CurrentSchema,
@@ -857,25 +861,28 @@ impl SingleValueQuery {
     /// `SELECT` with the alias, and `SELECT 1 AS timezone` answered `UTC`
     /// where the other SQL surfaces answer `1`.
     fn classify(upper: &str, from_show: bool) -> Option<Self> {
-        let select = upper.starts_with("SELECT");
+        // The statements drivers send as they are, whole. `upper` carries no
+        // string literal and no comment: a value is not a statement. Read on
+        // the function's name anywhere in the text, the rules took
+        // `INSERT INTO t VALUES (2, 'version()')` for the version query: it
+        // answered the version string and inserted nothing.
+        match upper.trim().trim_end_matches(';').trim() {
+            "SELECT VERSION()" => return Some(Self::Version),
+            "SELECT CURRENT_SCHEMA()" => return Some(Self::CurrentSchema),
+            "SELECT CURRENT_DATABASE()" => return Some(Self::CurrentDatabase),
+            "SELECT CURRENT_USER" | "SELECT SESSION_USER" => return Some(Self::CurrentUser),
+            _ => {}
+        }
         if from_show && upper.contains("AS SERVER_VERSION") {
             Some(Self::ServerVersion)
-        } else if from_show
-            && (upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING"))
-        {
-            Some(Self::Encoding)
+        } else if from_show && upper.contains("AS SERVER_ENCODING") {
+            Some(Self::ServerEncoding)
+        } else if from_show && upper.contains("AS CLIENT_ENCODING") {
+            Some(Self::ClientEncoding)
         } else if from_show && upper.contains("AS TIMEZONE") {
             Some(Self::TimeZone)
         } else if from_show && upper.contains("AS SEARCH_PATH") {
             Some(Self::SearchPath)
-        } else if upper.contains("VERSION()") {
-            Some(Self::Version)
-        } else if select && upper.contains("CURRENT_SCHEMA()") {
-            Some(Self::CurrentSchema)
-        } else if select && upper.contains("CURRENT_DATABASE()") {
-            Some(Self::CurrentDatabase)
-        } else if select && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER")) {
-            Some(Self::CurrentUser)
         } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS") && upper.contains("MAX_INDEX_KEYS")
         {
             Some(Self::MaxIndexKeys)
@@ -893,7 +900,8 @@ impl SingleValueQuery {
         match self {
             Self::ServerVersion => "server_version",
             Self::Version => "version",
-            Self::Encoding => "encoding",
+            Self::ServerEncoding => "server_encoding",
+            Self::ClientEncoding => "client_encoding",
             Self::TimeZone => "timezone",
             Self::SearchPath => "search_path",
             Self::CurrentSchema => "current_schema",
@@ -1098,6 +1106,8 @@ struct Portal {
     result_fields: Vec<FieldDescription>,
     /// The statement's describe error, echoed by Describe(portal).
     describe_error: Option<String>,
+    /// Why Execute must refuse this portal, set at Bind.
+    execute_refusal: Option<String>,
     /// Bound query with parameters substituted
     bound_query: String,
     /// Original translated query
@@ -3263,7 +3273,8 @@ impl PostgresProtocol {
     /// follows the last. The tokenizer knows a semicolon inside a literal (a
     /// dollar-quoted one included) or a comment for what it is;
     /// [`Self::split_sql_statements`] reads quotes of one and two only, and
-    /// took `SELECT $$a;b$$` for two statements. `None` where the text does
+    /// takes `SELECT $$a;b$$` for two statements (it still does, for the
+    /// simple protocol; TD-PGEXT-1). `None` where the text does
     /// not tokenize: the statement's own path reports that.
     fn statement_count(query: &str) -> Option<usize> {
         use sqlparser::tokenizer::{Token, Tokenizer};
@@ -3520,7 +3531,10 @@ impl PostgresProtocol {
             return self.send_empty_query_response().await;
         }
         let query = dispatchable_statement(query);
-        let upper = query.to_uppercase();
+        // Every rule below that reads words reads them here, outside string
+        // literals and comments.
+        let screened = Self::screened(query);
+        let upper = screened.trim().to_uppercase();
 
         // ADR-018 P2.D: the extended protocol honors the same control
         // classification. No ReadyForQuery here — Sync sends it from the
@@ -3579,7 +3593,9 @@ impl PostgresProtocol {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
                 }
-                SingleValueQuery::Encoding => "UTF8".to_string(),
+                SingleValueQuery::ServerEncoding | SingleValueQuery::ClientEncoding => {
+                    "UTF8".to_string()
+                }
                 SingleValueQuery::TimeZone => "UTC".to_string(),
                 // TD-064 S1: reflect the connection's effective schema
                 // (namespace), honoring `SET search_path`.
@@ -3609,12 +3625,29 @@ impl PostgresProtocol {
             return self.execute_truncate(&tables).await;
         }
 
-        if crate::services::CatalogIntrospectionService::is_catalog_query(query) {
+        // A SELECT that names no relation is the engine's (the SELECT branch
+        // below), whatever its values say: `SELECT 'pg_catalog.pg_index'` is
+        // a value, not a catalog query.
+        let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(query);
+        // A catalog query is a SELECT of a catalog relation. The words are
+        // read outside literals, only in a statement that is not a constant
+        // select, and never in a statement of another kind: an INSERT or an
+        // UPDATE that carried them in a value used to be acknowledged here,
+        // and not run.
+        let reads = upper.starts_with("SELECT") || upper.starts_with("WITH");
+        if !constant_select
+            && reads
+            && crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
+        {
             return self.execute_catalog_introspection_query(query).await;
         }
 
         // Handle pg_catalog compatibility queries not yet backed by xCatalog.
-        if upper.contains("FROM PG_CATALOG") || upper.contains("FROM INFORMATION_SCHEMA") {
+        if !constant_select
+            && reads
+            && (upper.contains("FROM PG_CATALOG") || upper.contains("FROM INFORMATION_SCHEMA"))
+        {
             return self.send_empty_result().await;
         }
 
@@ -4662,6 +4695,62 @@ impl PostgresProtocol {
                     .iter()
                     .any(|marker| upper.contains(marker)))
             || crate::services::CatalogIntrospectionService::is_catalog_query(upper)
+    }
+
+    /// The statement as a text rule should read it: every string literal,
+    /// quoted identifier and comment replaced by a space, every other token as
+    /// written, a run of whitespace as one space. The dispatcher's rules read
+    /// words — `INSERT`, `FROM PG_CATALOG`, `version()` — and a value is none
+    /// of them: a statement carrying `FROM PG_CATALOG` or a catalog table's
+    /// name in a value was acknowledged here and not run, on every statement
+    /// kind. A statement that does not tokenize is returned as it is.
+    fn screened(query: &str) -> String {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+
+        let Ok(tokens) = Tokenizer::new(&sqlparser::dialect::GenericDialect {}, query).tokenize()
+        else {
+            return query.to_string();
+        };
+        let mut screened = String::with_capacity(query.len());
+        fn blank(screened: &mut String) {
+            if !screened.ends_with(' ') {
+                screened.push(' ');
+            }
+        }
+        for token in tokens {
+            match token {
+                Token::EOF => {}
+                // Whitespace, and a literal or a quoted name in its place: one
+                // space for the run.
+                Token::Whitespace(_) => blank(&mut screened),
+                Token::Word(word) if word.quote_style.is_some() => blank(&mut screened),
+                Token::Word(word) => screened.push_str(&word.value),
+                Token::Number(text, _) => screened.push_str(&text),
+                Token::Char(character) => screened.push(character),
+                // A literal of any quoting.
+                Token::SingleQuotedString(_)
+                | Token::DoubleQuotedString(_)
+                | Token::TripleSingleQuotedString(_)
+                | Token::TripleDoubleQuotedString(_)
+                | Token::DollarQuotedString(_)
+                | Token::SingleQuotedByteStringLiteral(_)
+                | Token::DoubleQuotedByteStringLiteral(_)
+                | Token::TripleSingleQuotedByteStringLiteral(_)
+                | Token::TripleDoubleQuotedByteStringLiteral(_)
+                | Token::SingleQuotedRawStringLiteral(_)
+                | Token::DoubleQuotedRawStringLiteral(_)
+                | Token::TripleSingleQuotedRawStringLiteral(_)
+                | Token::TripleDoubleQuotedRawStringLiteral(_)
+                | Token::NationalStringLiteral(_)
+                | Token::QuoteDelimitedStringLiteral(_)
+                | Token::NationalQuoteDelimitedStringLiteral(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::UnicodeStringLiteral(_)
+                | Token::HexStringLiteral(_) => blank(&mut screened),
+                other => screened.push_str(&other.to_string()),
+            }
+        }
+        screened
     }
 
     /// A `SELECT` without `FROM` that the engine does not take: it names a
@@ -7902,7 +7991,7 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
-    async fn describe_select_shape(&self, query: &str) -> DescribedShape {
+    async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
@@ -7933,7 +8022,9 @@ impl PostgresProtocol {
         } else {
             query
         };
-        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase(), from_show) {
+        let screened = Self::screened(query);
+        if let Some(single) = SingleValueQuery::classify(&screened.trim().to_uppercase(), from_show)
+        {
             return DescribedShape::Fields(vec![(
                 FieldDescription::new(single.column(), PgType::Text),
                 PgType::Text,
@@ -7955,9 +8046,20 @@ impl PostgresProtocol {
             Ok(_) => {}
         }
 
-        let upper = query.trim().to_uppercase();
+        let upper = screened.trim().to_uppercase();
         if !upper.starts_with("SELECT") && !upper.starts_with("WITH") {
             return DescribedShape::Unknown;
+        }
+        // A FROM-less SELECT that names no relation is evaluated by the engine
+        // (`relational_pipeline::is_constant_select`): its columns are the
+        // engine's plan of it — the plan Execute runs. It needs no DML service,
+        // and it comes first, as it does in `execute_query`: a value that
+        // mentions a catalog is no catalog query.
+        #[cfg(feature = "datafusion-integration")]
+        if super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(query)
+        {
+            return self.describe_constant_select(query, param_types).await;
         }
         // Special cases `execute_query` answers before its SELECT dispatch —
         // the SAME shared predicate the portal legacy branch excludes by
@@ -7965,15 +8067,6 @@ impl PostgresProtocol {
         // Execute's routing must not drift apart.
         if Self::is_pre_dispatch_special(&upper, from_show) {
             return DescribedShape::Unknown;
-        }
-        // A FROM-less SELECT that names no relation is evaluated by the engine
-        // (`relational_pipeline::is_constant_select`): its columns are the
-        // engine's plan of it — the plan Execute runs. It needs no DML service.
-        #[cfg(feature = "datafusion-integration")]
-        if super::relational_pipeline::constant_selects_are_evaluated()
-            && super::relational_pipeline::is_constant_select(query)
-        {
-            return self.describe_constant_select(query).await;
         }
         // A FROM-less SELECT the engine does not take is an error at Execute.
         // It has no columns to describe, and the single-table reader further
@@ -8128,18 +8221,28 @@ impl PostgresProtocol {
     /// Describe a FROM-less SELECT: plan it with the engine that executes it.
     ///
     /// Describe(statement) runs before Bind, so a `$N` parameter is unknown
-    /// here and is planned as NULL, which keeps the column list and the types
-    /// the engine infers around it (`$1::INTEGER + 1` is a number). Bind then
-    /// resolves the bound statement's own columns for the portal
+    /// here and is planned as NULL of its type (`param_types`: the types the
+    /// client declared, or the inferred ones), which keeps the column list and
+    /// the types the engine infers around it (`$1::INTEGER + 1` is a number).
+    /// Bind renders each value as a literal of the same type, so the bound
+    /// statement has the same column types; its column names are the portal's
     /// (`bound_constant_select_shape`). A statement that does not plan is
     /// described as unknown; Execute sends the engine's error.
     #[cfg(feature = "datafusion-integration")]
-    async fn describe_constant_select(&self, query: &str) -> DescribedShape {
-        let parameters = crate::network::postgres::pgvector_params::infer_param_types(query).len();
-        let planned = if parameters == 0 {
+    async fn describe_constant_select(
+        &self,
+        query: &str,
+        param_types: &[PgType],
+    ) -> DescribedShape {
+        let planned = if param_types.is_empty() {
             query.to_string()
         } else {
-            match self.bind_parameters(query, &vec![None; parameters], &[], &[]) {
+            match self.bind_parameters_typed(
+                query,
+                &vec![None; param_types.len()],
+                &[],
+                param_types,
+            ) {
                 Ok(planned) => planned,
                 Err(_) => return DescribedShape::Unknown,
             }
@@ -8169,10 +8272,12 @@ impl PostgresProtocol {
     }
 
     /// The columns of a FROM-less SELECT after Bind, for a statement that has
-    /// parameters: its shape was planned at Parse with every parameter NULL,
-    /// and the values now bound type the columns. `None` leaves the Parse-time
-    /// shape in place (no parameters, a shape that was unknown at Parse, or a
-    /// bound statement that does not plan — Execute reports that error).
+    /// parameters: the column names are the bound statement's. `Err` where the
+    /// bound statement's columns are not of the types the statement was
+    /// described with at Parse — the client decodes by those — and Execute is
+    /// then refused. `None` leaves the Parse-time shape in place (no parameters,
+    /// a shape that was unknown at Parse, or a bound statement that does not
+    /// plan — Execute reports that error).
     ///
     /// Both texts are taken as the dispatcher runs them: leading comments and
     /// an enclosing pair of parentheses removed. Describe planned that form
@@ -8184,7 +8289,7 @@ impl PostgresProtocol {
         bound_query: &str,
         param_values: &[Option<Vec<u8>>],
         described_at_parse: &[FieldDescription],
-    ) -> Option<(Vec<FieldDescription>, Vec<PgType>)> {
+    ) -> Option<std::result::Result<(Vec<FieldDescription>, Vec<PgType>), String>> {
         let statement = dispatchable_statement(statement_query);
         if param_values.is_empty()
             || described_at_parse.is_empty()
@@ -8194,12 +8299,21 @@ impl PostgresProtocol {
             return None;
         }
         match self
-            .describe_select_shape(dispatchable_statement(bound_query))
+            .describe_select_shape(dispatchable_statement(bound_query), &[])
             .await
         {
             DescribedShape::Fields(fields) => {
                 let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-                Some((fields, types))
+                let same_types = types.len() == described_at_parse.len()
+                    && types
+                        .iter()
+                        .zip(described_at_parse)
+                        .all(|(ty, field)| ty.oid() == field.type_oid);
+                Some(if same_types {
+                    Ok((fields, types))
+                } else {
+                    Err("cached plan must not change result type".to_string())
+                })
             }
             _ => None,
         }
@@ -8214,6 +8328,21 @@ impl PostgresProtocol {
 
         // Read query string
         let query = self.read_cstring(&mut cursor)?;
+
+        // A Bind message carries its parameter count in sixteen bits: a
+        // statement naming more can never be bound, and each one was given a
+        // type here, one allocation per index.
+        if crate::network::postgres::pgvector_params::highest_parameter_index(&query)
+            .is_some_and(|highest| highest > MAX_PARAMETERS)
+        {
+            self.send_error(
+                "ERROR",
+                "54000",
+                &format!("number of parameters must be between 0 and {MAX_PARAMETERS}"),
+            )
+            .await?;
+            return Ok(());
+        }
 
         // PostgreSQL: "cannot insert multiple commands into a prepared
         // statement". A simple Query message runs each of its statements; a
@@ -8252,7 +8381,7 @@ impl PostgresProtocol {
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
         let (parsed_fields, parsed_field_types, describe_error) =
-            match self.describe_select_shape(&query).await {
+            match self.describe_select_shape(&query, &param_types).await {
                 DescribedShape::Fields(fields) => {
                     let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
                     (fields, types, None)
@@ -8367,11 +8496,10 @@ impl PostgresProtocol {
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
             Some(data) => data,
+            // PostgreSQL: 26000, for the unnamed statement too. A BindComplete
+            // for a statement that was never parsed answered nothing and left
+            // no portal.
             None => {
-                // If unnamed statement (""), use the query directly
-                if statement_name.is_empty() {
-                    return self.send_bind_complete().await;
-                }
                 return self
                     .send_error(
                         "ERROR",
@@ -8398,13 +8526,26 @@ impl PostgresProtocol {
                 .await;
         }
 
-        // Bind parameters to the query (format- and type-aware).
-        let bound_query = match self.bind_parameters(
-            &stmt_query,
-            &param_values,
-            &param_formats,
-            &stmt_param_types,
-        ) {
+        // Bind parameters to the query (format- and type-aware). A FROM-less
+        // SELECT binds them as literals of their types.
+        let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(dispatchable_statement(&stmt_query));
+        let bound = if constant_select {
+            self.bind_parameters_typed(
+                &stmt_query,
+                &param_values,
+                &param_formats,
+                &stmt_param_types,
+            )
+        } else {
+            self.bind_parameters(
+                &stmt_query,
+                &param_values,
+                &param_formats,
+                &stmt_param_types,
+            )
+        };
+        let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
                 // 22P03 = invalid_binary_representation.
@@ -8415,12 +8556,17 @@ impl PostgresProtocol {
         // A FROM-less SELECT with parameters was planned at Parse with every
         // parameter NULL. Describe(portal) and the binary cell encoding follow
         // the bound statement: its columns are what Execute emits.
-        let (stmt_fields, stmt_field_types) = match self
+        let (stmt_fields, stmt_field_types, execute_refusal) = match self
             .bound_constant_select_shape(&stmt_query, &bound_query, &param_values, &stmt_fields)
             .await
         {
-            Some((fields, types)) => (fields, types),
-            None => (stmt_fields, stmt_field_types),
+            Some(Ok((fields, types))) => (fields, types, None),
+            // The bound statement's columns are not of the types the statement
+            // was described with. The client decodes by those, so Execute is
+            // refused, as PostgreSQL refuses a plan that changed its result
+            // type, rather than sending cells it would read as other values.
+            Some(Err(refusal)) => (stmt_fields, stmt_field_types, Some(refusal)),
+            None => (stmt_fields, stmt_field_types, None),
         };
 
         // Create portal
@@ -8468,6 +8614,7 @@ impl PostgresProtocol {
             result_types: stmt_field_types,
             result_fields,
             describe_error: stmt_describe_error,
+            execute_refusal,
             statement_name: statement_name.clone(),
             bound_query,
             translated: stmt_translated,
@@ -8499,6 +8646,62 @@ impl PostgresProtocol {
         param_formats: &[i16],
         param_types: &[PgType],
     ) -> Result<String> {
+        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        Ok(substitute_placeholders(query, &rendered, &[]))
+    }
+
+    /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
+    /// literal of its type (`'41'::INTEGER`), and a NULL one `CAST(NULL AS
+    /// INTEGER)`. The statement is planned at Parse with its parameters NULL of
+    /// their types; bound the same way, the two plans have one type per column,
+    /// and a client that decodes by the types Describe(statement) reported
+    /// reads what Execute sent. Bound as bare text literals, the plans parted
+    /// wherever a type follows a value: `SELECT $1 UNION ALL SELECT $2::BIGINT`
+    /// with two int8 parameters was described `bigint` and sent as text.
+    /// A parameter whose type the engine has none for stays a text literal.
+    fn bind_parameters_typed(
+        &self,
+        query: &str,
+        param_values: &[Option<Vec<u8>>],
+        param_formats: &[i16],
+        param_types: &[PgType],
+    ) -> Result<String> {
+        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let casts: Vec<Option<&'static str>> = (0..rendered.len())
+            .map(|index| param_types.get(index).and_then(Self::sql_type_of))
+            .collect();
+        Ok(substitute_placeholders(query, &rendered, &casts))
+    }
+
+    /// The SQL type the engine has for a parameter of this PostgreSQL type.
+    /// `None` where it has none.
+    fn sql_type_of(ty: &PgType) -> Option<&'static str> {
+        match ty {
+            PgType::Bool => Some("BOOLEAN"),
+            PgType::Int2 => Some("SMALLINT"),
+            PgType::Int4 => Some("INTEGER"),
+            PgType::Int8 => Some("BIGINT"),
+            PgType::Float4 => Some("REAL"),
+            PgType::Float8 => Some("DOUBLE PRECISION"),
+            PgType::Text | PgType::Varchar | PgType::Unknown => Some("TEXT"),
+            PgType::Date => Some("DATE"),
+            PgType::Timestamp => Some("TIMESTAMP"),
+            PgType::Timestamptz => Some("TIMESTAMPTZ"),
+            PgType::Bytea
+            | PgType::Json
+            | PgType::Jsonb
+            | PgType::Uuid
+            | PgType::Array(_)
+            | PgType::Vector => None,
+        }
+    }
+
+    fn render_parameters(
+        &self,
+        param_values: &[Option<Vec<u8>>],
+        param_formats: &[i16],
+        param_types: &[PgType],
+    ) -> Result<Vec<Option<String>>> {
         let mut rendered: Vec<Option<String>> = Vec::with_capacity(param_values.len());
         for (i, value) in param_values.iter().enumerate() {
             match value {
@@ -8517,7 +8720,7 @@ impl PostgresProtocol {
                 }
             }
         }
-        Ok(substitute_placeholders(query, &rendered))
+        Ok(rendered)
     }
 
     /// Handle Execute message - executes a portal
@@ -8531,7 +8734,7 @@ impl PostgresProtocol {
         let max_rows = cursor.get_i32();
 
         // Get the portal
-        let portal_bound_query = match self.portals.get(&portal_name) {
+        let (portal_bound_query, execute_refusal) = match self.portals.get(&portal_name) {
             Some(p) => {
                 // TD-PGEXT-1: activate this portal's result formats for the
                 // DataRow writers (binary cells for binary-requesting drivers).
@@ -8541,13 +8744,11 @@ impl PostgresProtocol {
                 // Execute dispatches on trimmed text, as the simple protocol
                 // does (`split_sql_statements`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
-                p.bound_query.trim().to_string()
+                (p.bound_query.trim().to_string(), p.execute_refusal.clone())
             }
+            // PostgreSQL: 34000, for the unnamed portal too. An Execute for a
+            // portal that was never bound answered `SELECT 0`.
             None => {
-                // If unnamed portal (""), execute as simple query
-                if portal_name.is_empty() {
-                    return self.send_command_complete("SELECT 0").await;
-                }
                 return self
                     .send_error(
                         "ERROR",
@@ -8557,6 +8758,15 @@ impl PostgresProtocol {
                     .await;
             }
         };
+
+        if let Some(message) = execute_refusal {
+            self.active_result_formats.clear();
+            self.active_result_types.clear();
+            self.active_described_fields.clear();
+            self.send_error("ERROR", "0A000", &message).await?;
+            self.transaction_fail_if_active().await;
+            return Ok(());
+        }
 
         // Execute the bound query
         debug!(
@@ -8611,7 +8821,15 @@ impl PostgresProtocol {
         // so enforce the failed-transaction gate here too — a Failed txn must
         // never serve rows regardless of shape (25P02, same as the simple and
         // batch paths).
-        if self.transaction_state_is_failed().await {
+        // ROLLBACK and COMMIT are control statements: a client that sends
+        // them through a portal (Parse, Bind, Execute) must still be able to
+        // end the failed transaction, as one that sends them simply can.
+        if self.transaction_state_is_failed().await
+            && !matches!(
+                classify_transaction_statement(query),
+                Some(TransactionStatement::Control(_))
+            )
+        {
             return self
                 .send_error(
                     "ERROR",
@@ -8695,7 +8913,8 @@ impl PostgresProtocol {
         // gate it evaluated them instead, with another column than Describe
         // reported: `version()` where Describe said `version`.
         if query.trim_start().to_uppercase().starts_with("SELECT")
-            && SingleValueQuery::classify(&query.trim().to_uppercase(), false).is_none()
+            && SingleValueQuery::classify(&Self::screened(query).trim().to_uppercase(), false)
+                .is_none()
             && let Some(result) = {
                 let cancellation_flag = self.session.read().await.cancellation_flag.clone();
                 cancellation_flag.store(false, Ordering::Relaxed);
@@ -8749,7 +8968,7 @@ impl PostgresProtocol {
         // `execute_query_with_controls`, which streamed EVERY row plus
         // CommandComplete regardless of the Execute budget and re-ran the
         // query on the next Execute.
-        let upper = query.trim_start().to_uppercase();
+        let upper = Self::screened(query).trim().to_uppercase();
         if upper.starts_with("SELECT")
             // Classification PARITY with the pre-dispatch gates the
             // fall-through used to run (TD-PGPORTAL-1 review round 1,
@@ -9307,6 +9526,11 @@ impl PostgresProtocol {
 /// a single left-to-right pass. `rendered[N-1]` is the parameter's textual value
 /// (`None` = SQL NULL); present values are emitted as quoted, `''`-escaped string
 /// literals (implicit-cast in the SQL layer, matching the historical behavior).
+/// `casts[N-1]`, where it is a SQL type name, makes the value a literal of that
+/// type (`'41'::INTEGER`, `CAST(NULL AS INTEGER)`): a FROM-less SELECT binds its
+/// parameters that way, so that the statement planned at Parse, where every
+/// parameter is NULL of its type, and the statement bound here have one type per
+/// column.
 ///
 /// Correctness properties the old ordered `str::replace` lacked:
 /// - Each `$N` is matched by its **full digit run**, so `$10` is never clobbered
@@ -9316,7 +9540,11 @@ impl PostgresProtocol {
 /// - UTF-8 is preserved (verbatim spans are copied as `&str` slices).
 ///
 /// An out-of-range or unparsable `$N` is passed through verbatim.
-fn substitute_placeholders(query: &str, rendered: &[Option<String>]) -> String {
+fn substitute_placeholders(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&'static str>],
+) -> String {
     let bytes = query.as_bytes();
     let mut out = String::with_capacity(query.len() + 16);
     let mut last = 0usize; // start of the not-yet-copied verbatim span
@@ -9356,8 +9584,19 @@ fn substitute_placeholders(query: &str, rendered: &[Option<String>]) -> String {
                             out.push('\'');
                             out.push_str(&v.replace('\'', "''"));
                             out.push('\'');
+                            if let Some(cast) = casts.get(num - 1).copied().flatten() {
+                                out.push_str("::");
+                                out.push_str(cast);
+                            }
                         }
-                        None => out.push_str("NULL"),
+                        None => match casts.get(num - 1).copied().flatten() {
+                            Some(cast) => {
+                                out.push_str("CAST(NULL AS ");
+                                out.push_str(cast);
+                                out.push(')');
+                            }
+                            None => out.push_str("NULL"),
+                        },
                     }
                     last = j;
                 }

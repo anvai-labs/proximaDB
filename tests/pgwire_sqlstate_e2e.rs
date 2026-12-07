@@ -15,9 +15,17 @@
 //!
 //! A SELECT is never answered with an empty result that reads as success: one
 //! that names a relation without a FROM, one that no path serves, and one
-//! that is not SQL are errors. A prepared statement holds one statement, and
-//! the settings a SHOW is translated to are read in a SHOW's translation
-//! alone.
+//! that is not SQL are errors. (One kind still is, by long-standing design: a
+//! catalog SELECT the catalog service does not serve.) A prepared statement
+//! holds one statement, and the settings a SHOW is translated to are read in
+//! a SHOW's translation alone.
+//!
+//! The dispatcher's text rules read a statement outside its string literals,
+//! quoted identifiers and comments. A value that says `FROM PG_CATALOG` or
+//! `version()` is a value: the statement that carries it runs as what it is,
+//! and a FROM-less SELECT that carries it is evaluated. A FROM-less SELECT's
+//! parameters are typed as its description said, so a client that decodes by
+//! Describe(statement) reads what Execute sent.
 
 use std::net::TcpListener;
 use std::time::Duration;
@@ -940,8 +948,8 @@ async fn a_show_translation_is_answered_by_its_setting_and_no_other_select_is() 
     for (sql, column, value) in [
         ("SHOW timezone", "timezone", "UTC"),
         ("SHOW search_path", "search_path", "public"),
-        ("SHOW server_encoding", "encoding", "UTF8"),
-        ("SHOW client_encoding", "encoding", "UTF8"),
+        ("SHOW server_encoding", "server_encoding", "UTF8"),
+        ("SHOW client_encoding", "client_encoding", "UTF8"),
         ("SHOW server_version", "server_version", version),
     ] {
         let (names, rows) = simple_answer(&client, sql).await;
@@ -1363,7 +1371,6 @@ async fn the_one_value_statements_drivers_send_answer_the_same_with_a_row_limit(
 
     for (sql, column, value) in [
         ("SELECT version()", "version", version),
-        ("SELECT version() AS server_version", "version", version),
         ("SELECT current_schema()", "current_schema", "public"),
         ("SELECT current_database()", "current_database", "proximadb"),
         ("SELECT current_user", "current_user", "postgres"),
@@ -1388,4 +1395,438 @@ async fn the_one_value_statements_drivers_send_answer_the_same_with_a_row_limit(
             "{sql:?}"
         );
     }
+}
+
+/// A statement that carries a catalog's words in a value is what it is.
+/// Read as words, they took `INSERT … VALUES (1, 'FROM PG_CATALOG.x')` for
+/// a catalog query: it was acknowledged and not run, and an INSERT or an
+/// UPDATE carrying `version()` answered the version string. A FROM-less
+/// SELECT that carries them is evaluated, on every path, where the
+/// shortcuts answered it empty and a row-limited Execute sent a row after
+/// an empty RowDescription. A SELECT of a catalog relation is still one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_names_a_catalog_or_a_setting_is_a_value() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("values_t");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, name TEXT); \
+             INSERT INTO {table} (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+        ))
+        .await
+        .expect("create and fill table");
+    let count = |rows: &[tokio_postgres::Row]| rows[0].get::<_, i64>(0);
+
+    // A write that carries the words in a value runs.
+    let sql = format!("INSERT INTO {table} (id, name) VALUES (10, 'FROM PG_CATALOG.x')");
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let sql = format!("INSERT INTO {table} (id, name) VALUES (20, 'version()')");
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let sql = "INSERT INTO pg_values (id, name) VALUES (30, 'see from information_schema.tables')"
+        .replace("pg_values", &table);
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let sql = format!("UPDATE {table} SET name = 'version()' WHERE id = 1");
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let sql = format!("DELETE FROM {table} WHERE name = 'FROM PG_CATALOG.x' -- version()");
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let rows = client
+        .query(
+            &format!("SELECT count(*) FROM {table} WHERE id IN (1, 20, 30)"),
+            &[],
+        )
+        .await
+        .expect("count");
+    assert_eq!(count(&rows), 3, "the writes ran");
+
+    // A read that carries them in a value reads the table.
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT id FROM {table} WHERE name <> 'FROM PG_CATALOG.x'"),
+    )
+    .await;
+    let mut ids: Vec<String> = rows
+        .into_iter()
+        .map(|row| row[0].clone().expect("an id"))
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["1", "2", "20", "3", "30"]);
+
+    // A FROM-less SELECT that carries them is evaluated, on both protocols.
+    for (sql, value) in [
+        (
+            "SELECT 'FROM pg_catalog.pg_class'",
+            "FROM pg_catalog.pg_class",
+        ),
+        (
+            "SELECT 'FROM INFORMATION_SCHEMA.tables'",
+            "FROM INFORMATION_SCHEMA.tables",
+        ),
+        ("SELECT 'pg_catalog.pg_index'", "pg_catalog.pg_index"),
+        ("SELECT 'pg_settings'", "pg_settings"),
+        ("SELECT ' from pg_class'", " from pg_class"),
+        ("SELECT upper('FROM PG_CATALOG')", "FROM PG_CATALOG"),
+        ("SELECT 'version()'", "version()"),
+    ] {
+        let (_, rows) = simple_answer(&client, sql).await;
+        assert_eq!(rows, vec![vec![Some(value.to_string())]], "{sql:?}");
+        let rows = extended(&client, sql, &[], &[]).await;
+        assert_eq!(rows.len(), 1, "{sql:?}");
+        assert_eq!(rows[0].get::<_, String>(0), value, "{sql:?}");
+    }
+    let (_, rows) = simple_answer(&client, "SELECT 1 WHERE 'a' <> 'FROM PG_CATALOG'").await;
+    assert_eq!(rows, vec![vec![Some("1".to_string())]]);
+
+    // A name that merely contains a setting's is a column: `SELECT current_user_id + 1`
+    // was answered with `postgres`.
+    for sql in [
+        "SELECT current_user_id + 1".to_string(),
+        format!("SELECT current_user_id FROM {table}"),
+    ] {
+        let (code, message) = simple_error(&client, &sql).await;
+        assert_eq!(code, "42703", "{sql}: {message}");
+    }
+
+    // With a row limit too: the row, under the column Describe reported.
+    let mut conn = RawConn::connect(&server).await;
+    let sql = "SELECT 'FROM pg_catalog.pg_class' AS said";
+    let messages = conn
+        .round_trip(&[
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            execute_with_limit(1),
+        ])
+        .await;
+    assert!(first_error(&messages).is_none(), "{messages:?}");
+    assert_eq!(
+        row_descriptions(&messages),
+        vec![vec![("said".to_string(), 25, 0)]],
+        "{messages:?}"
+    );
+    assert_eq!(
+        data_rows(&messages),
+        vec![vec![Some(b"FROM pg_catalog.pg_class".to_vec())]]
+    );
+
+    // A SELECT of a catalog relation is still answered as one: the listing
+    // the catalog service serves, or, for one it does not, the empty result
+    // the dispatcher has always answered.
+    client
+        .simple_query("SELECT table_name FROM information_schema.tables")
+        .await
+        .expect("information_schema.tables is the catalog service's");
+    let (names, rows) = simple_answer(&client, "SELECT * FROM pg_catalog.pg_type").await;
+    assert!(
+        names.iter().any(|name| name == "typname") && !rows.is_empty(),
+        "{names:?} {rows:?}"
+    );
+    let (names, rows) = simple_answer(&client, "SELECT * FROM information_schema.routines").await;
+    assert!(names.is_empty() && rows.is_empty(), "{names:?} {rows:?}");
+}
+
+/// pgwire's own one-value answers are for the statements drivers send,
+/// whole. A statement that only mentions the function is not one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_value_answer_is_for_the_whole_statement() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("whole_t");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, name TEXT); \
+             INSERT INTO {table} (id, name) VALUES (1, 'a')"
+        ))
+        .await
+        .expect("create and fill table");
+
+    let rows = extended(&client, "SELECT 1, version()", &[], &[]).await;
+    assert_eq!(rows[0].columns().len(), 2, "{:?}", returned(&rows[0]));
+
+    // A predicate of the table's column against the value reads the table.
+    let sql = format!("SELECT id FROM {table} WHERE name <> 'version()'");
+    let (_, rows) = simple_answer(&client, &sql).await;
+    assert_eq!(rows, vec![vec![Some("1".to_string())]]);
+    let sql = format!("SELECT id FROM {table} WHERE name = 'version()'");
+    let (_, rows) = simple_answer(&client, &sql).await;
+    assert!(rows.is_empty(), "{rows:?}");
+
+    let sql = format!("INSERT INTO {table} (id, name) VALUES (2, 'version()')");
+    client
+        .execute(&sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let rows = client
+        .query(&format!("SELECT count(*) FROM {table}"), &[])
+        .await
+        .expect("count");
+    assert_eq!(rows[0].get::<_, i64>(0), 2);
+}
+
+/// A FROM-less SELECT's parameters are typed as the client declared them,
+/// at Parse and at Bind alike. Planned with NULL parameters and bound with
+/// text literals, `SELECT $1 UNION ALL SELECT $2::BIGINT` was described
+/// `bigint` and sent as text, and a client that decodes by the description
+/// read other numbers. Where the bound statement's types still differ from
+/// the described ones, Execute is refused rather than sending such cells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_from_less_select_sends_what_its_description_said() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let int8 = Type::INT8;
+
+    let statement = client
+        .prepare_typed(
+            "SELECT $1 UNION ALL SELECT $2::BIGINT",
+            &[Type::INT8, Type::INT8],
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(
+        described(&statement),
+        vec![("NULL".to_string(), int8.clone())]
+    );
+    let rows = client
+        .query(&statement, &[&12_345_678i64, &87_654_321i64])
+        .await
+        .expect("the cells are of the described type");
+    let mut got: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![12_345_678, 87_654_321]);
+
+    // A type that follows from a value in any other branch of the plan.
+    let statement = client
+        .prepare_typed(
+            "SELECT CASE $1::INTEGER WHEN 1 THEN 1.5 ELSE $2 END",
+            &[Type::INT4, Type::FLOAT8],
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(
+        described(&statement)
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect::<Vec<_>>(),
+        vec![Type::FLOAT8]
+    );
+    for (when, otherwise, value) in [(1, 2.25f64, 1.5f64), (2, 2.25f64, 2.25f64)] {
+        let rows = client
+            .query(&statement, &[&when, &otherwise])
+            .await
+            .expect("the cells are of the described type");
+        assert_eq!(rows[0].get::<_, f64>(0), value);
+    }
+
+    // A typed parameter is a literal of its type.
+    let rows = extended(&client, "SELECT $1 + 1", &[Type::INT4], &[&41i32]).await;
+    assert_eq!(rows[0].get::<_, i64>(0), 42);
+
+    // Undeclared, a parameter is text, and the description says so.
+    let statement = client
+        .prepare_typed(
+            "SELECT $1 UNION ALL SELECT $2::BIGINT",
+            &[Type::TEXT, Type::TEXT],
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(
+        described(&statement)
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect::<Vec<_>>(),
+        vec![Type::TEXT]
+    );
+    let rows = client
+        .query(&statement, &[&"12".to_string(), &"34".to_string()])
+        .await
+        .expect("text cells");
+    let mut got: Vec<String> = rows.iter().map(|row| row.get::<_, String>(0)).collect();
+    got.sort();
+    assert_eq!(got, vec!["12", "34"]);
+
+    // A parameter alone: described with its type, and of it.
+    let statement = client
+        .prepare_typed("SELECT $1", &[Type::INT8])
+        .await
+        .expect("prepare");
+    assert_eq!(
+        described(&statement)
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect::<Vec<_>>(),
+        vec![Type::INT8]
+    );
+    let rows = client
+        .query(&statement, &[&5i64])
+        .await
+        .expect("the cell is of the described type");
+    assert_eq!(rows[0].get::<_, i64>(0), 5);
+
+    // The portal's description agrees with the statement's.
+    let mut conn = RawConn::connect(&server).await;
+    let messages = conn
+        .round_trip(&[
+            parse(
+                "SELECT $1 UNION ALL SELECT $2::BIGINT",
+                &[Type::INT8, Type::INT8],
+            ),
+            describe(b'S'),
+            bind(&[Some("7"), Some("8")], &[]),
+            describe(b'P'),
+            execute(),
+        ])
+        .await;
+    let shapes = row_descriptions(&messages);
+    assert_eq!(shapes.len(), 2, "{messages:?}");
+    assert_eq!(
+        types_and_formats(&shapes[0]),
+        vec![(int8.oid() as i32, 0)],
+        "{shapes:?}"
+    );
+    assert_eq!(
+        types_and_formats(&shapes[1]),
+        vec![(int8.oid() as i32, 0)],
+        "{shapes:?}"
+    );
+    let mut cells: Vec<Vec<u8>> = data_rows(&messages)
+        .into_iter()
+        .map(|row| row[0].clone().expect("a cell"))
+        .collect();
+    cells.sort();
+    assert_eq!(cells, vec![b"7".to_vec(), b"8".to_vec()]);
+
+    // Where the bound statement's type still differs from the described
+    // one, Execute is refused: a client reading by the description would
+    // read other values. A bytea parameter has no SQL type here to be made
+    // a literal of, so it stays text: planned it is NULL beside an integer,
+    // and bound it is text beside one.
+    let sql = "SELECT $1 UNION ALL SELECT 2";
+    let messages = conn
+        .round_trip(&[
+            parse(sql, &[Type::BYTEA]),
+            describe(b'S'),
+            bind(&[Some("\\xDEADBEEF")], &[]),
+            execute(),
+        ])
+        .await;
+    assert_eq!(
+        types_and_formats(&row_descriptions(&messages)[0]),
+        vec![(Type::INT8.oid() as i32, 0)],
+        "{messages:?}"
+    );
+    assert_eq!(
+        first_error(&messages),
+        Some((
+            "0A000".to_string(),
+            "cached plan must not change result type".to_string()
+        )),
+        "{messages:?}"
+    );
+    assert!(data_rows(&messages).is_empty(), "{messages:?}");
+}
+
+/// ROLLBACK and COMMIT sent through a portal end a failed transaction, as
+/// they do when sent simply. The portal's gate answered every statement of
+/// a failed transaction 25P02, control statements included, so a client
+/// that sends them through Parse, Bind and Execute could never leave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_sent_through_a_portal_ends_a_failed_transaction() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for control in ["ROLLBACK", "COMMIT"] {
+        client.execute("BEGIN", &[]).await.expect("BEGIN");
+        let (code, _) = db_error(client.query("SELECT 1/0", &[]).await, "SELECT 1/0");
+        assert_eq!(code, "22012");
+        let (code, message) = db_error(client.query("SELECT 1", &[]).await, "SELECT 1");
+        assert_eq!(code, "25P02", "{message}");
+        client
+            .execute(control, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{control} through a portal: {e:?}"));
+        let rows = client
+            .query("SELECT 1", &[])
+            .await
+            .expect("a new statement runs");
+        assert_eq!(rows[0].get::<_, i64>(0), 1);
+    }
+}
+
+/// A portal that was never bound and a statement that was never parsed are
+/// errors, as in PostgreSQL. An Execute for the unnamed portal answered
+/// `SELECT 0`, and a Bind of the unnamed statement answered BindComplete
+/// and left no portal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbound_portal_and_an_unparsed_statement_are_errors() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+
+    let messages = conn.round_trip(&[execute()]).await;
+    assert_eq!(
+        first_error(&messages),
+        Some((
+            "34000".to_string(),
+            "portal \"\" does not exist".to_string()
+        )),
+        "{messages:?}"
+    );
+    let messages = conn.round_trip(&[bind(&[], &[]), execute()]).await;
+    assert_eq!(
+        first_error(&messages),
+        Some((
+            "26000".to_string(),
+            "prepared statement \"\" does not exist".to_string()
+        )),
+        "{messages:?}"
+    );
+
+    // The connection goes on, and a bound portal still runs.
+    let messages = conn
+        .round_trip(&[parse("SELECT 1", &[]), bind(&[], &[]), execute()])
+        .await;
+    assert!(first_error(&messages).is_none(), "{messages:?}");
+    assert_eq!(data_rows(&messages), vec![vec![Some(b"1".to_vec())]]);
+}
+
+/// A statement may name at most as many parameters as a Bind message can
+/// carry. Each one was given a type at Parse, one allocation per index:
+/// `SELECT $50000000` made the server grow 3.8 GB to answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_naming_more_parameters_than_a_bind_can_carry_is_refused() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let types = vec![Type::INT8; 65_536];
+    let messages = conn
+        .round_trip(&[parse("SELECT $65536", &types), describe(b'S')])
+        .await;
+    assert_eq!(
+        first_error(&messages),
+        Some((
+            "54000".to_string(),
+            "number of parameters must be between 0 and 65535".to_string()
+        )),
+        "{messages:?}"
+    );
+    let messages = conn
+        .round_trip(&[parse("SELECT $50000000", &[]), describe(b'S')])
+        .await;
+    assert_eq!(
+        first_error(&messages).map(|(code, _)| code),
+        Some("54000".to_string()),
+        "{messages:?}"
+    );
 }
