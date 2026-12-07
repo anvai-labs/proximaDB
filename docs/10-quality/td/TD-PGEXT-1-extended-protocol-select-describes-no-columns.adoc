@@ -79,7 +79,10 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   this fix the dispatcher answered it with its text, and with that answer gone it fell through
   to the dispatcher's default, an empty result that reads as success
   (`tests/pgwire_sqlstate_e2e.rs`, `a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answer`).
-  The other surfaces already answered it with an error.
+  The other surfaces already answered it with an error. Whether a statement has a
+  `FROM` is decided on its parse tree (`relational_pipeline::is_from_less_select`),
+  and the error is answered before the single-table path, which read a table name
+  out of a comment.
 * Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
   so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
   unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
