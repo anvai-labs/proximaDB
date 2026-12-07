@@ -1646,31 +1646,45 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      a library with injected inputs. It names every root this step names, lists
      each directory once, hands every key to the engine
      (`src/storage/object_attribution.rs`) and totals the bytes per tenant. It
-     has no schedule, no endpoint and no persisted result. The four duties the
-     engine's docs give this caller are met: only configured directories are
-     listed (the production lister refuses any other), two configured roles on
-     one directory are a blocker, the listing container is passed to the engine
-     with its account, and the catalog rows are the caller's parameter.
+     has no schedule, no endpoint and no persisted result. Of the four duties
+     the engine's docs give this caller, three are met: only configured
+     directories are listed (the production lister refuses any other), two
+     configured roles on one directory are a blocker, and the catalog rows are
+     the caller's parameter. The fourth, to list Azure containers with their
+     account, is met for every spelling that carries one
+     (`abfss://container@account.dfs.core.windows.net/…`,
+     `https://account.blob.core.windows.net/container/…`) and cannot be for the
+     bare one the first storage stack uses, `az://container`: the listing does
+     not say which account such a root was opened with, the first stack reading
+     it from `AZURE_STORAGE_ACCOUNT`
+     (`src/storage/persistence/filesystem/mod.rs:657`) and the object-store
+     crate from `AZURE_STORAGE_ACCOUNT_NAME`. Named beside an
+     account-qualified spelling of the same container, a bare root makes every
+     one of its keys Unresolved, `AmbiguousContainer`: the scan is not
+     billable, and no tenant is billed twice. Name every Azure root with its
+     account. Telling the scan the account a bare root is opened with is open
+     work (the third review, below).
      +
      _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
-     (`src/storage/storage_listing.rs:304`) names every root with the engine's
+     (`src/storage/storage_listing.rs:356`) names every root with the engine's
      role for it, reading the environment through an injected lookup:
-     `ENVIRONMENT_KEYS` (`:137`) lists the eleven variables it consults, and the
+     `ENVIRONMENT_KEYS` (`:169`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses is kept and reported,
      never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1429`) returns a `StorageScanResult` (`:1211`): each tenant's
+     options)` (`:1486`) returns a `StorageScanResult` (`:1263`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
-     sample of each; `billable` (`:1217`) with its `blockers` (`:1013`), empty exactly when
+     sample of each; `billable` (`:1269`) with its `blockers` (`:1271`, the
+     kinds at `:1065`), empty exactly when
      the scan is billable; and what a bill needs to be trusted, namely every
      listed root's objects, bytes and requests, the roots skipped and why, the
      catalog's state, and the start and finish times. The types are plain data
-     and serialize with `serde`. `Lister` (`:672`) is the scan's only I/O:
+     and serialize with `serde`. `Lister` (`:724`) is the scan's only I/O:
      `list` returns a `ListedPage` with an optional continuation, which the scan
-     follows to the last page (`:1375`), for at most
+     follows to the last page (`:1470`), for at most
      `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
      a lister whose continuations never end fails its root at the limit).
-     `ObjectStoreLister::open(&roots)` (`:724`) is the production lister, one `ProximaObjectStore` per configured
+     `ObjectStoreLister::open(&roots)` (`:776`) is the production lister, one `ProximaObjectStore` per configured
      directory.
      *** _Where each root is read, and what was confirmed written under it._
      The module's documentation holds the same list as a table.
@@ -1834,12 +1848,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      `a_location_that_only_contains_a_listed_directory_is_uncovered`).
      The rule looks at what a row records. A row that records no location is not
      looked for: such a collection has no location of its creator's choosing, and
-     its bytes lie under a configured root. A SQL table is not a row the scan is
-     given, and needs no such rule: its location is either synthesized by the
-     server or, for the three authorities that read a location outside the
-     server's tree, confined to the operator's allow-list
-     (`add_open_table_layouts`, `src/services/ddl/mod.rs:2571-2672`,
-     `PROXIMADB_EXTERNAL_TABLE_ROOTS`).
+     its bytes lie under a configured root. A SQL table is not a row the scan
+     is given. The three open-table authorities that read from a location
+     outside the server's tree are confined to the operator's allow-list
+     (`add_open_table_layouts`, `src/services/ddl/mod.rs:2611-2618`,
+     `PROXIMADB_EXTERNAL_TABLE_ROOTS`); the publication authorities keep a
+     `location` as the user gave it (`:2649-2660`), and no writer targets one
+     today (`OpenFormatManifest` has no executor, and an external-authoritative
+     location is written only by external commits). The rule reads one location
+     per row, the one `storage_assignment.base_location` records
+     (`storage_layouts.first()`, `src/storage/metadata/collection_mapping.rs:556-601`).
+     Were a table written to a publication `location` outside every configured
+     root, its bytes would be in no total and unreported.
      +
      _The scan holds what it lists in memory._ The production lister returns a
      whole root as one page and the scan keeps the key of every object it has
@@ -1861,8 +1881,10 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
-     *** _Tests._ Twenty-one unit tests in the module
-     (`src/storage/storage_listing.rs:1579`), run by the root unit lane with
+     *** _Tests._ Twenty-four unit tests in the module
+     (`src/storage/storage_listing.rs:1636`) and forty-seven in the engine's
+     (`src/storage/object_attribution.rs:1745`), the last of those added with
+     the third review, run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
      inventory from the same builders on an object-store bucket (the engine's
@@ -1870,29 +1892,33 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      against a table labelled without the engine. Each test's doc comment names
      the assertion that fails without the behaviour it pins.
 +
-     _Mutation probes_ (run on 2026-12-07 against `ad99c3f78`; each applied alone, run with
-     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, twenty-one tests each
-     time, then reverted; the tests that went red):
+     _Mutation probes_ (run on 2026-12-07 against `ae9b310a8`; each applied alone, run with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`,
+     the scan's twenty-four tests and the engine's forty-seven each time, then reverted;
+     every probe turned at least one test red):
 +
-     * deduplication off: `totals_are_exact_on_a_realistic_inventory`,
+     * deduplication off: `a_bucket_under_two_spellings_is_listed_once`,
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
+       `a_repeated_continuation_fails_the_root`,
        `an_object_under_a_nested_root_is_counted_once`,
-       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved` and
-       `a_repeated_continuation_fails_the_root`;
+       `totals_are_exact_on_a_realistic_inventory`;
      * the seen set without the container: `the_same_key_in_two_containers_is_two_objects`;
      * a failed root no longer blocks billing:
-       `a_root_that_fails_to_list_does_not_abort_the_others`,
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`,
+       `a_repeated_continuation_fails_the_root`,
        `a_root_that_fails_midway_keeps_what_it_listed`,
-       `a_repeated_continuation_fails_the_root` and
-       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
-     * an unresolved key no longer blocks billing: `an_unresolved_key_makes_the_scan_unbillable`
-       and `the_result_is_plain_data`;
-     * only the first page listed: `a_listing_longer_than_one_page_is_listed_completely`,
-       `a_repeated_continuation_fails_the_root`, `a_root_that_fails_midway_keeps_what_it_listed`,
-       `the_request_count_equals_the_requests_the_lister_made` and
-       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
+       `a_root_that_fails_to_list_does_not_abort_the_others`;
+     * an unresolved key no longer blocks billing:
+       `an_unresolved_key_makes_the_scan_unbillable`, `the_result_is_plain_data`;
+     * only the first page listed:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`,
+       `a_listing_longer_than_one_page_is_listed_completely`,
+       `a_repeated_continuation_fails_the_root`,
+       `a_root_that_fails_midway_keeps_what_it_listed`,
+       `the_request_count_equals_the_requests_the_lister_made`;
      * a failed catalog read no longer blocks billing:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
        `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
-       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
        `the_result_is_plain_data`;
      * requests not counted: nine tests fail, among them
        `the_request_count_equals_the_requests_the_lister_made` and
@@ -1900,24 +1926,98 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
        `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit` does not
        terminate: without the count the page limit never fires, and nextest's slow timeout
        stops it;
-     * a `file://` root always scanned: `a_file_root_is_skipped_by_default_and_scanned_when_asked`;
+     * a `file://` root always scanned:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `every_configured_root_appears_exactly_once`;
      * a role conflict not reported: `two_roles_on_one_directory_are_reported`;
      * an uncovered location no longer blocking billing:
-       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`,
        `a_location_that_only_contains_a_listed_directory_is_uncovered`;
      * a listed directory below a location counted as covering it:
        `a_location_that_only_contains_a_listed_directory_is_uncovered`;
-     * the segment boundary dropped, so that `p/qx` reads as covered by `p/q`: the two tests
-       of the uncovered location above;
-     * the page limit reported one page off, and the default limit changed:
-       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`, for each;
+     * the segment boundary dropped, so that `p/qx` reads as covered by `p/q`:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * the page limit reported one page off:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
+     * the default page limit changed:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
      * a `file://` URL that names no directory listed as a root:
-       `a_file_url_that_names_no_directory_is_skipped_not_lost`.
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`;
+     * an `https` cloud URL taken as a container named by its host (the reading before the
+       third review): `a_bucket_under_two_spellings_is_listed_once`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * a virtual-hosted S3 `https` URL read path style:
+       `a_bucket_under_two_spellings_is_listed_once`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * a path-style S3 `https` URL read virtual hosted:
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * an Azure `https` URL read without its account:
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * a `file` URL with an authority not refused:
+       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`;
+     * `file:/x` and `file://localhost/x` not read as `file:///x`:
+       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
+       `bases_and_urls_normalize`;
+     * a `file://` collection location not looked for under `include_file_roots`:
+       `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`;
+     * the skipped list emptied: `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`,
+       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
+       `every_configured_root_appears_exactly_once`;
 +
-     Two of these survived on the module's previous head, `fc011f100`, and what they said about
-     its tests was so: the test named for the same key in two containers gave the two containers
-     different keys, and the test named for a location above a listed directory had none. Both
-     hold the case they name since `ad99c3f78`.
+     Three of these turned nothing red on earlier heads, and each said something
+     true about the tests of that head. On `fc011f100`: the probe that drops the
+     container from the seen set, and the one that lets a listed directory below a
+     location cover it. The test named for the same key in two containers gave the
+     two containers different keys, and the test named for a location above a listed
+     directory had none. Both hold the case they name since `ad99c3f78`. On
+     `29ecdf7c0`: the probe that empties the skipped list.
+     `every_configured_root_appears_exactly_once` had no skipped root in its fixture,
+     so its skipped half could not fail. It holds one since `ae9b310a8`.
+     *** _The third review (2026-12-07), and what it changed._ A fresh
+     independent review of `29ecdf7c0` was not clear. Fixed in `1e89cb190` and
+     `ae9b310a8`:
+     +
+     . _One bucket under two spellings was totalled twice, with no blocker._
+     The engine split every URL at the first slash after its scheme, so the
+     host of a cloud `https` URL became the container. A bucket named
+     `s3://b` in one entry and `https://b.s3.<region>.amazonaws.com` in another
+     was two directories, every object under both came back twice under two
+     container names, and the identity a reader checks (the sum of the roots'
+     objects minus the duplicates is the total) still held. The engine reads
+     those URLs as the object-store crate's builders do (S3 path style and
+     virtual hosted, with their dual-stack forms; R2 and its jurisdictional
+     form; Azure Blob, Data Lake and Fabric, and a workspace's private endpoint)
+     and names the bucket or container as its `scheme://` spelling names it.
+     The same misreading had put every key of an `https` URL of R2, Azure Blob
+     and path-style S3 under no base, which blocked a scan for good.
+     +
+     . _`every_configured_root_appears_exactly_once` could not fail for its
+     skipped half:_ its fixture held no skipped root. It holds a `file://` one.
+     +
+     . _A `file` URL with an authority_ (`file://./metadata`, the built-in
+     default) _was a failed root carrying the crate's message._ It is refused
+     when the roots are collected, with the reason and the remedy.
+     +
+     . _Under `include_file_roots`, a collection recorded at a `file://`
+     location no listed directory covers was not looked for._ It is reported
+     like a location on an object store, for in that mode its bytes would be
+     totalled.
+     +
+     . _`file:/x` and `file://localhost/x` were not the `file:///x` they are_
+     to a URL parser and to the object-store crate. They are.
+     +
+     Recorded, not changed: the Azure account of a bare root (above); a blank
+     environment value is unset to the scan and an empty string to the queue
+     and trace-sink resolvers, which no store opens either way; a root that
+     lists nothing is not a blocker (a collection with nothing flushed has no
+     object; slice b's coverage check tells an empty root from a mistyped
+     prefix); the module's documentation now says what `billable` does not say
+     (a graph's storage root and a collection's pre-flush vector WAL are in no
+     total).
+     +
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
      b); the daily schedule; the operator endpoint and the metrics (slice c). No
