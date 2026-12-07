@@ -1870,34 +1870,54 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      against a table labelled without the engine. Each test's doc comment names
      the assertion that fails without the behaviour it pins.
 +
-     _Mutation probes_ (run on 2026-12-06 against the final module; each applied alone, run with
-     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, twenty-one tests
-     each time on the final module, then reverted; the tests that went red):
+     _Mutation probes_ (run on 2026-12-07 against `ad99c3f78`; each applied alone, run with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, twenty-one tests each
+     time, then reverted; the tests that went red):
 +
      * deduplication off: `totals_are_exact_on_a_realistic_inventory`,
        `an_object_under_a_nested_root_is_counted_once`,
        `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved` and
        `a_repeated_continuation_fails_the_root`;
+     * the seen set without the container: `the_same_key_in_two_containers_is_two_objects`;
      * a failed root no longer blocks billing:
        `a_root_that_fails_to_list_does_not_abort_the_others`,
-       `a_root_that_fails_midway_keeps_what_it_listed` and
-       `a_repeated_continuation_fails_the_root`;
+       `a_root_that_fails_midway_keeps_what_it_listed`,
+       `a_repeated_continuation_fails_the_root` and
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
      * an unresolved key no longer blocks billing: `an_unresolved_key_makes_the_scan_unbillable`
        and `the_result_is_plain_data`;
      * only the first page listed: `a_listing_longer_than_one_page_is_listed_completely`,
-       `a_repeated_continuation_fails_the_root`, `a_root_that_fails_midway_keeps_what_it_listed`
-       and `the_request_count_equals_the_requests_the_lister_made`;
+       `a_repeated_continuation_fails_the_root`, `a_root_that_fails_midway_keeps_what_it_listed`,
+       `the_request_count_equals_the_requests_the_lister_made` and
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
      * a failed catalog read no longer blocks billing:
        `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
        `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
        `the_result_is_plain_data`;
-     * requests not counted: nine tests, among them
+     * requests not counted: nine tests fail, among them
        `the_request_count_equals_the_requests_the_lister_made` and
-       `the_object_store_lister_lists_a_real_root_through_the_store`;
+       `the_object_store_lister_lists_a_real_root_through_the_store`, and
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit` does not
+       terminate: without the count the page limit never fires, and nextest's slow timeout
+       stops it;
      * a `file://` root always scanned: `a_file_root_is_skipped_by_default_and_scanned_when_asked`;
      * a role conflict not reported: `two_roles_on_one_directory_are_reported`;
-     * a location no listed root covers no longer blocking billing:
-       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`.
+     * an uncovered location no longer blocking billing:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan` and
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * a listed directory below a location counted as covering it:
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * the segment boundary dropped, so that `p/qx` reads as covered by `p/q`: the two tests
+       of the uncovered location above;
+     * the page limit reported one page off, and the default limit changed:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`, for each;
+     * a `file://` URL that names no directory listed as a root:
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`.
++
+     Two of these survived on the module's previous head, `fc011f100`, and what they said about
+     its tests was so: the test named for the same key in two containers gave the two containers
+     different keys, and the test named for a location above a listed directory had none. Both
+     hold the case they name since `ad99c3f78`.
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
      b); the daily schedule; the operator endpoint and the metrics (slice c). No
