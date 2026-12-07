@@ -862,8 +862,10 @@ const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
 ///   qualified reference (`t.col`) — each names a relation;
 /// - a plain `SELECT` body, or a set operation whose every operand is a plain
 ///   `SELECT` or a `VALUES` list (`SELECT 1 UNION SELECT 2`, `SELECT 1 UNION
-///   VALUES (2)`); a `TABLE t` operand, a `VALUES` statement and
-///   data-changing bodies are not evaluated here;
+///   VALUES (2)`); a `TABLE t` operand, a parenthesised operand
+///   (`SELECT 1 UNION (SELECT 2)`, a nested query to the walk), a `VALUES`
+///   statement and data-changing bodies are not evaluated here;
+/// - no CTE and no pipe operator (`SELECT 1 |> WHERE 1 = 1`).
 ///
 /// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
 /// resolve without a `FROM`; the engine answers it, with PostgreSQL's 42703.
@@ -905,13 +907,12 @@ fn query_names_no_relation(query: &SqlQuery) -> bool {
     // parser accepts pipe operators alone (`SELECT 1 |> WHERE 1 = 1`); the
     // other four are a second line behind its syntax error, and removed
     // alone each turns no test red.
-    if query.with.is_some()
-        || !query.locks.is_empty()
-        || query.for_clause.is_some()
-        || query.settings.is_some()
-        || query.format_clause.is_some()
-        || !query.pipe_operators.is_empty()
-    {
+    // A CTE names relations for its body, and a pipe operator is another
+    // dialect's table read (`SELECT 1 |> WHERE 1 = 1`, the one of those the
+    // generic parser accepts). Row locks, `FOR UPDATE`, dialect settings and
+    // a format clause are not looked for: the generic parser accepts none of
+    // them on a SELECT, so no parsed statement carries them.
+    if query.with.is_some() || !query.pipe_operators.is_empty() {
         return false;
     }
     if !matches!(
@@ -987,15 +988,6 @@ impl sqlparser::ast::Visitor for RelationNames {
         } else {
             ControlFlow::Break(())
         }
-    }
-
-    /// A second line behind [`Self::select_names_no_from`]. A table factor
-    /// sits under a `FROM` item, and a subquery is refused whole, so with
-    /// those two in place no walk of a statement reaches this. It is kept for
-    /// a parser that puts one somewhere new: removed alone, it turns no test
-    /// red.
-    fn pre_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
-        ControlFlow::Break(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
@@ -7984,8 +7976,8 @@ mod tests {
             "SELECT 1 IN (SELECT 1)",
             "SELECT 1 UNION (SELECT 2)",
             "SELECT * INTO out",
-            // A pipe operator is the one of the second-line clauses the
-            // generic parser accepts.
+            // A pipe operator is the one clause of another dialect the
+            // generic parser accepts on a FROM-less SELECT.
             "SELECT 1 |> WHERE 1 = 1",
         ] {
             assert!(!is_constant_select(sql), "not a constant select: {sql}");
