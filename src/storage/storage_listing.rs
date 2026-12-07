@@ -47,13 +47,19 @@
 //! (`QueueRuntimeConfig::resolve`, `IoTraceSinkConfig::try_resolve`,
 //! `OltpConfig::resolve_durable_volume`), so they cannot take an injected
 //! lookup; `from_config` folds the same env-over-TOML precedence for those
-//! three and for the WAL root, and cites the line of each.
+//! three and for the WAL root, and cites the line of each. A blank value is
+//! unset to `from_config`; the queue and trace-sink resolvers keep it as an
+//! empty string.
 //!
 //! A local directory is the operator's disk, not object storage. A `file://`
 //! root is skipped unless [`ScanOptions::include_file_roots`] is set; a bare
-//! path (no `scheme://`) is never listed. Nothing configured is dropped
-//! silently: every root appears exactly once in a scan, either in
-//! [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`] with its reason.
+//! path (no `scheme://`) is never listed. A `file` URL with an authority
+//! (`file://./metadata`, the configuration's built-in default) is refused with
+//! its reason: it names a path relative to the working directory, and the
+//! object-store crate opens `file:///…` and `file:/…` only. Nothing
+//! configured is dropped silently: every root appears exactly once in a scan,
+//! either in [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`]
+//! with its reason.
 //!
 //! # Pages and requests
 //!
@@ -86,15 +92,40 @@
 //! unresolved key (a record the scan needed was unavailable), a collection the
 //! catalog records at a location no listed root covers, or a scan that listed
 //! no root at all. An unattributed key is not a blocker: the scan
-//! established no tenant owns it, and it goes on the operator's line.
+//! established no tenant owns it, and it goes on the operator's line. A root
+//! that lists nothing is not a blocker either: a collection with nothing
+//! flushed has no object. The coverage check against an independent inventory
+//! (slice b) is what tells an empty root from a mistyped prefix.
+//!
+//! `billable` says the totals are complete for the roots the scan was given.
+//! It does not say every byte a tenant owns is in them. Two shapes the scan
+//! knows of are not, and neither is a blocker: a graph's storage root, which
+//! is taken from the request that creates the graph and is no configured root
+//! (`src/graph/service_engine_factory.rs:104-107`), and a collection's vector
+//! WAL before its flush (`{write-buffer directory}/wal/{collection id}/wal/…`),
+//! a key shape the engine does not read, which lands on the operator's line.
+//! Both are recorded in TD-METERDIR-1.
 //!
 //! The scan lists **directories**, not configuration entries: entries that
 //! name one directory are listed once and reported together under their
 //! sources. An object under a root nested inside another is counted once.
 //! Every listed object is totalled, including those a root returned before a
 //! later page failed, so the result carries the identity a reader can check:
+//! totalled, including those a root returned before a
+//! later page failed, so the result carries the identity a reader can check:
 //! the sum of the roots' objects minus [`StorageScanResult::duplicates`] equals
 //! [`StorageScanResult::total`].
+//!
+//! A bucket's `https` spellings are that bucket:
+//! `https://bucket.s3.<region>.amazonaws.com/a`,
+//! `https://s3.<region>.amazonaws.com/bucket/a` and `s3://bucket/a` are one
+//! directory, because the engine reads a cloud `https` URL as the object-store
+//! crate reads it. An Azure container spelled bare (`az://container`) and the
+//! same container with its account
+//! (`abfss://container@account.dfs.core.windows.net`) are two: the engine
+//! refuses the bare listing as `AmbiguousContainer` as soon as one base names
+//! that container with an account, so the scan is not billable. Name every
+//! Azure root with its account.
 //!
 //! A collection can be given a location of its creator's choosing when it is
 //! created, and nothing confines that choice to the configured roots. The
@@ -120,6 +151,7 @@ use chrono::{DateTime, Utc};
 use proximadb_object_store::ProximaObjectStore;
 use proximadb_proto::proximadb_v1::Collection;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::core::Config;
 use crate::network::shared_services::resolve_warehouse_root;
@@ -227,9 +259,33 @@ impl StorageRoot {
     pub fn new(source: impl Into<String>, url: impl Into<String>, role: BaseRole) -> Self {
         let url = url.into();
         let trimmed = url.trim();
+        // A `file` URL with an authority is a path relative to the working
+        // directory (`file://./metadata`) or a share on another machine
+        // (`file://server/share/x`). The object-store crate opens neither. (A
+        // URL parser reads `file://localhost/x` as this machine's `/x`, with
+        // no authority: it is not refused.)
+        if let Ok(parsed) = Url::parse(trimmed)
+            && parsed.scheme().eq_ignore_ascii_case("file")
+            && parsed.host_str().is_some()
+        {
+            return Self::rejected(
+                source,
+                url,
+                role,
+                "a file URL with an authority names a path relative to the working \
+                 directory, which the object-store crate does not open; name an \
+                 absolute path (file:///srv/pdb/metadata)"
+                    .to_string(),
+            );
+        }
+        // `file:/x` has the scheme with one slash, which the split below
+        // does not see; the engine reads it as the `file://` root it is.
         let base = ConfiguredBase::from_url(trimmed, role);
         let kind = match trimmed.split_once("://") {
-            None => RootKind::LocalPath,
+            None => match &base {
+                Some(base) if base.container == "file://" => RootKind::File,
+                _ => RootKind::LocalPath,
+            },
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
                 if base.is_some() {
                     RootKind::File
@@ -1319,10 +1375,13 @@ impl Totals {
 /// the location was listed. A location the rows cannot vouch for (the read
 /// failed) is not looked for: the failed read is its own blocker. A location
 /// that is not on an object store is not looked for either: the scan does not
-/// bill a local disk.
+/// bill a local disk — unless the caller asked for `file://` roots
+/// (`file_roots_included`), when a `file://` location is looked for like any
+/// other, for it is totalled like any other.
 fn uncovered_locations(
     catalog: &CatalogInput<'_>,
     directories: &BTreeMap<(String, String), Directory>,
+    file_roots_included: bool,
 ) -> Vec<UncoveredLocation> {
     let mut uncovered: BTreeMap<String, UncoveredLocation> = BTreeMap::new();
     if !matches!(catalog.read, CatalogRead::Succeeded) {
@@ -1337,7 +1396,9 @@ fn uncovered_locations(
             &assignment.base_location,
             BaseRole::CollectionStore,
         );
-        if recorded.kind != RootKind::ObjectStore {
+        if recorded.kind != RootKind::ObjectStore
+            && !(file_roots_included && recorded.kind == RootKind::File)
+        {
             continue;
         }
         let Some(base) = &recorded.base else {
@@ -1501,7 +1562,7 @@ pub async fn scan(
             sources: conflict.sources,
         });
     }
-    let uncovered = uncovered_locations(&catalog, &directories);
+    let uncovered = uncovered_locations(&catalog, &directories, options.include_file_roots);
     for ((container, key_prefix), directory) in directories {
         let mut report = ScannedRoot {
             container: container.clone(),
@@ -3349,10 +3410,15 @@ mod tests {
     }
 
     /// Every configured root appears exactly once in a scan: listed, or
-    /// skipped with a reason.
+    /// skipped with a reason. The fixture holds one root the scan skips, a
+    /// local one, beside the object-store roots.
     ///
     /// Fails without the partition at `assert_eq!(sources, configured)`: a
-    /// root the scan neither listed nor skipped is missing from both.
+    /// root the scan neither listed nor skipped is missing from both. Fails
+    /// without the skipped list at `assert_eq!(scan.skipped[0].source, "local")`:
+    /// with the local root dropped from it, the sum of the two lists is one
+    /// short. (Until 2026-12-07 every root of the fixture was an object store,
+    /// and the test passed with the skipped list emptied.)
     #[tokio::test]
     async fn every_configured_root_appears_exactly_once() {
         let config = full_config();
@@ -3363,10 +3429,15 @@ mod tests {
             ("PROXIMADB_MLFLOW_ARTIFACTS_URL", "s3://b/mlflow"),
             ("PROXIMADB_RELATIONAL_SPILL_URL", "s3://b/spill"),
         ]);
-        let roots = StorageRoots::from_config(&config, &env);
+        let mut roots = StorageRoots::from_config(&config, &env);
+        roots
+            .roots
+            .push(root("local", "file:///srv/pdb/local", BaseRole::Other));
         let mut lister = MemoryLister::new();
         for root in &roots.roots {
-            if let Some(base) = &root.base {
+            if let Some(base) = &root.base
+                && root.kind == RootKind::ObjectStore
+            {
                 lister.objects.insert(
                     (base.container.clone(), format!("{}/x", base.key_prefix)),
                     1,
@@ -3381,10 +3452,10 @@ mod tests {
             ScanOptions::default(),
         )
         .await;
-        assert!(
-            scan.skipped.is_empty(),
-            "every root of the fixture is an object store"
-        );
+        // The one root the scan skips is the local one.
+        assert_eq!(scan.skipped.len(), 1, "{:?}", scan.skipped);
+        assert_eq!(scan.skipped[0].source, "local");
+        assert_eq!(scan.skipped[0].reason, SkipReason::FileRoot);
         // One entry per directory, each carrying its source: the sum of the
         // two lists is the number of configured roots, none twice.
         let mut sources: Vec<String> = scan
@@ -3398,8 +3469,11 @@ mod tests {
             roots.roots.iter().map(|root| root.source.clone()).collect();
         configured.sort();
         assert_eq!(sources, configured);
-        assert_eq!(scan.roots.len(), roots.roots.len());
+        assert_eq!(scan.roots.len(), roots.roots.len() - 1);
         for root in &roots.roots {
+            if root.kind != RootKind::ObjectStore {
+                continue;
+            }
             let base = root.base.as_ref().expect("a base");
             assert!(
                 scan.roots
@@ -3412,7 +3486,7 @@ mod tests {
             );
         }
         assert!(scan.billable, "{:?}", scan.blockers);
-        assert_eq!(scan.total.objects, roots.roots.len() as u64);
+        assert_eq!(scan.total.objects, (roots.roots.len() - 1) as u64);
         assert_eq!(
             scan.operator.line, scan.total,
             "nothing names a tenant here"
@@ -3899,5 +3973,231 @@ mod tests {
             ]
         );
         assert!(!scan.billable);
+    }
+
+    /// One bucket under two spellings is one directory tree. A bucket's
+    /// virtual-hosted `https` spelling (`https://b.s3.us-west-2.amazonaws.com`)
+    /// opens the bucket that `s3://b` opens, with the same keys, and the
+    /// engine reads the `https` URL as that bucket. Taken for a container of
+    /// its own, it was listed beside the first, every object under it came
+    /// back twice under two container names, and the scan totalled each twice
+    /// with nothing to stop the bill.
+    ///
+    /// Fails without that reading at `assert_eq!(scan.roots.len(), 3)` and at
+    /// `assert_eq!(scan.total, …)`: four objects and 310 bytes for three and
+    /// 210.
+    #[tokio::test]
+    async fn a_bucket_under_two_spellings_is_listed_once() {
+        let bases = roots(vec![
+            root("metadata", "s3://b", BaseRole::Other),
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root(
+                "spill",
+                "https://b.s3.us-west-2.amazonaws.com/spill",
+                BaseRole::RelationalSpill,
+            ),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.put("collections/77/seg.pax", 10);
+        lister.put("data/acme/t/x.pax", 100);
+        lister.put("spill/acme/c/spill-1.parquet", 100);
+        // What the `https` spelling's store lists, were the scan to take it
+        // for a container of its own: the spill object, again.
+        lister.objects.insert(
+            (
+                "https://b.s3.us-west-2.amazonaws.com".to_string(),
+                "spill/acme/c/spill-1.parquet".to_string(),
+            ),
+            100,
+        );
+        let rows = vec![row(
+            "77",
+            "orders",
+            Some("acme"),
+            "s3://b/collections",
+            None,
+        )];
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        let mut directories: Vec<(String, String)> = scan
+            .roots
+            .iter()
+            .map(|root| (root.container.clone(), root.key_prefix.clone()))
+            .collect();
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                ("s3://b".to_string(), String::new()),
+                ("s3://b".to_string(), "collections".to_string()),
+                ("s3://b".to_string(), "spill".to_string()),
+            ]
+        );
+        // The bucket root lists everything; the two roots inside it list
+        // their objects again, and those are the repeats.
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 3,
+                bytes: 210
+            }
+        );
+        assert_eq!(
+            scan.duplicates,
+            Line {
+                objects: 2,
+                bytes: 110
+            }
+        );
+        assert_eq!(
+            scan.tenants.get("acme"),
+            Some(&Line {
+                objects: 3,
+                bytes: 210
+            })
+        );
+        assert_eq!(scan.operator.line, Line::default());
+    }
+
+    /// A `file` URL with an authority is relative to the working directory
+    /// (`file://./metadata`, the configuration's built-in default) or a share
+    /// on another machine (`file://server/share`). The object-store crate
+    /// opens neither, so the scan refuses the root and says why, instead of
+    /// failing it at the listing. One written with a single slash
+    /// (`file:/srv/x`) is a `file://` root like `file:///srv/x`, and so is
+    /// `file://localhost/x`: to a URL parser that is this machine's `/x`.
+    ///
+    /// Fails without the refusal at `assert_eq!(sources, …)` and its detail;
+    /// without the single-slash reading at `assert_eq!(directories, …)`.
+    #[tokio::test]
+    async fn a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root() {
+        let bases = roots(vec![
+            root("metadata", "file://./metadata", BaseRole::Other),
+            root("server", "file://server/share/x", BaseRole::Other),
+            root("one-slash", "file:/srv/x", BaseRole::Other),
+            root("localhost", "file://localhost/x", BaseRole::Other),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            ("file://".to_string(), "srv/x/data/acme/t/x.pax".to_string()),
+            5,
+        );
+        lister.objects.insert(
+            ("file://".to_string(), "x/data/acme/t/x.pax".to_string()),
+            7,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(scan.skipped.len(), 2, "{:?}", scan.skipped);
+        let sources: Vec<&str> = scan
+            .skipped
+            .iter()
+            .map(|skipped| skipped.source.as_str())
+            .collect();
+        assert_eq!(sources, vec!["metadata", "server"]);
+        for skipped in &scan.skipped {
+            assert_eq!(skipped.reason, SkipReason::NotALocation);
+            let detail = skipped.detail.as_deref().unwrap_or_default();
+            assert!(detail.contains("file URL with an authority"), "{detail}");
+        }
+        let mut directories: Vec<(String, Vec<String>)> = scan
+            .roots
+            .iter()
+            .map(|root| (root.key_prefix.clone(), root.sources.clone()))
+            .collect();
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                ("srv/x".to_string(), vec!["one-slash".to_string()]),
+                ("x".to_string(), vec!["localhost".to_string()]),
+            ]
+        );
+        assert!(scan.roots.iter().all(|root| root.container == "file://"));
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 2,
+                bytes: 12
+            }
+        );
+        assert!(scan.billable, "{:?}", scan.blockers);
+    }
+
+    /// With `file://` roots included, a collection the catalog records at a
+    /// `file://` location no listed directory covers is reported like one on
+    /// an object store: in that mode those bytes are totalled, so their
+    /// absence must be said. Without the opt-in the location is not looked
+    /// for, for nothing on a local disk is totalled.
+    ///
+    /// Fails without the opt-in reading at
+    /// `assert_eq!(included.uncovered_locations, …)`.
+    #[tokio::test]
+    async fn a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included() {
+        let bases = roots(vec![root(
+            "store",
+            "file:///srv/pdb/d1",
+            BaseRole::CollectionStore,
+        )]);
+        let lister = MemoryLister::new();
+        let rows = vec![row(
+            "77",
+            "orders",
+            Some("acme"),
+            "file:///srv/elsewhere/77",
+            None,
+        )];
+
+        let excluded = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(
+            excluded.uncovered_locations.is_empty(),
+            "{:?}",
+            excluded.uncovered_locations
+        );
+
+        let included = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            included.uncovered_locations,
+            vec![UncoveredLocation {
+                location: "file:///srv/elsewhere/77".to_string(),
+                container: "file://".to_string(),
+                key_prefix: "srv/elsewhere/77".to_string(),
+                collections: vec!["77".to_string()],
+            }]
+        );
+        assert!(!included.billable);
     }
 }
