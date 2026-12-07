@@ -2207,21 +2207,90 @@ fn leading_comments_and_enclosing_parentheses_are_not_the_statement() {
     assert_eq!(dispatchable_statement("(SELECT ')')"), "SELECT ')'");
 }
 
+/// A prepared statement holds one statement, counted as PostgreSQL counts:
+/// one per top-level semicolon and one for what follows the last. A
+/// semicolon inside a literal of any kind, or inside a comment, is none.
 #[test]
-fn single_value_queries_name_their_column_and_set_time_zone_parses() {
-    for (sql, column) in [
-        ("SELECT '16.0' AS SERVER_VERSION", "server_version"),
-        ("SELECT VERSION()", "version"),
-        ("SELECT 'public' AS SEARCH_PATH", "search_path"),
-        ("SELECT CURRENT_SCHEMA()", "current_schema"),
+fn a_parse_message_is_counted_by_its_top_level_semicolons() {
+    for (sql, count) in [
+        ("", 0),
+        ("  -- a comment\n", 0),
+        ("SELECT 1", 1),
+        ("SELECT 1;", 1),
+        ("SELECT 1; -- a trailing comment", 1),
+        ("SELECT 1; SELECT 2", 2),
+        ("SELECT 1;\nSELECT 2;", 2),
+        ("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)", 2),
+        (";;SELECT 1", 3),
+        ("SELECT ';'", 1),
+        ("SELECT \";\"", 1),
+        ("SELECT $$a;b$$", 1),
+        ("SELECT 1 -- ;\n", 1),
+        ("SELECT 1 /* ; */", 1),
+        ("SELECT E'it\\'s;fine'", 1),
     ] {
         assert_eq!(
-            SingleValueQuery::classify(sql).map(SingleValueQuery::column),
-            Some(column),
-            "{sql}"
+            PostgresProtocol::statement_count(sql),
+            Some(count),
+            "{sql:?}"
         );
     }
-    assert_eq!(SingleValueQuery::classify("SELECT 1"), None);
+    // Text that does not tokenize is for the statement's own path to report.
+    assert_eq!(
+        PostgresProtocol::statement_count("SELECT 'unterminated"),
+        None
+    );
+}
+
+#[test]
+fn single_value_queries_name_their_column_and_set_time_zone_parses() {
+    // What the translator makes of a `SHOW`: one text column, named by its
+    // alias. The same alias in a SELECT of the user's is not a setting.
+    for (sql, single, column) in [
+        (
+            "SELECT '16.0' AS SERVER_VERSION",
+            SingleValueQuery::ServerVersion,
+            "server_version",
+        ),
+        (
+            "SELECT 'public' AS SEARCH_PATH",
+            SingleValueQuery::SearchPath,
+            "search_path",
+        ),
+        (
+            "SELECT 'UTC' AS TIMEZONE",
+            SingleValueQuery::TimeZone,
+            "timezone",
+        ),
+        (
+            "SELECT 'UTF8' AS CLIENT_ENCODING",
+            SingleValueQuery::Encoding,
+            "encoding",
+        ),
+    ] {
+        assert_eq!(single.column(), column, "{sql}");
+        assert_eq!(SingleValueQuery::classify(sql, true), Some(single), "{sql}");
+        assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
+    }
+    // Read in any statement: drivers send these as they are.
+    for (sql, single) in [
+        ("SELECT VERSION()", SingleValueQuery::Version),
+        ("SELECT CURRENT_SCHEMA()", SingleValueQuery::CurrentSchema),
+        (
+            "SELECT CURRENT_DATABASE()",
+            SingleValueQuery::CurrentDatabase,
+        ),
+        ("SELECT SESSION_USER", SingleValueQuery::CurrentUser),
+    ] {
+        assert_eq!(
+            SingleValueQuery::classify(sql, false),
+            Some(single),
+            "{sql}"
+        );
+        assert_eq!(SingleValueQuery::classify(sql, true), Some(single), "{sql}");
+    }
+    assert_eq!(SingleValueQuery::classify("SELECT 1", true), None);
+    assert_eq!(SingleValueQuery::classify("SELECT 1", false), None);
     assert_eq!(
         PostgresProtocol::parse_set_parameter("SET TIME ZONE 'UTC'").unwrap(),
         ("timezone".to_string(), "UTC".to_string())

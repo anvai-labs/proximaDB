@@ -850,18 +850,26 @@ enum SingleValueQuery {
 impl SingleValueQuery {
     /// Classify an upper-cased statement (first match wins, as Execute
     /// always dispatched them).
-    fn classify(upper: &str) -> Option<Self> {
+    ///
+    /// `from_show` says the statement is what the translator made of a
+    /// `SHOW`: `SELECT '<value>' AS <setting>`. Only such a statement is read
+    /// by that alias. Left open to every statement, the rule took any
+    /// `SELECT` with the alias, and `SELECT 1 AS timezone` answered `UTC`
+    /// where the other SQL surfaces answer `1`.
+    fn classify(upper: &str, from_show: bool) -> Option<Self> {
         let select = upper.starts_with("SELECT");
-        if upper.contains("AS SERVER_VERSION") {
+        if from_show && upper.contains("AS SERVER_VERSION") {
             Some(Self::ServerVersion)
+        } else if from_show
+            && (upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING"))
+        {
+            Some(Self::Encoding)
+        } else if from_show && upper.contains("AS TIMEZONE") {
+            Some(Self::TimeZone)
+        } else if from_show && upper.contains("AS SEARCH_PATH") {
+            Some(Self::SearchPath)
         } else if upper.contains("VERSION()") {
             Some(Self::Version)
-        } else if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
-            Some(Self::Encoding)
-        } else if upper.contains("AS TIMEZONE") {
-            Some(Self::TimeZone)
-        } else if upper.contains("AS SEARCH_PATH") {
-            Some(Self::SearchPath)
         } else if select && upper.contains("CURRENT_SCHEMA()") {
             Some(Self::CurrentSchema)
         } else if select && upper.contains("CURRENT_DATABASE()") {
@@ -2598,7 +2606,12 @@ impl PostgresProtocol {
                 .await?;
                 break;
             }
-            // Translate each statement to ProximaDB format.
+            // Translate each statement to ProximaDB format. A `SHOW` becomes
+            // a `SELECT`, and only that is answered by its settings.
+            let from_show = statement
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("SHOW ");
             let translated = match self.translator.translate(&statement) {
                 Ok(t) => t,
                 Err(e) => {
@@ -2629,9 +2642,10 @@ impl PostgresProtocol {
             // corrupted (mid-response writes), so we still stop
             // processing subsequent statements in this multi-
             // statement query.
-            let exec_result = std::panic::AssertUnwindSafe(self.execute_query(&translated))
-                .catch_unwind()
-                .await;
+            let exec_result =
+                std::panic::AssertUnwindSafe(self.execute_query(&translated, from_show))
+                    .catch_unwind()
+                    .await;
             match exec_result {
                 Ok(Ok(())) => {}
                 // A FATAL (atomic commit outcome unknown) was already sent: end the
@@ -3244,6 +3258,34 @@ impl PostgresProtocol {
         Ok(())
     }
 
+    /// How many statements a Parse message holds, counted as PostgreSQL
+    /// counts them: one per top-level semicolon, and one more for whatever
+    /// follows the last. The tokenizer knows a semicolon inside a literal (a
+    /// dollar-quoted one included) or a comment for what it is;
+    /// [`Self::split_sql_statements`] reads quotes of one and two only, and
+    /// took `SELECT $$a;b$$` for two statements. `None` where the text does
+    /// not tokenize: the statement's own path reports that.
+    fn statement_count(query: &str) -> Option<usize> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+
+        let tokens = Tokenizer::new(&sqlparser::dialect::GenericDialect {}, query)
+            .tokenize()
+            .ok()?;
+        let semicolons = tokens
+            .iter()
+            .filter(|token| matches!(token, Token::SemiColon))
+            .count();
+        let tail_starts = tokens
+            .iter()
+            .rposition(|token| matches!(token, Token::SemiColon))
+            .map_or(0, |position| position + 1);
+        // Comments and whitespace are tokens too; neither is a statement.
+        let has_tail = tokens[tail_starts..]
+            .iter()
+            .any(|token| !matches!(token, Token::EOF | Token::Whitespace(_)));
+        Some(semicolons + usize::from(has_tail))
+    }
+
     /// Split a multi-statement SQL query on top-level semicolons.
     /// Quote-aware: semicolons inside single- or double-quoted
     /// strings are not statement separators. SQL-style `''`
@@ -3385,11 +3427,14 @@ impl PostgresProtocol {
     /// each query pays exactly once regardless of which path serves it: a
     /// Declined budgeted Execute falls through to
     /// `execute_query_with_controls` UNMETERED (see its comment).
-    async fn execute_query(&mut self, query: &str) -> Result<()> {
+    /// A statement of the simple protocol. `from_show` says it is what the
+    /// translator made of a `SHOW`: only such a statement is answered by the
+    /// settings the translator writes (`SingleValueQuery`).
+    async fn execute_query(&mut self, query: &str, from_show: bool) -> Result<()> {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
-        self.execute_query_with_controls(query, ExecutionControls::default())
+        self.execute_query_with_controls(query, ExecutionControls::default(), from_show)
             .await
     }
 
@@ -3436,6 +3481,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         mut controls: ExecutionControls,
+        from_show: bool,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -3449,7 +3495,8 @@ impl PostgresProtocol {
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
-        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls));
+        let execution =
+            Box::pin(self.execute_query_with_controls_inner(query, controls, from_show));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -3467,6 +3514,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         controls: ExecutionControls,
+        from_show: bool,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
@@ -3526,7 +3574,7 @@ impl PostgresProtocol {
         // Handle SHOW commands converted to SELECT, and the other one-value
         // queries drivers send. Describe reports the same column
         // (`SingleValueQuery::column`), so both protocols agree.
-        if let Some(single) = SingleValueQuery::classify(&upper) {
+        if let Some(single) = SingleValueQuery::classify(&upper, from_show) {
             let value = match single {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
@@ -3627,16 +3675,15 @@ impl PostgresProtocol {
             // single-table path below reads a table name off the text it does
             // not have. It must not fall through to the empty answer below,
             // which reads as a successful query that returned nothing.
-            if super::relational_pipeline::constant_selects_are_evaluated()
-                && super::relational_pipeline::is_from_less_select(dispatchable_statement(query))
-            {
+            if Self::from_less_select_is_refused(query) {
                 return self
                     .send_error(
                         "ERROR",
                         "0A000",
                         "SELECT without FROM is supported only for an expression that names no \
-                         relation: this statement names a relation, a wildcard or a subquery, \
-                         which the engine does not lower without a FROM (TD-PGEXT-1).",
+                         relation: this statement names a relation, a wildcard or a subquery (a \
+                         parenthesised operand of a set operation counts as a subquery), which \
+                         the engine does not lower without a FROM (TD-PGEXT-1).",
                     )
                     .await;
             }
@@ -3679,8 +3726,29 @@ impl PostgresProtocol {
                 };
             }
 
-            // Default: return empty result for unknown queries
-            return self.send_empty_result().await;
+            // Nothing served this SELECT. The default used to be an empty
+            // result, which reads as a successful query that returned
+            // nothing: `SELECT 1 FROM` answered it on both protocols. It is
+            // an error: the parser's words where the statement is not SQL,
+            // and otherwise that no path serves it.
+            return match sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::GenericDialect {},
+                query,
+            ) {
+                Err(error) => {
+                    self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                        .await
+                }
+                Ok(_) => {
+                    self.send_error(
+                        "ERROR",
+                        "0A000",
+                        "this SELECT is served by no path of the server (TD-PGEXT-1); run \
+                         the server with RUST_LOG=proximadb=debug to see why each declined it",
+                    )
+                    .await
+                }
+            };
         }
 
         if (upper.starts_with("CREATE ")
@@ -3913,7 +3981,8 @@ impl PostgresProtocol {
                     .to_ascii_uppercase()
                     .starts_with("SELECT")
                 {
-                    Box::pin(self.execute_query_with_controls_inner(&translated, controls)).await
+                    Box::pin(self.execute_query_with_controls_inner(&translated, controls, true))
+                        .await
                 } else {
                     self.send_error(
                         "ERROR",
@@ -4565,14 +4634,13 @@ impl PostgresProtocol {
     /// cases answer (version/settings/catalog introspection)? Both Describe's
     /// classification and the portal legacy branch must exclude these — one
     /// predicate so the two cannot drift.
-    fn is_pre_dispatch_special(upper: &str) -> bool {
-        const SPECIAL: [&str; 13] = [
-            "AS SERVER_VERSION",
+    ///
+    /// `from_show` says the statement is what the translator made of a
+    /// `SHOW`: the `AS <setting>` aliases are read in that statement alone,
+    /// as in [`SingleValueQuery::classify`].
+    fn is_pre_dispatch_special(upper: &str, from_show: bool) -> bool {
+        const OF_ANY_STATEMENT: [&str; 8] = [
             "VERSION()",
-            "AS SERVER_ENCODING",
-            "AS CLIENT_ENCODING",
-            "AS TIMEZONE",
-            "AS SEARCH_PATH",
             "CURRENT_SCHEMA()",
             "CURRENT_DATABASE()",
             "CURRENT_USER",
@@ -4581,8 +4649,29 @@ impl PostgresProtocol {
             "FROM INFORMATION_SCHEMA",
             "PG_SETTINGS",
         ];
-        SPECIAL.iter().any(|marker| upper.contains(marker))
+        const OF_A_SHOW_TRANSLATION: [&str; 5] = [
+            "AS SERVER_VERSION",
+            "AS SERVER_ENCODING",
+            "AS CLIENT_ENCODING",
+            "AS TIMEZONE",
+            "AS SEARCH_PATH",
+        ];
+        OF_ANY_STATEMENT.iter().any(|marker| upper.contains(marker))
+            || (from_show
+                && OF_A_SHOW_TRANSLATION
+                    .iter()
+                    .any(|marker| upper.contains(marker)))
             || crate::services::CatalogIntrospectionService::is_catalog_query(upper)
+    }
+
+    /// A `SELECT` without `FROM` that the engine does not take: it names a
+    /// relation, a wildcard or a subquery. Execute answers it with an error
+    /// (TD-PGEXT-1), so nothing else may describe or serve it: the
+    /// single-table reader reads a table name off the text, a comment's as
+    /// well as a clause's.
+    fn from_less_select_is_refused(query: &str) -> bool {
+        super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_from_less_select(dispatchable_statement(query))
     }
 
     fn legacy_unsupported_from_shape(upper: &str) -> Option<&'static str> {
@@ -7818,12 +7907,16 @@ impl PostgresProtocol {
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
         let query = dispatchable_statement(query);
+        // Only what the translator makes of a `SHOW` is read by its
+        // `AS <setting>` alias.
+        let from_show = query.to_ascii_uppercase().starts_with("SHOW ");
         let translated_show;
-        let query = if query.to_ascii_uppercase().starts_with("SHOW ") {
+        let query = if from_show {
             match self.translator.translate(query) {
                 Ok(translated) => {
                     translated_show = translated;
-                    if SingleValueQuery::classify(&translated_show.to_ascii_uppercase()).is_none()
+                    if SingleValueQuery::classify(&translated_show.to_ascii_uppercase(), true)
+                        .is_none()
                         && let Some((column, _)) =
                             Self::extract_simple_constant_select(&translated_show)
                     {
@@ -7840,7 +7933,7 @@ impl PostgresProtocol {
         } else {
             query
         };
-        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase()) {
+        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase(), from_show) {
             return DescribedShape::Fields(vec![(
                 FieldDescription::new(single.column(), PgType::Text),
                 PgType::Text,
@@ -7870,7 +7963,7 @@ impl PostgresProtocol {
         // the SAME shared predicate the portal legacy branch excludes by
         // (TD-PGPORTAL-1 review round 2, N1): Describe's classification and
         // Execute's routing must not drift apart.
-        if Self::is_pre_dispatch_special(&upper) {
+        if Self::is_pre_dispatch_special(&upper, from_show) {
             return DescribedShape::Unknown;
         }
         // A FROM-less SELECT that names no relation is evaluated by the engine
@@ -7881,6 +7974,12 @@ impl PostgresProtocol {
             && super::relational_pipeline::is_constant_select(query)
         {
             return self.describe_constant_select(query).await;
+        }
+        // A FROM-less SELECT the engine does not take is an error at Execute.
+        // It has no columns to describe, and the single-table reader further
+        // down must not find one in a comment (`SELECT * -- FROM t`).
+        if Self::from_less_select_is_refused(query) {
+            return DescribedShape::Unknown;
         }
         let Some(dml_service) = self.dml_service.clone() else {
             return DescribedShape::Unknown;
@@ -8115,6 +8214,20 @@ impl PostgresProtocol {
 
         // Read query string
         let query = self.read_cstring(&mut cursor)?;
+
+        // PostgreSQL: "cannot insert multiple commands into a prepared
+        // statement". A simple Query message runs each of its statements; a
+        // prepared statement is one. The rest of the message used to be
+        // dropped, and Execute answered an empty result.
+        if Self::statement_count(&query).is_some_and(|count| count > 1) {
+            self.send_error(
+                "ERROR",
+                "42601",
+                "cannot insert multiple commands into a prepared statement",
+            )
+            .await?;
+            return Ok(());
+        }
 
         // Read parameter types count
         let param_count = cursor.get_i16() as usize;
@@ -8560,6 +8673,7 @@ impl PostgresProtocol {
         self.execute_query_with_controls(
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
+            false,
         )
         .await
     }
@@ -8575,7 +8689,13 @@ impl PostgresProtocol {
         query: &str,
         max_rows: i32,
     ) -> Result<PortalFastPathOutcome> {
+        // A one-value query drivers send (`SELECT version()`,
+        // `current_schema()`, …) is the dispatcher's to answer, before any
+        // executor. The pipeline takes FROM-less SELECTs now, so without this
+        // gate it evaluated them instead, with another column than Describe
+        // reported: `version()` where Describe said `version`.
         if query.trim_start().to_uppercase().starts_with("SELECT")
+            && SingleValueQuery::classify(&query.trim().to_uppercase(), false).is_none()
             && let Some(result) = {
                 let cancellation_flag = self.session.read().await.cancellation_flag.clone();
                 cancellation_flag.store(false, Ordering::Relaxed);
@@ -8636,7 +8756,10 @@ impl PostgresProtocol {
             // finding 2): special cases and catalog introspection keep
             // their own handlers; unsupported FROM shapes keep the
             // actionable 0A000 instead of a misparsed-table XX000.
-            && !Self::is_pre_dispatch_special(&upper)
+            && !Self::is_pre_dispatch_special(&upper, false)
+            // A FROM-less SELECT that names a relation is an error at Execute
+            // (TD-PGEXT-1): this reader must not find its table in a comment.
+            && !Self::from_less_select_is_refused(query)
             && Self::legacy_unsupported_from_shape(&upper).is_none()
             && let Some(table_name) = self.extract_table_name(query)
             && matches!(

@@ -901,7 +901,10 @@ fn select_without_from_keyword(sql: &str) -> bool {
 fn query_names_no_relation(query: &SqlQuery) -> bool {
     // Clauses a FROM-less SELECT never has: a CTE names relations for its
     // body, and row locks, dialect settings, a format clause and pipe
-    // operators belong to other dialects' table reads.
+    // operators belong to other dialects' table reads. Of these the generic
+    // parser accepts pipe operators alone (`SELECT 1 |> WHERE 1 = 1`); the
+    // other four are a second line behind its syntax error, and removed
+    // alone each turns no test red.
     if query.with.is_some()
         || !query.locks.is_empty()
         || query.for_clause.is_some()
@@ -7979,6 +7982,11 @@ mod tests {
             "SELECT (SELECT 1)",
             "SELECT 1 WHERE EXISTS (SELECT 1)",
             "SELECT 1 IN (SELECT 1)",
+            "SELECT 1 UNION (SELECT 2)",
+            "SELECT * INTO out",
+            // A pipe operator is the one of the second-line clauses the
+            // generic parser accepts.
+            "SELECT 1 |> WHERE 1 = 1",
         ] {
             assert!(!is_constant_select(sql), "not a constant select: {sql}");
         }
@@ -8008,8 +8016,21 @@ mod tests {
             "SELECT\n*",
             "SELECT\t(SELECT 1)",
             "SELECT/**/(SELECT 1)",
+            "SELECT 1 UNION (SELECT 2)",
+            "SELECT 1 |> WHERE 1 = 1",
         ] {
             assert!(is_from_less_select(sql), "FROM-less: {sql:?}");
+        }
+        // A FROM the single-table reader cannot see in the text (no space
+        // after the keyword) is a FROM all the same: these are not refused as
+        // FROM-less. They reach the dispatcher's default, which is an error.
+        for sql in [
+            "SELECT id FROM(t)",
+            "SELECT id FROM\tt",
+            "SELECT id FROM/* c */t",
+            "SELECT * FROM\nt WHERE id = 1",
+        ] {
+            assert!(!is_from_less_select(sql), "has a FROM: {sql:?}");
         }
         for sql in [
             "SELECT * FROM t",
