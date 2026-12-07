@@ -99,6 +99,33 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   are counted with the SQL tokenizer, so a semicolon inside a literal (`$$a;b$$` too) or a
   comment is not a separator. The simple protocol runs each statement of its message, as it
   always did (`a_prepared_statement_holds_one_statement`).
+* The dispatcher's text rules read a statement outside its string literals, quoted identifiers
+  and comments, and only a `SELECT` is a catalog query. Read as words, `FROM PG_CATALOG` in a
+  value took `INSERT … VALUES (1, 'FROM PG_CATALOG.x')` for one: it was acknowledged with
+  `SELECT 0` and not run, as an `UPDATE` or a `DELETE` carrying the words was not, and an
+  `INSERT` carrying `version()` answered the version string
+  (`a_value_that_names_a_catalog_or_a_setting_is_a_value`). A FROM-less `SELECT` is evaluated
+  before the catalog shortcuts, on every path: `SELECT 'pg_catalog.pg_index'` was an empty
+  result on two of them and a row after an empty RowDescription on a row-limited Execute.
+* pgwire's one-value answers are for the statements drivers send, whole: `SELECT version()`,
+  `SELECT current_schema()`, `SELECT current_database()`, `SELECT current_user`,
+  `SELECT session_user`, and the two `pg_settings` lookups. Each of those names in any other
+  statement is a name: `SELECT 1, version()` is the engine's, in two columns
+  (`a_one_value_answer_is_for_the_whole_statement`).
+* ROLLBACK and COMMIT pass the failed-transaction gate of the portal path. Sent through Parse,
+  Bind and Execute in a failed transaction they were refused 25P02 like every other statement,
+  so a client that sends them that way could never leave the transaction
+  (`rollback_sent_through_a_portal_ends_a_failed_transaction`). A FROM-less `SELECT` that fails
+  inside a transaction makes that reachable from any client.
+* An Execute for a portal that was never bound is 34000, and a Bind for a statement that was
+  never parsed is 26000, as in PostgreSQL: each answered a success before, `SELECT 0` and
+  BindComplete (`an_unbound_portal_and_an_unparsed_statement_are_errors`).
+* A statement may name at most 65,535 parameters, the number a Bind message can carry. Parse
+  answers 54000 beyond it: each parameter was given a type there, one allocation per index, so
+  `SELECT $50000000` grew the server by 3.8 GB in 2.5 s
+  (`a_statement_naming_more_parameters_than_a_bind_can_carry_is_refused`).
+* `SHOW server_encoding` and `SHOW client_encoding` name their columns as PostgreSQL does. Both
+  were named `encoding`.
 * The settings a `SHOW` is translated to (`SELECT 'UTC' AS timezone`) are read by their alias in
   a `SHOW`'s translation alone. Open to every statement, the rule answered `SELECT 1 AS timezone`
   with `UTC` and `SELECT 'x' AS server_version` with the compatibility string, where the other
@@ -117,10 +144,19 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   cell (`arrow_cell_to_proxima`, `D::Null`). It fell through the conversion's match before and
   read as an empty string. The conversion is the DataFusion route's for table data too, so a
   `Null`-typed column of a MATERIALIZEd table's answer reads NULL there as well.
-* Describe plans the statement at Parse. Describe(statement) precedes Bind, so a `$N`
-  parameter is planned as NULL there (the column list and the types inferred around it), and
-  Bind resolves the bound statement's own columns for Describe(portal) and the binary cell
-  encoding. Describe(statement), Describe(portal) and Execute agree. That is read off the wire
+* Describe plans the statement at Parse. Describe(statement) precedes Bind, so there a `$N`
+  parameter is planned as `CAST(NULL AS <type>)`, of the type the client declared or, left
+  undeclared, of the inferred one (text, unless the statement casts it). Bind renders the value
+  as a literal of the same type (`'41'::INTEGER`), so the statement planned at Parse and the
+  one bound for Execute have one type per column, and a client that decodes by what
+  Describe(statement) reported reads what Execute sent. Bind takes the bound statement's own
+  column names for Describe(portal) and the binary cell encoding. Where the bound statement's
+  column types still differ from the described ones — a parameter whose type the engine has no
+  SQL type for, bytea among them — Execute is refused with 0A000, `cached plan must not change
+  result type`, as PostgreSQL refuses a plan that changed its type. Planned with bare NULLs
+  and bound as text literals, `SELECT $1 UNION ALL SELECT $2::BIGINT` with two int8
+  parameters was described `bigint` and sent as text, and a binary client read other numbers
+  (`a_from_less_select_sends_what_its_description_said`). That is read off the wire
   (`the_portal_of_a_parameterised_from_less_select_is_described_as_it_is_executed`), because
   tokio-postgres never asks for a portal to be described. A statement written inside
   parentheses is unwrapped before Parse, Bind and Execute alike: keyed on the text as written,
@@ -152,7 +188,8 @@ Remaining after this fix:
   reader finds its table in the text after `FROM` and a space (`extract_table_name`). Reading
   the table from the parse tree, or letting the pipeline take the statement, closes it.
 * A `pg_catalog` or `information_schema` SELECT the catalog service does not serve still answers
-  an empty result: the dispatcher's compatibility shorthand for them is unchanged.
+  an empty result: the dispatcher's compatibility shorthand for them is unchanged. It is the one
+  `SELECT` left that is answered with an empty result as success.
 * A statement that does not parse but has `FROM <name>` in its text
   (`SELECT 1 UNION VALUES (SELECT id FROM t)`, `SELECT 1 |> SELECT * FROM t`) is read by the
   legacy single-table reader off its text and fails with that reader's error: 42P01, `Table 't)'
@@ -161,11 +198,12 @@ Remaining after this fix:
   (see two bullets above).
 * `(/* inner */ SELECT $1::INTEGER)` is 42601: the unwrapping of enclosing parentheses does not
   look past a comment inside them (unchanged).
-* A parameter is bound as a quoted text literal, server-wide, so `$1 + 1` reaches the engine as
-  `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
-  types`) where PostgreSQL computes with the parameter's type; cast the parameter
-  (`$1::INTEGER + 1`). Describe of a parameterised FROM-less SELECT plans every parameter as
-  NULL and Bind resolves the bound statement's columns, so the three messages agree either way.
+* A parameter is bound as a quoted text literal on every path but a FROM-less `SELECT`'s,
+  where it is a literal of its type (`$1 + 1` with an int4 parameter is 42). Elsewhere, and
+  for a parameter of a FROM-less `SELECT` left undeclared and uncast (inferred text), `$1 + 1`
+  reaches the engine as `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8
+  + Int64 to valid types`) where PostgreSQL computes with the parameter's type; cast the
+  parameter (`$1::INTEGER + 1`).
 * Integer overflow is not detected: `2147483647 + 1` is `2147483648` (widened), and a sum past
   the 64-bit range wraps in silence (`9223372036854775807 + 1` is `-9223372036854775808`);
   PostgreSQL answers 22003 for both. The engine's arithmetic on table data behaves the same
@@ -182,9 +220,23 @@ Remaining after this fix:
   transaction_isolation` and `SHOW ALL`, which the table has no entry for either, answer one row
   holding an empty string, where PostgreSQL gives the setting's value and every setting
   (unchanged).
-* The one-value statements are matched on a name anywhere in the statement, so
-  `SELECT current_schema() || $1` is answered with the schema alone and a column named
-  `current_schema` (unchanged from before this fix).
+* Found while testing this, not changed, both in the legacy single-table reader
+  (`execute_relational_query`, `src/network/postgres/protocol.rs`): it sorts `ORDER BY` keys
+  by their text encoding, so `ORDER BY id` on an integer column returns 1, 2, 20, 3, 30 (read in
+  the code and observed over pgwire on 2026-12-07); and it reads a literal on the left of a
+  `WHERE` predicate as a column (`WHERE 'x' <> 'version()'` fails XX000, `Column ''x'' does not
+  exist in table`). The first is its own fix.
+* A Parse is neither rate-limited nor inside the request's I/O trace, and it plans the
+  statement there: about 0.25 ms per expression, 37 ms for a `SELECT` of 2,000 expressions.
+* A constant `SELECT` is materialised whole before it is sent, with no row or byte cap: a
+  400 MB payload took 3.6 GB above the baseline, and REST reports `rows_scanned: 1` for it.
+* `EXPLAIN SELECT 1` reports `compute_route: Native(Volcano)`: the route prediction predates
+  the evaluation, which runs on the DataFusion engine, and a single-table read shows the same
+  stale prediction.
+* `SHOW<TAB>timezone` is 42601: the translator and pgwire recognise `SHOW` only before a space.
+* A quoted function name that contains `'` garbles the 42883 message.
+* Describe of an unknown unnamed portal answers an empty RowDescription, where PostgreSQL
+  answers 34000.
 * The simple protocol's statement splitter reads quotes of one and two, so a semicolon inside
   a dollar-quoted string ends a statement there: `SELECT $$a;b$$` is 42601 over the simple
   protocol and is evaluated over the extended one (unchanged; the count Parse makes uses the
@@ -198,7 +250,8 @@ Remaining after this fix:
 * Found while building this fix, not changed: `pgvector_params::infer_param_types` allocates one
   type per placeholder index with no upper bound, so a statement that names `$(N)` for a huge
   N makes the server grow a vector to N entries at Parse
-  (`src/network/postgres/pgvector_params.rs:23-48`). Read, not run.
+  (`src/network/postgres/pgvector_params.rs:23-48`). Bounded now by the Parse-time refusal of
+  more than 65,535 parameters; the function itself is unchanged.
 * Found while reviewing this fix, not changed: the default `storage.metadata_url` is
   `file://metadata`, relative to the process's working directory, and `data_dir` alone does not
   move it (`src/services/catalog_backend_choice.rs`, `SystemCatalogLocal`). A server test that

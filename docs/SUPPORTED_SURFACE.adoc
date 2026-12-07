@@ -241,7 +241,11 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   session's schema. A FROM-less SELECT that names a relation — a scalar subquery, `EXISTS`, a
   CTE, a table function — is not evaluated this way: over pgwire it is an error (0A000), never an
   empty result, as is every other `SELECT` that no path serves, and a prepared statement holds
-  one statement, as in PostgreSQL (TD-PGEXT-1). A build without the `datafusion-integration` feature (not the default) still
+  one statement, as in PostgreSQL. One kind of `SELECT` still answers an empty result there, as
+  it always has: a catalog `SELECT` the catalog service does not serve. A statement is read
+  outside its string literals for all of this, so a value that says `FROM PG_CATALOG` or
+  `version()` is a value, and a FROM-less `SELECT`'s parameters are of the types its
+  description reported (TD-PGEXT-1). A build without the `datafusion-integration` feature (not the default) still
   answers with the statement's text.
 * *Apache Calcite*, if adopted, is an *internal* federated-SQL planner behind pgwire and the
   Federated path — not a client surface, and not a substitute for the non-SQL languages.
