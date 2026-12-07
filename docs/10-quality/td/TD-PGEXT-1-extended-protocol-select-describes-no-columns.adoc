@@ -82,7 +82,33 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   The other surfaces already answered it with an error. Whether a statement has a
   `FROM` is decided on its parse tree (`relational_pipeline::is_from_less_select`),
   and the error is answered before the single-table path, which read a table name
-  out of a comment.
+  out of a comment. One predicate decides it (`PostgresProtocol::from_less_select_is_refused`),
+  and nothing else describes or serves such a statement: neither Describe nor the portal's
+  single-table reader, which with a row limit read the table a comment named
+  (`a_table_named_only_in_a_comment_is_neither_described_nor_read`). A parenthesised operand of
+  a set operation (`SELECT 1 UNION (SELECT 2)`) is a nested query to the detector and is refused
+  the same way, and so is a pipe operator (`SELECT 1 |> WHERE 1 = 1`).
+* A `SELECT` that reaches the end of the dispatcher is an error, where it was an empty result
+  with `SELECT 0`: 42601 with the parser's words where the statement is not SQL
+  (`SELECT 1 FROM`), and otherwise 0A000, that no path serves it
+  (`a_select_that_nothing_serves_is_an_error_never_an_empty_answer`). What reaches it is listed
+  under "Remaining" below.
+* A prepared statement holds one statement, as in PostgreSQL: a Parse message with several is
+  refused at Parse with 42601, `cannot insert multiple commands into a prepared statement`. The
+  rest of the message used to be dropped, and Execute answered an empty result. The statements
+  are counted with the SQL tokenizer, so a semicolon inside a literal (`$$a;b$$` too) or a
+  comment is not a separator. The simple protocol runs each statement of its message, as it
+  always did (`a_prepared_statement_holds_one_statement`).
+* The settings a `SHOW` is translated to (`SELECT 'UTC' AS timezone`) are read by their alias in
+  a `SHOW`'s translation alone. Open to every statement, the rule answered `SELECT 1 AS timezone`
+  with `UTC` and `SELECT 'x' AS server_version` with the compatibility string, where the other
+  SQL surfaces evaluate them
+  (`a_show_translation_is_answered_by_its_setting_and_no_other_select_is`). The one-value
+  statements drivers send as they are stay pgwire's own answers on every path, a row-limited
+  Execute included: the pipeline's portal fast path runs ahead of the dispatcher, and with the
+  pipeline taking FROM-less SELECTs it evaluated `version()` under the column `version()` where
+  Describe said `version`, and failed `current_schema()` with 42883
+  (`the_one_value_statements_drivers_send_answer_the_same_with_a_row_limit`).
 * Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
   so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
   unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
@@ -106,14 +132,23 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
 
 Remaining after this fix:
 
-* A FROM-less SELECT that names a relation (`SELECT (SELECT max(id) FROM t)`) is not a constant
-  select and keeps its path — and that path is broken on both protocols, independently of this
-  fix: the shared relational frontend declines every FROM-less outer SELECT (`SELECT without
-  FROM`), and pgwire's legacy path then reads the statement off its text — the table name
-  includes the closing parenthesis (42P01, `Table 't)' does not exist`), and `SELECT 1 WHERE
-  EXISTS (SELECT 1 FROM t)` is read as a column list (42703, `Column '1' does not exist`).
-  Lowering a FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work
-  that would close it.
+* A FROM-less SELECT that names a relation (`SELECT (SELECT max(id) FROM t)`) is evaluated
+  nowhere: the shared relational frontend declines every FROM-less outer SELECT. Over pgwire it
+  is refused with 0A000 on both protocols, described with no column and served by no reader.
+  Before the refusal, the legacy path read the statement off its text: the table name included
+  the closing parenthesis (42P01, `Table 't)' does not exist`), and `SELECT 1 WHERE EXISTS
+  (SELECT 1 FROM t)` was read as a column list (42703, `Column '1' does not exist`). Lowering a
+  FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work that would
+  close it — and would make `SELECT 1 UNION (SELECT 2)`, which PostgreSQL answers, an answer
+  too.
+* A plain single-table read whose `FROM` is not followed by a space — `SELECT id FROM(t)`,
+  `FROM` and a tab, `FROM` and a newline before the table — is served by no path, and over
+  pgwire it is an error (0A000) where it was an empty result. The relational pipeline leaves a
+  simple single-table SELECT to the legacy reader (`query_engages_relational_engine`), and that
+  reader finds its table in the text after `FROM` and a space (`extract_table_name`). Reading
+  the table from the parse tree, or letting the pipeline take the statement, closes it.
+* A `pg_catalog` or `information_schema` SELECT the catalog service does not serve still answers
+  an empty result: the dispatcher's compatibility shorthand for them is unchanged.
 * A parameter is bound as a quoted text literal, server-wide, so `$1 + 1` reaches the engine as
   `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
   types`) where PostgreSQL computes with the parameter's type; cast the parameter
@@ -131,7 +166,23 @@ Remaining after this fix:
   data too.
 * `SHOW TRANSACTION ISOLATION` and `SHOW TIME ZONE`, which PostgreSQL accepts, are missing from
   the SHOW translation table, and the statement they translate to does not parse. Before this
-  fix the dispatcher answered with a row holding an empty string; it is now 42601.
+  fix the dispatcher answered with a row holding an empty string; it is now 42601. `SHOW
+  transaction_isolation` and `SHOW ALL`, which the table has no entry for either, answer one row
+  holding an empty string, where PostgreSQL gives the setting's value and every setting
+  (unchanged).
+* The one-value statements are matched on a name anywhere in the statement, so
+  `SELECT current_schema() || $1` is answered with the schema alone and a column named
+  `current_schema` (unchanged from before this fix).
+* The simple protocol's statement splitter reads quotes of one and two, so a semicolon inside
+  a dollar-quoted string ends a statement there: `SELECT $$a;b$$` is 42601 over the simple
+  protocol and is evaluated over the extended one (unchanged; the count Parse makes uses the
+  tokenizer).
+* Describe of a `SHOW` the translation table has no entry for reports one text column under the
+  setting's name, and Execute then fails the statement it was translated to (`SHOW TIME ZONE`)
+  or answers it with an empty string. Unchanged.
+* Planning failures the engine reports without a class of their own are XX000 with the engine's
+  message: `SELECT 1 ORDER BY 2` (PostgreSQL: 42P10), `sqrt(-1)` and an invalid regular
+  expression (2201F, 2201B).
 * Found while building this fix, not changed: `pgvector_params::infer_param_types` allocates one
   type per placeholder index with no upper bound, so a statement that names `$(N)` for a huge
   N makes the server grow a vector to N entries at Parse
