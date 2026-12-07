@@ -14,7 +14,10 @@
 //! object-store crate in production, tests inject an in-memory one), the
 //! catalog rows and the outcome of the read that produced them
 //! ([`CatalogInput`]), and the clock. Nothing here opens a catalog, resolves a
-//! tenant, reads the environment or persists a result. There is no schedule
+//! tenant or persists a result. The environment is read through the injected
+//! lookup alone, with one thing beside it: the production lister opens each
+//! store through the object-store crate, and that crate takes its
+//! credentials and options from the process environment. There is no schedule
 //! and no endpoint in this slice.
 //!
 //! # The roots
@@ -65,7 +68,15 @@
 //! whose page is one request, and a lower bound on the provider's own requests
 //! with [`ObjectStoreLister`], where one call is at least one request. A
 //! lister that repeats a continuation it already returned fails its root
-//! instead of looping.
+//! instead of looping, and so does one whose continuations never end: a
+//! directory is followed for at most [`ScanOptions::max_pages_per_directory`]
+//! requests ([`DEFAULT_MAX_PAGES_PER_DIRECTORY`] unless set), and the root
+//! fails at the limit.
+//!
+//! The scan holds what it lists in memory. The production lister returns a
+//! whole root as one page, and the scan keeps the key of every object it has
+//! totalled, so that an object under two roots is counted once. A scan of ten
+//! million keys is several gigabytes of memory. Streaming is not built here.
 //!
 //! # What makes a scan billable
 //!
@@ -219,7 +230,13 @@ impl StorageRoot {
         let base = ConfiguredBase::from_url(trimmed, role);
         let kind = match trimmed.split_once("://") {
             None => RootKind::LocalPath,
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => RootKind::File,
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
+                if base.is_some() {
+                    RootKind::File
+                } else {
+                    RootKind::NotALocation
+                }
+            }
             Some(_) if base.is_some() => RootKind::ObjectStore,
             Some(_) => RootKind::NotALocation,
         };
@@ -631,6 +648,16 @@ pub enum ListError {
     RepeatedContinuation {
         /// The repeated continuation.
         token: String,
+    },
+    /// The lister kept issuing continuations, and the scan stopped at the
+    /// page limit it was given.
+    PageLimit {
+        /// The directory's container.
+        container: String,
+        /// The directory's prefix.
+        key_prefix: String,
+        /// The limit that was reached.
+        pages: u64,
     },
 }
 
@@ -1151,7 +1178,16 @@ pub struct ScanOptions {
     /// local directory is the operator's disk. Tests and local-disk
     /// deployments turn it on.
     pub include_file_roots: bool,
+    /// The most listing requests the scan makes for one directory before it
+    /// fails that root. `None` is [`DEFAULT_MAX_PAGES_PER_DIRECTORY`]. A lister
+    /// that keeps issuing continuations never has the scan loop.
+    pub max_pages_per_directory: Option<u64>,
 }
+
+/// The most listing requests a scan makes for one directory unless asked
+/// otherwise. A page holds at least one object, so this admits a billion
+/// objects under one prefix.
+pub const DEFAULT_MAX_PAGES_PER_DIRECTORY: u64 = 1_000_000;
 
 /// The catalog rows a scan is given, and the outcome of the read that
 /// produced them.
@@ -1333,16 +1369,27 @@ fn uncovered_locations(
 }
 
 /// List one directory to its last page, totalling every object it returns.
+///
+/// No more than `max_pages` listing requests are made for the directory: a
+/// lister whose continuations never end fails it at that limit.
 async fn list_directory(
     lister: &dyn Lister,
     directory: &Directory,
     report: &mut ScannedRoot,
     view: &CatalogView,
     totals: &mut Totals,
+    max_pages: u64,
 ) -> Result<(), ListError> {
     let mut continuation: Option<PageToken> = None;
     let mut returned: HashSet<PageToken> = HashSet::new();
     loop {
+        if report.requests >= max_pages {
+            return Err(ListError::PageLimit {
+                container: directory.container.clone(),
+                key_prefix: directory.key_prefix.clone(),
+                pages: max_pages,
+            });
+        }
         // A request that fails was still made.
         report.requests += 1;
         let page = match &continuation {
@@ -1466,8 +1513,18 @@ pub async fn scan(
             bytes: 0,
             state: RootState::Listed,
         };
-        if let Err(error) =
-            list_directory(lister, &directory, &mut report, &view, &mut totals).await
+        let max_pages = options
+            .max_pages_per_directory
+            .unwrap_or(DEFAULT_MAX_PAGES_PER_DIRECTORY);
+        if let Err(error) = list_directory(
+            lister,
+            &directory,
+            &mut report,
+            &view,
+            &mut totals,
+            max_pages,
+        )
+        .await
         {
             report.state = RootState::Failed { error };
         }
@@ -2831,6 +2888,7 @@ mod tests {
             tick_clock(),
             ScanOptions {
                 include_file_roots: true,
+                ..ScanOptions::default()
             },
         )
         .await;
@@ -3397,6 +3455,7 @@ mod tests {
             tick_clock(),
             ScanOptions {
                 include_file_roots: true,
+                ..ScanOptions::default()
             },
         )
         .await;
@@ -3626,5 +3685,206 @@ mod tests {
                     error: "catalog unavailable".to_string()
                 })
         );
+    }
+    /// The same key under the same prefix in two containers is two objects:
+    /// only a key in one container is one object.
+    ///
+    /// Fails without the container in the seen key at `assert_eq!(scan.total,
+    /// …)`, which would then count one object.
+    #[tokio::test]
+    async fn the_same_key_in_two_containers_is_two_objects() {
+        let bases = roots(vec![
+            root("one", "s3://b1/d", BaseRole::CollectionStore),
+            root("two", "s3://b2/d", BaseRole::CollectionStore),
+        ]);
+        let rows = vec![
+            row("77", "orders", Some("acme"), "s3://b1/d", None),
+            row("78", "orders", Some("globex"), "s3://b2/d", None),
+        ];
+        let mut lister = MemoryLister::new();
+        lister
+            .objects
+            .insert(("s3://b1".to_string(), "d/77/seg.pax".to_string()), 500);
+        lister
+            .objects
+            .insert(("s3://b2".to_string(), "d/78/seg.pax".to_string()), 700);
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 2,
+                bytes: 1_200
+            }
+        );
+        assert_eq!(scan.duplicates, Line::default());
+        assert_eq!(
+            scan.tenants.get("acme"),
+            Some(&Line {
+                objects: 1,
+                bytes: 500
+            })
+        );
+        assert_eq!(
+            scan.tenants.get("globex"),
+            Some(&Line {
+                objects: 1,
+                bytes: 700
+            })
+        );
+    }
+
+    /// A lister whose every page is empty and carries a continuation it never
+    /// issued before: the scan stops at the page limit and fails the root.
+    ///
+    /// Fails without the limit at `assert_eq!(scan.roots[0].requests, 3)`,
+    /// and without the root failing at `assert!(!scan.billable)`.
+    #[tokio::test]
+    async fn a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit() {
+        struct EndlessLister(AtomicU64);
+        #[async_trait]
+        impl Lister for EndlessLister {
+            async fn list(&self, _container: &str, _prefix: &str) -> Result<ListedPage, ListError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(empty_page(self.0.load(Ordering::SeqCst)))
+            }
+            async fn list_next(
+                &self,
+                _container: &str,
+                _prefix: &str,
+                _from: &PageToken,
+            ) -> Result<ListedPage, ListError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(empty_page(self.0.load(Ordering::SeqCst)))
+            }
+        }
+        fn empty_page(n: u64) -> ListedPage {
+            ListedPage {
+                objects: Vec::new(),
+                next: Some(PageToken(format!("continuation-{n}"))),
+            }
+        }
+
+        let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
+        let lister = EndlessLister(AtomicU64::new(0));
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                max_pages_per_directory: Some(3),
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(lister.0.load(Ordering::SeqCst), 3);
+        assert_eq!(scan.roots[0].requests, 3);
+        assert_eq!(
+            scan.roots[0].state,
+            RootState::Failed {
+                error: ListError::PageLimit {
+                    container: "s3://b".to_string(),
+                    key_prefix: "d1".to_string(),
+                    pages: 3,
+                }
+            }
+        );
+        assert_eq!(scan.requests, 3);
+        assert!(!scan.billable);
+        assert!(matches!(scan.blockers[..], [Blocker::RootFailed { .. }]));
+
+        // Left at its default, the limit is a billion objects' worth of pages.
+        let at_default = super::scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(matches!(
+            at_default.roots[0].state,
+            RootState::Failed {
+                error: ListError::PageLimit { pages, .. }
+            } if pages == DEFAULT_MAX_PAGES_PER_DIRECTORY
+        ));
+    }
+
+    /// A `file://` URL that names no directory (`file://`, `file:///`) is
+    /// skipped and reported like any other value that names no location; it
+    /// is not listed and it is not dropped.
+    ///
+    /// Fails without the classification at
+    /// `assert_eq!(scan.skipped.len(), 2)`: such a root was in neither list.
+    #[tokio::test]
+    async fn a_file_url_that_names_no_directory_is_skipped_not_lost() {
+        let bases = roots(vec![
+            root("root", "file://", BaseRole::Other),
+            root("root-slash", "file:///", BaseRole::Other),
+            root("dir", "file:///tmp/scan-roots/d", BaseRole::Other),
+        ]);
+        let lister = MemoryLister::new();
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(scan.skipped.len(), 2, "{:?}", scan.skipped);
+        assert!(
+            scan.skipped
+                .iter()
+                .all(|skipped| skipped.reason == SkipReason::NotALocation)
+        );
+        assert_eq!(scan.roots.len(), 1);
+        assert_eq!(scan.roots[0].sources, vec!["dir".to_string()]);
+        assert!(scan.billable, "{:?}", scan.blockers);
+    }
+
+    /// A location that only contains a listed directory is not covered: keys
+    /// under it and beside that directory were not listed. A row with no id
+    /// is reported at its location with no collection named.
+    ///
+    /// Fails without the boundary in the coverage test at
+    /// `assert_eq!(scan.uncovered_locations.len(), 1)`.
+    #[tokio::test]
+    async fn a_location_that_only_contains_a_listed_directory_is_uncovered() {
+        let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
+        let lister = MemoryLister::new();
+        let rows = vec![
+            row("", "no-id", Some("acme"), "s3://b", None),
+            row("77", "orders", Some("acme"), "s3://b/d1/", None),
+        ];
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            scan.uncovered_locations,
+            vec![UncoveredLocation {
+                location: "s3://b".to_string(),
+                container: "s3://b".to_string(),
+                key_prefix: String::new(),
+                collections: Vec::new(),
+            }]
+        );
+        assert!(!scan.billable);
     }
 }
