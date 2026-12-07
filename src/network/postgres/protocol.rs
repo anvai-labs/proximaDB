@@ -7991,6 +7991,8 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
+    // `param_types` is read where the engine evaluates FROM-less SELECTs.
+    #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
     async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
