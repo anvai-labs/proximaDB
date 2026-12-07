@@ -113,6 +113,10 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
   unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
   says `?column?` — as every DataFusion-routed pipeline answer does.
+* A column whose Arrow type is `Null` (NULL in every row, `SELECT NULL`) is converted to a NULL
+  cell (`arrow_cell_to_proxima`, `D::Null`). It fell through the conversion's match before and
+  read as an empty string. The conversion is the DataFusion route's for table data too, so a
+  `Null`-typed column of a MATERIALIZEd table's answer reads NULL there as well.
 * Describe plans the statement at Parse. Describe(statement) precedes Bind, so a `$N`
   parameter is planned as NULL there (the column list and the types inferred around it), and
   Bind resolves the bound statement's own columns for Describe(portal) and the binary cell
@@ -149,6 +153,14 @@ Remaining after this fix:
   the table from the parse tree, or letting the pipeline take the statement, closes it.
 * A `pg_catalog` or `information_schema` SELECT the catalog service does not serve still answers
   an empty result: the dispatcher's compatibility shorthand for them is unchanged.
+* A statement that does not parse but has `FROM <name>` in its text
+  (`SELECT 1 UNION VALUES (SELECT id FROM t)`, `SELECT 1 |> SELECT * FROM t`) is read by the
+  legacy single-table reader off its text and fails with that reader's error: 42P01, `Table 't)'
+  does not exist`, or 42703, `Column '1' does not exist in table 't'`, where PostgreSQL gives the
+  syntax error. It is an error, not an empty answer; the reader reads the table from the text
+  (see two bullets above).
+* `(/* inner */ SELECT $1::INTEGER)` is 42601: the unwrapping of enclosing parentheses does not
+  look past a comment inside them (unchanged).
 * A parameter is bound as a quoted text literal, server-wide, so `$1 + 1` reaches the engine as
   `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8 + Int64 to valid
   types`) where PostgreSQL computes with the parameter's type; cast the parameter
@@ -187,6 +199,13 @@ Remaining after this fix:
   type per placeholder index with no upper bound, so a statement that names `$(N)` for a huge
   N makes the server grow a vector to N entries at Parse
   (`src/network/postgres/pgvector_params.rs:23-48`). Read, not run.
+* Found while reviewing this fix, not changed: the default `storage.metadata_url` is
+  `file://metadata`, relative to the process's working directory, and `data_dir` alone does not
+  move it (`src/services/catalog_backend_choice.rs`, `SystemCatalogLocal`). A server test that
+  sets `data_dir` to a temporary directory and nothing else therefore shares one catalog with
+  every test run from the same directory: the worktree keeps `metadata/system-catalog.wal`, and
+  a table one test creates is there for the next run. A test has to name its tables uniquely to
+  be independent of the runs before it.
 * A build without `datafusion-integration` has no engine for the statement and keeps the text
   answer, as does `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`.
 
