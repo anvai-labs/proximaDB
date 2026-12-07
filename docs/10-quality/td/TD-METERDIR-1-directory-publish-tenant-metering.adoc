@@ -1653,22 +1653,24 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      with its account, and the catalog rows are the caller's parameter.
      +
      _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
-     (`src/storage/storage_listing.rs:278`) names every root with the engine's
+     (`src/storage/storage_listing.rs:304`) names every root with the engine's
      role for it, reading the environment through an injected lookup:
-     `ENVIRONMENT_KEYS` (`:117`) lists the eleven variables it consults, and the
+     `ENVIRONMENT_KEYS` (`:137`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses is kept and reported,
      never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1283`) returns a `StorageScanResult` (`:1137`): each tenant's
+     options)` (`:1429`) returns a `StorageScanResult` (`:1211`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
-     sample of each; `billable` with its `blockers` (`:977`), empty exactly when
+     sample of each; `billable` (`:1217`) with its `blockers` (`:1013`), empty exactly when
      the scan is billable; and what a bill needs to be trusted, namely every
      listed root's objects, bytes and requests, the roots skipped and why, the
      catalog's state, and the start and finish times. The types are plain data
-     and serialize with `serde`. `Lister` (`:636`) is the scan's only I/O:
+     and serialize with `serde`. `Lister` (`:672`) is the scan's only I/O:
      `list` returns a `ListedPage` with an optional continuation, which the scan
-     follows to the last page (`:1237`). `ObjectStoreLister::open(&roots)`
-     (`:688`) is the production lister, one `ProximaObjectStore` per configured
+     follows to the last page (`:1375`), for at most
+     `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
+     a lister whose continuations never end fails its root at the limit).
+     `ObjectStoreLister::open(&roots)` (`:724`) is the production lister, one `ProximaObjectStore` per configured
      directory.
      *** _Where each root is read, and what was confirmed written under it._
      The module's documentation holds the same list as a table.
@@ -1679,7 +1681,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      `CollectionStore`. Written under it by the collection create through
      `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`)
      and by the typed and legacy path builders; below the first entry, the metering
-     snapshot (`src/database.rs:415`, `src/metrics/metering_writer.rs:179`).
+     snapshot (`src/database.rs:416`, `src/metrics/metering_writer.rs:179`).
      +
      `storage.metadata_url`: read at `src/core/config.rs:929`. Role `Other`.
      Written under it by the graph registry (`src/services/graph_collection.rs:161`),
@@ -1828,7 +1830,21 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      is, so the scan checks every row against the directories it lists: a location none of
      them covers is reported in `StorageScanResult::uncovered_locations` and is a blocker, because
      its bytes are in no total and a reader could not tell that from a tenant that has none
-     (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`).
+     (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`;
+     `a_location_that_only_contains_a_listed_directory_is_uncovered`).
+     The rule looks at what a row records. A row that records no location is not
+     looked for: such a collection has no location of its creator's choosing, and
+     its bytes lie under a configured root. A SQL table is not a row the scan is
+     given, and needs no such rule: its location is either synthesized by the
+     server or, for the three authorities that read a location outside the
+     server's tree, confined to the operator's allow-list
+     (`add_open_table_layouts`, `src/services/ddl/mod.rs:2571-2672`,
+     `PROXIMADB_EXTERNAL_TABLE_ROOTS`).
+     +
+     _The scan holds what it lists in memory._ The production lister returns a
+     whole root as one page and the scan keeps the key of every object it has
+     totalled: a scan of ten million keys is several gigabytes. Streaming is not
+     built here.
      +
      _Found while building this slice, not changed._
      (1) A graph's storage root is taken from the request
@@ -1845,8 +1861,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
-     *** _Tests._ Seventeen unit tests in the module
-     (`src/storage/storage_listing.rs:1522`), run by the root unit lane with
+     *** _Tests._ Twenty-one unit tests in the module
+     (`src/storage/storage_listing.rs:1579`), run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
      inventory from the same builders on an object-store bucket (the engine's
@@ -1855,8 +1871,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      the assertion that fails without the behaviour it pins.
 +
      _Mutation probes_ (run on 2026-12-06 against the final module; each applied alone, run with
-     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, seventeen tests each
-     time, then reverted; the tests that went red):
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing)'`, twenty-one tests
+     each time on the final module, then reverted; the tests that went red):
 +
      * deduplication off: `totals_are_exact_on_a_realistic_inventory`,
        `an_object_under_a_nested_root_is_counted_once`,
