@@ -3686,32 +3686,31 @@ mod tests {
                 })
         );
     }
-    /// The same key under the same prefix in two containers is two objects:
-    /// only a key in one container is one object.
+    /// The same key in two containers is two objects. A key is unique inside
+    /// one container; two buckets can hold the same key (a second region's
+    /// bucket, a replica), and each copy is billed.
     ///
-    /// Fails without the container in the seen key at `assert_eq!(scan.total,
-    /// …)`, which would then count one object.
+    /// Fails without the container in the seen key at
+    /// `assert_eq!(scan.tenants["acme"], …)`: the second copy would be
+    /// counted as a repeat of the first.
     #[tokio::test]
     async fn the_same_key_in_two_containers_is_two_objects() {
         let bases = roots(vec![
             root("one", "s3://b1/d", BaseRole::CollectionStore),
             root("two", "s3://b2/d", BaseRole::CollectionStore),
         ]);
-        let rows = vec![
-            row("77", "orders", Some("acme"), "s3://b1/d", None),
-            row("78", "orders", Some("globex"), "s3://b2/d", None),
-        ];
+        let key = "d/data/acme/t/x.pax";
         let mut lister = MemoryLister::new();
         lister
             .objects
-            .insert(("s3://b1".to_string(), "d/77/seg.pax".to_string()), 500);
+            .insert(("s3://b1".to_string(), key.to_string()), 500);
         lister
             .objects
-            .insert(("s3://b2".to_string(), "d/78/seg.pax".to_string()), 700);
+            .insert(("s3://b2".to_string(), key.to_string()), 700);
         let scan = scan(
             &bases,
             &lister,
-            succeeded(&rows),
+            succeeded(&[]),
             tick_clock(),
             ScanOptions::default(),
         )
@@ -3728,15 +3727,8 @@ mod tests {
         assert_eq!(
             scan.tenants.get("acme"),
             Some(&Line {
-                objects: 1,
-                bytes: 500
-            })
-        );
-        assert_eq!(
-            scan.tenants.get("globex"),
-            Some(&Line {
-                objects: 1,
-                bytes: 700
+                objects: 2,
+                bytes: 1_200
             })
         );
     }
@@ -3854,19 +3846,26 @@ mod tests {
         assert!(scan.billable, "{:?}", scan.blockers);
     }
 
-    /// A location that only contains a listed directory is not covered: keys
-    /// under it and beside that directory were not listed. A row with no id
-    /// is reported at its location with no collection named.
+    /// A location is covered when a listed directory is the whole container
+    /// or lies at or above it. A listed directory below it covers only its
+    /// own keys: keys under the location and beside that directory were not
+    /// listed, so the location is reported, with the collections recorded
+    /// there. A location that shares only the start of a listed directory's
+    /// name (`p/q` and `p/qx`) is not covered either. A row with no id is
+    /// reported at its location with no collection named.
     ///
-    /// Fails without the boundary in the coverage test at
-    /// `assert_eq!(scan.uncovered_locations.len(), 1)`.
+    /// Fails when a listed directory below a location counts as covering it
+    /// at the `s3://b/p` entry, and without the segment boundary at the
+    /// `s3://b/p/qx` entry.
     #[tokio::test]
     async fn a_location_that_only_contains_a_listed_directory_is_uncovered() {
-        let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
+        let bases = roots(vec![root("store", "s3://b/p/q", BaseRole::CollectionStore)]);
         let lister = MemoryLister::new();
         let rows = vec![
             row("", "no-id", Some("acme"), "s3://b", None),
-            row("77", "orders", Some("acme"), "s3://b/d1/", None),
+            row("76", "parent", Some("acme"), "s3://b/p", None),
+            row("77", "orders", Some("acme"), "s3://b/p/q/", None),
+            row("78", "sibling", Some("acme"), "s3://b/p/qx", None),
         ];
         let scan = scan(
             &bases,
@@ -3878,12 +3877,26 @@ mod tests {
         .await;
         assert_eq!(
             scan.uncovered_locations,
-            vec![UncoveredLocation {
-                location: "s3://b".to_string(),
-                container: "s3://b".to_string(),
-                key_prefix: String::new(),
-                collections: Vec::new(),
-            }]
+            vec![
+                UncoveredLocation {
+                    location: "s3://b".to_string(),
+                    container: "s3://b".to_string(),
+                    key_prefix: String::new(),
+                    collections: Vec::new(),
+                },
+                UncoveredLocation {
+                    location: "s3://b/p".to_string(),
+                    container: "s3://b".to_string(),
+                    key_prefix: "p".to_string(),
+                    collections: vec!["76".to_string()],
+                },
+                UncoveredLocation {
+                    location: "s3://b/p/qx".to_string(),
+                    container: "s3://b".to_string(),
+                    key_prefix: "p/qx".to_string(),
+                    collections: vec!["78".to_string()],
+                },
+            ]
         );
         assert!(!scan.billable);
     }
