@@ -195,7 +195,9 @@ fn avro_header_entries(buf: &[u8]) -> Result<(AvroHeaderEntries, usize), Storage
 /// empty manifest); since 0.21 `into_inner()` writes the header first, so this
 /// branch is defensive. An empty `container` gets a fresh header — `avro.schema`,
 /// `avro.codec` = `null`, `user_metadata` and a new sync marker — with no data
-/// blocks, which is a valid, empty Avro object container.
+/// blocks, which is a valid, empty Avro object container. Avro 0.23 omits the
+/// codec marker for uncompressed blocks. Write it explicitly because PyIceberg
+/// treats a missing marker as gzip.
 fn with_verbatim_schema(
     container: Vec<u8>,
     schema_json: &str,
@@ -205,7 +207,7 @@ fn with_verbatim_schema(
         .map_err(|e| ser_err("avro header schema", e))?
         .to_string();
     let empty_body;
-    let (entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
+    let (mut entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
         let mut entries = vec![
             (b"avro.schema".to_vec(), Vec::new()),
             (b"avro.codec".to_vec(), b"null".to_vec()),
@@ -221,6 +223,9 @@ fn with_verbatim_schema(
         let (entries, body_start) = avro_header_entries(&container)?;
         (entries, &container[body_start..])
     };
+    if !entries.iter().any(|(key, _)| key == b"avro.codec") {
+        entries.push((b"avro.codec".to_vec(), b"null".to_vec()));
+    }
     let mut out = Vec::with_capacity(container.len() + compact.len());
     out.extend_from_slice(AVRO_MAGIC);
     write_avro_long(&mut out, entries.len() as i64);
@@ -486,7 +491,8 @@ pub fn write_manifest(
 ) -> Result<Vec<u8>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest writer", e))?;
     let user_metadata: Vec<(String, String)> = header
         .map(|h| {
             vec![
@@ -541,8 +547,10 @@ pub fn write_manifest(
 pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest value", e))?;
@@ -582,7 +590,8 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
 pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest-list writer", e))?;
     for m in manifests {
         let mf = AvroManifestFile {
             manifest_path: m.manifest_path.clone(),
@@ -614,8 +623,10 @@ pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, St
 pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFileMeta>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest-list reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest-list reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest-list value", e))?;
@@ -1260,6 +1271,14 @@ mod tests {
             write_manifest_list(&[ManifestFileMeta::default()]).unwrap(),
         ] {
             let (entries, _) = avro_header_entries(&bytes).unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|(key, _)| key == b"avro.codec")
+                    .map(|(_, codec)| codec.as_slice()),
+                Some(b"null".as_slice()),
+                "PyIceberg requires an explicit uncompressed codec marker",
+            );
             let schema = entries
                 .iter()
                 .find(|(k, _)| k == b"avro.schema")

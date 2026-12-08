@@ -643,7 +643,7 @@ xz2 = "0.1"              # XZ/LZMA2 compression
 sysinfo = "0.30"
 
 # Avro serialization with schema evolution
-apache-avro = "0.21"
+apache-avro = "0.23"
 bytes = "1.5"
 
 # Cloud storage: the canonical object_store crate provides true byte-range

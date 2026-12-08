@@ -98,7 +98,8 @@ pub fn write_delete_manifest(
 ) -> Result<Vec<u8>, StorageError> {
     let schema = Schema::parse_str(DELETE_MANIFEST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse delete manifest schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open delete manifest writer", e))?;
     let user_metadata = vec![
         ("schema".to_string(), header.schema_json.to_string()),
         ("schema-id".to_string(), "0".to_string()),
@@ -148,7 +149,9 @@ pub fn write_delete_manifest(
 pub fn read_delete_manifest(bytes: &[u8]) -> Result<Vec<DeleteFileMeta>, StorageError> {
     let schema = Schema::parse_str(DELETE_MANIFEST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse delete manifest schema", e))?;
-    let reader = Reader::with_schema(&schema, bytes)
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
         .map_err(|e| ser_err("open delete manifest reader", e))?;
     let mut out = Vec::new();
     for value in reader {
@@ -234,6 +237,15 @@ mod tests {
     #[test]
     fn the_header_says_deletes_and_every_field_carries_its_id() {
         let bytes = write_delete_manifest(&vectors(), 9, &header()).unwrap();
+        let (entries, _) = super::super::avro_header_entries(&bytes).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|(key, _)| key == b"avro.codec")
+                .map(|(_, codec)| codec.as_slice()),
+            Some(b"null".as_slice()),
+            "delete manifests preserve the explicit uncompressed codec",
+        );
         let reader = Reader::new(&bytes[..]).unwrap();
         let meta = reader.user_metadata();
         assert_eq!(meta.get("content").map(|v| &v[..]), Some(&b"deletes"[..]));
