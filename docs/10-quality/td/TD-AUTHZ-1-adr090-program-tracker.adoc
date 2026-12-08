@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: L0.1, L0.3, L1.1, L1.2, L2.1, the TD-AUTHZ-2 identity chain, the validator-model fix and the L3.4 host-path confinement shipped (table below); open: cross-tenant grant-aware catalog seam (item 1), L0.2/L0.4–L0.6, L1.3/L1.4, L2.2/L2.4/L2.5, L3.1–L3.5.**
 | Component | `src/security/rls/abac_adapter.rs`; `src/services/operations/vectors/legacy.rs`; `crates/control/proximadb-catalog` (grants, principal registry); `crates/platform/proximadb-runtime` (`CollectionPort`)
-| Relates to | link:../../12-design/adr/ADR-090-identity-grants-and-byob-storage.adoc[ADR-090], link:TD-TENANT-2-retire-per-row-tenant-predicate.adoc[TD-TENANT-2] (overlap: cross-tenant sequencing — canonical here), link:TD-SEC-2-security-pressure-test-register.adoc[TD-SEC-2], link:TD-AUTHZ-2-xcatalog-relational-object-id-empty.adoc[TD-AUTHZ-2], link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6] (L0.3 overlap), link:TD-SECSCAN-1-v0.4.0-security-alert-triage.adoc[TD-SECSCAN-1] (L3.4 overlap), link:TD-AUTH-FC-listener-admission.adoc[TD-AUTH-FC] (L0.4 overlap)
+| Relates to | link:../../12-design/adr/ADR-090-identity-grants-and-byob-storage.adoc[ADR-090], link:TD-TENANT-2-retire-per-row-tenant-predicate.adoc[TD-TENANT-2] (overlap: cross-tenant sequencing — canonical here), link:TD-SEC-2-security-pressure-test-register.adoc[TD-SEC-2], link:archive/TD-AUTHZ-2-xcatalog-relational-object-id-empty.adoc[TD-AUTHZ-2], link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6] (L0.3 overlap), link:TD-SECSCAN-1-v0.4.0-security-alert-triage.adoc[TD-SECSCAN-1] (L3.4 overlap), link:TD-AUTH-FC-listener-admission.adoc[TD-AUTH-FC] (L0.4 overlap)
 |===
 
 == CURRENT STATE (2026-08-17, re-verified 2026-10-15) — read this first

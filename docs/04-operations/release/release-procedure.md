@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Active.** Adopted 2026-10-15 ([TD-RELTAG-1](../../10-quality/td/TD-RELTAG-1-one-release-tag-for-every-registry.adoc)); first release under it is 0.4.1. |
+| Status | **Active.** Adopted 2026-10-15 ([TD-RELTAG-1](../../10-quality/td/archive/TD-RELTAG-1-one-release-tag-for-every-registry.adoc)); first release under it is 0.4.1. |
 | Applies to | Every product release: GitHub Release binaries, crates.io, npm, PyPI |
 | Enforced by | `scripts/version-sync.sh check-tag` (run by both release workflows before any build); `scripts/check_release_build_features.py` (CI); `scripts/check_release_smoke.py` (CI: the release-evidence contract) |
 | Related | [Branch promotion procedure](PROMOTION_PROCEDURE.adoc) — how the release commit reaches `main` (Asciidoc, not rendered on the docs site) |

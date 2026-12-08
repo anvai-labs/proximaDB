@@ -1,0 +1,16 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-4: centroid/RaBitQ block clustering + single segment directory + vector zone-map probe-prune
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] / link:../../../12-design/adr/ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065] and link:../TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8] (reconciled 2026-07-28).** The measured block-centroid/VOE prune route could not satisfy recall and GET gates together; one-object coalesced Regions A/B plus the persisted A0 IVF cell directory replaced it. Do not build its separate directory or block-prune end state.
+| Component | PAX RaBitQ cascade + flush/compaction ordering (`src/storage/engines/sst/`, `proximadb-block-format`)
+| Relates to | link:../../../12-design/adr/ADR-057-pax-cascade-selective-striped-read-and-chooser.adoc[ADR-057]; link:TD-RDSTRAT-3-pax-cascade-striped-read-chooser-slices.adoc[TD-RDSTRAT-3]; link:TD-RDSTRAT-5-cache-first-voe-directory-activation-codesign.adoc[TD-RDSTRAT-5] (re-homed this onto VOE); link:TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc[TD-WLP-9]
+|===
+
+== History
+
+Filed (#899) to make the cascade selective *across* blocks: it was tier-selective within a block but ranked every block's codes, because flush wrote vectors in insertion order and there was no per-block vector zone-map. Proposed levers: cluster vectors into blocks + per-block centroid probe (B), and a single segment-level directory (A), for a ≤3-GET cold cascade.
+*Lesson that still applies:* unlike byte-identical striped reads, clustering/pruning changes which candidates the coarse stage sees, so recall is the gate; recall lives in the oversampling factor, not code precision, and a cascade that skips the SQ8 middle tier silently regresses recall. Re-homed onto VOE as TD-RDSTRAT-5, whose prune route failed to hold recall and GETs together; the across-block selectivity now comes from TD-RDSTRAT-8's A0 cell probe.

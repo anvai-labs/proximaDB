@@ -10,7 +10,7 @@
 | Pillar | OE — secondary SUS
 | Blocks | Nothing
 | Depends on | Dead-code slices: nothing. Live-code slices: TD-CHUNK-2 (consumers must be on the port first).
-| Relates to | link:TD-CHUNK-5-reconcile-wire-and-rust-chunk-policy.adoc[TD-CHUNK-5] (overlap: the `chunker.rs` / catalog `Heading` items were executed there), link:TD-CHUNK-2-boundary-source-budget-segmenter-port.adoc[TD-CHUNK-2], link:TD-CG2-retire-in-sdk-code-chunker.adoc[TD-CG2]
+| Relates to | link:archive/TD-CHUNK-5-reconcile-wire-and-rust-chunk-policy.adoc[TD-CHUNK-5] (overlap: the `chunker.rs` / catalog `Heading` items were executed there), link:TD-CHUNK-2-boundary-source-budget-segmenter-port.adoc[TD-CHUNK-2], link:TD-CG2-retire-in-sdk-code-chunker.adoc[TD-CG2]
 |===
 
 == History (shipped)

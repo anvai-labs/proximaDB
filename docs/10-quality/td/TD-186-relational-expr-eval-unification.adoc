@@ -9,7 +9,7 @@
 | Severity | High — the silent-drop seam yields wrong-but-empty results (correctness)
 | Component | Relational frontend / planner / executor / function registry
 | Governs | link:../../12-design/adr/ADR-043-unified-relational-expression-evaluation.adoc[ADR-043]
-| Relates to | link:TD-183-document-json-projection-zero-rows.adoc[TD-183] (the document JSON-path defect this generalizes), TD-182 (ADR-040 accuracy harness — the verifier)
+| Relates to | link:archive/TD-183-document-json-projection-zero-rows.adoc[TD-183] (the document JSON-path defect this generalizes), TD-182 (ADR-040 accuracy harness — the verifier)
 |===
 
 == History (shipped)

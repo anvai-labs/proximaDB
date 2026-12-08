@@ -9,7 +9,7 @@
 | Severity | Medium. 718 lines (`proximadb-cdc/src/sinks/kafka.rs`) read as a Kafka sink but cannot compile in any configuration. The feature name promises a capability that does not exist.
 | Component | `crates/integrations/proximadb-cdc` (`cdc-kafka = []`), root `Cargo.toml` (`cdc-kafka = []`, gates three `[[test]]` targets)
 | Found | Fresh-context review of the onnx-cdc-duckdb leg flagged that root's `cdc-kafka` does not forward to the cdc crate. Probing the forward revealed the deeper truth: `cargo check -p proximadb-cdc --features cdc-kafka` fails with E0433/E0432 — `rdkafka` is not a dependency of any manifest. The comment "rdkafka dependency would be added when enabling this feature" was never executed.
-| Related | link:TD-TQFEAT-1-experimental-turboquant-not-compiled-in-ci.adoc[TD-TQFEAT-1] (the coverage-sweep method), link:TD-ORPHAN-1-fifty-eight-source-files-are-not-reachable.adoc[TD-ORPHAN-1] (code that reads live but no build reaches)
+| Related | link:archive/TD-TQFEAT-1-experimental-turboquant-not-compiled-in-ci.adoc[TD-TQFEAT-1] (the coverage-sweep method), link:archive/TD-ORPHAN-1-fifty-eight-source-files-are-not-reachable.adoc[TD-ORPHAN-1] (code that reads live but no build reaches)
 |===
 
 == What

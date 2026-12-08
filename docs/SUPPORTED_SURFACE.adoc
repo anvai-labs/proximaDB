@@ -16,7 +16,7 @@ This matrix is the product support contract.
 
 * Use link:./10-quality/TECHNICAL_DEBT.adoc[Technical Debt Register] for the active backlog.
 * Use link:current/ROADMAP.adoc[Strategic Roadmap] for sequencing; product direction is ADR-096.
-* Use link:./12-design/SUPPORTED_SURFACES.adoc[Supported Surfaces: API vs. Physical Projection Status] for the technical API/projection companion matrix.
+* Use link:history/planning/SUPPORTED_SURFACES.adoc[Supported Surfaces: API vs. Physical Projection Status (historical snapshot)] for the archived May 2026 technical API/projection inventory.
 * Do not infer support level from code presence alone.
 ====
 

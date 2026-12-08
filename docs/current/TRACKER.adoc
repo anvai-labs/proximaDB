@@ -1,12 +1,13 @@
 = Central execution tracker
-// status-as-of: 2026-11-09
-// Open-table analytics and adjacent metadata rows refreshed on 2026-11-21 at d4a870665. Other tracks retain their dated observations.
-// P1, metadata spine, external reader and P6 rows checked against origin/develop 8765f65f6 on 2026-11-26.
+// status-as-of: 2026-12-08
+// P1, metadata spine, TD-METERDIR-1, and recovery rows checked against origin/develop 708c1de80 on 2026-12-08.
 :toc:
 :toclevels: 2
 
-Evidence baseline: fetched origin/develop `e9c706588`, 2026-11-09; merged slices and limits
-are recorded in link:../history/evidence/INTEGRATION_RECONCILIATION_2026_10_28.adoc[the integration record].
+Evidence baseline: `origin/develop` `708c1de80`, 2026-12-05 (refreshed 2026-12-08); earlier merged
+slices and Oct–Nov completion/branch chronicles are archived in
+link:../history/evidence/TRACKER_ARCHIVE_2026_11.adoc[TRACKER_ARCHIVE_2026_11] and
+link:../history/evidence/INTEGRATION_RECONCILIATION_2026_10_28.adoc[the Oct 28 integration record].
 Planning source: https://github.com/anvai-labs/proximaDB/pull/2250[#2250]. Local WIP and
 owner-reported tests/pauses are explicitly separate from merged delivery.
 Refresh branch heads/checks at pickup; this is a dated observation, not a live GitHub mirror.
@@ -14,28 +15,24 @@ Release order: link:ROADMAP.adoc[roadmap]. Contracts: link:LAKEHOUSE_PLAN.adoc[l
 link:STORAGE_PLAN.adoc[storage], link:PLATFORM_PLAN.adoc[platform].
 
 Completed foundation is summarized once in link:../history/README.adoc[history]; detailed
-merged-slice evidence is there. v3-first remains accepted; new-table policy and live deletes are implemented behind default-OFF gates, not a completed rollout.
-
-Storage-foundation refresh: `origin/develop` `35c62a498`, 2026-11-02 (local date). The SC rows below
-supersede their October observations using TD-TIER-1's landed-slice record and first integrated
-MinIO evidence. Other branch heads/owners below remain historical observations, not renewed
-claims about remote state. Existing foreign WIP is preserved.
+merged-slice evidence is there. v3-first remains accepted; new-table policy and live deletes are
+implemented behind default-OFF gates, not a completed rollout.
 
 == Delivery queue (only residual work)
 
 [cols="1,1,4",options="header"]
 |===
 | Track / IDs | State / owner | Next work and closure gate
-| P1 / TD-SEAM-1 | Retained reads and REST capability controls landed in #2586/#2599. Anvai Lake #99/#103/#104 landed typed refusals, physical field IDs and scoped FDW rename/reorder. Registration refusal is on `fix/xcatalog-register-boundary`. | Stable-schema Iceberg v2 reads passed on SeaweedFS and Garage v1.1.0. The stock and fork FDWs and Trino 484 agreed on retained pins while a held managed cut exposed only its visible staged segment. Keep REST registration and writer enrollment gated on verified metadata binding, atomic requirements and durable outcome recovery. Garage v1.1.0 failed immutable create. Nullable defaults, drops, promotions, hosted S3, relative bulk files, format upgrades and deletion vectors have separate gates. See link:../rfcs/0003-open-table-analytics.adoc#_design_audit_and_acceptance_gates[design audit and acceptance gates].
+| P1 / TD-SEAM-1 | Retained reads, REST capability controls, and unqualified registration refusal landed in #2586/#2599/#2602. Anvai Lake #99/#103/#104 landed typed refusals, physical field IDs and scoped FDW rename/reorder. | Stable-schema Iceberg v2 reads passed on SeaweedFS and Garage v1.1.0. The stock and fork FDWs and Trino 484 agreed on retained pins while a held managed cut exposed only its visible staged segment. Keep REST registration and writer enrollment gated on verified metadata binding, atomic requirements and durable outcome recovery. Garage v1.1.0 failed immutable create. Nullable defaults, drops, promotions, hosted S3, relative bulk files, format upgrades and deletion vectors have separate gates. See link:../rfcs/0003-open-table-analytics.adoc#_design_audit_and_acceptance_gates[design audit and acceptance gates].
 | P2 delete / TD-SEAM-4, TD-USUB-10, TD-LIVEDEL-1 | Incremental MATERIALIZE default on. Live DELETE publication opt-in. | Preserve the fence, retained-generation and external delete read-back gates. TD-LIVEDEL-1 owns live-publisher reach and cleanup before a default change.
-| Recovery / TD-SEAM-14 | Revised design proposed; implementation unassigned | TD-SEAM-12 floors and all five residuals are complete (#2496). link:../10-quality/td/TD-SEAM-14-object-store-recovery-and-ownership-boundary.adoc[TD-SEAM-14 specification] now owns S0–S5: exclusive claim, conditional manifest publication, local rollback witness, logical DROP, migration and durability drills. Design branch: `docs/td-seam-14-design-handback`, baseline `6e34f2a0a`; source review only, no runtime proof. Next: deterministic counterexamples and shared-primitive qualification before production wiring. Placement stays opt-in; automatic takeover, online physical GC and remote-only zero-loss recovery are not claimed.
+| Recovery / TD-SEAM-14 | S1 CAS (`compare_exchange` S3/Azure/GCS) landed (#2501); S2–S5 open, unassigned | TD-SEAM-12 floors and all five residuals are complete (#2496). link:../10-quality/td/TD-SEAM-14-object-store-recovery-and-ownership-boundary.adoc[TD-SEAM-14 specification] now owns S0–S5: exclusive claim (S1 CAS done), conditional manifest publication, local rollback witness, logical DROP, migration and durability drills. Next: deterministic counterexamples and S2–S5 wiring. Placement stays opt-in; automatic takeover, online physical GC and remote-only zero-loss recovery are not claimed.
 | P3 provider / TD-SEAM-5, USUB-2/3 | In progress; unassigned | Default-on soak, stats and EXPLAIN parity, ABAC and bounded delta memory. Admit PAX only after visibility/WAL/ABAC proof; ungoverned UDTF routing is not governed parity.
 | Native differentiation / S6/S8, TD-SEAM-6, TD-OLAP-10/11/12 | Design/source review merged (#2252/#2254); implementation unassigned | NE-0..7 and per-engine strength/crossover tests are specified in the lakehouse plan; benchmarks remain PLANNED. First audit actual routes and build exact eligible-set oracle; prototype one fused native region only after defining semantics. No new generic engine rewrite or performance claims from desk research.
 | P3 operator / TD-SEAM-6 | Planned; unassigned | FilteredAnnExec through pgwire: canonical oid, ABAC before candidates, pushed filters/limit/runtime filters, recall >=0.95 across selectivity bands.
 | P4 M1 / TD-SEAM-7/15 | Planned; after P3 contracts | Observability WAL→time partition→publish→ObsTimeTable; shared read token and record/subject identity. TE-1 join remains correct during publication/compaction; TE-3 50k rows/s, <=2s freshness.
 | P4 modalities / TD-SEAM-8/9, DOC-RETIRE-1 | Planned; after M1 contracts | Graph canonical writes/CSR recovery, document residual/ranged reads; subject delete across modalities with separate visibility/history/expiry/erasure gates.
 | P5 / TD-SEAM-10/11/13, PAXDIR-2 | In progress; unassigned | Coherent warm segment discovery; broad 10M/filter/fragmentation/768d/ingest gates; configured L2 default residual; HNSW persisted projection after TD-PAXPREC-1. D4 physical co-location remains deferred until measured need.
-| Metadata spine / ADR-098 | Directory, manifest pruning/cache and bounded metadata log landed. Catalog envelope/shards (#2566), durability-mode selection (#2573) and scoped shared planning (#2574) landed with residuals. | Qualify tenant-prefix shard placement (TD-SPINE-2 R1) and cross-pod mixed-envelope replay (TD-SPINE-1 R1). Require route-decision parity and separate owner/reader placement from shared planning. Use TD-PLANSTATS-1 for plan-time stats without footer discovery, and TD-METERDIR-1 for tenant-attributed writes. MinIO traces landed in #2575. Real-cloud calibration and physical durability retain their own proof gates. See link:../12-design/adr/ADR-098-metadata-spine.adoc#_completion_ledger_2026_11_25[ADR-098 completion ledger].
+| Metadata spine / ADR-098, TD-METERDIR-1 | Directory, manifest pruning/cache, bounded metadata log, catalog envelope/shards (#2566), durability-mode selection (#2573), scoped shared planning (#2574), MinIO traces (#2575), and metering/flush/durability fixes (#2594–#2616) landed with residuals. | Landed in `#2594–#2616`: live per-tenant bytes-at-rest gauge (#2594), catalog publication confirmation before projection settlement (#2597), declared WAL mode in presets (#2598), multi-tenant ownerless-create refusal (#2600), object-key owner attribution & operator fallback (#2601/#2612), non-reissued collection ids & durable doc writes (#2611), 13→9 flush object-store requests with real flushed-size billing (#2614), and single serialized catalog-stats commit per DML statement (#2616). Remaining: tenant-prefix data-root shard placement (TD-SPINE-2 R6), cross-pod mixed-envelope replay (TD-SPINE-1 R1), plan-time manifest stats (TD-PLANSTATS-1), remaining TD-METERDIR-1 steps (SQL-table at-rest accounting, HELIX compaction reporting, safe DROP object cleanup, read-meter multi-range/GCS parity), and real-cloud calibration. See link:../12-design/adr/ADR-098-metadata-spine.adoc#_completion_ledger_2026_11_25[ADR-098 completion ledger].
 | SC0 E1 / TD-TIER-1 | Measurement slices merged; acceptance residual | Fixed-object, scale and fragment evidence is in history (#2255/#2265). Repeat representative cold/warm arms, calibrate recall and test fragmentation/filter effects; no universal cap optimum, default or pricing promotion.
 | SC2 placement residual / TD-TIER-1 | Landed baseline; residual pickup preserves existing owners | Verify configured-target authorization and mixed local/object target selection through real create/flush/restart/drop. SC4 now exists; do not recreate it or infer all placements from policy/unit proof.
 | Filtered PAX / TD-FPRUNE-1 P5–P7 | Evidence merged #2268; P5 WIP (GLM) | Residual-tail store-once and typed shred/consumer proof in feat/pax-residual-tail; then filter-aware directory and cell-scoped Stage F. Gate with the same filtered workload and exact/recall oracle; default flip in WIP is not merged behavior.
@@ -49,203 +46,42 @@ claims about remote state. Existing foreign WIP is preserved.
 | Governance residuals | Partial implementation; per-TD GLM pickup | TD-SC-1/2/4 have existing implementations; track their actual tenant/coherence/signup/write-guard residuals, not new implementations from zero. Per-TD acceptance still governs completion.
 |===
 
-== Recently completed (2026-11-07 to 2026-11-09)
+== Completed work & historical branch archive
 
-These items were completed via handoff-driven initiatives, not tracker-assigned work.
-They are recorded here to prevent duplication and provide context for future sessions.
-
-[cols="1,3,2",options="header"]
-|===
-| PRs | Work | Outcome
-
-| #2458, #2460, #2463, #2466
-| **Value-codec refactor**: Phase 1 one-pass streaming visitor for SqlValue Deserialize; golden-tree assertions for mutation testing; Phase 2 consolidation of 6 drifted json_to_proxima_value copies; Phase 2b fold of search-types into canonical spine.
-| All SqlValue⇄ProximaValue paths now route through canonical fns in proximadb-records. Lossy squeeze in exactly one place. 221 tests pass.
-
-| #2471, #2480
-| **E2E benchmark evidence**: Value-codec ingest benchmark (10k docs) showing +0.48% within noise; binary-JSON at-rest + throughput benchmark showing 0% savings (storage layer uses ProximaValue variants, not JSON text).
-| BENCHMARK_EVIDENCE.toml entries updated from "unverified" to "measured" with honest negative results.
-
-| #2474, #2478, #2483
-| **Binary-JSON document path**: Phase A ingest seam (PROXIMADB_DOC_BINARY_INGEST gate, MessagePack blob + indexed overlay); Phase B read path (blob decode + overlay merge); lazy materialization (blob stores only non-indexed fields, no duplication).
-| Full binary document storage cycle complete. Format bake-off chose MessagePack over Avro (Avro fails decode-cost parity). Overlay-authoritative invariant enforced.
-
-| #2473, #2475
-| **Quantization type rationalization**: Phase 1 closed QuantizationType bare-name trap + retired drifted dead Python map; Phase 2 absorbed optimizer QuantizationType into QuantizationStage, deleted dead columnar enum.
-| Quantization type landscape rationalized per TD-QUANT-1.
-
-| #2481
-| **Dead-code wave 3**: Retired proxima_tensor_encoding module, selection.rs dead half, three zero-consumer aliases. −975 lines, 12 files.
-| Survey-driven dead-code removal with complete reference enumerations.
-
-| #2470, #2485
-| **SQL transport parity**: Dual-transport rendering parity test over one query facade; same-SQL transport rendering parity with real v2 router + real gRPC service over one stack.
-| REST and gRPC transports verified to produce identical SQL rendering.
-
-| #2469
-| **SDK CLI fix**: Repaired CLI against real SDK surface (imports, ctor, search kwargs). CLI was crashing at import.
-| Published console script (proximadb-cli / pdb-cli) now functional.
-
-| #2462
-| **Parity suite re-enable**: Re-enabled query_facade parity suite (3 files compile-disabled since May).
-| Parity tests restored to CI.
-
-| #2461
-| **Cache warm replay fix**: Restart warm replay finds manifests by their real key (TD-CACHE-11). Restart cache warming was inert for every tenant.
-| TD-CACHE-11 resolved; warm cache now functional across tenants.
-
-| #2489
-| **TD-SEAM-12 branch-closure fixes**: (1) `write_back_merge` clears `branch_id` on merged records so the truncator's branch floor can advance and branches can close; (2) `filter_wal_by_branch_lsn` includes untagged records (`branch_id=None`) when filtering for "main" since they are implicitly on main.
-| Two of five TD-SEAM-12 open follow-ups resolved.
-
-| #2492
-| **TD-SEAM-12 truncation mark clearing**: Track `RecordPartitionDrop` in `SegmentSummary` (new `dropped` field with serde backward compat). Clear truncation marks during checkpoint for collections that have been dropped in the retained WAL, so dropped-and-recreated collections no longer return 410.
-| Three of five TD-SEAM-12 open follow-ups resolved.
-
-| #2495
-| **TD-SEAM-12 branch-after-truncate auto-registration**: In `checkpoint()`, when `base_for` returns `Err` but the collection has branch-tagged entries in the retained WAL, auto-create a fresh merge-base image. Safety guard: only auto-register when collection has NO entries in truncated segments (`!truncated.contains_key`), fail closed otherwise. Design doc for follow-up 5 (pre-tracking truncation) at `TD-SEAM-12-F5`.
-| Four of five TD-SEAM-12 open follow-ups resolved.
-
-| #2496
-| **TD-SEAM-12-F5 bootstrap on checkpoint**: When `generation == 0 && retained_from > 0` (first checkpoint after pre-tracking truncation), bootstrap merge-base images for collections with retained branch entries. Collections without retained entries get truncation marks (fail closed 410). Adversarial review caught unreachable condition bug (`state.tracked_from` → `retained_from`).
-| **All 5 TD-SEAM-12 follow-ups resolved.** TD-SEAM-12 complete.
-
-| #2501
-| **TD-SEAM-14 S1 compare_exchange for cloud backends**: Implement `compare_exchange` (CAS) for S3, Azure, GCS filesystem backends. Enables owner marker CAS for exclusive claim, preventing racing boot epoch collisions. Adversarial review caught critical GCS bug (was fetching JSON metadata instead of object data) — fixed to use data plane (`read_all`) for content and metadata plane (`get_object`) for generation.
-| TD-SEAM-14 S1 complete. Foundation for exclusive claim mechanism. S2-S5 (manifest publication, logical DROP, format migration, server integration) remain open.
-
-|===
-
-Local worktrees cleaned. All value-codec and binary-JSON branches deleted. Memory updated with outcomes.
+Completed Oct–Nov 2026 PR chronicles (value-codec, binary-JSON, quantization rationalization,
+dead-code wave 3, SQL transport parity, TD-SEAM-12 closure `#2489–#2496`, TD-SEAM-14 S1 `#2501`),
+Nov 2 local validation checkpoints, and historical October branch inventories/handoffs are archived
+in link:../history/evidence/TRACKER_ARCHIVE_2026_11.adoc[TRACKER_ARCHIVE_2026_11].
 
 == Foundation acceptance and outstanding actions
 
-These F1–F5 labels identify the current task's slices within existing TDs, not a second
-roadmap. All rows remain session-owned on `feat/cloud-storage-foundations`. A prerequisite
-left open below remains required foundational work; it is not demoted to an optional feature.
-Local implementation or a bounded API does not complete the encompassing contract.
+These F1–F5 labels identify open residual slices within existing TDs (not a second roadmap).
+Local implementation or a bounded API does not complete the encompassing contract; hosted CI and
+cloud runtime proof remain separate acceptance gates.
 
 [cols="1,2,3,3",options="header"]
 |===
 | Slice / authority | Implemented scope | Evidence state | Required next action / dependency
-| F1 / TD-TIER-1, TD-PAXDIR-2 | Exact cloud key preservation, resolver-based listing identity/publication repair, versioned whole-object keys and anchored protection | `proximadb-cache` 49/49 and the root storage/cache cohort 146/146 passed locally | Carry endpoint/account-aware source identity through every persistent/range/protection consumer and prove cross-endpoint isolation plus obsolete disposable-key rejection and current-schema grant restart validation. These are required before general shared-pool identity claims.
+| F1 / TD-TIER-1, TD-PAXDIR-2 | Exact cloud key preservation, resolver-based listing identity/publication repair, versioned whole-object keys and anchored protection | `proximadb-cache` 49/49 and root storage/cache cohort 146/146 passed locally | Carry endpoint/account-aware source identity through every persistent/range/protection consumer and prove cross-endpoint isolation plus obsolete disposable-key rejection and current-schema grant restart validation.
 | F2 / TD-TIER-1 | Local backing reads and bounded disk-cache admission/replacement | Root storage/cache cohort 146/146 passed, including disk-cache and `UnifiedCachingFilesystem` coverage | Retain local-I/O, capacity/failure/fallback regressions while integrating complete endpoint identity. Broader cloud backend and real SST residency/recall gates remain required.
-| F3 / TD-OBJSTORE-1 | Scheme-preserving conversion, explicit WAL sync validation/wiring, fail-closed local constructor for remote roots | F3/F4/lifecycle cohort: 9/9 focused tests passed locally, including URI/sync validation and rejection before side effects | Retain those guards while adding a separately explicit cloud-writer bootstrap with catalog ownership and local durability/work configuration before claiming embedded cloud writes; F3's guard is safety groundwork, not that bootstrap.
-| F4 / TD-OBJSTORE-1, TD-WAL-2 | `flush_and_close(&mut self)` uses existing vector flush before legacy close; flush failure retains ownership | Same 9/9 cohort includes materialization failure/retry, ownership retention and local reopen | Retain the vector-scoped boundary while extending required modality materialization/recovery through TD-WAL-2 before all-modality completion. Cloud completion depends on F3 cloud-writer bootstrap and backend reopen proof; a durable receipt additionally needs persisted idempotency/fencing.
-| F5 / TD-OBJSTORE-1 | Metadata-only `EmbeddedCatalogFollower` opens published snapshots using isolated local scratch; explicit refresh/list/lookup | 2/2 focused follower tests passed: refresh/takeover without publication, missing/corrupt snapshot refusal | Build a read-only SST/service lifecycle and inject the read view without writer WAL/recovery/compaction side effects; enforce authorization/freshness and prove real cloud queries with zero remote mutations. Metadata bootstrap alone does not complete headless reads.
+| F3 / TD-OBJSTORE-1 | Scheme-preserving conversion, explicit WAL sync validation/wiring, fail-closed local constructor for remote roots | F3/F4/lifecycle cohort: 9/9 focused tests passed locally, including URI/sync validation and rejection before side effects | Retain those guards while adding a separately explicit cloud-writer bootstrap with catalog ownership and local durability/work configuration before claiming embedded cloud writes.
+| F4 / TD-OBJSTORE-1, TD-WAL-2 | `flush_and_close(&mut self)` uses existing vector flush before legacy close; flush failure retains ownership | Same 9/9 cohort includes materialization failure/retry, ownership retention and local reopen | Retain the vector-scoped boundary while extending required modality materialization/recovery through TD-WAL-2 before all-modality completion. Cloud completion depends on F3 cloud-writer bootstrap and backend reopen proof.
+| F5 / TD-OBJSTORE-1 | Metadata-only `EmbeddedCatalogFollower` opens published snapshots using isolated local scratch; explicit refresh/list/lookup | 2/2 focused follower tests passed: refresh/takeover without publication, missing/corrupt snapshot refusal | Build a read-only SST/service lifecycle and inject the read view without writer WAL/recovery/compaction side effects; enforce authorization/freshness and prove real cloud queries with zero remote mutations.
 |===
 
-Local validation checkpoint (2026-11-02): the combined storage/cache/embedded cohort
-passed 164/164 tests (`/private/tmp/foundations-rebased-tests.log`), including the retirement
-alias regression. Cache/runtime leaf clippy and complete deterministic guards passed.
-Fresh adversarial review is CLEAR: the local relative/absolute retirement mismatch was fixed
-without rewriting durable obligations, and range-diff confirms the reviewed changes survived
-rebasing onto `develop` `f68674e44`. The post-#2385 server plus embedded cloud-full build
-passed (`/private/tmp/foundations-rebased-cloud-build.log`). On validation baseline `f68674e44`, strict cloud
-lint passed, 88/88 graph integration tests passed, and the assembled server/embedded
-cloud-full build passed (`/private/tmp/foundations-final-clippy.log`,
-`/private/tmp/foundations-final-graph-tests.log`, `/private/tmp/foundations-final-cloud-build.log`).
-Complete deterministic guards passed (`/private/tmp/foundations-final-guards.log`).
-The subsequent #2361 merge advanced develop to `35c62a498`; the milestone was rebased
-without changing its patches. Its WAL-only delta is separately integration-audited. Hosted CI
-and cloud runtime proof remain separate acceptance gates. Required foundation residuals above remain open.
+== Pickup rules
 
-The focused CI unblock https://github.com/anvai-labs/proximaDB/pull/2385[#2385] merged as
-`2aa70f18d` after green CI and clean adversarial review. The final fix refreshes cached SST
-listings at durable publication and input retirement, and repairs stale test fixtures; it
-supersedes the initial test-only patch. The foundation rebase preserves those changes and
-its stronger cancellation coverage without duplicate invalidation guards. The user-confirmed
-dependency chain is #2385 → #2361 (owned/handled elsewhere) → #2378. This tracker does not
-assert that #2378 has merged. #2361 subsequently merged at `35c62a498`.
-
-Publish coherent milestones after local validation: cache/work and embedded lifecycle
-foundations first; complete source identity and the unreleased grant/policy schema next;
-then the bounded published-reader lifecycle. Keep one PR per reviewable milestone rather
-than one CI run per helper or a single combined implementation review.
-
-== Active and retained branches
-
-The retained October inventory below is historical; refresh remote state before pickup.
-Current task: `feat/cloud-storage-foundations` at
-`/private/tmp/proximadb-worktrees/feat-cloud-storage-foundations`, based on `35c62a498`.
-Reconciliation and foundation implementation are session-owned. The 164-test cohort and
-fresh review passed; final lint, graph tests and cloud build passed. Hosted CI remains a
-publication acceptance gate. Other
-owners and their unique WIP remain untouched.
-
-October worktrees were under `/home/vsingh/code/proximaDB.worktrees/` unless otherwise stated.
-The historical inventory assigned implementation/refinement to GLM and review/merge
-coordination to Codex. The current user-authorized foundation task includes implementation;
-it does not transfer ownership of foreign active checkouts.
-
-[cols="2,2,3",options="header"]
-|===
-| Branch / observed head | State | Ownership / next action
-| p24/fence-gates / 82364e23d | Committed WIP plus dirty DML/pgwire refinements; no PR at audit | GLM owns completion/review of fence gates 3–6. Owner reports 9/9 interop; not independently rerun here and not merged proof.
-| feat/pax-residual-tail / 8d6b7e284 | Two P5 slices committed; dirty storage/compaction refinements; no PR at audit | GLM owns remaining consumer/layout proof and bounded filtered-read validation. Preserve live worktree and benchmark data.
-| feat/sc3-policy-mutation / 9baae280e | Historical October head; #2270 subsequently landed per TD-TIER-1 | Earlier findings below are retained context, not a current blocked-PR claim. Preserve any later unique owner work.
-| docs/release-notes-v040 / b448e4acc | Dormant/unresolved; 11 unique commits and generated site | Reconcile unique release changes before cleanup. Partial overlap with #1960 does not prove supersession.
-|===
-
-Shared develop at `/home/vsingh/code/proximaDB` was clean at 2b2c56f27; leave it untouched.
-Previously completed reader, SC1, E1 and governance worktrees are absent from this inventory;
-this audit did not remove them. Do not recreate their implementation lanes.
-Completed #2248/#2251 lanes and updated inventory evidence:
-link:../history/evidence/INTEGRATION_RECONCILIATION_2026_10_26.adoc[integration record].
-Earlier cleanup: link:../history/planning/ROADMAP_WORKTREE_RECONCILIATION_2026_10_26.adoc[audit].
-No live-session message delivery is claimed; these are durable pickup nudges.
-
-== Branch pickup nudges
-
-=== P2 fence pickup
-
-Reuse the merged reader, v3 policy/lineage, oid-position mapping and live-delete publisher;
-link:../history/evidence/INTEGRATION_RECONCILIATION_2026_10_28.adoc[completed slices].
-The fence-gates worktree owns deterministic race, displaced lease, CAS-to-layout crash recovery
-and standing reader guards. Its unmerged gate claims must survive review and CI through the
-real facade. Default-OFF v3/live-delete gates stay unchanged until the rollout decision.
-Preserve external-DV refusal and document exactly which native versus published reads each
-test exercises; test-side artifact creation alone does not prove read-surface convergence.
-
-=== SC3 mutation review and owner handoff (historical October 28 observation)
-
-This observation predates landed #2270 and is superseded for current status by TD-TIER-1
-and the refreshed delivery row. It is retained as the original review context; it is not an
-instruction to reopen or modify that owner's checkout. At `9baae280e`, the review identified:
-
-* Peek admission must use tenant/collection identity and enforce tenant quota before policy
-  persistence. Currently global capacity can pass while reserve rejects the tenant afterward.
-* Preserve `RESERVATION_ADMISSION_PENDING` through the real CollectionPort/runtime facade;
-  a successful collection payload currently discards the pending error code.
-* Make grant transitions recoverable after failure/restart. A logged release failure can keep
-  billing a downgraded collection; same-value retry currently skips repair for either direction.
-  Prove durable reconciliation, idempotent retry and the persist-to-grant crash windows.
-* Serialize or fence delete versus policy mutation: deletion between persistence and reserve
-  must not leave a billed grant without a collection. Add a deterministic interleaving gate.
-* Initialize generation as server-owned on create and reject exhaustion. Client-seeded
-  `u32::MAX` plus saturating increments must not accept different policies at one generation.
-
-Hosted CI at this head also fails Python lint (generated-file formatting) and the root unit
-`economy_persists_intent_and_performance_requires_object_backed_sst` reason assertion.
-Correct those without weakening the substantive acceptance gates. Real MinIO facade coverage,
-configured-target authorization and SC4 residency remain distinct from config/unit proof.
-
-=== Experiment pickup
-
-Keep object set/ETags/model/query IDs fixed; vary only cap, repeat arms, collect CPU/RSS/p99,
-in-flight/useful/overread bytes and request sizes. Preserve the pilot's 4 MiB gate failure
-(20.005 requests/query), changed 21/25/26 cell geometry and p50/p95 wave distinction.
-Warm coherent discovery is a separate lever; a TTL alone is not a multiwriter freshness contract.
-
-=== Resumed-session handoff
-
-Keep v3-first, PAX authority/persisted HNSW projection and ADR-097's DataFusion logical IR
-with native physical adapters. Read this tracker and only the relevant current plan. Rebase
-completed work onto current develop without resurrecting archived trackers; preserve unique
-WIP. Finish the assigned residual with exact-head adversarial review and green applicable CI.
-A review blocker stays with its GLM owner; Codex records it and coordinates merge after the
-corrected head is clear. Native engine expansion starts with NE-0 oracles/route measurement,
-not a new generic planner or an assumption that a competitor's strengths are absent.
+* **P2 fence:** Reuse the merged reader, v3 policy/lineage, oid-position mapping and live-delete
+  publisher (link:../history/evidence/INTEGRATION_RECONCILIATION_2026_10_28.adoc[completed slices]).
+  Keep default-OFF v3/live-delete gates unchanged until rollout sign-off; preserve external-DV
+  refusal and document which native versus published reads each test exercises.
+* **SC0/E1 experiments:** Keep object set/ETags/model/query IDs fixed; vary only cap, repeat arms,
+  and collect CPU/RSS/p99, in-flight/useful/overread bytes and request sizes. Warm coherent
+  discovery is a separate lever; a TTL alone is not a multiwriter freshness contract.
+* **Resumed-session handoff:** Keep v3-first, PAX authority/persisted HNSW projection and
+  ADR-097's DataFusion logical IR with native physical adapters. Rebase onto current `develop`
+  without resurrecting archived trackers; require exact-head adversarial review and green CI.
+  Native engine expansion starts with NE-0 oracles/route measurement, not a new generic planner.
 
 == Update contract
 

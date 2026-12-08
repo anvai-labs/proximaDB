@@ -8,7 +8,7 @@
 | Status | **Partial: query counters/latency histogram and survivor + segment-invariants cache families shipped (#1158, #1167, #1179); per-tenant survivor series via TD-CACHE-3 (#1187); open: ingest-side counters (`vectors_total` by real count, `collections_total`), wiring or retiring the `/metrics/json` struct fields, and the end-to-end TDD test below.**
 | Priority | **P1** — cache hit/miss is the most important operational signal (is the hot path hitting DRAM or the object store?).
 | Component | `src/metrics/operational_metrics.rs`; `src/query/facade/adapter.rs`; `src/storage/engines/sst/` (cache read boundaries)
-| Relates to | link:TD-METRICS-2-remove-stale-struct-metrics-endpoint.adoc[TD-METRICS-2], link:TD-CACHE-4-warm-tier-caches-never-armed.adoc[TD-CACHE-4] (found by these counters), link:TD-SEARCH-2-parallel-morsel-search.adoc[TD-SEARCH-2], ADR-070
+| Relates to | link:archive/TD-METRICS-2-remove-stale-struct-metrics-endpoint.adoc[TD-METRICS-2], link:archive/TD-CACHE-4-warm-tier-caches-never-armed.adoc[TD-CACHE-4] (found by these counters), link:TD-SEARCH-2-parallel-morsel-search.adoc[TD-SEARCH-2], ADR-070
 |===
 
 == History (shipped)

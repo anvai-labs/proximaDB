@@ -1,11 +1,13 @@
 = Architecture Decision Records
 :toc: left
 :icons: font
-:last-updated: 2026-07-21
-// status-as-of: 2026-11-21
+:last-updated: 2026-12-08
+// status-as-of: 2026-12-08
 
 [.lead]
-This directory contains Architecture Decision Records (ADRs) governing ProximaDB's implementation across all open issues (#25-#61). Each ADR defines canonical contracts, interfaces, and file plans that implementation must follow.
+This directory contains Architecture Decision Records (ADRs) governing ProximaDB's architecture,
+storage substrate, execution seams, metadata spine, and operational contracts. Each ADR defines
+canonical contracts, interfaces, and acceptance gates that implementation must follow.
 
 == ADR Index
 
@@ -185,7 +187,7 @@ This directory contains Architecture Decision Records (ADRs) governing ProximaDB
 
 | link:ADR-035-per-tenant-system-catalog-cache.adoc[ADR-035]
 | Per-Tenant System Catalog — two-group object layout + 3-tier read cache + provisioning lifecycle
-| Proposed
+| Proposed (D1/D3 write path superseded by ADR-098 D1; D2/D4 read cache stands)
 | Resolving a collection's metadata costs **1+N+M object-store GETs** on a cold cache (`list_namespaces` + per-ns `list_tables` + per-table `get_table`), re-paid after every pod restart — the wrong bill on the hot path. Decision: (D1) split the per-tenant system catalog into two object-store groups — **METADATA** (read-heavy registry, keyed by global `u64` object_id since names collide across tenants: `_syscat/objects/{oid}.json` + a `name→oid` index) and **OPERATIONAL** (write-heavy append: `_metering`/`_trace`/`_billing`, TD-161). (D2) a **3-tier read path** — hot in-memory `TenantCache` (≤1 MB/tenant, 5-min TTL, corpus-version-stamped) → warm local disk (OS page cache) → canonical object store. (D3) a **provisioning lifecycle** — signup pre-creates a bare-minimum skeleton, user DDL appends system-managed rows. (D4) hydration triggers — pgwire session-ready warm + lazy warm-on-first-miss for the stateless edges. Composes existing `TenantCache`/`CorpusVersionRegistry`/`CacheInvalidationCoordinator`/`IdAllocator`. Full read/write/provision/pod-start/invalidation branch table. Mixed-read-safe; default-on read accelerator first. Tracked: TD-SC-1..5; depends on ADR-032/TD-CAT-2.
 
 | link:ADR-036-azure-objectstore-orientation.adoc[ADR-036]
@@ -249,7 +251,7 @@ This directory contains Architecture Decision Records (ADRs) governing ProximaDB
 
 | link:ADR-048-unified-system-catalog-native-authority.adoc[ADR-048]
 | Unified System Catalog as Native Authority
-| Proposed
+| Proposed (P1 implemented; D6/P4 superseded by ADR-098 D2)
 | Retire schema/config property-bag derivation in favor of typed catalog object and operations metadata
 
 | link:ADR-049-v1-to-v2-migration-to-native-model.adoc[ADR-049]
@@ -303,7 +305,7 @@ This directory contains Architecture Decision Records (ADRs) governing ProximaDB
 
 | link:ADR-059-duckdb-local-plugin-olap-engine-geometry-routed.adoc[ADR-059]
 | DuckDB-Local as a plugin OLAP engine — geometry-routed, behind the ComputeBackend seam (hybrid trait+enum dispatch)
-| Proposed
+| Proposed / evidence-only (TD-OLAP-17 superseded original NDV/CBO diagnosis)
 | The SF=0.1 measurement (TD-OLAP-15) showed the DuckDB join gap **widens with scale** — 25–70× at SF=0.01 → **100–700× at SF=0.1** (Q5 552×, Q8 556×, q61 697×); DF scales super-linearly on joins (bad plan, no NDV/CBO per TD-OLAP-2), DuckDB stays flat (~25–35ms, multi-core + CBO + broadcast). `splits_pruned` *does* fire at SF=0.1, so the gap is **compute (join plan), not bytes-scanned**. Decision: **D1** wire DuckDB-Local embedded as a plugin OLAP engine for parquet/materialized tables (reads the same parquet — no migration; owns the compute term); **D2** hybrid dispatch = `ExecutionEngine` trait (open execution — DF + DuckDB impl it) + `ComputeBackend` enum (closed routing, ADR-058 D2 holds) — NOT a full trait-ify/registry (engine set converges to native-modes, not unbounded); **D3** geometry-shape routing (ADR-058 + TD-EXEC-2) — each shape → the engine owning its dominant cost term (join→DuckDB, PAX-scan→native, point→DF/native floor); **D4** final state = native-modes load-bearing, for now shapes route to whichever engine wins (DuckDB is the perf bridge, may stay permanent for parquet-OLAP); **D5** DF stays the floor/fallback (TD-OLAP-2 continues as backup-path); **D6** native NOT defunded (PAX/multimodal wedge is orthogonal). Trade-off: `libduckdb` is a heavy C++ native dep (build/size/supply-chain) in a Rust project — the main cost; worth it for 100–700× closure. Rejected: full trait-ify (YAGNI — converges); DuckDB-as-CLI-subprocess (per-query spawn); DuckDB-replaces-native (wedge is orthogonal).
 
 | link:ADR-060-commercial-rust-crate-extension-seam-open-core.adoc[ADR-060]
@@ -439,8 +441,8 @@ This directory contains Architecture Decision Records (ADRs) governing ProximaDB
 
 | link:ADR-093-viper-engine-deprecation.adoc[ADR-093]
 | VIPER engine deprecation — execute ADR-026's deferred retirement for the redundant columnar-analytics engine
-| Accepted (2026-08-29)
-| VIPER's niche (columnar Parquet, scan/aggregate, 5-10x compression) is covered twice over post-pivot: analytics = DataFusion-over-Parquet (ADR-052), ANN = SST (Supported default), and NOVA holds the same columnar-analytics Beta slot with active investment (TD-040, ADR-089). Decisive evidence: VIPER's point-read was broken for its own writer's format until #1743 (FixedSizeList written, ListArray read) — zero production exposure; no conformance ratchet ever published. Three-stage retirement mirroring Chrono/TST: S1 soft-deprecate (surface → Deprecated, factory warn, drop from all-engines loops); S2 factory error for NEW collections, existing data stays readable (plain Parquet); S3 code removal keeping the proto variant + conversions for wire compat. HELIX/NOVA explicitly out of scope. Tracked: TD-VIPER-1.
+| Accepted (2026-08-29; completed — TD-VIPER-1 Resolved 2026-11-23)
+| VIPER's niche (columnar Parquet, scan/aggregate, 5-10x compression) is covered twice over post-pivot: analytics = DataFusion-over-Parquet (ADR-052), ANN = SST (Supported default), and NOVA holds the same columnar-analytics Beta slot with active investment (TD-040, ADR-089). Three-stage retirement completed: S1 soft-deprecation (#1770), S2 rejection of new VIPER selections (`e55df2325`), and S3 code removal (`src/storage/engines/viper/` deleted 2026-11-23, proto wire tombstone retained). HELIX/NOVA explicitly out of scope. Tracked: TD-VIPER-1 (Resolved).
 
 | link:ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094]
 | Unified storage substrate and compute seam — format follows modality, capability follows nothing
@@ -459,8 +461,8 @@ This directory contains Architecture Decision Records (ADRs) governing ProximaDB
 
 | link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097]
 | Foundational seams S1–S9 and a single logical IR (DataFusion) with native physical operators
-| Accepted (owner decision 2026-10-18)
-| A code survey of develop @ `1db3a05` found the lakehouse vision ahead of the code in five places, each a missing contract between layers: two disjoint, spec-invalid Iceberg metadata trees with no external read-back; a single un-truncated canonical WAL file and an unwired Layer A; SQL capability that depends on which `TableProvider` is registered; observability and graph writing around the canonical WAL with per-modality `oid`s; and split vector tiers (round-trip-deep PAX cascade, memory-only HNSW, placeholder AXIS IVF disk path). D0: seams S1 identity, S2 durable, S3 land, S4 publish, S5 scan, S6 plan, S7 index, S8 cost, S9 govern are the contracts every modality plugs into. D1: DataFusion `LogicalPlan` is the single logical IR; ADR-054 native/fused operators plug in as `ExecutionPlan` adapters under `src/datafusion/` (ADR-039 no-leakage kept), superseding TD-OLAP-13's "DataFusion cannot host fused ANN" premise and amending ADR-054's logical-IR scope. D2: PAX-first vector authority; HNSW is a persisted hot projection built from PAX; the AXIS IVF disk tier is retired for a PAX collection-global centroid directory. D3: `proximadb-iceberg-engine` is the one authoritative Iceberg writer, REST serves its metadata verbatim, format v2 until external v3 readers are verified. D4: positioning "lakehouse system of record for AI context — analytics is the proof, not the product" (amends ADR-052's niche statement; ADR-096 amended, decisions unchanged). Design doc: `docs/current/LAKEHOUSE_PLAN.adoc`. Tracked: TD-SEAM-1..TD-SEAM-11.
+| Accepted (2026-10-18; extended by ADR-098 S10 and ADR-099 Iceberg projection)
+| A code survey of develop @ `1db3a05` found the lakehouse vision ahead of the code in five places, each a missing contract between layers: two disjoint, spec-invalid Iceberg metadata trees with no external read-back; a single un-truncated canonical WAL file and an unwired Layer A; SQL capability that depends on which `TableProvider` is registered; observability and graph writing around the canonical WAL with per-modality `oid`s; and split vector tiers (round-trip-deep PAX cascade, memory-only HNSW, placeholder AXIS IVF disk path). D0: seams S1 identity, S2 durable, S3 land, S4 publish, S5 scan, S6 plan, S7 index, S8 cost, S9 govern are the contracts every modality plugs into (extended by ADR-098 with S10 Catalog and by ADR-099 for unified Iceberg projection). D1: DataFusion `LogicalPlan` is the single logical IR; ADR-054 native/fused operators plug in as `ExecutionPlan` adapters under `src/datafusion/` (ADR-039 no-leakage kept), superseding TD-OLAP-13's "DataFusion cannot host fused ANN" premise and amending ADR-054's logical-IR scope. D2: PAX-first vector authority; HNSW is a persisted hot projection built from PAX; the AXIS IVF disk tier is retired for a PAX collection-global centroid directory. D3: `proximadb-iceberg-engine` is the one authoritative Iceberg writer, REST serves its metadata verbatim, format v2 until external v3 readers are verified. D4: positioning "lakehouse system of record for AI context — analytics is the proof, not the product" (amends ADR-052's niche statement; ADR-096 amended, decisions unchanged). Design doc: `docs/current/LAKEHOUSE_PLAN.adoc`. Tracked: TD-SEAM-1..TD-SEAM-15.
 
 | link:ADR-098-metadata-spine.adoc[ADR-098]
 | Metadata spine — catalog-rooted L0, LIST-validated L1 directory, declared durability mode, one planner
@@ -487,9 +489,9 @@ The index is complete and is enforced by `scripts/check_design_status_index.py`.
 
 These ADRs formalize and extend the decisions of the 2026-04-01 E1–E3 open-ticket design resolution (removed 2026-10-17; in git history). These ADRs are now the authoritative record; the resolution doc was the source for E1-E3 sequencing and sprint board semantics. ADRs govern the implementation contracts.
 
-== Issue Coverage
+== Historical Early-Issue Coverage (ADR-001–ADR-006)
 
-Every open issue (#25-#61) is governed by at least one ADR:
+The initial April 2026 E1–E3 issues (#25–#61) were mapped to ADR-001 through ADR-006:
 
 * **E1 (Capability Registry)**: ADR-001
 * **E2 (Filtered ANN)**: ADR-002

@@ -12,7 +12,7 @@
 | Date | 2026-10-16
 | Deciders | Vijaykumar Singh
 | Relates to | ADR-018 (pgwire SQL parity: this ADR is the storage design ADR-018 P3.B said MVCC "likely" needs), ADR-020 (canonical WAL authority), ADR-045 / ADR-046 (PAX durable core, LSN-coherent merge read), ADR-063 (object-store WAL recovery tokens), ADR-069 (local-disk WAL, tiered flush), ADR-072 (foundational contracts: F2 PK, F5 FK), ADR-084 D2 (multi-node coordination is commercial), ADR-094 (unified storage substrate)
-| Revisits | link:../../10-quality/td/TD-LTAP-3-quorum-wal-latency-only-wontdo.adoc[TD-LTAP-3]. It closed the quorum-WAL question with "revisit only if the workload shifts to high-frequency per-tx OLTP". This ADR is that shift. It answers with a durable block volume instead of a quorum, and TD-LTAP-3 stays Won't Do.
+| Revisits | link:../../10-quality/td/archive/TD-LTAP-3-quorum-wal-latency-only-wontdo.adoc[TD-LTAP-3]. It closed the quorum-WAL question with "revisit only if the workload shifts to high-frequency per-tx OLTP". This ADR is that shift. It answers with a durable block volume instead of a quorum, and TD-LTAP-3 stays Won't Do.
 | Tracked under | TD-PGOLTP-1 … TD-PGOLTP-10
 | Non-goals | Multi-writer or sharded OLTP; distributed transactions; building an Aurora/Neon-style storage fleet (page servers, quorum log); PL/pgSQL, triggers, extensions, LISTEN/NOTIFY; full `pg_catalog` parity (tracked separately under ADR-018 P2.B/P3.A)
 |===

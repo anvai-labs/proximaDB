@@ -3,7 +3,7 @@
 = ADR-098: Metadata spine — catalog-rooted L0, LIST-validated L1 directory, declared durability mode, one planner
 :toc: left
 :toclevels: 2
-:last-updated: 2026-11-25
+:last-updated: 2026-12-08
 
 [cols="1,3"]
 |===
@@ -336,10 +336,10 @@ gives the same observability without a flag day (owner decision).
 
 This ledger supersedes the "Gate" column of <<_sequencing_and_gates>> wherever the two differ. It
 lists the program's long-term goals (G1–G16, from the 2026-11-19 checkpoint's thought experiments)
-with the gate each one needs. The status column describes develop @ `8c6790165` (re-baselined
-2026-12-02 from `ea77dea50`: #2575 merged 2026-11-26 as `2f53f0e3a`, so the rows that cited it as
-an open PR now cite its ledger entries). A result that exists only in an open PR is marked as
-such and does not count as met on develop. Ledger ids
+with the gate each one needs. The status column describes develop @ `8c6790165` (re-baselined 2026-12-02 from `ea77dea50`, with
+G9 refreshed 2026-12-08 against `708c1de80` for `#2594–#2614`: #2575 merged 2026-11-26 as
+`2f53f0e3a`, so the rows that cited it as an open PR now cite its ledger entries). A result that
+exists only in an open PR is marked as such and does not count as met on develop. Ledger ids
 refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 [cols="1,3,3,5,3", options="header"]
@@ -397,8 +397,8 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | G9
 | Every I/O boundary is metered per tenant (co-design #5)
 | Every flush and compaction I/O (segment write and directory publish) carries `TenantContext`
-| **Not met.** The directory publish is one known gap: `refresh_directory_after_flush` (`src/storage/engines/sst/flush/mod.rs`) and `refresh_centroid_directory` (`compaction.rs`) resolve an untenanted `get_filesystem(dir_url)`. The flush's segment write does the same (`get_filesystem(&staging_url)` and `get_filesystem(&final_url)` in `flush/mod.rs`). Other untenanted flush and compaction I/O may exist; TD-METERDIR-1 starts with a census.
-| link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] (new, P1).
+| **Partially met (2026-12-08, `#2594–#2614`).** Landed on develop: live per-tenant bytes-at-rest gauge from SST flush and compaction (`#2594`), catalog publication confirmation before projection settlement (`#2597`), declared WAL mode in server presets (`#2598`), refusal of ownerless collection creates on multi-tenant servers (`#2600`), object-store key-to-owner attribution with operator fallback (`#2601`, `#2612`), and 13 → 9 object-store requests per flush with real flushed-size billing (`#2614`). **Still open:** HELIX compaction bytes-at-rest reporting, plain SQL table Parquet/Iceberg at-rest accounting, safe DROP object cleanup, multi-range GET / GCS page-LIST read-meter parity, and remaining untenanted flush/directory publish `get_filesystem` sites.
+| link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] (P1, active).
 
 | G10
 | One durability contract (D3)

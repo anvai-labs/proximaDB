@@ -8,9 +8,9 @@
 [.lead]
 The P2.4 gate is "TPC-DS SF1 loads on a release build without OOM, peak RSS recorded"
 (TD-SEAM-4). **It passes (2026-10-24)** with two load-path fixes: per-segment key filters
-(link:../../10-quality/td/TD-USUB-21-insert-existence-probe-decodes-every-spill-segment.adoc[TD-USUB-21])
+(link:../../10-quality/td/archive/TD-USUB-21-insert-existence-probe-decodes-every-spill-segment.adoc[TD-USUB-21])
 and the lag flush that lets small tables stop pinning WAL truncation
-(link:../../10-quality/td/TD-USUB-22-an-unflushed-small-partition-pins-wal-truncation.adoc[TD-USUB-22]).
+(link:../../10-quality/td/archive/TD-USUB-22-an-unflushed-small-partition-pins-wal-truncation.adoc[TD-USUB-22]).
 SF1, spill on, default truncation: 5.84 M rows loaded in 1,655 s, 22/22 tables published by
 MATERIALIZE in 225 s, peak RSS 10,401 MiB (load) and 10,773 MiB (MATERIALIZE) inside a 13,677 MiB
 cgroup, no OOM, peak temp data 4.8 GB. The sections after "SF1 gate run" record the 2026-10-23 runs

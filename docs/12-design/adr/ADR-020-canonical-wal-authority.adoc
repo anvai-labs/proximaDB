@@ -144,7 +144,7 @@ Consequences for this ADR's authority model:
 * A SafeKeeper-style quorum WAL is **not needed for durability** — it would buy only per-tx commit
   latency (quorum-local-SSD fsync ≈ single-digit ms vs object-store PUT ≈ tens-to-hundreds of ms),
   which is moot for ProximaDB's batch-ingestion profile. Recorded as
-  link:../../10-quality/td/TD-LTAP-3-quorum-wal-latency-only-wontdo.adoc[TD-LTAP-3] (Won't Do).
+  link:../../10-quality/td/archive/TD-LTAP-3-quorum-wal-latency-only-wontdo.adoc[TD-LTAP-3] (Won't Do).
   Open caveat: multi-AZ durability *at commit* would require cross-region S3 replication or a
   lightweight quorum on the object-store seam — tracked as an open question there, not work now.
 

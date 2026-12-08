@@ -14,7 +14,8 @@ For what ProximaDB is, how to install it and a first query, start at the
 
 Read [current/README.adoc](./current/README.adoc), then the
 [central tracker](./current/TRACKER.adoc) and the plan relevant to your task.
-Seven documents divide direction, sequencing, coordination and three implementation domains.
+Nine active documents (seven core docs for direction, sequencing, coordination and three
+implementation domains, plus two Tier-1 rollout operational companions) anchor live execution.
 Completed narratives and dated evidence live in [history](./history/README.adoc).
 
 | Question | Authority |
@@ -49,7 +50,7 @@ The published site is built from the Markdown pages by `mkdocs.yml` (home page:
 
 ## Rules for this tree
 
-* Keep active plans and coordination in `current/`; use its existing seven documents before
+* Keep active plans and coordination in `current/`; extend its indexed documents before
   creating another. Keep completed detail and dated evidence in `history/`, with short links
   from current. Pending work stays detailed in its current plan.
 * Archive a superseded plan once, preserve unique ideas, and repoint links to the appropriate

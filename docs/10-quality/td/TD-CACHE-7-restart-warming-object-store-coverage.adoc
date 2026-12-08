@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: S1 boundary guard shipped (#1231); open: S2 end-to-end warm restart on object storage.**
 | Component | `src/storage/engines/sst/warming.rs` (tests); cloud-emulator CI tier
-| Relates to | link:TD-CACHE-1-restart-cache-warming-cold-herd.adoc[TD-CACHE-1] (overlap: its restart-under-load verification), link:TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5], link:TD-FLUSH-6-atomic-flush-commit-fails-clean-container.adoc[TD-FLUSH-6]; ADR-073
+| Relates to | link:TD-CACHE-1-restart-cache-warming-cold-herd.adoc[TD-CACHE-1] (overlap: its restart-under-load verification), link:archive/TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5], link:TD-FLUSH-6-atomic-flush-commit-fails-clean-container.adoc[TD-FLUSH-6]; ADR-073
 |===
 
 == History (shipped)

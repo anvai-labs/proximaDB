@@ -26,7 +26,7 @@ canonical-type decision); link:../../history/planning/V1_RETIREMENT_ROADMAP_2026
 Tier 3; the v1-proto ratchet (`scripts/check_v1_proto_usage.py`).
 | Depends-on | The existing bidirectional conversion bridge (present — verified). The durable *write*
 convergence to `ProximaRecord`-native PAX (ADR-049 M1-3, landed). Does **not** depend on the REST/gRPC
-sunset (that is the sibling link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]); the two
+sunset (that is the sibling link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]); the two
 are complementary, not sequenced.
 |===
 
@@ -92,7 +92,7 @@ directly from stored blocks — it never went through `SstEntry`.
 | **v2 proto** | Replaces `VectorRecord` with `ProximaRecord` (`proto/proximadb/v2/record.proto:385`). The
 v2 wire is already `VectorRecord`-free.
 
-| **Network exposure** | Per link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]: gRPC v1
+| **Network exposure** | Per link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]: gRPC v1
 services deleted; REST v1 gate (`PROXIMADB_REST_V1_COMPAT`) **default OFF** on `develop` — corrected
 2026-08-05; this line previously read "default ON", but `parse_compat_flag` maps `None => false` since
 `9c9b04669` (#814), so `/api/v1/*` already returns `410 Gone`. The
@@ -137,7 +137,7 @@ Convert at the boundary.
 (see roadmap §"not all v1-proto names are deprecated").
 
 | **E. Deprecated v1 wire** | api-crate `proximadb-api/src/{rest,grpc}/v1/`.
-| the v1 surface | **Owned by link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]** (REST
+| the v1 surface | **Owned by link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1]** (REST
 default-off flip + hard-delete). Not duplicated here; this migration *enables* the v1 proto retirement
 that follows it.
 
@@ -414,7 +414,7 @@ the `.map(VectorRecord::from)` — no production consumer changes.
 type/schema decision this migrates toward.
 * link:../../history/planning/V1_RETIREMENT_ROADMAP_2026_07_08.adoc[V1_RETIREMENT_ROADMAP_2026_07_08] — Tier 3
 names `VectorRecord` as the ADR-024 long pole.
-* link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1] — sibling: the REST/gRPC v1 sunset
+* link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1] — sibling: the REST/gRPC v1 sunset
 cutover (Bucket E owner).
 * `scripts/check_v1_proto_usage.py` + `docs/_internal/roadmap/V1_PROTO_USAGE_BASELINE.json` — the
 downward-only v1-proto ratchet (CI-blocking).

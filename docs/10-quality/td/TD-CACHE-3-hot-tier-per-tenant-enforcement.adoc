@@ -8,7 +8,7 @@
 | Status | **Partial: S1 tenant-keyed survivor cache, S2 true-pin reserve and S3 pinned-vs-entitled metering shipped (#1187, #1191, #1199); residency PROVEN on a two-tenant Azurite bed (#1220); open: a real-cloud two-tenant run for the latency-isolation SLA number.**
 | Priority | **P1 before the hot tier is SOLD** — until then P2. Selling a pinning contract the cache can evict arbitrarily (by another tenant's churn) is a latent SLA breach.
 | Component | `src/storage/engines/sst/survivor_range_cache.rs`; `crates/foundation/proximadb-cache` (`PinnedStore`, `CacheBudget::with_pin_reserve`, `TenantCache::entitlement`)
-| Relates to | link:TD-CACHE-2-evict-priority-enum-unwired.adoc[TD-CACHE-2], link:TD-CACHE-1-restart-cache-warming-cold-herd.adoc[TD-CACHE-1], link:TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc[TD-CACHE-6] (blocker found by the bed, fixed #1227), link:TD-CACHE-8-hot-tier-value-diverse-queries.adoc[TD-CACHE-8] (hot-tier economics), anvaiops ADR-0040/0042, ADR-065
+| Relates to | link:archive/TD-CACHE-2-evict-priority-enum-unwired.adoc[TD-CACHE-2], link:TD-CACHE-1-restart-cache-warming-cold-herd.adoc[TD-CACHE-1], link:archive/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc[TD-CACHE-6] (blocker found by the bed, fixed #1227), link:TD-CACHE-8-hot-tier-value-diverse-queries.adoc[TD-CACHE-8] (hot-tier economics), anvaiops ADR-0040/0042, ADR-065
 |===
 
 == History (shipped)

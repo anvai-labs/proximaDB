@@ -8,7 +8,7 @@
 | Field | Value
 | Status | **Partial: corrected (the triggers were never dead) and the real lifecycle defects fixed — shutdown-await for in-flight flushes and flush start/finish observability (2026-07-25, #1207); open: the S3 regression test.**
 | Component | `src/storage/persistence/write_ahead_log/mod.rs` (`drain_inline_flushes`, `spawn_inline_flush`); `ProximaDB::shutdown`.
-| Relates to | link:TD-FLUSH-2-flush-threshold-small-corpora-never-flush.adoc[TD-FLUSH-2], link:TD-FLUSH-3-segment-size-emergent-from-backend-latency.adoc[TD-FLUSH-3], link:TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5] (encode speed), link:TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc[TD-LIFECYCLE-1] (the mask), #1150, `scripts/bench/recall_adjudicate.py`
+| Relates to | link:TD-FLUSH-2-flush-threshold-small-corpora-never-flush.adoc[TD-FLUSH-2], link:TD-FLUSH-3-segment-size-emergent-from-backend-latency.adoc[TD-FLUSH-3], link:TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5] (encode speed), link:archive/TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc[TD-LIFECYCLE-1] (the mask), #1150, `scripts/bench/recall_adjudicate.py`
 |===
 
 == History (shipped)

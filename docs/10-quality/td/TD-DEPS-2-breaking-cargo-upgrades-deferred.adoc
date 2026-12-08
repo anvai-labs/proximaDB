@@ -9,7 +9,7 @@
 | Severity | Medium — no user-visible defect, but the upgrades include a protocol crate and a cloud SDK, and the PRs were never once compiled.
 | Component | `.github/dependabot.yml`, root `Cargo.toml`, `crates/horizontal/proximadb-codec/Cargo.toml`, `src/network/postgres/`, `crates/storage/proximadb-object-store`
 | Evidence | CI job `Detect Changes` on #1911, run 35212260852: `error: cannot update the lock file … because --locked was passed to prevent this`
-| Related | link:TD-DEPS-1-bincode-2x-maintenance-upgrade.adoc[TD-DEPS-1] (bincode 2.x), link:TD-RUSTDEP-1-old-transitive-rustls-and-jwt-copies-carry-unpatchable-alerts.adoc[TD-RUSTDEP-1] (executed the `google-cloud-storage` item), mandate #7 (CI cost), mandate #9 (security governance)
+| Related | link:TD-DEPS-1-bincode-2x-maintenance-upgrade.adoc[TD-DEPS-1] (bincode 2.x), link:archive/TD-RUSTDEP-1-old-transitive-rustls-and-jwt-copies-carry-unpatchable-alerts.adoc[TD-RUSTDEP-1] (executed the `google-cloud-storage` item), mandate #7 (CI cost), mandate #9 (security governance)
 |===
 
 == History (shipped)

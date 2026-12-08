@@ -71,17 +71,25 @@ def td_ids() -> dict[str, list[str]]:
             m = TD_ROW_RE.match(line)
             if m:
                 row_text = line + (lines[i + 1] if i + 1 < len(lines) else "")
-                if re.search(rf"td/{re.escape(m.group(1))}-[^\s`\[\]]+\.adoc", row_text):
+                if re.search(rf"td/(?:archive/)?{re.escape(m.group(1))}-[^\s`\[\]]+\.adoc", row_text):
                     continue
                 by_id[m.group(1)].append(f"{TD_TABLE.name} (table row)")
     # Per-file TDs: the id is read from the file's first `= TD-<id>: ...` heading
     # (NOT the filename — a slug uses hyphens too, so `TD-167-foo` is ambiguous;
     # in the heading the id is delimited by `:`/space, matching how the legacy
     # table row and ADR titles declare their id). Filename is cosmetic.
-    if TD_DIR.is_dir():
+    # Scan both active `docs/10-quality/td/` and `docs/10-quality/td/archive/` so
+    # archived per-file TD ids stay unique and reserved forever.
+    td_dirs = [TD_DIR]
+    archive_dir = TD_DIR / "archive"
+    if archive_dir.is_dir():
+        td_dirs.append(archive_dir)
+    for d in td_dirs:
+        if not d.is_dir():
+            continue
         # `.md` per-file TDs exist too (TD-SSO-2/3, TD-SPECRAT-1/2); before 2026-11-19
         # they escaped the uniqueness check entirely.
-        for p in sorted([*TD_DIR.glob("TD-*.adoc"), *TD_DIR.glob("TD-*.md")]):
+        for p in sorted([*d.glob("TD-*.adoc"), *d.glob("TD-*.md")]):
             if p.name.lower() == "readme.adoc":
                 continue
             lines = p.read_text(encoding="utf-8").splitlines()
@@ -93,12 +101,13 @@ def td_ids() -> dict[str, list[str]]:
                 md = next((line for line in lines if line.startswith("# ")), "")
                 if re.match(r"^#\s+TD-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*:", md):
                     heading = md
+            label = p.relative_to(TD_DIR).as_posix()
             m = TD_ID_RE.search(heading)
             if m:
-                by_id[m.group(0)].append(p.name)
+                by_id[m.group(0)].append(label)
             else:
                 # A per-file TD with no `= TD-…:` heading can't be uniqueness-checked.
-                by_id[f"<no-id-heading:{p.name}>"].append(p.name)
+                by_id[f"<no-id-heading:{label}>"].append(label)
     return by_id
 
 

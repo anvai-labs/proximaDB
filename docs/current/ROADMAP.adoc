@@ -1,6 +1,6 @@
 = Release roadmap
 :toc:
-:last-updated: 2026-11-21
+:last-updated: 2026-12-08
 
 Release ordering and exit criteria live here. link:TRACKER.adoc[Tracker] owns delivery status
 and session ownership; the plans own implementation contracts. TDs retain issue-level detail.
@@ -56,15 +56,15 @@ remain dependent designs until their failure/recovery proofs exist.
 
 | Read correctness
 | One total order for versions of a record on every read surface; standard literal predicates work.
-| TD-MEMTABLE-MVCC-1, TD-PGWIRE-LITPRED-1
+| TD-MEMTABLE-MVCC-1 (residuals b/c/e; core Resolved 2026-11-02), TD-PGWIRE-LITPRED-1
 
 | Transactions and recovery
 | Group commit; REST/gRPC writes share the atomic path; writer epoch stamped into the WAL and manifests; reattach smoke in CI.
 | TD-PGOLTP-1 (S3, S4b), TD-PGOLTP-2 (S3)
 
 | Recovery boundary and durability proof
-| Complete object-owner recovery/reattach and all-consumer floor proof; do not rebuild the landed spill/rotation/truncation primitives.
-| TD-SEAM-14, TD-SEAM-12; path residuals TD-CONV-1/2
+| Complete object-owner recovery/reattach proof; all-consumer WAL truncation floors are complete (TD-SEAM-12 Resolved #2496). Do not rebuild the landed spill/rotation/truncation primitives.
+| TD-SEAM-14; path residuals TD-CONV-1/2 (TD-SEAM-12 Resolved #2496)
 
 | Storage and embedded lifecycle foundations
 | Preserve resolved source identity, cache-local I/O and effective durability settings; explicit flush reports failure. Read-only catalog boot must neither seize ownership nor materialize writes. Fresh-process reopen proves only the tested modality/profile.
@@ -118,7 +118,7 @@ the one canonical record.
 
 | Documents and graph as projections
 | JSON and graph queries over the canonical record; graph executor operators; `ExecuteHybridQuery` on v2.
-| TD-035, TD-124 (residual)
+| TD-035 (TD-124 Resolved)
 
 | One query path
 | The legacy federated query paths are isolated behind flags; the v1 message types finish migrating to v2.
@@ -129,8 +129,8 @@ the one canonical record.
 | TD-120, TD-PGOLTP-3, TD-110, TD-061
 
 | Engine set
-| VIPER removed (ADR-093 stage 3); SWIFT and RAPTOR deleted (ADR-006 §3, decided 2026-10-17); HELIX recall fixed or HELIX demoted.
-| TD-VIPER-1, TD-HELIX-1, TD-HELIX-2, TD-HELIX-3
+| SWIFT and RAPTOR deleted (ADR-006 §3, decided 2026-10-17); HELIX recall fixed or HELIX demoted. (VIPER removal completed: TD-VIPER-1 Resolved 2026-11-23.)
+| TD-HELIX-1, TD-HELIX-2, TD-HELIX-3 (TD-VIPER-1 Resolved)
 |===
 
 == v0.7 — Evidence on real object stores

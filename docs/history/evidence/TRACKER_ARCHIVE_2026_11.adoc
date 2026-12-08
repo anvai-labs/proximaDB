@@ -1,0 +1,122 @@
+= Central Tracker Archive — October to November 2026
+:toc:
+:toclevels: 2
+
+Historical completion chronicle, local validation checkpoints, and October branch inventories
+archived from link:../../current/TRACKER.adoc[TRACKER.adoc] on 2026-12-08 per its Update Contract.
+Live delivery status and open residual gates remain in link:../../current/TRACKER.adoc[TRACKER.adoc].
+
+== Recently completed (2026-11-07 to 2026-11-09)
+
+These items were completed via handoff-driven initiatives and recorded to prevent duplication.
+
+[cols="1,3,2",options="header"]
+|===
+| PRs | Work | Outcome
+
+| #2458, #2460, #2463, #2466
+| **Value-codec refactor**: Phase 1 one-pass streaming visitor for `SqlValue` Deserialize; golden-tree assertions for mutation testing; Phase 2 consolidation of 6 drifted `json_to_proxima_value` copies; Phase 2b fold of search-types into canonical spine.
+| All `SqlValue`⇄`ProximaValue` paths now route through canonical fns in `proximadb-records`. Lossy squeeze in exactly one place. 221 tests pass.
+
+| #2471, #2480
+| **E2E benchmark evidence**: Value-codec ingest benchmark (10k docs) showing +0.48% within noise; binary-JSON at-rest + throughput benchmark showing 0% savings (storage layer uses `ProximaValue` variants, not JSON text).
+| `BENCHMARK_EVIDENCE.toml` entries updated from "unverified" to "measured" with honest negative results.
+
+| #2474, #2478, #2483
+| **Binary-JSON document path**: Phase A ingest seam (`PROXIMADB_DOC_BINARY_INGEST` gate, MessagePack blob + indexed overlay); Phase B read path (blob decode + overlay merge); lazy materialization (blob stores only non-indexed fields, no duplication).
+| Full binary document storage cycle complete. Format bake-off chose MessagePack over Avro (Avro fails decode-cost parity). Overlay-authoritative invariant enforced.
+
+| #2473, #2475
+| **Quantization type rationalization**: Phase 1 closed `QuantizationType` bare-name trap + retired drifted dead Python map; Phase 2 absorbed optimizer `QuantizationType` into `QuantizationStage`, deleted dead columnar enum.
+| Quantization type landscape rationalized per TD-QUANT-1.
+
+| #2481
+| **Dead-code wave 3**: Retired `proxima_tensor_encoding` module, `selection.rs` dead half, three zero-consumer aliases. −975 lines, 12 files.
+| Survey-driven dead-code removal with complete reference enumerations.
+
+| #2470, #2485
+| **SQL transport parity**: Dual-transport rendering parity test over one query facade; same-SQL transport rendering parity with real v2 router + real gRPC service over one stack.
+| REST and gRPC transports verified to produce identical SQL rendering.
+
+| #2469
+| **SDK CLI fix**: Repaired CLI against real SDK surface (imports, ctor, search kwargs). CLI was crashing at import.
+| Published console script (`proximadb-cli` / `pdb-cli`) now functional.
+
+| #2462
+| **Parity suite re-enable**: Re-enabled `query_facade` parity suite (3 files compile-disabled since May).
+| Parity tests restored to CI.
+
+| #2461
+| **Cache warm replay fix**: Restart warm replay finds manifests by their real key (TD-CACHE-11). Restart cache warming was inert for every tenant.
+| TD-CACHE-11 resolved; warm cache now functional across tenants.
+
+| #2489
+| **TD-SEAM-12 branch-closure fixes**: (1) `write_back_merge` clears `branch_id` on merged records so the truncator's branch floor can advance and branches can close; (2) `filter_wal_by_branch_lsn` includes untagged records (`branch_id=None`) when filtering for "main" since they are implicitly on main.
+| Two of five TD-SEAM-12 open follow-ups resolved.
+
+| #2492
+| **TD-SEAM-12 truncation mark clearing**: Track `RecordPartitionDrop` in `SegmentSummary` (new `dropped` field with serde backward compat). Clear truncation marks during checkpoint for collections that have been dropped in the retained WAL, so dropped-and-recreated collections no longer return 410.
+| Three of five TD-SEAM-12 open follow-ups resolved.
+
+| #2495
+| **TD-SEAM-12 branch-after-truncate auto-registration**: In `checkpoint()`, when `base_for` returns `Err` but the collection has branch-tagged entries in the retained WAL, auto-create a fresh merge-base image. Safety guard: only auto-register when collection has NO entries in truncated segments (`!truncated.contains_key`), fail closed otherwise. Design doc for follow-up 5 (pre-tracking truncation) at `TD-SEAM-12-F5`.
+| Four of five TD-SEAM-12 open follow-ups resolved.
+
+| #2496
+| **TD-SEAM-12-F5 bootstrap on checkpoint**: When `generation == 0 && retained_from > 0` (first checkpoint after pre-tracking truncation), bootstrap merge-base images for collections with retained branch entries. Collections without retained entries get truncation marks (fail closed 410). Adversarial review caught unreachable condition bug (`state.tracked_from` → `retained_from`).
+| **All 5 TD-SEAM-12 follow-ups resolved.** TD-SEAM-12 complete.
+
+| #2501
+| **TD-SEAM-14 S1 `compare_exchange` for cloud backends**: Implement `compare_exchange` (CAS) for S3, Azure, GCS filesystem backends. Enables owner marker CAS for exclusive claim, preventing racing boot epoch collisions. Adversarial review caught critical GCS bug (was fetching JSON metadata instead of object data) — fixed to use data plane (`read_all`) for content and metadata plane (`get_object`) for generation.
+| TD-SEAM-14 S1 complete. Foundation for exclusive claim mechanism. S2–S5 (manifest publication, logical DROP, format migration, server integration) remain open.
+
+|===
+
+== Storage/embedded foundations local validation checkpoint (2026-11-02)
+
+Historical local validation snapshot for `feat/cloud-storage-foundations` (rebased onto
+`origin/develop` `35c62a498`):
+
+* Combined storage/cache/embedded cohort passed 164/164 tests locally (including the retirement
+  alias regression). Cache/runtime leaf clippy and deterministic guards passed.
+* Adversarial review CLEAR on `f68674e44` (local relative/absolute retirement mismatch fixed
+  without rewriting durable obligations; range-diff confirmed reviewed changes survived rebase).
+* Strict cloud lint, 88/88 graph integration tests, and assembled server/embedded cloud-full build
+  passed locally.
+* Focused CI unblock https://github.com/anvai-labs/proximaDB/pull/2385[#2385] merged as `2aa70f18d`
+  (refreshed cached SST listings at durable publication and input retirement, repaired stale test
+  fixtures). Dependency chain: `#2385` → `#2361` (merged `35c62a498`) → `#2378`.
+* Hosted CI and cloud runtime proof remained separate acceptance gates; open foundation residuals
+  (F1–F5) remain tracked in link:../../current/TRACKER.adoc[TRACKER.adoc].
+
+== Historical branch inventory (October 2026 observation)
+
+Retained October 2026 snapshot (historical; refresh remote state before pickup).
+Completed `#2248`/`#2251` lanes and inventory evidence:
+link:INTEGRATION_RECONCILIATION_2026_10_26.adoc[integration record].
+Earlier cleanup: link:../planning/ROADMAP_WORKTREE_RECONCILIATION_2026_10_26.adoc[audit].
+
+[cols="2,2,3",options="header"]
+|===
+| Branch / observed head | State | Ownership / next action
+| `p24/fence-gates` / `82364e23d` | Committed WIP plus dirty DML/pgwire refinements; no PR at audit | Completion/review of fence gates 3–6 (9/9 interop owner-reported, not merged proof).
+| `feat/pax-residual-tail` / `8d6b7e284` | Two P5 slices committed; dirty storage/compaction refinements; no PR at audit | Remaining consumer/layout proof and bounded filtered-read validation.
+| `feat/sc3-policy-mutation` / `9baae280e` | Historical October head; `#2270` subsequently landed per TD-TIER-1 | Retained context below; superseded for live status by TD-TIER-1.
+| `docs/release-notes-v040` / `b448e4acc` | Dormant/unresolved; 11 unique commits and generated site | Reconcile unique release changes before cleanup.
+|===
+
+=== SC3 mutation review and owner handoff (historical October 28 observation)
+
+This observation predates landed `#2270` and is superseded for current status by TD-TIER-1 and
+the refreshed delivery row in link:../../current/TRACKER.adoc[TRACKER.adoc]. Retained as original
+review context at `9baae280e`:
+
+* Peek admission must use tenant/collection identity and enforce tenant quota before policy
+  persistence (global capacity could pass while reserve rejected the tenant afterward).
+* Preserve `RESERVATION_ADMISSION_PENDING` through the real `CollectionPort`/runtime facade.
+* Make grant transitions recoverable after failure/restart (durable reconciliation, idempotent
+  retry, persist-to-grant crash windows).
+* Serialize or fence delete versus policy mutation with a deterministic interleaving gate.
+* Initialize generation as server-owned on create and reject exhaustion (`u32::MAX`).
+* Hosted CI at `9baae280e` also failed Python lint and
+  `economy_persists_intent_and_performance_requires_object_backed_sst` reason assertion.

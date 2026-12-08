@@ -135,7 +135,7 @@ link:https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/az
 link:../../../bench_results/pax_sift_scale_20261122/groups.csv[144 cost breakdowns].
 
 For the small-object design and the interaction with discovery authority see
-link:../../12-design/PAX_SPEC_THOUGHT_EXPERIMENTS_2026_10.adoc#small-object-cost[Small-object reads and collection discovery].
+link:../planning/PAX_SPEC_THOUGHT_EXPERIMENTS_2026_10.adoc#small-object-cost[Small-object reads and collection discovery].
 
 == Adaptive route selected
 

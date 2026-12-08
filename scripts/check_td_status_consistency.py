@@ -21,7 +21,14 @@ OPEN_MILESTONE = re.compile(
 
 def main() -> int:
     violations: list[str] = []
-    for path in sorted(TD_DIR.glob("TD-*.adoc")):
+    td_archive_dir = TD_DIR / "archive"
+    td_paths = sorted(
+        [
+            *TD_DIR.glob("TD-*.adoc"),
+            *(td_archive_dir.glob("TD-*.adoc") if td_archive_dir.is_dir() else []),
+        ]
+    )
+    for path in td_paths:
         lines = path.read_text(encoding="utf-8").splitlines()
         if not any(RESOLVED.search(line) for line in lines[:30]):
             continue

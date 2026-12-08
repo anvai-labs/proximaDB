@@ -1,0 +1,21 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-COMPACT-8: Training-arm debounce (no redundant re-training during ingest)
+:status: Done
+:dim: D1
+:pillar: PERF
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-07-27).** Shipped as a per-collection `training_in_flight` state flag (not the originally proposed 120 s time debounce), cleared by the background compaction worker (#1241, #1253).
+| Priority | P1 — the re-training loop wasted ~7× object-store I/O during ingest.
+| Component | `src/storage/engines/sst/flush/` (TD-COMPACT-5 training arm in `should_trigger_compaction`); `src/storage/engines/sst/compaction.rs`.
+| Relates to | link:../../../12-design/adr/ADR-076-async-compaction-admission-control.adoc[ADR-076], link:TD-COMPACT-5-training-compaction-trigger.adoc[TD-COMPACT-5], link:TD-COMPACT-6-async-compaction.adoc[TD-COMPACT-6], link:TD-COMPACT-7-l0-admission-control-watermarks.adoc[TD-COMPACT-7]
+|===
+
+== History
+
+* Finding: the TD-COMPACT-5 training arm fired on every flush while any untrained L0 ≥ 32 MB existed — 5–7 times in one 173 s ingest, re-training the same growing segment.
+* Decision (cross-model review): a state flag is race-free and self-tuning to any ingest rate; a fixed timer is a heuristic. The training arm skips re-arming while the collection's `storage_url` is in `training_in_flight`; the count arm is unaffected.
+* Lesson: once compaction became async (TD-COMPACT-6) the inline caller can no longer clear the flag — it is shared (`set_training_in_flight`) with the worker, which clears it via `release_task_state`; the flush caller clears it only on no-worker paths (nothing due, enqueue `Err`).

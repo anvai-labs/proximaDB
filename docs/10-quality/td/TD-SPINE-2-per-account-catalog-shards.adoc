@@ -9,7 +9,7 @@
 | Priority | **HIGH** for multi-tenant SaaS scale. Cost and recovery time grow with the whole fleet's catalog, and one tenant's DDL rewrites every tenant's metadata.
 | Component | `src/services/system_catalog_state.rs` (root/shard records, `to_root_bytes` / `to_shard_bytes` / `from_root_and_shards` / `load_shard_bytes`, per-account ns high-water); `src/services/system_catalog.rs` (`checkpoint_sharded_locked`, `reload_sharded_locked`, sharded `open_inner` boot + migration, per-account `NamespaceIdAllocator`); `src/services/catalog_snapshot_store.rs` (sharded trait surface + `ObjectStoreSnapshotStore` root/shard manifest logs); `src/storage/trait_components/path_resolver.rs` (root/shard prefixes).
 | Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D1.3–D1.4
-| Supersedes | link:TD-SC-3-object_id-keyed-metadata-layout.adoc[TD-SC-3] (oid-keyed layout, conflicts with ADR-0083), link:TD-SC-5-multi-pod-shared-corpus-version-store.adoc[TD-SC-5] (shard generation becomes the shared version) — see each entry
+| Supersedes | link:archive/TD-SC-3-object_id-keyed-metadata-layout.adoc[TD-SC-3] (oid-keyed layout, conflicts with ADR-0083), link:archive/TD-SC-5-multi-pod-shared-corpus-version-store.adoc[TD-SC-5] (shard generation becomes the shared version) — see each entry
 | Relates to | TD-NS-1 S4 (fences the separate `CatalogIdService::mint_namespace_id` path; this TD owns SystemCatalog's floor), TD-CAT-7 item 4, TD-CAT-11, ADR-035 D2/D4 (cache re-keyed on shard), ADR-073 D3
 |===
 

@@ -1,0 +1,15 @@
+// Copyright (C) 2025 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DECOMP-46: Extract tcp_multiplexer → new proximadb-tcp-multiplexer crate (horizontal)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-08-10).** Moved the protocol-sniffing TCP accept loop that serves REST + gRPC + Arrow Flight on one port (7 tests) into a new horizontal crate (#1566).
+| Component | `crates/horizontal/proximadb-tcp-multiplexer`; root `src/network/multiplex/mod.rs`
+| Relates to | link:../../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe)
+|===
+
+== History
+
+tokio + tracing only; the unified-port server wiring resolves through the root shim.
