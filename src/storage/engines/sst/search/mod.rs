@@ -3567,9 +3567,26 @@ self.try_pax_cascade(
         // retire-pending obligations drain on the worker), and any input whose
         // delete failed is filtered from the live set here — superseded
         // segments stop serving the moment the obligation is recorded.
-        crate::storage::engines::sst::retirement_ledger::register_collection_dir(
-            &std::path::PathBuf::from(data_url),
-        );
+        //
+        // When the listing already reveals `retire-pending.json`, refresh from
+        // storage so an already-running pod picks up obligations recorded later
+        // by a peer pod (zero extra GETs when the sidecar is absent).
+        let has_retire_sidecar = entries
+            .iter()
+            .any(|e| e.name == "retire-pending.json" || e.url.ends_with("/retire-pending.json"));
+        if has_retire_sidecar {
+            crate::storage::engines::sst::retirement_ledger::refresh_pending_from_fs(
+                fs.as_ref(),
+                data_url,
+            )
+            .await;
+        } else {
+            crate::storage::engines::sst::retirement_ledger::register_collection_dir_with_fs(
+                fs.as_ref(),
+                data_url,
+            )
+            .await;
+        }
         let pending = crate::storage::engines::sst::retirement_ledger::pending_paths();
         // TD-PAXDIR-1 D2: the same LIST locates the newest centroid directory.
         if crate::storage::engines::sst::centroid_directory_reader::centroid_directory_read_enabled(
@@ -4050,7 +4067,7 @@ mod tests {
         .await?;
         // Simulate a fresh process loading the raw durable obligation.
         retirement_ledger::mark_drained(std::slice::from_ref(&legacy_input));
-        retirement_ledger::register_collection_dir(cwd_collection.path());
+        retirement_ledger::register_collection_dir(cwd_collection.path()).await;
         let directory = format!("file://./{relative}");
         io_trace::scope(async {
             assert!(engine.discover_sstable_files(&directory).await?.is_empty());
@@ -4076,7 +4093,10 @@ mod tests {
         invalidate_segment_listing_cache(engine.filesystem(), &directory);
         assert!(engine.discover_sstable_files(&directory).await?.is_empty());
         assert_eq!(
-            retirement_ledger::load_ledger(cwd_collection.path())?.pending[0].inputs,
+            retirement_ledger::load_ledger(cwd_collection.path())
+                .await?
+                .pending[0]
+                .inputs,
             vec![legacy_input.clone()],
             "snapshot aliases must not rewrite durable deletion obligations"
         );

@@ -882,9 +882,6 @@ impl MultiServer {
             let catalog_manager = services.catalog_manager.clone();
             let metrics_collector = services.metrics_collector.clone();
             let security_coordinator = self.security_coordinator.clone();
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-            let tenant_header_trust = self.tenant_header_trust;
-            let tier_header_trust = self.tier_header_trust;
             let data_dir = self.config.data_dir.clone();
             let query_adapter = Some(services.query_adapter());
             let graph_execution_service = services.graph_execution_service.clone();
@@ -906,35 +903,11 @@ impl MultiServer {
             let discovery_service_for_rest = self.shared_services.discovery_service.clone();
             let external_collection_service_for_rest =
                 self.shared_services.external_collection_service.clone();
+            let rest_security = self.build_rest_security_config(security_coordinator.is_some());
             let rest_handle = tokio::spawn(async move {
-                use crate::network::rest::server::{RestServer, RestServerSecurityConfig};
+                use crate::network::rest::server::RestServer;
 
                 let max_request_size_mb = api_config.map(|c| c.max_request_size_mb);
-                // TD-AUTH-FC (D3): coordinator presence (not the REST auth
-                // flag) decides — posture B (security on, authentication
-                // off) now enforces credentials on REST like every other
-                // surface, instead of failing open.
-                let auth_enabled = security_coordinator.is_some();
-                let mut rest_security = if matches!(
-                    &tenant_deployment_mode,
-                    proximadb_tenant::TenantDeploymentMode::MultiTenant
-                ) {
-                    RestServerSecurityConfig::multi_tenant()
-                } else {
-                    RestServerSecurityConfig::default()
-                };
-                rest_security.tenant =
-                    crate::network::middleware::tenant::TenantExtractorConfig::from_deployment_mode(
-                        tenant_deployment_mode,
-                    );
-                // TD-TENANT-1: the deployment-effective policy (config/env
-                // resolved once in database.rs) overrides the mode preset;
-                // server.rs re-applies the env override idempotently.
-                rest_security.tenant.header_trust = tenant_header_trust;
-                // ADR-0053 W8: same deployment-effective resolution for the
-                // tier-claim gate (server.rs re-applies env idempotently).
-                rest_security.tenant.tier_header_trust = tier_header_trust;
-                rest_security.auth.enabled = auth_enabled;
 
                 // Pass port objects so document/graph/observability routes use
                 // the port-backed handlers from proximadb-api.
@@ -1007,18 +980,7 @@ impl MultiServer {
             // (PROXIMADB_PGWIRE_RATE_LIMIT_RPM=<n>). Unset/0 → no limiting, so
             // default behavior is unchanged. Uses the converged RateLimitState
             // the REST middleware also checks against.
-            let pgwire_rate_limiter = std::env::var("PROXIMADB_PGWIRE_RATE_LIMIT_RPM")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|rpm| *rpm > 0)
-                .map(|rpm| {
-                    std::sync::Arc::new(
-                        crate::network::middleware::rate_limit::RateLimitState::new(
-                            crate::network::middleware::RateLimitConfig::production(rpm, rpm)
-                                .to_middleware_config(),
-                        ),
-                    )
-                });
+            let pgwire_rate_limiter = Self::pgwire_rate_limiter_from_env();
 
             let tenant_header_trust = self.tenant_header_trust;
             let pgwire_coordinator = self.security_coordinator.clone();
@@ -1198,6 +1160,13 @@ impl MultiServer {
             // decides — Arrow Flight's fail-closed rule ("coordinator present
             // requires a credential") now holds in posture B too.
             let security_coordinator = self.security_coordinator.clone();
+            let rest_security = self.build_rest_security_config(security_coordinator.is_some());
+            let max_request_size_mb = self
+                .config
+                .api_config
+                .as_ref()
+                .map(|c| c.max_request_size_mb);
+            let enable_compression = false;
             let data_dir = self.config.data_dir.clone();
             let query_adapter = Some(services.query_adapter());
             let llm_engine = self.llm_engine.clone();
@@ -1205,8 +1174,11 @@ impl MultiServer {
             let router = crate::network::rest::server::RestServer::build_router_for_unified(
                 rest_core,
                 graph_execution_service,
+                max_request_size_mb,
+                enable_compression,
                 metrics_collector,
                 security_coordinator,
+                rest_security,
                 data_dir,
                 query_adapter,
                 llm_engine,
@@ -1220,9 +1192,6 @@ impl MultiServer {
                 Some(services.rank_profile_store.clone()),
                 Some(services.discovery_service.clone()),
                 Some(services.external_collection_service.clone()),
-                crate::network::middleware::tenant::TenantExtractorConfig::from_deployment_mode(
-                    self.tenant_deployment_mode.clone(),
-                ),
                 self.config.admin_ui_enabled,
                 self.config.admin_ui_auto_refresh,
                 self.config.admin_ui_refresh_interval_seconds,
@@ -1422,6 +1391,7 @@ impl MultiServer {
             let direct_write_services = self.build_direct_pgwire_write_services().await?;
             let warehouse_root_url =
                 crate::network::shared_services::warehouse_root_url(&self.config.data_dir);
+            let pgwire_rate_limiter = Self::pgwire_rate_limiter_from_env();
             let tenant_header_trust = self.tenant_header_trust;
             let pgwire_coordinator = self.security_coordinator.clone();
             let pgwire_auth_mode = self.pgwire_auth;
@@ -1465,6 +1435,9 @@ impl MultiServer {
                 server = server.with_tenant_header_trust(tenant_header_trust);
                 server = server.with_tier_header_trust(tier_header_trust);
                 server = server.with_tenant_deployment_mode(tenant_deployment_mode);
+                if let Some(limiter) = pgwire_rate_limiter {
+                    server = server.with_rate_limiter(limiter);
+                }
 
                 // TD-PGWIRE-AUTH-1: the coordinator + resolved posture — pgwire
                 // is the last network surface they are threaded into.
@@ -1486,6 +1459,58 @@ impl MultiServer {
             unified_addr
         );
         Ok(())
+    }
+
+    /// Build the canonical REST security config shared by multi-port and
+    /// unified modes so tenant header trust, tier header trust, deployment
+    /// mode, and fail-closed auth posture never drift between listener modes.
+    fn build_rest_security_config(
+        &self,
+        auth_enabled: bool,
+    ) -> crate::network::rest::server::RestServerSecurityConfig {
+        use crate::network::rest::server::RestServerSecurityConfig;
+
+        let mut rest_security = if matches!(
+            &self.tenant_deployment_mode,
+            proximadb_tenant::TenantDeploymentMode::MultiTenant
+        ) {
+            RestServerSecurityConfig::multi_tenant()
+        } else {
+            RestServerSecurityConfig::default()
+        };
+        rest_security.tenant =
+            crate::network::middleware::tenant::TenantExtractorConfig::from_deployment_mode(
+                self.tenant_deployment_mode.clone(),
+            );
+        // TD-TENANT-1: the deployment-effective policy (config/env resolved
+        // once in database.rs) overrides the mode preset; server.rs re-applies
+        // the env override idempotently.
+        rest_security.tenant.header_trust = self.tenant_header_trust;
+        // ADR-0053 W8: same deployment-effective resolution for the tier-claim
+        // gate (server.rs re-applies env idempotently).
+        rest_security.tenant.tier_header_trust = self.tier_header_trust;
+        // TD-AUTH-FC (D3): coordinator presence (not the REST auth flag)
+        // decides — posture B enforces credentials on REST like every other
+        // surface, instead of failing open.
+        rest_security.auth.enabled = auth_enabled;
+        rest_security
+    }
+
+    /// E0: env-gated per-IP rate limiter for the pgwire query path
+    /// (`PROXIMADB_PGWIRE_RATE_LIMIT_RPM=<n>`). Shared by multi-port and
+    /// unified modes. Unset/0 → no limiting, so default behavior is unchanged.
+    fn pgwire_rate_limiter_from_env()
+    -> Option<std::sync::Arc<crate::network::middleware::rate_limit::RateLimitState>> {
+        std::env::var("PROXIMADB_PGWIRE_RATE_LIMIT_RPM")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|rpm| *rpm > 0)
+            .map(|rpm| {
+                std::sync::Arc::new(crate::network::middleware::rate_limit::RateLimitState::new(
+                    crate::network::middleware::RateLimitConfig::production(rpm, rpm)
+                        .to_middleware_config(),
+                ))
+            })
     }
 
     /// Start gRPC server with TLS configuration
@@ -1887,9 +1912,6 @@ impl MultiServer {
                 );
             let metrics_collector = services.metrics_collector.clone();
             let security_coordinator = self.security_coordinator.clone();
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-            let tenant_header_trust = self.tenant_header_trust;
-            let tier_header_trust = self.tier_header_trust;
             let data_dir = self.config.data_dir.clone();
             let query_adapter = Some(services.query_adapter());
             let graph_execution_service = services.graph_execution_service.clone();
@@ -1903,38 +1925,12 @@ impl MultiServer {
             // `None`, preserving the current cluster route surface) — a
             // same-trait swap, behavior-preserving for every other route.
             let api_handlers_port = services.api_handlers.clone();
+            let rest_security = self.build_rest_security_config(security_coordinator.is_some());
 
             let rest_handle = tokio::spawn(async move {
-                use crate::network::rest::server::{
-                    RestServer, RestServerPorts, RestServerSecurityConfig,
-                };
+                use crate::network::rest::server::{RestServer, RestServerPorts};
 
                 let max_request_size_mb = api_config.map(|c| c.max_request_size_mb);
-                // TD-AUTH-FC (D3): coordinator presence (not the REST auth
-                // flag) decides — posture B (security on, authentication
-                // off) now enforces credentials on REST like every other
-                // surface, instead of failing open.
-                let auth_enabled = security_coordinator.is_some();
-                let mut rest_security = if matches!(
-                    &tenant_deployment_mode,
-                    proximadb_tenant::TenantDeploymentMode::MultiTenant
-                ) {
-                    RestServerSecurityConfig::multi_tenant()
-                } else {
-                    RestServerSecurityConfig::default()
-                };
-                rest_security.tenant =
-                    crate::network::middleware::tenant::TenantExtractorConfig::from_deployment_mode(
-                        tenant_deployment_mode,
-                    );
-                // TD-TENANT-1: the deployment-effective policy (config/env
-                // resolved once in database.rs) overrides the mode preset;
-                // server.rs re-applies the env override idempotently.
-                rest_security.tenant.header_trust = tenant_header_trust;
-                // ADR-0053 W8: same deployment-effective resolution for the
-                // tier-claim gate (server.rs re-applies env idempotently).
-                rest_security.tenant.tier_header_trust = tier_header_trust;
-                rest_security.auth.enabled = auth_enabled;
 
                 let rest_ports = RestServerPorts {
                     doc_port: None,

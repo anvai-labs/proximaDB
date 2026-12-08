@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+parking_lot.workspace = true
 proximadb-storage-ports.workspace = true
 
 [dev-dependencies]

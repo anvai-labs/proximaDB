@@ -71,13 +71,35 @@ pub struct DeletionVectorStore {
 
 struct DvEntry {
     dv: VersionedDeletionVector,
-    /// Monotonic manifest version (§7.2-3), bumped per mutation. The in-process
-    /// lock is the CAS today; this version is the surface a future cross-replica
-    /// CAS / manifest-reporting keys on (TD-0007).
+    /// Monotonic manifest version (§7.2-3), bumped per mutation.
     version: u64,
     /// When this entry was loaded/last confirmed against the shared sidecar
     /// (TD-CACHE-10 staleness re-check).
     loaded_at: std::time::Instant,
+    /// Last serialized `.dv` bytes known to be durable on shared storage; used
+    /// as the `expected` precondition for cross-pod `compare_exchange` CAS
+    /// (cloud adapters still read the current object/ETag inside
+    /// `compare_exchange`) so contended pods reload and merge instead of
+    /// clobbering each other's delete bits.
+    persisted_bytes: Option<Vec<u8>>,
+}
+
+/// Bounded cross-pod / directory-lock CAS retries before surfacing contention
+/// to the caller.
+const MAX_DV_CAS_ATTEMPTS: usize = 12;
+
+/// Bounded exponential backoff with small deterministic per-segment jitter so
+/// concurrent `LocalFileSystem::compare_exchange` calls on different segments
+/// sharing `{parent_dir}/access.lock` (non-blocking `flock` across fsyncs) do
+/// not burn all retries inside a single fsync window.
+fn dv_cas_retry_backoff(segment_path: &str, attempt: usize) -> std::time::Duration {
+    use std::hash::{Hash, Hasher};
+    let base_ms = 5u64.saturating_mul(1u64 << attempt.min(4));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    segment_path.hash(&mut h);
+    attempt.hash(&mut h);
+    let jitter_ms = h.finish() % 5;
+    std::time::Duration::from_millis(base_ms + jitter_ms)
 }
 
 impl DeletionVectorStore {
@@ -101,14 +123,15 @@ impl DeletionVectorStore {
         format!("{segment_path}.dv")
     }
 
-    /// Read a segment's DV from disk, if a `.dv` exists (`None` if absent — no
-    /// deletes yet). Propagates a real I/O / deserialize error: the DV is
-    /// *authoritative*, so a transient read failure must NOT be treated as
-    /// "empty" or a subsequent mark would silently clobber real bits.
+    /// Read a segment's DV and raw bytes from storage, if a `.dv` exists
+    /// (`None` if absent — no deletes yet). Propagates a real I/O / deserialize
+    /// error: the DV is *authoritative*, so a transient read failure must NOT
+    /// be treated as "empty" or a subsequent mark would silently clobber real
+    /// bits.
     async fn load_dv_from_disk(
         &self,
         segment_path: &str,
-    ) -> Result<Option<VersionedDeletionVector>> {
+    ) -> Result<Option<(VersionedDeletionVector, Vec<u8>)>> {
         let dv_path = Self::dv_path(segment_path);
         let fs = self
             .filesystem
@@ -127,7 +150,7 @@ impl DeletionVectorStore {
             .map_err(|e| anyhow!("dv load: read for {dv_path}: {e:?}"))?;
         let dv = VersionedDeletionVector::deserialize(&bytes)
             .map_err(|e| anyhow!("dv load: deserialize for {dv_path}: {e}"))?;
-        Ok(Some(dv))
+        Ok(Some((dv, bytes)))
     }
 
     /// Atomically persist a segment's DV bytes (temp+rename, crash-safe).
@@ -152,9 +175,13 @@ impl DeletionVectorStore {
 
     /// Mark `position` deleted at generation `generation` (the delete's WAL LSN)
     /// in the segment's DV, persisting atomically. Returns `true` if newly marked
-    /// (idempotent: a row is deleted once, earliest generation wins). Holds the
-    /// shard write lock across mutate→persist so same-segment deletes serialize
-    /// (CAS).
+    /// (idempotent: a row is deleted once, earliest generation wins).
+    ///
+    /// Holds the shard write lock across mutate→persist so same-pod deletes
+    /// serialize. When the underlying `FileSystem` supports conditional
+    /// replacement (`compare_exchange`), cross-pod concurrent deletes also CAS
+    /// against the last durable bytes and reload+merge on conflict so neither
+    /// pod's delete bits can be lost.
     pub async fn mark_deleted(
         &self,
         segment_path: &str,
@@ -162,11 +189,60 @@ impl DeletionVectorStore {
         generation: u64,
     ) -> Result<bool> {
         let dv_path = Self::dv_path(segment_path);
+        let fs = self
+            .filesystem
+            .get_filesystem(&dv_path)
+            .map_err(|e| anyhow!("dv mark_deleted: filesystem for {dv_path}: {e:?}"))?;
         let mut shard = self.shard_for(segment_path).write().await;
-        // Lazy-load the on-disk DV if not resident, so a mark never clobbers
-        // existing bits with a fresh empty DV.
+
+        if fs.supports_conditional_replace() {
+            for attempt in 0..MAX_DV_CAS_ATTEMPTS {
+                let (mut dv, expected_bytes) = if attempt == 0
+                    && let Some(entry) = shard.get(segment_path)
+                {
+                    (entry.dv.clone(), entry.persisted_bytes.clone())
+                } else {
+                    match self.load_dv_from_disk(segment_path).await? {
+                        Some((disk_dv, raw)) => (disk_dv, Some(raw)),
+                        None => (VersionedDeletionVector::new(), None),
+                    }
+                };
+                let newly = dv.mark_deleted(position, generation);
+                let new_bytes = dv
+                    .serialize()
+                    .map_err(|e| anyhow!("dv mark_deleted: serialize for {dv_path}: {e}"))?;
+                let swapped = fs
+                    .compare_exchange(&dv_path, expected_bytes.as_deref(), &new_bytes, &[])
+                    .await
+                    .map_err(|e| {
+                        anyhow!("dv mark_deleted: compare_exchange for {dv_path}: {e:?}")
+                    })?;
+                if swapped {
+                    let prev_version = shard.get(segment_path).map(|e| e.version).unwrap_or(0);
+                    shard.insert(
+                        segment_path.to_string(),
+                        DvEntry {
+                            dv,
+                            version: prev_version.wrapping_add(1),
+                            loaded_at: std::time::Instant::now(),
+                            persisted_bytes: Some(new_bytes),
+                        },
+                    );
+                    return Ok(newly);
+                }
+                if attempt + 1 < MAX_DV_CAS_ATTEMPTS {
+                    tokio::time::sleep(dv_cas_retry_backoff(segment_path, attempt)).await;
+                }
+            }
+            return Err(anyhow!(
+                "dv mark_deleted: CAS conflict persisted after {MAX_DV_CAS_ATTEMPTS} attempts for {dv_path}"
+            ));
+        }
+
+        // Fallback for filesystems without conditional replace (e.g. encrypted
+        // local FS or minimal test mocks): shard-lock serialization + atomic write.
         if !shard.contains_key(segment_path)
-            && let Some(dv) = self.load_dv_from_disk(segment_path).await?
+            && let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await?
         {
             shard.insert(
                 segment_path.to_string(),
@@ -174,6 +250,7 @@ impl DeletionVectorStore {
                     dv,
                     version: 0,
                     loaded_at: std::time::Instant::now(),
+                    persisted_bytes: Some(raw),
                 },
             );
         }
@@ -183,6 +260,7 @@ impl DeletionVectorStore {
                 dv: VersionedDeletionVector::new(),
                 version: 0,
                 loaded_at: std::time::Instant::now(),
+                persisted_bytes: None,
             });
         let newly = entry.dv.mark_deleted(position, generation);
         entry.version = entry.version.wrapping_add(1);
@@ -193,7 +271,9 @@ impl DeletionVectorStore {
         // Persist under the held lock → same-segment deletes serialize through
         // the I/O. A write_atomic failure propagates as Err (fail-closed: the
         // delete path does not report success with an un-persisted bit).
-        self.persist_dv(&dv_path, data).await?;
+        self.persist_dv(&dv_path, data.clone()).await?;
+        entry.persisted_bytes = Some(data);
+        entry.loaded_at = std::time::Instant::now();
         Ok(newly)
     }
 
@@ -210,20 +290,21 @@ impl DeletionVectorStore {
             if entry.loaded_at.elapsed() < DV_SIDECAR_RECHECK {
                 return Ok(());
             }
-            let disk = self.load_dv_from_disk(segment_path).await?;
-            if let Some(dv) = disk {
+            if let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await? {
                 entry.dv = dv;
+                entry.persisted_bytes = Some(raw);
             }
             entry.loaded_at = std::time::Instant::now();
             return Ok(());
         }
-        if let Some(dv) = self.load_dv_from_disk(segment_path).await? {
+        if let Some((dv, raw)) = self.load_dv_from_disk(segment_path).await? {
             shard.insert(
                 segment_path.to_string(),
                 DvEntry {
                     dv,
                     version: 0,
                     loaded_at: std::time::Instant::now(),
+                    persisted_bytes: Some(raw),
                 },
             );
         }
@@ -497,5 +578,402 @@ mod tests {
         // an idempotent re-mark still bumps the version (it was a write attempt).
         store.mark_deleted(&seg, 1, 99).await.expect("mark");
         assert_eq!(store.manifest_version(&seg).await, Some(3));
+    }
+
+    #[tokio::test]
+    async fn cross_pod_concurrent_mark_deleted_preserves_both_bits_via_cas() {
+        use async_trait::async_trait;
+        use proximadb_storage_filesystem_types::{
+            DirEntry, FileOptions, FileSystem, FilesystemError, FsFileMetadata, FsResult,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct MemCasFs {
+            files: Mutex<HashMap<String, Vec<u8>>>,
+            cas_conflicts: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl FileSystem for MemCasFs {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| FilesystemError::NotFound(path.to_string()))
+            }
+            async fn write(
+                &self,
+                path: &str,
+                data: &[u8],
+                _options: Option<FileOptions>,
+            ) -> FsResult<()> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_string(), data.to_vec());
+                Ok(())
+            }
+            async fn delete(&self, path: &str) -> FsResult<()> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+            async fn exists(&self, path: &str) -> FsResult<bool> {
+                Ok(self.files.lock().unwrap().contains_key(path))
+            }
+            async fn metadata(&self, path: &str) -> FsResult<FsFileMetadata> {
+                let size = self.read(path).await?.len() as u64;
+                Ok(FsFileMetadata {
+                    path: path.to_string(),
+                    size,
+                    created: None,
+                    modified: None,
+                    is_directory: false,
+                    permissions: None,
+                    etag: None,
+                    storage_class: None,
+                })
+            }
+            async fn list(&self, _path: &str) -> FsResult<Vec<DirEntry>> {
+                Ok(Vec::new())
+            }
+            async fn create_dir(&self, _path: &str) -> FsResult<()> {
+                Ok(())
+            }
+            async fn create_dir_all(&self, _path: &str) -> FsResult<()> {
+                Ok(())
+            }
+            async fn append(&self, _path: &str, _data: &[u8]) -> FsResult<()> {
+                Err(FilesystemError::InvalidOperation("append".into()))
+            }
+            fn filesystem_type(&self) -> &'static str {
+                "mem-cas"
+            }
+            async fn sync(&self) -> FsResult<()> {
+                Ok(())
+            }
+            async fn open_file(
+                &self,
+                _path: &str,
+                _create: bool,
+            ) -> FsResult<Box<dyn proximadb_storage_filesystem_types::FilesystemFile>> {
+                Err(FilesystemError::InvalidOperation("open_file".into()))
+            }
+            fn supports_conditional_replace(&self) -> bool {
+                true
+            }
+            async fn compare_exchange(
+                &self,
+                path: &str,
+                expected: Option<&[u8]>,
+                replacement: &[u8],
+                _guards: &[(&str, Option<&[u8]>)],
+            ) -> FsResult<bool> {
+                let mut files = self.files.lock().unwrap();
+                let current = files.get(path).map(|v| v.as_slice());
+                if current != expected {
+                    self.cas_conflicts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(false);
+                }
+                files.insert(path.to_string(), replacement.to_vec());
+                Ok(true)
+            }
+        }
+
+        struct MemCasPort(Arc<MemCasFs>);
+
+        #[async_trait]
+        impl FilesystemPort for MemCasPort {
+            fn get_filesystem(&self, _url: &str) -> FsResult<Arc<dyn FileSystem>> {
+                Ok(self.0.clone())
+            }
+            async fn create_dir_all(&self, _url: &str) -> FsResult<()> {
+                Ok(())
+            }
+            async fn write(
+                &self,
+                url: &str,
+                data: &[u8],
+                options: Option<FileOptions>,
+            ) -> FsResult<()> {
+                self.0.write(url, data, options).await
+            }
+            async fn move_atomic(&self, from: &str, to: &str) -> FsResult<()> {
+                self.0.move_file(from, to).await
+            }
+            async fn delete(&self, url: &str) -> FsResult<()> {
+                self.0.delete(url).await
+            }
+            async fn read(&self, url: &str) -> FsResult<Vec<u8>> {
+                self.0.read(url).await
+            }
+            async fn list(&self, url: &str) -> FsResult<Vec<DirEntry>> {
+                self.0.list(url).await
+            }
+        }
+
+        let shared_fs = Arc::new(MemCasFs::default());
+        let port: Arc<dyn FilesystemPort> = Arc::new(MemCasPort(shared_fs.clone()));
+        let pod_a = DeletionVectorStore::new(port.clone());
+        let pod_b = DeletionVectorStore::new(port.clone());
+        let seg = "s3://shared-bucket/data/t/ns/seg_01.pax";
+
+        // Seed position 0 and warm BOTH pods so both hold the same stale cached snapshot.
+        pod_a.mark_deleted(seg, 0, 10).await.expect("seed");
+        pod_b.load(seg).await.expect("pod_b load");
+
+        // Pod A marks position 1 (advances the shared `.dv` object).
+        assert!(pod_a.mark_deleted(seg, 1, 20).await.expect("pod_a mark 1"));
+
+        // Pod B (holding stale cache from generation 10!) marks position 2.
+        // Without CAS, Pod B would clobber position 1; with CAS, it detects
+        // mismatch, reloads position 1 from shared storage, merges position 2,
+        // and commits both.
+        assert!(pod_b.mark_deleted(seg, 2, 30).await.expect("pod_b mark 2"));
+        assert!(
+            shared_fs
+                .cas_conflicts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1,
+            "Pod B must hit a CAS conflict and retry against shared storage"
+        );
+
+        // Fresh Pod C loading from shared storage must see ALL three deletes.
+        let pod_c = DeletionVectorStore::new(port);
+        pod_c.load(seg).await.expect("pod_c load");
+        assert!(pod_c.is_deleted_as_of(seg, 0, 100).await);
+        assert!(
+            pod_c.is_deleted_as_of(seg, 1, 100).await,
+            "Pod A's delete bit must NOT be clobbered by Pod B"
+        );
+        assert!(
+            pod_c.is_deleted_as_of(seg, 2, 100).await,
+            "Pod B's delete bit must be preserved"
+        );
+    }
+
+    /// Simulates `LocalFileSystem::compare_exchange`'s non-blocking
+    /// directory-level `flock(LOCK_EX | LOCK_NB)` held across two `sync_all()`
+    /// fsyncs (~15ms): concurrent deletes on *different* segments in the same
+    /// directory hash to different shards and hit `Ok(false)` (`WouldBlock`)
+    /// until the lock holder finishes. With bounded exponential backoff, all
+    /// concurrent deletes succeed without exhausting CAS retries.
+    #[tokio::test]
+    async fn concurrent_multi_segment_deletes_survive_shared_dir_flock_contention() {
+        use async_trait::async_trait;
+        use proximadb_storage_filesystem_types::{
+            DirEntry, FileOptions, FileSystem, FilesystemError, FsFileMetadata, FsResult,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct DirFlockCasFs {
+            dir_lock: AtomicBool,
+            would_block_hits: AtomicUsize,
+        }
+
+        impl DirFlockCasFs {
+            fn new() -> Self {
+                Self {
+                    dir_lock: AtomicBool::new(false),
+                    would_block_hits: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl FileSystem for DirFlockCasFs {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+                match tokio::fs::read(path).await {
+                    Ok(bytes) => Ok(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(FilesystemError::NotFound(path.to_string()))
+                    }
+                    Err(e) => Err(FilesystemError::Io(e)),
+                }
+            }
+            async fn write(
+                &self,
+                path: &str,
+                data: &[u8],
+                _options: Option<FileOptions>,
+            ) -> FsResult<()> {
+                tokio::fs::write(path, data)
+                    .await
+                    .map_err(FilesystemError::Io)
+            }
+            async fn delete(&self, path: &str) -> FsResult<()> {
+                tokio::fs::remove_file(path)
+                    .await
+                    .map_err(FilesystemError::Io)
+            }
+            async fn exists(&self, path: &str) -> FsResult<bool> {
+                tokio::fs::try_exists(path)
+                    .await
+                    .map_err(FilesystemError::Io)
+            }
+            async fn metadata(&self, path: &str) -> FsResult<FsFileMetadata> {
+                let m = tokio::fs::metadata(path)
+                    .await
+                    .map_err(FilesystemError::Io)?;
+                Ok(FsFileMetadata {
+                    path: path.to_string(),
+                    size: m.len(),
+                    created: None,
+                    modified: None,
+                    is_directory: m.is_dir(),
+                    permissions: None,
+                    etag: None,
+                    storage_class: None,
+                })
+            }
+            async fn list(&self, _path: &str) -> FsResult<Vec<DirEntry>> {
+                Ok(Vec::new())
+            }
+            async fn create_dir(&self, path: &str) -> FsResult<()> {
+                tokio::fs::create_dir(path)
+                    .await
+                    .map_err(FilesystemError::Io)
+            }
+            async fn create_dir_all(&self, path: &str) -> FsResult<()> {
+                tokio::fs::create_dir_all(path)
+                    .await
+                    .map_err(FilesystemError::Io)
+            }
+            async fn append(&self, _path: &str, _data: &[u8]) -> FsResult<()> {
+                Err(FilesystemError::InvalidOperation("append".into()))
+            }
+            fn filesystem_type(&self) -> &'static str {
+                "local"
+            }
+            async fn sync(&self) -> FsResult<()> {
+                Ok(())
+            }
+            async fn open_file(
+                &self,
+                _path: &str,
+                _create: bool,
+            ) -> FsResult<Box<dyn proximadb_storage_filesystem_types::FilesystemFile>> {
+                Err(FilesystemError::InvalidOperation("open_file".into()))
+            }
+            fn supports_conditional_replace(&self) -> bool {
+                true
+            }
+            async fn compare_exchange(
+                &self,
+                path: &str,
+                expected: Option<&[u8]>,
+                replacement: &[u8],
+                _guards: &[(&str, Option<&[u8]>)],
+            ) -> FsResult<bool> {
+                // Non-blocking dir lock (models flock(LOCK_EX | LOCK_NB)).
+                if self
+                    .dir_lock
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    self.would_block_hits.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                struct Unlock<'a>(&'a AtomicBool);
+                impl Drop for Unlock<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = Unlock(&self.dir_lock);
+
+                // Hold the dir lock across simulated fsync latency (~15ms).
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                let current = match tokio::fs::read(path).await {
+                    Ok(b) => Some(b),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(FilesystemError::Io(e)),
+                };
+                if current.as_deref() != expected {
+                    return Ok(false);
+                }
+                let tmp = format!("{path}.tmp");
+                tokio::fs::write(&tmp, replacement)
+                    .await
+                    .map_err(FilesystemError::Io)?;
+                tokio::fs::rename(&tmp, path)
+                    .await
+                    .map_err(FilesystemError::Io)?;
+                Ok(true)
+            }
+        }
+
+        struct DirFlockPort(Arc<DirFlockCasFs>);
+
+        #[async_trait]
+        impl FilesystemPort for DirFlockPort {
+            fn get_filesystem(&self, _url: &str) -> FsResult<Arc<dyn FileSystem>> {
+                Ok(self.0.clone())
+            }
+            async fn create_dir_all(&self, url: &str) -> FsResult<()> {
+                self.0.create_dir_all(url).await
+            }
+            async fn write(
+                &self,
+                url: &str,
+                data: &[u8],
+                options: Option<FileOptions>,
+            ) -> FsResult<()> {
+                self.0.write(url, data, options).await
+            }
+            async fn move_atomic(&self, from: &str, to: &str) -> FsResult<()> {
+                self.0.move_file(from, to).await
+            }
+            async fn delete(&self, url: &str) -> FsResult<()> {
+                self.0.delete(url).await
+            }
+            async fn read(&self, url: &str) -> FsResult<Vec<u8>> {
+                self.0.read(url).await
+            }
+            async fn list(&self, url: &str) -> FsResult<Vec<DirEntry>> {
+                self.0.list(url).await
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let fs = Arc::new(DirFlockCasFs::new());
+        let store = Arc::new(DeletionVectorStore::new(Arc::new(DirFlockPort(fs.clone()))));
+        let segs: Vec<String> = (0..4)
+            .map(|i| format!("{}/seg_{i}.pax", tmp.path().display()))
+            .collect();
+
+        let mut handles = Vec::new();
+        for (i, seg) in segs.iter().cloned().enumerate() {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                s.mark_deleted(&seg, i as u32, (i as u64) + 1).await
+            }));
+        }
+        for handle in handles {
+            assert!(
+                handle
+                    .await
+                    .expect("join")
+                    .expect("mark_deleted must succeed despite flock contention"),
+                "each distinct segment delete must succeed"
+            );
+        }
+        assert!(
+            fs.would_block_hits.load(Ordering::SeqCst) >= 1,
+            "concurrent distinct-segment deletes must actually contend on the dir lock"
+        );
+        for (i, seg) in segs.iter().enumerate() {
+            assert!(store.is_deleted_as_of(seg, i as u32, 100).await);
+        }
     }
 }

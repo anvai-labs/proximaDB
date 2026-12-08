@@ -1997,6 +1997,35 @@ fn startup_identity_leaves_the_stable_id_absent_when_unminted_or_unwired() {
     assert_eq!(unwired.tenant_stable_id, None);
 }
 
+#[tokio::test]
+async fn read_tenant_identity_for_session_propagates_matching_stable_id() {
+    let resolver = FakeStableIds("acme", 42);
+    let mut session = session_with("acme", &[]).await;
+    session.user = "alice".to_string();
+    session.identity = Some(PostgresProtocol::startup_identity(
+        "acme",
+        "alice",
+        Some(&resolver),
+    ));
+
+    let (tenant, stable_id) = PostgresProtocol::read_tenant_identity_for_session(&session);
+    assert_eq!(tenant, "acme");
+    assert_eq!(stable_id, Some(42));
+
+    // If a session without startup database dynamically switches tenant via
+    // session parameter, do NOT misattribute another tenant's stable_id.
+    let mut switched = session_with("", &[("proximadb.write.tenant_id", "other")]).await;
+    switched.user = "alice".to_string();
+    switched.identity = Some(PostgresProtocol::startup_identity(
+        "acme",
+        "alice",
+        Some(&resolver),
+    ));
+    let (tenant2, stable_id2) = PostgresProtocol::read_tenant_identity_for_session(&switched);
+    assert_eq!(tenant2, "other");
+    assert_eq!(stable_id2, None);
+}
+
 /// TD-PGEXT-1: binary result cells decode, by PostgreSQL's rules, to the
 /// value `wire_text` rendered.
 #[test]

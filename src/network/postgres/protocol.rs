@@ -3440,10 +3440,11 @@ impl PostgresProtocol {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
         controls.cancellation_flag = Some(cancellation_flag);
-        let tenant = self.pgwire_resolve_read_tenant().await;
+        let (tenant, tenant_stable_id) = self.pgwire_resolve_read_tenant_identity().await;
         // E0 (edge consistency): give every pgwire query a request-id correlation
         // scope — matching REST's request_id middleware — so logs and error
-        // envelopes carry it; then the per-query io_trace span (tenant-attributed).
+        // envelopes carry it; then the per-query io_trace span (tenant-attributed,
+        // carrying catalog-authoritative `tenant_stable_id` like REST v2 / gRPC / Flight).
         let request_id = crate::network::middleware::request_id::RequestId::generate();
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
@@ -3452,7 +3453,12 @@ impl PostgresProtocol {
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
-                crate::observability::io_trace::instrument(Some(tenant), "pgwire.query", execution),
+                crate::observability::io_trace::instrument_with_stable_tenant(
+                    Some(tenant),
+                    tenant_stable_id,
+                    "pgwire.query",
+                    execution,
+                ),
             )
             .await
     }
@@ -4428,6 +4434,27 @@ impl PostgresProtocol {
     /// READ/search collection resolution — see [`Self::write_tenant_for_session`].
     async fn pgwire_resolve_read_tenant(&self) -> String {
         Self::write_tenant_for_session(&*self.session.read().await)
+    }
+
+    /// Pure session -> `(tenant, tenant_stable_id)` projection used for
+    /// `io_trace::instrument_with_stable_tenant` so pgwire traces carry the
+    /// catalog-authoritative numeric tenant identity whenever the resolved
+    /// tenant matches the startup identity.
+    pub(super) fn read_tenant_identity_for_session(session: &Session) -> (String, Option<u64>) {
+        let tenant = Self::write_tenant_for_session(session);
+        let stable_id = session
+            .identity
+            .as_ref()
+            .filter(|id| id.tenant == tenant)
+            .and_then(|id| id.tenant_stable_id);
+        (tenant, stable_id)
+    }
+
+    /// Resolve both the external tenant label and the catalog-authoritative
+    /// `tenant_stable_id` stamped on `session.identity` (when the resolved
+    /// tenant matches the startup identity) for `io_trace` instrumentation.
+    async fn pgwire_resolve_read_tenant_identity(&self) -> (String, Option<u64>) {
+        Self::read_tenant_identity_for_session(&*self.session.read().await)
     }
 
     /// TD-064 (write-half): resolve the tenant/catalog scope used to authorize
@@ -8377,13 +8404,14 @@ impl PostgresProtocol {
             // the SAME request-id + per-query io_trace scope the general path
             // provides (around the query execution — materialization + the
             // first page emit). The fall-through carries its own scope.
-            let tenant = self.pgwire_resolve_read_tenant().await;
+            let (tenant, tenant_stable_id) = self.pgwire_resolve_read_tenant_identity().await;
             let request_id = crate::network::middleware::request_id::RequestId::generate();
             let outcome = proximadb_api::rest::errors::REQUEST_ID
                 .scope(
                     request_id.0,
-                    crate::observability::io_trace::instrument(
+                    crate::observability::io_trace::instrument_with_stable_tenant(
                         Some(tenant),
+                        tenant_stable_id,
                         "pgwire.portal_query",
                         self.execute_portal_fast_paths(portal_name, query, max_rows),
                     ),
