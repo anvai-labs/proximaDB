@@ -636,7 +636,8 @@ pub enum BaseRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredBase {
     /// The bucket or container, as the listing names it: `s3://bucket`,
-    /// `az://container`, `gs://bucket`. One trailing `/` is tolerated.
+    /// `az://container`, `gs://bucket`. One trailing `/` is tolerated, and the
+    /// scheme and the authority are folded to lower case.
     pub container: String,
     /// This base's prefix inside the container, without surrounding slashes;
     /// empty for the container root.
@@ -657,6 +658,20 @@ pub fn normalize_container(container: &str) -> String {
         Some(authority) if !authority.ends_with(":/") => authority,
         _ => container,
     };
+    // A URL's scheme and authority are case-insensitive, and the server opens
+    // `S3://b` as `s3://b`: they are folded here. What follows the authority,
+    // if anything, keeps its case. (Two spellings of one bucket or container
+    // that differed only in case were two directories, and a scan of both
+    // counted every object under them twice.)
+    let folded = container.split_once("://").map(|(scheme, rest)| {
+        let (authority, remainder) = rest.split_once('/').unwrap_or((rest, ""));
+        format!(
+            "{}://{}{remainder}",
+            scheme.to_ascii_lowercase(),
+            authority.to_ascii_lowercase()
+        )
+    });
+    let container = folded.as_deref().unwrap_or(container);
     if let Some((scheme, authority)) = container.split_once("://") {
         match scheme {
             "s3a" => return format!("s3://{authority}"),
@@ -3066,7 +3081,7 @@ mod tests {
             ),
             (
                 "https://Account.Blob.Core.Windows.Net/Container/a",
-                "az://Container@account",
+                "az://container@account",
                 "a",
             ),
             (
@@ -3108,6 +3123,30 @@ mod tests {
                 "{https}"
             );
         }
+        // Two spellings that differ only in the case of the scheme or of the
+        // bucket, container or account are one base: the server opens either.
+        for (first, second) in [
+            ("S3://bucket/a", "s3://bucket/a"),
+            ("s3A://bucket/a", "s3a://bucket/a"),
+            (
+                "abfss://Data@Account.dfs.core.windows.net/x",
+                "https://account.blob.core.windows.net/Data/x",
+            ),
+            (
+                "AZ://Container@Account.dfs.core.windows.net/x",
+                "az://container@account/x",
+            ),
+            ("GS://Bucket/x", "gs://bucket/x"),
+        ] {
+            let first = ConfiguredBase::from_url(first, other).expect("a base");
+            let second = ConfiguredBase::from_url(second, other).expect("a base");
+            assert_eq!(first.container, second.container, "{first:?} {second:?}");
+            assert_eq!(first.key_prefix, second.key_prefix, "{first:?} {second:?}");
+        }
+        assert_eq!(
+            ConfiguredBase::from_url("FILE:///x/y", other),
+            Some(ConfiguredBase::new("file://", "x/y", other))
+        );
         // Any other host is an HTTP store rooted at the host, as before.
         assert_eq!(
             ConfiguredBase::from_url("https://example.com/a/b", other),
