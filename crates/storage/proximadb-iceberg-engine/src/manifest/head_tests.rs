@@ -1050,9 +1050,12 @@ async fn auto_versioned_head_mixed_read_upgrade_and_o1_steady_state_reads() {
 
     // Open with a PMHEAD-enabled committer wrapped in a counted store.
     let counted = ScheduledStore::new(inner.clone(), "never", false, false);
-    let pmhead = ManifestCommitter::new(ProximaObjectStore::new(counted.clone()), PREFIX)
-        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
-        .with_auto_versioned_head(true);
+    let pmhead = ManifestCommitter::new(
+        ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
+        PREFIX,
+    )
+    .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+    .with_auto_versioned_head(true);
 
     // Mixed-read: sees latest legacy generation without mutating anything.
     assert_eq!(
@@ -1273,4 +1276,183 @@ async fn auto_versioned_head_falls_back_cleanly_when_conditional_replace_unsuppo
             Some((1, 5, Bytes::from_static(b"v1")))
         );
     }
+}
+
+#[tokio::test]
+async fn auto_versioned_head_crash_recovery_partial_history_and_missing_marker() {
+    let inner = Arc::new(InMemory::new());
+    let direct = ProximaObjectStore::new(inner.clone());
+    let legacy = ManifestCommitter::new(direct.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
+    assert_eq!(
+        legacy
+            .commit_fenced(None, 5, Bytes::from_static(b"v0"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(0)
+    );
+    assert_eq!(
+        legacy
+            .commit_fenced(Some(0), 5, Bytes::from_static(b"v1"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(1)
+    );
+
+    // (a) Simulate crash right before `_publication.head` is written: `_history/`
+    // archives have been populated, but neither `_publication.head` nor
+    // `_publication.format` exists.
+    let crash_before_head = ScheduledStore::new(inner.clone(), "_publication.head", false, false);
+    crash_before_head.fail_before.store(true, Ordering::SeqCst);
+    crash_before_head.resume.notify_one();
+    let crashing = ManifestCommitter::new(
+        ProximaObjectStore::new(crash_before_head).with_conditional_replace(true),
+        PREFIX,
+    )
+    .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+    .with_auto_versioned_head(true);
+    assert!(
+        crashing
+            .commit_fenced(Some(1), 6, Bytes::from_static(b"aborted"))
+            .await
+            .is_err()
+    );
+    // Archives were written, but head & format were not -> legacy reads/writes stay 100% intact!
+    assert!(
+        direct
+            .get(&Path::from(format!(
+                "{PREFIX}/_history/v00000000000000000000.snapshot"
+            )))
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        direct
+            .get(&Path::from(format!("{PREFIX}/_publication.format")))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(
+        legacy.read_latest_fenced().await.unwrap(),
+        Some((1, 5, Bytes::from_static(b"v1")))
+    );
+    // A legacy commit still succeeds cleanly before any head exists.
+    assert_eq!(
+        legacy
+            .commit_fenced(Some(1), 5, Bytes::from_static(b"v2-legacy"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(2)
+    );
+
+    // (b) Now simulate a crash AFTER `_publication.head` lands, before the
+    // best-effort `_publication.format` marker can be written.
+    let crash_on_format = ScheduledStore::new(inner.clone(), "_publication.format", false, false);
+    crash_on_format.fail_before.store(true, Ordering::SeqCst);
+    crash_on_format.resume.notify_one();
+    let upgrader = ManifestCommitter::new(
+        ProximaObjectStore::new(crash_on_format).with_conditional_replace(true),
+        PREFIX,
+    )
+    .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+    .with_auto_versioned_head(true);
+    assert_eq!(
+        upgrader
+            .commit_fenced(Some(2), 6, Bytes::from_static(b"v3-head-only"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(3)
+    );
+    assert!(matches!(
+        direct
+            .get(&Path::from(format!("{PREFIX}/_publication.format")))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    // A fresh reader AND even a `=0` (`auto_versioned_head = false`) writer detect
+    // `_publication.head` without `_publication.format`, read historical versions
+    // cleanly, and commit via PMHEAD (never writing legacy v0000...0004.manifest).
+    let default_handle = ManifestCommitter::new(direct.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(false);
+    assert_eq!(
+        default_handle.read_latest_fenced().await.unwrap(),
+        Some((3, 6, Bytes::from_static(b"v3-head-only")))
+    );
+    assert_eq!(
+        default_handle.read_fenced(0).await.unwrap(),
+        (5, Bytes::from_static(b"v0"))
+    );
+    assert_eq!(
+        default_handle
+            .commit_fenced(Some(3), 6, Bytes::from_static(b"v4-by-default-writer"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(4)
+    );
+    assert!(matches!(
+        direct
+            .get(&Path::from(format!(
+                "{PREFIX}/v00000000000000000004.manifest"
+            )))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn auto_versioned_head_legacy_fallback_reads_versions_older_than_auto_migrate_window() {
+    let store = ProximaObjectStore::new(Arc::new(InMemory::new()));
+    let legacy = ManifestCommitter::new(store.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
+    // Seed 36 legacy versions (v0..=v35), exceeding AUTO_MIGRATE_MAX_HISTORY (32).
+    for v in 0..36u64 {
+        let parent = v.checked_sub(1);
+        let payload = Bytes::from(format!("legacy-{v}"));
+        assert_eq!(
+            legacy.commit_fenced(parent, 5, payload).await.unwrap(),
+            CommitOutcome::Committed(v)
+        );
+    }
+
+    // Upgrade on v36; only the newest 32 (v4..=v35) are archived in `_history/`.
+    let pmhead = ManifestCommitter::new(store.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(35), 6, Bytes::from_static(b"pmhead-36"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(36)
+    );
+    assert!(matches!(
+        store
+            .get(&Path::from(format!(
+                "{PREFIX}/_history/v00000000000000000000.snapshot"
+            )))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    // v0 (older than the 32-version archive window) remains readable via the
+    // preserved legacy fallback on both GenerationPrefixed and default handles.
+    assert_eq!(
+        pmhead.read_fenced(0).await.unwrap(),
+        (5, Bytes::from_static(b"legacy-0"))
+    );
+    assert_eq!(
+        pmhead.read_manifest(0).await.unwrap(),
+        Bytes::from_static(b"legacy-0")
+    );
+    let plain_reader = ManifestCommitter::new(store, PREFIX);
+    assert_eq!(
+        plain_reader.read_fenced(0).await.unwrap(),
+        (5, Bytes::from_static(b"legacy-0"))
+    );
+    assert_eq!(
+        plain_reader.read_fenced(36).await.unwrap(),
+        (6, Bytes::from_static(b"pmhead-36"))
+    );
 }

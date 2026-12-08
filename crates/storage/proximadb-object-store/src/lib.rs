@@ -143,8 +143,30 @@ pub struct ProximaObjectStore {
     conditional_replace: bool,
 }
 
+/// Strict allowlist for `PutMode::Update` conditional-replacement capability
+/// matching upstream `object_store 0.14.2`:
+/// - `MicrosoftAzure`, `GoogleCloudStorage`, `InMemory` => supported.
+/// - `AmazonS3` => supported unless `AWS_CONDITIONAL_PUT` is `"disabled"`.
+/// - Everything else (`LocalFileSystem`, `HttpStore`, `ConfinedFileStore`,
+///   unknown wrappers) => `false` (fail-safe to legacy create-only commits).
+fn detect_conditional_replace_with(display_name: &str, aws_conditional_put: Option<&str>) -> bool {
+    if display_name.contains("MicrosoftAzure")
+        || display_name.contains("GoogleCloudStorage")
+        || display_name.contains("InMemory")
+    {
+        return true;
+    }
+    if display_name.contains("AmazonS3") {
+        let disabled =
+            aws_conditional_put.is_some_and(|v| v.trim().eq_ignore_ascii_case("disabled"));
+        return !disabled;
+    }
+    false
+}
+
 fn detect_conditional_replace(store: &dyn ObjectStore) -> bool {
-    !store.to_string().contains("LocalFileSystem")
+    let aws_opt = std::env::var("AWS_CONDITIONAL_PUT").ok();
+    detect_conditional_replace_with(&store.to_string(), aws_opt.as_deref())
 }
 
 /// Process-global observer for reads issued through [`ProximaObjectStore`].
@@ -1183,11 +1205,19 @@ mod io_recorder_tests {
     }
 
     #[test]
-    fn supports_conditional_replace_detects_local_vs_memory_and_override() {
+    fn supports_conditional_replace_uses_strict_allowlist_and_overrides() {
+        use crate::detect_conditional_replace_with;
+
         let mem = ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new()));
         assert!(mem.supports_conditional_replace());
         assert!(
-            !mem.with_conditional_replace(false)
+            !mem.clone()
+                .with_conditional_replace(false)
+                .supports_conditional_replace()
+        );
+        assert!(
+            mem.with_conditional_replace(false)
+                .with_conditional_replace(true)
                 .supports_conditional_replace()
         );
 
@@ -1195,5 +1225,42 @@ mod io_recorder_tests {
         let local = ProximaObjectStore::from_url(&format!("file://{}", dir.path().display()))
             .expect("local store");
         assert!(!local.supports_conditional_replace());
+
+        // Strict allowlist: known cloud + InMemory pass; unknown/HTTP/local/S3-disabled fail safe.
+        assert!(detect_conditional_replace_with("InMemory", None));
+        assert!(detect_conditional_replace_with(
+            "MicrosoftAzure(acct)",
+            None
+        ));
+        assert!(detect_conditional_replace_with(
+            "GoogleCloudStorage(bkt)",
+            None
+        ));
+        assert!(detect_conditional_replace_with("AmazonS3(bkt)", None));
+        assert!(detect_conditional_replace_with(
+            "AmazonS3(bkt)",
+            Some("etag")
+        ));
+        assert!(!detect_conditional_replace_with(
+            "AmazonS3(bkt)",
+            Some("disabled")
+        ));
+        assert!(!detect_conditional_replace_with(
+            "AmazonS3(bkt)",
+            Some(" DISABLED ")
+        ));
+        assert!(!detect_conditional_replace_with(
+            "LocalFileSystem(/tmp/x)",
+            None
+        ));
+        assert!(!detect_conditional_replace_with(
+            "HttpStore(https://x)",
+            None
+        ));
+        assert!(!detect_conditional_replace_with("ConfinedFileStore", None));
+        assert!(!detect_conditional_replace_with(
+            "CustomUnknownWrapper",
+            None
+        ));
     }
 }

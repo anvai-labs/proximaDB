@@ -1899,29 +1899,40 @@ pub(crate) fn lease_manifest_retention_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn parse_trimmed_usize(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_trimmed_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_positive_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
 /// Number of newest manifests to keep per lease log (the committer clamps this to ≥2).
 pub(crate) fn lease_manifest_keep_k() -> usize {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_KEEP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(32)
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_KEEP").ok();
+    parse_trimmed_usize(raw.as_deref(), 32)
 }
 
 /// Minimum age (seconds) a superseded manifest must reach before it is eligible to
 /// prune — a grace window that protects the recent burst and release tombstones.
 pub(crate) fn lease_manifest_min_age_secs() -> u64 {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(900)
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_MIN_AGE_SECS").ok();
+    parse_trimmed_u64(raw.as_deref(), 900)
 }
 
-/// How often the prune loop sweeps each held lease log (seconds).
+/// How often the prune loop sweeps each held lease log (seconds). Rejects `0`
+/// (falls back to default 300s) so `tokio::time::interval` never panics at boot.
 pub(crate) fn lease_manifest_prune_interval_secs() -> u64 {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_PRUNE_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300)
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_PRUNE_INTERVAL_SECS").ok();
+    parse_positive_u64(raw.as_deref(), 300)
 }
 
 pub struct PartitionLeaseStore {
@@ -2007,7 +2018,11 @@ impl PartitionLeaseStore {
         let Some((keep_k, min_age)) = self.retention_params() else {
             return;
         };
-        if !committer.is_versioned_head() || committed_version < keep_k.max(2) as u64 {
+        let stride = keep_k.max(2) as u64;
+        if !committer.is_versioned_head()
+            || committed_version < stride
+            || !committed_version.is_multiple_of(stride)
+        {
             return;
         }
         if let Err(e) = committer.prune_retention(keep_k, min_age).await {
@@ -5596,8 +5611,11 @@ mod lease_key_tests {
 
         // Open with PMHEAD-enabled store over counting wrapper.
         let counted = LeaseCountingStore::new(inner.clone());
-        let pmhead = PartitionLeaseStore::new(ProximaObjectStore::new(counted.clone()), PREFIX)
-            .with_versioned_head(true);
+        let pmhead = PartitionLeaseStore::new(
+            ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
+            PREFIX,
+        )
+        .with_versioned_head(true);
 
         let (v_before, lease_before) = pmhead.read("t1", "c1").await?.expect("legacy lease");
         assert_eq!(v_before, 1);
@@ -5632,26 +5650,41 @@ mod lease_key_tests {
     }
 
     /// Wave 1.1 bounded-object retention: 30 consecutive lease renewals through
-    /// `PartitionLeaseManager` stay strictly bounded (`<= keep_k + 1` objects =
-    /// archives + head + format marker), never leaking 30+ `v{N}.manifest` files.
+    /// `PartitionLeaseManager` stay strictly bounded (`<= 2 * keep_k + 1`
+    /// objects with stride-throttled pruning), and non-prune renewals issue
+    /// ZERO `LIST` calls.
     #[tokio::test]
     async fn pmhead_bounded_retention_across_30_lease_renewals() -> Result<()> {
         let inner = Arc::new(object_store::memory::InMemory::new());
+        let counted = LeaseCountingStore::new(inner.clone());
         let backing = ProximaObjectStore::new(inner);
         let keep_k = 4usize;
+        let max_bounded_objects = 2 * keep_k + 1;
         let lease_store = Arc::new(
-            PartitionLeaseStore::new(backing.clone(), PREFIX)
-                .with_versioned_head(true)
-                .with_retention(keep_k, Duration::ZERO),
+            PartitionLeaseStore::new(
+                ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
+                PREFIX,
+            )
+            .with_versioned_head(true)
+            .with_retention(keep_k, Duration::ZERO),
         );
         let registry = Arc::new(PrimaryPodRegistry::new());
         let mgr = PartitionLeaseManager::new(lease_store, registry, "pod-a", 60_000);
 
         assert!(mgr.acquire("t1", "col-renew", 1_000).await?);
         for tick in 1..=30i64 {
+            counted.reset();
             let now_ms = 1_000 + tick * 20_000;
             let owned = mgr.renew_held(now_ms).await?;
             assert_eq!(owned, 1, "renewal tick {tick} must keep ownership");
+            let version = tick as u64;
+            if !version.is_multiple_of(keep_k as u64) {
+                assert_eq!(
+                    counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "non-prune renewal v{version} must not issue LIST"
+                );
+            }
         }
 
         let log_prefix = object_store::path::Path::from(PartitionLeaseStore::log_prefix(
@@ -5661,9 +5694,8 @@ mod lease_key_tests {
         ));
         let objects = backing.list(Some(&log_prefix)).await?;
         assert!(
-            objects.len() <= keep_k + 1,
-            "lease log prefix must stay bounded (<= {} objects), found {}: {:?}",
-            keep_k + 1,
+            objects.len() <= max_bounded_objects,
+            "lease log prefix must stay bounded (<= {max_bounded_objects} objects), found {}: {:?}",
             objects.len(),
             objects
                 .iter()
@@ -5678,6 +5710,17 @@ mod lease_key_tests {
         assert_eq!(holder.holder_pod, "pod-a");
         assert_eq!(holder.expires_at_ms, 1_000 + 30 * 20_000 + 60_000);
         Ok(())
+    }
+
+    #[test]
+    fn lease_manifest_env_parsers_reject_zero_interval_and_trim_whitespace() {
+        assert_eq!(parse_positive_u64(Some("0"), 300), 300);
+        assert_eq!(parse_positive_u64(Some(" 0 "), 300), 300);
+        assert_eq!(parse_positive_u64(Some(" 12 "), 300), 12);
+        assert_eq!(parse_positive_u64(Some("bad"), 300), 300);
+        assert_eq!(parse_positive_u64(None, 300), 300);
+        assert_eq!(parse_trimmed_usize(Some(" 12 "), 32), 12);
+        assert_eq!(parse_trimmed_u64(Some(" 45 "), 900), 45);
     }
 
     /// Wave 1.1 concurrent CAS conflict: two `PMHEAD` pods racing on a fresh

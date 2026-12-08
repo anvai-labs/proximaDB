@@ -151,8 +151,15 @@ impl ManifestCommitter {
         self.store.supports_conditional_replace()
     }
 
-    fn decode_legacy(&self, bytes: &Bytes) -> Result<(u64, Bytes), StorageError> {
-        match self.legacy_encoding {
+    pub(super) fn decode_legacy(&self, bytes: &Bytes) -> Result<(u64, Bytes), StorageError> {
+        Self::decode_legacy_with_encoding(self.legacy_encoding, bytes)
+    }
+
+    pub(super) fn decode_legacy_with_encoding(
+        encoding: LegacyEncoding,
+        bytes: &Bytes,
+    ) -> Result<(u64, Bytes), StorageError> {
+        match encoding {
             LegacyEncoding::Plain => Ok((0, bytes.clone())),
             LegacyEncoding::GenerationPrefixed if bytes.len() >= 8 => Ok(decode_fenced(bytes)),
             LegacyEncoding::GenerationPrefixed => Err(StorageError::Corruption(
@@ -390,6 +397,19 @@ impl ManifestCommitter {
         Err(StorageError::TransactionCommitFailed(
             "manifest: legacy retention is disabled; migrate before pruning".into(),
         ))
+    }
+
+    /// Best-effort retention of versioned history; returns `Ok(0)` without
+    /// deleting anything if the log is not yet in `PMHEAD` format.
+    pub async fn prune_retention_if_versioned(
+        &self,
+        keep_k: usize,
+        min_age: std::time::Duration,
+    ) -> Result<usize, StorageError> {
+        if let Some(head) = self.load_head().await? {
+            return self.prune_versioned(head, keep_k, min_age).await;
+        }
+        Ok(0)
     }
 }
 

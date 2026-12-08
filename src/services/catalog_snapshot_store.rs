@@ -420,6 +420,10 @@ pub struct ObjectStoreSnapshotStore {
     /// Optional retention override `(keep_k, min_age)`. When `None`, reads the
     /// `PROXIMADB_CATALOG_SNAPSHOT_*` env defaults.
     retention_override: Option<(usize, std::time::Duration)>,
+    /// Shards committed during `commit_shards` whose retention pruning is
+    /// deferred until `commit_root` succeeds — never prune a shard log before
+    /// the published ROOT advances past the prior pinned shard version.
+    pending_shard_prunes: parking_lot::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 /// TD-PATH-2 4a: the sidecar key is a SIBLING of the manifest-log prefix —
@@ -501,6 +505,7 @@ impl ObjectStoreSnapshotStore {
             label,
             versioned_head,
             retention_override: None,
+            pending_shard_prunes: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -544,7 +549,11 @@ impl ObjectStoreSnapshotStore {
         let Some((keep_k, min_age)) = self.retention_params() else {
             return;
         };
-        if !committer.is_versioned_head() || committed_version < keep_k.max(2) as u64 {
+        let stride = keep_k.max(2) as u64;
+        if !committer.is_versioned_head()
+            || committed_version < stride
+            || !committed_version.is_multiple_of(stride)
+        {
             return;
         }
         if let Err(e) = committer.prune_retention(keep_k, min_age).await {
@@ -553,6 +562,39 @@ impl ObjectStoreSnapshotStore {
                 label = %self.label,
                 error = %e,
                 "catalog snapshot prune failed (best-effort); publish unaffected"
+            );
+        }
+    }
+
+    async fn best_effort_prune_shard(&self, account: &str, committed_version: u64) {
+        let Some((keep_k, min_age)) = self.retention_params() else {
+            return;
+        };
+        let stride = keep_k.max(2) as u64;
+        if committed_version < stride || !committed_version.is_multiple_of(stride) {
+            return;
+        }
+        let committer = match self.shard_committer(account) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    account,
+                    label = %self.label,
+                    error = %e,
+                    "catalog shard prune skipped: unplaceable account"
+                );
+                return;
+            }
+        };
+        if let Err(e) = committer
+            .prune_retention_if_versioned(keep_k, min_age)
+            .await
+        {
+            tracing::warn!(
+                account,
+                label = %self.label,
+                error = %e,
+                "catalog shard prune failed (best-effort); publish unaffected"
             );
         }
     }
@@ -715,7 +757,9 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                     format!("committing catalog shard '{account}' at {}", self.label)
                 })? {
                 CommitOutcome::Committed(version) => {
-                    self.best_effort_prune(&committer, version, account).await;
+                    // Defer shard retention pruning until `commit_root` succeeds so
+                    // an aborted/conflicted root commit can never delete a shard
+                    // version still pinned by the live published ROOT.
                     versions.insert(account.clone(), version);
                 }
                 CommitOutcome::Conflict { latest } => {
@@ -736,6 +780,12 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                     }
                     return Ok(ShardCommit::Conflict);
                 }
+            }
+        }
+        {
+            let mut pending = self.pending_shard_prunes.lock();
+            for (account, version) in &versions {
+                pending.insert(account.clone(), *version);
             }
         }
         Ok(ShardCommit::Committed(versions))
@@ -762,11 +812,20 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
             .with_context(|| format!("committing catalog snapshot root {}", self.label))?
         {
             CommitOutcome::Committed(version) => {
+                let shards_to_prune: Vec<(String, u64)> =
+                    self.pending_shard_prunes.lock().drain().collect();
                 self.best_effort_prune(&self.root_committer, version, "root")
                     .await;
+                for (account, shard_version) in shards_to_prune {
+                    self.best_effort_prune_shard(&account, shard_version).await;
+                }
                 Ok(SnapshotWrite::Published { version })
             }
-            CommitOutcome::Conflict { .. } => Ok(SnapshotWrite::Fenced),
+            CommitOutcome::Conflict { .. } => {
+                // Root did not advance; discard unpublished shard prune candidates.
+                self.pending_shard_prunes.lock().clear();
+                Ok(SnapshotWrite::Fenced)
+            }
         }
     }
 
@@ -872,20 +931,26 @@ fn catalog_snapshot_retention_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn parse_trimmed_usize(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_trimmed_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
 /// Number of newest catalog snapshots to keep (the committer clamps this to ≥2).
 fn catalog_snapshot_keep_k() -> usize {
-    std::env::var("PROXIMADB_CATALOG_SNAPSHOT_KEEP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3)
+    let raw = std::env::var("PROXIMADB_CATALOG_SNAPSHOT_KEEP").ok();
+    parse_trimmed_usize(raw.as_deref(), 3)
 }
 
 /// Minimum age (seconds) a superseded snapshot must reach before it is pruned.
 fn catalog_snapshot_min_age_secs() -> u64 {
-    std::env::var("PROXIMADB_CATALOG_SNAPSHOT_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(900)
+    let raw = std::env::var("PROXIMADB_CATALOG_SNAPSHOT_MIN_AGE_SECS").ok();
+    parse_trimmed_u64(raw.as_deref(), 900)
 }
 
 #[cfg(test)]
@@ -1499,7 +1564,7 @@ mod tests {
         // Open with PMHEAD-enabled store over counting wrapper.
         let counted = CountingObjectStore::new(inner.clone());
         let pmhead = ObjectStoreSnapshotStore::new(
-            ProximaObjectStore::new(counted.clone()),
+            ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
             "memory:///",
             prefix,
         )
@@ -1540,15 +1605,18 @@ mod tests {
     }
 
     /// Wave 1.1 bounded-object retention: 30 catalog publishes stay bounded
-    /// (`<= keep_k + 1` objects = archives + head + format marker) on both
-    /// whole-image and sharded (root + tenant shard) logs.
+    /// (`<= 2 * keep_k + 1` objects with stride-throttled post-commit pruning)
+    /// on both whole-image and sharded (root + tenant shard) logs, and
+    /// non-prune commits issue ZERO `LIST` calls.
     #[tokio::test]
     async fn pmhead_bounded_retention_on_whole_image_and_sharded_commits() -> Result<()> {
         let inner = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let counted = CountingObjectStore::new(inner.clone());
         let backing = ProximaObjectStore::new(inner);
         let keep_k = 3usize;
+        let max_bounded_objects = 2 * keep_k + 1;
         let store = ObjectStoreSnapshotStore::new(
-            backing.clone(),
+            ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
             "memory:///",
             DrPathBuilder::system_catalog_manifests_subprefix(),
         )
@@ -1557,19 +1625,27 @@ mod tests {
 
         // 30 whole-image commits.
         for i in 0..30u64 {
+            counted.reset();
             let payload = format!("whole-{i}");
             assert_eq!(
                 store.write_atomic(1, payload.as_bytes()).await?,
                 SnapshotWrite::Published { version: i }
             );
+            // Non-prune steady-state commits must do ZERO LIST calls.
+            if i > 0 && !i.is_multiple_of(keep_k as u64) {
+                assert_eq!(
+                    counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "non-prune whole-image commit v{i} must not issue LIST"
+                );
+            }
         }
         let whole_prefix =
             object_store::path::Path::from(DrPathBuilder::system_catalog_manifests_subprefix());
         let whole_objects = backing.list(Some(&whole_prefix)).await?;
         assert!(
-            whole_objects.len() <= keep_k + 1,
-            "whole-image prefix must stay bounded (<= {} objects), found {}: {:?}",
-            keep_k + 1,
+            whole_objects.len() <= max_bounded_objects,
+            "whole-image prefix must stay bounded (<= {max_bounded_objects} objects), found {}: {:?}",
             whole_objects.len(),
             whole_objects
                 .iter()
@@ -1583,6 +1659,7 @@ mod tests {
         // 30 sharded (root + per-tenant shard) commits.
         let mut root_parent = None;
         for i in 0..30u64 {
+            counted.reset();
             let shard_payload = format!("shard-{i}").into_bytes();
             let ShardCommit::Committed(versions) = store
                 .commit_shards(1, &[("acme".to_string(), shard_payload)])
@@ -1598,6 +1675,13 @@ mod tests {
                     .await?,
                 SnapshotWrite::Published { version: i }
             );
+            if i > 0 && !i.is_multiple_of(keep_k as u64) {
+                assert_eq!(
+                    counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "non-prune sharded commit v{i} must not issue LIST"
+                );
+            }
             root_parent = Some(i);
         }
         let root_prefix = object_store::path::Path::from(
@@ -1609,20 +1693,78 @@ mod tests {
         let root_objects = backing.list(Some(&root_prefix)).await?;
         let shard_objects = backing.list(Some(&shard_prefix)).await?;
         assert!(
-            root_objects.len() <= keep_k + 1,
-            "root prefix must stay bounded (<= {}), found {}",
-            keep_k + 1,
+            root_objects.len() <= max_bounded_objects,
+            "root prefix must stay bounded (<= {max_bounded_objects}), found {}",
             root_objects.len()
         );
         assert!(
-            shard_objects.len() <= keep_k + 1,
-            "shard prefix must stay bounded (<= {}), found {}",
-            keep_k + 1,
+            shard_objects.len() <= max_bounded_objects,
+            "shard prefix must stay bounded (<= {max_bounded_objects}), found {}",
             shard_objects.len()
         );
         assert_eq!(store.read_root().await?.expect("root").version, 29);
         assert_eq!(store.read_shard("acme").await?.expect("shard").version, 29);
         Ok(())
+    }
+
+    /// Wave 1.1 safety: shard pruning must NEVER run inside `commit_shards`
+    /// before `commit_root` succeeds — if `commit_root` fails/conflicts, the
+    /// live ROOT's pinned shard version remains intact and readable.
+    #[tokio::test]
+    async fn pmhead_failed_root_commit_never_prunes_pinned_shard_versions() -> Result<()> {
+        let backing =
+            ProximaObjectStore::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+        let store = ObjectStoreSnapshotStore::new(
+            backing,
+            "memory:///",
+            DrPathBuilder::system_catalog_manifests_subprefix(),
+        )
+        .with_versioned_head(true)
+        .with_retention(2, std::time::Duration::ZERO);
+
+        // Publish root v0 pinning acme shard v0.
+        assert!(matches!(
+            store
+                .commit_shards(1, &[("acme".to_string(), b"pinned-v0".to_vec())])
+                .await?,
+            ShardCommit::Committed(_)
+        ));
+        assert_eq!(
+            store.commit_root(1, None, b"root-v0").await?,
+            SnapshotWrite::Published { version: 0 }
+        );
+
+        // Advance acme shard through v1..=v5 while root commits fail (stale parent None).
+        for i in 1..=5u64 {
+            assert!(matches!(
+                store
+                    .commit_shards(
+                        1,
+                        &[("acme".to_string(), format!("unrooted-v{i}").into_bytes())],
+                    )
+                    .await?,
+                ShardCommit::Committed(_)
+            ));
+            assert_eq!(
+                store.commit_root(1, None, b"stale-root").await?,
+                SnapshotWrite::Fenced
+            );
+        }
+
+        // The live root still pins acme v0; v0 MUST remain readable!
+        let pinned = store.read_shard_version("acme", 0).await?;
+        assert_eq!(pinned.bytes, b"pinned-v0");
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_snapshot_numeric_env_parsers_trim_whitespace() {
+        assert_eq!(parse_trimmed_usize(Some(" 12 "), 3), 12);
+        assert_eq!(parse_trimmed_usize(Some("bad"), 3), 3);
+        assert_eq!(parse_trimmed_usize(None, 3), 3);
+        assert_eq!(parse_trimmed_u64(Some(" 45 "), 900), 45);
+        assert_eq!(parse_trimmed_u64(Some(""), 900), 900);
+        assert_eq!(parse_trimmed_u64(None, 900), 900);
     }
 
     /// Wave 1.1 concurrent CAS conflict: two `PMHEAD` catalog writers racing
