@@ -1074,6 +1074,39 @@ pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
     is_sqlstate.then_some((code, message))
 }
 
+/// Is `sql` one statement that only reads — a `SELECT`, with or without a
+/// `WITH`, and no write anywhere in it, not inside a `WITH`? pgwire's catalog
+/// shortcuts are for reads, and whether a statement is one is its parse tree's
+/// to say. The generic parser files a write behind a `WITH` as a query whose
+/// body is the write (`WITH … DELETE FROM …`), so "is a query" is not enough.
+pub(super) fn is_one_read(sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return false;
+    };
+    matches!(statements.as_slice(), [Statement::Query(query)] if query_only_reads(query))
+}
+
+fn query_only_reads(query: &SqlQuery) -> bool {
+    query
+        .with
+        .iter()
+        .flat_map(|with| with.cte_tables.iter())
+        .all(|cte| query_only_reads(&cte.query))
+        && body_only_reads(&query.body)
+}
+
+fn body_only_reads(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
+        SetExpr::Query(query) => query_only_reads(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            body_only_reads(left) && body_only_reads(right)
+        }
+        // A write, and anything a later parser adds.
+        _ => false,
+    }
+}
+
 /// Is `sql` one `SELECT` with no `FROM`?
 ///
 /// The AST's answer, where pgwire's text reader sees a newline or a tab after
@@ -7981,6 +8014,35 @@ mod tests {
         // (42601): `FROM` inside a literal is not a FROM clause.
         for sql in ["SELECT 1 +", "SELECT 1 WHERE", "SELECT ('a FROM b') ||"] {
             assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+    }
+
+    /// One statement that only reads, by its parse tree. The generic parser
+    /// files a write behind a `WITH` as a query, so "is a query" took
+    /// `WITH … DELETE` for a read.
+    ///
+    /// Fails at `assert!(!is_one_read("WITH c AS (SELECT 1) DELETE FROM t"))`.
+    #[test]
+    fn a_read_is_decided_by_its_parse_tree() {
+        for sql in [
+            "SELECT 1",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
+            "SELECT 1 UNION VALUES (2)",
+            "select * from t;",
+        ] {
+            assert!(is_one_read(sql), "{sql:?}");
+        }
+        for sql in [
+            "WITH c AS (SELECT 1) DELETE FROM t",
+            "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) UPDATE t SET a = 1",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1; SELECT 2",
+            "",
+        ] {
+            assert!(!is_one_read(sql), "{sql:?}");
         }
     }
 

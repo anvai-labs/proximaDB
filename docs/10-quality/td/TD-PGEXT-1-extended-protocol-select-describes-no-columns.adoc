@@ -104,9 +104,16 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   value took `INSERT … VALUES (1, 'FROM PG_CATALOG.x')` for one: it was acknowledged with
   `SELECT 0` and not run, as an `UPDATE` or a `DELETE` carrying the words was not, and an
   `INSERT` carrying `version()` answered the version string
-  (`a_value_that_names_a_catalog_or_a_setting_is_a_value`). A FROM-less `SELECT` is evaluated
-  before the catalog shortcuts, on every path: `SELECT 'pg_catalog.pg_index'` was an empty
-  result on two of them and a row after an empty RowDescription on a row-limited Execute.
+  (`a_value_that_names_a_catalog_or_a_setting_is_a_value`). A FROM-less `SELECT` is therefore
+  never taken for a catalog query — it has no `FROM` and no qualified name — and reaches the
+  engine on every path: `SELECT 'pg_catalog.pg_index'` was an empty result on two of them and
+  a row after an empty RowDescription on a row-limited Execute. Describe reads the statement
+  the same way: a table read that carries the words in a value is described with its column.
+  A write against a catalog relation is an error, where it was answered with the catalog's
+  listing or with an empty result. The shortcuts apply only to a statement that
+  only reads, by its parse tree: the generic parser files a write behind a
+  `WITH` as a query whose body is the write, so
+  `WITH … DELETE FROM information_schema.tables` had been taken for a read.
 * pgwire's one-value answers are for the statements drivers send, whole: `SELECT version()`,
   `SELECT current_schema()`, `SELECT current_database()`, `SELECT current_user`,
   `SELECT session_user`, and the two `pg_settings` lookups. Each of those names in any other

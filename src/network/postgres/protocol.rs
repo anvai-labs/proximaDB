@@ -3625,28 +3625,26 @@ impl PostgresProtocol {
             return self.execute_truncate(&tables).await;
         }
 
-        // A SELECT that names no relation is the engine's (the SELECT branch
-        // below), whatever its values say: `SELECT 'pg_catalog.pg_index'` is
-        // a value, not a catalog query.
-        let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
-            && super::relational_pipeline::is_constant_select(query);
         // A catalog query is a SELECT of a catalog relation. The words are
-        // read outside literals, only in a statement that is not a constant
-        // select, and never in a statement of another kind: an INSERT or an
-        // UPDATE that carried them in a value used to be acknowledged here,
-        // and not run.
-        let reads = upper.starts_with("SELECT") || upper.starts_with("WITH");
-        if !constant_select
-            && reads
-            && crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
+        // read outside literals, and only in a statement that only reads. A
+        // write behind a `WITH` starts as one and is not: the generic parser
+        // files it as a query whose body is the write. A write that carried
+        // them in a value used to be acknowledged here and not run, and a
+        // write against a catalog relation was answered with the catalog's
+        // listing or with an empty result. A FROM-less SELECT is never one of
+        // these: it has no FROM and no qualified name, so
+        // `SELECT 'pg_catalog.pg_index'` reaches the engine below. (Both
+        // shortcuts also required "not a constant select" for a day; with the
+        // words read outside literals no statement could reach that, and it
+        // was removed.)
+        let reads = upper.starts_with("SELECT") || super::relational_pipeline::is_one_read(query);
+        if reads && crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
         {
             return self.execute_catalog_introspection_query(query).await;
         }
 
         // Handle pg_catalog compatibility queries not yet backed by xCatalog.
-        if !constant_select
-            && reads
-            && (upper.contains("FROM PG_CATALOG") || upper.contains("FROM INFORMATION_SCHEMA"))
+        if reads && (upper.contains("FROM PG_CATALOG") || upper.contains("FROM INFORMATION_SCHEMA"))
         {
             return self.send_empty_result().await;
         }

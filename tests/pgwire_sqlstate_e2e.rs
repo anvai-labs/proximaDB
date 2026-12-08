@@ -1467,6 +1467,34 @@ async fn a_value_that_names_a_catalog_or_a_setting_is_a_value() {
     ids.sort();
     assert_eq!(ids, vec!["1", "2", "20", "3", "30"]);
 
+    // Over the extended protocol too, where Parse describes the statement:
+    // the column is the table's, and the rows follow.
+    let sql = format!("SELECT id FROM {table} WHERE name <> 'FROM PG_CATALOG.x'");
+    let statement = client
+        .prepare(&sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert_eq!(
+        described(&statement),
+        vec![("id".to_string(), Type::INT4)],
+        "{sql}"
+    );
+    let rows = client.query(&statement, &[]).await.expect("{sql}");
+    assert_eq!(rows.len(), 5, "{sql}");
+
+    // A write against a catalog relation is an error: never the catalog's
+    // listing, never an empty result that reads as a done write.
+    for sql in [
+        "UPDATE information_schema.tables SET table_name = 'x'",
+        "DELETE FROM information_schema.tables",
+        "INSERT INTO information_schema.tables (table_name) VALUES ('x')",
+        "INSERT INTO pg_catalog.pg_index (indexrelid) VALUES (1)",
+        "WITH c AS (SELECT 1) DELETE FROM information_schema.tables",
+    ] {
+        let (code, message) = db_error(client.execute(sql, &[]).await, sql);
+        assert_ne!(code, "", "{sql}: {message}");
+    }
+
     // A FROM-less SELECT that carries them is evaluated, on both protocols.
     for (sql, value) in [
         (
