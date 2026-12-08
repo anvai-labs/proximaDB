@@ -42,7 +42,7 @@
 //! | index persistence: `PROXIMADB_INDEX_PERSIST_URL`, else `{data_dir}/axis_indexes` | `src/network/shared_services.rs:1696` (the default at `:1698`) | [`BaseRole::IndexPersistence`] | `index_persist_key` (`src/index/axis/management/manager.rs:700`) |
 //! | MLflow artifacts: `PROXIMADB_MLFLOW_ARTIFACTS_URL` | `src/network/rest/mlflow/mod.rs:49` | [`BaseRole::Other`] | `artifact_tenant_prefix` (`src/services/mlflow_artifact_s3.rs:50`) |
 //! | the writer-epoch control log: `[oltp.durable_volume].control_url`, else `PROXIMADB_OLTP_CONTROL_URL` | `src/core/config.rs:103`, `:134` | [`BaseRole::Other`] | `control_log_prefix` (`src/cluster/writer_epoch.rs:56`) |
-//! | the audit log's storage, when audit logging is on and it is an object store: `security.audit.storage_backend` | `src/audit/logger.rs:242-274` | [`BaseRole::Other`] | `ObjectStoreAuditStorage::store_audit_event` (`src/audit/storage.rs:378`): one object per event |
+//! | the audit log's storage, whenever one is configured: `security.audit.storage_backend` | `src/audit/logger.rs:242-274` | [`BaseRole::AuditLog`] | `ObjectStoreAuditStorage::store_audit_event` (`src/audit/storage.rs`): one object per event, `audit_{timestamp}_{id}.jsonl`; on a local disk `FileAuditStorage`'s `audit_log_{timestamp}.jsonl` |
 //!
 //! Three of these resolvers read the environment inside `src/core/config.rs`
 //! (`QueueRuntimeConfig::resolve`, `IoTraceSinkConfig::try_resolve`,
@@ -53,21 +53,31 @@
 //! empty string.
 //!
 //! A local directory is the operator's disk, not object storage. A `file://`
-//! root is skipped unless [`ScanOptions::include_file_roots`] is set; a bare
-//! path (no `scheme://`) is never listed. A `file` URL with an authority
-//! (`file://./metadata`, the configuration's built-in default) is refused with
-//! its reason: it names a path relative to the working directory, and the
-//! object-store crate opens `file:///…` and `file:/…` only. Nothing
-//! configured is dropped silently: every root appears exactly once in a scan,
-//! either in [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`]
-//! with its reason.
+//! root and an absolute local path are skipped unless
+//! [`ScanOptions::include_file_roots`] is set; a relative local path is never
+//! listed. A `file` URL is refused with its reason when the server's storage
+//! would not agree on the directory it names. One with an authority
+//! (`file://./metadata`, the configuration's built-in default) is a path
+//! relative to the working directory or a share on another machine, which the
+//! object-store crate does not open. One written with a single slash
+//! (`file:/srv/x`) or with `localhost` (`file://localhost/x`) is `/srv/x` and
+//! `/x` to the object-store crate, and a path relative to the working
+//! directory to the filesystem factory (`FilesystemFactory::resolve_path`): a
+//! listing cannot say which directory it names. A value no object store opens,
+//! one the object-store crate's own builder refuses, is refused the same way
+//! ([`ConfiguredBase::read_url`]). Nothing configured is dropped silently:
+//! every root appears exactly once in a scan, either in
+//! [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`] with its
+//! reason.
 //!
-//! A skipped root is not always harmless. When `file://` roots are included,
-//! a local root the scan cannot list is a blocker, and a refused value of any
-//! other kind is one whatever the options: the scan was asked for those roots,
-//! and their bytes would be in no total. A server started without an absolute
-//! `-d` has only such roots: `file://./data/…` and `./data/write_buffer` are
-//! the built-in defaults, and the scan lists none of them and says so.
+//! A skipped root is not always harmless. A refused value no object store
+//! opens is a blocker whatever the options. When local roots are included, a
+//! local root the scan cannot list is a blocker too: the scan was asked for
+//! those roots, and their bytes would be in no total. A server started without
+//! an absolute `-d` has such roots: `file://./data/…` and
+//! `./data/write_buffer` are the built-in defaults, and the scan lists none of
+//! them and says so. One started with an absolute `-d` has none: every
+//! built-in default is then an absolute path or a `file:///` URL.
 //!
 //! # Pages and requests
 //!
@@ -96,11 +106,11 @@
 //!
 //! [`StorageScanResult::billable`] is `true` exactly when [`StorageScanResult::blockers`]
 //! is empty. A blocker is a root that failed to list (the other roots are still
-//! totalled), a failed catalog read, a directory two configured roles name, an
-//! unresolved key (a record the scan needed was unavailable), a root the scan
-//! was asked for and cannot list, a collection the
-//! catalog records at a location no listed root covers, or a scan that listed
-//! no root at all. An unattributed key is not a blocker: the scan
+//! totalled), a failed catalog read, an unresolved key (a record the scan
+//! needed was unavailable, two roles read the key differently, or a bare
+//! container may be another base's), a root the scan was asked for and cannot
+//! list, a collection the catalog records at a location no listed root covers,
+//! or a scan that listed no root at all. An unattributed key is not a blocker: the scan
 //! established no tenant owns it, and it goes on the operator's line. A root
 //! that lists nothing is not a blocker either: a collection with nothing
 //! flushed has no object. The coverage check against an independent inventory
@@ -121,7 +131,11 @@
 //!
 //! The scan lists **directories**, not configuration entries: entries that
 //! name one directory are listed once and reported together under their
-//! sources. An object under a root nested inside another is counted once.
+//! sources. Two of them may give one directory two roles: the shipped presets
+//! do (`storage_locations[0]` is the data directory, so the global WAL
+//! manifest's base and the WAL root are one directory). The engine reads each
+//! key under both roles and answers one way, or returns `ConflictingBaseRoles`,
+//! which is an unresolved key; the roles alone block nothing. An object under a root nested inside another is counted once.
 //! Every object a root returned is totalled, including those a page brought
 //! in before a later page failed, and the result carries the identity a
 //! reader can check: the sum of the roots' objects minus
@@ -134,12 +148,19 @@
 //! `https://bucket.s3.<region>.amazonaws.com/a`,
 //! `https://s3.<region>.amazonaws.com/bucket/a` and `s3://bucket/a` are one
 //! directory, because the engine reads a cloud `https` URL as the object-store
-//! crate reads it. An Azure container spelled bare (`az://container`) and the
-//! same container with its account
-//! (`abfss://container@account.dfs.core.windows.net`) are two: the engine
-//! refuses the bare listing as `AmbiguousContainer` as soon as one base names
-//! that container with an account, so the scan is not billable. Name every
-//! Azure root with its account.
+//! crate reads it, and so are the spellings of one Azure container
+//! (`abfss://container@account.dfs.fabric.microsoft.com/d` and
+//! `https://account.blob.fabric.microsoft.com/d`). A Cloudflare R2 URL keeps
+//! its account in its container's name: the same bucket name under another
+//! account is another bucket. A bucket or container spelled bare
+//! (`s3://bucket`, `az://container`) beside a spelling that carries what the
+//! bare one leaves to the server's environment (an R2 endpoint, an Azure
+//! account) may be that bucket or container, and the engine refuses the bare
+//! listing as `AmbiguousContainer`, so the scan is not billable. Name every
+//! Azure root with its account, and spell an R2 bucket one way. An endpoint the
+//! server gives its bare `s3://` URLs through its environment (`AWS_ENDPOINT`)
+//! is not in the URL and is not seen here: the bare spelling is then a bucket
+//! of its own.
 //!
 //! A collection can be given a location of its creator's choosing when it is
 //! created, and nothing confines that choice to the configured roots. The
@@ -147,7 +168,9 @@
 //! against the directories it lists: a location none of them covers is
 //! reported in [`StorageScanResult::uncovered_locations`] and is a blocker, because
 //! its bytes are in no total and a reader could not tell that from a tenant
-//! that has none.
+//! that has none. With local roots included, a local location no listing can
+//! address (a path relative to the working directory) is reported the same way,
+//! and so is a location no object store opens.
 //!
 //! # Not built here
 //!
@@ -217,6 +240,8 @@ pub enum ListingRootRole {
     CollectionWal,
     /// The relational spill root.
     RelationalSpill,
+    /// The security audit log's storage.
+    AuditLog,
     /// Any other configured root, read by the shapes of its keys.
     Other,
 }
@@ -229,6 +254,7 @@ impl From<BaseRole> for ListingRootRole {
             BaseRole::IndexPersistence => Self::IndexPersistence,
             BaseRole::CollectionWal => Self::CollectionWal,
             BaseRole::RelationalSpill => Self::RelationalSpill,
+            BaseRole::AuditLog => Self::AuditLog,
             BaseRole::Other => Self::Other,
         }
     }
@@ -242,10 +268,13 @@ pub enum RootKind {
     ObjectStore,
     /// A `file://` URL: the operator's disk. Listed only when asked.
     File,
-    /// A local path with no `scheme://`. Never listed.
+    /// A local path with no `scheme://`. Listed only when asked, and only
+    /// when the path is absolute: a relative one names a directory the scan
+    /// cannot resolve.
     LocalPath,
-    /// A URL that names no directory a listing can address: an empty scheme,
-    /// or neither an authority nor a path. Never listed.
+    /// A URL that names no directory a listing can address (`file://`, an
+    /// empty value), or that no store opens ([`StorageRoot::problem`]).
+    /// Never listed.
     NotALocation,
 }
 
@@ -262,78 +291,72 @@ pub struct StorageRoot {
     /// What kind of storage the URL names.
     pub kind: RootKind,
     /// The container and key prefix a listing addresses, or `None` when the
-    /// URL names none.
+    /// URL names none. An absolute local path has one: the `file:///` root
+    /// it names.
     pub base: Option<ConfiguredBase>,
     /// Why a configured value was rejected, when it was.
     pub problem: Option<String>,
 }
 
 impl StorageRoot {
-    /// Classify one root. The URL is kept as given and parsed untrimmed.
+    /// Classify one root. The URL is kept as written and read trimmed.
     pub fn new(source: impl Into<String>, url: impl Into<String>, role: BaseRole) -> Self {
         let url = url.into();
         let trimmed = url.trim();
-        // A `file` URL with an authority is a path relative to the working
-        // directory (`file://./metadata`) or a share on another machine
-        // (`file://server/share/x`). The object-store crate opens neither. (A
-        // URL parser reads `file://localhost/x` as this machine's `/x`, with
-        // no authority: it is not refused.)
-        if let Ok(parsed) = Url::parse(trimmed)
-            && parsed.scheme().eq_ignore_ascii_case("file")
-            && parsed.host_str().is_some()
-        {
-            return Self::rejected(
-                source,
-                url,
-                role,
-                "a file URL with an authority names a path relative to the working \
-                 directory, which the object-store crate does not open; name an \
-                 absolute path (file:///srv/pdb/metadata)"
-                    .to_string(),
-            );
+        // A `file` URL is refused when the server's storage would not agree on
+        // the directory it names.
+        if let Some(problem) = refused_file_url(trimmed) {
+            return Self::rejected(source, url, role, problem);
         }
-        // `file:/x` has the scheme with one slash, which the split below
-        // does not see; the engine reads it as the `file://` root it is.
-        let base = ConfiguredBase::from_url(trimmed, role);
-        let kind = match trimmed.split_once("://") {
-            None => match &base {
-                Some(base) if base.container == "file://" => RootKind::File,
-                _ => RootKind::LocalPath,
-            },
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
-                if base.is_some() {
-                    RootKind::File
-                } else {
-                    RootKind::NotALocation
+        // An absolute local path is the `file:///` root it names.
+        let as_file_url: Option<String> = if trimmed.contains("://") {
+            None
+        } else if std::path::Path::new(trimmed).is_absolute() {
+            Url::from_file_path(trimmed)
+                .ok()
+                .map(|parsed| parsed.to_string())
+        } else {
+            None
+        };
+        let read = ConfiguredBase::read_url(as_file_url.as_deref().unwrap_or(trimmed), role);
+        match read {
+            Err(problem) => Self::rejected(source, url, role, problem),
+            Ok(base) => {
+                let is_file = Url::parse(trimmed).is_ok_and(|parsed| parsed.scheme() == "file");
+                let kind = match &base {
+                    Some(_) if as_file_url.is_some() => RootKind::LocalPath,
+                    Some(_) if is_file => RootKind::File,
+                    Some(_) => RootKind::ObjectStore,
+                    None if is_file || trimmed.contains("://") => RootKind::NotALocation,
+                    None => RootKind::LocalPath,
+                };
+                Self {
+                    source: source.into(),
+                    url,
+                    role,
+                    kind,
+                    base,
+                    problem: None,
                 }
             }
-            Some(_) if base.is_some() => RootKind::ObjectStore,
-            Some(_) => RootKind::NotALocation,
-        };
-        Self {
-            source: source.into(),
-            url,
-            role,
-            kind,
-            base,
-            problem: None,
         }
     }
 
     /// Why a root the scan skipped cannot be listed, where that keeps a scan
-    /// from being billable. `None` for a root the caller left out (a `file://`
+    /// from being billable. `None` for a root the caller left out (a local
     /// root unless `file_roots_included`) and for one that names no location
     /// (`file://`, an empty value); for every other skipped root, the reason.
     fn unlistable(&self, file_roots_included: bool) -> Option<String> {
         let trimmed = self.url.trim();
-        let is_file = trimmed
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        let is_file = Url::parse(trimmed).is_ok_and(|parsed| parsed.scheme() == "file");
         match self.kind {
             RootKind::ObjectStore | RootKind::File => None,
+            // An absolute local path with local roots included is listed, and
+            // never reaches this; a relative one cannot be resolved.
             RootKind::LocalPath if trimmed.is_empty() => None,
             RootKind::LocalPath => file_roots_included.then(|| {
-                "a bare local path: the scan lists a local root only as a `file:///` URL"
+                "a path relative to the working directory: the scan cannot say which \
+                 directory it names"
                     .to_string()
             }),
             RootKind::NotALocation => match &self.problem {
@@ -362,19 +385,47 @@ impl StorageRoot {
     }
 }
 
-/// A directory two configured roots name under different roles. The engine
-/// reads a key under both roles and returns `ConflictingBaseRoles` wherever
-/// they disagree, so the directory is listed once and the scan is unbillable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoleConflict {
-    /// The bucket or container, as the listing names it.
-    pub container: String,
-    /// The directory's prefix inside it.
-    pub key_prefix: String,
-    /// The distinct roles, sorted.
-    pub roles: Vec<ListingRootRole>,
-    /// Every configuration entry that names the directory.
-    pub sources: Vec<String>,
+/// Why a `file` URL names no directory the scan can list, when it does not.
+///
+/// One with an authority is a path relative to the working directory
+/// (`file://./metadata`, the configuration's built-in default) or a share on
+/// another machine (`file://server/share`): the object-store crate opens
+/// neither. One written with a single slash (`file:/srv/x`) or with
+/// `localhost` (`file://localhost/x`) the server's two storage stacks read
+/// differently: `/srv/x` and `/x` to the object-store crate
+/// (`ObjectStoreScheme::parse`), a path relative to the working directory to
+/// the filesystem factory (`FilesystemFactory::resolve_path`). A listing
+/// cannot say which directory it names. A `file` URL that names no directory
+/// at all (`file://`, `file:///`, `file:/`) is no one's root and is not
+/// refused.
+fn refused_file_url(trimmed: &str) -> Option<String> {
+    let parsed = Url::parse(trimmed)
+        .ok()
+        .filter(|parsed| parsed.scheme() == "file")?;
+    if let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) {
+        return Some(format!(
+            "a file URL with an authority (`{host}`) names a path relative to the working \
+             directory or a share on another machine, which the object-store crate does not \
+             open; name an absolute path (file:///srv/pdb/metadata)"
+        ));
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        return None;
+    }
+    let three_slashes = trimmed
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("file:///"));
+    if three_slashes {
+        None
+    } else {
+        Some(
+            "a file URL written with one slash or with `localhost`: the server's two storage \
+             stacks read it differently (`/srv/x` and `/x` to the object-store crate, a path \
+             relative to the working directory to the filesystem factory), so a listing \
+             cannot say which directory it names; write it `file:///srv/x`"
+                .to_string(),
+        )
+    }
 }
 
 /// Every root the configuration names, in the order [`StorageRoots::from_config`]
@@ -392,9 +443,18 @@ impl StorageRoots {
     /// `env` supplies the environment: the caller passes a lookup over
     /// [`std::env::var`], a test a table. A blank value is unset. Values the
     /// root's own reader validates are validated by that reader
-    /// ([`resolve_warehouse_root`], [`canonical_spill_url`]); a value it
-    /// refuses is kept as a root with a `problem` and no base, so it is
-    /// reported rather than dropped.
+    /// ([`canonical_spill_url`]): a value it refuses is kept as a root with a
+    /// `problem` and no base, so it is reported rather than dropped. The
+    /// warehouse root's resolver ([`resolve_warehouse_root`]) refuses nothing
+    /// to its caller: an override it rejects is replaced by the default, which
+    /// is then the root the server writes under and the root named here. A
+    /// value no object store opens — one the object-store crate's own builder
+    /// refuses — is kept with that reason too ([`ConfiguredBase::read_url`]).
+    ///
+    /// Several entries may name one directory (the shipped presets put the
+    /// global WAL manifest and a collection's WAL in one): the directory is
+    /// listed once, and the engine reads each key under every role it is
+    /// given there ([`scan`]).
     pub fn from_config(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Self {
         // A blank value is unset; anything else is passed on as read.
         let lookup = |key: &str| env(key).filter(|value| !value.trim().is_empty());
@@ -615,45 +675,33 @@ impl StorageRoots {
             roots.push(StorageRoot::new(source, url, BaseRole::Other));
         }
 
-        // The audit log's storage, when audit logging is on and it is an
-        // object store: one object per event under it (`src/audit/logger.rs:242-274`,
-        // `src/audit/storage.rs:378`). A local audit directory is the
-        // operator's disk and not billed storage.
-        if let Some(audit) = config
-            .security
-            .as_ref()
-            .map(|security| &security.audit)
-            .filter(|audit| audit.enable_audit_logging)
-        {
-            match &audit.storage_backend {
-                crate::security::AuditStorageBackend::File { directory }
-                    if directory.contains("://") && !directory.starts_with("file://") =>
-                {
-                    roots.push(StorageRoot::new(
-                        "security.audit.storage_backend",
-                        directory.clone(),
-                        BaseRole::Other,
-                    ));
-                }
+        // The audit log's storage, whenever one is configured: the server
+        // writes one object per event under it (`src/audit/logger.rs:242-274`,
+        // `src/audit/storage.rs`, `ObjectStoreAuditStorage::object_url`), and
+        // what was written while audit logging was on, or before security was
+        // turned off, remains. The bill is for what exists. A local audit
+        // directory is a root too, skipped unless local roots are asked for
+        // like every other. The server refuses to start on the two backends
+        // it does not implement (`logger.rs`): nothing is written under them.
+        if let Some(audit) = config.security.as_ref().map(|security| &security.audit) {
+            let storage = match &audit.storage_backend {
+                crate::security::AuditStorageBackend::File { directory } => Some(directory.clone()),
                 crate::security::AuditStorageBackend::S3 { bucket, .. } => {
-                    roots.push(StorageRoot::new(
-                        "security.audit.storage_backend",
-                        format!("s3://{bucket}/audit"),
-                        BaseRole::Other,
-                    ));
+                    Some(format!("s3://{bucket}/audit"))
                 }
-                _ => {}
+                crate::security::AuditStorageBackend::Database { .. }
+                | crate::security::AuditStorageBackend::Combined { .. } => None,
+            };
+            if let Some(url) = storage {
+                roots.push(StorageRoot::new(
+                    "security.audit.storage_backend",
+                    url,
+                    BaseRole::AuditLog,
+                ));
             }
         }
 
         Self { roots }
-    }
-
-    /// Every directory that two of these roots name under different roles.
-    /// A configuration error: the engine cannot read such a directory under
-    /// one role.
-    pub fn conflicts(&self) -> Vec<RoleConflict> {
-        conflicts_in(Directory::index(self.roots.iter()))
     }
 }
 
@@ -662,8 +710,9 @@ impl StorageRoots {
 struct Directory {
     container: String,
     key_prefix: String,
-    /// The URL of the first entry that names the directory, to open it by.
-    url: String,
+    /// The URLs of the entries that name the directory, each once, in the
+    /// order they were configured: a store is opened by the first that opens.
+    urls: Vec<String>,
     sources: Vec<String>,
     roles: Vec<ListingRootRole>,
 }
@@ -684,10 +733,21 @@ impl Directory {
                 .or_insert_with(|| Self {
                     container: base.container.clone(),
                     key_prefix: base.key_prefix.clone(),
-                    url: root.url.trim().to_string(),
+                    urls: Vec::new(),
                     sources: Vec::new(),
                     roles: Vec::new(),
                 });
+            let trimmed = root.url.trim();
+            let url = if root.kind == RootKind::LocalPath {
+                Url::from_file_path(trimmed)
+                    .map(|parsed| parsed.to_string())
+                    .unwrap_or_else(|()| trimmed.to_string())
+            } else {
+                trimmed.to_string()
+            };
+            if !directory.urls.contains(&url) {
+                directory.urls.push(url);
+            }
             directory.sources.push(root.source.clone());
             let role = ListingRootRole::from(root.role);
             if !directory.roles.contains(&role) {
@@ -699,19 +759,6 @@ impl Directory {
         }
         directories
     }
-}
-
-fn conflicts_in(directories: BTreeMap<(String, String), Directory>) -> Vec<RoleConflict> {
-    directories
-        .into_values()
-        .filter(|directory| directory.roles.len() > 1)
-        .map(|directory| RoleConflict {
-            container: directory.container,
-            key_prefix: directory.key_prefix,
-            roles: directory.roles,
-            sources: directory.sources,
-        })
-        .collect()
 }
 
 // ─── Listing ───────────────────────────────────────────────────────────────
@@ -847,12 +894,33 @@ impl ObjectStoreLister {
     /// Open a store for every directory these roots name. Never fails: a
     /// store that cannot be opened is kept as its error.
     pub fn open(roots: &StorageRoots) -> Self {
+        Self::open_with(roots, |url| {
+            ProximaObjectStore::from_url(url)
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// [`Self::open`] with the store's opener given: a directory is opened by
+    /// the first of its URLs that opens. Several configuration entries can
+    /// name one directory, and the server does not open every spelling of it
+    /// (`store_for_url` reads its `adls://` and `gcs://` aliases with a
+    /// case-sensitive prefix while the engine folds the scheme), so the first
+    /// entry's spelling may be one the store refuses.
+    fn open_with(
+        roots: &StorageRoots,
+        open: impl Fn(&str) -> Result<Arc<ProximaObjectStore>, String>,
+    ) -> Self {
         let stores = Directory::index(roots.roots.iter())
             .into_values()
             .map(|directory| {
-                let opened = ProximaObjectStore::from_url(&directory.url)
-                    .map(Arc::new)
-                    .map_err(|error| error.to_string());
+                let mut opened = Err("the directory names no URL".to_string());
+                for url in &directory.urls {
+                    opened = open(url);
+                    if opened.is_ok() {
+                        break;
+                    }
+                }
                 ((directory.container, directory.key_prefix), opened)
             })
             .collect();
@@ -935,8 +1003,10 @@ impl Line {
 
 impl std::ops::AddAssign for Line {
     fn add_assign(&mut self, other: Self) {
-        self.objects += other.objects;
-        self.bytes += other.bytes;
+        // Saturating: a total is summed over every object of every root, and
+        // a wrapped byte count would be a bill of the wrong size, not an error.
+        self.objects = self.objects.saturating_add(other.objects);
+        self.bytes = self.bytes.saturating_add(other.bytes);
     }
 }
 
@@ -1161,17 +1231,6 @@ pub enum Blocker {
         /// What the read reported.
         error: String,
     },
-    /// Two configured roles name one directory.
-    ConflictingRoles {
-        /// The directory's container.
-        container: String,
-        /// The directory's prefix.
-        key_prefix: String,
-        /// The roles, sorted.
-        roles: Vec<ListingRootRole>,
-        /// The configuration entries that name the directory.
-        sources: Vec<String>,
-    },
     /// The catalog records a collection at a location that no root listed in
     /// this scan covers. The scan did not list it, so its bytes are in no
     /// total.
@@ -1183,10 +1242,11 @@ pub enum Blocker {
     },
     /// No root was listed, so the scan vouches for nothing.
     NothingListed,
-    /// A root the scan was asked for and cannot list: a bare local path or a
-    /// `file://` URL with an authority, when `file://` roots are included, or
-    /// a value of any other kind its own reader refused, whatever the
-    /// options. Its bytes would be in no total of a billable scan.
+    /// A root the scan was asked for and cannot list: a local path relative
+    /// to the working directory or a `file://` URL the server's storage would
+    /// not agree on, when local roots are included, or a value of any other
+    /// kind no object store opens, whatever the options. Its bytes would be
+    /// in no total of a billable scan.
     UnlistableRoot {
         /// Where the value came from.
         source: String,
@@ -1209,10 +1269,13 @@ pub enum Blocker {
 pub struct UncoveredLocation {
     /// The location as the row records it.
     pub location: String,
-    /// The bucket or container, as the listing names it.
-    pub container: String,
-    /// The prefix inside it.
-    pub key_prefix: String,
+    /// The bucket or container, as the listing names it. `None` when the
+    /// location names no directory a listing can address: a path relative to
+    /// the working directory.
+    pub container: Option<String>,
+    /// The prefix inside the container, empty for the container root. `None`
+    /// with `container`.
+    pub key_prefix: Option<String>,
     /// The ids of the collections recorded there, each once.
     pub collections: Vec<String>,
 }
@@ -1286,10 +1349,11 @@ pub enum SkipReason {
     /// A `file://` root: the operator's disk, not object storage. Listed
     /// only when [`ScanOptions::include_file_roots`] is set.
     FileRoot,
-    /// A local path with no `scheme://`. There is no store to list.
+    /// A local path with no `scheme://`. Listed only when local roots are asked
+    /// for, and only when it is absolute ([`ScanOptions::include_file_roots`]).
     LocalPath,
-    /// A URL that names no directory a listing can address, or one the
-    /// root's own reader refused (`SkippedRoot::detail`).
+    /// A URL that names no directory a listing can address, or one no object
+    /// store opens (`SkippedRoot::detail`).
     NotALocation,
 }
 
@@ -1311,9 +1375,9 @@ pub struct SkippedRoot {
 /// What a scan was asked to list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanOptions {
-    /// List `file://` roots too. Off: the bill is for object storage, and a
-    /// local directory is the operator's disk. Tests and local-disk
-    /// deployments turn it on.
+    /// List local roots too: `file://` URLs and absolute local paths. Off: the
+    /// bill is for object storage, and a local directory is the operator's
+    /// disk. Tests and local-disk deployments turn it on.
     pub include_file_roots: bool,
     /// The most listing requests the scan makes for one directory before it
     /// fails that root. `None` is [`DEFAULT_MAX_PAGES_PER_DIRECTORY`]. A lister
@@ -1447,18 +1511,22 @@ impl Totals {
     }
 }
 
-/// The object-store locations the catalog records for collections that no
-/// directory the scan lists covers, by location, each with the collections
-/// recorded there.
+/// The locations the catalog records for collections that no directory the
+/// scan lists covers, by location, each with the collections recorded there.
 ///
 /// A location is covered when some listed directory is the whole of its
 /// container or a prefix of it at a segment boundary: then every key under
 /// the location was listed. A location the rows cannot vouch for (the read
-/// failed) is not looked for: the failed read is its own blocker. A location
-/// that is not on an object store is not looked for either: the scan does not
-/// bill a local disk — unless the caller asked for `file://` roots
-/// (`file_roots_included`), when a `file://` location is looked for like any
-/// other, for it is totalled like any other.
+/// failed) is not looked for: the failed read is its own blocker.
+///
+/// On an object store, a location is always looked for. On a local disk it is
+/// looked for only when the caller asked for local roots
+/// (`file_roots_included`), for then its bytes are totalled like any other:
+/// a local location no listing can address — a path relative to the working
+/// directory, a `file://` URL the server's storage would not agree on — is
+/// reported like one no listed directory covers, with no directory to its
+/// name. Without the opt-in nothing on a local disk is totalled, and nothing
+/// on one is looked for.
 fn uncovered_locations(
     catalog: &CatalogInput<'_>,
     directories: &BTreeMap<(String, String), Directory>,
@@ -1472,17 +1540,35 @@ fn uncovered_locations(
         let Some(assignment) = &row.storage_assignment else {
             continue;
         };
+        if assignment.base_location.trim().is_empty() {
+            continue;
+        }
         let recorded = StorageRoot::new(
             "collection row",
             &assignment.base_location,
             BaseRole::CollectionStore,
         );
-        if recorded.kind != RootKind::ObjectStore
-            && !(file_roots_included && recorded.kind == RootKind::File)
-        {
+        let local = recorded.kind == RootKind::File
+            || recorded.kind == RootKind::LocalPath
+            || Url::parse(assignment.base_location.trim())
+                .is_ok_and(|parsed| parsed.scheme() == "file");
+        if local && !file_roots_included {
             continue;
         }
         let Some(base) = &recorded.base else {
+            // A location no listing can address.
+            let location = recorded.url.trim().to_string();
+            let entry = uncovered
+                .entry(location.clone())
+                .or_insert_with(|| UncoveredLocation {
+                    location,
+                    container: None,
+                    key_prefix: None,
+                    collections: Vec::new(),
+                });
+            if !row.id.is_empty() && !entry.collections.contains(&row.id) {
+                entry.collections.push(row.id.clone());
+            }
             continue;
         };
         let covered = directories.keys().any(|(container, prefix)| {
@@ -1499,8 +1585,8 @@ fn uncovered_locations(
             .entry(location.clone())
             .or_insert_with(|| UncoveredLocation {
                 location,
-                container: base.container.clone(),
-                key_prefix: base.key_prefix.clone(),
+                container: Some(base.container.clone()),
+                key_prefix: Some(base.key_prefix.clone()),
                 collections: Vec::new(),
             });
         if !row.id.is_empty() && !entry.collections.contains(&row.id) {
@@ -1513,7 +1599,8 @@ fn uncovered_locations(
 /// List one directory to its last page, totalling every object it returns.
 ///
 /// No more than `max_pages` listing requests are made for the directory: a
-/// lister whose continuations never end fails it at that limit.
+/// lister whose continuations never end fails it at that limit. The counters
+/// saturate: a total is never a wrapped number.
 async fn list_directory(
     lister: &dyn Lister,
     directory: &Directory,
@@ -1533,7 +1620,7 @@ async fn list_directory(
             });
         }
         // A request that fails was still made.
-        report.requests += 1;
+        report.requests = report.requests.saturating_add(1);
         let page = match &continuation {
             None => {
                 lister
@@ -1547,8 +1634,8 @@ async fn list_directory(
             }
         };
         for object in &page.objects {
-            report.objects += 1;
-            report.bytes += object.bytes;
+            report.objects = report.objects.saturating_add(1);
+            report.bytes = report.bytes.saturating_add(object.bytes);
             totals.add(&directory.container, object, view);
         }
         match page.next {
@@ -1608,7 +1695,14 @@ pub async fn scan(
     for root in &roots.roots {
         let reason = match root.kind {
             RootKind::ObjectStore => None,
-            RootKind::File if options.include_file_roots => None,
+            // A local path is a directory the scan can list only when it is
+            // absolute (`StorageRoot::base`); a relative one is skipped, and
+            // says so below.
+            RootKind::File | RootKind::LocalPath
+                if options.include_file_roots && root.base.is_some() =>
+            {
+                None
+            }
             RootKind::File => Some(SkipReason::FileRoot),
             RootKind::LocalPath => Some(SkipReason::LocalPath),
             RootKind::NotALocation => Some(SkipReason::NotALocation),
@@ -1637,6 +1731,9 @@ pub async fn scan(
     }
 
     // The view is built from every configured base, as the engine requires.
+    // A directory several entries name under different roles is listed once
+    // and read under every role: the engine answers one way per key, or
+    // `ConflictingBaseRoles`, which is an unresolved key and a blocker.
     let bases: Vec<ConfiguredBase> = roots
         .roots
         .iter()
@@ -1646,14 +1743,6 @@ pub async fn scan(
 
     let mut totals = Totals::default();
     let directories = Directory::index(listed);
-    for conflict in conflicts_in(directories.clone()) {
-        result.blockers.push(Blocker::ConflictingRoles {
-            container: conflict.container,
-            key_prefix: conflict.key_prefix,
-            roles: conflict.roles,
-            sources: conflict.sources,
-        });
-    }
     let uncovered = uncovered_locations(&catalog, &directories, options.include_file_roots);
     for ((container, key_prefix), directory) in directories {
         let mut report = ScannedRoot {
@@ -1681,7 +1770,7 @@ pub async fn scan(
         {
             report.state = RootState::Failed { error };
         }
-        result.requests += report.requests;
+        result.requests = result.requests.saturating_add(report.requests);
         result.roots.push(report);
     }
 
@@ -2924,74 +3013,23 @@ mod tests {
         );
     }
 
-    /// Two roles on one directory are reported, and block billing; the
-    /// directory is still listed once.
+    /// A `file://` root is skipped by default and scanned when asked. A
+    /// local path with no scheme is too, when it is absolute: the server names
+    /// its write buffer by one under an absolute data directory. A relative
+    /// local path is never listed: the scan cannot say which directory it
+    /// names, and asked for, it keeps the scan from being billable.
     ///
-    /// Fails without the report at `assert_eq!(roots.conflicts(), …)` and at
-    /// the blocker; without the single listing at
-    /// `assert_eq!(scan.requests, 1)`.
-    #[tokio::test]
-    async fn two_roles_on_one_directory_are_reported() {
-        let bases = roots(vec![
-            root("store", "s3://b/d1", BaseRole::CollectionStore),
-            root("metadata", "s3://b/d1", BaseRole::Other),
-            root("metadata too", "s3://b/d1/", BaseRole::Other),
-        ]);
-        assert_eq!(
-            bases.conflicts(),
-            vec![RoleConflict {
-                container: BUCKET.to_string(),
-                key_prefix: "d1".to_string(),
-                roles: vec![ListingRootRole::CollectionStore, ListingRootRole::Other],
-                sources: vec![
-                    "store".to_string(),
-                    "metadata".to_string(),
-                    "metadata too".to_string()
-                ],
-            }]
-        );
-        let mut lister = MemoryLister::new();
-        lister.put("d1/data/acme/t/x.pax", 10);
-        let scan = scan(
-            &bases,
-            &lister,
-            succeeded(&[]),
-            tick_clock(),
-            ScanOptions::default(),
-        )
-        .await;
-        assert!(!scan.billable);
-        assert!(scan.blockers.contains(&Blocker::ConflictingRoles {
-            container: BUCKET.to_string(),
-            key_prefix: "d1".to_string(),
-            roles: vec![ListingRootRole::CollectionStore, ListingRootRole::Other],
-            sources: vec![
-                "store".to_string(),
-                "metadata".to_string(),
-                "metadata too".to_string()
-            ],
-        }));
-        assert_eq!(scan.requests, 1, "one directory, one listing");
-        assert_eq!(scan.roots.len(), 1);
-        assert_eq!(scan.roots[0].sources.len(), 3);
-        assert_eq!(
-            scan.roots[0].roles,
-            vec![ListingRootRole::CollectionStore, ListingRootRole::Other]
-        );
-        assert_eq!(lister.calls(), 1);
-    }
-
-    /// A `file://` root is skipped by default and scanned when asked.
-    ///
-    /// Fails without the default skip at `assert_eq!(scan.requests, 0)` and
-    /// the skipped list; without the opt-in at
-    /// `assert_eq!(scan.tenants["acme"], …)`; without the empty-scan
-    /// blocker at `assert_eq!(scan.blockers, vec![Blocker::NothingListed])`.
+    /// Fails without the default skip at `assert_eq!(skipped.requests, 0)` and
+    /// the skipped list; without the opt-in at `assert_eq!(included.requests, 2)`
+    /// and `assert_eq!(included.tenants["acme"], …)`; without the empty-scan
+    /// blocker at `assert_eq!(skipped.blockers, vec![Blocker::NothingListed])`;
+    /// with the absolute path refused at `assert!(included.blockers.is_empty(), …)`.
     #[tokio::test]
     async fn a_file_root_is_skipped_by_default_and_scanned_when_asked() {
         let bases = roots(vec![
             root("store", "file:///srv/pdb/d1", BaseRole::CollectionStore),
             root("buffer", "/srv/pdb/write_buffer", BaseRole::Other),
+            root("scratch", "./scratch", BaseRole::Other),
         ]);
         let mut lister = MemoryLister::new();
         lister.objects.insert(
@@ -3012,26 +3050,20 @@ mod tests {
         .await;
         assert_eq!(skipped.requests, 0);
         assert!(skipped.roots.is_empty());
+        let mut skipped_sources: Vec<(&str, SkipReason)> = skipped
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.source.as_str(), skipped.reason))
+            .collect();
+        skipped_sources.sort_by_key(|(source, _)| *source);
         assert_eq!(
-            skipped.skipped,
+            skipped_sources,
             vec![
-                SkippedRoot {
-                    source: "store".to_string(),
-                    url: "file:///srv/pdb/d1".to_string(),
-                    role: ListingRootRole::CollectionStore,
-                    reason: SkipReason::FileRoot,
-                    detail: None,
-                },
-                SkippedRoot {
-                    source: "buffer".to_string(),
-                    url: "/srv/pdb/write_buffer".to_string(),
-                    role: ListingRootRole::Other,
-                    reason: SkipReason::LocalPath,
-                    detail: None,
-                },
+                ("buffer", SkipReason::LocalPath),
+                ("scratch", SkipReason::LocalPath),
+                ("store", SkipReason::FileRoot),
             ]
         );
-        assert!(!skipped.billable);
         assert_eq!(skipped.blockers, vec![Blocker::NothingListed]);
 
         let included = scan(
@@ -3045,21 +3077,39 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(included.roots.len(), 1);
-        assert_eq!(included.skipped.len(), 1, "a local path is never listed");
+        let mut directories = scan_directories(&included);
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                (
+                    "file://".to_string(),
+                    "srv/pdb/d1".to_string(),
+                    vec!["store".to_string()]
+                ),
+                (
+                    "file://".to_string(),
+                    "srv/pdb/write_buffer".to_string(),
+                    vec!["buffer".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(included.skipped.len(), 1, "a relative path is never listed");
+        assert_eq!(included.skipped[0].source, "scratch");
         assert_eq!(included.skipped[0].reason, SkipReason::LocalPath);
         // …and, asked for, it keeps the scan from being billable.
         assert_eq!(
             included.blockers,
             vec![Blocker::UnlistableRoot {
-                source: "buffer".to_string(),
-                url: "/srv/pdb/write_buffer".to_string(),
-                reason: "a bare local path: the scan lists a local root only as a `file:///` URL"
+                source: "scratch".to_string(),
+                url: "./scratch".to_string(),
+                reason: "a path relative to the working directory: the scan cannot say which \
+                         directory it names"
                     .to_string(),
             }]
         );
         assert!(!included.billable);
-        // The `file://` root itself is scanned, as asked.
+        // The other two local roots are scanned, as asked.
         assert_eq!(
             included.tenants["acme"],
             Line {
@@ -3067,7 +3117,26 @@ mod tests {
                 bytes: 12
             }
         );
-        assert_eq!(included.requests, 1);
+        assert_eq!(included.requests, 2);
+
+        // Without the relative one, the scan is billable.
+        let bases = roots(vec![
+            root("store", "file:///srv/pdb/d1", BaseRole::CollectionStore),
+            root("buffer", "/srv/pdb/write_buffer", BaseRole::Other),
+        ]);
+        let billable = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(billable.blockers.is_empty(), "{:?}", billable.blockers);
+        assert!(billable.billable);
     }
 
     /// The request count equals the number of listing requests the lister
@@ -3219,6 +3288,21 @@ mod tests {
     /// What `from_config` names: (source, url, role).
     type Named = (String, String, BaseRole);
 
+    /// What a scan listed: each directory's container, prefix and the
+    /// configuration entries that name it.
+    fn scan_directories(scan: &StorageScanResult) -> Vec<(String, String, Vec<String>)> {
+        scan.roots
+            .iter()
+            .map(|root| {
+                (
+                    root.container.clone(),
+                    root.key_prefix.clone(),
+                    root.sources.clone(),
+                )
+            })
+            .collect()
+    }
+
     fn named_roots(roots: &StorageRoots) -> Vec<Named> {
         roots
             .roots
@@ -3230,7 +3314,7 @@ mod tests {
     /// `from_config` names every root the TD names, each with the engine's
     /// role for it.
     ///
-    /// Fails without a root or a role at `assert_eq!(named(&roots), …)`.
+    /// Fails without a root or a role at `assert_eq!(named_roots(&roots), …)`.
     #[test]
     fn from_config_names_every_root_with_its_role() {
         let config = full_config();
@@ -3325,7 +3409,6 @@ mod tests {
             "{:?}",
             roots.roots
         );
-        assert!(roots.conflicts().is_empty());
         assert_eq!(
             roots
                 .roots
@@ -3356,7 +3439,7 @@ mod tests {
     /// would not read is not named.
     ///
     /// Fails without the precedence at the env-over-TOML rows of
-    /// `assert_eq!(named(&roots), …)`; without a default at the derived rows
+    /// `assert_eq!(urls(…), …)`; without a default at the derived rows
     /// (`derived: …`, `default: …`); without the control log's condition at
     /// `assert!(…any(|root| root.url == "s3://b/control-env"))` and its
     /// negative in the second half.
@@ -3458,7 +3541,6 @@ mod tests {
         local.storage.wal_config.durability_mode = Some(WalDurabilityMode::LocalVolume);
         let no_wal_env = env_table(&[]);
         let roots = StorageRoots::from_config(&local, &no_wal_env);
-        assert_eq!(roots.conflicts(), Vec::new());
         let wal_sources: Vec<&str> = roots
             .roots
             .iter()
@@ -3696,7 +3778,136 @@ mod tests {
                 key_prefix: "srv".to_string()
             })
         );
+        // An absolute local path (no `file://` scheme, as `write_buffer_directory`
+        // is configured) opens and lists through the production lister too.
+        let bare_bases = roots(vec![root(
+            "buffer",
+            &store_dir.display().to_string(),
+            BaseRole::Other,
+        )]);
+        let bare_lister = ObjectStoreLister::open(&bare_bases);
+        let bare_scan = super::scan(
+            &bare_bases,
+            &bare_lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(bare_scan.billable, "{:?}", bare_scan.blockers);
+        assert_eq!(
+            bare_scan.total,
+            Line {
+                objects: 3,
+                bytes: 15 + lock_bytes
+            }
+        );
         drop(lock);
+    }
+
+    /// The production lister opens a directory by the first of its URLs that
+    /// opens. Several configuration entries can name one directory, and the
+    /// server does not open every spelling of it: `store_for_url` reads its
+    /// `adls://` and `gcs://` aliases with a case-sensitive prefix, so the
+    /// uppercase alias is one the object-store crate refuses, while the
+    /// engine folds the scheme and merges it with the lowercase one. Opened
+    /// by the first entry's spelling alone, such a directory failed.
+    ///
+    /// Fails without the retry at `assert_eq!(scan.roots[0].state, RootState::Listed)`
+    /// and at `assert_eq!(scan.total, …)`: the root failed with the first
+    /// spelling's error.
+    #[tokio::test]
+    async fn the_lister_opens_a_directory_by_whichever_of_its_spellings_opens() {
+        // The premise: the crate refuses the uppercase alias outright.
+        for refused in ["ADLS://ops/d", "GCS://b/d"] {
+            assert!(
+                object_store::ObjectStoreScheme::parse(&Url::parse(refused).expect("a URL"))
+                    .is_err(),
+                "{refused}"
+            );
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_path = tmp.path().canonicalize().expect("a canonical tempdir");
+        let store_dir = root_path.join("d1");
+        std::fs::create_dir_all(&store_dir).expect("mkdir");
+        std::fs::write(store_dir.join("a.bin"), [0u8; 10]).expect("write");
+        // The same directory, spelled with its scheme in upper case (which
+        // the engine folds) and as the server writes it. The opener below
+        // refuses the first, as the server's own refuses `ADLS://`.
+        let first = format!("FILE://{}", store_dir.display());
+        let second = format!("file://{}", store_dir.display());
+        let bases = roots(vec![
+            root("oddly spelled", &first, BaseRole::Other),
+            root("plainly", &second, BaseRole::Other),
+        ]);
+        assert_eq!(
+            bases.roots[0]
+                .base
+                .as_ref()
+                .map(|base| base.container.clone()),
+            bases.roots[1]
+                .base
+                .as_ref()
+                .map(|base| base.container.clone())
+        );
+        let lister = ObjectStoreLister::open_with(&bases, |url| {
+            if url == first {
+                Err("object-store url: a spelling the server does not open".to_string())
+            } else {
+                ProximaObjectStore::from_url(url)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let opened = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(opened.roots.len(), 1, "{:?}", opened.roots);
+        assert_eq!(opened.roots[0].state, RootState::Listed);
+        assert_eq!(opened.requests, 1);
+        assert_eq!(
+            opened.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+        assert!(opened.blockers.is_empty(), "{:?}", opened.blockers);
+
+        // No spelling of it opens: the directory fails, with the last error.
+        let lister =
+            ObjectStoreLister::open_with(&bases, |url| Err(format!("nothing opens {url}")));
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            scan.roots[0].state,
+            RootState::Failed {
+                error: ListError::Store {
+                    message: format!("nothing opens {second}")
+                }
+            }
+        );
+        assert!(matches!(scan.blockers[..], [Blocker::RootFailed { .. }]));
     }
 
     /// The result is plain data.
@@ -3755,8 +3966,8 @@ mod tests {
     /// Fails without the report at
     /// `assert_eq!(scan.uncovered_locations, …)`; without the blocker at
     /// `assert!(scan.blockers.contains(…))` and `assert!(!scan.billable)`;
-    /// without the coverage test at `assert!(!scan.billable)` for the rows
-    /// under configured roots, which must leave the scan billable.
+    /// without the coverage test at `assert!(covered_scan.uncovered_locations.is_empty())`
+    /// for the rows under configured roots, which must leave the scan billable.
     #[tokio::test]
     async fn a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan() {
         let bases = roots(vec![
@@ -3818,14 +4029,14 @@ mod tests {
             vec![
                 UncoveredLocation {
                     location: "s3://b/d1x/coll".to_string(),
-                    container: "s3://b".to_string(),
-                    key_prefix: "d1x/coll".to_string(),
+                    container: Some("s3://b".to_string()),
+                    key_prefix: Some("d1x/coll".to_string()),
                     collections: vec!["92".to_string(), "93".to_string()],
                 },
                 UncoveredLocation {
                     location: "s3://tenant-bucket/globex/coll".to_string(),
-                    container: "s3://tenant-bucket".to_string(),
-                    key_prefix: "globex/coll".to_string(),
+                    container: Some("s3://tenant-bucket".to_string()),
+                    key_prefix: Some("globex/coll".to_string()),
                     collections: vec!["91".to_string()],
                 },
             ]
@@ -4057,20 +4268,20 @@ mod tests {
             vec![
                 UncoveredLocation {
                     location: "s3://b".to_string(),
-                    container: "s3://b".to_string(),
-                    key_prefix: String::new(),
+                    container: Some("s3://b".to_string()),
+                    key_prefix: Some(String::new()),
                     collections: Vec::new(),
                 },
                 UncoveredLocation {
                     location: "s3://b/p".to_string(),
-                    container: "s3://b".to_string(),
-                    key_prefix: "p".to_string(),
+                    container: Some("s3://b".to_string()),
+                    key_prefix: Some("p".to_string()),
                     collections: vec!["76".to_string()],
                 },
                 UncoveredLocation {
                     location: "s3://b/p/qx".to_string(),
-                    container: "s3://b".to_string(),
-                    key_prefix: "p/qx".to_string(),
+                    container: Some("s3://b".to_string()),
+                    key_prefix: Some("p/qx".to_string()),
                     collections: vec!["78".to_string()],
                 },
             ]
@@ -4078,24 +4289,27 @@ mod tests {
         assert!(!scan.billable);
     }
 
-    /// One bucket under two spellings is one directory tree. A bucket's
-    /// virtual-hosted `https` spelling (`https://b.s3.us-west-2.amazonaws.com`)
-    /// opens the bucket that `s3://b` opens, with the same keys, and the
+    /// One bucket under two spellings is one directory. A bucket's
+    /// virtual-hosted `https` spelling (`https://b.s3.us-west-2.amazonaws.com/spill`)
+    /// opens the bucket that `s3://b/spill` opens, with the same keys, and the
     /// engine reads the `https` URL as that bucket. Taken for a container of
     /// its own, it was listed beside the first, every object under it came
     /// back twice under two container names, and the scan totalled each twice
     /// with nothing to stop the bill.
     ///
-    /// Fails without that reading at `assert_eq!(scan.roots.len(), 3)` and at
-    /// `assert_eq!(scan.total, …)`: four objects and 310 bytes for three and
+    /// Fails without that reading at `assert_eq!(directories, ...)`: four
+    /// directories, the spill root under a container of its own; at
+    /// `assert_eq!(scan.requests, 3)`: four listings; and at
+    /// `assert_eq!(scan.total, ...)`: four objects and 310 bytes for three and
     /// 210.
     #[tokio::test]
     async fn a_bucket_under_two_spellings_is_listed_once() {
         let bases = roots(vec![
             root("metadata", "s3://b", BaseRole::Other),
             root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("spill", "s3://b/spill", BaseRole::RelationalSpill),
             root(
-                "spill",
+                "spill, by its https spelling",
                 "https://b.s3.us-west-2.amazonaws.com/spill",
                 BaseRole::RelationalSpill,
             ),
@@ -4104,8 +4318,8 @@ mod tests {
         lister.put("collections/77/seg.pax", 10);
         lister.put("data/acme/t/x.pax", 100);
         lister.put("spill/acme/c/spill-1.parquet", 100);
-        // What the `https` spelling's store lists, were the scan to take it
-        // for a container of its own: the spill object, again.
+        // What a store for the `https` spelling holds, were the scan to take
+        // it for a container of its own: the spill object, again.
         lister.objects.insert(
             (
                 "https://b.s3.us-west-2.amazonaws.com".to_string(),
@@ -4129,22 +4343,35 @@ mod tests {
         )
         .await;
         assert!(scan.billable, "{:?}", scan.blockers);
-        let mut directories: Vec<(String, String)> = scan
-            .roots
-            .iter()
-            .map(|root| (root.container.clone(), root.key_prefix.clone()))
-            .collect();
+        let mut directories = scan_directories(&scan);
         directories.sort();
         assert_eq!(
             directories,
             vec![
-                ("s3://b".to_string(), String::new()),
-                ("s3://b".to_string(), "collections".to_string()),
-                ("s3://b".to_string(), "spill".to_string()),
+                (
+                    "s3://b".to_string(),
+                    String::new(),
+                    vec!["metadata".to_string()]
+                ),
+                (
+                    "s3://b".to_string(),
+                    "collections".to_string(),
+                    vec!["store".to_string()]
+                ),
+                (
+                    "s3://b".to_string(),
+                    "spill".to_string(),
+                    vec![
+                        "spill".to_string(),
+                        "spill, by its https spelling".to_string()
+                    ]
+                ),
             ]
         );
+        assert_eq!(scan.requests, 3, "three directories, three listings");
         // The bucket root lists everything; the two roots inside it list
-        // their objects again, and those are the repeats.
+        // their one object again, and those are the repeats.
+        assert_eq!(scan.roots.iter().map(|root| root.objects).sum::<u64>(), 5);
         assert_eq!(
             scan.total,
             Line {
@@ -4169,25 +4396,110 @@ mod tests {
         assert_eq!(scan.operator.line, Line::default());
     }
 
-    /// A `file` URL with an authority is relative to the working directory
-    /// (`file://./metadata`, the configuration's built-in default) or a share
-    /// on another machine (`file://server/share`). The object-store crate
-    /// opens neither, so the scan refuses the root and says why, instead of
-    /// failing it at the listing. One written with a single slash
-    /// (`file:/srv/x`) is a `file://` root like `file:///srv/x`, and so is
-    /// `file://localhost/x`: to a URL parser that is this machine's `/x`.
+    /// A `file` URL is refused when the server's storage would not agree on
+    /// the directory it names, and the scan says why instead of failing the
+    /// root at the listing. One with an authority is a path relative to the
+    /// working directory (`file://./metadata`, the configuration's built-in
+    /// default) or a share on another machine (`file://server/share`): the
+    /// object-store crate opens neither. One written with a single slash
+    /// (`file:/srv/x`) or with `localhost` (`file://localhost/x`) the server's
+    /// two storage stacks read differently: `/srv/x` and `/x` to the
+    /// object-store crate, a path relative to the working directory to the
+    /// filesystem factory. A listing cannot say which directory it names.
+    /// Written with three slashes, the same directories are listed.
     ///
-    /// Fails without the refusal at `assert_eq!(scan.skipped.len(), 2)` and
-    /// its detail, without the blocker for a refused, asked-for root at
-    /// `assert_eq!(refusals.len(), 2)`, and without the single-slash reading
-    /// at `assert_eq!(directories, …)`.
+    /// Fails without the refusals at `assert_eq!(scan.skipped.len(), 4)` and
+    /// at their details, without the blocker for a refused, asked-for root at
+    /// `assert_eq!(refusals.len(), 4)`, and without the three-slash reading at
+    /// `assert_eq!(directories, ...)`.
     #[tokio::test]
-    async fn a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root() {
+    async fn a_file_url_the_server_would_not_agree_on_is_refused() {
         let bases = roots(vec![
             root("metadata", "file://./metadata", BaseRole::Other),
             root("server", "file://server/share/x", BaseRole::Other),
             root("one-slash", "file:/srv/x", BaseRole::Other),
             root("localhost", "file://localhost/x", BaseRole::Other),
+        ]);
+        let scan = scan(
+            &bases,
+            &MemoryLister::new(),
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(scan.skipped.len(), 4, "{:?}", scan.skipped);
+        assert!(scan.roots.is_empty(), "{:?}", scan.roots);
+        let mut sources: Vec<&str> = scan
+            .skipped
+            .iter()
+            .map(|skipped| skipped.source.as_str())
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(
+            sources,
+            vec!["localhost", "metadata", "one-slash", "server"]
+        );
+        for skipped in &scan.skipped {
+            assert_eq!(skipped.reason, SkipReason::NotALocation);
+            assert!(skipped.detail.is_some(), "{skipped:?}");
+        }
+        let detail = |source: &str| {
+            scan.skipped
+                .iter()
+                .find(|skipped| skipped.source == source)
+                .unwrap_or_else(|| panic!("{:?}", scan.skipped))
+                .detail
+                .clone()
+                .unwrap_or_default()
+        };
+        for source in ["metadata", "server"] {
+            assert!(
+                detail(source).contains("file URL with an authority"),
+                "{source}: {}",
+                detail(source)
+            );
+        }
+        // The two readings the other two refusals rest on.
+        assert_eq!(
+            FilesystemFactory::resolve_path("file://localhost/srv/x").expect("a path"),
+            "localhost/srv/x"
+        );
+        assert_eq!(
+            FilesystemFactory::resolve_path("file:/srv/x").expect("a path"),
+            "file:/srv/x"
+        );
+        for url in ["file://localhost/srv/x", "file:/srv/x"] {
+            let (scheme, path) =
+                object_store::ObjectStoreScheme::parse(&Url::parse(url).expect("a URL"))
+                    .expect("a local store");
+            assert_eq!(scheme, object_store::ObjectStoreScheme::Local);
+            assert_eq!(path.as_ref(), "srv/x", "{url}");
+        }
+        for source in ["one-slash", "localhost"] {
+            assert!(
+                detail(source).contains("two storage stacks"),
+                "{source}: {}",
+                detail(source)
+            );
+        }
+        // The four were asked for, with local roots included: the scan cannot
+        // list them, and is not billable.
+        let refusals: Vec<&Blocker> = scan
+            .blockers
+            .iter()
+            .filter(|blocker| matches!(blocker, Blocker::UnlistableRoot { .. }))
+            .collect();
+        assert_eq!(refusals.len(), 4, "{:?}", scan.blockers);
+        assert!(!scan.billable);
+
+        // Written with three slashes, the same directories are listed.
+        let bases = roots(vec![
+            root("three-slashes", "file:///srv/x", BaseRole::Other),
+            root("localhost, three slashes", "file:///x", BaseRole::Other),
         ]);
         let mut lister = MemoryLister::new();
         lister.objects.insert(
@@ -4198,7 +4510,7 @@ mod tests {
             ("file://".to_string(), "x/data/acme/t/x.pax".to_string()),
             7,
         );
-        let scan = scan(
+        let second_scan = super::scan(
             &bases,
             &lister,
             succeeded(&[]),
@@ -4209,19 +4521,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(scan.skipped.len(), 2, "{:?}", scan.skipped);
-        let sources: Vec<&str> = scan
-            .skipped
-            .iter()
-            .map(|skipped| skipped.source.as_str())
-            .collect();
-        assert_eq!(sources, vec!["metadata", "server"]);
-        for skipped in &scan.skipped {
-            assert_eq!(skipped.reason, SkipReason::NotALocation);
-            let detail = skipped.detail.as_deref().unwrap_or_default();
-            assert!(detail.contains("file URL with an authority"), "{detail}");
-        }
-        let mut directories: Vec<(String, Vec<String>)> = scan
+        let mut directories: Vec<(String, Vec<String>)> = second_scan
             .roots
             .iter()
             .map(|root| (root.key_prefix.clone(), root.sources.clone()))
@@ -4230,31 +4530,31 @@ mod tests {
         assert_eq!(
             directories,
             vec![
-                ("srv/x".to_string(), vec!["one-slash".to_string()]),
-                ("x".to_string(), vec!["localhost".to_string()]),
+                ("srv/x".to_string(), vec!["three-slashes".to_string()]),
+                (
+                    "x".to_string(),
+                    vec!["localhost, three slashes".to_string()]
+                ),
             ]
         );
-        assert!(scan.roots.iter().all(|root| root.container == "file://"));
+        assert!(
+            second_scan
+                .roots
+                .iter()
+                .all(|root| root.container == "file://")
+        );
         assert_eq!(
-            scan.total,
+            second_scan.total,
             Line {
                 objects: 2,
                 bytes: 12
             }
         );
-        // The two refused roots were asked for, with `file://` roots
-        // included: the scan cannot list them, and is not billable.
-        let refusals: Vec<&Blocker> = scan
-            .blockers
-            .iter()
-            .filter(|blocker| matches!(blocker, Blocker::UnlistableRoot { .. }))
-            .collect();
-        assert_eq!(refusals.len(), 2, "{:?}", scan.blockers);
         assert!(
-            refusals.iter().all(|blocker| matches!(blocker,
-                Blocker::UnlistableRoot { source, .. } if source == "metadata" || source == "server"))
+            second_scan.blockers.is_empty(),
+            "{:?}",
+            second_scan.blockers
         );
-        assert!(!scan.billable);
     }
 
     /// With `file://` roots included, a collection the catalog records at a
@@ -4310,8 +4610,8 @@ mod tests {
             included.uncovered_locations,
             vec![UncoveredLocation {
                 location: "file:///srv/elsewhere/77".to_string(),
-                container: "file://".to_string(),
-                key_prefix: "srv/elsewhere/77".to_string(),
+                container: Some("file://".to_string()),
+                key_prefix: Some("srv/elsewhere/77".to_string()),
                 collections: vec!["77".to_string()],
             }]
         );
@@ -4374,9 +4674,9 @@ mod tests {
                 Blocker::UnlistableRoot {
                     source: "buffer".to_string(),
                     url: "./data/write_buffer".to_string(),
-                    reason:
-                        "a bare local path: the scan lists a local root only as a `file:///` URL"
-                            .to_string(),
+                    reason: "a path relative to the working directory: the scan cannot say \
+                             which directory it names"
+                        .to_string(),
                 },
             ]
         );
@@ -4409,7 +4709,7 @@ mod tests {
     /// A value of an object-store root that its own reader refuses blocks the
     /// scan whatever the options: the spill resolver refuses a bucket root.
     ///
-    /// Fails without the blocker at `assert!(blocker.is_some())`.
+    /// Fails without the blocker at `let Some(Blocker::UnlistableRoot { .. }) = blocker else { panic!(…) }`.
     #[tokio::test]
     async fn a_refused_object_store_value_blocks_the_scan_whatever_the_options() {
         let config = full_config();
@@ -4445,13 +4745,646 @@ mod tests {
         }
     }
 
-    /// The audit log's storage is a root when it is an object store: the
-    /// server writes one object per event under it. A local audit directory
-    /// is not billed storage, and with audit logging off nothing is written.
+    /// Two spellings of one bucket that differ only in the case of the scheme
+    /// are one bucket: the server opens `S3://b` as `s3://b`. The engine kept
+    /// the case, so the two were two directories and an object under both was
+    /// totalled twice.
     ///
-    /// Fails without the root at `assert_eq!(audit(&roots), Some(("s3://ops-logs/audit".to_string(), "s3://ops-logs".to_string(), "audit".to_string())))`.
+    /// Fails without the folding at `assert_eq!(scan.total, …)`: a store asked
+    /// for `S3://b` as well lists the object it holds there, and the scan
+    /// totalled two for one.
+    #[tokio::test]
+    async fn a_bucket_spelled_in_another_case_is_one_bucket() {
+        let bases = roots(vec![
+            root("metadata", "S3://b", BaseRole::Other),
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.put("collections/77/seg.pax", 10);
+        // What a store asked for the bucket as `S3://b` holds: the same object.
+        lister.objects.insert(
+            ("S3://b".to_string(), "collections/77/seg.pax".to_string()),
+            10,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        let mut directories: Vec<(String, String)> = scan
+            .roots
+            .iter()
+            .map(|root| (root.container.clone(), root.key_prefix.clone()))
+            .collect();
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                ("s3://b".to_string(), String::new()),
+                ("s3://b".to_string(), "collections".to_string()),
+            ]
+        );
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+        assert_eq!(
+            scan.duplicates,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+        assert!(scan.billable, "{:?}", scan.blockers);
+    }
+
+    /// Two Cloudflare R2 accounts with one bucket name are two buckets: the
+    /// object-store crate opens an R2 URL against the account's endpoint. The
+    /// engine named both `s3://prod`, the two roots were one directory, and
+    /// the second account's objects were in no total while the scan stayed
+    /// billable.
+    ///
+    /// Fails without the account in the container's name at
+    /// `assert_eq!(directories, …)` (one directory) and at
+    /// `assert_eq!(scan.total, …)`: no object.
+    #[tokio::test]
+    async fn two_accounts_with_one_bucket_name_are_listed_both() {
+        let bases = roots(vec![
+            root(
+                "one",
+                "https://acct1.r2.cloudflarestorage.com/prod/collections",
+                BaseRole::CollectionStore,
+            ),
+            root(
+                "two",
+                "https://acct2.r2.cloudflarestorage.com/prod/collections",
+                BaseRole::CollectionStore,
+            ),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            (
+                "s3://prod@acct1.r2.cloudflarestorage.com".to_string(),
+                "collections/77/seg.pax".to_string(),
+            ),
+            10,
+        );
+        lister.objects.insert(
+            (
+                "s3://prod@acct2.r2.cloudflarestorage.com".to_string(),
+                "collections/78/seg.pax".to_string(),
+            ),
+            20,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        let mut directories: Vec<(String, String)> = scan
+            .roots
+            .iter()
+            .map(|root| (root.container.clone(), root.key_prefix.clone()))
+            .collect();
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                (
+                    "s3://prod@acct1.r2.cloudflarestorage.com".to_string(),
+                    "collections".to_string()
+                ),
+                (
+                    "s3://prod@acct2.r2.cloudflarestorage.com".to_string(),
+                    "collections".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 2,
+                bytes: 30
+            }
+        );
+        assert_eq!(scan.duplicates, Line::default());
+    }
+
+    /// A bucket spelled bare beside a spelling that carries its endpoint may
+    /// be that one bucket: a bare `s3://` URL takes its endpoint from the
+    /// server's environment. The scan cannot tell, so the listing of the bare
+    /// spelling is unresolved and the scan is not billable.
+    ///
+    /// Fails without the rule at `assert_eq!(scan.blockers, …)`: the two were
+    /// one directory, and had they been one bucket every object under both
+    /// would have been totalled twice.
+    #[tokio::test]
+    async fn a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous() {
+        let bases = roots(vec![
+            root("bare", "s3://prod/collections", BaseRole::CollectionStore),
+            root(
+                "r2",
+                "https://acct.r2.cloudflarestorage.com/prod/collections",
+                BaseRole::CollectionStore,
+            ),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            (
+                "s3://prod".to_string(),
+                "collections/77/seg.pax".to_string(),
+            ),
+            10,
+        );
+        lister.objects.insert(
+            (
+                "s3://prod@acct.r2.cloudflarestorage.com".to_string(),
+                "collections/77/seg.pax".to_string(),
+            ),
+            10,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            scan.blockers,
+            vec![Blocker::UnresolvedKey {
+                reason: UnresolvedCode::AmbiguousContainer,
+                objects: 1,
+                bytes: 10,
+            }]
+        );
+        assert!(!scan.billable);
+    }
+
+    /// A Microsoft Fabric container spelled by the Data Lake host and by the
+    /// Blob host is one container. The engine kept the host in the `abfss`
+    /// spelling's account and not in the `https` spelling's, so the two were
+    /// two directories.
+    ///
+    /// Fails without the Fabric hosts at `assert_eq!(scan.roots.len(), 1)`
+    /// and at `assert_eq!(scan.roots[0].sources, …)`.
+    #[tokio::test]
+    async fn a_fabric_container_under_its_two_spellings_is_listed_once() {
+        let bases = roots(vec![
+            root(
+                "store",
+                "abfss://c@a.dfs.fabric.microsoft.com/d1",
+                BaseRole::CollectionStore,
+            ),
+            root(
+                "store, by its https spelling",
+                "https://a.blob.fabric.microsoft.com/c/d1",
+                BaseRole::CollectionStore,
+            ),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            ("az://c@a".to_string(), "d1/data/acme/t/x.pax".to_string()),
+            10,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        assert_eq!(scan.roots.len(), 1, "{:?}", scan.roots);
+        assert_eq!(scan.roots[0].container, "az://c@a");
+        assert_eq!(
+            scan.roots[0].sources,
+            vec![
+                "store".to_string(),
+                "store, by its https spelling".to_string()
+            ]
+        );
+        assert_eq!(scan.requests, 1);
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+    }
+
+    /// A root spelled with a query string, a fragment, a user or a port is the
+    /// root without them: the object-store crate reads none of those. Each was
+    /// kept in the key or the container, so the dressed spelling was another
+    /// directory.
+    ///
+    /// Fails without that reading at `assert_eq!(scan.roots.len(), 1)` and at
+    /// `assert_eq!(scan.requests, 1)`.
+    #[tokio::test]
+    async fn a_root_dressed_with_a_query_a_fragment_a_user_or_a_port_is_the_root() {
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root(
+                "query",
+                "s3://b/collections?foo=bar",
+                BaseRole::CollectionStore,
+            ),
+            root(
+                "fragment",
+                "s3://b/collections#x",
+                BaseRole::CollectionStore,
+            ),
+            root("user", "s3://user@b/collections", BaseRole::CollectionStore),
+            root("port", "s3://b:443/collections", BaseRole::CollectionStore),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.put("collections/77/seg.pax", 10);
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        assert_eq!(scan.roots.len(), 1, "{:?}", scan.roots);
+        assert_eq!(
+            scan.roots[0].sources,
+            vec![
+                "store".to_string(),
+                "query".to_string(),
+                "fragment".to_string(),
+                "user".to_string(),
+                "port".to_string()
+            ]
+        );
+        assert_eq!(scan.requests, 1);
+        assert_eq!(scan.total.objects, 1);
+        assert_eq!(scan.duplicates, Line::default());
+    }
+
+    /// Two buckets that differ only in the case of their names are two
+    /// buckets: S3-compatible stores keep the case, and the server passes the
+    /// name as written. The engine folded the bucket with the scheme, so the
+    /// two were one directory and the first bucket's objects were in no total.
+    ///
+    /// Fails with the bucket folded at `assert_eq!(scan.roots.len(), 2)` and
+    /// at `assert_eq!(scan.total, …)`: one object.
+    #[tokio::test]
+    async fn two_buckets_that_differ_only_in_case_are_listed_both() {
+        let bases = roots(vec![
+            root("one", "s3://Bucket/d", BaseRole::CollectionStore),
+            root("two", "s3://bucket/d", BaseRole::CollectionStore),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            ("s3://Bucket".to_string(), "d/data/acme/t/x.pax".to_string()),
+            5,
+        );
+        lister.objects.insert(
+            ("s3://bucket".to_string(), "d/data/acme/t/x.pax".to_string()),
+            7,
+        );
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        let mut containers: Vec<&str> = scan
+            .roots
+            .iter()
+            .map(|root| root.container.as_str())
+            .collect();
+        containers.sort_unstable();
+        assert_eq!(containers, vec!["s3://Bucket", "s3://bucket"]);
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 2,
+                bytes: 12
+            }
+        );
+        assert_eq!(
+            scan.tenants.get("acme"),
+            Some(&Line {
+                objects: 2,
+                bytes: 12
+            })
+        );
+    }
+
+    /// A value the object-store crate's builders refuse is refused by the
+    /// scan, whatever the options: no store opens it, so nothing can be listed
+    /// under it. Each was a root of its own, listed as empty.
+    ///
+    /// Fails without the refusal at `assert_eq!(refusals.len(), 2)` for each
+    /// options.
+    #[tokio::test]
+    async fn a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options() {
+        let mut config = full_config();
+        config.storage.storage_locations[0] = loc("https://s3.amazonaws.com/b/collections");
+        config.storage.metadata_url = "https://account.blob.core.windows.net".to_string();
+        let roots = StorageRoots::from_config(&config, &|_| None);
+        let lister = MemoryLister::new();
+        for options in [
+            ScanOptions::default(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        ] {
+            let scan = scan(&roots, &lister, succeeded(&[]), tick_clock(), options).await;
+            let mut refusals: Vec<(&str, &str)> = scan
+                .skipped
+                .iter()
+                .filter(|skipped| skipped.detail.is_some())
+                .map(|skipped| (skipped.source.as_str(), skipped.url.as_str()))
+                .collect();
+            refusals.sort_unstable();
+            assert_eq!(
+                refusals,
+                vec![
+                    (
+                        "storage.metadata_url",
+                        "https://account.blob.core.windows.net"
+                    ),
+                    (
+                        "storage.storage_locations[0].url",
+                        "https://s3.amazonaws.com/b/collections"
+                    ),
+                ]
+            );
+            for skipped in scan
+                .skipped
+                .iter()
+                .filter(|skipped| skipped.detail.is_some())
+            {
+                let Blocker::UnlistableRoot {
+                    source: refused_by,
+                    reason,
+                    ..
+                } = scan
+                    .blockers
+                    .iter()
+                    .find(|blocker| matches!(blocker, Blocker::UnlistableRoot { source, .. } if *source == skipped.source))
+                    .unwrap_or_else(|| panic!("{:?}", scan.blockers))
+                else {
+                    panic!("{:?}", scan.blockers);
+                };
+                assert_eq!(refused_by, &skipped.source);
+                assert!(!reason.is_empty());
+            }
+            assert!(!scan.billable);
+        }
+    }
+
+    /// With local roots included, a collection the catalog records at a
+    /// location no listing can address is reported like one at a location no
+    /// listed directory covers: its bytes are in no total, and nothing would
+    /// say so. A path relative to the working directory (`/srv/other/77` is
+    /// not; `file://./other/78` is) — both spellings the collection create
+    /// accepts. Without the opt-in a local disk is not billed, and the
+    /// location is not looked for.
+    ///
+    /// Fails without the rule at `assert_eq!(reported, …)`: nothing was
+    /// reported, and the scan was billable with both collections' bytes
+    /// absent.
+    #[tokio::test]
+    async fn a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included()
+     {
+        let bases = roots(vec![root(
+            "store",
+            "file:///srv/pdb/d1",
+            BaseRole::CollectionStore,
+        )]);
+        let lister = MemoryLister::new();
+        let rows = vec![
+            row("77", "orders", Some("acme"), "/srv/other/77", None),
+            row("78", "brought", Some("globex"), "file://./other/78", None),
+        ];
+        let excluded = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(
+            excluded.uncovered_locations.is_empty(),
+            "{:?}",
+            excluded.uncovered_locations
+        );
+
+        let included = scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        let reported: Vec<(String, Vec<String>)> = included
+            .uncovered_locations
+            .iter()
+            .map(|location| (location.location.clone(), location.collections.clone()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                ("/srv/other/77".to_string(), vec!["77".to_string()]),
+                ("file://./other/78".to_string(), vec!["78".to_string()]),
+            ]
+        );
+        assert_eq!(included.blockers.len(), 2, "{:?}", included.blockers);
+        assert!(
+            included
+                .blockers
+                .iter()
+                .all(|blocker| matches!(blocker, Blocker::UncoveredLocation { .. }))
+        );
+        assert!(!included.billable);
+    }
+
+    /// A local path is listed when local roots are asked for, as the directory
+    /// it names — but only an absolute one. The server names its write buffer
+    /// by a bare path under an absolute data directory (`config_loader.rs`),
+    /// and the scan refused every bare path: with local roots included no
+    /// server started with an absolute `-d` could be billed. A relative path
+    /// still blocks: the scan cannot say which directory it names.
+    ///
+    /// Fails without the listing at `assert_eq!(directories, …)` and at
+    /// `assert!(included.blockers.is_empty(), …)`; fails with a relative path
+    /// listed at `assert_eq!(relative.blockers, …)`.
+    #[tokio::test]
+    async fn an_absolute_local_root_is_listed_when_local_roots_are_included() {
+        // What the server derives for the write buffer under an absolute
+        // data directory.
+        let buffer = crate::core::config_loader::ConfigLoader::resolve_path_under(
+            std::path::Path::new("/srv/pdb"),
+            "./data/write_buffer",
+        );
+        assert_eq!(buffer, "/srv/pdb/data/write_buffer");
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("buffer", &buffer, BaseRole::Other),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            (
+                "file://".to_string(),
+                "srv/pdb/data/write_buffer/wal/77/wal/0001.bcwal".to_string(),
+            ),
+            3,
+        );
+        let excluded = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(excluded.skipped.len(), 1, "{:?}", excluded.skipped);
+        assert_eq!(excluded.skipped[0].reason, SkipReason::LocalPath);
+        assert!(excluded.blockers.is_empty(), "{:?}", excluded.blockers);
+        assert!(excluded.billable);
+
+        let included = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(included.skipped.is_empty(), "{:?}", included.skipped);
+        let mut directories: Vec<(String, String, Vec<String>)> = scan_directories(&included);
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                (
+                    "file://".to_string(),
+                    "srv/pdb/data/write_buffer".to_string(),
+                    vec!["buffer".to_string()]
+                ),
+                (
+                    "s3://b".to_string(),
+                    "collections".to_string(),
+                    vec!["store".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(
+            included.total,
+            Line {
+                objects: 1,
+                bytes: 3
+            }
+        );
+        assert!(included.blockers.is_empty(), "{:?}", included.blockers);
+
+        // The built-in default of a server started without an absolute `-d`
+        // names no directory the scan can resolve.
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("buffer", "./data/write_buffer", BaseRole::Other),
+        ]);
+        let relative = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            relative.blockers,
+            vec![Blocker::UnlistableRoot {
+                source: "buffer".to_string(),
+                url: "./data/write_buffer".to_string(),
+                reason: "a path relative to the working directory: the scan cannot say which \
+                         directory it names"
+                    .to_string(),
+            }]
+        );
+    }
+
+    /// A `file` URL that names no directory never blocks, however it is
+    /// written: `file://`, `file:///` and `file:/` alike. `file:/` has the
+    /// scheme with one slash, which a split on `://` does not see: it was
+    /// taken for a bare local path, and blocked a scan that asked for local
+    /// roots.
+    ///
+    /// Fails without the reading at `assert_eq!(scan.skipped[0].reason, …)`
+    /// and at `assert!(scan.blockers.is_empty())`.
+    #[tokio::test]
+    async fn a_file_url_that_names_no_directory_never_blocks_however_it_is_written() {
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("one slash", "file:/", BaseRole::Other),
+        ]);
+        let lister = MemoryLister::new();
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(scan.skipped.len(), 1, "{:?}", scan.skipped);
+        assert_eq!(scan.skipped[0].source, "one slash");
+        assert_eq!(scan.skipped[0].reason, SkipReason::NotALocation);
+        assert!(scan.skipped[0].detail.is_none());
+        assert!(scan.blockers.is_empty(), "{:?}", scan.blockers);
+        assert!(scan.billable);
+    }
+
+    /// The audit log's storage is a root whenever one is configured, and its
+    /// objects are the server's own. The server writes one object per event
+    /// under it (`src/audit/storage.rs`, `ObjectStoreAuditStorage::object_url`),
+    /// and objects written while audit logging was on remain after it is
+    /// turned off: the bill is for what exists. A local audit directory is a
+    /// root too, skipped unless local roots are asked for, like every other.
+    ///
+    /// Fails without the root at `assert_eq!(audit(&roots), Some(…))` with
+    /// logging off and with security off; with the gate on audit logging at
+    /// the same two; without the local directory at
+    /// `assert_eq!(local.kind, RootKind::LocalPath)`.
     #[test]
-    fn the_audit_logs_storage_is_a_root_when_it_is_an_object_store() {
+    fn the_audit_logs_storage_is_a_root_whenever_one_is_configured() {
         use crate::security::AuditStorageBackend;
         type Named = (String, String, String);
         let audit = |roots: &StorageRoots| -> Option<Named> {
@@ -4470,22 +5403,54 @@ mod tests {
         };
         let no_env = |_: &str| None;
 
-        // No security configuration, a local directory, or audit logging off: no root.
+        // No security configuration: no root.
         let mut config = full_config();
         assert!(config.security.is_none());
         assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+
+        // A local directory: a root, skipped unless local roots are asked for.
         let mut security = crate::security::SecurityConfig::default();
         security.audit.storage_backend = AuditStorageBackend::File {
             directory: "/srv/pdb/audit".to_string(),
         };
         config.security = Some(security.clone());
-        assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+        let local = StorageRoots::from_config(&config, &no_env)
+            .roots
+            .into_iter()
+            .find(|root| root.source == "security.audit.storage_backend")
+            .expect("the local audit directory is a root");
+        assert_eq!(local.kind, RootKind::LocalPath);
+        assert_eq!(local.url, "/srv/pdb/audit");
+
+        // A bucket, with audit logging off.
         security.audit.enable_audit_logging = false;
+        security.audit.storage_backend = AuditStorageBackend::S3 {
+            bucket: "ops-logs".to_string(),
+            region: "us-east-1".to_string(),
+        };
         config.security = Some(security.clone());
-        assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+        assert_eq!(
+            audit(&StorageRoots::from_config(&config, &no_env)),
+            Some((
+                "s3://ops-logs/audit".to_string(),
+                "s3://ops-logs".to_string(),
+                "audit".to_string()
+            ))
+        );
+
+        // With security off altogether.
+        security.enabled = false;
+        config.security = Some(security.clone());
+        assert_eq!(
+            audit(&StorageRoots::from_config(&config, &no_env)),
+            Some((
+                "s3://ops-logs/audit".to_string(),
+                "s3://ops-logs".to_string(),
+                "audit".to_string()
+            ))
+        );
 
         // A directory on an object store, named with either spelling.
-        security.audit.enable_audit_logging = true;
         security.audit.storage_backend = AuditStorageBackend::File {
             directory: "adls://ops/audit".to_string(),
         };
@@ -4498,38 +5463,359 @@ mod tests {
                 "audit".to_string()
             ))
         );
+        security.audit.storage_backend = AuditStorageBackend::File {
+            directory: "https://ops.blob.core.windows.net/logs/audit".to_string(),
+        };
+        config.security = Some(security);
+        assert_eq!(
+            audit(&StorageRoots::from_config(&config, &no_env)),
+            Some((
+                "https://ops.blob.core.windows.net/logs/audit".to_string(),
+                "az://logs@ops".to_string(),
+                "audit".to_string()
+            ))
+        );
+    }
+
+    /// An audit object is the server's own, on the operator's audit line. The
+    /// root had the role of any other directory, and the engine, which knows
+    /// the event log's `auditlog/` keys and not the security audit's
+    /// `audit_{timestamp}_{id}.jsonl`, put it with what no tenant owns —
+    /// counted toward the operator-share alert.
+    ///
+    /// Fails without the role at
+    /// `assert_eq!(scan.operator.owned.get(&OperatorCode::AuditLog), Some(…))`.
+    #[tokio::test]
+    async fn an_audit_object_is_on_the_operators_audit_line() {
+        use crate::security::AuditStorageBackend;
+        let mut config = full_config();
+        let mut security = crate::security::SecurityConfig::default();
         security.audit.storage_backend = AuditStorageBackend::S3 {
             bucket: "ops-logs".to_string(),
             region: "us-east-1".to_string(),
         };
         config.security = Some(security);
-        let roots = StorageRoots::from_config(&config, &no_env);
-        assert_eq!(
-            audit(&roots),
-            Some((
-                "s3://ops-logs/audit".to_string(),
+        let roots = StorageRoots::from_config(&config, &|_| None);
+        let mut lister = MemoryLister::new();
+        // The key `ObjectStoreAuditStorage::object_url` writes.
+        lister.objects.insert(
+            (
                 "s3://ops-logs".to_string(),
-                "audit".to_string()
-            ))
+                "audit/audit_20261208_101500.123_7ce9f1a2.jsonl".to_string(),
+            ),
+            400,
         );
-        assert_eq!(roots.conflicts(), Vec::new());
+        let scan = scan(
+            &roots,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        assert_eq!(
+            scan.operator.owned.get(&OperatorCode::AuditLog),
+            Some(&Line {
+                objects: 1,
+                bytes: 400
+            })
+        );
+        assert!(
+            scan.operator.unattributed.is_empty(),
+            "{:?}",
+            scan.operator.unattributed
+        );
+        assert_eq!(scan.tenants, BTreeMap::new());
     }
 
-    /// Two spellings of one bucket that differ only in case are one bucket.
-    /// The server opens `S3://b` as `s3://b`; the engine kept the case, so the
-    /// two were two directories and an object under both was totalled twice.
+    /// An audit bucket that names no bucket is refused and blocks the scan:
+    /// the server cannot open `s3:///audit`, and nothing is written under it.
+    /// The engine read it as the container `s3://`.
     ///
-    /// Fails without the folding at `assert_eq!(scan.total, …)`: two objects
-    /// for one.
+    /// Fails without the refusal at `assert_eq!(scan.blockers.len(), 1)`.
     #[tokio::test]
-    async fn a_bucket_spelled_in_another_case_is_one_bucket() {
+    async fn an_audit_bucket_that_names_no_bucket_is_refused() {
+        use crate::security::AuditStorageBackend;
+        let mut config = full_config();
+        let mut security = crate::security::SecurityConfig::default();
+        security.audit.storage_backend = AuditStorageBackend::S3 {
+            bucket: String::new(),
+            region: "us-east-1".to_string(),
+        };
+        config.security = Some(security);
+        let roots = StorageRoots::from_config(&config, &|_| None);
+        let lister = MemoryLister::new();
+        let scan = scan(
+            &roots,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(scan.blockers.len(), 1, "{:?}", scan.blockers);
+        let Blocker::UnlistableRoot { source, url, .. } = &scan.blockers[0] else {
+            panic!("{:?}", scan.blockers);
+        };
+        assert_eq!(source, "security.audit.storage_backend");
+        assert_eq!(url, "s3:///audit");
+        assert!(!scan.billable);
+    }
+
+    /// The shipped presets put a collection's WAL and the global WAL manifest
+    /// in one directory: `storage_locations[0]` is the data directory, so the
+    /// manifest's base (`{first data directory}/wal`) is the WAL root
+    /// (`{data_dir}/wal`). Two entries, two roles, one directory. The scan
+    /// blocked on the roles alone, so no server on a preset could be billed
+    /// with local roots included. The engine reads a key under both roles and
+    /// answers one way: the directory is listed once and the scan is billable
+    /// for all three presets.
+    ///
+    /// Fails with the roles a blocker at `assert!(scan.billable, …)` for each
+    /// preset; fails without the two entries as one directory at
+    /// `assert_eq!(wal_directories.len(), 1)`.
+    // The configuration loader blocks in place on the runtime it runs on
+    // (`tokio::task::block_in_place`), which the current-thread runtime
+    // refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for preset in [
+            "config/production.toml",
+            "config/minimal.toml",
+            "config/simple-config.toml",
+        ] {
+            let config = if preset == "config/production.toml" {
+                // `config/production.toml`'s `[security.authentication]` lacks
+                // a legacy `sso` field on develop; load its real `[server]`
+                // and `[storage]` through `ConfigLoader` and attach its real
+                // `[security.audit]` storage backend.
+                let raw = std::fs::read_to_string(preset)
+                    .unwrap_or_else(|error| panic!("{preset}: {error}"));
+                let mut doc: toml::Value =
+                    toml::from_str(&raw).unwrap_or_else(|error| panic!("{preset}: {error}"));
+                let audit_backend: crate::security::AuditStorageBackend = doc
+                    .get("security")
+                    .and_then(|sec| sec.get("audit"))
+                    .and_then(|audit| audit.get("storage_backend"))
+                    .cloned()
+                    .expect("production.toml sets security.audit.storage_backend")
+                    .try_into()
+                    .expect("parse production.toml audit storage_backend");
+                if let Some(table) = doc.as_table_mut() {
+                    table.remove("security");
+                }
+                let copy = tmp.path().join("production.toml");
+                std::fs::write(&copy, toml::to_string(&doc).expect("serialize"))
+                    .expect("write temp preset");
+                let mut loaded = crate::core::config_loader::ConfigLoader::load_with_defaults(
+                    copy.to_string_lossy().as_ref(),
+                )
+                .unwrap_or_else(|error| panic!("{preset}: {error}"));
+                let mut sec = crate::security::SecurityConfig::default();
+                sec.audit.storage_backend = audit_backend;
+                loaded.security = Some(sec);
+                loaded
+            } else {
+                crate::core::config_loader::ConfigLoader::load_with_defaults(preset)
+                    .unwrap_or_else(|error| panic!("{preset}: {error}"))
+            };
+            let roots = StorageRoots::from_config(&config, &|_| None);
+            let data_dir = config.server.data_dir.display().to_string();
+            let wal_prefix = format!("{}/wal", data_dir.trim_start_matches('/'));
+            let mut lister = MemoryLister::new();
+            // What the WAL root holds: a collection's WAL, the global
+            // manifest's log and one of its segments.
+            lister.objects.insert(
+                (
+                    "file://".to_string(),
+                    format!("{wal_prefix}/77/wal/0001.bcwal"),
+                ),
+                3,
+            );
+            let wal_url = format!("file://{data_dir}/wal");
+            for url in [
+                global_manifest_log_url(&wal_url),
+                manifest_segment_url(&wal_url, 1, 999),
+            ] {
+                let key = url
+                    .strip_prefix(&format!("file://{data_dir}/wal/"))
+                    .unwrap_or_else(|| panic!("{preset}: {url}"));
+                assert!(!key.is_empty(), "{preset}: {url}");
+                lister
+                    .objects
+                    .insert(("file://".to_string(), format!("{wal_prefix}/{key}")), 2);
+            }
+            let rows = vec![row(
+                "77",
+                "orders",
+                Some("acme"),
+                &format!("file://{data_dir}"),
+                None,
+            )];
+            let scan = scan(
+                &roots,
+                &lister,
+                succeeded(&rows),
+                tick_clock(),
+                ScanOptions {
+                    include_file_roots: true,
+                    ..ScanOptions::default()
+                },
+            )
+            .await;
+            assert!(scan.billable, "{preset}: {:?}", scan.blockers);
+            let wal_directories: Vec<&ScannedRoot> = scan
+                .roots
+                .iter()
+                .filter(|root| root.key_prefix == wal_prefix && root.container == "file://")
+                .collect();
+            assert_eq!(wal_directories.len(), 1, "{preset}: {:?}", scan.roots);
+            assert_eq!(
+                wal_directories[0].roles,
+                vec![ListingRootRole::CollectionWal, ListingRootRole::Other],
+                "{preset}"
+            );
+            assert_eq!(wal_directories[0].objects, 3, "{preset}");
+            assert_eq!(
+                scan.tenants.get("acme"),
+                Some(&Line {
+                    objects: 1,
+                    bytes: 3
+                }),
+                "{preset}: the collection's WAL is its owner's"
+            );
+        }
+    }
+
+    /// Two roles on one directory are decided by the engine, key by key: a
+    /// key both roles read the same way is attributed, and one they read
+    /// differently is unresolved and blocks the scan. The directory is listed
+    /// once and reported under every entry that names it. The scan used to
+    /// block on the roles alone.
+    ///
+    /// Fails without the per-key decision at `assert!(result.billable, …)`;
+    /// fails without the engine's disagreement at
+    /// `assert_eq!(conflict.blockers, …)`.
+    #[tokio::test]
+    async fn two_roles_on_one_directory_are_decided_key_by_key() {
         let bases = roots(vec![
-            root("metadata", "S3://b", BaseRole::Other),
-            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root(
+                "collections",
+                "s3://b/collections",
+                BaseRole::CollectionStore,
+            ),
+            root("wal", "s3://b/wal", BaseRole::CollectionWal),
+            root("manifest", "s3://b/wal", BaseRole::Other),
+            root("manifest too", "s3://b/wal/", BaseRole::Other),
         ]);
         let mut lister = MemoryLister::new();
-        lister.put("collections/77/seg.pax", 10);
-        let scan = scan(
+        lister.put("wal/77/wal/0001.bcwal", 3);
+        let mut manifest_objects = 0;
+        for url in [
+            global_manifest_log_url("s3://b/wal"),
+            manifest_segment_url("s3://b/wal", 1, 999),
+        ] {
+            lister
+                .objects
+                .insert((BUCKET.to_string(), url["s3://b/".len()..].to_string()), 2);
+            manifest_objects += 1;
+        }
+        let rows = vec![row(
+            "77",
+            "orders",
+            Some("acme"),
+            "s3://b/collections",
+            None,
+        )];
+        let result = super::scan(
+            &bases,
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(result.billable, "{:?}", result.blockers);
+        assert_eq!(result.requests, 2, "two directories, two listings");
+        let wal_root = result
+            .roots
+            .iter()
+            .find(|root| root.key_prefix == "wal")
+            .expect("the wal directory");
+        assert_eq!(wal_root.requests, 1, "one directory, one listing");
+        assert_eq!(
+            wal_root.sources,
+            vec![
+                "wal".to_string(),
+                "manifest".to_string(),
+                "manifest too".to_string()
+            ]
+        );
+        assert_eq!(
+            wal_root.roles,
+            vec![ListingRootRole::CollectionWal, ListingRootRole::Other]
+        );
+        assert_eq!(lister.calls(), 2);
+        assert_eq!(
+            result.tenants.get("acme"),
+            Some(&Line {
+                objects: 1,
+                bytes: 3
+            })
+        );
+        assert_eq!(
+            result.operator.owned.get(&OperatorCode::GlobalManifest),
+            Some(&Line {
+                objects: manifest_objects,
+                bytes: 2 * manifest_objects
+            })
+        );
+
+        // A key the two roles read differently: a collection's WAL, at a
+        // directory that is also a collection store. The WAL root claims the
+        // collection by its id; the store finds the row's location elsewhere.
+        let conflict = super::scan(
+            &roots(vec![
+                root(
+                    "collections",
+                    "s3://b/collections",
+                    BaseRole::CollectionStore,
+                ),
+                root("wal", "s3://b/wal", BaseRole::CollectionWal),
+                root("store", "s3://b/wal", BaseRole::CollectionStore),
+            ]),
+            &lister,
+            succeeded(&rows),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            conflict.blockers,
+            vec![Blocker::UnresolvedKey {
+                reason: UnresolvedCode::ConflictingBaseRoles,
+                objects: 1,
+                bytes: 3
+            }]
+        );
+        assert!(!conflict.billable);
+    }
+
+    /// A byte total saturates. The sums are over every object of every root,
+    /// and a wrapped `u64` would be a bill of the wrong size with no error to
+    /// show for it.
+    ///
+    /// Fails without the saturating sums at `assert_eq!(scan.total, …)` and
+    /// at `assert_eq!(scan.roots[0], …)`: the additions overflow.
+    #[tokio::test]
+    async fn byte_totals_saturate_rather_than_wrap() {
+        let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
+        let mut lister = MemoryLister::new();
+        lister.put("d1/data/acme/t/a.pax", u64::MAX);
+        lister.put("d1/data/acme/t/b.pax", 10);
+        let scan = super::scan(
             &bases,
             &lister,
             succeeded(&[]),
@@ -4537,26 +5823,92 @@ mod tests {
             ScanOptions::default(),
         )
         .await;
-        assert!(
-            scan.roots.iter().all(|root| root.container == "s3://b"),
-            "{:?}",
-            scan.roots
-        );
-        assert_eq!(scan.roots.len(), 2, "{:?}", scan.roots);
+        assert!(scan.billable, "{:?}", scan.blockers);
         assert_eq!(
             scan.total,
             Line {
-                objects: 1,
-                bytes: 10
+                objects: 2,
+                bytes: u64::MAX
             }
         );
         assert_eq!(
-            scan.duplicates,
-            Line {
-                objects: 1,
-                bytes: 10
+            scan.tenants.get("acme"),
+            Some(&Line {
+                objects: 2,
+                bytes: u64::MAX
+            })
+        );
+        assert_eq!(
+            scan.roots[0],
+            ScannedRoot {
+                container: BUCKET.to_string(),
+                key_prefix: "d1".to_string(),
+                sources: vec!["store".to_string()],
+                roles: vec![ListingRootRole::CollectionStore],
+                requests: 1,
+                objects: 2,
+                bytes: u64::MAX,
+                state: RootState::Listed,
             }
         );
-        assert!(scan.billable, "{:?}", scan.blockers);
+    }
+
+    /// A collection the catalog records at a location no object store opens is
+    /// reported whatever the options, like one at a location no listed
+    /// directory covers: no store can hold its bytes, and a scan that stayed
+    /// billable would say a tenant with data has none.
+    ///
+    /// Fails without the rule at `assert_eq!(reported, …)` for both options.
+    #[tokio::test]
+    async fn a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options() {
+        let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
+        let lister = MemoryLister::new();
+        let rows = vec![row(
+            "77",
+            "orders",
+            Some("acme"),
+            "https://s3.amazonaws.com/tenant/coll",
+            None,
+        )];
+        for options in [
+            ScanOptions::default(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        ] {
+            let scan = super::scan(&bases, &lister, succeeded(&rows), tick_clock(), options).await;
+            let reported: Vec<(String, Option<String>, Option<String>, Vec<String>)> = scan
+                .uncovered_locations
+                .iter()
+                .map(|location| {
+                    (
+                        location.location.clone(),
+                        location.container.clone(),
+                        location.key_prefix.clone(),
+                        location.collections.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                reported,
+                vec![(
+                    "https://s3.amazonaws.com/tenant/coll".to_string(),
+                    None,
+                    None,
+                    vec!["77".to_string()]
+                )],
+                "{options:?}"
+            );
+            assert_eq!(
+                scan.blockers,
+                vec![Blocker::UncoveredLocation {
+                    location: "https://s3.amazonaws.com/tenant/coll".to_string(),
+                    collections: vec!["77".to_string()],
+                }],
+                "{options:?}"
+            );
+            assert!(!scan.billable);
+        }
     }
 }
