@@ -373,6 +373,21 @@ impl ObjectStoreAuditStorage {
     }
 }
 
+/// Inverse of the audit storage key layouts written by
+/// [`ObjectStoreAuditStorage`] (`audit_{timestamp}_{event_id}.jsonl`) and
+/// [`FileAuditStorage`] (`audit_log_{timestamp}.jsonl`), directly under the
+/// configured audit base.
+pub fn is_audit_storage_key(rel: &str) -> bool {
+    !rel.contains('/')
+        && rel
+            .strip_prefix("audit_")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .is_some_and(|body| {
+                body.split_once('_')
+                    .is_some_and(|(head, tail)| !head.is_empty() && !tail.is_empty())
+            })
+}
+
 #[async_trait]
 impl AuditStorage for ObjectStoreAuditStorage {
     async fn store_audit_event(&self, event: &AuditEvent) -> Result<()> {
