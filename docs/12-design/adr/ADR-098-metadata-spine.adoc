@@ -3,7 +3,7 @@
 = ADR-098: Metadata spine — catalog-rooted L0, LIST-validated L1 directory, declared durability mode, one planner
 :toc: left
 :toclevels: 2
-:last-updated: 2026-11-25
+:last-updated: 2026-12-08
 
 [cols="1,3"]
 |===

@@ -26,14 +26,15 @@ flowchart TD
 
   subgraph SPINE["ADR-098 Metadata Spine (S10 Catalog & Layer Contracts)"]
     L0["L0 Catalog: SystemCatalog Envelope + Per-Account Shards (TD-SPINE-1/2)"]
-    L1["L1 Directory: LIST-Validated PXCD Segment/Centroid Directory (TD-PAXMETA-1)"]
-    L2["L2 Interop: ADR-099 Unified Iceberg Projection + Manifest Pruning/GC (TD-SPINE-3/4, TD-ICEPROJ-1)"]
+    L1["L1 Inventory: LIST-Validated PXCD Segment Directory (TD-PAXMETA-1) | Iceberg Manifests"]
+    L2["L2 File Internals: PAX Footer/Index & Parquet Footer"]
   end
 
-  subgraph SUBSTRATE["ADR-094 / ADR-095 / ADR-097 S1-S3 Durable & Leaf Substrate"]
+  subgraph SUBSTRATE["ADR-094 / ADR-095 / ADR-097 / ADR-099 Durable & Leaf Substrate"]
     WAL["S1/S2 Authority: Canonical WAL (local_volume or object_store_serverless) + ProximaRecord / oid"]
-    HOT["Hot Serving Data: PAX/PXCD Vectors & Docs | Parquet Layer A Relational | ORION Graph CSR"]
-    COLD["Cold / Open Lakehouse: Iceberg v2/v3 Tables + Parquet Data Files (S4/S7)"]
+    HOT["Hot Serving Data: PAX/PXCD Vectors & Docs | Parquet Layer A Relational | ORION Graph Adjacency"]
+    PROJ["ADR-099 Export Seam (S4/S7): Unified Iceberg Projection + Manifest Pruning/GC (TD-SPINE-3/4, TD-ICEPROJ-1)"]
+    COLD["Cold / Open Lakehouse: Iceberg v2/v3 Tables + Parquet Data Files (Vectors + Graph CSR)"]
   end
 
   DIR --> EDGE
@@ -43,9 +44,11 @@ flowchart TD
   PLAN --> L2
   L0 --> WAL
   L1 --> HOT
-  L2 --> COLD
+  L2 --> HOT
+  L1 --> PROJ
   WAL --> HOT
-  HOT --> COLD
+  HOT --> PROJ
+  PROJ --> COLD
 ----
 
 == Canonical Architecture Path

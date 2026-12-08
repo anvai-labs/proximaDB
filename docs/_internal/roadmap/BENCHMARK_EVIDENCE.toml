@@ -1492,7 +1492,7 @@ asserted_in = [
 ]
 bench_source = "scripts/bench_e2e_ingest.sh"
 bench_command = "./scripts/bench_e2e_ingest.sh 10000"
-artifact = "bench_results/value_codec_20261108/summary_before.json"
+artifact = "docs/history/evidence/value_codec_20261108/summary_before.json"
 hardware = "Apple Silicon 10-core, 64GB RAM (aarch64-apple-darwin)"
 date = "2026-11-08"
 version = "develop (post Phase 1+2 merge)"
