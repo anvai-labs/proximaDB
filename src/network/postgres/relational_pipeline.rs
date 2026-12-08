@@ -4603,7 +4603,103 @@ mod order_tests {
             assert_ne!(order_of(&pair[0], &pair[1]), Ordering::Greater);
         }
     }
+
+    #[test]
+    fn order_matches_exact_golden_vectors() {
+        use ProximaValue as V;
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        let to_ord = |code: i8| match code {
+            -1 => Less,
+            0 => Equal,
+            1 => Greater,
+            other => panic!("unexpected golden ordering code {other}"),
+        };
+
+        for &(bits, exact, lower, upper) in super::order_golden::EXPANSIONS {
+            let f = f64::from_bits(bits);
+            assert_eq!(
+                order_of(&V::Float64(f), &V::Decimal(exact.into())),
+                Equal,
+                "float {f} ({bits:#018x}) must equal its exact expansion {exact}"
+            );
+            assert_eq!(
+                order_of(&V::Float64(f), &V::Decimal(lower.into())),
+                Greater,
+                "float {f} ({bits:#018x}) must be greater than lower bracket {lower}"
+            );
+            assert_eq!(
+                order_of(&V::Float64(f), &V::Decimal(upper.into())),
+                Less,
+                "float {f} ({bits:#018x}) must be less than upper bracket {upper}"
+            );
+        }
+
+        for &(i, bits, want) in super::order_golden::INT_VS_FLOAT {
+            let f = f64::from_bits(bits);
+            let expected = to_ord(want);
+            assert_eq!(
+                cmp_i128_f64(i, f),
+                expected,
+                "cmp_i128_f64({i}, {f} [{bits:#018x}])"
+            );
+            if let Ok(i64_v) = i64::try_from(i) {
+                assert_eq!(
+                    order_of(&V::Int64(i64_v), &V::Float64(f)),
+                    expected,
+                    "order_of(Int64({i64_v}), Float64({f}))"
+                );
+                assert_eq!(
+                    order_of(&V::Float64(f), &V::Int64(i64_v)),
+                    expected.reverse(),
+                    "order_of(Float64({f}), Int64({i64_v}))"
+                );
+            } else if let Ok(u64_v) = u64::try_from(i) {
+                assert_eq!(
+                    order_of(&V::UInt64(u64_v), &V::Float64(f)),
+                    expected,
+                    "order_of(UInt64({u64_v}), Float64({f}))"
+                );
+            }
+        }
+
+        for &(dec_str, i, want) in super::order_golden::DECIMAL_VS_INT {
+            let expected = to_ord(want);
+            let parsed = parse_decimal(dec_str)
+                .unwrap_or_else(|| panic!("golden decimal must parse: {dec_str}"));
+            assert_eq!(
+                cmp_decimal(&parsed, &decimal_from_i128(i)),
+                expected,
+                "cmp_decimal({dec_str}, {i})"
+            );
+            if let Ok(i64_v) = i64::try_from(i) {
+                assert_eq!(
+                    order_of(&V::Decimal(dec_str.into()), &V::Int64(i64_v)),
+                    expected,
+                    "order_of(Decimal({dec_str}), Int64({i64_v}))"
+                );
+            }
+        }
+
+        for &(a, b, want) in super::order_golden::DECIMAL_PAIRS {
+            let expected = to_ord(want);
+            assert_eq!(
+                order_of(&V::Decimal(a.into()), &V::Decimal(b.into())),
+                expected,
+                "order_of(Decimal({a}), Decimal({b}))"
+            );
+            assert_eq!(
+                order_of(&V::Decimal(b.into()), &V::Decimal(a.into())),
+                expected.reverse(),
+                "antisymmetry on ({b}, {a})"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "relational_pipeline_order_golden.rs"]
+mod order_golden;
 
 #[cfg(test)]
 mod route_explain_tests {
