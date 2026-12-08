@@ -8,7 +8,7 @@
 | Status | **Partial: S1 #1084, S2 #1087, S2b #1093, S3 #1133, S4 #1136, S4b #1138 and the per-engine `trace_compute` satellite (#1775) shipped; open: governance/tenant-root integration, retention/lifecycle, and the remaining gate evidence listed below.** Ingress remains best-effort observability, not billing/audit authority.
 | Priority | P2 — leverage multiplier for fleet observability + cost analytics. Not on any hot path; default-OFF.
 | Component | `crates/modalities/proximadb-observability-engine` (`io_trace.rs`, `trace_envelope.rs`); `src/observability/io_trace_sink.rs`, `io_trace_warehouse.rs`; `[observability.io_trace_sink]` config
-| Relates to | ADR-066 (§1/§6, D1 envelope), link:TD-TRACE-1-structured-route-and-decline-trace.adoc[TD-TRACE-1], link:TD-IOTRACE-4-persistent-l2-cache-counters-not-in-trace.adoc[TD-IOTRACE-4], link:TD-IOTRACE-2-per-tenant-get-metering.adoc[TD-IOTRACE-2], ADR-027
+| Relates to | ADR-066 (§1/§6, D1 envelope), link:TD-TRACE-1-structured-route-and-decline-trace.adoc[TD-TRACE-1], link:archive/TD-IOTRACE-4-persistent-l2-cache-counters-not-in-trace.adoc[TD-IOTRACE-4], link:archive/TD-IOTRACE-2-per-tenant-get-metering.adoc[TD-IOTRACE-2], ADR-027
 |===
 
 == History (shipped)

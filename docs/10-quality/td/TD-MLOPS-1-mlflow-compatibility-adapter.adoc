@@ -11,7 +11,7 @@
 | Severity | Medium — platform gap: the AI-native data platform cannot be driven by the ML tooling ecosystem (MLflow clients) without this adapter
 | Component | `src/network/rest/mlflow/` (new), `crates/control/proximadb-catalog` (registry lowering), RunStore port (new)
 | Design authority | `docs/12-design/XCATALOG_MLOPS_MODEL_REGISTRY_2026_08_12.adoc` ("one authority, several adapters")
-| Related | link:TD-MLOPS-2-traces-logged-models.adoc[TD-MLOPS-2], link:TD-MLOPS-3-mlflow-ui-vendoring.adoc[TD-MLOPS-3], link:TD-MLOPS-4-artifact-seam-pushdown-v2.adoc[TD-MLOPS-4] (the S3-backed artifact repository follow-up landed there, #1896), TD-SPECRAT-1 (spec program), ADR-053 (UnifiedQueryPort/connectivity core), mandate 18b (connectivity spine)
+| Related | link:TD-MLOPS-2-traces-logged-models.adoc[TD-MLOPS-2], link:archive/TD-MLOPS-3-mlflow-ui-vendoring.adoc[TD-MLOPS-3], link:archive/TD-MLOPS-4-artifact-seam-pushdown-v2.adoc[TD-MLOPS-4] (the S3-backed artifact repository follow-up landed there, #1896), TD-SPECRAT-1 (spec program), ADR-053 (UnifiedQueryPort/connectivity core), mandate 18b (connectivity spine)
 |===
 
 toc::[]

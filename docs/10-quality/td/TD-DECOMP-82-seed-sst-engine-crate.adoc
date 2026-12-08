@@ -12,7 +12,7 @@
 | Status | **Partial: `proximadb-sst-engine` seeded with error / row_filter / staged_write / deletion_vector_store / decompression_cache, plus write_strategy, cache-stats and proto-metadata-helper hoists (#1658); open: `multi_stage_filter.rs` and the later SST waves (segment_format, compaction, query engine).**
 | Severity | Low — behavior-neutral move behind existing ports
 | Component | `crates/storage/proximadb-sst-engine`; `proximadb-storage-common` (`write_strategy`, `proto_metadata_helper`); `proximadb-storage-ports` (`UsageStats`, `CacheStatsProvider`); root `src/storage/engines/sst/`
-| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:TD-DECOMP-1-segment-format-to-storage-common.adoc[TD-DECOMP-1] (overlap: `segment_format` write/search half); link:TD-DECOMP-79-extract-sst-format-types-io-layer.adoc[TD-DECOMP-79]; link:TD-DECOMP-81-extract-ops-compression-cluster.adoc[TD-DECOMP-81]
+| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:TD-DECOMP-1-segment-format-to-storage-common.adoc[TD-DECOMP-1] (overlap: `segment_format` write/search half); link:archive/TD-DECOMP-79-extract-sst-format-types-io-layer.adoc[TD-DECOMP-79]; link:TD-DECOMP-81-extract-ops-compression-cluster.adoc[TD-DECOMP-81]
 |===
 
 == History (shipped)

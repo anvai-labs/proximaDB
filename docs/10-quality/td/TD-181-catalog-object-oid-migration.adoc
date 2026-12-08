@@ -13,4 +13,4 @@
 
 == Scope
 
-The plan of record is link:../../12-design/CATALOG_OID_MIGRATION_2026_06_27.adoc[Catalog-Object OID Migration Plan]; status, phases and residuals live there. This entry anchors the TD number.
+The plan of record is link:../../history/planning/CATALOG_OID_MIGRATION_2026_06_27.adoc[Catalog-Object OID Migration Plan]; status, phases and residuals live there. This entry anchors the TD number.

@@ -8,7 +8,7 @@
 | Status | **Partial: both read-backs fixed and made hard-failing (2026-10-08, #1959); open: un-double the probe tests' `from_url` key, and audit other warn-only checks in the harness.**
 | Priority | **MEDIUM.** No wrong behaviour shipped, but the only check that distinguishes "the tier was applied" from "the header was swallowed" had reported nothing since it was written (#483).
 | Component | `scripts/run_cloud_emulator_tests.sh` (the read-back blocks), `crates/storage/proximadb-object-store/src/lib.rs` (the probe tests' `from_url` usage)
-| Relates to | link:TD-CI-6-minio-emulator-image-no-longer-anonymously-pullable.adoc[TD-CI-6] (the migration that surfaced it), TD-168 / TD-173 (the tier work it verifies), ADR-036 (access tier = the cost lever), mandate #1
+| Relates to | link:archive/TD-CI-6-minio-emulator-image-no-longer-anonymously-pullable.adoc[TD-CI-6] (the migration that surfaced it), TD-168 / TD-173 (the tier work it verifies), ADR-036 (access tier = the cost lever), mandate #1
 |===
 
 == History (shipped)

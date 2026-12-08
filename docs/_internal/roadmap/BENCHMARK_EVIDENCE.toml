@@ -35,7 +35,7 @@ claim = "On the DataFusion PAX lane (PaxSplitReader::load_ranged), index acquisi
 metric = "dependent index-acquisition round trips per cold read (range_gets cold vs warm)"
 status = "measured"
 asserted_in = [
-  "docs/10-quality/td/TD-USUB-8-catalog-resident-serving-metadata-collapses-cold-read-depth.adoc",
+  "docs/10-quality/td/archive/TD-USUB-8-catalog-resident-serving-metadata-collapses-cold-read-depth.adoc",
 ]
 bench_source = "src/datafusion/engine_adapters/pax_adapter.rs"
 bench_command = "cargo test -p proximadb --lib warm_read_skips_the_index_fetch -- --nocapture"
@@ -151,8 +151,8 @@ metric = "L0 segment count + recall@10 + cold c1/c8/c16 QPS + hot QPS + invarian
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-FLUSH-3-segment-size-emergent-from-backend-latency.adoc",
-  "docs/10-quality/td/TD-CACHE-4-warm-tier-caches-never-armed.adoc",
-  "docs/10-quality/td/TD-CACHE-2-evict-priority-enum-unwired.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-4-warm-tier-caches-never-armed.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-2-evict-priority-enum-unwired.adoc",
   "docs/10-quality/td/TD-COMPACT-1-slow-recluster-compaction.adoc",
 ]
 bench_source = "scripts/bench/sift_rest_warmtier_sweep.py"
@@ -171,7 +171,7 @@ status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-1-restart-cache-warming-cold-herd.adoc",
   "docs/10-quality/td/TD-CACHE-3-hot-tier-per-tenant-enforcement.adoc",
-  "docs/10-quality/td/TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc",
+  "docs/10-quality/td/archive/TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc",
 ]
 bench_source = "scripts/bench/restart_under_load_verify.py"
 bench_command = "python3 scripts/bench/restart_under_load_verify.py target/release/proximadb-server /tmp/restart-bed.toml /tmp/pdb-restart-bed 5678  # PROXIMADB_PAX_COALESCED_RABITQ=1 PROXIMADB_PAX_VECTOR_QUANT=rabitq set by harness"
@@ -201,13 +201,13 @@ claim = "TD-COMPACT-5 + TD-FLUSH-4 fixes, SIFT-1M REST e2e cold ladder (novel qu
 metric = "cold GETs/query + bytes/query + latency across training states; recall@10; probe telemetry"
 status = "measured"
 asserted_in = [
-  "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc",
   "docs/10-quality/td/TD-FLUSH-4-ingest-flush-triggers-dead-timer-only.adoc",
   "docs/10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc",
 ]
 bench_source = "scripts/bench/recall_adjudicate.py"
 bench_command = "flush_e2e_verify + trained_band probes (session scratchpad, promoted protocol in scripts/bench/recall_adjudicate.py); PROXIMADB_L0_COMPACTION_ENABLED=1 PROXIMADB_PAX_WRITE_A0_TRAIN=1 [PROXIMADB_PAX_READ_COARSE_PROBE=1]"
-artifact = "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc"
+artifact = "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc"
 hardware = "Local macOS arm64 (10-core Apple Silicon, 64GB), release build, serialized runs"
 date = "2026-07-25"
 version = "feat/flush-triggers -> develop (#1207)"
@@ -220,7 +220,7 @@ metric = "GETs/query + bytes/query + latency + recall@10 across nprobe; flip evi
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc",
-  "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc",
 ]
 bench_source = "scripts/bench/nprobe_sweep.py"
 bench_command = "python3 scripts/bench/nprobe_sweep.py <bin> <cfg> <bed> 5879 1 4,8,12,16,24,32,48  # PROXIMADB_PAX_WRITE_A0_TRAIN=1 PROXIMADB_L0_COMPACTION_ENABLED=1 set by harness"
@@ -255,7 +255,7 @@ asserted_in = [
 ]
 bench_source = "src/observability/io_trace_sink.rs"
 bench_command = "cargo nextest run --lib observer_closure_hot_path_is_bounded --run-ignored only --nocapture"
-artifact = "docs/12-design/runtime-evidence/IO_TRACE_SINK_HOT_PATH_P50_P95_2026_07_22.md"
+artifact = "docs/history/evidence/runtime-evidence/IO_TRACE_SINK_HOT_PATH_P50_P95_2026_07_22.md"
 hardware = "Local macOS arm64 (Apple Silicon), serialized run, no competing workload"
 date = "2026-07-22"
 version = "feat/adr066-hotpath-evidence off develop @ f5246f5d2"
@@ -461,7 +461,7 @@ metric = "recall_at_10_pct"
 status = "measured"
 asserted_in = [
     "docs/_internal/status/SIFT1M_VOE_COMPACTED_RECALL_PARETO_2026_07_15.adoc",
-    "docs/10-quality/td/TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc",
+    "docs/10-quality/td/archive/TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc",
     "docs/10-quality/td/TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc",
 ]
 bench_source = "tests/sift_pax_recall_ratchet_test.rs"
@@ -786,7 +786,7 @@ metric = "GETs/query + survivor hit% across a diverse (unique) query stream"
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-8-hot-tier-value-diverse-queries.adoc",
-  "docs/10-quality/td/TD-METRICS-3-duplicate-ivf-metric-registration-panic.adoc",
+  "docs/10-quality/td/archive/TD-METRICS-3-duplicate-ivf-metric-registration-panic.adoc",
 ]
 bench_source = "scripts/bench/diverse_query_bed.py"
 bench_command = "python3 scripts/bench/diverse_query_bed.py <bin> <cfg> <bed> 5879  # probe+train env set by harness"
@@ -802,11 +802,11 @@ metric = "pinned vs entitled bytes through churn; per-tenant hit/miss; p95 ratio
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-3-hot-tier-per-tenant-enforcement.adoc",
-  "docs/10-quality/td/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc",
 ]
 bench_source = "scripts/bench/two_tenant_bed.py"
 bench_command = "python3 scripts/bench/two_tenant_bed.py <bin --features azure> /tmp/tt-server.toml <bed> 5891  # azurite on 11000; env in harness"
-artifact = "docs/10-quality/td/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc"
+artifact = "docs/10-quality/td/archive/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc"
 hardware = "Local macOS arm64, Azurite 3.36 blob emulator on localhost:11000"
 date = "2026-07-26"
 version = "feat/tt-bed-evidence -> develop"
@@ -818,8 +818,8 @@ metric = "ingest throughput + recall@10 + compaction completions + L0 segment co
 status = "measured"
 asserted_in = [
   "docs/12-design/adr/ADR-076-async-compaction-admission-control.adoc",
-  "docs/10-quality/td/TD-COMPACT-6-async-compaction.adoc",
-  "docs/10-quality/td/TD-COMPACT-7-l0-admission-control-watermarks.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-6-async-compaction.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-7-l0-admission-control-watermarks.adoc",
 ]
 bench_source = "scripts/bench/async_compaction_1m_verify.py"
 bench_command = "python3 scripts/bench/async_compaction_1m_verify.py  # server on :5678, flush_interval=12s, PROXIMADB_L0_COMPACTION_ENABLED=1"
@@ -1290,7 +1290,7 @@ metric = "object-cold recall@100, GETs/query, bytes/query on file:// SIFT-1M wit
 status = "measured"
 asserted_in = [
   "docs/_internal/status/IOBUDGET2_CAMPAIGN_2026_09_03.adoc",
-  "docs/10-quality/td/TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc",
+  "docs/10-quality/td/archive/TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc",
 ]
 bench_source = "scripts/bench/sift1m_get_reduction.py"
 bench_command = "Two arms on one release-server binary (develop 3a3960aa6, sha256 87684c3777a0aedd...): a30 with --ivf-k 30 (old CLOUD-derived geometry) vs a122 with no override (destination-derived, LOCAL 1 MiB); --rows 1000000 --queries 100 --top-k 100 --explicit-flush-every-rows 250000 --settle-timeout-secs 3600 --post-write-max-gets 5000 --max-p50-ms 60000; file:// beds under ~/proximadb-bench-data/iobudget2/geom_<arm>/"
@@ -1492,7 +1492,7 @@ asserted_in = [
 ]
 bench_source = "scripts/bench_e2e_ingest.sh"
 bench_command = "./scripts/bench_e2e_ingest.sh 10000"
-artifact = "bench_results_20261108_085751/summary_before.json"
+artifact = "bench_results/value_codec_20261108/summary_before.json"
 hardware = "Apple Silicon 10-core, 64GB RAM (aarch64-apple-darwin)"
 date = "2026-11-08"
 version = "develop (post Phase 1+2 merge)"

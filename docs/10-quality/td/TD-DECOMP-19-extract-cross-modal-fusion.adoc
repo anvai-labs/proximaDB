@@ -8,7 +8,7 @@
 | Status | **Partial: the modern `cross_modal_fusion::Fuser` core (10 tests) moved to a new std-only horizontal crate (#1426); open: the deprecated `core/search/hybrid/fusion.rs` path (extract or delete) and the rest of `core/search/hybrid/`.**
 | Severity | Low — behavior-neutral re-export
 | Component | `crates/horizontal/proximadb-cross-modal-fusion`; root `src/core/search/`
-| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:TD-DECOMP-14-extract-core-resilience.adoc[TD-DECOMP-14] (overlap: named `search/hybrid` as a follow-up leaf); link:TD-DECOMP-20-extract-utility-scorer.adoc[TD-DECOMP-20]
+| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:archive/TD-DECOMP-14-extract-core-resilience.adoc[TD-DECOMP-14] (overlap: named `search/hybrid` as a follow-up leaf); link:archive/TD-DECOMP-20-extract-utility-scorer.adoc[TD-DECOMP-20]
 |===
 
 == History (shipped)
@@ -26,5 +26,5 @@ root shim.
 * The deprecated `hybrid/fusion.rs` (32 tests) remains a future extraction or a delete candidate once
   the migration to `cross_modal_fusion::Fuser` completes. (Verified 2026-10-15: still root-side, still
   `#[deprecated]`/`#[allow(deprecated)]`.)
-* From link:TD-DECOMP-14-extract-core-resilience.adoc[TD-DECOMP-14]'s follow-up list: `search/hybrid` (44 tests) — `src/core/search/hybrid/`
+* From link:archive/TD-DECOMP-14-extract-core-resilience.adoc[TD-DECOMP-14]'s follow-up list: `search/hybrid` (44 tests) — `src/core/search/hybrid/`
   (`builder`, `coordinator`, `fusion`, `reranker`) is still root-side.

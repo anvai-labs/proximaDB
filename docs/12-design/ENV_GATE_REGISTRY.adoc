@@ -1,10 +1,11 @@
 = ENV GATE REGISTRY — the authoritative catalog of `PROXIMADB_*` environment gates
 :status: Authoritative (CI-enforced by `scripts/check_env_gates.py`)
-:updated: 2026-08-19
+:updated: 2026-12-08
 
 == Why this exists
 
-221 unique `PROXIMADB_*` variables exist in the tree. Unregistered
+366 unique `PROXIMADB_*` tokens are registered in this catalog (341 live catalog rows, 16
+misregistered/dead prune-worklist rows, plus retired/pruned tokens). Unregistered
 proliferation is a cognitive-load tax and produces near-miss names — the
 canonical incident: `PROXIMADB_IVF2` (WRITE: train A0 at compaction) vs
 `PROXIMADB_IVF2_PROBE` (READ: use A0 at search), two default-OFF halves of
@@ -35,7 +36,7 @@ feature, flip-precondition documented) · *kill-switch* (default-ON, env is
 the emergency off) · *config-mirror* (env overrides a config field) ·
 *test-only* (never read in production paths).
 
-== Catalog (208 live gates)
+== Catalog (341 live gates)
 
 [cols="3,4,2,2,3", options="header"]
 |===
@@ -385,7 +386,7 @@ the emergency off) · *config-mirror* (env overrides a config field) ·
 | `PROXIMADB_BENCH_VECTOR_COUNT` | Override corpus size. The recall and GET-count benchmarks accept at least 100 vectors. The ignored all-engine test accepts at least 1,000. | 10,000 | eval; embedded vector benchmarks | crates/binding/proximadb-embedded/benches/bench_24_recall_at_k_engine.rs |
 |===
 
-== Misregistered / dead entries (26 — the TD-ENVGATE-1 S3 prune worklist)
+== Misregistered / dead entries (16 — the TD-ENVGATE-1 S3 prune worklist)
 
 Rows below have NO functional Rust env reader (compile-time consts,
 prefix-harvest stubs, template-emitted names, or vars whose own tests assert

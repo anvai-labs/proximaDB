@@ -22,7 +22,7 @@ Status: *Accepted direction; phased implementation*. Subordinate to
 link:DATA_WAREHOUSE_AND_ENGINEERING_COURSE_CORRECTION_2026_06_04.adoc[the course correction] and
 link:SYSTEM_MAP_2026_05_30.adoc[SYSTEM_MAP]; consolidates and gives a first-principles spine to
 link:CACHING_AND_MULTITENANCY_RECALIBRATION_2026_06_17.adoc[CACHING_AND_MULTITENANCY_RECALIBRATION],
-link:VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[VECTOR_OBJECT_ECONOMY], and
+link:../history/planning/VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[VECTOR_OBJECT_ECONOMY], and
 link:OSS_ENTERPRISE_BOUNDARY_2026_06_17.adoc[OSS_ENTERPRISE_BOUNDARY]. This doc adds no new catalog,
 record, WAL, or routing authority — it names the cost objective the existing authorities must serve.
 ====

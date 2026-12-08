@@ -14,7 +14,7 @@ heuristic introduced while fixing TD-165 (cold-read recall). Companion to
 |===
 | Field | Value
 | Status | **Partial (verified 2026-10-15).** Shipped with TD-165 (Resolved): SST orchestrated search honors `SearchMode`; the magic vector count was replaced by the dim-aware `EXACT_SCAN_MAX_BYTES` byte budget (`src/storage/engines/sst/search/mod.rs`). Open: the serverless follow-ups (cost-model-driven exact/ANN routing in the SST path, HELIX routing + auto-router heuristic fix, shared-PCA unification, converged partition/Hilbert layout). The persisted-IVF cold path has since been pursued under the TD-RDSTRAT / TD-IVF line — re-check there before re-scoping recommendation #3.
-| Relates to | link:CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc[CODESIGN_DIMENSIONAL_ARCHITECTURE] (cost spine), link:../10-quality/td/TD-RDSTRAT-5-cache-first-voe-directory-activation-codesign.adoc[TD-RDSTRAT-5]
+| Relates to | link:CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc[CODESIGN_DIMENSIONAL_ARCHITECTURE] (cost spine), link:../10-quality/td/archive/TD-RDSTRAT-5-cache-first-voe-directory-activation-codesign.adoc[TD-RDSTRAT-5]
 |===
 
 toc::[]

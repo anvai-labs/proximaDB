@@ -9,7 +9,7 @@
 | Severity | Medium-High — a mechanical port silently demotes `PRIMARY KEY` to `UNIQUE` and can round-trip INSERT column names through dialect quoting, compiling clean either way
 | Component | `src/query/sql_frontend/parser.rs`, `src/query/ddl_dml/mod.rs`, `src/core/utils/mod.rs`, `crates/query/proximadb-relational-frontend`, `crates/binding/proximadb-catalog-introspection`
 | Pillar | CORRECTNESS / SQL
-| Relates to | link:TD-SPECORD-1-openapi-key-order-rode-on-an-incidental-feature.adoc[TD-SPECORD-1] (the ordering defect the DataFusion 55.2 attempt uncovered)
+| Relates to | link:archive/TD-SPECORD-1-openapi-key-order-rode-on-an-incidental-feature.adoc[TD-SPECORD-1] (the ordering defect the DataFusion 55.2 attempt uncovered)
 | Found | 2026-10-13
 |===
 

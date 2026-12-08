@@ -2,254 +2,173 @@
 :toc:
 :toclevels: 2
 
-This directory holds stable architectural decisions and specialist reference blueprints.
-Start active work at link:../current/README.adoc[current index] and link:../current/TRACKER.adoc[tracker].
-The product direction these serve is link:adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096]: a SQL-first context engine on object storage.
-Historical phase reports, superseded plans and one-off audits belong in link:../history/README.adoc[history].
-Keep pending implementation contracts in current; do not create another status authority here.
+This directory holds stable architectural decisions, authoritative registries, and active
+specialist blueprints. Start active delivery work at link:../current/README.adoc[current index]
+and link:../current/TRACKER.adoc[tracker]. Historical phase reports, superseded plans, and
+point-in-time reviews live in link:../history/README.adoc[history].
 
 [IMPORTANT]
 ====
-**Start here for the whole-system view.** link:SYSTEM_MAP_2026_05_30.adoc[SYSTEM_MAP_2026_05_30] is the
-apex single-pane-of-glass index — workspace layers → `src/` modules → engines → write/read paths →
-facade-to-authority convergence, with pointers to every feeder map. New whole-system diagrams belong
-there (or a feeder linked from it), never in a new competing map — this is enforced by the Convergence
-Gate in link:CONVERGENCE_AUDIT_2026_05_30.adoc[CONVERGENCE_AUDIT_2026_05_30].
+**Whole-system view:** link:SYSTEM_MAP_2026_05_30.adoc[SYSTEM_MAP_2026_05_30] is the apex
+single-pane architecture map (workspace layers, `src/` modules, engines, write/read paths, and
+convergence pointers). New whole-system diagrams belong there or in a feeder linked from it
+(enforced by link:CONVERGENCE_AUDIT_2026_05_30.adoc[CONVERGENCE_AUDIT_2026_05_30]).
 ====
 
-[TIP]
-====
-For work pickup, read only the current index, tracker and relevant plan. The references below
-are a lookup catalog, not a mandatory whole-corpus reading list or independent release plan.
-====
+== Architecture Spine (ADR-096 -> ADR-097 -> ADR-098 -> ADR-099)
+
+[source,mermaid]
+----
+flowchart TD
+  DIR["ADR-096: SQL-First Context Engine on Object Storage"]
+  EDGE["Surfaces: pgwire :5433 | REST / gRPC / Flight :5678 | S9 Tenant & ABAC Edge"]
+  PLAN["ADR-097 S5/S6/S8: Single DataFusion LogicalPlan IR + Native ExecutionPlan Adapters + Cost Scheduler"]
+
+  subgraph SPINE["ADR-098 Metadata Spine (S10 Catalog & Layer Contracts)"]
+    L0["L0 Catalog: SystemCatalog Envelope + Per-Account Shards (TD-SPINE-1/2)"]
+    L1["L1 Directory: LIST-Validated PXCD Segment/Centroid Directory (TD-PAXMETA-1)"]
+    L2["L2 Interop: ADR-099 Unified Iceberg Projection + Manifest Pruning/GC (TD-SPINE-3/4, TD-ICEPROJ-1)"]
+  end
+
+  subgraph SUBSTRATE["ADR-094 / ADR-095 / ADR-097 S1-S3 Durable & Leaf Substrate"]
+    WAL["S1/S2 Authority: Canonical WAL (local_volume or object_store_serverless) + ProximaRecord / oid"]
+    HOT["Hot Serving Data: PAX/PXCD Vectors & Docs | Parquet Layer A Relational | ORION Graph CSR"]
+    COLD["Cold / Open Lakehouse: Iceberg v2/v3 Tables + Parquet Data Files (S4/S7)"]
+  end
+
+  DIR --> EDGE
+  EDGE --> PLAN
+  PLAN --> L0
+  PLAN --> L1
+  PLAN --> L2
+  L0 --> WAL
+  L1 --> HOT
+  L2 --> COLD
+  WAL --> HOT
+  HOT --> COLD
+----
 
 == Canonical Architecture Path
 
-[IMPORTANT]
-====
-**Direction:** link:adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] — a
-SQL-first context engine on object storage; pgwire is the front door; every data model is a
-projection of one canonical record; one release-based
-link:../current/ROADMAP.adoc[roadmap]. Where an older design document frames the
-product differently (for example as a direct warehouse competitor), ADR-096 wins.
-====
+Consult the controlling decision for architecture changes (where an older doc conflicts, the newer
+ADR governs):
 
-Consult the relevant decision for future-shaping architecture work:
+[cols="1,2,4",options="header"]
+|===
+| Order | Authority | Governs
 
-1. link:adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096] +
-   Product direction and the governance that keeps documents from drifting.
-2. link:CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc[CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19] +
-   The cost spine: object storage, network, cache, compute-per-modality and governance co-optimized
-   against the measured per-query trace.
-3. link:adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] +
-   One storage substrate; format follows modality (relational → Parquet-encoded layer, vector → PAX).
-4. link:adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052] and ADR-054 +
-   OLAP execution: DataFusion is the executor behind the `ComputeBackend` seam; native operators
-   exist only as ADR-054's default-off, ledger-gated plane.
-   link:adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] amends both: DataFusion
-   `LogicalPlan` is the single logical IR and native operators plug in as `ExecutionPlan` adapters;
-   the seams S1–S9 are the contracts every modality plugs into (design:
-   link:../current/LAKEHOUSE_PLAN.adoc[LAKEHOUSE_MULTIMODAL_SEAMS_2026_10]).
-5. link:adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095] +
-   Postgres-compatible OLTP: reattachable WAL volume, writer-epoch fencing, transactions.
+| 1
+| link:adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096]
+| Product direction: SQL-first context engine on object storage; pgwire front door; every modality is a projection of one canonical record; single release-based link:../current/ROADMAP.adoc[roadmap].
 
-Background — read for context and engineering mandates, not for direction:
+| 2
+| link:CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc[Co-Design Spine]
+| Five-dimensional cost spine (object storage, network, local cache, compute-per-modality, governance) optimized against measured per-query I/O traces.
 
-* `DATA_WAREHOUSE_AND_ENGINEERING_COURSE_CORRECTION_2026_06_04.adoc` — the June 2026 course
-  correction. Its pgwire, object-storage and routing mandates stand; its "compete with
-  warehouses" framing is superseded by ADR-096.
-* `DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc` — distributed execution blueprint;
-  sequenced after v1.0 (TD-077).
-* `DATA_AI_PLATFORM_ARCHITECTURE_ANCHOR_2026_05_12.adoc` and
-  `COMPETITIVE_OLTP_OLAP_MPP_TRAJECTORY_2026_05_20.adoc` — the May 2026 platform framing and
-  MPP trajectory, superseded as direction by ADR-096.
+| 3
+| link:adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094]
+| Unified storage substrate: format follows modality (relational -> Parquet Layer A; vector/doc -> PAX); companion spec link:PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc[PAX v3 Unified Substrate].
 
-Specialist references (sequence and live status belong to current/):
+| 4
+| link:adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052], link:adr/ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054], link:adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097]
+| Execution seams S1–S9: DataFusion `LogicalPlan` is the single logical IR; native/fused operators plug in as `ExecutionPlan` adapters behind the ADR-039 boundary; PAX-first vector authority with persisted HNSW projection. Design: link:../current/LAKEHOUSE_PLAN.adoc[LAKEHOUSE_PLAN].
 
-6. `VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc` +
-   Active HLD/LLD for object-storage vector economics, SST/HELIX centroid block pruning, cache
-   affinity, WAL freshness, EXPLAIN visibility, and cataloged vector access-method projections.
-   Companion implementation blueprint:
-   link:SIFT1M_ADMISSION_FIRST_GET_REDUCTION_BLUEPRINT_2026_07_29.adoc[SIFT1M admission-first flush,
-   compaction, clustering, and GET reduction] — establishes source ownership and quiescent evidence
-   before consolidating segments, coalescing reads, or applying rate-card economics.
-7. `TD_064_PREDICATE_AWARE_VECTOR_SEARCH_DESIGN_2026_05_27.adoc` +
-   Active TD-064 blueprint for predicate-aware vector search correctness, ADR-011 route selection,
-   tenant/RLS predicate pushdown, record-aware ANN predicates, and fallback/shortfall disclosure.
-8. `RELATIONAL_DOCUMENT_GRAPH_CONVERGENCE_2026_05_14.adoc` +
-   Accepted stacked-durability mandate for records, storage authority, modality facades, and
-   projection/access-method boundaries. (Updated 2026-06-04 for Multi-Engine routing).
-9. `RELATIONAL_STORAGE_FORMAT_AND_INTEROPERABILITY_2026_05_19.adoc` +
-   Relational/PAX/MVCC/open-format storage shape. (Updated 2026-06-04 for tiered HTAP:
-   OLTP row/delta authority, PAX as an internal HTAP candidate, and Parquet/Iceberg for analytics).
-10. `PAX_CODEC_LAYOUT_COMPRESSION_LLD_2026_05_20.adoc` +
-   Specialist HLD/LLD reference for Iceberg statistics, Parquet shredding, and PAX block-layout work.
-   Subordinate to the storage-format HTAP decision above.
-11. `RELATIONAL_PGWIRE_DML_COMPUTE_BLUEPRINT_2026_05_20.adoc` +
-   Specialist HLD/LLD reference for pgwire DML, legacy VectorOps routing, table-record execution, and compute-engine routing (DataFusion integration).
-12. `docs/history/planning/TD_110_OLTP_OLAP_HTAP_STORAGE_AND_CONSTRAINTS_PLAN_2026_06_04.adoc` +
-   Historical design input for PostgreSQL-style OLTP constraints, native row/delta commit,
-   Volcano strong-freshness execution, DataFusion snapshot-plus-delta reads, and distributed
-   consistency gates.
-13. `PROXIMA_NOTEBOOK_PSEUDO_DISTRIBUTED_BLUEPRINT_2026_06_04.adoc` +
-   Specialist HLD/LLD reference for Python notebook/procedural APIs, PySpark-style lazy planning,
-   Rust-backed embedded execution, DataFusion routes, and single-node pseudo-distributed proof mode.
-14. `OPEN_FORMAT_CATALOG_2026_05_17.adoc` +
-   Iceberg REST catalog, OLTP catalog backends, open-format compatibility, and xCatalog ownership
-   for external engines.
-15. `COLLECTION_DR_CRR_ENGINE_CONTRACT.adoc` +
-   Engine contract for collection-level disaster recovery and cross-region object replication.
-16. `PROXIMADB_AS_LAKEHOUSE_NATIVE_PG_ENGINE_2026_06_17.md` +
-   Architecture review + comparative study (PostgreSQL internals, Neon, Databricks Lakebase, Supabase,
-   DuckLake/pg_lake, OrioleDB, and HTAP engines) proposing a single pgwire server with cost-based
-   multi-engine dispatch over decoupled lakehouse storage, an LSM/WAL hot tier for OLTP read-after-write,
-   and object-store-metadata agent branching. Spawns TD-114…TD-120 (see
-   `docs/10-quality/TECHNICAL_DEBT.adoc`). Subordinate to ADR-096 and the co-design spine.
-17. `IN_PROCESS_EDGE_COLLAPSE_HLD_2026_06_19.adoc` +
-   Co-design refinement of the Network dimension: collapse the reverse-proxy / load-balancer /
-   API-gateway L7 tier *into the process* as a `proximadb-edge` cargo crate — one canonical request
-   envelope and one policy plane (TLS, authn, ABAC authz, tenant, rate-limit, trace) across the full
-   surface area (pgwire + REST + gRPC + Arrow Flight). Closes the live consistency gap (pgwire bypasses
-   the multiplexer/middleware today), removes the mesh tax + per-hop LB/gateway cost, and makes
-   cross-surface security policy structural. Keeps a thin L4 front (mirrors the industry's ambient-mesh
-   shift). Subordinate to `CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc`.
-18. `[SUPERSEDED] roadmap/MULTIMODAL_OVERHAUL_SPEC_2026_05_08.adoc` +
-   Legacy foundational mandate, superseded as strategy; code still cites its record and type sections (§3, §8).
-19. `CATALOG_OBJECT_MODEL_2026_06_21.adoc` +
-   Makes the catalog the single central object model for all multitenant objects and access methods.
-   One `CatalogObject` expresses every modality (relational, vector, document, graph, event, audit,
-   time-series, external) as a *facet*; a uniform four-layer stack (canonical authority → physical
-   layouts → projections) hides modality complexity, each layer carrying a catalog-resolved `location`.
-   Closes the four gaps: parallel `Collection`/`MetadataStoreInterface` model (collapse), convention/
-   env-derived addressing (catalog-resolved `location`, `DrPathBuilder` as default resolver), partial
-   index/MV representations (one `CatalogProjection` with `location`), and out-of-catalog modalities
-   (graph/event/audit as first-class layouts). The macro generalization of tenant catalog-resolution.
-   Subordinate to ADR-096 and `CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc`.
+| 5
+| link:adr/ADR-098-metadata-spine.adoc[ADR-098]
+| Metadata spine (adds S10 Catalog): L0 catalog envelope + per-account shards, L1 LIST-validated PXCD directory, declared durability mode (`local_volume` / `object_store_serverless`), Iceberg metadata GC/manifest pruning, and one shared query decision path.
 
-20. `SDK_MODULARIZATION_AND_SPEC_DRIVEN_GENERATION_2026_06_21.adoc` +
-   Stop hand-rolling clients: make the OpenAPI spec `utoipa`-generated from the REST handlers,
-   generate transport+models per shape (OpenAPI for REST, proto/buf for gRPC) behind a thin
-   hand-written ergonomic facade, and split the kitchen-sink per-language packages (e.g. Python's
-   ~86k `proximadb_sdk`, of which the wire client is only ~19k) into focused, opt-in packages
-   (core client / chunking / embeddings / integrations). Tracked as TD-126.
-   Companion model-input blueprint:
-   link:MODEL_INPUT_CONTRACT_AND_TOKEN_BUDGETED_CHUNKING_2026_08_11.adoc[model-agnostic token-budgeted
-   chunking, open-weight model seed catalog, and native xCatalog model-contract binding].
-   Companion native catalog blueprint:
-   link:XCATALOG_MLOPS_MODEL_REGISTRY_2026_08_12.adoc[xCatalog MLOps model registry co-design,
-   MLflow/MLMD/OpenLineage pressure test, and TDD rollout seams].
-   Companion lexical contract:
-   link:LEXICAL_QUERY_CONTRACT_AND_ENGINE_CONVERGENCE_2026_08_22.adoc[natural-text versus advanced
-   syntax semantics, production BM25/Tantivy capability routing, and measured convergence gates].
-21. `CODE_GRAPH_CORRELATED_SUBSTRATE_2026_06_22.adoc` +
-   Co-design spec for hosting an external coding agent's Code Property Graph as a correlated
-   OLTP + graph + vector substrate: one `ProximaRecord`/`oid` per code symbol simultaneously a
-   relational row, an ORION graph node, and an HNSW vector. Trace-driven from a measured 1.26M-node
-   CPG (94% statements, 96.5K cross-fn edges, 77,902 symbol embeddings) → a three-tier split:
-   Tier-A semantic graph in ORION + co-indexed vector (in-RAM, ~120 MB f32 / ~35 MB SQ8), Tier-B
-   intra-procedural CPG in columnar PAX (offloaded), Tier-C relational over Volcano-OLTP. Embedded
-   and multi-tenant (anvaiops) shapes. Engine asks: TD-127..TD-134. Subordinate to ADR-096
-   and `CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc`.
+| 6
+| link:adr/ADR-099-unified-iceberg-projection.adoc[ADR-099]
+| Unified Iceberg projection: Iceberg is the cold store and interop seam (vectors as binary columns, graph as CSR adjacency lists); PAX/PXCD and ORION stay hot; Iceberg-primary rejected with measured bake-off criteria.
 
-22. `CROSS_MODAL_FUSION_SEAM_2026_06_22.adoc` +
-   One reusable fusion seam (`seed → expand → calibrate → fuse-by-oid → rank`) converging the three
-   overlapping hybrid impls (vector+BM25/`doc_id`, vector+graph/`NodeId`, proto vector→graph) onto the
-   canonical `oid`. Literature-grounded (10 papers read in full: Samyama/NaviX/HMGI, HELIOS/Calibrated-
-   Fusion/Beyond-Similarity-Search, BoomHQ/UNIFY, HybridRAG + GraphRAG survey). Load-bearing decision:
-   **PIT/percentile-rank calibration**, not the fusion operator, is what makes heterogeneous scores
-   commensurable; prefilter-by-`oid`-membership-mask (NaviX); structural isolation/freshness/alias before
-   the blend; late-materialization + quantized in-place distance (Samyama/NaviX). Modalities are pluggable
-   `ModalityExpander`s; calibrate+fuse+rank is written once. Phase 1 = graph instance on REST v2.
-   Engine asks: TD-136..TD-143.
-23. `UNIFIED_RESOURCE_LEASE_LOCKING_REVIEW_2026_06_24.adoc` +
-   Approved correction plan for the `feat/unified-resource-key` branch. Retains the unified
-   `ResourceKey` and strategy direction, but gates DML/protocol lock exposure on foundational fixes:
-   mixed-read-safe legacy lease paths, canonical path-safe resource identity, full-key renewal,
-   real `TenantContext` for DML locks, enforced hierarchy, guard-owned renewal/release, and
-   storage-visible fencing. Read before changing `src/cluster/partition_lease.rs` or wiring locks
-   into `DmlService`/protocol handlers.
-   Implementation companion:
-   link:LEASE_INFRASTRUCTURE_CONSOLIDATION_HLD.md[lease infrastructure consolidation: interface index,
-   ownership/publication/progress semantics, reuse boundaries and adversarial TDD gates]
-   (TD-LEASE-INFRA-1; no new public lease authority).
+| 7
+| link:adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]
+| Postgres-compatible OLTP on object storage: reattachable WAL volume, CAS writer-epoch fencing, atomic commit records, and LSN-snapshot transactions.
+|===
 
-24. `SEARCH_SURFACE_CONTRACT_2026_06_24.adoc` +
-   Surface-level companion to #22: pins the *endpoint* contract on top of the seam. One retrieval
-   engine (the seam); every search surface (`fusion_search_v2`, `hybrid/search`, `RecordService.Search`,
-   `EntityService.SearchEntities`, future gRPC `FusionSearch`) is a **thin facade** varying only in
-   seed/expander defaults + result projection — none owns retrieval/ranking. Decisive argument:
-   per-surface fusion is *incorrect by construction* (cosine≈Gaussian vs graph≈power-law need PIT
-   calibration only the shared `Fuser` provides). Resolves where `EntityService.SearchEntities` (PR
-   #278) fits: entity-typed view over the seam, no standalone vector-ANN. Adds TD-146.
+== Architecture Decision Records (ADRs)
 
-25. link:../current/LAKEHOUSE_PLAN.adoc[LAKEHOUSE_MULTIMODAL_SEAMS_2026_10] +
-   Accepted direction (owner decision 2026-10-18; implementation Open): thought experiments
-   TE-1..TE-9, the foundational seams S1–S9 (identity, durable WAL, Layer A landing, one Iceberg
-   writer, streaming scan providers, one logical IR, index projections, cost, governance), the
-   vector-tier comparison against turbopuffer / memory HNSW / AXIS IVF with the round-trip-depth
-   plan, and phases P0–P6 with gates. Decisions in ADR-097; tracked by TD-SEAM-1..13.
-   Execution status, in-flight work and the resume protocol:
-   link:../current/TRACKER.adoc[LAKEHOUSE_MULTIMODAL_EXECUTION_TRACKER].
+All ADRs live under `adr/` and are indexed (CI-enforced) in the
+link:adr/README.adoc[ADR Index].
 
-== Stable Reference Docs
+== Authoritative Registries & Governance
 
-* `ARCHITECTURE_ATLAS_2026_05_22.adoc` - top-down OSS/SaaS architecture map, workspace map, and
-  Victor/Cargo connectedness findings. Includes the system-level "Use Case Map" and "Deployment
-  Topology" UML diagrams.
-* `MODULE_COMPONENT_LLD_2026_05_22.adoc` - per-module LLD component and authority map. Includes the
-  "Recursive src Module Decomposition" (component, class, sequence, and activity UML diagrams for
-  every `src/` subsystem) and the write/search "Critical-Path Sequence And Activity Diagrams". All
-  diagrams are mermaid; render via the asciidoctor/kroki pipeline.
-* `DESIGN_PATTERNS.adoc` - general design patterns and implementation references.
-* `SUPPORTED_SURFACES.adoc` - supported API/projection status and retirement candidates.
-* `NATIVE_OLAP_ENGINE_BLUEPRINT_2026_06_22.adoc` - the native Rust columnar OLAP engine blueprint
-  (PAX-columnar scan spine; DataFusion is the interim OLAP executor). Companion:
-  `NATIVE_OLAP_8ENGINE_COMPARATIVE_STUDY_2026_06_22.adoc` - the source-level 8-engine comparative
-  study (DataFusion/Ballista/DuckDB/Velox/Trino/Spark/ClickHouse/Polars) that distilled the blueprint.
+[cols="2,4",options="header"]
+|===
+| Document | Role
 
-== ADRs
+| link:ENV_GATE_REGISTRY.adoc[ENV_GATE_REGISTRY]
+| CI-enforced (`scripts/check_env_gates.py`) catalog of every `PROXIMADB_*` environment gate, naming rules, defaults, and lifecycle tiers.
 
-Accepted ADRs live under `adr/`.
+| link:HOW_TO_FILE_TD_AND_ADR.adoc[HOW_TO_FILE_TD_AND_ADR]
+| Canonical filing and numbering convention for per-file TDs (`docs/10-quality/td/`) and ADRs (`docs/12-design/adr/`), enforced by `scripts/check_td_adr_unique.py`.
 
-* `adr/ADR-001-capability-registry.adoc`
-* `adr/ADR-002-normalized-filter-candidate-contract.adoc`
-* `adr/ADR-003-multimodel-plan-contract.adoc`
-* `adr/ADR-004-unified-explain-contract.adoc`
-* `adr/ADR-005-document-graph-query-extensions.adoc`
-* `adr/ADR-006-infrastructure-platform-decisions.adoc`
-* `adr/ADR-007-iceberg-rest-catalog-server.adoc`
-* `adr/ADR-008-oltp-catalog-backends.adoc`
-* `adr/ADR-009-schema-modes-and-proximarecord-surfaces.adoc`
-* `adr/ADR-010-pax-block-format.adoc` — PAX block format; rebuild RTO estimates added 2026-05-20.
-* `adr/ADR-011-filtered-ann-routing-modes.adoc` — Selectivity-based Pre/Inline/PostFilter ANN routing.
-* `adr/ADR-012-graph-branch-merge-semantics.adoc` — CRDT-based graph branch merge policies.
-* `adr/ADR-013-protocol-type-coercion-matrix.adoc` — Lossless and lossy type conversions per protocol.
-* `adr/ADR-014-vector-query-2-shape.adoc` — Vector query two-shape boundary.
-* `adr/ADR-015-port-impl-location.adoc` — Port impl location (bare service vs gRPC wrapper).
-* `adr/ADR-016-port-user-context.adoc` — PortUserContext as the SecurityPort boundary type.
-* `adr/ADR-017-dr-engine-surface.adoc` — Public DR engine surface and OSS/operator boundary.
-* `adr/ADR-018-pgwire-sql-parity-roadmap.adoc` — pgwire/SQL parity roadmap: MVP → SQLite-parity → Postgres-parity (~3 months total).
-* `adr/ADR-019-relational-query-architecture.adoc` — five-layer relational query architecture (algebra, executor, transaction, storage) refining Phase 2.
-* `adr/ADR-070-axis-not-needed-for-codesign-collections.adoc` — AXIS not the default for co-design collections (PAX scan + memtable cover everything; recall@10=0.999).
+| link:NAMING_CONVENTIONS.adoc[NAMING_CONVENTIONS]
+| Workspace crate, module, type, and protocol naming rules.
 
-== Removed From This Directory
+| link:OSS_ENTERPRISE_BOUNDARY_2026_06_17.adoc[OSS_ENTERPRISE_BOUNDARY]
+| Open-core boundary: OSS engine mechanism vs. commercial policy/operations (amended by ADR-060 and ADR-084).
 
-The May 2026 cleanup archived superseded or progress-only documents, and the 2026-10-17 prune
-deleted that archive (superseded platform vision, old module architecture guide, phase progress
-reports, the historical workspace-layering ADR). They remain in git history.
+| link:SOLID_DATABASE_DEVELOPMENT_STANDARDS_2026_06_27.adoc[SOLID_DATABASE_DEVELOPMENT_STANDARDS]
+| Engineering invariants for seams, error propagation, and modularity.
+|===
+
+== Active Specialist Blueprints
+
+Sequence, ownership, and live delivery status belong to link:../current/TRACKER.adoc[TRACKER.adoc],
+not to these reference specs.
+
+[cols="2,3,2",options="header"]
+|===
+| Domain | Blueprint | Scope / Controlling ADR
+
+| System & Module Maps
+| link:SYSTEM_MAP_2026_05_30.adoc[SYSTEM_MAP], link:ARCHITECTURE_ATLAS_2026_05_22.adoc[ARCHITECTURE_ATLAS], link:MODULE_COMPONENT_LLD_2026_05_22.adoc[MODULE_COMPONENT_LLD], link:DESIGN_PATTERNS.adoc[DESIGN_PATTERNS]
+| As-built architecture, crate/module UML maps, critical-path sequence diagrams.
+
+| PAX, Vector & Caching
+| link:P5B_PAX_CENTROID_DIRECTORY_DESIGN.adoc[P5B_PAX_CENTROID_DIRECTORY_DESIGN], link:PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc[PAX_V3_UNIFIED_SUBSTRATE_SPEC], link:PAX_CODEC_LAYOUT_COMPRESSION_LLD_2026_05_20.adoc[PAX_CODEC_LAYOUT_COMPRESSION_LLD], link:SIFT1M_ADMISSION_FIRST_GET_REDUCTION_BLUEPRINT_2026_07_29.adoc[SIFT1M_ADMISSION_FIRST_GET_REDUCTION]
+| L1 PXCD centroid directory, PAX v3 layout/codecs, admission-first flush/compaction GET reduction (ADR-062/065/081/098).
+
+| Filtered ANN, Precision & Cost
+| link:TD_064_PREDICATE_AWARE_VECTOR_SEARCH_DESIGN_2026_05_27.adoc[TD_064_PREDICATE_AWARE_VECTOR_SEARCH], link:EXACT_VS_ANN_ROUTING_COST_MODEL_2026_06_26.adoc[EXACT_VS_ANN_ROUTING_COST_MODEL], link:PAX_RANGED_READ_MULTICLOUD_COST_2026_06_25.adoc[PAX_RANGED_READ_MULTICLOUD_COST], link:OUTGRESS_KOU_MULTICLOUD_COST_MODEL_2026_06_21.adoc[OUTGRESS_KOU_MULTICLOUD_COST_MODEL], link:EMBEDDING_PRECISION_END_TO_END_2026_05_22.adoc[EMBEDDING_PRECISION_END_TO_END], link:EMBEDDING_PRECISION_LLD_2026_05_22.adoc[EMBEDDING_PRECISION_LLD], link:TURBOQUANT_HLD_2026_05_30.adoc[TURBOQUANT_HLD], link:TURBOQUANT_LLD_2026_05_30.adoc[TURBOQUANT_LLD]
+| Predicate-aware ANN routing, cost/egress models, fp16/f32 embedding precision, experimental TurboQuant (ADR-011/021/028/089).
+
+| WAL, Visibility, Leases & DR
+| link:PUBLICATION_WAL_VISIBILITY_FENCE_2026_10_27.adoc[PUBLICATION_WAL_VISIBILITY_FENCE], link:LEASE_INFRASTRUCTURE_CONSOLIDATION_HLD.md[LEASE_INFRASTRUCTURE_CONSOLIDATION_HLD], link:UNIFIED_RESOURCE_LEASE_LOCKING_REVIEW_2026_06_24.adoc[UNIFIED_RESOURCE_LEASE_LOCKING_REVIEW], link:COLLECTION_DR_CRR_ENGINE_CONTRACT.adoc[COLLECTION_DR_CRR_ENGINE_CONTRACT], link:TD_066_PART2_LSN_CORRELATION_DESIGN_2026_05_28.adoc[TD_066_PART2_LSN_CORRELATION]
+| Publication/WAL visibility fence, lease consolidation (TD-LEASE-INFRA-1), DR/CRR contract, LSN correlation (ADR-017/020/095).
+
+| Catalog, Open Format & Lakehouse
+| link:OPEN_FORMAT_CATALOG_2026_05_17.adoc[OPEN_FORMAT_CATALOG], link:CATALOG_OBJECT_MODEL_2026_06_21.adoc[CATALOG_OBJECT_MODEL], link:CATALOG_IDENTITY_RESEARCH_2026_07_30.adoc[CATALOG_IDENTITY_RESEARCH], link:FORMAT_STRATEGY_ICEBERG_DELTA_LANCE_2026_06.adoc[FORMAT_STRATEGY_ICEBERG_DELTA_LANCE], link:STORAGE_FORMAT_DECISION_FRAMEWORK_2026_06_29.adoc[STORAGE_FORMAT_DECISION_FRAMEWORK], link:USCHEMA_UNIFIED_METAMODEL_REVIEW_2026_09_24.adoc[USCHEMA_UNIFIED_METAMODEL_REVIEW]
+| Iceberg REST / xCatalog, composite identity, format strategy, unified metamodel (ADR-007/008/0083/098/099).
+
+| Relational, pgwire & Execution
+| link:RELATIONAL_DOCUMENT_GRAPH_CONVERGENCE_2026_05_14.adoc[RELATIONAL_DOCUMENT_GRAPH_CONVERGENCE], link:RELATIONAL_STORAGE_FORMAT_AND_INTEROPERABILITY_2026_05_19.adoc[RELATIONAL_STORAGE_FORMAT_AND_INTEROPERABILITY], link:RELATIONAL_PGWIRE_DML_COMPUTE_BLUEPRINT_2026_05_20.adoc[RELATIONAL_PGWIRE_DML_COMPUTE_BLUEPRINT], link:CODESIGN_GEOMETRY_DEPENDENT_EXECUTION_2026_07_09.adoc[CODESIGN_GEOMETRY_DEPENDENT_EXECUTION], link:PROXIMADB_AS_LAKEHOUSE_NATIVE_PG_ENGINE_2026_06_17.md[PROXIMADB_AS_LAKEHOUSE_NATIVE_PG_ENGINE], link:DATA_WAREHOUSE_AND_ENGINEERING_COURSE_CORRECTION_2026_06_04.adoc[COURSE_CORRECTION_2026_06_04], link:DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[BALLISTA_DISTRIBUTED_EXECUTION]
+| Stacked durability, pgwire DML/compute routing, geometry-dependent execution, post-v1.0 distributed execution (ADR-018/019/039/052/097).
+
+| Cross-Modal Search, Graph, Memory & SDK
+| link:CROSS_MODAL_FUSION_SEAM_2026_06_22.adoc[CROSS_MODAL_FUSION_SEAM], link:SEARCH_SURFACE_CONTRACT_2026_06_24.adoc[SEARCH_SURFACE_CONTRACT], link:LEXICAL_QUERY_CONTRACT_AND_ENGINE_CONVERGENCE_2026_08_22.adoc[LEXICAL_QUERY_CONTRACT], link:CODE_GRAPH_CORRELATED_SUBSTRATE_2026_06_22.adoc[CODE_GRAPH_CORRELATED_SUBSTRATE], link:AGENT_MEMORY_LAYER_HLD_2026_05_30.adoc[AGENT_MEMORY_LAYER_HLD], link:SDK_MODULARIZATION_AND_SPEC_DRIVEN_GENERATION_2026_06_21.adoc[SDK_MODULARIZATION], link:MODEL_INPUT_CONTRACT_AND_TOKEN_BUDGETED_CHUNKING_2026_08_11.adoc[MODEL_INPUT_CONTRACT], link:XCATALOG_MLOPS_MODEL_REGISTRY_2026_08_12.adoc[XCATALOG_MLOPS_MODEL_REGISTRY]
+| PIT-calibrated fusion seam, lexical BM25 contract, CPG substrate, agent memory, spec-driven SDKs & MLOps registry (ADR-022/029/041/044/053/091).
+
+| Edge, Tenancy, Caching & Build
+| link:IN_PROCESS_EDGE_COLLAPSE_HLD_2026_06_19.adoc[IN_PROCESS_EDGE_COLLAPSE_HLD], link:CACHING_AND_MULTITENANCY_RECALIBRATION_2026_06_17.adoc[CACHING_AND_MULTITENANCY_RECALIBRATION], link:TENANT_COLLECTION_POD_AFFINITY_2026_05_27.adoc[TENANT_COLLECTION_POD_AFFINITY], link:STORAGE_INDEX_COMPUTE_DECOUPLING_CONTRACTS_2026_06_21.adoc[STORAGE_INDEX_COMPUTE_DECOUPLING], link:MODALITY_COMPILE_TIME_COMPOSITION_2026_07_24.adoc[MODALITY_COMPILE_TIME_COMPOSITION], link:PROXIMA_NOTEBOOK_PSEUDO_DISTRIBUTED_BLUEPRINT_2026_06_04.adoc[PROXIMA_NOTEBOOK_BLUEPRINT], link:PHASE8_CONTINUOUS_LOOP_HLD_LLD_2026_05_28.adoc[PHASE8_CONTINUOUS_LOOP], link:VECTOR_LAKEBASE_ALIGNMENT_2026_05_28.adoc[VECTOR_LAKEBASE_ALIGNMENT], link:RUBICON_ALIGNMENT.adoc[RUBICON_ALIGNMENT], link:TD-SELECTOR-1_selector-benchmark-framework.adoc[Selector Benchmark Framework], link:BUILD_CI_ACCELERATION_2026_07_31.adoc[BUILD_CI_ACCELERATION]
+| In-process edge plane, multi-tenant caching/affinity, decoupling contracts, notebooks, CI acceleration.
+|===
+
+== Archived & Superseded Documents
+
+Superseded strategy docs, one-off design reviews, root-crate decomposition memos, thought
+experiments, the historical `SUPPORTED_SURFACES.adoc` snapshot, and `runtime-evidence/*.md` traces
+were archived to link:../history/README.adoc[docs/history/] (`planning/` and `evidence/`).
+Legacy `roadmap/MULTIMODAL_OVERHAUL_SPEC_2026_05_08.adoc` remains superseded as strategy
+(code comments still cite its record/type sections).
 
 == Maintenance Rules
 
-* Add new future-shaping architecture as either an ADR or an active blueprint with owner, scope,
-  status, and implementation tracker.
-* Do not add phase reports or one-off session summaries to this directory; once they are no longer
-  the active tracker, delete them.
-* Keep protocol-specific behavior aligned with the canonical record/type/catalog/storage mandates.
-* LLM-generated or agent-generated code changes must cite the active blueprint they implement and
-  must not introduce new catalog, record, WAL, policy, or compute-routing authority outside the
-  canonical architecture path.
-* If generated code adds a route, reader, writer, projection, or external adapter, the owning doc
-  must name its authority mode, policy boundary, freshness behavior, repair source, and supported
-  maturity before the path is enabled by default.
-* When a blueprint is superseded, delete it, repoint its links to the successor, and update this
-  index.
+* Add new future-shaping architecture as an ADR under `adr/` (indexed in `adr/README.adoc`) or as
+  a specialist blueprint linked in the table above.
+* Do not add phase reports, session summaries, or competing trackers here; live coordination belongs
+  in link:../current/TRACKER.adoc[TRACKER.adoc] and completed artifacts in
+  link:../history/README.adoc[history].
+* When a blueprint is superseded, archive it under `docs/history/` (or delete if redundant with git
+  history), repoint relative links, and update this index.

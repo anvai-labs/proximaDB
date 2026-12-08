@@ -1,0 +1,43 @@
+// Copyright (C) 2025 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= Catalog-Object OID Migration Plan (TD-181 — ADR-031 execution)
+:toc: left
+:toclevels: 3
+:icons: font
+:source-highlighter: rouge
+:last-updated: 2026-06-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial / superseded in direction (verified 2026-10-15).** Shipped: Phase 0 `object_id` minting for table/namespace/index/column via one `IdAllocator` + `mint_object_id` (TD-CAT-7 #1680, TD-CAT-9 #1687); Phase 1 durable `_syscat/index.json` object_id index + heal/prune (#518, #522, #523); Phase 3 S2a oid-keyed metadata dual-write + reserved `_syscat` (#497). **Superseded:** Phases 2–4 (u64 `object_id` as the internal-reference key and the storage-path key) — link:../../12-design/adr/ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083] (Accepted rev 2, 2026-07-30) retires the u64 as an identity; the composite `CollectionIdentity {account, namespace, collection}` is the sole identity and the path. Open: the Phase 0 residuals below.
+| Component | `src/services/system_catalog*.rs`, `crates/control/proximadb-catalog`
+| Relates to | link:../../12-design/adr/ADR-031-stable-object-id-physical-key.adoc[ADR-031] (Superseded u64-as-identity), link:../../12-design/adr/ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083] (canonical identity), link:../../12-design/CATALOG_IDENTITY_RESEARCH_2026_07_30.adoc[CATALOG_IDENTITY_RESEARCH], link:../../12-design/CATALOG_OBJECT_MODEL_2026_06_21.adoc[CATALOG_OBJECT_MODEL] (overlap: catalog object identity; canonical = ADR-0083), link:../../10-quality/td/archive/TD-CAT-9-system-catalog-namespace-object-ids.adoc[TD-CAT-9]
+|===
+
+== History (shipped)
+
+Planned (TD-181, ADR-031 execution): give every catalog object an immutable system-generated `u64`
+`object_id`, key internal references *and the storage path* off it, demote names to mutable
+attributes, phased behind compat shims (rename = O(1) metadata update; no data move).
+
+* Phase 0 substrate: `object_id` minted from one system-wide sequence for table, namespace, index,
+  column (column keeps its `i32` Iceberg field-id alongside — ADR-031 amendment 4); reverse
+  resolvers for table + namespace; recovery raises the floor by scan (`raise_object_id_floor`).
+* Phase 1/3-S2a: oid index persisted at `_syscat/index.json` with pair-atomic heal and dangling-entry
+  pruning on read; oid-keyed metadata dual-written.
+* **Decision that ended the plan:** carrying both a u64 and the composite was two identity systems —
+  an inconsistency seam (the #1325 regression: `Collection.id` held a UUID while the composite lived
+  elsewhere). Catalog-free engines + the structural-path mandate force the composite to be carried
+  anyway, so ADR-0083 made it the identity; the global u64 survives at most as an ordering sequence.
+  Rename-without-data-move is still the invariant to keep (name is metadata).
+
+== Open (Phase 0 residuals, verbatim)
+
+The remaining items here — the **reserved low range / pinned system oids** and the **durable persisted
+high-water sequence** (vs today's recover-by-scan floor) — stay open (the reserved range can't be
+retrofitted cleanly since existing oids already occupy `1..`).
+
+NOTE: Under ADR-0083 the `object_id` is no longer an identity, so these residuals matter only if the
+sequence is kept (e.g. as an ordering sequence or for TD-CAT-9's namespace surrogate). Re-confirm their
+need against ADR-0083 before implementing.

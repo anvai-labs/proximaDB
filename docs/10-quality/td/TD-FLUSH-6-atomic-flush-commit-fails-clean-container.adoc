@@ -11,7 +11,7 @@
 | Status | **Partial: fixed and Azurite-verified on a clean container (2026-07-26, #1216); open: the clean-container ingest→flush case is not yet in the object-store-emulator CI job.**
 | Priority | P0 for the object-store bench posture — SIFT-1M ingest against Azurite could not complete.
 | Component | `src/storage/persistence/filesystem/mod.rs` (`FilesystemFactory::resolve_path`); `src/storage/transaction_coordinator.rs` (`finalize_atomic_operation`); `src/storage/auto_flush_driver.rs`.
-| Relates to | link:TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] (the log noise this was confused with), link:TD-FLUSH-4-ingest-flush-triggers-dead-timer-only.adoc[TD-FLUSH-4], link:TD-OBJSTORE-5-emulator-ci-matrix.adoc[TD-OBJSTORE-5] (emulator matrix), ADR-063, ADR-027, ADR-074 / TD-NS-1 (`record_count` stat)
+| Relates to | link:archive/TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] (the log noise this was confused with), link:TD-FLUSH-4-ingest-flush-triggers-dead-timer-only.adoc[TD-FLUSH-4], link:archive/TD-OBJSTORE-5-emulator-ci-matrix.adoc[TD-OBJSTORE-5] (emulator matrix), ADR-063, ADR-027, ADR-074 / TD-NS-1 (`record_count` stat)
 |===
 
 == History (shipped)

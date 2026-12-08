@@ -1,0 +1,17 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-1: Cost-driven, tier-aware read-strategy chooser (selectivity × storage tier)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] / #1024 for canonical PAX vector reads (reconciled 2026-07-28).** The coalesced Region-A scan plus survivor-driven Region-B path replaced the parallel chooser shape; ADR-065 and TD-RDSTRAT-8 extend it. Do not implement this ticket against the retired reader; file a fresh topic-scoped TD if a cross-engine/tier chooser is still needed.
+| Component | PAX/SST read path (`sst_io_layer.rs`, `sst_query_engine.rs`, `proximadb-engine-core` `coalesce_strategy.rs`); `io_trace`
+| Relates to | link:../../../12-design/adr/ADR-050-statistics-fed-datafusion-route-selection.adoc[ADR-050]; link:../../../12-design/adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]; link:../../../12-design/adr/ADR-011-filtered-ann-routing-modes.adoc[ADR-011]; link:../../../12-design/adr/ADR-034-objectstore-access-path-codesign.adoc[ADR-034]; link:TD-RDSTRAT-2-chooser-serves-retired-reader.adoc[TD-RDSTRAT-2]; link:../TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] (the `PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER` default-flip decision lives there)
+|===
+
+== History
+
+Slices shipped before supersession: SST full-scan coalescing (slice 2, #783), the cost-driven tier-aware chooser (slice 3a, #786) and its wiring into both read sites (slice 3b, #791), default-off behind `PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER`.
+*Design principle that still applies:* never author selectivity thresholds (30/50/70%); pick `argmin(GET_cost·n_gets + byte_cost·n_bytes + cold_start·[tier==cold])` from measured `io_trace` costs, so full-scan crosses over at lower selectivity on object storage than on NVMe. Pruning (zone maps/Bloom/index) stays first; the chooser only decides how to read survivors, and must be byte-identical across strategies.
+*Lesson:* TD-RDSTRAT-2 proved the chooser was wired to a reader the live PAX cascade no longer used — measure the live path before investing in a lever.

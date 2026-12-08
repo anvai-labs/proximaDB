@@ -14,7 +14,7 @@
 | Component | `crates/storage/proximadb-iceberg-engine/src/iceberg.rs` (write path + manifest
   schema), warehouse materializer (`ALTER TABLE … MATERIALIZE`), `src/datafusion/engine_adapters/object_store_parquet_reader.rs` (read/prune)
 | Governs | link:../../12-design/adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052] (invariant 3)
-| Relates to | link:TD-OLAP-3-runtime-filters-dpp-bloom-semijoin.adoc[TD-OLAP-3] (parent; bloom semi-join is the split-level runtime filter), link:TD-OLAP-6-sort-on-materialize-cluster-keys.adoc[TD-OLAP-6] (materialize-time clustering — the sibling data-layout lever)
+| Relates to | link:archive/TD-OLAP-3-runtime-filters-dpp-bloom-semijoin.adoc[TD-OLAP-3] (parent; bloom semi-join is the split-level runtime filter), link:TD-OLAP-6-sort-on-materialize-cluster-keys.adoc[TD-OLAP-6] (materialize-time clustering — the sibling data-layout lever)
 |===
 
 == Why

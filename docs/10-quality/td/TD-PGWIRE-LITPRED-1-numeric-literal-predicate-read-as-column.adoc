@@ -8,7 +8,7 @@
 | Status | **Open** (filed 2026-10-17). Observed once; root cause not located.
 | Priority | **MEDIUM**: valid ANSI SQL is rejected (`XX000`) on a pgwire surface. Tautologies like `WHERE 1 = 1` are common in generated SQL (ORMs, query builders, BI tools).
 | Component | pgwire SELECT predicate lowering for vector-profile tables (exact site not yet traced)
-| Relates to | link:TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (found while probing its read paths)
+| Relates to | link:archive/TD-PGWIRE-VECDEL-1-vector-table-delete-still-visible.adoc[TD-PGWIRE-VECDEL-1] (found while probing its read paths)
 |===
 
 == Observed (2026-10-17)

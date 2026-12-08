@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: Phase 1 `HeaderTrustPolicy` and Phase 2 (shared primitive on all four surfaces, config surface, stable-id resolution + mint, gateway principal marker) shipped (#965, #976, #1357, #1359, #1403); legacy config API-key gateway roles shipped (#1791); open: gateway-role stamping for ADR-090 registry `pxk_` keys and mTLS, and pgwire authenticated bindings (see Follow-ups).**
 | Component | `crates/foundation/proximadb-tenant` (`identity_trust.rs`); `src/network/middleware/tenant.rs`; `src/network/grpc/auth.rs`; `src/network/arrow_ipc/service.rs`; `src/network/postgres/`; `src/security/auth_service.rs`
-| Relates to | link:TD-SSO-1-oidc-provider-role-seam.adoc[TD-SSO-1] (OIDC half of SSO), link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6], link:TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11] (the mint), link:TD-PGWIRE-AUTH-1-scram-auth.adoc[TD-PGWIRE-AUTH-1], link:TD-AUTH-FC-listener-admission.adoc[TD-AUTH-FC], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (L0.2/L0.4)
+| Relates to | link:archive/TD-SSO-1-oidc-provider-role-seam.adoc[TD-SSO-1] (OIDC half of SSO), link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6], link:archive/TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11] (the mint), link:TD-PGWIRE-AUTH-1-scram-auth.adoc[TD-PGWIRE-AUTH-1], link:TD-AUTH-FC-listener-admission.adoc[TD-AUTH-FC], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (L0.2/L0.4)
 |===
 
 == History (shipped)

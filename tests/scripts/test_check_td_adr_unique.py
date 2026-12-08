@@ -95,6 +95,18 @@ class Register(unittest.TestCase):
         self.td("TD-NEW-3-S0-AUDIT.md", "# TD-NEW-3 S0 Audit — companion")
         self.assertEqual(self.run_main()[0], 0)
 
+    def test_archived_per_file_td_collides_with_active_td(self) -> None:
+        archive_dir = self.td_dir / "archive"
+        archive_dir.mkdir()
+        (archive_dir / "TD-OLD-1-closed.adoc").write_text(
+            "= TD-OLD-1: closed\n\n|===\n| Status | Resolved\n|===\n", encoding="utf-8"
+        )
+        self.td("TD-OLD-1-reused.adoc", "= TD-OLD-1: reused")
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("TD-OLD-1", err)
+        self.assertIn("archive/TD-OLD-1-closed.adoc", err)
+
 
 import unittest.mock  # noqa: E402  (kept after the class for readability of the fixtures)
 

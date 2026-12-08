@@ -9,7 +9,7 @@
 | Status | **Open** — accepted regression from the `matrix_builder` extraction (#985, develop 2026-07-14). No compile impact; the `gpu` feature is not in the CI feature matrix.
 | Severity | Low — experimental, opt-in (`gpu` feature), not exercised by any CI suite or default config. Affects only root builds with `-F gpu` doing RAPTOR writes.
 | Component | `crates/storage/proximadb-raptor-engine/src/matrix_builder.rs` (was `src/storage/engines/raptor/matrix_builder.rs`); root-coupled type `crate::compute::gpu::distance::GpuDistanceCompute`.
-| Tracked-by | link:../../12-design/ROOT_CRATE_DECOMPOSITION_ENGINES_EXTRACTION_2026_07_12.adoc[Engines Extraction] (#985); the 4-slice writer extraction (#977 DI + #985 move).
+| Tracked-by | link:../../history/planning/ROOT_CRATE_DECOMPOSITION_ENGINES_EXTRACTION_2026_07_12.adoc[Engines Extraction] (#985); the 4-slice writer extraction (#977 DI + #985 move).
 | Pillar | PERF (GPU acceleration), DECOMP (extraction correctness)
 |===
 
