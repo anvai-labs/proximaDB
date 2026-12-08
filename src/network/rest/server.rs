@@ -481,7 +481,12 @@ impl RestServer {
         };
 
         // Calculate max request size in bytes (default to 64MB if not specified)
-        let max_size_bytes = max_request_size_mb.unwrap_or(64) as usize * 1024 * 1024;
+        let max_size_bytes = usize::try_from(
+            max_request_size_mb
+                .unwrap_or(64)
+                .saturating_mul(1024 * 1024),
+        )
+        .unwrap_or(usize::MAX);
 
         // Create metrics router if metrics collector is available
         let metrics_router = Self::build_metrics_router(metrics_collector);
@@ -633,7 +638,7 @@ impl RestServer {
     /// rate limiting, body limits, timeouts, backpressure, CORS, request-id,
     /// metrics, tenant isolation, and fail-closed auth stay in exact parity.
     pub(crate) fn apply_rest_middleware_stack(
-        mut base_router: Router,
+        base_router: Router,
         security_config: &RestServerSecurityConfig,
         security_coordinator: Option<Arc<SecurityCoordinator>>,
         tenant_stable_id_resolver: Option<Arc<dyn proximadb_tenant::TenantStableIdResolver>>,
@@ -641,25 +646,6 @@ impl RestServer {
         compression: bool,
         rate_limiter: Option<Arc<crate::network::middleware::rate_limit::RateLimitState>>,
     ) -> Router {
-        // TD-RATE-1: mount the REST request limiter AFTER all `.nest(...)` /
-        // `.merge(...)` / `.fallback(...)` calls so `/api/v2/*`,
-        // `/api/2.0/mlflow/*`, `/api/3.0/mlflow/*`, `/mlflow-ui/*`, `/ws/*`,
-        // and fallback routes are ALL covered (in Axum, `.layer()` only wraps
-        // routes already attached to the router). `/health*` stays exempt
-        // inside `rate_limit_middleware` (`limit_health_endpoints == false` by
-        // default). Positioned inside the auth/tenant layers so floods are
-        // counted after authentication.
-        if let Some(limiter) = rate_limiter {
-            tracing::info!(
-                rpm_env = crate::network::middleware::rate_limit::REST_RATE_LIMIT_RPM_ENV,
-                "REST request rate limiting enabled (TD-RATE-1)"
-            );
-            base_router = base_router.layer(middleware::from_fn_with_state(
-                limiter,
-                crate::network::middleware::rate_limit::rate_limit_middleware,
-            ));
-        }
-
         // Create CORS layer using secure configuration
         let cors_layer = create_cors_layer(&security_config.cors);
 
@@ -672,8 +658,7 @@ impl RestServer {
         // Authentication layer (unified): prefer SecurityCoordinator if available.
         // Auth ENABLED with NO coordinator is a security misconfiguration: rather
         // than serving every request unauthenticated (failing open), we fail
-        // CLOSED — the deny layer applied after the router is built rejects the
-        // data plane with 503. (Computed before the coordinator is moved below.)
+        // CLOSED — the deny layer rejects the data plane with 503.
         let auth_misconfigured = security_config.auth.enabled && security_coordinator.is_none();
         let auth_layer = if security_config.auth.enabled || security_coordinator.is_some() {
             if let Some(coordinator) = security_coordinator {
@@ -721,78 +706,6 @@ impl RestServer {
             );
         }
 
-        // Apply concurrency limit layer first (if enabled) for early rejection
-        let base_router = if let Some(concurrency) = concurrency_layer {
-            base_router.layer(concurrency)
-        } else {
-            base_router
-        };
-
-        // Add request ID middleware for tracing and correlation
-        let base_router = base_router.layer(middleware::from_fn(request_id_middleware));
-
-        // Per-route REST metrics. `route_layer` runs post-routing so the
-        // matched-path label is available (bounded cardinality); unmatched
-        // requests fall through to the 404 fallback and are not metered here.
-        let base_router = base_router.route_layer(middleware::from_fn(
-            crate::network::middleware::metrics::metrics_middleware,
-        ));
-
-        let mut router = if compression {
-            // Create compression layer with support for multiple algorithms
-            // Priority order (fastest to best compression): deflate, gzip, zstd, brotli
-            let compression_layer = CompressionLayer::new()
-                .deflate(true) // Fastest, low CPU usage
-                .gzip(true) // Good balance of speed and compression
-                .zstd(true) // Best compression ratio with good speed
-                .br(true); // Brotli - slower but excellent compression
-
-            // Create decompression layer for handling compressed requests
-            let decompression_layer = DecompressionLayer::new()
-                .deflate(true)
-                .gzip(true)
-                .br(true)
-                .zstd(true);
-
-            // IMPORTANT: Layer ordering matters for security!
-            // In Tower ServiceBuilder, layers wrap previous layers, so request flow is:
-            // cors -> trace -> compression -> body_limit -> decompression -> handler
-            //
-            // We want body limit BEFORE decompression to prevent decompression bombs
-            // (small compressed payload expanding to huge uncompressed data causing OOM)
-            let service_builder = ServiceBuilder::new()
-                .layer(decompression_layer) // Handle compressed requests (innermost)
-                .layer(DefaultBodyLimit::max(max_size_bytes)) // Body limit BEFORE decompression
-                .layer(compression_layer) // Compress responses
-                .layer(TraceLayer::new_for_http())
-                .layer(cors_layer);
-
-            // Add timeout layer if enabled
-            if let Some(timeout) = timeout_layer {
-                base_router.layer(service_builder.layer(timeout))
-            } else {
-                base_router.layer(service_builder)
-            }
-        } else {
-            let service_builder = ServiceBuilder::new()
-                .layer(DefaultBodyLimit::max(max_size_bytes))
-                .layer(TraceLayer::new_for_http())
-                .layer(cors_layer);
-
-            // Add timeout layer if enabled
-            if let Some(timeout) = timeout_layer {
-                base_router.layer(service_builder.layer(timeout))
-            } else {
-                base_router.layer(service_builder)
-            }
-        };
-
-        // Query request scope from the resolved tenant (inside the tenant layer).
-        router = router.layer(middleware::from_fn(
-            crate::network::middleware::request_scope::rest_request_scope,
-        ));
-        // Apply tenant layer (runs after auth to access JWT claims)
-        router = router.layer(tenant_layer);
         tracing::info!(
             "🏢 Tenant isolation: {}",
             if security_config.tenant.require_tenant {
@@ -802,20 +715,99 @@ impl RestServer {
             }
         );
 
-        // Apply auth layer last so request IDs/backpressure/cors are preserved
+        // Axum 0.8 layer composition: the LAST `.layer(...)` applied is
+        // OUTERMOST (executes FIRST on requests and LAST on responses).
+        // `route_layer(...)` runs post-routing (sees `MatchedPath`) and sits
+        // inside all `.layer(...)` wrappers applied after it.
+        //
+        // Effective request flow (outermost -> innermost):
+        //   TraceLayer
+        //   -> request_id_middleware (tags EVERY response, incl. 401/403/503/OPTIONS)
+        //   -> cors_layer            (answers OPTIONS preflight & adds CORS headers to errors)
+        //   -> timeout_layer         (if enabled)
+        //   -> concurrency_layer     (if enabled; sheds unauth floods early)
+        //   -> [compression_layer ->] DefaultBodyLimit [-> decompression_layer]
+        //   -> auth_misconfigured_deny_data_plane (if misconfigured)
+        //   -> auth_middleware_unified            (if auth enabled)
+        //   -> tenant_middleware                  (populates TenantContext)
+        //   -> rest_request_scope                 (scopes query tenant)
+        //   -> rate_limit_middleware              (wraps all mounted routes; /health* exempt)
+        //   -> routing -> metrics_middleware (route_layer: sees MatchedPath + TenantContext)
+        //   -> handler
+
+        // 1. Post-routing per-route metrics + tenant-attributed KOU egress.
+        let mut router = base_router.route_layer(middleware::from_fn(
+            crate::network::middleware::metrics::metrics_middleware,
+        ));
+
+        // 2. TD-RATE-1: mount the REST request limiter AFTER all `.nest(...)` /
+        //    `.merge(...)` / `.fallback(...)` calls so `/api/v2/*`,
+        //    `/api/2.0/mlflow/*`, `/api/3.0/mlflow/*`, `/mlflow-ui/*`, `/ws/*`,
+        //    and fallback routes are ALL covered (`/health*` stays exempt
+        //    inside `rate_limit_middleware`).
+        if let Some(limiter) = rate_limiter {
+            tracing::info!(
+                rpm_env = crate::network::middleware::rate_limit::REST_RATE_LIMIT_RPM_ENV,
+                "REST request rate limiting enabled (TD-RATE-1)"
+            );
+            router = router.layer(middleware::from_fn_with_state(
+                limiter,
+                crate::network::middleware::rate_limit::rate_limit_middleware,
+            ));
+        }
+
+        // 3. Request scope -> tenant -> auth -> fail-closed auth deny.
+        router = router.layer(middleware::from_fn(
+            crate::network::middleware::request_scope::rest_request_scope,
+        ));
+        router = router.layer(tenant_layer);
         if let Some(auth) = auth_layer {
             router = router.layer(auth);
             tracing::info!("🔒 REST auth: ENABLED (auth_middleware_unified attached)");
         } else {
             tracing::info!("🔓 REST auth: DISABLED (no security coordinator supplied)");
         }
-        // Fail closed on an auth misconfiguration (enabled but no coordinator):
-        // deny the data plane with 503 rather than serving it unauthenticated.
         if auth_misconfigured {
             router = router.layer(middleware::from_fn(
                 crate::network::middleware::auth_failclosed::auth_misconfigured_deny_data_plane,
             ));
         }
+
+        // 4. Body limit + optional compression/decompression.
+        //    In `tower::ServiceBuilder`, layers execute TOP-TO-BOTTOM on
+        //    requests: compression -> DefaultBodyLimit -> decompression -> inner
+        //    (body limit BEFORE decompression stops decompression bombs).
+        router = if compression {
+            let compression_layer = CompressionLayer::new()
+                .deflate(true)
+                .gzip(true)
+                .zstd(true)
+                .br(true);
+            let decompression_layer = DecompressionLayer::new()
+                .deflate(true)
+                .gzip(true)
+                .br(true)
+                .zstd(true);
+            router.layer(
+                ServiceBuilder::new()
+                    .layer(compression_layer)
+                    .layer(DefaultBodyLimit::max(max_size_bytes))
+                    .layer(decompression_layer),
+            )
+        } else {
+            router.layer(DefaultBodyLimit::max(max_size_bytes))
+        };
+
+        // 5. Outer edge protection & observability layers (outside auth/tenant).
+        if let Some(concurrency) = concurrency_layer {
+            router = router.layer(concurrency);
+        }
+        if let Some(timeout) = timeout_layer {
+            router = router.layer(timeout);
+        }
+        router = router.layer(cors_layer);
+        router = router.layer(middleware::from_fn(request_id_middleware));
+        router = router.layer(TraceLayer::new_for_http());
 
         router
     }
@@ -956,7 +948,12 @@ impl RestServer {
             state
         };
 
-        let max_size_bytes = max_request_size_mb.unwrap_or(64) as usize * 1024 * 1024;
+        let max_size_bytes = usize::try_from(
+            max_request_size_mb
+                .unwrap_or(64)
+                .saturating_mul(1024 * 1024),
+        )
+        .unwrap_or(usize::MAX);
         let metrics_router = Self::build_metrics_router(metrics_collector);
         let base_router = Self::mount_rest_routes(
             state,
@@ -1591,5 +1588,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn outer_cors_and_request_id_wrap_auth_failclosed_and_preflight() {
+        let assembled = Router::new().route("/health", get(|| async { "ok" })).nest(
+            "/api/v2",
+            Router::new().route("/ping", get(|| async { "pong" })),
+        );
+
+        // 1. Auth misconfigured (503 fail-closed) with production CORS whitelist:
+        //    - OPTIONS preflight MUST succeed (200) with CORS + X-Request-ID headers.
+        //    - Rejected GET (503) MUST still carry CORS + X-Request-ID headers.
+        let mut cfg = RestServerSecurityConfig::production_with_origins(vec![
+            "https://app.example.com".into(),
+        ]);
+        cfg.auth.enabled = true;
+        let fail_closed = RestServer::apply_rest_middleware_stack(
+            assembled.clone(),
+            &cfg,
+            None,
+            None,
+            1024,
+            false,
+            None,
+        );
+
+        let preflight = fail_closed
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .header("Access-Control-Request-Method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight.status(),
+            StatusCode::OK,
+            "CORS OPTIONS preflight must be handled outside auth/fail-closed layers"
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        assert!(preflight.headers().contains_key("x-request-id"));
+
+        let denied_503 = fail_closed
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            denied_503
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com"),
+            "503 auth-misconfigured response must still carry CORS headers"
+        );
+        assert!(
+            denied_503.headers().contains_key("x-request-id"),
+            "503 auth-misconfigured response must still carry x-request-id"
+        );
+
+        // 2. Real auth enabled (401 Unauthorized) with CORS whitelist:
+        //    401 response MUST carry both CORS + X-Request-ID headers.
+        let coordinator = Arc::new(
+            SecurityCoordinator::from_config(build_api_key_security_config())
+                .await
+                .unwrap(),
+        );
+        let auth_router = RestServer::apply_rest_middleware_stack(
+            assembled,
+            &cfg,
+            Some(coordinator),
+            None,
+            1024,
+            false,
+            None,
+        );
+        let denied_401 = auth_router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_401.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied_401
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com"),
+            "401 response must still carry CORS headers"
+        );
+        assert!(
+            denied_401.headers().contains_key("x-request-id"),
+            "401 response must still carry x-request-id"
+        );
     }
 }

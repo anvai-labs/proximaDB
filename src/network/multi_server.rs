@@ -1925,38 +1925,12 @@ impl MultiServer {
             // `None`, preserving the current cluster route surface) — a
             // same-trait swap, behavior-preserving for every other route.
             let api_handlers_port = services.api_handlers.clone();
+            let rest_security = self.build_rest_security_config(security_coordinator.is_some());
 
             let rest_handle = tokio::spawn(async move {
-                use crate::network::rest::server::{
-                    RestServer, RestServerPorts, RestServerSecurityConfig,
-                };
+                use crate::network::rest::server::{RestServer, RestServerPorts};
 
                 let max_request_size_mb = api_config.map(|c| c.max_request_size_mb);
-                // TD-AUTH-FC (D3): coordinator presence (not the REST auth
-                // flag) decides — posture B (security on, authentication
-                // off) now enforces credentials on REST like every other
-                // surface, instead of failing open.
-                let auth_enabled = security_coordinator.is_some();
-                let mut rest_security = if matches!(
-                    &tenant_deployment_mode,
-                    proximadb_tenant::TenantDeploymentMode::MultiTenant
-                ) {
-                    RestServerSecurityConfig::multi_tenant()
-                } else {
-                    RestServerSecurityConfig::default()
-                };
-                rest_security.tenant =
-                    crate::network::middleware::tenant::TenantExtractorConfig::from_deployment_mode(
-                        tenant_deployment_mode,
-                    );
-                // TD-TENANT-1: the deployment-effective policy (config/env
-                // resolved once in database.rs) overrides the mode preset;
-                // server.rs re-applies the env override idempotently.
-                rest_security.tenant.header_trust = tenant_header_trust;
-                // ADR-0053 W8: same deployment-effective resolution for the
-                // tier-claim gate (server.rs re-applies env idempotently).
-                rest_security.tenant.tier_header_trust = tier_header_trust;
-                rest_security.auth.enabled = auth_enabled;
 
                 let rest_ports = RestServerPorts {
                     doc_port: None,

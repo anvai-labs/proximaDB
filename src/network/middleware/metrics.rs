@@ -33,6 +33,7 @@ lazy_static! {
 /// Records latency + count for each request, labelled by matched route.
 pub async fn metrics_middleware(request: Request, next: Next) -> Response {
     let method = request.method().as_str().to_owned();
+    let is_head = request.method() == axum::http::Method::HEAD;
     // Matched route pattern bounds cardinality; unmatched (fallback) requests
     // share a single `<unmatched>` bucket so random 404 paths can't explode it.
     let route = request
@@ -67,18 +68,16 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
 
     // Meter response-body egress to the KOU meter (direction=result) when the
     // client is genuinely remote (the direct data-plane case) and the body size
-    // is known. Buffered responses (`Json`, `Bytes`, `String`) expose their
-    // exact byte length via `Content-Length` or `HttpBody::size_hint().exact()`
-    // (Hyper inserts `Content-Length` after middleware runs); streamed/chunked
-    // bodies have no exact hint and are left uncounted. The common in-cluster
-    // gateway client classifies free → this is a no-op for it.
+    // is known. Skip HEAD requests: RFC 9110 allows HEAD responses to carry
+    // `Content-Length` while transmitting zero body bytes on the wire.
     let body_len = response
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| axum::body::HttpBody::size_hint(response.body()).exact());
-    if edge.kou_locality.is_chargeable_egress()
+    if !is_head
+        && edge.kou_locality.is_chargeable_egress()
         && let Some(len) = body_len
     {
         edge.record_result_egress(tenant_id.as_deref(), len);
@@ -127,7 +126,7 @@ mod tests {
         req.extensions_mut()
             .insert(TenantContext::new(tenant, TenantIdSource::JwtClaim));
 
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let after = KOU_BYTES_TOTAL
@@ -137,6 +136,28 @@ mod tests {
             (after - before) as u64,
             payload.len() as u64,
             "KOU result egress must be attributed to the request's resolved tenant, not default"
+        );
+
+        // HEAD transmits zero body bytes on the wire even when Content-Length
+        // is set, so it must NOT bill KOU result egress.
+        let mut head_req = Request::builder()
+            .method(axum::http::Method::HEAD)
+            .uri("/api/v2/items")
+            .body(Body::empty())
+            .unwrap();
+        head_req.extensions_mut().insert(ConnectInfo(remote_addr));
+        head_req
+            .extensions_mut()
+            .insert(TenantContext::new(tenant, TenantIdSource::JwtClaim));
+        let head_resp = app.oneshot(head_req).await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+
+        let after_head = KOU_BYTES_TOTAL
+            .with_label_values(&[tenant, expected_locality.as_str(), "result"])
+            .get();
+        assert_eq!(
+            after_head, after,
+            "HEAD responses send 0 body bytes and must not increment KOU result egress"
         );
     }
 }

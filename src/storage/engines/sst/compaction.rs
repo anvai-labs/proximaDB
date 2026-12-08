@@ -2805,7 +2805,7 @@ impl Compaction {
             })?;
         // Hold the ledger lock across this whole load-modify-save sequence.
         let _ledger_guard = retirement_ledger::ledger_lock().await;
-        let mut ledger = retirement_ledger::load_ledger_with_fs(fs.as_ref(), &dir_url)
+        let ledger = retirement_ledger::load_ledger_with_fs(fs.as_ref(), &dir_url)
             .await
             .map_err(|error| {
                 crate::core::StorageError::SstEngine(format!(
@@ -2815,26 +2815,40 @@ impl Compaction {
         if ledger.pending.is_empty() {
             return Ok(());
         }
-        for entry in &mut ledger.pending {
+        let mut drained_inputs = std::collections::HashSet::new();
+        let mut still_failed_inputs = std::collections::HashSet::new();
+        for entry in &ledger.pending {
             let inputs: Vec<PathBuf> = entry.inputs.iter().map(PathBuf::from).collect();
-            let failed = self.delete_inputs_attempt(&inputs).await;
-            entry.attempts += 1;
-            if failed.is_empty() {
-                retirement_ledger::mark_drained(&entry.inputs);
-            }
-            entry.inputs = failed
+            let failed_set: std::collections::HashSet<String> = self
+                .delete_inputs_attempt(&inputs)
+                .await
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
+            let entry_drained: Vec<String> = entry
+                .inputs
+                .iter()
+                .filter(|p| !failed_set.contains(*p))
+                .cloned()
+                .collect();
+            if !entry_drained.is_empty() {
+                retirement_ledger::mark_drained(&entry_drained);
+                drained_inputs.extend(entry_drained);
+            }
+            still_failed_inputs.extend(failed_set);
         }
-        ledger.pending.retain(|entry| !entry.inputs.is_empty());
-        retirement_ledger::save_after_drain_with_fs(fs.as_ref(), &dir_url, &ledger)
-            .await
-            .map_err(|error| {
-                crate::core::StorageError::SstEngine(format!(
-                    "save retire-pending ledger for {dir_url}: {error:#}"
-                ))
-            })
+        retirement_ledger::apply_drain_results_with_fs(
+            fs.as_ref(),
+            &dir_url,
+            &drained_inputs,
+            &still_failed_inputs,
+        )
+        .await
+        .map_err(|error| {
+            crate::core::StorageError::SstEngine(format!(
+                "save retire-pending ledger for {dir_url}: {error:#}"
+            ))
+        })
     }
 
     /// Retire a compaction's inputs once its `output_bytes` replacement is
