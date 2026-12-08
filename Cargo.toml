@@ -743,7 +743,7 @@ regex = "1.10"
 
 # Multi-model storage (Document + Observability)
 tantivy = "0.27"  # Full-text search for documents
-jsonpath-rust = "0.5"  # JSON path queries for document filtering (actively maintained)
+jsonpath-rust = "0.7.5"  # JSON path queries for document filtering (actively maintained)
 
 # REST API
 axum = { version = "0.8", features = ["json", "ws"] }
