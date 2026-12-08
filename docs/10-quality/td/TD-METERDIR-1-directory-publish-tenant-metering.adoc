@@ -1666,25 +1666,25 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      work (the third review, below).
      +
      _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
-     (`src/storage/storage_listing.rs:365`) names every root with the engine's
+     (`src/storage/storage_listing.rs:398`) names every root with the engine's
      role for it, reading the environment through an injected lookup:
-     `ENVIRONMENT_KEYS` (`:174`) lists the eleven variables it consults, and the
+     `ENVIRONMENT_KEYS` (`:183`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses is kept and reported,
      never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1495`) returns a `StorageScanResult` (`:1272`): each tenant's
+     options)` (`:1571`) returns a `StorageScanResult` (`:1348`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
-     sample of each; `billable` (`:1278`) with its `blockers` (`:1280`, the
-     kinds at `:1074`), empty exactly when
+     sample of each; `billable` (`:1354`) with its `blockers` (`:1356`, the
+     kinds at `:1138`), empty exactly when
      the scan is billable; and what a bill needs to be trusted, namely every
      listed root's objects, bytes and requests, the roots skipped and why, the
      catalog's state, and the start and finish times. The types are plain data
-     and serialize with `serde`. `Lister` (`:733`) is the scan's only I/O:
+     and serialize with `serde`. `Lister` (`:797`) is the scan's only I/O:
      `list` returns a `ListedPage` with an optional continuation, which the scan
-     follows to the last page (`:1479`), for at most
+     follows to the last page (`:1555`), for at most
      `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
      a lister whose continuations never end fails its root at the limit).
-     `ObjectStoreLister::open(&roots)` (`:785`) is the production lister, one `ProximaObjectStore` per configured
+     `ObjectStoreLister::open(&roots)` (`:849`) is the production lister, one `ProximaObjectStore` per configured
      directory.
      *** _Where each root is read, and what was confirmed written under it._
      The module's documentation holds the same list as a table.
@@ -1881,10 +1881,10 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
-     *** _Tests._ Twenty-four unit tests in the module
-     (`src/storage/storage_listing.rs:1645`) and forty-seven in the engine's
-     (`src/storage/object_attribution.rs:1745`), the last of those added with
-     the third review, run by the root unit lane with
+     *** _Tests._ Twenty-eight unit tests in the module
+     (`src/storage/storage_listing.rs:1732`) and forty-seven in the engine's
+     (`src/storage/object_attribution.rs:1760`), the later ones in each added
+     with the third and fourth reviews, run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
      inventory from the same builders on an object-store bucket (the engine's
@@ -1892,12 +1892,13 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      against a table labelled without the engine. Each test's doc comment names
      the assertion that fails without the behaviour it pins.
 +
-     _Mutation probes_ (run on 2026-12-07 against `ae9b310a8`; each applied alone, run with
+     _Mutation probes_ (run on 2026-12-08 against `8aee86c9a` (the first twenty-one against `1ed0446d6`, the same code before its rebase; the rest against the rebased head)`; each applied alone, run with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`,
-     the scan's twenty-four tests and the engine's forty-seven each time, then reverted;
+     the scan's twenty-eight tests and the engine's forty-seven each time, then reverted;
      every probe turned at least one test red):
 +
-     * deduplication off: `a_bucket_under_two_spellings_is_listed_once`,
+     * deduplication off: `a_bucket_spelled_in_another_case_is_one_bucket`,
+       `a_bucket_under_two_spellings_is_listed_once`,
        `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
        `a_repeated_continuation_fails_the_root`,
        `an_object_under_a_nested_root_is_counted_once`,
@@ -1944,7 +1945,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      * the default page limit changed:
        `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
      * a `file://` URL that names no directory listed as a root:
-       `a_file_url_that_names_no_directory_is_skipped_not_lost`;
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`;
      * an `https` cloud URL taken as a container named by its host (the reading before the
        third review): `a_bucket_under_two_spellings_is_listed_once`,
        `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
@@ -1956,7 +1958,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      * an Azure `https` URL read without its account:
        `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
      * a `file` URL with an authority not refused:
-       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`;
+       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`;
      * `file:/x` and `file://localhost/x` not read as `file:///x`:
        `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
        `bases_and_urls_normalize`;
@@ -1965,7 +1968,21 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      * the skipped list emptied: `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
        `a_file_url_that_names_no_directory_is_skipped_not_lost`,
        `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
        `every_configured_root_appears_exactly_once`;
+     * the case of a scheme and an authority kept:
+       `a_bucket_spelled_in_another_case_is_one_bucket`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * a root the scan cannot list no longer a blocker:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
+       `a_refused_object_store_value_blocks_the_scan_whatever_the_options`;
+     * the blocker for a local root also raised when `file://` roots are left out:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`;
+     * the audit log's storage never named as a root:
+       `the_audit_logs_storage_is_a_root_when_it_is_an_object_store`;
 +
      Three of these turned nothing red on earlier heads, and each said something
      true about the tests of that head. On `fc011f100`: the probe that drops the
@@ -2029,6 +2046,38 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      page, so a listing that fails midway gives the root no objects at all;
      the root fails, which is a blocker. The module's documentation said both
      precisely after that reading.
+     +
+     *** _The fourth review (2026-12-08), and what it changed._ A fresh
+     independent review of `3aece06d5` was not clear. Its four lanes and its
+     five probes passed; what it found is fixed in the commits after it:
+     +
+     . _Two spellings of one bucket or container that differed only in case
+     were two directories, and an object under both was totalled twice._ The
+     engine kept the case of a URL's scheme, account and container, and the
+     server opens `S3://b` as `s3://b`. The engine folds the scheme and the
+     authority now; a path keeps its case.
+     +
+     . _A root the scan was asked for and could not list did not block._ With
+     `file://` roots included, a `file://` URL with an authority (which is
+     every built-in default of a server started without an absolute `-d`) and
+     a bare local path were skipped, and the scan stayed billable with every
+     collection byte absent: the defaults are relative, the server writes
+     under them, and the scan lists none of them. Each is a blocker now
+     (`Blocker::UnlistableRoot`), as is a refused value of any other kind,
+     whatever the options. A value that names no location (`file://`,
+     `file:///`, an empty value) never is, and a local root the caller left
+     out (no `include_file_roots`) is skipped as before.
+     +
+     . _The audit log's storage was not a root._ With audit logging on and its
+     storage on an object store — `S3 = { bucket }`, or `File = { directory }`
+     naming an object store — the server writes one object per event under it
+     (`src/audit/logger.rs:242-274`). It is a root now, role `Other`. A local
+     audit directory is the operator's disk, not billed storage, and is not.
+     +
+     Recorded, not changed: when the manifest base (`{first data
+     directory}/wal`) and the WAL root (`{data_dir}/wal`) are one directory, the
+     scan reports `ConflictingRoles` although the engine's two readings of it
+     agree. The scan is not billable then, and the presets do not hit it.
      +
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
