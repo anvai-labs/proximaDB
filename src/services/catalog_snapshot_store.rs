@@ -413,6 +413,13 @@ pub struct ObjectStoreSnapshotStore {
     sidecar_store: ProximaObjectStore,
     sidecar_key: String,
     label: String,
+    /// Whether `PMHEAD` conditional-update versioned head is enabled for new
+    /// writes and mixed-read upgrades (when the backing store supports
+    /// conditional replace). Default: `manifest_versioned_head_enabled()`.
+    versioned_head: bool,
+    /// Optional retention override `(keep_k, min_age)`. When `None`, reads the
+    /// `PROXIMADB_CATALOG_SNAPSHOT_*` env defaults.
+    retention_override: Option<(usize, std::time::Duration)>,
 }
 
 /// TD-PATH-2 4a: the sidecar key is a SIBLING of the manifest-log prefix —
@@ -440,21 +447,15 @@ async fn read_log_tip(
     label: &str,
 ) -> Result<Option<SnapshotRead>> {
     match committer
-        .latest_version()
+        .read_latest_fenced()
         .await
         .with_context(|| format!("reading catalog snapshot {what} log {label}"))?
     {
-        Some(version) => {
-            let (generation, payload) = committer
-                .read_fenced(version)
-                .await
-                .with_context(|| format!("reading catalog snapshot {what} {label}@{version}"))?;
-            Ok(Some(SnapshotRead {
-                version,
-                generation,
-                bytes: payload.to_vec(),
-            }))
-        }
+        Some((version, generation, payload)) => Ok(Some(SnapshotRead {
+            version,
+            generation,
+            bytes: payload.to_vec(),
+        })),
         None => Ok(None),
     }
 }
@@ -480,6 +481,7 @@ impl ObjectStoreSnapshotStore {
         let manifests_prefix = manifests_prefix.into();
         let label = format!("{base_url}::{manifests_prefix}");
         let sidecar_key = sibling_sidecar_key(&manifests_prefix);
+        let versioned_head = proximadb_iceberg_engine::manifest::manifest_versioned_head_enabled();
         // TD-SPINE-2: the root log is a DrPathBuilder-derived sibling of the
         // whole-image log (canonical equivalence pinned by test).
         let root_prefix = crate::storage::trait_components::path_resolver::DrPathBuilder::system_catalog_root_manifests_subprefix_from(&manifests_prefix);
@@ -487,14 +489,71 @@ impl ObjectStoreSnapshotStore {
             committer: ManifestCommitter::new(store.clone(), manifests_prefix.clone())
                 .with_legacy_encoding(
                     proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
-                ),
+                )
+                .with_auto_versioned_head(versioned_head),
             root_committer: ManifestCommitter::new(store.clone(), root_prefix)
                 .with_legacy_encoding(
                     proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
-                ),
+                )
+                .with_auto_versioned_head(versioned_head),
             sidecar_store: store,
             sidecar_key,
             label,
+            versioned_head,
+            retention_override: None,
+        }
+    }
+
+    /// Enable or disable automatic `PMHEAD` versioned-head provisioning and
+    /// mixed-read upgrades for this snapshot store (when the backing object
+    /// store supports conditional replace).
+    pub fn with_versioned_head(mut self, enabled: bool) -> Self {
+        self.versioned_head = enabled;
+        self.committer = self.committer.with_auto_versioned_head(enabled);
+        self.root_committer = self.root_committer.with_auto_versioned_head(enabled);
+        self
+    }
+
+    /// Override post-commit retention pruning parameters `(keep_k, min_age)`
+    /// for this store instance.
+    pub fn with_retention(mut self, keep_k: usize, min_age: std::time::Duration) -> Self {
+        self.retention_override = Some((keep_k, min_age));
+        self
+    }
+
+    fn retention_params(&self) -> Option<(usize, std::time::Duration)> {
+        if let Some(params) = self.retention_override {
+            return Some(params);
+        }
+        if catalog_snapshot_retention_enabled() {
+            Some((
+                catalog_snapshot_keep_k(),
+                std::time::Duration::from_secs(catalog_snapshot_min_age_secs()),
+            ))
+        } else {
+            None
+        }
+    }
+
+    async fn best_effort_prune(
+        &self,
+        committer: &ManifestCommitter,
+        committed_version: u64,
+        what: &str,
+    ) {
+        let Some((keep_k, min_age)) = self.retention_params() else {
+            return;
+        };
+        if !committer.is_versioned_head() || committed_version < keep_k.max(2) as u64 {
+            return;
+        }
+        if let Err(e) = committer.prune_retention(keep_k, min_age).await {
+            tracing::warn!(
+                what,
+                label = %self.label,
+                error = %e,
+                "catalog snapshot prune failed (best-effort); publish unaffected"
+            );
         }
     }
 
@@ -503,11 +562,11 @@ impl ObjectStoreSnapshotStore {
     /// thin (store-clone + prefix) handle, and accounts are unbounded.
     fn shard_committer(&self, account: &str) -> Result<ManifestCommitter> {
         let prefix = catalog_shard_manifests_prefix(account)?;
-        Ok(
-            ManifestCommitter::new(self.sidecar_store.clone(), prefix).with_legacy_encoding(
+        Ok(ManifestCommitter::new(self.sidecar_store.clone(), prefix)
+            .with_legacy_encoding(
                 proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
-            ),
-        )
+            )
+            .with_auto_versioned_head(self.versioned_head))
     }
 }
 
@@ -582,26 +641,7 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
     }
 
     async fn read(&self) -> Result<Option<SnapshotRead>> {
-        match self
-            .committer
-            .latest_version()
-            .await
-            .with_context(|| format!("reading catalog snapshot log {}", self.label))?
-        {
-            Some(version) => {
-                let (generation, payload) =
-                    self.committer.read_fenced(version).await.with_context(|| {
-                        format!("reading catalog snapshot {}@{version}", self.label)
-                    })?;
-                Ok(Some(SnapshotRead {
-                    version,
-                    generation,
-                    bytes: payload.to_vec(),
-                }))
-            }
-            // No manifest yet → empty-catalog boot; the caller replays the WAL.
-            None => Ok(None),
-        }
+        read_log_tip(&self.committer, "whole-image", &self.label).await
     }
 
     async fn write_atomic(&self, generation: u64, bytes: &[u8]) -> Result<SnapshotWrite> {
@@ -617,24 +657,11 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
             .with_context(|| format!("committing catalog snapshot {}", self.label))?
         {
             CommitOutcome::Committed(version) => {
-                // TD-MANIFEST-1: catalog snapshots are large full-catalog blobs and
-                // were never pruned, so the manifest log grows one-per-checkpoint
-                // forever. Prune the stale tail opportunistically after each publish
-                // (checkpoints are infrequent, so this is cheap and avoids a separate
-                // background task). `keep_k` is small — followers tail the tip, never
-                // history. Best-effort: a prune failure must not fail the publish.
-                if catalog_snapshot_retention_enabled() {
-                    let min_age = std::time::Duration::from_secs(catalog_snapshot_min_age_secs());
-                    if let Err(e) = self
-                        .prune_retention(catalog_snapshot_keep_k(), min_age)
-                        .await
-                    {
-                        tracing::warn!(
-                            error = %e,
-                            "catalog snapshot prune failed (best-effort); publish unaffected"
-                        );
-                    }
-                }
+                // TD-MANIFEST-1: bound versioned-head history opportunistically
+                // after each publish. Best-effort: a prune failure must not fail
+                // the publish.
+                self.best_effort_prune(&self.committer, version, "whole-image")
+                    .await;
                 Ok(SnapshotWrite::Published { version })
             }
             // Fenced (stale generation) or lost the version CAS race — either way
@@ -688,6 +715,7 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                     format!("committing catalog shard '{account}' at {}", self.label)
                 })? {
                 CommitOutcome::Committed(version) => {
+                    self.best_effort_prune(&committer, version, account).await;
                     versions.insert(account.clone(), version);
                 }
                 CommitOutcome::Conflict { latest } => {
@@ -733,7 +761,11 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
             .await
             .with_context(|| format!("committing catalog snapshot root {}", self.label))?
         {
-            CommitOutcome::Committed(version) => Ok(SnapshotWrite::Published { version }),
+            CommitOutcome::Committed(version) => {
+                self.best_effort_prune(&self.root_committer, version, "root")
+                    .await;
+                Ok(SnapshotWrite::Published { version })
+            }
             CommitOutcome::Conflict { .. } => Ok(SnapshotWrite::Fenced),
         }
     }
@@ -827,11 +859,16 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
 // tip + a couple of predecessors); followers tail the tip, never old snapshots.
 
 /// Whether catalog snapshot manifest pruning runs (default ON). Set
-/// `PROXIMADB_CATALOG_SNAPSHOT_RETENTION=0` to disable.
+/// `PROXIMADB_CATALOG_SNAPSHOT_RETENTION=0` (or `false`/`off`/`no`) to disable.
 fn catalog_snapshot_retention_enabled() -> bool {
     std::env::var("PROXIMADB_CATALOG_SNAPSHOT_RETENTION")
         .ok()
-        .and_then(|v| v.parse::<bool>().ok())
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -1335,6 +1372,329 @@ mod tests {
         assert_eq!(
             (tip.version, tip.bytes.as_slice()),
             (1, &b"other-owner"[..])
+        );
+        Ok(())
+    }
+
+    /// Counting `ObjectStore` wrapper over `InMemory` for asserting O(1) GET
+    /// and zero LIST calls on steady-state `PMHEAD` reads.
+    #[derive(Debug)]
+    struct CountingObjectStore {
+        inner: std::sync::Arc<object_store::memory::InMemory>,
+        gets: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingObjectStore {
+        fn new(inner: std::sync::Arc<object_store::memory::InMemory>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                inner,
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn reset(&self) {
+            self.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+            self.lists.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for CountingObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingObjectStore")
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for CountingObjectStore {
+        async fn put_opts(
+            &self,
+            path: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(path, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            path: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Wave 1.1 mixed-read upgrade: seed legacy `v{N}.manifest` snapshots →
+    /// open with `PMHEAD`-enabled store → read sees latest legacy generation →
+    /// commit next generation → `PMHEAD` takes over with O(1) GET (0 LISTs).
+    #[tokio::test]
+    async fn pmhead_mixed_read_upgrade_and_o1_steady_state_reads() -> Result<()> {
+        let inner = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let prefix = "_operator/catalog/_manifests/";
+
+        // Seed legacy v0 and v1.
+        let legacy = ObjectStoreSnapshotStore::new(
+            ProximaObjectStore::new(inner.clone()),
+            "memory:///",
+            prefix,
+        )
+        .with_versioned_head(false);
+        assert_eq!(
+            legacy.write_atomic(5, b"legacy-0").await?,
+            SnapshotWrite::Published { version: 0 }
+        );
+        assert_eq!(
+            legacy.write_atomic(5, b"legacy-1").await?,
+            SnapshotWrite::Published { version: 1 }
+        );
+
+        // Open with PMHEAD-enabled store over counting wrapper.
+        let counted = CountingObjectStore::new(inner.clone());
+        let pmhead = ObjectStoreSnapshotStore::new(
+            ProximaObjectStore::new(counted.clone()),
+            "memory:///",
+            prefix,
+        )
+        .with_versioned_head(true);
+
+        // Mixed-read sees latest legacy version + generation.
+        let before = pmhead.read().await?.expect("legacy snapshot");
+        assert_eq!((before.version, before.generation), (1, 5));
+        assert_eq!(before.bytes, b"legacy-1");
+
+        // Next write transparently upgrades to PMHEAD and commits v2.
+        assert_eq!(
+            pmhead.write_atomic(6, b"pmhead-2").await?,
+            SnapshotWrite::Published { version: 2 }
+        );
+
+        // Steady-state reads use O(1) single GET and ZERO LISTs.
+        counted.reset();
+        let after = pmhead.read().await?.expect("pmhead snapshot");
+        assert_eq!((after.version, after.generation), (2, 6));
+        assert_eq!(after.bytes, b"pmhead-2");
+        assert_eq!(
+            counted.gets.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "steady-state PMHEAD read must issue a single GET"
+        );
+        assert_eq!(
+            counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "steady-state PMHEAD read must not issue LIST"
+        );
+
+        counted.reset();
+        assert_eq!(pmhead.latest_version().await?, Some(2));
+        assert_eq!(counted.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(counted.lists.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// Wave 1.1 bounded-object retention: 30 catalog publishes stay bounded
+    /// (`<= keep_k + 1` objects = archives + head + format marker) on both
+    /// whole-image and sharded (root + tenant shard) logs.
+    #[tokio::test]
+    async fn pmhead_bounded_retention_on_whole_image_and_sharded_commits() -> Result<()> {
+        let inner = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let backing = ProximaObjectStore::new(inner);
+        let keep_k = 3usize;
+        let store = ObjectStoreSnapshotStore::new(
+            backing.clone(),
+            "memory:///",
+            DrPathBuilder::system_catalog_manifests_subprefix(),
+        )
+        .with_versioned_head(true)
+        .with_retention(keep_k, std::time::Duration::ZERO);
+
+        // 30 whole-image commits.
+        for i in 0..30u64 {
+            let payload = format!("whole-{i}");
+            assert_eq!(
+                store.write_atomic(1, payload.as_bytes()).await?,
+                SnapshotWrite::Published { version: i }
+            );
+        }
+        let whole_prefix =
+            object_store::path::Path::from(DrPathBuilder::system_catalog_manifests_subprefix());
+        let whole_objects = backing.list(Some(&whole_prefix)).await?;
+        assert!(
+            whole_objects.len() <= keep_k + 1,
+            "whole-image prefix must stay bounded (<= {} objects), found {}: {:?}",
+            keep_k + 1,
+            whole_objects.len(),
+            whole_objects
+                .iter()
+                .map(|m| m.location.to_string())
+                .collect::<Vec<_>>()
+        );
+        let tip = store.read().await?.expect("whole-image tip");
+        assert_eq!(tip.version, 29);
+        assert_eq!(tip.bytes, b"whole-29");
+
+        // 30 sharded (root + per-tenant shard) commits.
+        let mut root_parent = None;
+        for i in 0..30u64 {
+            let shard_payload = format!("shard-{i}").into_bytes();
+            let ShardCommit::Committed(versions) = store
+                .commit_shards(1, &[("acme".to_string(), shard_payload)])
+                .await?
+            else {
+                panic!("shard commit {i} must land");
+            };
+            assert_eq!(versions["acme"], i);
+            let root_payload = format!("root-{i}");
+            assert_eq!(
+                store
+                    .commit_root(1, root_parent, root_payload.as_bytes())
+                    .await?,
+                SnapshotWrite::Published { version: i }
+            );
+            root_parent = Some(i);
+        }
+        let root_prefix = object_store::path::Path::from(
+            DrPathBuilder::system_catalog_root_manifests_subprefix_from(
+                &DrPathBuilder::system_catalog_manifests_subprefix(),
+            ),
+        );
+        let shard_prefix = object_store::path::Path::from(catalog_shard_manifests_prefix("acme")?);
+        let root_objects = backing.list(Some(&root_prefix)).await?;
+        let shard_objects = backing.list(Some(&shard_prefix)).await?;
+        assert!(
+            root_objects.len() <= keep_k + 1,
+            "root prefix must stay bounded (<= {}), found {}",
+            keep_k + 1,
+            root_objects.len()
+        );
+        assert!(
+            shard_objects.len() <= keep_k + 1,
+            "shard prefix must stay bounded (<= {}), found {}",
+            keep_k + 1,
+            shard_objects.len()
+        );
+        assert_eq!(store.read_root().await?.expect("root").version, 29);
+        assert_eq!(store.read_shard("acme").await?.expect("shard").version, 29);
+        Ok(())
+    }
+
+    /// Wave 1.1 concurrent CAS conflict: two `PMHEAD` catalog writers racing
+    /// on the same root parent produce exactly one winner and one `Fenced` loser.
+    #[tokio::test]
+    async fn pmhead_concurrent_root_commit_exactly_one_winner() -> Result<()> {
+        let backing: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let prefix = DrPathBuilder::system_catalog_manifests_subprefix();
+        let pod_a = ObjectStoreSnapshotStore::new(
+            ProximaObjectStore::new(backing.clone()),
+            "memory:///",
+            prefix.clone(),
+        )
+        .with_versioned_head(true);
+        let pod_b =
+            ObjectStoreSnapshotStore::new(ProximaObjectStore::new(backing), "memory:///", prefix)
+                .with_versioned_head(true);
+
+        assert_eq!(
+            pod_a.commit_root(3, None, b"seed").await?,
+            SnapshotWrite::Published { version: 0 }
+        );
+        let (ra, rb) = tokio::join!(
+            pod_a.commit_root(3, Some(0), b"from-a"),
+            pod_b.commit_root(3, Some(0), b"from-b"),
+        );
+        let (ra, rb) = (ra?, rb?);
+        let winner_bytes = match (ra, rb) {
+            (SnapshotWrite::Published { version: 1 }, SnapshotWrite::Fenced) => &b"from-a"[..],
+            (SnapshotWrite::Fenced, SnapshotWrite::Published { version: 1 }) => &b"from-b"[..],
+            other => panic!("expected one winner and one Fenced loser, got {other:?}"),
+        };
+        let tip = pod_a.read_root().await?.expect("root tip");
+        assert_eq!((tip.version, tip.bytes.as_slice()), (1, winner_bytes));
+        Ok(())
+    }
+
+    /// Wave 1.1 fallback: on a filesystem without `supports_conditional_replace`
+    /// (`file://`), a `PMHEAD`-enabled snapshot store cleanly falls back to legacy
+    /// `v{N}.manifest` without crashing or corrupting state.
+    #[tokio::test]
+    async fn pmhead_falls_back_cleanly_on_local_fs_without_conditional_replace() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("file://{}", dir.path().display());
+        let store = ObjectStoreSnapshotStore::from_url(&url, "_operator/catalog/_manifests/")?
+            .with_versioned_head(true);
+
+        assert_eq!(
+            store.write_atomic(2, b"local-0").await?,
+            SnapshotWrite::Published { version: 0 }
+        );
+        assert_eq!(
+            store.write_atomic(2, b"local-1").await?,
+            SnapshotWrite::Published { version: 1 }
+        );
+        assert_eq!(
+            store.write_atomic(1, b"stale").await?,
+            SnapshotWrite::Fenced
+        );
+        let read = store.read().await?.expect("local snapshot");
+        assert_eq!((read.version, read.generation), (1, 2));
+        assert_eq!(read.bytes, b"local-1");
+        assert!(
+            !dir.path()
+                .join("_operator/catalog/_manifests/_publication.format")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("_operator/catalog/_manifests/_publication.head")
+                .exists()
         );
         Ok(())
     }

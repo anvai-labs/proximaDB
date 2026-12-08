@@ -1025,3 +1025,252 @@ async fn wal_publication_receipt_survives_crash_and_cross_format_compaction() {
         ["incarnation-a/2", "incarnation-a/4", "incarnation-b/1"]
     );
 }
+
+#[tokio::test]
+async fn auto_versioned_head_mixed_read_upgrade_and_o1_steady_state_reads() {
+    let inner = Arc::new(InMemory::new());
+    let direct = ProximaObjectStore::new(inner.clone());
+    // Seed 3 legacy v{N}.manifest versions (GenerationPrefixed).
+    let legacy = ManifestCommitter::new(direct.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
+    for (v, body) in [
+        (0u64, &b"legacy-v0"[..]),
+        (1, &b"legacy-v1"[..]),
+        (2, &b"legacy-v2"[..]),
+    ] {
+        let parent = v.checked_sub(1);
+        assert_eq!(
+            legacy
+                .commit_fenced(parent, 5, Bytes::copy_from_slice(body))
+                .await
+                .unwrap(),
+            CommitOutcome::Committed(v)
+        );
+    }
+
+    // Open with a PMHEAD-enabled committer wrapped in a counted store.
+    let counted = ScheduledStore::new(inner.clone(), "never", false, false);
+    let pmhead = ManifestCommitter::new(ProximaObjectStore::new(counted.clone()), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+
+    // Mixed-read: sees latest legacy generation without mutating anything.
+    assert_eq!(
+        pmhead.read_latest_fenced().await.unwrap(),
+        Some((2, 5, Bytes::from_static(b"legacy-v2")))
+    );
+    assert!(!pmhead.is_versioned_head());
+    assert!(matches!(
+        direct
+            .get(&Path::from(format!("{PREFIX}/_publication.format")))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    // A stale generation (4 < 5) is fenced BEFORE triggering migration.
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(2), 4, Bytes::from_static(b"stale"))
+            .await
+            .unwrap(),
+        CommitOutcome::Conflict { latest: Some(2) }
+    );
+    assert!(matches!(
+        direct
+            .get(&Path::from(format!("{PREFIX}/_publication.format")))
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    // Next valid generation upgrades to PMHEAD and commits v3.
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(2), 6, Bytes::from_static(b"pmhead-v3"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(3)
+    );
+    assert!(pmhead.is_versioned_head());
+
+    // All historical versions remain readable AND legacy source objects remain untouched.
+    assert_eq!(
+        pmhead.read_fenced(0).await.unwrap(),
+        (5, Bytes::from_static(b"legacy-v0"))
+    );
+    assert_eq!(
+        pmhead.read_fenced(2).await.unwrap(),
+        (5, Bytes::from_static(b"legacy-v2"))
+    );
+    assert_eq!(
+        pmhead.read_fenced(3).await.unwrap(),
+        (6, Bytes::from_static(b"pmhead-v3"))
+    );
+    assert!(
+        direct
+            .get(&Path::from(format!(
+                "{PREFIX}/v00000000000000000002.manifest"
+            )))
+            .await
+            .is_ok(),
+        "legacy source objects must never be deleted on upgrade"
+    );
+
+    // Steady-state reads use O(1) single GET and zero LIST calls.
+    counted.gets.store(0, Ordering::SeqCst);
+    counted.lists.store(0, Ordering::SeqCst);
+    assert_eq!(pmhead.latest_version().await.unwrap(), Some(3));
+    assert_eq!(counted.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(counted.lists.load(Ordering::SeqCst), 0);
+
+    counted.gets.store(0, Ordering::SeqCst);
+    counted.lists.store(0, Ordering::SeqCst);
+    assert_eq!(
+        pmhead.read_latest_fenced().await.unwrap(),
+        Some((3, 6, Bytes::from_static(b"pmhead-v3")))
+    );
+    assert_eq!(counted.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(counted.lists.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn auto_versioned_head_concurrent_provision_upgrade_and_steady_state_cas() {
+    // 1. Fresh prefix race: two committers concurrently auto-provision v0.
+    let fresh_store = ProximaObjectStore::new(Arc::new(InMemory::new()));
+    let a = ManifestCommitter::new(fresh_store.clone(), "data/t/ns/fresh-race")
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    let b = ManifestCommitter::new(fresh_store.clone(), "data/t/ns/fresh-race")
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    let (ra, rb) = tokio::join!(
+        a.commit_fenced(None, 1, Bytes::from_static(b"writer-a")),
+        b.commit_fenced(None, 1, Bytes::from_static(b"writer-b")),
+    );
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    let outcomes = [ra, rb];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| **o == CommitOutcome::Committed(0))
+            .count(),
+        1,
+        "exactly one fresh writer must win v0: {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| **o == CommitOutcome::Conflict { latest: Some(0) })
+            .count(),
+        1,
+        "losing fresh writer must see clean conflict: {outcomes:?}"
+    );
+
+    // 2. Steady-state PMHEAD CAS race on v1 from parent Some(0).
+    let (r1, r2) = tokio::join!(
+        a.commit_fenced(Some(0), 2, Bytes::from_static(b"steady-a")),
+        b.commit_fenced(Some(0), 2, Bytes::from_static(b"steady-b")),
+    );
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let winner_bytes = match (&r1, &r2) {
+        (CommitOutcome::Committed(1), CommitOutcome::Conflict { latest: Some(1) }) => {
+            &b"steady-a"[..]
+        }
+        (CommitOutcome::Conflict { latest: Some(1) }, CommitOutcome::Committed(1)) => {
+            &b"steady-b"[..]
+        }
+        other => panic!("expected exactly one winner and one conflict, got {other:?}"),
+    };
+    assert_eq!(
+        a.read_latest_fenced().await.unwrap(),
+        Some((1, 2, Bytes::copy_from_slice(winner_bytes)))
+    );
+
+    // 3. Concurrent legacy-to-PMHEAD upgrade race on v2 from legacy tip v1.
+    let legacy_store = ProximaObjectStore::new(Arc::new(InMemory::new()));
+    let seeder = ManifestCommitter::new(legacy_store.clone(), "data/t/ns/upgrade-race")
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
+    super::tests::seed_fenced(&seeder, 2, 5).await;
+    let ua = ManifestCommitter::new(legacy_store.clone(), "data/t/ns/upgrade-race")
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    let ub = ManifestCommitter::new(legacy_store.clone(), "data/t/ns/upgrade-race")
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    let (u1, u2) = tokio::join!(
+        ua.commit_fenced(Some(1), 6, Bytes::from_static(b"up-a")),
+        ub.commit_fenced(Some(1), 6, Bytes::from_static(b"up-b")),
+    );
+    let (u1, u2) = (u1.unwrap(), u2.unwrap());
+    assert!(
+        matches!(
+            (&u1, &u2),
+            (
+                CommitOutcome::Committed(2),
+                CommitOutcome::Conflict { latest: Some(2) }
+            ) | (
+                CommitOutcome::Conflict { latest: Some(2) },
+                CommitOutcome::Committed(2)
+            )
+        ),
+        "expected exactly one upgrade winner and one conflict: ({u1:?}, {u2:?})"
+    );
+    assert_eq!(ua.latest_version().await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn auto_versioned_head_falls_back_cleanly_when_conditional_replace_unsupported() {
+    // 1. Real LocalFileSystem (supports_conditional_replace() == false).
+    let dir = tempfile::tempdir().unwrap();
+    let local = ProximaObjectStore::from_url(&format!("file://{}", dir.path().display())).unwrap();
+    assert!(!local.supports_conditional_replace());
+
+    // 2. Explicit capability override on InMemory.
+    let mem_no_cas =
+        ProximaObjectStore::new(Arc::new(InMemory::new())).with_conditional_replace(false);
+    assert!(!mem_no_cas.supports_conditional_replace());
+
+    for store in [local, mem_no_cas] {
+        let c = ManifestCommitter::new(store.clone(), PREFIX)
+            .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+            .with_auto_versioned_head(true);
+        assert_eq!(
+            c.commit_fenced(None, 5, Bytes::from_static(b"v0"))
+                .await
+                .unwrap(),
+            CommitOutcome::Committed(0)
+        );
+        assert_eq!(
+            c.commit_fenced(Some(0), 5, Bytes::from_static(b"v1"))
+                .await
+                .unwrap(),
+            CommitOutcome::Committed(1)
+        );
+        // Stale generation still fenced cleanly in legacy fallback.
+        assert_eq!(
+            c.commit_fenced(Some(1), 4, Bytes::from_static(b"stale"))
+                .await
+                .unwrap(),
+            CommitOutcome::Conflict { latest: Some(1) }
+        );
+        assert!(!c.is_versioned_head());
+        assert!(matches!(
+            store
+                .get(&Path::from(format!("{PREFIX}/_publication.format")))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .get(&Path::from(format!("{PREFIX}/_publication.head")))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        let reopened = ManifestCommitter::new(store, PREFIX)
+            .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+            .with_auto_versioned_head(true);
+        assert_eq!(
+            reopened.read_latest_fenced().await.unwrap(),
+            Some((1, 5, Bytes::from_static(b"v1")))
+        );
+    }
+}

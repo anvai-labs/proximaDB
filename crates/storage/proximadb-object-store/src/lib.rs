@@ -137,6 +137,14 @@ pub struct ProximaObjectStore {
     /// map a canonical tier to the provider-native class without re-inspecting the
     /// store per write.
     backend: ObjectBackendKind,
+    /// Whether the underlying store supports conditional replacement
+    /// (`PutMode::Update`). Upstream `LocalFileSystem` returns `NotImplemented`
+    /// for `PutMode::Update`; `InMemory` and cloud backends support it.
+    conditional_replace: bool,
+}
+
+fn detect_conditional_replace(store: &dyn ObjectStore) -> bool {
+    !store.to_string().contains("LocalFileSystem")
 }
 
 /// Process-global observer for reads issued through [`ProximaObjectStore`].
@@ -185,10 +193,12 @@ impl ProximaObjectStore {
     pub fn from_url(url: &str) -> Result<Self, StorageError> {
         let (store, base) = store_for_url(url)?;
         let backend = ObjectBackendKind::detect(store.as_ref());
+        let conditional_replace = detect_conditional_replace(store.as_ref());
         Ok(Self {
             store,
             base,
             backend,
+            conditional_replace,
         })
     }
 
@@ -196,16 +206,34 @@ impl ProximaObjectStore {
     /// elsewhere (e.g. a shared `Arc<dyn ObjectStore>` from the bridge).
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
         let backend = ObjectBackendKind::detect(store.as_ref());
+        let conditional_replace = detect_conditional_replace(store.as_ref());
         Self {
             store,
             base: Path::default(),
             backend,
+            conditional_replace,
         }
     }
 
     /// The detected cloud backend kind (drives [`Self::put_with_tier`]).
     pub fn backend(&self) -> ObjectBackendKind {
         self.backend
+    }
+
+    /// Whether the underlying object store supports conditional replacement
+    /// (`PutMode::Update` with ETag/version preconditions).
+    ///
+    /// Returns `false` for `LocalFileSystem` (which returns `NotImplemented`
+    /// for `PutMode::Update`) and `true` for `InMemory` and cloud stores.
+    pub fn supports_conditional_replace(&self) -> bool {
+        self.conditional_replace
+    }
+
+    /// Override conditional-replacement capability detection (useful in tests
+    /// or when targeting an S3-compatible endpoint without `If-Match` support).
+    pub fn with_conditional_replace(mut self, supported: bool) -> Self {
+        self.conditional_replace = supported;
+        self
     }
 
     /// The underlying object store (for `ObjectStoreBridge::inner_store()` and direct use).
@@ -1152,5 +1180,20 @@ mod io_recorder_tests {
             spy.bytes.load(Ordering::Relaxed) > 0,
             "bytes must be recorded"
         );
+    }
+
+    #[test]
+    fn supports_conditional_replace_detects_local_vs_memory_and_override() {
+        let mem = ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new()));
+        assert!(mem.supports_conditional_replace());
+        assert!(
+            !mem.with_conditional_replace(false)
+                .supports_conditional_replace()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = ProximaObjectStore::from_url(&format!("file://{}", dir.path().display()))
+            .expect("local store");
+        assert!(!local.supports_conditional_replace());
     }
 }
