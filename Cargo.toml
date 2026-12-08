@@ -687,7 +687,8 @@ num_cpus = "1.16"
 rand.workspace = true
 stacker.workspace = true
 rand_chacha = "0.3"
-rand_distr = "0.4"  # For generating realistic probability distributions
+rand_distr = "0.6"  # For generating realistic probability distributions
+rand-0-10 = { package = "rand", version = "0.10" } # RNG for rand_distr 0.6
 
 # Cryptographic hashing
 sha2 = "0.11"

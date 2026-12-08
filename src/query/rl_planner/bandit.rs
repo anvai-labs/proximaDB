@@ -30,9 +30,9 @@ impl BetaDistribution {
 
     /// Sample from the posterior distribution
     pub fn sample(&self) -> f64 {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand_0_10::rng();
         match Beta::new(self.alpha, self.beta).or_else(|_| Beta::new(1.0, 1.0)) {
-            Ok(beta) => beta.sample(&mut rng),
+            Ok(beta) => rand_distr::Distribution::sample(&beta, &mut rng),
             Err(error) => {
                 // TD-007: Safe fallback to neutral reward (0.5) when Beta distribution
                 // construction fails. This is acceptable because:
