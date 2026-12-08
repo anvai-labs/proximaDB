@@ -882,7 +882,8 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let factory = HardenedLocalBackendFactory::new(temp.path().to_path_buf());
         proximadb_catalog::run_store::conformance_tests::artifact_backend_conformance(&factory)
-            .await;
+            .await
+            .unwrap();
     }
     use super::*;
     use crate::network::middleware::tenant::TenantIdSource;

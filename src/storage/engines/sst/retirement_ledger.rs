@@ -16,9 +16,10 @@
 //! their replacement is published.
 
 use anyhow::{Context, Result};
+use proximadb_storage_filesystem_types::{FileOptions, FileSystem, FilesystemError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock, RwLock};
 
 /// One recorded obligation: `output` was published; `inputs` (the failed
@@ -51,23 +52,23 @@ pub(crate) fn global_known_collection_dirs() -> &'static RwLock<HashSet<String>>
     SET.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
-/// Register a collection data dir for the reconciler sweep (called from task
-/// scheduling, check_compaction_needed, and query discovery).
+/// Register a collection data dir for the reconciler sweep using an explicit
+/// [`FileSystem`] (local, S3, Azure Blob, or GCS).
 ///
 /// The FIRST registration of a dir in this process also loads its sidecar
 /// into the pending set. That is the boot path: the set is process memory, so
 /// after a restart the obligations recorded by an earlier run would otherwise
 /// leave the read-path filter until the reconciler's next drain, and their
 /// superseded inputs would serve beside the compacted output meanwhile.
-pub(crate) fn register_collection_dir(dir: &Path) {
+pub(crate) async fn register_collection_dir_with_fs(fs: &dyn FileSystem, dir: &str) {
     let newly_registered = match global_known_collection_dirs().write() {
-        Ok(mut set) => set.insert(dir.to_string_lossy().into_owned()),
+        Ok(mut set) => set.insert(dir.to_string()),
         Err(_) => false,
     };
     if !newly_registered {
         return;
     }
-    match load_ledger(dir) {
+    match load_ledger_with_fs(fs, dir).await {
         Ok(ledger) => {
             let inputs: Vec<String> = ledger
                 .pending
@@ -79,11 +80,30 @@ pub(crate) fn register_collection_dir(dir: &Path) {
             }
         }
         Err(error) => tracing::error!(
-            dir = %dir.display(),
+            dir = %dir,
             error = %format!("{error:#}"),
             "retire-pending ledger unreadable at registration: its superseded inputs are NOT \
              filtered from discovery, and recording or draining obligations for this dir \
              fails until the sidecar is repaired"
+        ),
+    }
+}
+
+/// Convenience wrapper resolving `dir` via the default [`FilesystemFactory`].
+#[cfg(test)]
+pub(crate) async fn register_collection_dir(dir: &Path) {
+    let dir_str = dir.to_string_lossy();
+    let Ok(factory) =
+        crate::storage::persistence::filesystem::FilesystemFactory::create_default().await
+    else {
+        return;
+    };
+    match factory.get_filesystem(&dir_str) {
+        Ok(fs) => register_collection_dir_with_fs(fs.as_ref(), &dir_str).await,
+        Err(error) => tracing::error!(
+            dir = %dir_str,
+            error = %error,
+            "retire-pending ledger filesystem unavailable at registration"
         ),
     }
 }
@@ -120,8 +140,13 @@ fn set_len() -> usize {
         .unwrap_or(0)
 }
 
-fn sidecar_path(collection_data_dir: &Path) -> PathBuf {
-    collection_data_dir.join("retire-pending.json")
+fn sidecar_url(collection_data_dir: &str) -> String {
+    let trimmed = collection_data_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "retire-pending.json".to_string()
+    } else {
+        format!("{trimmed}/retire-pending.json")
+    }
 }
 
 fn now_iso() -> String {
@@ -134,48 +159,79 @@ fn now_iso() -> String {
     format!("{secs}")
 }
 
-/// Record failed input deletes as a durable obligation. Inputs are added to
-/// the pending set before the sidecar write so the read-path filter engages
-/// even if the write subsequently fails (the caller then fails loudly).
-pub(crate) async fn record_pending(
-    collection_data_dir: &Path,
-    output: &Path,
+/// Record failed input deletes as a durable obligation through `fs`. Inputs are
+/// added to the pending set before the sidecar write so the read-path filter
+/// engages even if the write subsequently fails (the caller then fails loudly).
+pub(crate) async fn record_pending_with_fs(
+    fs: &dyn FileSystem,
+    collection_data_dir: &str,
+    output: &str,
     failed_inputs: &[String],
 ) -> Result<()> {
     let _ledger_guard = ledger_lock().await;
     mark_pending(failed_inputs);
     crate::metrics::operational_metrics::PAX_RETIREMENT_RECORD_TOTAL.inc();
-    let mut ledger = load_ledger(collection_data_dir)?;
+    let mut ledger = load_ledger_with_fs(fs, collection_data_dir).await?;
     ledger.pending.push(PendingRetirement {
-        output: output.to_string_lossy().into_owned(),
+        output: output.to_string(),
         inputs: failed_inputs.to_vec(),
         recorded_at: now_iso(),
         attempts: 0,
     });
-    write_ledger(collection_data_dir, &ledger)
+    write_ledger_with_fs(fs, collection_data_dir, &ledger).await
 }
 
-/// Load the sidecar's pending obligations. A missing file is an empty ledger;
-/// anything else that is not a clean parse is an error.
+/// Convenience wrapper resolving `collection_data_dir` via the default
+/// [`FilesystemFactory`].
+#[cfg(test)]
+pub(crate) async fn record_pending(
+    collection_data_dir: &Path,
+    output: &Path,
+    failed_inputs: &[String],
+) -> Result<()> {
+    let dir_str = collection_data_dir.to_string_lossy();
+    let output_str = output.to_string_lossy();
+    let factory =
+        crate::storage::persistence::filesystem::FilesystemFactory::create_default().await?;
+    let fs = factory
+        .get_filesystem(&dir_str)
+        .with_context(|| format!("resolve filesystem for retire-pending ledger {dir_str}"))?;
+    record_pending_with_fs(fs.as_ref(), &dir_str, &output_str, failed_inputs).await
+}
+
+/// Load the sidecar's pending obligations via `fs`. A missing object/file is an
+/// empty ledger; anything else that is not a clean parse is an error.
 ///
 /// Fail closed: reading an unreadable or corrupt sidecar as empty let the next
 /// `record_pending` write a fresh ledger over it, silently discarding every
 /// obligation it held — and with them the only record that those superseded
 /// inputs must stop serving and be deleted.
-pub(crate) fn load_ledger(collection_data_dir: &Path) -> Result<LedgerFile> {
-    let path = sidecar_path(collection_data_dir);
-    match std::fs::read(&path) {
+pub(crate) async fn load_ledger_with_fs(
+    fs: &dyn FileSystem,
+    collection_data_dir: &str,
+) -> Result<LedgerFile> {
+    let url = sidecar_url(collection_data_dir);
+    match fs.read(&url).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse retire-pending ledger {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LedgerFile {
+            .with_context(|| format!("parse retire-pending ledger {url}")),
+        Err(FilesystemError::NotFound(_)) => Ok(LedgerFile {
             version: 1,
             updated_at: now_iso(),
             pending: Vec::new(),
         }),
-        Err(error) => {
-            Err(error).with_context(|| format!("read retire-pending ledger {}", path.display()))
-        }
+        Err(error) => Err(error).with_context(|| format!("read retire-pending ledger {url}")),
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn load_ledger(collection_data_dir: &Path) -> Result<LedgerFile> {
+    let dir_str = collection_data_dir.to_string_lossy();
+    let factory =
+        crate::storage::persistence::filesystem::FilesystemFactory::create_default().await?;
+    let fs = factory
+        .get_filesystem(&dir_str)
+        .with_context(|| format!("resolve filesystem for retire-pending ledger {dir_str}"))?;
+    load_ledger_with_fs(fs.as_ref(), &dir_str).await
 }
 
 /// Callers MUST hold [`ledger_lock`] across their whole load-modify-write
@@ -184,17 +240,33 @@ pub(crate) fn load_ledger(collection_data_dir: &Path) -> Result<LedgerFile> {
 /// and would deadlock (the async mutex is not re-entrant). Cross-PROCESS races
 /// degrade to an idempotent re-drain (deletes are NotFound-idempotent), never
 /// to loss.
-fn write_ledger(collection_data_dir: &Path, ledger: &LedgerFile) -> Result<()> {
+async fn write_ledger_with_fs(
+    fs: &dyn FileSystem,
+    collection_data_dir: &str,
+    ledger: &LedgerFile,
+) -> Result<()> {
     let mut ledger = ledger.clone();
     ledger.updated_at = now_iso();
     let data = serde_json::to_vec_pretty(&ledger).context("serialize retire-pending ledger")?;
-    // Atomic replace: a crash mid-write must not truncate the obligation
-    // record (a truncated ledger would silently drop pending retirements).
-    let final_path = sidecar_path(collection_data_dir);
-    let tmp_path = final_path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, &data).with_context(|| format!("write {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &final_path)
-        .with_context(|| format!("rename {}", final_path.display()))?;
+    let final_url = sidecar_url(collection_data_dir);
+    // Atomic replace: on local filesystems, write to a sibling `.tmp` file and
+    // rename so a crash mid-write cannot truncate the obligation record. On
+    // object stores (S3/Azure/GCS), single PUTs are already atomic, avoiding
+    // unnecessary temp-copy-delete round trips.
+    let temp_path = if fs.filesystem_type() == "local" {
+        Some(format!("{final_url}.tmp"))
+    } else {
+        None
+    };
+    let options = FileOptions {
+        create_dirs: true,
+        overwrite: true,
+        temp_path,
+        ..Default::default()
+    };
+    fs.write_atomic(&final_url, &data, Some(options))
+        .await
+        .with_context(|| format!("write retire-pending ledger {final_url}"))?;
     Ok(())
 }
 
@@ -209,10 +281,14 @@ pub(crate) async fn ledger_lock() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 /// Persist the ledger after a drain pass and update the gauge.
-pub(crate) fn save_after_drain(collection_data_dir: &Path, ledger: &LedgerFile) -> Result<()> {
+pub(crate) async fn save_after_drain_with_fs(
+    fs: &dyn FileSystem,
+    collection_data_dir: &str,
+    ledger: &LedgerFile,
+) -> Result<()> {
     let mut ledger = ledger.clone();
     ledger.updated_at = now_iso();
-    write_ledger(collection_data_dir, &ledger)?;
+    write_ledger_with_fs(fs, collection_data_dir, &ledger).await?;
     crate::metrics::operational_metrics::PAX_PENDING_RETIREMENTS.set(set_len() as i64);
     Ok(())
 }
@@ -281,7 +357,7 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
 
         assert!(
-            load_ledger(&data_dir).unwrap().pending.is_empty(),
+            load_ledger(&data_dir).await.unwrap().pending.is_empty(),
             "missing = empty"
         );
 
@@ -292,7 +368,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let loaded = load_ledger(&data_dir).unwrap();
+        let loaded = load_ledger(&data_dir).await.unwrap();
         assert_eq!(loaded.pending.len(), 1);
         assert_eq!(loaded.pending[0].inputs.len(), 2);
         assert_eq!(loaded.pending[0].output, "s3://b/coll/L3_x.pax");
@@ -305,7 +381,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(load_ledger(&data_dir).unwrap().pending.len(), 2);
+        assert_eq!(load_ledger(&data_dir).await.unwrap().pending.len(), 2);
     }
 
     /// A corrupt sidecar is an error, never an empty ledger — and recording a
@@ -316,10 +392,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let sidecar = sidecar_path(&data_dir);
+        let sidecar = data_dir.join("retire-pending.json");
         std::fs::write(&sidecar, b"{ not json").unwrap();
 
-        assert!(load_ledger(&data_dir).is_err(), "corrupt = error");
+        assert!(load_ledger(&data_dir).await.is_err(), "corrupt = error");
         assert!(
             record_pending(
                 &data_dir,
@@ -357,18 +433,90 @@ mod tests {
                 attempts: 0,
             }],
         };
-        write_ledger(&data_dir, &ledger).unwrap();
+        let factory = crate::storage::persistence::filesystem::FilesystemFactory::create_default()
+            .await
+            .unwrap();
+        let dir_str = data_dir.to_string_lossy();
+        let fs = factory.get_filesystem(&dir_str).unwrap();
+        write_ledger_with_fs(fs.as_ref(), &dir_str, &ledger)
+            .await
+            .unwrap();
         assert!(
             !pending_paths().contains(&input),
             "a fresh process starts empty"
         );
 
-        register_collection_dir(&data_dir);
+        register_collection_dir(&data_dir).await;
         assert!(
             pending_paths().contains(&input),
             "registration must reload the recorded obligation into the filter"
         );
         mark_drained(&[input]);
+    }
+
+    /// Multi-pod cloud object storage: ledger round-trips entirely through the
+    /// `FileSystem` trait (zero local `std::fs` touches) so obligations written
+    /// by one pod are visible to every other pod reading the shared bucket.
+    #[tokio::test]
+    async fn object_store_ledger_round_trips_without_local_fs() {
+        let store =
+            crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new();
+        let collection_url = format!(
+            "s3://shared-bucket/data/tenant-a/ns-1/coll-{}",
+            std::process::id()
+        );
+        let input_a = format!("{collection_url}/L1_superseded_a.pax");
+        let input_b = format!("{collection_url}/L1_superseded_b.pax");
+        let output = format!("{collection_url}/L2_merged.pax");
+
+        // Missing sidecar in object storage loads as empty ledger.
+        let initial = load_ledger_with_fs(store.as_ref(), &collection_url)
+            .await
+            .unwrap();
+        assert!(initial.pending.is_empty());
+
+        // Pod A records pending retirements to shared object storage.
+        record_pending_with_fs(
+            store.as_ref(),
+            &collection_url,
+            &output,
+            &[input_a.clone(), input_b.clone()],
+        )
+        .await
+        .unwrap();
+
+        let sidecar_key = sidecar_url(&collection_url);
+        assert!(
+            store.exists(&sidecar_key).await.unwrap(),
+            "retire-pending.json must be persisted in object storage, not local disk"
+        );
+
+        // Simulate Pod B starting fresh (empty in-memory pending set) and
+        // registering the collection directory from shared object storage.
+        mark_drained(&[input_a.clone(), input_b.clone()]);
+        assert!(!pending_paths().contains(&input_a));
+
+        register_collection_dir_with_fs(store.as_ref(), &collection_url).await;
+        assert!(
+            pending_paths().contains(&input_a) && pending_paths().contains(&input_b),
+            "Pod B registration must reload obligations from object storage"
+        );
+
+        // Drain clears obligations and writes empty ledger back to object storage.
+        let mut ledger = load_ledger_with_fs(store.as_ref(), &collection_url)
+            .await
+            .unwrap();
+        assert_eq!(ledger.pending.len(), 1);
+        ledger.pending.clear();
+        mark_drained(&[input_a.clone(), input_b.clone()]);
+        save_after_drain_with_fs(store.as_ref(), &collection_url, &ledger)
+            .await
+            .unwrap();
+
+        let drained = load_ledger_with_fs(store.as_ref(), &collection_url)
+            .await
+            .unwrap();
+        assert!(drained.pending.is_empty());
     }
 
     /// TD-COMPACT-13 T4b: pending-set mark/drain updates the filter set.

@@ -41,11 +41,17 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| "<unmatched>".to_owned());
 
-    // KOU result-egress: classify the client once, before the request is
-    // consumed by the handler. Same IP-extraction seam as the rate limiter.
+    // KOU result-egress: classify the client and capture the resolved tenant
+    // once, before the request is consumed by the handler. Same IP-extraction
+    // seam as the rate limiter; `tenant_middleware` runs outside `route_layer`,
+    // so `TenantContext` is already populated on `request.extensions()`.
     let edge = crate::metrics::consumption_metrics::EdgePolicyContext::classify(
         crate::network::middleware::rate_limit::get_client_ip(&request),
     );
+    let tenant_id = request
+        .extensions()
+        .get::<crate::network::middleware::tenant::TenantContext>()
+        .map(|ctx| ctx.tenant_id.clone());
 
     let start = Instant::now();
     let response = next.run(request).await;
@@ -61,18 +67,76 @@ pub async fn metrics_middleware(request: Request, next: Next) -> Response {
 
     // Meter response-body egress to the KOU meter (direction=result) when the
     // client is genuinely remote (the direct data-plane case) and the body size
-    // is known. Buffered responses (e.g. `Json`) carry `Content-Length`;
-    // streamed/chunked bodies are not buffered here and are left uncounted. The
-    // common in-cluster gateway client classifies free → this is a no-op for it.
+    // is known. Buffered responses (`Json`, `Bytes`, `String`) expose their
+    // exact byte length via `Content-Length` or `HttpBody::size_hint().exact()`
+    // (Hyper inserts `Content-Length` after middleware runs); streamed/chunked
+    // bodies have no exact hint and are left uncounted. The common in-cluster
+    // gateway client classifies free → this is a no-op for it.
+    let body_len = response
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| axum::body::HttpBody::size_hint(response.body()).exact());
     if edge.kou_locality.is_chargeable_egress()
-        && let Some(len) = response
-            .headers()
-            .get(axum::http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
+        && let Some(len) = body_len
     {
-        edge.record_result_egress(None, len);
+        edge.record_result_egress(tenant_id.as_deref(), len);
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::consumption_metrics::{EdgePolicyContext, KOU_BYTES_TOTAL};
+    use crate::network::middleware::tenant::{TenantContext, TenantIdSource};
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use axum::{Router, middleware};
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn kou_result_egress_attributes_bytes_to_resolved_tenant() {
+        let tenant = "tenant-kou-attribution-test";
+        let payload = "0123456789abcdef0123456789abcdef"; // 32 bytes
+        let remote_addr = SocketAddr::from(([198, 51, 100, 77], 54321));
+        let expected_locality = EdgePolicyContext::classify(remote_addr.ip()).kou_locality;
+        assert!(
+            expected_locality.is_chargeable_egress(),
+            "public test IP must classify as chargeable egress"
+        );
+
+        let before = KOU_BYTES_TOTAL
+            .with_label_values(&[tenant, expected_locality.as_str(), "result"])
+            .get();
+
+        let app = Router::new()
+            .route("/api/v2/items", get(move || async move { payload }))
+            .route_layer(middleware::from_fn(metrics_middleware));
+
+        let mut req = Request::builder()
+            .uri("/api/v2/items")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(remote_addr));
+        req.extensions_mut()
+            .insert(TenantContext::new(tenant, TenantIdSource::JwtClaim));
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let after = KOU_BYTES_TOTAL
+            .with_label_values(&[tenant, expected_locality.as_str(), "result"])
+            .get();
+        assert_eq!(
+            (after - before) as u64,
+            payload.len() as u64,
+            "KOU result egress must be attributed to the request's resolved tenant, not default"
+        );
+    }
 }

@@ -483,6 +483,6 @@ mod tests {
             return;
         };
         let factory = S3ArtifactBackendFactory::new(url);
-        artifact_backend_conformance(&factory).await;
+        artifact_backend_conformance(&factory).await.unwrap();
     }
 }
