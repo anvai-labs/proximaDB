@@ -42,6 +42,7 @@
 //! | index persistence: `PROXIMADB_INDEX_PERSIST_URL`, else `{data_dir}/axis_indexes` | `src/network/shared_services.rs:1696` (the default at `:1698`) | [`BaseRole::IndexPersistence`] | `index_persist_key` (`src/index/axis/management/manager.rs:700`) |
 //! | MLflow artifacts: `PROXIMADB_MLFLOW_ARTIFACTS_URL` | `src/network/rest/mlflow/mod.rs:49` | [`BaseRole::Other`] | `artifact_tenant_prefix` (`src/services/mlflow_artifact_s3.rs:50`) |
 //! | the writer-epoch control log: `[oltp.durable_volume].control_url`, else `PROXIMADB_OLTP_CONTROL_URL` | `src/core/config.rs:103`, `:134` | [`BaseRole::Other`] | `control_log_prefix` (`src/cluster/writer_epoch.rs:56`) |
+//! | the audit log's storage, when audit logging is on and it is an object store: `security.audit.storage_backend` | `src/audit/logger.rs:242-274` | [`BaseRole::Other`] | `ObjectStoreAuditStorage::store_audit_event` (`src/audit/storage.rs:378`): one object per event |
 //!
 //! Three of these resolvers read the environment inside `src/core/config.rs`
 //! (`QueueRuntimeConfig::resolve`, `IoTraceSinkConfig::try_resolve`,
@@ -60,6 +61,13 @@
 //! configured is dropped silently: every root appears exactly once in a scan,
 //! either in [`StorageScanResult::roots`] or in [`StorageScanResult::skipped`]
 //! with its reason.
+//!
+//! A skipped root is not always harmless. When `file://` roots are included,
+//! a local root the scan cannot list is a blocker, and a refused value of any
+//! other kind is one whatever the options: the scan was asked for those roots,
+//! and their bytes would be in no total. A server started without an absolute
+//! `-d` has only such roots: `file://./data/…` and `./data/write_buffer` are
+//! the built-in defaults, and the scan lists none of them and says so.
 //!
 //! # Pages and requests
 //!
@@ -89,7 +97,8 @@
 //! [`StorageScanResult::billable`] is `true` exactly when [`StorageScanResult::blockers`]
 //! is empty. A blocker is a root that failed to list (the other roots are still
 //! totalled), a failed catalog read, a directory two configured roles name, an
-//! unresolved key (a record the scan needed was unavailable), a collection the
+//! unresolved key (a record the scan needed was unavailable), a root the scan
+//! was asked for and cannot list, a collection the
 //! catalog records at a location no listed root covers, or a scan that listed
 //! no root at all. An unattributed key is not a blocker: the scan
 //! established no tenant owns it, and it goes on the operator's line. A root
@@ -308,6 +317,30 @@ impl StorageRoot {
             kind,
             base,
             problem: None,
+        }
+    }
+
+    /// Why a root the scan skipped cannot be listed, where that keeps a scan
+    /// from being billable. `None` for a root the caller left out (a `file://`
+    /// root unless `file_roots_included`) and for one that names no location
+    /// (`file://`, an empty value); for every other skipped root, the reason.
+    fn unlistable(&self, file_roots_included: bool) -> Option<String> {
+        let trimmed = self.url.trim();
+        let is_file = trimmed
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        match self.kind {
+            RootKind::ObjectStore | RootKind::File => None,
+            RootKind::LocalPath if trimmed.is_empty() => None,
+            RootKind::LocalPath => file_roots_included.then(|| {
+                "a bare local path: the scan lists a local root only as a `file:///` URL"
+                    .to_string()
+            }),
+            RootKind::NotALocation => match &self.problem {
+                None => None,
+                Some(problem) if is_file => file_roots_included.then(|| problem.clone()),
+                Some(problem) => Some(problem.clone()),
+            },
         }
     }
 
@@ -580,6 +613,37 @@ impl StorageRoots {
             });
         if let Some((source, url)) = control_url.filter(|_| volume_configured) {
             roots.push(StorageRoot::new(source, url, BaseRole::Other));
+        }
+
+        // The audit log's storage, when audit logging is on and it is an
+        // object store: one object per event under it (`src/audit/logger.rs:242-274`,
+        // `src/audit/storage.rs:378`). A local audit directory is the
+        // operator's disk and not billed storage.
+        if let Some(audit) = config
+            .security
+            .as_ref()
+            .map(|security| &security.audit)
+            .filter(|audit| audit.enable_audit_logging)
+        {
+            match &audit.storage_backend {
+                crate::security::AuditStorageBackend::File { directory }
+                    if directory.contains("://") && !directory.starts_with("file://") =>
+                {
+                    roots.push(StorageRoot::new(
+                        "security.audit.storage_backend",
+                        directory.clone(),
+                        BaseRole::Other,
+                    ));
+                }
+                crate::security::AuditStorageBackend::S3 { bucket, .. } => {
+                    roots.push(StorageRoot::new(
+                        "security.audit.storage_backend",
+                        format!("s3://{bucket}/audit"),
+                        BaseRole::Other,
+                    ));
+                }
+                _ => {}
+            }
         }
 
         Self { roots }
@@ -1119,6 +1183,18 @@ pub enum Blocker {
     },
     /// No root was listed, so the scan vouches for nothing.
     NothingListed,
+    /// A root the scan was asked for and cannot list: a bare local path or a
+    /// `file://` URL with an authority, when `file://` roots are included, or
+    /// a value of any other kind its own reader refused, whatever the
+    /// options. Its bytes would be in no total of a billable scan.
+    UnlistableRoot {
+        /// Where the value came from.
+        source: String,
+        /// The root as configured.
+        url: String,
+        /// Why the scan cannot list it.
+        reason: String,
+    },
 }
 
 /// A storage location the catalog records for a collection that no root
@@ -1538,13 +1614,24 @@ pub async fn scan(
             RootKind::NotALocation => Some(SkipReason::NotALocation),
         };
         match reason {
-            Some(reason) => result.skipped.push(SkippedRoot {
-                source: root.source.clone(),
-                url: root.url.clone(),
-                role: ListingRootRole::from(root.role),
-                reason,
-                detail: root.problem.clone(),
-            }),
+            Some(reason) => {
+                result.skipped.push(SkippedRoot {
+                    source: root.source.clone(),
+                    url: root.url.clone(),
+                    role: ListingRootRole::from(root.role),
+                    reason,
+                    detail: root.problem.clone(),
+                });
+                // Skipped is not always harmless: a root the scan was asked
+                // for and cannot list keeps the scan from being billable.
+                if let Some(why) = root.unlistable(options.include_file_roots) {
+                    result.blockers.push(Blocker::UnlistableRoot {
+                        source: root.source.clone(),
+                        url: root.url.clone(),
+                        reason: why,
+                    });
+                }
+            }
             None => listed.push(root),
         }
     }
@@ -2961,6 +3048,18 @@ mod tests {
         assert_eq!(included.roots.len(), 1);
         assert_eq!(included.skipped.len(), 1, "a local path is never listed");
         assert_eq!(included.skipped[0].reason, SkipReason::LocalPath);
+        // …and, asked for, it keeps the scan from being billable.
+        assert_eq!(
+            included.blockers,
+            vec![Blocker::UnlistableRoot {
+                source: "buffer".to_string(),
+                url: "/srv/pdb/write_buffer".to_string(),
+                reason: "a bare local path: the scan lists a local root only as a `file:///` URL"
+                    .to_string(),
+            }]
+        );
+        assert!(!included.billable);
+        // The `file://` root itself is scanned, as asked.
         assert_eq!(
             included.tenants["acme"],
             Line {
@@ -2969,7 +3068,6 @@ mod tests {
             }
         );
         assert_eq!(included.requests, 1);
-        assert!(included.billable, "{:?}", included.blockers);
     }
 
     /// The request count equals the number of listing requests the lister
@@ -4079,8 +4177,10 @@ mod tests {
     /// (`file:/srv/x`) is a `file://` root like `file:///srv/x`, and so is
     /// `file://localhost/x`: to a URL parser that is this machine's `/x`.
     ///
-    /// Fails without the refusal at `assert_eq!(sources, …)` and its detail;
-    /// without the single-slash reading at `assert_eq!(directories, …)`.
+    /// Fails without the refusal at `assert_eq!(scan.skipped.len(), 2)` and
+    /// its detail, without the blocker for a refused, asked-for root at
+    /// `assert_eq!(refusals.len(), 2)`, and without the single-slash reading
+    /// at `assert_eq!(directories, …)`.
     #[tokio::test]
     async fn a_file_url_with_an_authority_is_refused_and_one_slash_is_a_file_root() {
         let bases = roots(vec![
@@ -4142,7 +4242,19 @@ mod tests {
                 bytes: 12
             }
         );
-        assert!(scan.billable, "{:?}", scan.blockers);
+        // The two refused roots were asked for, with `file://` roots
+        // included: the scan cannot list them, and is not billable.
+        let refusals: Vec<&Blocker> = scan
+            .blockers
+            .iter()
+            .filter(|blocker| matches!(blocker, Blocker::UnlistableRoot { .. }))
+            .collect();
+        assert_eq!(refusals.len(), 2, "{:?}", scan.blockers);
+        assert!(
+            refusals.iter().all(|blocker| matches!(blocker,
+                Blocker::UnlistableRoot { source, .. } if source == "metadata" || source == "server"))
+        );
+        assert!(!scan.billable);
     }
 
     /// With `file://` roots included, a collection the catalog records at a
@@ -4204,5 +4316,247 @@ mod tests {
             }]
         );
         assert!(!included.billable);
+    }
+
+    /// A local root the scan was asked for and cannot list keeps the scan
+    /// from being billable. Left out (no `include_file_roots`), a local root
+    /// is skipped and is no blocker; a value that names no location never is.
+    /// The server writes under such roots all the same: a server started
+    /// without an absolute `-d` has them for every built-in default.
+    ///
+    /// Fails without the blocker at `assert_eq!(included.blockers, …)`, and
+    /// without its two limits at `assert!(excluded.blockers.is_empty())` and
+    /// `assert!(nothing.blockers.is_empty())`.
+    #[tokio::test]
+    async fn a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan() {
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("metadata", "file://./metadata", BaseRole::Other),
+            root("buffer", "./data/write_buffer", BaseRole::Other),
+        ]);
+        let lister = MemoryLister::new();
+        let excluded = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert_eq!(excluded.skipped.len(), 2, "{:?}", excluded.skipped);
+        assert!(excluded.blockers.is_empty(), "{:?}", excluded.blockers);
+        assert!(excluded.billable);
+
+        let included = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(included.skipped.len(), 2, "{:?}", included.skipped);
+        let refusal = included.skipped[0]
+            .detail
+            .clone()
+            .expect("the file URL's refusal says why");
+        assert_eq!(
+            included.blockers,
+            vec![
+                Blocker::UnlistableRoot {
+                    source: "metadata".to_string(),
+                    url: "file://./metadata".to_string(),
+                    reason: refusal,
+                },
+                Blocker::UnlistableRoot {
+                    source: "buffer".to_string(),
+                    url: "./data/write_buffer".to_string(),
+                    reason:
+                        "a bare local path: the scan lists a local root only as a `file:///` URL"
+                            .to_string(),
+                },
+            ]
+        );
+        assert!(!included.billable);
+
+        // A value that names no location is no one's root: `file://` and
+        // `file:///` never block, and neither does an empty value.
+        let nothing = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("root", "file://", BaseRole::Other),
+            root("root-slash", "file:///", BaseRole::Other),
+            root("blank", "  ", BaseRole::Other),
+        ]);
+        let nothing = scan(
+            &nothing,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(nothing.skipped.len(), 3, "{:?}", nothing.skipped);
+        assert!(nothing.blockers.is_empty(), "{:?}", nothing.blockers);
+        assert!(nothing.billable);
+    }
+
+    /// A value of an object-store root that its own reader refuses blocks the
+    /// scan whatever the options: the spill resolver refuses a bucket root.
+    ///
+    /// Fails without the blocker at `assert!(blocker.is_some())`.
+    #[tokio::test]
+    async fn a_refused_object_store_value_blocks_the_scan_whatever_the_options() {
+        let config = full_config();
+        let env = env_table(&[("PROXIMADB_RELATIONAL_SPILL_URL", "s3://b")]);
+        let roots = StorageRoots::from_config(&config, &env);
+        assert_eq!(
+            roots
+                .roots
+                .iter()
+                .filter(|root| root.source == "PROXIMADB_RELATIONAL_SPILL_URL")
+                .count(),
+            1
+        );
+        let lister = MemoryLister::new();
+        for options in [
+            ScanOptions::default(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        ] {
+            let scan = scan(&roots, &lister, succeeded(&[]), tick_clock(), options).await;
+            let blocker = scan.blockers.iter().find(|blocker| matches!(
+                blocker,
+                Blocker::UnlistableRoot { source, .. } if source == "PROXIMADB_RELATIONAL_SPILL_URL"
+            ));
+            let Some(Blocker::UnlistableRoot { url, reason, .. }) = blocker else {
+                panic!("{:?}", scan.blockers);
+            };
+            assert_eq!(url, "s3://b");
+            assert!(reason.contains("names a bucket root"), "{reason}");
+            assert!(!scan.billable);
+        }
+    }
+
+    /// The audit log's storage is a root when it is an object store: the
+    /// server writes one object per event under it. A local audit directory
+    /// is not billed storage, and with audit logging off nothing is written.
+    ///
+    /// Fails without the root at `assert_eq!(audit(&roots), Some(("s3://ops-logs/audit".to_string(), "s3://ops-logs".to_string(), "audit".to_string())))`.
+    #[test]
+    fn the_audit_logs_storage_is_a_root_when_it_is_an_object_store() {
+        use crate::security::AuditStorageBackend;
+        type Named = (String, String, String);
+        let audit = |roots: &StorageRoots| -> Option<Named> {
+            roots
+                .roots
+                .iter()
+                .find(|root| root.source == "security.audit.storage_backend")
+                .map(|root| {
+                    let base = root.base.as_ref().expect("an object-store root");
+                    (
+                        root.url.clone(),
+                        base.container.clone(),
+                        base.key_prefix.clone(),
+                    )
+                })
+        };
+        let no_env = |_: &str| None;
+
+        // No security configuration, a local directory, or audit logging off: no root.
+        let mut config = full_config();
+        assert!(config.security.is_none());
+        assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+        let mut security = crate::security::SecurityConfig::default();
+        security.audit.storage_backend = AuditStorageBackend::File {
+            directory: "/srv/pdb/audit".to_string(),
+        };
+        config.security = Some(security.clone());
+        assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+        security.audit.enable_audit_logging = false;
+        config.security = Some(security.clone());
+        assert!(audit(&StorageRoots::from_config(&config, &no_env)).is_none());
+
+        // A directory on an object store, named with either spelling.
+        security.audit.enable_audit_logging = true;
+        security.audit.storage_backend = AuditStorageBackend::File {
+            directory: "adls://ops/audit".to_string(),
+        };
+        config.security = Some(security.clone());
+        assert_eq!(
+            audit(&StorageRoots::from_config(&config, &no_env)),
+            Some((
+                "adls://ops/audit".to_string(),
+                "az://ops".to_string(),
+                "audit".to_string()
+            ))
+        );
+        security.audit.storage_backend = AuditStorageBackend::S3 {
+            bucket: "ops-logs".to_string(),
+            region: "us-east-1".to_string(),
+        };
+        config.security = Some(security);
+        let roots = StorageRoots::from_config(&config, &no_env);
+        assert_eq!(
+            audit(&roots),
+            Some((
+                "s3://ops-logs/audit".to_string(),
+                "s3://ops-logs".to_string(),
+                "audit".to_string()
+            ))
+        );
+        assert_eq!(roots.conflicts(), Vec::new());
+    }
+
+    /// Two spellings of one bucket that differ only in case are one bucket.
+    /// The server opens `S3://b` as `s3://b`; the engine kept the case, so the
+    /// two were two directories and an object under both was totalled twice.
+    ///
+    /// Fails without the folding at `assert_eq!(scan.total, …)`: two objects
+    /// for one.
+    #[tokio::test]
+    async fn a_bucket_spelled_in_another_case_is_one_bucket() {
+        let bases = roots(vec![
+            root("metadata", "S3://b", BaseRole::Other),
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.put("collections/77/seg.pax", 10);
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(
+            scan.roots.iter().all(|root| root.container == "s3://b"),
+            "{:?}",
+            scan.roots
+        );
+        assert_eq!(scan.roots.len(), 2, "{:?}", scan.roots);
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+        assert_eq!(
+            scan.duplicates,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+        assert!(scan.billable, "{:?}", scan.blockers);
     }
 }
