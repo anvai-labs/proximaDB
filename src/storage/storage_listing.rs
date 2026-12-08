@@ -104,17 +104,22 @@
 //! (`src/graph/service_engine_factory.rs:104-107`), and a collection's vector
 //! WAL before its flush (`{write-buffer directory}/wal/{collection id}/wal/…`),
 //! a key shape the engine does not read, which lands on the operator's line.
-//! Both are recorded in TD-METERDIR-1.
+//! Nor does it say every byte written outside the roots is reported: the scan
+//! is told of no index projection's location
+//! (`CatalogIndexLocationResolver`, `src/network/shared_services.rs:1704-1716`),
+//! and index files written under one are in no total. All three are recorded
+//! in TD-METERDIR-1.
 //!
 //! The scan lists **directories**, not configuration entries: entries that
 //! name one directory are listed once and reported together under their
 //! sources. An object under a root nested inside another is counted once.
-//! Every listed object is totalled, including those a root returned before a
-//! later page failed, so the result carries the identity a reader can check:
-//! totalled, including those a root returned before a
-//! later page failed, so the result carries the identity a reader can check:
-//! the sum of the roots' objects minus [`StorageScanResult::duplicates`] equals
-//! [`StorageScanResult::total`].
+//! Every object a root returned is totalled, including those a page brought
+//! in before a later page failed, and the result carries the identity a
+//! reader can check: the sum of the roots' objects minus
+//! [`StorageScanResult::duplicates`] equals [`StorageScanResult::total`].
+//! With [`ObjectStoreLister`] a root is one page, so a listing that fails
+//! midway gives the root nothing: the root fails with no objects, which is a
+//! blocker.
 //!
 //! A bucket's `https` spellings are that bucket:
 //! `https://bucket.s3.<region>.amazonaws.com/a`,

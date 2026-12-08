@@ -1666,25 +1666,25 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      work (the third review, below).
      +
      _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
-     (`src/storage/storage_listing.rs:356`) names every root with the engine's
+     (`src/storage/storage_listing.rs:365`) names every root with the engine's
      role for it, reading the environment through an injected lookup:
-     `ENVIRONMENT_KEYS` (`:169`) lists the eleven variables it consults, and the
+     `ENVIRONMENT_KEYS` (`:174`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses is kept and reported,
      never dropped. `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1486`) returns a `StorageScanResult` (`:1263`): each tenant's
+     options)` (`:1495`) returns a `StorageScanResult` (`:1272`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
-     sample of each; `billable` (`:1269`) with its `blockers` (`:1271`, the
-     kinds at `:1065`), empty exactly when
+     sample of each; `billable` (`:1278`) with its `blockers` (`:1280`, the
+     kinds at `:1074`), empty exactly when
      the scan is billable; and what a bill needs to be trusted, namely every
      listed root's objects, bytes and requests, the roots skipped and why, the
      catalog's state, and the start and finish times. The types are plain data
-     and serialize with `serde`. `Lister` (`:724`) is the scan's only I/O:
+     and serialize with `serde`. `Lister` (`:733`) is the scan's only I/O:
      `list` returns a `ListedPage` with an optional continuation, which the scan
-     follows to the last page (`:1470`), for at most
+     follows to the last page (`:1479`), for at most
      `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
      a lister whose continuations never end fails its root at the limit).
-     `ObjectStoreLister::open(&roots)` (`:776`) is the production lister, one `ProximaObjectStore` per configured
+     `ObjectStoreLister::open(&roots)` (`:785`) is the production lister, one `ProximaObjectStore` per configured
      directory.
      *** _Where each root is read, and what was confirmed written under it._
      The module's documentation holds the same list as a table.
@@ -1882,7 +1882,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
      *** _Tests._ Twenty-four unit tests in the module
-     (`src/storage/storage_listing.rs:1636`) and forty-seven in the engine's
+     (`src/storage/storage_listing.rs:1645`) and forty-seven in the engine's
      (`src/storage/object_attribution.rs:1745`), the last of those added with
      the third review, run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
@@ -2017,6 +2017,18 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      prefix); the module's documentation now says what `billable` does not say
      (a graph's storage root and a collection's pre-flush vector WAL are in no
      total).
+     +
+     Read by the fourth review before it was stopped by its model's usage
+     limit, recorded and not changed: the scan is told of no index
+     projection's location (`CatalogIndexLocationResolver`,
+     `src/network/shared_services.rs:1704-1712` honours a projection's own
+     `location`), so index files written under one are in no total; and an
+     object whose key is exactly a listed directory's prefix is not returned
+     by the object-store crate's listing, which lists under `{prefix}/` — no
+     writer is known to place one. With the production lister a root is one
+     page, so a listing that fails midway gives the root no objects at all;
+     the root fails, which is a blocker. The module's documentation said both
+     precisely after that reading.
      +
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
