@@ -143,30 +143,67 @@ pub struct ProximaObjectStore {
     conditional_replace: bool,
 }
 
-/// Strict allowlist for `PutMode::Update` conditional-replacement capability
+fn strip_transparent_wrappers(mut display: &str) -> &str {
+    loop {
+        let trimmed = display.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("LimitStore(")
+            .or_else(|| trimmed.strip_prefix("ThrottledStore("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            display = inner;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+/// Check whether `aws_conditional_put` or `conditional_put` (matching
+/// `store_for_url`'s lower-cased env forwarding to `object_store::parse_url_opts`)
+/// is explicitly set to `"disabled"`.
+fn env_s3_conditional_put_disabled<I, K, V>(vars: I) -> bool
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    vars.into_iter().any(|(k, v)| {
+        let key = k.as_ref();
+        (key.eq_ignore_ascii_case("aws_conditional_put")
+            || key.eq_ignore_ascii_case("conditional_put"))
+            && v.as_ref().trim().eq_ignore_ascii_case("disabled")
+    })
+}
+
+/// Anchored allowlist for `PutMode::Update` conditional-replacement capability
 /// matching upstream `object_store 0.14.2`:
-/// - `MicrosoftAzure`, `GoogleCloudStorage`, `InMemory` => supported.
-/// - `AmazonS3` => supported unless `AWS_CONDITIONAL_PUT` is `"disabled"`.
-/// - Everything else (`LocalFileSystem`, `HttpStore`, `ConfinedFileStore`,
-///   unknown wrappers) => `false` (fail-safe to legacy create-only commits).
-fn detect_conditional_replace_with(display_name: &str, aws_conditional_put: Option<&str>) -> bool {
-    if display_name.contains("MicrosoftAzure")
-        || display_name.contains("GoogleCloudStorage")
-        || display_name.contains("InMemory")
+/// - `InMemory`, `MicrosoftAzure(...)` / `MicrosoftAzure { ... }`,
+///   `GoogleCloudStorage(...)` => supported.
+/// - `AmazonS3(...)` => supported unless `aws_conditional_put` or
+///   `conditional_put` is `"disabled"`.
+/// - Everything else (`LocalFileSystem(...)`, `PrefixObjectStore(...)`,
+///   `HttpStore`, `ConfinedFileStore`, unknown wrappers) => `false`
+///   (fail-safe to legacy create-only commits).
+fn detect_conditional_replace_with(display_name: &str, s3_conditional_put_disabled: bool) -> bool {
+    let name = strip_transparent_wrappers(display_name);
+    if name == "InMemory"
+        || name.starts_with("MicrosoftAzure(")
+        || name.starts_with("MicrosoftAzure {")
+        || name.starts_with("GoogleCloudStorage(")
     {
         return true;
     }
-    if display_name.contains("AmazonS3") {
-        let disabled =
-            aws_conditional_put.is_some_and(|v| v.trim().eq_ignore_ascii_case("disabled"));
-        return !disabled;
+    if name.starts_with("AmazonS3(") {
+        return !s3_conditional_put_disabled;
     }
     false
 }
 
 fn detect_conditional_replace(store: &dyn ObjectStore) -> bool {
-    let aws_opt = std::env::var("AWS_CONDITIONAL_PUT").ok();
-    detect_conditional_replace_with(&store.to_string(), aws_opt.as_deref())
+    detect_conditional_replace_with(
+        &store.to_string(),
+        env_s3_conditional_put_disabled(std::env::vars()),
+    )
 }
 
 /// Process-global observer for reads issued through [`ProximaObjectStore`].
@@ -1206,7 +1243,7 @@ mod io_recorder_tests {
 
     #[test]
     fn supports_conditional_replace_uses_strict_allowlist_and_overrides() {
-        use crate::detect_conditional_replace_with;
+        use crate::{detect_conditional_replace_with, env_s3_conditional_put_disabled};
 
         let mem = ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new()));
         assert!(mem.supports_conditional_replace());
@@ -1226,41 +1263,86 @@ mod io_recorder_tests {
             .expect("local store");
         assert!(!local.supports_conditional_replace());
 
-        // Strict allowlist: known cloud + InMemory pass; unknown/HTTP/local/S3-disabled fail safe.
-        assert!(detect_conditional_replace_with("InMemory", None));
+        // Anchored allowlist: exact store prefixes + transparent LimitStore/ThrottledStore.
+        assert!(detect_conditional_replace_with("InMemory", false));
+        assert!(detect_conditional_replace_with(
+            "LimitStore(InMemory)",
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "ThrottledStore(MicrosoftAzure(acct))",
+            false
+        ));
         assert!(detect_conditional_replace_with(
             "MicrosoftAzure(acct)",
-            None
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "MicrosoftAzure { container: \"c\" }",
+            false
         ));
         assert!(detect_conditional_replace_with(
             "GoogleCloudStorage(bkt)",
-            None
+            false
         ));
-        assert!(detect_conditional_replace_with("AmazonS3(bkt)", None));
-        assert!(detect_conditional_replace_with(
-            "AmazonS3(bkt)",
-            Some("etag")
+        assert!(detect_conditional_replace_with("AmazonS3(bkt)", false));
+        assert!(!detect_conditional_replace_with("AmazonS3(bkt)", true));
+
+        // Regression pins: unanchored substrings in paths/bucket names/wrappers must NOT match.
+        assert!(!detect_conditional_replace_with(
+            "LocalFileSystem(/tmp/InMemory)",
+            false
         ));
         assert!(!detect_conditional_replace_with(
-            "AmazonS3(bkt)",
-            Some("disabled")
+            "LocalFileSystem(/data/AmazonS3/test)",
+            false
         ));
         assert!(!detect_conditional_replace_with(
-            "AmazonS3(bkt)",
-            Some(" DISABLED ")
+            "PrefixObjectStore(InMemory)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with(
+            "AmazonS3(my-InMemory-bucket)",
+            true
         ));
         assert!(!detect_conditional_replace_with(
             "LocalFileSystem(/tmp/x)",
-            None
+            false
         ));
         assert!(!detect_conditional_replace_with(
             "HttpStore(https://x)",
-            None
+            false
         ));
-        assert!(!detect_conditional_replace_with("ConfinedFileStore", None));
+        assert!(!detect_conditional_replace_with("ConfinedFileStore", false));
         assert!(!detect_conditional_replace_with(
             "CustomUnknownWrapper",
-            None
+            false
         ));
+
+        // Env checks matching `store_for_url` (`aws_conditional_put` and `conditional_put`).
+        assert!(!env_s3_conditional_put_disabled([(
+            "AWS_REGION",
+            "us-east-1"
+        )]));
+        assert!(!env_s3_conditional_put_disabled([(
+            "AWS_CONDITIONAL_PUT",
+            "etag",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "aws_conditional_put",
+            "disabled",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "AWS_CONDITIONAL_PUT",
+            " DISABLED ",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "conditional_put",
+            "disabled",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "CONDITIONAL_PUT",
+            "Disabled",
+        )]));
     }
 }

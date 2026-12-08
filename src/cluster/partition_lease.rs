@@ -1875,12 +1875,6 @@ pub enum LeaseOutcome {
     },
 }
 
-/// Object-store home for generation-fenced partition leases. One fenced manifest
-/// log per `(tenant, collection)` under `{prefix}/{tenant}/{collection}/_manifests/`.
-///
-/// `prefix` must be rooted at the operator control plane (the lease registry is
-/// control-plane metadata — *who owns what*, never tenant data), e.g.
-/// `DrPathBuilder::operator_subprefix("leases")`.
 // ---- TD-MANIFEST-1: lease manifest retention knobs ----
 // Shared by post-commit `PMHEAD` pruning in `PartitionLeaseStore` and the
 // periodic `PartitionLeaseManager::spawn_prune_loop` in `shared_services.rs`.
@@ -1935,6 +1929,12 @@ pub(crate) fn lease_manifest_prune_interval_secs() -> u64 {
     parse_positive_u64(raw.as_deref(), 300)
 }
 
+/// Object-store home for generation-fenced partition leases. One fenced manifest
+/// log per `(tenant, collection)` under `{prefix}/{tenant}/{collection}/_manifests/`.
+///
+/// `prefix` must be rooted at the operator control plane (the lease registry is
+/// control-plane metadata — *who owns what*, never tenant data), e.g.
+/// `DrPathBuilder::operator_subprefix("leases")`.
 pub struct PartitionLeaseStore {
     store: ProximaObjectStore,
     prefix: String,

@@ -739,6 +739,9 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
         generation: u64,
         shards: &[(String, Vec<u8>)],
     ) -> Result<ShardCommit> {
+        // Clear any leftover prune candidates from an earlier aborted publish
+        // unconditionally before starting a new shard batch.
+        self.pending_shard_prunes.lock().clear();
         // Resolve every placement before the first PUT, so an unplaceable
         // account never leaves a half-written publish behind.
         let committers = shards
@@ -746,6 +749,7 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
             .map(|(account, _)| self.shard_committer(account))
             .collect::<Result<Vec<_>>>()?;
         let mut versions = std::collections::HashMap::with_capacity(shards.len());
+        let mut versioned_prunes = std::collections::HashMap::new();
         for ((account, bytes), committer) in shards.iter().zip(committers) {
             let parent = committer.latest_version().await.with_context(|| {
                 format!("reading catalog shard '{account}' head at {}", self.label)
@@ -759,7 +763,12 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                 CommitOutcome::Committed(version) => {
                     // Defer shard retention pruning until `commit_root` succeeds so
                     // an aborted/conflicted root commit can never delete a shard
-                    // version still pinned by the live published ROOT.
+                    // version still pinned by the live published ROOT. Only track
+                    // shards actually committed through PMHEAD so default-OFF legacy
+                    // prefixes pay zero extra GETs on stride commits.
+                    if committer.is_versioned_head() {
+                        versioned_prunes.insert(account.clone(), version);
+                    }
                     versions.insert(account.clone(), version);
                 }
                 CommitOutcome::Conflict { latest } => {
@@ -782,12 +791,7 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                 }
             }
         }
-        {
-            let mut pending = self.pending_shard_prunes.lock();
-            for (account, version) in &versions {
-                pending.insert(account.clone(), *version);
-            }
-        }
+        *self.pending_shard_prunes.lock() = versioned_prunes;
         Ok(ShardCommit::Committed(versions))
     }
 
@@ -797,6 +801,11 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
         expected_parent: Option<u64>,
         root_bytes: &[u8],
     ) -> Result<SnapshotWrite> {
+        // Drain pending shard prune candidates unconditionally BEFORE the root
+        // commit so an I/O error, cancellation, or conflict can never leave
+        // stale candidates for an unrelated tenant's subsequent publish to drain.
+        let shards_to_prune: Vec<(String, u64)> =
+            self.pending_shard_prunes.lock().drain().collect();
         // TD-SPINE-2 R4: CAS against the CALLER's checked parent, never a
         // fresh `latest_version()` read — a root another owner committed
         // after the caller's coverage check must refuse this commit
@@ -812,20 +821,29 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
             .with_context(|| format!("committing catalog snapshot root {}", self.label))?
         {
             CommitOutcome::Committed(version) => {
-                let shards_to_prune: Vec<(String, u64)> =
-                    self.pending_shard_prunes.lock().drain().collect();
                 self.best_effort_prune(&self.root_committer, version, "root")
                     .await;
-                for (account, shard_version) in shards_to_prune {
-                    self.best_effort_prune_shard(&account, shard_version).await;
+                if !shards_to_prune.is_empty()
+                    && let Ok((_, _, _, _, shard_index)) =
+                        crate::services::system_catalog_state::SystemCatalogState::decode_catalog_root(
+                            root_bytes,
+                        )
+                {
+                    // Defense-in-depth: only prune a shard log when the newly
+                    // committed root's shard index actually pins that account at
+                    // or above `shard_version`.
+                    for (account, shard_version) in shards_to_prune {
+                        if shard_index
+                            .get(&account)
+                            .is_some_and(|&pinned| pinned >= shard_version)
+                        {
+                            self.best_effort_prune_shard(&account, shard_version).await;
+                        }
+                    }
                 }
                 Ok(SnapshotWrite::Published { version })
             }
-            CommitOutcome::Conflict { .. } => {
-                // Root did not advance; discard unpublished shard prune candidates.
-                self.pending_shard_prunes.lock().clear();
-                Ok(SnapshotWrite::Fenced)
-            }
+            CommitOutcome::Conflict { .. } => Ok(SnapshotWrite::Fenced),
         }
     }
 
@@ -1656,7 +1674,8 @@ mod tests {
         assert_eq!(tip.version, 29);
         assert_eq!(tip.bytes, b"whole-29");
 
-        // 30 sharded (root + per-tenant shard) commits.
+        // 30 sharded (root + per-tenant shard) commits using real encoded roots.
+        let root_state = crate::services::system_catalog_state::SystemCatalogState::new();
         let mut root_parent = None;
         for i in 0..30u64 {
             counted.reset();
@@ -1668,11 +1687,11 @@ mod tests {
                 panic!("shard commit {i} must land");
             };
             assert_eq!(versions["acme"], i);
-            let root_payload = format!("root-{i}");
+            let mut index = std::collections::BTreeMap::new();
+            index.insert("acme".to_string(), i);
+            let root_payload = root_state.to_root_bytes(&index)?;
             assert_eq!(
-                store
-                    .commit_root(1, root_parent, root_payload.as_bytes())
-                    .await?,
+                store.commit_root(1, root_parent, &root_payload).await?,
                 SnapshotWrite::Published { version: i }
             );
             if i > 0 && !i.is_multiple_of(keep_k as u64) {
@@ -1754,6 +1773,88 @@ mod tests {
         // The live root still pins acme v0; v0 MUST remain readable!
         let pinned = store.read_shard_version("acme", 0).await?;
         assert_eq!(pinned.bytes, b"pinned-v0");
+        Ok(())
+    }
+
+    /// Wave 1.1 cross-tenant safety: if tenant `acme` commits shard v1..v2 and
+    /// its root publish aborts/fails, and then unrelated tenant `beta` commits
+    /// its own shard + root (which still pins `acme` at v0!), `acme@v0` MUST
+    /// NEVER be pruned by `beta`'s root commit.
+    #[tokio::test]
+    async fn pmhead_cross_tenant_failed_root_never_prunes_unrelated_pinned_shard() -> Result<()> {
+        let backing =
+            ProximaObjectStore::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+        let store = ObjectStoreSnapshotStore::new(
+            backing,
+            "memory:///",
+            DrPathBuilder::system_catalog_manifests_subprefix(),
+        )
+        .with_versioned_head(true)
+        .with_retention(2, std::time::Duration::ZERO);
+        let root_state = crate::services::system_catalog_state::SystemCatalogState::new();
+
+        // Publish root v0 pinning acme@0.
+        assert!(matches!(
+            store
+                .commit_shards(1, &[("acme".to_string(), b"acme-pinned-v0".to_vec())])
+                .await?,
+            ShardCommit::Committed(_)
+        ));
+        let mut idx0 = std::collections::BTreeMap::new();
+        idx0.insert("acme".to_string(), 0);
+        assert_eq!(
+            store
+                .commit_root(1, None, &root_state.to_root_bytes(&idx0)?)
+                .await?,
+            SnapshotWrite::Published { version: 0 }
+        );
+
+        // Tenant `acme` commits v1 and v2, then its publish ABORTS before commit_root!
+        assert!(matches!(
+            store
+                .commit_shards(1, &[("acme".to_string(), b"acme-aborted-v1".to_vec())])
+                .await?,
+            ShardCommit::Committed(_)
+        ));
+        assert!(matches!(
+            store
+                .commit_shards(1, &[("acme".to_string(), b"acme-aborted-v2".to_vec())])
+                .await?,
+            ShardCommit::Committed(_)
+        ));
+        // Now tenant `beta` commits its own shard v0 + root v1 that STILL pins `acme@0`!
+        assert!(matches!(
+            store
+                .commit_shards(1, &[("beta".to_string(), b"beta-v0".to_vec())])
+                .await?,
+            ShardCommit::Committed(_)
+        ));
+        let mut idx1 = std::collections::BTreeMap::new();
+        idx1.insert("acme".to_string(), 0);
+        idx1.insert("beta".to_string(), 0);
+        assert_eq!(
+            store
+                .commit_root(1, Some(0), &root_state.to_root_bytes(&idx1)?)
+                .await?,
+            SnapshotWrite::Published { version: 1 }
+        );
+
+        // Even if `commit_root` is called directly without clearing `pending_shard_prunes`
+        // (defense-in-depth), a root pinning `acme@0` must NOT prune `acme@2`!
+        store
+            .pending_shard_prunes
+            .lock()
+            .insert("acme".to_string(), 2);
+        assert_eq!(
+            store
+                .commit_root(1, Some(1), &root_state.to_root_bytes(&idx1)?)
+                .await?,
+            SnapshotWrite::Published { version: 2 }
+        );
+
+        // `acme@0` (still pinned by the live root) MUST remain readable!
+        let pinned = store.read_shard_version("acme", 0).await?;
+        assert_eq!(pinned.bytes, b"acme-pinned-v0");
         Ok(())
     }
 

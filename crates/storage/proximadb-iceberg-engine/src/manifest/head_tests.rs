@@ -1456,3 +1456,140 @@ async fn auto_versioned_head_legacy_fallback_reads_versions_older_than_auto_migr
         (6, Bytes::from_static(b"pmhead-36"))
     );
 }
+
+#[derive(Debug)]
+struct FailGetPathStore {
+    inner: Arc<InMemory>,
+    fail_path: Path,
+}
+
+impl std::fmt::Display for FailGetPathStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FailGetPathStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FailGetPathStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if path == &self.fail_path {
+            return Err(object_store::Error::Generic {
+                store: "FailGetPathStore",
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "injected 503 reading migration plan",
+                )),
+            });
+        }
+        self.inner.get_opts(path, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn read_versioned_propagates_migration_plan_io_errors_and_rejects_post_cutover_strays() {
+    let inner = Arc::new(InMemory::new());
+    let store = ProximaObjectStore::new(inner.clone());
+    let legacy = ManifestCommitter::new(store.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
+    // Seed 36 legacy versions so v0 is outside AUTO_MIGRATE_MAX_HISTORY (32).
+    for v in 0..36u64 {
+        let parent = v.checked_sub(1);
+        legacy
+            .commit_fenced(parent, 5, Bytes::from(format!("legacy-{v}")))
+            .await
+            .unwrap();
+    }
+    let pmhead = ManifestCommitter::new(store.clone(), PREFIX)
+        .with_legacy_encoding(LegacyEncoding::GenerationPrefixed)
+        .with_auto_versioned_head(true);
+    // Auto-upgrade at v36 (plan.expected_tip == 35), then advance to v38 and prune v36 archive.
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(35), 6, Bytes::from_static(b"pmhead-36"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(36)
+    );
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(36), 6, Bytes::from_static(b"pmhead-37"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(37)
+    );
+    assert_eq!(
+        pmhead
+            .commit_fenced(Some(37), 6, Bytes::from_static(b"pmhead-38"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(38)
+    );
+    pmhead.prune_retention(2, Duration::ZERO).await.unwrap();
+
+    // 1. Transient error reading `_publication.migration` MUST propagate Err
+    //    (not fall back to default `Plain` encoding and return corrupt bytes).
+    let failing = Arc::new(FailGetPathStore {
+        inner: inner.clone(),
+        fail_path: Path::from(format!("{PREFIX}/_publication.migration")),
+    });
+    let plain_reader_on_failing = ManifestCommitter::new(ProximaObjectStore::new(failing), PREFIX);
+    assert!(
+        matches!(
+            plain_reader_on_failing.read_fenced(0).await,
+            Err(StorageError::DiskIO(_))
+        ),
+        "transient error reading _publication.migration must propagate instead of corrupting decode"
+    );
+
+    // 2. Plant a stray post-cutover legacy slot at v36 (> plan.expected_tip == 35)
+    //    after v36's `_history/` archive was pruned: `read_fenced(36)` MUST return
+    //    `NotFound` instead of reading the stray post-cutover legacy file!
+    let mut stray = 99u64.to_be_bytes().to_vec();
+    stray.extend_from_slice(b"stray-post-cutover");
+    store
+        .put(
+            &Path::from(format!("{PREFIX}/v00000000000000000036.manifest")),
+            Bytes::from(stray),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(pmhead.read_fenced(36).await, Err(StorageError::NotFound(_))),
+        "version > plan.expected_tip must never fall back to a stray legacy vN.manifest"
+    );
+}

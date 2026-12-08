@@ -649,20 +649,36 @@ impl ManifestCommitter {
                     // objects untouched. If a caller (e.g. a live catalog root)
                     // requests an older version absent from `_history/`, fall
                     // back to the preserved legacy object.
+                    let plan_path = Path::from(format!("{}/_publication.migration", self.prefix));
+                    let encoding = match self.store.get(&plan_path).await {
+                        Ok(plan_bytes) => {
+                            let plan: MigrationPlan =
+                                serde_json::from_slice(&plan_bytes).map_err(|e| {
+                                    StorageError::Corruption(format!(
+                                        "manifest migration plan: {e}"
+                                    ))
+                                })?;
+                            if plan.authority == head.record.authority {
+                                // Never fall back to a stray post-cutover legacy slot
+                                // written above the migrated tip.
+                                if version > plan.expected_tip {
+                                    return Err(StorageError::NotFound(format!(
+                                        "manifest version {version}"
+                                    )));
+                                }
+                                plan.encoding
+                            } else {
+                                self.legacy_encoding
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => self.legacy_encoding,
+                        // Propagate transient I/O errors instead of silently falling
+                        // back to `self.legacy_encoding` (which could decode
+                        // GenerationPrefixed bytes as Plain).
+                        Err(e) => return Err(e),
+                    };
                     match self.read_legacy_manifest(version).await {
                         Ok(legacy_bytes) => {
-                            let plan_path =
-                                Path::from(format!("{}/_publication.migration", self.prefix));
-                            let encoding = match self.store.get(&plan_path).await {
-                                Ok(plan_bytes) => {
-                                    serde_json::from_slice::<MigrationPlan>(&plan_bytes)
-                                        .ok()
-                                        .filter(|p| p.authority == head.record.authority)
-                                        .map(|p| p.encoding)
-                                        .unwrap_or(self.legacy_encoding)
-                                }
-                                Err(_) => self.legacy_encoding,
-                            };
                             return Self::decode_legacy_with_encoding(encoding, &legacy_bytes);
                         }
                         Err(StorageError::NotFound(_)) => {
