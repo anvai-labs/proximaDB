@@ -241,6 +241,14 @@ fn build_session_template() -> datafusion::execution::session_state::SessionStat
     ctx.state()
 }
 
+/// Return a clone of the process-wide `SessionState` template for the current
+/// [`proximadb_functions::builtins`] generation.
+///
+/// **Shared-`RuntimeEnv` immutability invariant:** cloned sessions share the
+/// template's `Arc<RuntimeEnv>` (read-only defaults; callers MUST NOT mutate
+/// its object-store registry or runtime config per query — object stores are
+/// built per query via `TracingObjectStore` and tables register exclusively into
+/// the fresh per-query [`fresh_empty_catalog_list`]).
 fn template_session_state() -> datafusion::execution::session_state::SessionState {
     let current_gen = proximadb_functions::builtins().generation();
     {
@@ -256,6 +264,10 @@ fn template_session_state() -> datafusion::execution::session_state::SessionStat
     let mut guard = SESSION_TEMPLATE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Re-read the generation under the write lock so a concurrent
+    // `CREATE FUNCTION` does not race with template construction or stamp a
+    // stale generation tag.
+    let current_gen = proximadb_functions::builtins().generation();
     if let Some(cache) = guard.as_ref()
         && cache.registry_generation == current_gen
     {

@@ -100,12 +100,12 @@ use crate::datafusion::proxima_scan_exec::{ProximaScanExec, SplitReader};
 use crate::datafusion::proxima_table_provider::EngineType;
 use crate::storage::formats::FileSplit;
 
-/// Fail-explicit [`TableProvider`] for storage engines that do not yet have a
-/// DataFusion batch reader.
+/// Fail-explicit [`TableProvider`] for storage engines without a DataFusion
+/// batch reader.
 ///
 /// Registration and schema inspection succeed, while any scan returns
-/// [`DataFusionError::NotImplemented`] rather than silently yielding 0 rows for
-/// a populated collection.
+/// [`DataFusionError::Plan`] rather than silently yielding 0 rows for a
+/// populated collection.
 #[derive(Debug)]
 pub struct UnsupportedEngineTableProvider {
     table_name: String,
@@ -142,9 +142,9 @@ impl TableProvider for UnsupportedEngineTableProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        Err(DataFusionError::NotImplemented(format!(
-            "DataFusion table scan for collection '{}' is not implemented for storage engine {:?}",
-            self.table_name, self.engine_type
+        Err(DataFusionError::Plan(format!(
+            "storage engine {:?} for collection '{}' is unsupported for embedded DataFusion scans (supported: sst, helix, parquet)",
+            self.engine_type, self.table_name
         )))
     }
 }
@@ -270,25 +270,53 @@ pub mod common {
             .unwrap_or(0)
     }
 
-    /// Project an Arrow schema by optional column indices.
-    pub fn project_schema(schema: &SchemaRef, projection: Option<&[usize]>) -> SchemaRef {
+    /// Project an Arrow schema by optional column indices, failing closed on
+    /// out-of-bounds indices rather than silently dropping them.
+    pub fn project_schema(
+        schema: &SchemaRef,
+        projection: Option<&[usize]>,
+    ) -> datafusion::error::Result<SchemaRef> {
         match projection {
-            Some(proj) => {
-                let fields: Vec<Field> = proj
-                    .iter()
-                    .filter_map(|&i| schema.fields().get(i))
-                    .map(|f| f.as_ref().clone())
-                    .collect();
-                Arc::new(Schema::new(fields))
-            }
-            None => schema.clone(),
+            Some(proj) => Ok(Arc::new(schema.project(proj)?)),
+            None => Ok(schema.clone()),
         }
+    }
+
+    /// Resolve MVCC newest-version-per-`oid` across decoded segment records
+    /// using the canonical `ProximaRecord::version_key().supersedes()` order,
+    /// and ONLY THEN filter dead/expired records (`!r.is_dead(now_ns)`).
+    ///
+    /// Enforces Core Directives #16a and #16d: a newer tombstone in any segment
+    /// suppresses an older live copy in the same or another segment, and an
+    /// updated `oid` across segments is emitted once (newest version only).
+    pub fn resolve_newest_live_records(
+        records: Vec<proximadb_records::ProximaRecord>,
+        now_ns: i64,
+    ) -> Vec<proximadb_records::ProximaRecord> {
+        let mut newest_by_oid: std::collections::HashMap<String, proximadb_records::ProximaRecord> =
+            std::collections::HashMap::with_capacity(records.len());
+        for rec in records {
+            match newest_by_oid.entry(rec.oid.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(rec);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if rec.version_key().supersedes(&slot.get().version_key()) {
+                        slot.insert(rec);
+                    }
+                }
+            }
+        }
+        newest_by_oid
+            .into_values()
+            .filter(|r| !r.is_dead(now_ns))
+            .collect()
     }
 
     /// Convert decoded [`proximadb_records::ProximaRecord`]s into Arrow
     /// [`arrow_array::RecordBatch`]es conforming to [`vector_collection_schema`],
-    /// filtering dead/expired records (`ProximaRecord::is_dead`) and applying
-    /// optional column projection and batch chunking.
+    /// validating `projection` upfront, filtering dead/expired records
+    /// (`ProximaRecord::is_dead`), and applying column projection and batch chunking.
     pub fn records_to_vector_batches(
         records: &[proximadb_records::ProximaRecord],
         full_schema: &SchemaRef,
@@ -304,6 +332,9 @@ pub mod common {
         };
         use datafusion::error::DataFusionError;
         use proximadb_records::ProximaTreeNode;
+
+        // Validate projection indices before any early empty-result return.
+        let _validated_schema = project_schema(full_schema, projection)?;
 
         let live: Vec<&proximadb_records::ProximaRecord> =
             records.iter().filter(|r| !r.is_dead(now_ns)).collect();
@@ -462,10 +493,23 @@ mod tests {
             .unwrap()
             .collect()
             .await
-            .expect_err("unsupported engine scan must fail explicitly with NotImplemented");
+            .expect_err("unsupported engine scan must fail explicitly with Plan error");
         assert!(
-            matches!(err, DataFusionError::NotImplemented(_)),
-            "expected NotImplemented, got: {err:?}"
+            matches!(err, DataFusionError::Plan(_))
+                && err
+                    .to_string()
+                    .contains("unsupported for embedded DataFusion scans"),
+            "expected explicit Plan error for unsupported engine, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn project_schema_and_batches_reject_out_of_bounds_projection() {
+        let schema = vector_collection_schema(4);
+        assert!(project_schema(&schema, Some(&[99])).is_err());
+        assert!(
+            records_to_vector_batches(&[], &schema, 4, Some(&[99]), 16, 0).is_err(),
+            "out-of-bounds projection must fail even when records slice is empty"
         );
     }
 }

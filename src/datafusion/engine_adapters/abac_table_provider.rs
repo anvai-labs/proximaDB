@@ -144,7 +144,19 @@ fn lower_comparison(
     required_cols: &mut HashSet<usize>,
 ) -> Result<Expr, String> {
     let Ok(col_idx) = schema.index_of(field) else {
-        // Absent field: presence tests are decided by absence; every value
+        // Case-only column drift (e.g. policy references "DEPT" while schema has
+        // "dept"): fail closed to Volcano rather than treating the column as
+        // absent (which would turn `IsNull`/`NotExists` into `lit(true)`).
+        if schema
+            .fields()
+            .iter()
+            .any(|f| f.name().eq_ignore_ascii_case(field))
+        {
+            return Err(format!(
+                "ABAC predicate field '{field}' differs only by case from a schema column"
+            ));
+        }
+        // Truly absent field: presence tests are decided by absence; every value
         // comparison evaluates to SQL UNKNOWN (NULL → deny even under NOT).
         return Ok(match operator {
             ComparisonOperator::IsNull | ComparisonOperator::NotExists => lit(true),
@@ -155,6 +167,19 @@ fn lower_comparison(
 
     required_cols.insert(col_idx);
     let field_dt = schema.field(col_idx).data_type();
+    // Non-finite floats (`NaN`, `±Inf`) convert to JSON `Null` (`UNKNOWN → deny`)
+    // in Volcano's canonical strict security walker, whereas Arrow/DataFusion uses
+    // IEEE `total_cmp` (`+NaN > finite`, `NaN != x`, `NaN IS NOT NULL`). Decline
+    // all predicates touching floating-point columns so they fall back fail-closed
+    // to Volcano with exact semantic parity.
+    if matches!(
+        field_dt,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    ) {
+        return Err(format!(
+            "floating-point column '{field}' ({field_dt:?}) is not lowered to DataFusion"
+        ));
+    }
     let col_expr = Expr::Column(Column::from_name(field));
 
     match operator {
@@ -306,22 +331,6 @@ fn lower_typed_scalar_pair(
         | DataType::UInt16
         | DataType::UInt32
         | DataType::UInt64 => lower_integer_scalar(col_expr, field_dt, value),
-        DataType::Float32 => match value.as_f64() {
-            Some(f) if f.is_finite() => Ok(TypedComparison::Comparable(
-                cast(col_expr.clone(), DataType::Float64),
-                ScalarValue::Float64(Some(f)),
-            )),
-            Some(_) => Err("non-finite float literal in ABAC predicate".to_string()),
-            None => Ok(TypedComparison::Incomparable),
-        },
-        DataType::Float64 => match value.as_f64() {
-            Some(f) if f.is_finite() => Ok(TypedComparison::Comparable(
-                col_expr.clone(),
-                ScalarValue::Float64(Some(f)),
-            )),
-            Some(_) => Err("non-finite float literal in ABAC predicate".to_string()),
-            None => Ok(TypedComparison::Incomparable),
-        },
         other => Err(format!(
             "unsupported Arrow column type {other:?} for ABAC predicate lowering"
         )),
@@ -857,6 +866,159 @@ mod tests {
         assert!(
             err.to_string().contains(ABAC_PARQUET_DECLINE_MARKER),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn abac_float_column_declines_fail_closed() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("score32", DataType::Float32, true),
+            Field::new("score64", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(arrow_array::Float32Array::from(vec![Some(f32::NAN)])),
+                Arc::new(arrow_array::Float64Array::from(vec![Some(f64::INFINITY)])),
+            ],
+        )
+        .unwrap();
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+
+        for (field, op, val) in [
+            (
+                "score64",
+                ComparisonOperator::GreaterThanOrEqual,
+                json!(3.0),
+            ),
+            ("score64", ComparisonOperator::NotEquals, json!(5.0)),
+            ("score64", ComparisonOperator::IsNotNull, json!(null)),
+            ("score64", ComparisonOperator::IsNull, json!(null)),
+            ("score32", ComparisonOperator::Equals, json!(1.0)),
+            ("score32", ComparisonOperator::IsNotNull, json!(null)),
+        ] {
+            let filter = FilterExpression::Comparison {
+                field: field.to_string(),
+                operator: op.clone(),
+                value: val,
+            };
+            let err =
+                AbacTableProvider::wrap(table.clone(), &ParquetTableAbacPolicy::Restricted(filter))
+                    .expect_err("float column ABAC predicate must fail closed to Volcano");
+            assert!(
+                err.to_string().contains(ABAC_PARQUET_DECLINE_MARKER),
+                "field={field} op={op:?}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn abac_case_mismatched_column_declines_fail_closed() {
+        for (op, val) in [
+            (ComparisonOperator::IsNull, json!(null)),
+            (ComparisonOperator::NotExists, json!(null)),
+            (ComparisonOperator::Equals, json!("eng")),
+        ] {
+            let filter = FilterExpression::Comparison {
+                field: "DEPT".to_string(),
+                operator: op.clone(),
+                value: val,
+            };
+            let err = AbacTableProvider::wrap(
+                sample_table(),
+                &ParquetTableAbacPolicy::Restricted(filter),
+            )
+            .expect_err("case-only column drift must decline fail-closed");
+            assert!(
+                err.to_string().contains(ABAC_PARQUET_DECLINE_MARKER),
+                "op={op:?}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn abac_pure_count_star_empty_projection_enforced() {
+        let filter = FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: json!("eng"),
+        };
+        let provider =
+            AbacTableProvider::wrap(sample_table(), &ParquetTableAbacPolicy::Restricted(filter))
+                .unwrap();
+
+        let ctx = SessionContext::new();
+        ctx.register_table("emp", provider).unwrap();
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM emp")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn abac_over_olap_merge_table_filters_both_base_and_wal_delta() {
+        use crate::query::execution::layer_a::olap_merge::OlapMergeTable;
+
+        // Base Parquet snapshot has ids 1 (eng), 2 (hr), 3 (eng).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("dept", DataType::Utf8, true),
+        ]));
+        let base_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    Some("eng"),
+                    Some("hr"),
+                    Some("eng"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let base: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema.clone(), vec![vec![base_batch]]).unwrap());
+
+        // WAL delta:
+        // - id=1 updated from 'eng' -> 'hr' (must be hidden by ABAC post-merge!)
+        // - id=3 deleted (suppressed, no append row)
+        // - id=4 newly inserted in 'eng' (must be visible!)
+        // - id=5 newly inserted in 'hr' (must be hidden by ABAC!)
+        let suppress = HashSet::from(["1".to_string(), "3".to_string()]);
+        let append_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 4, 5])),
+                Arc::new(StringArray::from(vec![Some("hr"), Some("eng"), Some("hr")])),
+            ],
+        )
+        .unwrap();
+        let merged =
+            Arc::new(OlapMergeTable::try_new(base, "id", suppress, vec![append_batch]).unwrap());
+        let filter = FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: json!("eng"),
+        };
+        let governed =
+            AbacTableProvider::wrap(merged, &ParquetTableAbacPolicy::Restricted(filter)).unwrap();
+
+        assert_eq!(
+            query_ids(governed, "SELECT id FROM emp WHERE dept = 'hr' OR 1 = 1").await,
+            vec![4]
         );
     }
 }

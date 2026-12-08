@@ -71,7 +71,8 @@ use crate::storage::formats::{CacheStatus, ColumnBounds, FileSplit, StorageTier}
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
 use super::common::{
-    current_time_ns, project_schema, records_to_vector_batches, vector_collection_schema,
+    current_time_ns, project_schema, records_to_vector_batches, resolve_newest_live_records,
+    vector_collection_schema,
 };
 
 // ============================================================================
@@ -285,16 +286,39 @@ impl TableProvider for SstTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        // Discover files and generate splits
-        let files = self.discover_files().await?;
-        let splits = self.generate_splits_from_files(&files, filters).await?;
+        // Validate projection indices upfront even when the collection has no segments.
+        let _ = project_schema(&self.schema, projection)?;
 
-        // Create split reader (engine-specific part) and build the plan
-        let reader = Arc::new(SstSplitReader::new(
-            self.schema.clone(),
-            self.filesystem_factory.clone(),
-            self.info.dimension,
-        ));
+        // Discover all published segment files and execute a single collection-wide
+        // MVCC-merged split so newer tombstones/updates in one segment always
+        // supersede older copies in other segments (Core Directives #16a/#16d).
+        let files = self.discover_files().await?;
+        let (splits, reader) = if files.is_empty() {
+            (
+                Vec::new(),
+                Arc::new(SstSplitReader::new(
+                    self.schema.clone(),
+                    self.filesystem_factory.clone(),
+                    self.info.dimension,
+                )),
+            )
+        } else {
+            let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+            let total_records: u64 = files.iter().map(|f| f.record_count).sum();
+            let file_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+            let merged_split =
+                FileSplit::new_block(self.base_path.clone(), 0, 0, total_bytes, total_records)
+                    .with_object_size(total_bytes);
+            (
+                vec![merged_split],
+                Arc::new(SstSplitReader::for_collection_files(
+                    self.schema.clone(),
+                    self.filesystem_factory.clone(),
+                    self.info.dimension,
+                    file_paths,
+                )),
+            )
+        };
 
         super::build_scan_exec(
             self.schema.clone(),
@@ -364,10 +388,14 @@ pub struct SstSplitReader {
     filesystem_factory: Arc<FilesystemFactory>,
     /// Vector dimension (for validation)
     dimension: usize,
+    /// When set, `read_split` decodes all listed segments and resolves MVCC
+    /// newest-version-per-`oid` across the entire collection before dead-record
+    /// filtering. When `None`, reads only `split.file_path` (still MVCC-merged).
+    collection_files: Option<Vec<String>>,
 }
 
 impl SstSplitReader {
-    /// Create a new SST split reader.
+    /// Create a new SST split reader for single-split reads.
     pub fn new(
         schema: SchemaRef,
         filesystem_factory: Arc<FilesystemFactory>,
@@ -377,6 +405,23 @@ impl SstSplitReader {
             schema,
             filesystem_factory,
             dimension,
+            collection_files: None,
+        }
+    }
+
+    /// Create an SST split reader that merges MVCC versions across all `files`
+    /// in the collection before applying dead-record filtering.
+    pub fn for_collection_files(
+        schema: SchemaRef,
+        filesystem_factory: Arc<FilesystemFactory>,
+        dimension: usize,
+        files: Vec<String>,
+    ) -> Self {
+        Self {
+            schema,
+            filesystem_factory,
+            dimension,
+            collection_files: Some(files),
         }
     }
 }
@@ -394,38 +439,44 @@ impl SplitReader for SstSplitReader {
             split.split_id, split.file_path, split.offset, split.length, split.statistics.row_count
         );
 
-        let bytes = self
-            .filesystem_factory
-            .read_resident(&split.file_path)
-            .await
+        let output_schema = project_schema(&self.schema, projection)?;
+
+        let paths: Vec<&str> = match &self.collection_files {
+            Some(files) => files.iter().map(String::as_str).collect(),
+            None => vec![split.file_path.as_str()],
+        };
+
+        let mut all_records = Vec::new();
+        for path in paths {
+            let bytes = self
+                .filesystem_factory
+                .read_resident(path)
+                .await
+                .map_err(|e| {
+                    DataFusionError::Execution(format!("SST split read of '{path}' failed: {e}"))
+                })?;
+
+            let records = crate::storage::engines::sst::segment_format::read_segment_records(
+                &bytes,
+                &[],
+                &[],
+                None,
+            )
             .map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "SST split read of '{}' failed: {e}",
-                    split.file_path
-                ))
+                DataFusionError::Execution(format!("SST segment decode of '{path}' failed: {e}"))
             })?;
+            all_records.extend(records);
+        }
 
-        let records = crate::storage::engines::sst::segment_format::read_segment_records(
-            &bytes,
-            &[],
-            &[],
-            None,
-        )
-        .map_err(|e| {
-            DataFusionError::Execution(format!(
-                "SST segment decode of '{}' failed: {e}",
-                split.file_path
-            ))
-        })?;
-
-        let output_schema = project_schema(&self.schema, projection);
+        let now_ns = current_time_ns();
+        let live_records = resolve_newest_live_records(all_records, now_ns);
         let batches = records_to_vector_batches(
-            &records,
+            &live_records,
             &self.schema,
             self.dimension,
             projection,
             batch_size,
-            current_time_ns(),
+            now_ns,
         )?;
 
         let stream = SstBlockStream::from_batches(output_schema, split.clone(), batches);
@@ -684,6 +735,105 @@ mod tests {
         assert!(
             res.is_err(),
             "corrupt SST segment must fail explicitly, never return 0 rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn sst_table_provider_cross_segment_mvcc_suppresses_tombstone_and_deduplicates_updates() {
+        use crate::storage::engines::sst::segment_format::write_pax_segment;
+        use arrow_array::{Array, Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use proximadb_block_format::VectorQuant;
+        use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_rec = |oid: &str,
+                        vec: Vec<f32>,
+                        version: u64,
+                        updated_at_ns: i64,
+                        valid_to_ns: Option<i64>| {
+            let dim = vec.len() as u32;
+            ProximaRecord {
+                oid: oid.to_string(),
+                tenant_id: "t1".to_string(),
+                created_at_ns: 1_000,
+                updated_at_ns,
+                valid_to_ns,
+                record_version: version,
+                embeddings: vec![EmbeddingCell::new_fp32("default", "dense", dim, vec)],
+                ..Default::default()
+            }
+        };
+
+        // Older segment (L1): v1 live @ ver 1, v2 live @ ver 1.
+        write_pax_segment(
+            &tmp.path().join("seg_0001_old.pax"),
+            &[
+                make_rec("v1", vec![1.0, 0.0, 0.0, 0.0], 1, 100, None),
+                make_rec("v2", vec![0.0, 1.0, 0.0, 0.0], 1, 100, None),
+            ],
+            "vecs_mvcc",
+            1,
+            VectorQuant::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Newer segment (L0): v1 tombstoned @ ver 2, v2 updated @ ver 2.
+        write_pax_segment(
+            &tmp.path().join("seg_0002_new.pax"),
+            &[
+                make_rec("v1", vec![1.0, 0.0, 0.0, 0.0], 2, 200, Some(0)),
+                make_rec("v2", vec![0.0, 0.0, 1.0, 0.0], 2, 200, None),
+            ],
+            "vecs_mvcc",
+            1,
+            VectorQuant::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("vecs_mvcc".to_string(), 4, EngineType::Sst)
+            .with_base_path(tmp.path().display().to_string());
+        let provider = Arc::new(SstTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("vecs_mvcc", provider).unwrap();
+
+        let batches = ctx
+            .sql("SELECT id, updated_at FROM vecs_mvcc ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let updated_ats = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..ids.len() {
+                rows.push((ids.value(i).to_string(), updated_ats.value(i)));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![("v2".to_string(), 200)],
+            "v1 must be suppressed by its newer tombstone and v2 must appear once at updated_at=200"
         );
     }
 }

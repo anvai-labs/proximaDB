@@ -230,9 +230,19 @@ pub(crate) fn decode_helix_sstable_records(
             file_data.len()
         );
     }
-    let mut cursor = std::io::Cursor::new(file_data);
+    let magic = &file_data[0..4];
+    if magic != crate::storage::engines::constants::HELIX_MAGIC {
+        anyhow::bail!(
+            "invalid HELIX magic bytes: got {magic:?}, expected {:?}",
+            crate::storage::engines::constants::HELIX_MAGIC
+        );
+    }
+    let version = u32::from_le_bytes([file_data[4], file_data[5], file_data[6], file_data[7]]);
+    if !matches!(version, 1 | 2) {
+        anyhow::bail!("unsupported HELIX segment format version {version}");
+    }
 
-    // Skip magic and version
+    let mut cursor = std::io::Cursor::new(file_data);
     cursor.set_position(8);
 
     // Read number of blocks
@@ -763,5 +773,32 @@ mod newest_live_copy_tests {
         .map(|r| r.record_version);
         assert_eq!(got, Some(3));
         assert!(newest_live_copy(Vec::new(), now).is_none());
+    }
+
+    #[test]
+    fn decode_helix_sstable_records_rejects_bad_magic_and_unknown_version() {
+        use super::decode_helix_sstable_records;
+
+        // 12-byte zeroed file with num_blocks == 0 and bad magic must fail explicitly.
+        let zeroed = [0u8; 12];
+        let err = decode_helix_sstable_records(&zeroed)
+            .expect_err("bad-magic zero-block HELIX file must fail");
+        assert!(
+            err.to_string().contains("invalid HELIX magic"),
+            "unexpected error: {err}"
+        );
+
+        // Valid magic with unsupported version must also fail explicitly.
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(&crate::storage::engines::constants::HELIX_MAGIC);
+        bad_ver.extend_from_slice(&99u32.to_le_bytes());
+        bad_ver.extend_from_slice(&0u32.to_le_bytes());
+        let err = decode_helix_sstable_records(&bad_ver)
+            .expect_err("unsupported HELIX format version must fail");
+        assert!(
+            err.to_string()
+                .contains("unsupported HELIX segment format version"),
+            "unexpected error: {err}"
+        );
     }
 }
