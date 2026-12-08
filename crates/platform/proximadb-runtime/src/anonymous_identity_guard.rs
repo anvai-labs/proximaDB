@@ -1131,6 +1131,36 @@ mod tests {
             "test router (inside a test module)",
         ),
         (
+            "src/network/middleware/metrics.rs",
+            "/api/v2/items",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/collections",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/echo",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/experiments/list",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/health",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/ping",
+            "test router (inside a test module)",
+        ),
+        (
             "src/index/axis/eventlog/service_interface.rs",
             "/health",
             "not mounted (no caller of create_router)",
