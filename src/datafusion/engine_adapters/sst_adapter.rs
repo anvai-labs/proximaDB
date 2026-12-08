@@ -45,6 +45,7 @@
 
 #![allow(dead_code)] // forward-scaffolding fields pending wiring
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -69,7 +70,9 @@ use crate::datafusion::proxima_table_provider::{
 use crate::storage::formats::{CacheStatus, ColumnBounds, FileSplit, StorageTier};
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
-use super::common::vector_collection_schema;
+use super::common::{
+    current_time_ns, project_schema, records_to_vector_batches, vector_collection_schema,
+};
 
 // ============================================================================
 // SST Table Provider
@@ -174,17 +177,20 @@ impl SstTableProvider {
             Err(e) => return Err(DataFusionError::External(Box::new(e))),
         };
 
+        let base = self.base_path.trim_end_matches('/');
         let mut files = Vec::new();
         for entry in entries {
-            // Only process .sst files
-            if !entry.name.ends_with(".sst") {
+            // Process published `.sst` and `.pax` segment files (skip staging files).
+            let is_segment = entry.name.ends_with(".sst") || entry.name.ends_with(".pax");
+            if !is_segment
+                || !crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(&self.base_path, &entry)
+            {
                 continue;
             }
 
-            let file_path = format!("{}/{}", self.base_path, entry.name);
+            let file_path = format!("{base}/{}", entry.name);
 
-            // For now, use heuristics based on file size
-            // In production, this would read actual SST file headers
             let size_bytes = entry.metadata.size;
             let estimated_block_size = 64 * 1024; // 64KB default block size
             let block_count = (size_bytes as usize / estimated_block_size).max(1);
@@ -192,7 +198,7 @@ impl SstTableProvider {
             // Estimate record count based on vector size
             let vector_size = self.info.dimension * 4; // f32 = 4 bytes
             let record_overhead = 128; // ID, metadata, timestamps
-            let bytes_per_record = vector_size + record_overhead;
+            let bytes_per_record = (vector_size + record_overhead).max(1);
             let record_count = size_bytes / bytes_per_record as u64;
 
             files.push(SstFileMetadata {
@@ -224,47 +230,31 @@ impl SstTableProvider {
 
     /// Generate splits from discovered files.
     ///
-    /// Each SST block becomes a separate split for parallel reading.
+    /// Emits one segment-level split per SST/PAX file so each file is decoded
+    /// once via the canonical segment reader (PAX / ProximaBlock / Parquet)
+    /// without duplicating rows across synthetic byte-offset slices.
     async fn generate_splits_from_files(
         &self,
         files: &[SstFileMetadata],
         _filters: &[Expr],
     ) -> DFResult<Vec<FileSplit>> {
-        let mut splits = Vec::new();
+        let mut splits = Vec::with_capacity(files.len());
 
         for file in files {
-            // Create a split for each block in the file
-            for block_id in 0..file.block_count {
-                let offset = (block_id * file.block_size) as u64;
-                let length = file.block_size as u64;
-                let records_per_block = file.record_count / file.block_count.max(1) as u64;
+            let mut split =
+                FileSplit::new_block(file.path.clone(), 0, 0, file.size_bytes, file.record_count)
+                    .with_object_size(file.size_bytes);
 
-                let mut split = FileSplit::new_block(
-                    file.path.clone(),
-                    block_id as u32,
-                    offset,
-                    length,
-                    records_per_block,
-                );
-
-                // Bloom filter bytes are NOT attached here. This used to set
-                // `Some(vec![])` when `file.has_bloom_filter`, but an empty
-                // `Some` is not `None` to a downstream pruner: a consumer that
-                // checks `.is_some()` before pruning sees a filter that matches
-                // nothing. `None` honestly means "no filter available at plan
-                // time"; see TD-FACADE-1.
-
-                // Copy column statistics if available
-                if !file.column_stats.is_empty() {
-                    split.statistics.column_stats = file.column_stats.clone();
-                }
-
-                // Set cache status based on storage tier
-                split.locality.storage_tier = StorageTier::Hot;
-                split.locality.cache_status = CacheStatus::Unknown;
-
-                splits.push(split);
+            // Copy column statistics if available
+            if !file.column_stats.is_empty() {
+                split.statistics.column_stats = file.column_stats.clone();
             }
+
+            // Set cache status based on storage tier
+            split.locality.storage_tier = StorageTier::Hot;
+            split.locality.cache_status = CacheStatus::Unknown;
+
+            splits.push(split);
         }
 
         trace!(
@@ -400,19 +390,45 @@ impl SplitReader for SstSplitReader {
         batch_size: usize,
     ) -> DFResult<SendableRecordBatchStream> {
         debug!(
-            "SST: Reading split {} (offset={}, length={}, records={:?})",
-            split.split_id, split.offset, split.length, split.statistics.row_count
+            "SST: Reading split {} (path={}, offset={}, length={}, records={:?})",
+            split.split_id, split.file_path, split.offset, split.length, split.statistics.row_count
         );
 
-        // Create stream that will read from the SST file
-        let stream = SstBlockStream::new(
-            self.schema.clone(),
-            split.clone(),
-            projection.map(|p| p.to_vec()),
+        let bytes = self
+            .filesystem_factory
+            .read_resident(&split.file_path)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "SST split read of '{}' failed: {e}",
+                    split.file_path
+                ))
+            })?;
+
+        let records = crate::storage::engines::sst::segment_format::read_segment_records(
+            &bytes,
+            &[],
+            &[],
+            None,
+        )
+        .map_err(|e| {
+            DataFusionError::Execution(format!(
+                "SST segment decode of '{}' failed: {e}",
+                split.file_path
+            ))
+        })?;
+
+        let output_schema = project_schema(&self.schema, projection);
+        let batches = records_to_vector_batches(
+            &records,
+            &self.schema,
+            self.dimension,
+            projection,
             batch_size,
-            self.filesystem_factory.clone(),
-        );
+            current_time_ns(),
+        )?;
 
+        let stream = SstBlockStream::from_batches(output_schema, split.clone(), batches);
         Ok(Box::pin(stream))
     }
 
@@ -437,53 +453,24 @@ impl SplitReader for SstSplitReader {
 // SST Block Stream
 // ============================================================================
 
-/// RecordBatch stream for reading SST blocks.
-///
-/// Reads blocks from SST files and yields RecordBatches.
+/// RecordBatch stream for reading decoded SST/PAX segment batches.
 pub struct SstBlockStream {
     /// Output schema (after projection)
     schema: SchemaRef,
     /// Split being read
     split: FileSplit,
-    /// Column projection
-    projection: Option<Vec<usize>>,
-    /// Target batch size
-    batch_size: usize,
-    /// Filesystem factory
-    filesystem_factory: Arc<FilesystemFactory>,
-    /// Whether the stream has finished
-    finished: bool,
+    /// Pending decoded batches to yield
+    batches: VecDeque<RecordBatch>,
     /// Records yielded so far
     records_yielded: u64,
 }
 
 impl SstBlockStream {
-    fn new(
-        schema: SchemaRef,
-        split: FileSplit,
-        projection: Option<Vec<usize>>,
-        batch_size: usize,
-        filesystem_factory: Arc<FilesystemFactory>,
-    ) -> Self {
-        // Apply projection to schema
-        let output_schema = if let Some(ref proj) = projection {
-            let fields: Vec<_> = proj
-                .iter()
-                .filter_map(|&i| schema.fields().get(i))
-                .map(|f| f.as_ref().clone())
-                .collect();
-            Arc::new(arrow_schema::Schema::new(fields))
-        } else {
-            schema
-        };
-
+    fn from_batches(schema: SchemaRef, split: FileSplit, batches: VecDeque<RecordBatch>) -> Self {
         Self {
-            schema: output_schema,
+            schema,
             split,
-            projection,
-            batch_size,
-            filesystem_factory,
-            finished: false,
+            batches,
             records_yielded: 0,
         }
     }
@@ -493,25 +480,10 @@ impl Stream for SstBlockStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
-            return Poll::Ready(None);
+        if let Some(batch) = self.batches.pop_front() {
+            self.records_yielded += batch.num_rows() as u64;
+            return Poll::Ready(Some(Ok(batch)));
         }
-
-        // For this implementation, we mark as finished after first poll
-        // A real implementation would read from the SST file and return batches
-        //
-        // The actual SST reading logic would:
-        // 1. Open the SST file using filesystem_factory
-        // 2. Seek to the block at self.split.offset
-        // 3. Read self.split.length bytes
-        // 4. Decode the ProximaBlock format
-        // 5. Convert to Arrow RecordBatch
-        // 6. Apply projection if specified
-        //
-        // This would be implemented using the existing SST reader code in:
-        // src/storage/engines/impls/sst/readers/
-
-        self.finished = true;
 
         trace!(
             "SST: Stream finished for split {} (yielded {} records)",
@@ -591,5 +563,127 @@ mod tests {
         assert_eq!(info.storage_size_bytes, 1024 * 1024 * 500);
         assert_eq!(info.file_count, 25);
         assert_eq!(info.avg_vector_size_bytes(), 768 * 4);
+    }
+
+    #[tokio::test]
+    async fn sst_table_provider_reads_real_rows_from_flushed_pax_segment() {
+        use crate::storage::engines::sst::segment_format::write_pax_segment;
+        use arrow_array::{Array, Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use proximadb_block_format::VectorQuant;
+        use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_rec = |oid: &str, vec: Vec<f32>, tag: &str, valid_to_ns: Option<i64>| {
+            let dim = vec.len() as u32;
+            let mut rec = ProximaRecord {
+                oid: oid.to_string(),
+                tenant_id: "t1".to_string(),
+                created_at_ns: 1_000,
+                updated_at_ns: 2_000,
+                valid_to_ns,
+                record_version: 7,
+                embeddings: vec![EmbeddingCell::new_fp32("default", "dense", dim, vec)],
+                ..Default::default()
+            };
+            rec.props.insert(
+                "tag".to_string(),
+                ProximaTreeNode::Value(proximadb_data_model::ProximaValue::String(tag.to_string())),
+            );
+            rec
+        };
+
+        let records = vec![
+            make_rec("v1", vec![1.0, 2.0, 3.0, 4.0], "alpha", None),
+            make_rec("v2", vec![5.0, 6.0, 7.0, 8.0], "beta", None),
+            // Tombstoned record must be filtered out on read.
+            make_rec("v3_dead", vec![9.0, 9.0, 9.0, 9.0], "gone", Some(0)),
+        ];
+        write_pax_segment(
+            &tmp.path().join("seg_0001.pax"),
+            &records,
+            "vecs",
+            1,
+            VectorQuant::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("vecs".to_string(), 4, EngineType::Sst)
+            .with_base_path(tmp.path().display().to_string());
+        let provider = Arc::new(SstTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("vecs", provider).unwrap();
+
+        let batches = ctx
+            .sql("SELECT id, version FROM vecs ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                ids.push(col.value(i).to_string());
+            }
+        }
+        assert_eq!(ids, vec!["v1".to_string(), "v2".to_string()]);
+
+        let cnt = ctx
+            .sql("SELECT COUNT(*) FROM vecs")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let count_val = cnt[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count_val, 2);
+    }
+
+    #[tokio::test]
+    async fn sst_table_provider_fails_explicitly_on_corrupt_segment() {
+        use datafusion::prelude::SessionContext;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("corrupt.sst"), b"not-a-valid-segment").unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("bad_sst".to_string(), 4, EngineType::Sst);
+        let provider = Arc::new(SstTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("bad_sst", provider).unwrap();
+        let res = ctx
+            .sql("SELECT id FROM bad_sst")
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(
+            res.is_err(),
+            "corrupt SST segment must fail explicitly, never return 0 rows"
+        );
     }
 }

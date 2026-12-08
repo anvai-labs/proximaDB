@@ -220,15 +220,16 @@ pub fn newest_live_copy(
     (!newest.is_dead(now_ns)).then_some(newest)
 }
 
-/// Read every row from a HELIX segment, including dead copies.
-pub(super) async fn read_sstable_records(
-    filesystem: &dyn FileSystem,
-    path: &std::path::Path,
+/// Decode every row from raw HELIX segment bytes, including dead copies.
+pub(crate) fn decode_helix_sstable_records(
+    file_data: &[u8],
 ) -> Result<Vec<proximadb_records::ProximaRecord>> {
-    // Read file data
-    let file_data = filesystem
-        .read(path.to_str().context("invalid HELIX segment path")?)
-        .await?;
+    if file_data.len() < 12 {
+        anyhow::bail!(
+            "HELIX segment too short ({} bytes, need at least 12)",
+            file_data.len()
+        );
+    }
     let mut cursor = std::io::Cursor::new(file_data);
 
     // Skip magic and version
@@ -264,6 +265,18 @@ pub(super) async fn read_sstable_records(
     }
 
     Ok(records)
+}
+
+/// Read every row from a HELIX segment, including dead copies.
+pub(super) async fn read_sstable_records(
+    filesystem: &dyn FileSystem,
+    path: &std::path::Path,
+) -> Result<Vec<proximadb_records::ProximaRecord>> {
+    // Read file data
+    let file_data = filesystem
+        .read(path.to_str().context("invalid HELIX segment path")?)
+        .await?;
+    decode_helix_sstable_records(&file_data)
 }
 
 /// Find a specific vector by ID

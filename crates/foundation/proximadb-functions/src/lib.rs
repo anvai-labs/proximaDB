@@ -164,12 +164,22 @@ impl std::fmt::Debug for AggregateFunctionDef {
 pub struct ProximaFunctionRegistry {
     scalars: DashMap<String, Arc<ScalarFunctionDef>>,
     aggregates: DashMap<String, Arc<AggregateFunctionDef>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ProximaFunctionRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonically increasing counter bumped on every scalar/aggregate
+    /// registration. Consumers that cache derived function tables (e.g. the
+    /// DataFusion `SessionState` template) compare this against their cached
+    /// generation so runtime `CREATE FUNCTION` additions are picked up
+    /// immediately without re-registering builtins on every query.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A registry preloaded with the builtin scalar + aggregate functions.
@@ -184,6 +194,8 @@ impl ProximaFunctionRegistry {
     pub fn register_scalar(&self, def: ScalarFunctionDef) {
         let key = def.signature.name.to_ascii_lowercase();
         self.scalars.insert(key, Arc::new(def));
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Register the same scalar under an alias name (e.g. `ucase` → `upper`).
@@ -205,6 +217,8 @@ impl ProximaFunctionRegistry {
             .map(|def| def.clone());
         if let Some(def) = target_def {
             self.scalars.insert(alias.to_ascii_lowercase(), def);
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -231,6 +245,8 @@ impl ProximaFunctionRegistry {
     pub fn register_aggregate(&self, def: AggregateFunctionDef) {
         let key = def.signature.name.to_ascii_lowercase();
         self.aggregates.insert(key, Arc::new(def));
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Look up an aggregate function by name (case-insensitive).
