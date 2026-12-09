@@ -158,7 +158,12 @@ use datafusion::prelude::*;
 /// - Custom vector distance functions (cosine, euclidean, dot_product)
 /// - Optimizer rules for predicate pushdown
 pub fn create_session_context() -> datafusion::error::Result<SessionContext> {
-    build_session_context(None, None, proximadb_runtime::OwnedPortIdentity::default())
+    build_session_context(
+        None,
+        None,
+        proximadb_runtime::OwnedPortIdentity::default(),
+        true,
+    )
 }
 
 /// Like [`create_session_context`] but also registers the live `vector_search` table function
@@ -172,6 +177,7 @@ pub fn create_session_context_with_vector_ops(
         Some(vector_ops),
         None,
         proximadb_runtime::OwnedPortIdentity::default(),
+        true,
     )
 }
 
@@ -184,7 +190,17 @@ pub fn create_session_context_with_ports(
     graph_ops: Option<std::sync::Arc<dyn proximadb_graph_query::service::GraphQueryReadService>>,
     identity: proximadb_runtime::OwnedPortIdentity,
 ) -> datafusion::error::Result<SessionContext> {
-    build_session_context(vector_ops, graph_ops, identity)
+    build_session_context(vector_ops, graph_ops, identity, true)
+}
+
+/// Create a governed DataFusion `SessionContext` with NO ungoverned cross-modal
+/// UDTFs (`vector_search`, `timeseries_range`, `graph_traverse`, `documents`)
+/// registered. Used as defense-in-depth whenever ABAC enforcement is active so
+/// an expression subquery or CTE cannot reach an ungoverned UDTF.
+pub fn create_session_context_governed(
+    identity: proximadb_runtime::OwnedPortIdentity,
+) -> datafusion::error::Result<SessionContext> {
+    build_session_context(None, None, identity, false)
 }
 
 struct SessionTemplateCache {
@@ -312,6 +328,7 @@ fn build_session_context(
     vector_ops: Option<std::sync::Arc<dyn proximadb_runtime::VectorOpsPort>>,
     graph_ops: Option<std::sync::Arc<dyn proximadb_graph_query::service::GraphQueryReadService>>,
     identity: proximadb_runtime::OwnedPortIdentity,
+    register_cross_modal_udtfs: bool,
 ) -> datafusion::error::Result<SessionContext> {
     let tenant = identity.tenant_id.clone();
     let template = template_session_state();
@@ -322,6 +339,10 @@ fn build_session_context(
             .with_session_id(uuid::Uuid::new_v4().to_string())
             .build();
     let ctx = SessionContext::new_with_state(state);
+
+    if !register_cross_modal_udtfs {
+        return Ok(ctx);
+    }
 
     // F4: the cross-modal moat — `vector_search(collection, query, k)` as a joinable table,
     // backed by the live vector service (registered only when one is supplied).

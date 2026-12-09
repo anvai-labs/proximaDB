@@ -1049,10 +1049,11 @@ pub async fn try_run_select(
                             Ok(Some(policy)) => {
                                 let lowerable = match &policy {
                                     crate::query::execution::engine::ParquetTableAbacPolicy::Restricted(expr) => {
-                                        crate::datafusion::engine_adapters::can_lower_abac_filter_for_schema(
-                                            expr,
-                                            &catalog_schema.to_arrow_schema(),
-                                        )
+                                        abac_filter_catalog_types_exact_parity(expr, &catalog_schema)
+                                            && crate::datafusion::engine_adapters::can_lower_abac_filter_for_schema(
+                                                expr,
+                                                &catalog_schema.to_arrow_schema(),
+                                            )
                                     }
                                     _ => true,
                                 };
@@ -4113,41 +4114,104 @@ fn query_operation_class(query: &SqlQuery) -> crate::query::compute_scheduler::O
 /// Fail-closed by construction: anything that is not a plain
 /// `TableFactor::Table { args: None }` — including set-ops and non-`SELECT` bodies,
 /// via the wildcard arms — counts as carrying a table function.
+/// Verify that every column referenced by a compiled ABAC `FilterExpression`
+/// has a catalog [`ProximaType`] with exact, lossless Arrow/Parquet 3VL parity
+/// against Volcano's `admits_with_security`.
+///
+/// Types such as `Json`/`Jsonb` (which encode as JSON-serialized UTF-8 strings in
+/// Parquet but unwrap to structured `serde_json::Value` in Volcano), floats
+/// (`NaN`/`±Inf` → JSON `Null` in Volcano vs IEEE `total_cmp` in Arrow),
+/// temporal/binary/complex types, and case-only column mismatches return `false`
+/// (fail closed → Volcano). Truly absent fields return `true` so synthetic
+/// unsatisfiable sentinels remain lowerable.
+#[cfg(all(feature = "datafusion-integration", any(feature = "abac-policy", test)))]
+fn abac_filter_catalog_types_exact_parity(
+    expr: &proximadb_filter_expression::FilterExpression,
+    catalog_schema: &proximadb_catalog::CatalogTableSchema,
+) -> bool {
+    use proximadb_data_model::ProximaType;
+    use proximadb_filter_expression::FilterExpression;
+
+    match expr {
+        FilterExpression::And(parts) | FilterExpression::Or(parts) => {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| abac_filter_catalog_types_exact_parity(p, catalog_schema))
+        }
+        FilterExpression::Not(inner) => {
+            abac_filter_catalog_types_exact_parity(inner, catalog_schema)
+        }
+        FilterExpression::Comparison { field, .. } => {
+            if let Some(col) = catalog_schema
+                .columns
+                .iter()
+                .find(|c| !c.is_deleted && c.name == *field)
+            {
+                matches!(
+                    col.data_type,
+                    ProximaType::Boolean
+                        | ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                        | ProximaType::UInt8
+                        | ProximaType::UInt16
+                        | ProximaType::UInt32
+                        | ProximaType::UInt64
+                        | ProximaType::String
+                        | ProximaType::Symbol
+                )
+            } else if catalog_schema
+                .columns
+                .iter()
+                .any(|c| !c.is_deleted && c.name.eq_ignore_ascii_case(field))
+            {
+                // Case-only mismatch: fail closed to Volcano.
+                false
+            } else {
+                // Truly absent column: handled identically as absent/UNKNOWN by lowering.
+                true
+            }
+        }
+    }
+}
+
 fn query_has_table_function(query: &SqlQuery) -> bool {
-    fn factor_has_tvf(factor: &TableFactor) -> bool {
-        match factor {
-            TableFactor::Table { args: Some(_), .. } => true,
-            TableFactor::Table { args: None, .. } => false,
-            TableFactor::Derived { subquery, .. } => query_has_table_function(subquery),
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => twj_has_tvf(table_with_joins),
-            // Unknown/exotic factors are treated as carrying one — fail closed.
-            _ => true,
+    use std::ops::ControlFlow;
+
+    use sqlparser::ast::{Visit, Visitor};
+
+    struct TableFunctionDetector;
+    impl Visitor for TableFunctionDetector {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            if !query.pipe_operators.is_empty() {
+                return ControlFlow::Break(());
+            }
+            match query.body.as_ref() {
+                SetExpr::Select(select) if select.into.is_none() => ControlFlow::Continue(()),
+                SetExpr::Query(_) | SetExpr::Values(_) => ControlFlow::Continue(()),
+                // Set operations and exotic bodies are not decomposed here; fail closed.
+                _ => ControlFlow::Break(()),
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Table { args: None, .. }
+                | TableFactor::Derived { .. }
+                | TableFactor::NestedJoin { .. } => ControlFlow::Continue(()),
+                // Any table-valued function (`Table { args: Some(_), .. }`) or
+                // non-standard table factor anywhere in the AST (including scalar,
+                // EXISTS, IN, HAVING, QUALIFY, JOIN ON, ORDER BY subqueries) fails closed.
+                _ => ControlFlow::Break(()),
+            }
         }
     }
-    fn twj_has_tvf(twj: &TableWithJoins) -> bool {
-        factor_has_tvf(&twj.relation) || twj.joins.iter().any(|j| factor_has_tvf(&j.relation))
-    }
-    fn set_expr_has_tvf(body: &SetExpr) -> bool {
-        match body {
-            SetExpr::Select(select) => select.from.iter().any(twj_has_tvf),
-            SetExpr::Query(q) => query_has_table_function(q),
-            // A set operation is not decomposed here; treat it as carrying one.
-            SetExpr::SetOperation { .. } => true,
-            _ => true,
-        }
-    }
-    // A CTE body can hide the UDTF the outer query then scans.
-    if let Some(with) = &query.with
-        && with
-            .cte_tables
-            .iter()
-            .any(|cte| query_has_table_function(&cte.query))
-    {
-        return true;
-    }
-    set_expr_has_tvf(&query.body)
+
+    query.visit(&mut TableFunctionDetector).is_break()
 }
 
 /// The pinned external route admits set operators and subqueries only when all
@@ -5760,6 +5824,91 @@ mod tests {
         assert!(query_has_table_function(&parse_query(
             "SELECT id FROM users UNION ALL SELECT id FROM orders"
         )));
+
+        // Expression subqueries: projection, WHERE EXISTS, HAVING, JOIN ON, ORDER BY.
+        assert!(query_has_table_function(&parse_query(
+            "SELECT (SELECT props FROM documents('secret') LIMIT 1) FROM emp"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM graph_traverse('g', 'r', 'e', 2))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT dept FROM emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM timeseries_range('m', 0, 10))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT a.id FROM a JOIN b ON a.id = b.id AND EXISTS (SELECT 1 FROM documents('d'))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT id FROM emp ORDER BY (SELECT COUNT(*) FROM documents('d'))"
+        )));
+    }
+
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn abac_catalog_type_parity_whitelist_rejects_json_and_non_parity_types() {
+        use proximadb_catalog::{CatalogColumn, CatalogTableSchema};
+        use proximadb_data_model::{ProximaType, TimeUnit};
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+        use serde_json::json;
+
+        let mut schema = CatalogTableSchema::new("docs_tbl");
+        schema.columns = vec![
+            CatalogColumn::new(0, "id", ProximaType::Int64),
+            CatalogColumn::new(1, "dept", ProximaType::String),
+            CatalogColumn::new(2, "active", ProximaType::Boolean),
+            CatalogColumn::new(3, "doc", ProximaType::Json),
+            CatalogColumn::new(4, "docb", ProximaType::Jsonb),
+            CatalogColumn::new(5, "score", ProximaType::Float64),
+            CatalogColumn::new(
+                6,
+                "created_at",
+                ProximaType::Timestamp(TimeUnit::Microsecond),
+            ),
+        ];
+
+        // Exact-parity types allowed.
+        for (field, op, val) in [
+            ("id", ComparisonOperator::GreaterThan, json!(10)),
+            ("dept", ComparisonOperator::Equals, json!("eng")),
+            ("active", ComparisonOperator::Equals, json!(true)),
+            // Truly absent sentinel column allowed.
+            (
+                "__proximadb_rls_unsatisfiable__",
+                ComparisonOperator::IsNull,
+                json!(null),
+            ),
+        ] {
+            let expr = FilterExpression::Comparison {
+                field: field.to_string(),
+                operator: op,
+                value: val,
+            };
+            assert!(
+                abac_filter_catalog_types_exact_parity(&expr, &schema),
+                "expected exact-parity column '{field}' to be admitted"
+            );
+        }
+
+        // Json / Jsonb (both NotEquals and IsNotNull), Float64, Timestamp, and case-drift rejected.
+        for (field, op, val) in [
+            ("doc", ComparisonOperator::NotEquals, json!("secret")),
+            ("doc", ComparisonOperator::IsNotNull, json!(null)),
+            ("docb", ComparisonOperator::NotEquals, json!("secret")),
+            ("docb", ComparisonOperator::IsNotNull, json!(null)),
+            ("score", ComparisonOperator::GreaterThanOrEqual, json!(1.0)),
+            ("created_at", ComparisonOperator::IsNotNull, json!(null)),
+            ("DEPT", ComparisonOperator::IsNull, json!(null)),
+        ] {
+            let expr = FilterExpression::Comparison {
+                field: field.to_string(),
+                operator: op.clone(),
+                value: val,
+            };
+            assert!(
+                !abac_filter_catalog_types_exact_parity(&expr, &schema),
+                "expected non-parity/case-drift column '{field}' ({op:?}) to be rejected fail-closed"
+            );
+        }
     }
 
     #[test]
@@ -6382,6 +6531,138 @@ mod governed_parquet_abac_tests {
                     vec![vec![ProximaValue::Int64(0)]],
                     "column-masked ABAC policy must fall back to Volcano (0 native rows), never serve unmasked Parquet rows"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn json_column_abac_predicate_declines_datafusion_parquet_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("json_pq.parquet");
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            // Parquet encodes Json/Jsonb as UTF-8 JSON text: "\"secret\"" and "null".
+            Field::new("doc", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2])),
+                Arc::new(StringArray::from(vec![Some("\"secret\""), Some("null")])),
+            ],
+        )
+        .unwrap();
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let location = format!("file://{}", path.display());
+        let alice = governed_identity("alice");
+
+        for (op, val) in [
+            (ComparisonOperator::NotEquals, json!("secret")),
+            (ComparisonOperator::IsNotNull, json!(null)),
+        ] {
+            let catalog_manager = Arc::new(CatalogManager::new());
+            let cat_dir = tmp.path().join(format!("cat_{}", uuid::Uuid::new_v4()));
+            catalog_manager
+                .create_native_catalog("native", cat_dir.to_string_lossy().as_ref())
+                .await
+                .unwrap();
+            let mut table_schema = CatalogTableSchema::new("json_pq");
+            table_schema.columns = vec![
+                CatalogColumn::new(0, "id", ProximaType::Int64),
+                CatalogColumn::new(1, "doc", ProximaType::Json),
+            ];
+            table_schema.stable_namespace_id = Some(NS_ID);
+            table_schema.storage_layouts = vec![CatalogStorageLayout {
+                physical_format: CatalogPhysicalFormat::Parquet,
+                authority: CatalogAuthorityMode::FederatedRead,
+                location: Some(location.clone()),
+                snapshot_semantics: Some("latest".to_string()),
+                ..CatalogStorageLayout::default()
+            }];
+            let (catalog, table_id) = catalog_manager
+                .resolve_table_scoped("json_pq", Some(TENANT_ID))
+                .await
+                .unwrap();
+            let _ = catalog
+                .create_namespace(&table_id.namespace, HashMap::new())
+                .await;
+            catalog.create_table(&table_id, table_schema).await.unwrap();
+            let created = catalog.get_table(&table_id).await.unwrap();
+            let table_obj_id = created.object_id.expect("assigned object_id") as u32;
+
+            let mut authority = InMemoryAttributeAuthority::new();
+            authority.upsert(AttributeBinding::new("alice", TENANT_STABLE_ID));
+            let mut store = InMemoryPredicateObjectStore::new();
+            store.register(
+                99,
+                FilterExpression::Comparison {
+                    field: "doc".to_string(),
+                    operator: op.clone(),
+                    value: val,
+                },
+            );
+            let enforcer = AbacEnforcer::new(
+                Arc::new(authority),
+                Arc::new(store),
+                Arc::new(InMemoryPolicyEpochs::new()),
+            )
+            .with_bindings(vec![PolicyBinding {
+                object_id: 1,
+                tenant_stable_id: TENANT_STABLE_ID,
+                scope: Scope::Table(table_obj_id),
+                effect: Effect::Permit,
+                predicate_ref: Some(99),
+                field_mask: None,
+            }]);
+            let wal_path = tmp.path().join(format!("wal_{}.wal", uuid::Uuid::new_v4()));
+            let record_store = Arc::new(
+                crate::services::record_store::DirectWalTableRecordStore::new(
+                    Arc::new(crate::services::MemtableRecordStorage::new()),
+                    Arc::new(
+                        crate::services::FramedTableWalAppender::open(&wal_path)
+                            .await
+                            .unwrap(),
+                    ),
+                ),
+            );
+            let dml = Arc::new(
+                DmlService::with_record_store_and_table_write_executor(
+                    catalog_manager,
+                    record_store,
+                    Arc::new(
+                        crate::query::table_write_executor::PlannedOnlyTableWriteExecutor::new(),
+                    ),
+                )
+                .with_abac_enforcer(Arc::new(enforcer)),
+            );
+
+            let out = try_run_select(
+                "SELECT COUNT(*) FROM json_pq",
+                Some(&dml),
+                None,
+                None,
+                alice,
+                ExecutionControls::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .expect("pipeline must handle json_pq query");
+            match out {
+                Err(_) => {}
+                Ok(res) => {
+                    assert_eq!(
+                        res.rows,
+                        vec![vec![ProximaValue::Int64(0)]],
+                        "Json column ABAC predicate ({op:?}) must decline DataFusion Parquet and fall back to Volcano (0 native rows), never fail open on JSON-stringified Parquet cells"
+                    );
+                }
             }
         }
     }

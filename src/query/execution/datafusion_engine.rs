@@ -151,11 +151,19 @@ impl DataFusionLocalEngine {
         // TD-OLAP-4: time the SessionContext build + UDF/UDAF re-registration —
         // paid per query today, a candidate for a reusable session template.
         let session_start = std::time::Instant::now();
-        let ctx = crate::datafusion::create_session_context_with_ports(
-            context.vector_ops.clone(),
-            context.graph_ops.clone(),
-            context.identity.clone(),
-        )
+        // Defense-in-depth: when ABAC enforcement is active, omit ungoverned
+        // cross-modal UDTFs (`documents`, `timeseries_range`, `graph_traverse`,
+        // `vector_search`) from the DataFusion session so no expression subquery
+        // can reach an ungoverned source.
+        let ctx = if context.parquet_abac_required {
+            crate::datafusion::create_session_context_governed(context.identity.clone())
+        } else {
+            crate::datafusion::create_session_context_with_ports(
+                context.vector_ops.clone(),
+                context.graph_ops.clone(),
+                context.identity.clone(),
+            )
+        }
         .map_err(|e| ExecutionError::Context(format!("session: {e}")))?;
         crate::observability::io_trace::record_session_ms(
             session_start.elapsed().as_millis() as u64
@@ -1101,6 +1109,47 @@ mod tests {
                 .contains(crate::datafusion::engine_adapters::ABAC_PARQUET_DECLINE_MARKER),
             "unexpected error: {unlowerable}"
         );
+    }
+
+    #[tokio::test]
+    async fn datafusion_engine_governed_session_omits_cross_modal_udtfs() {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+
+        let (_tmp, location) = write_abac_employees_parquet();
+        let engine = DataFusionLocalEngine;
+
+        let governed_ctx = || QueryExecutionContext {
+            parquet_tables: vec![("emp".to_string(), location.clone())],
+            parquet_abac_required: true,
+            parquet_table_abac: HashMap::from([(
+                "emp".to_string(),
+                ParquetTableAbacPolicy::Unrestricted,
+            )]),
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+
+        // None of the cross-modal UDTFs may be callable on a governed DataFusion session,
+        // neither directly nor inside an expression subquery.
+        for sql in [
+            "SELECT * FROM documents('secret_docs')",
+            "SELECT * FROM timeseries_range('m', 0, 10)",
+            "SELECT * FROM graph_traverse('g', 'root', 'edge', 2)",
+            "SELECT * FROM vector_search('c', '[1.0]', 5)",
+            "SELECT COUNT(*), MAX((SELECT id FROM documents('secret_docs') LIMIT 1)) FROM emp",
+        ] {
+            let err = engine
+                .execute_sql(sql, governed_ctx())
+                .await
+                .expect_err("governed DataFusion session must NOT expose cross-modal UDTFs");
+            assert!(
+                matches!(
+                    err,
+                    ExecutionError::Execution(_) | ExecutionError::Planning(_)
+                ),
+                "sql='{sql}': unexpected error variant: {err:?}"
+            );
+        }
     }
 }
 
