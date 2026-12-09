@@ -142,7 +142,7 @@ impl DataFusionLocalEngine {
             datafusion::prelude::SessionContext,
             datafusion::prelude::DataFrame,
         ),
-        ExecutionError,
+        EngineFailure,
     > {
         context.controls.check_cancelled()?;
         // F4/F6: when the route owns the vector / graph services, register the cross-modal
@@ -187,7 +187,8 @@ impl DataFusionLocalEngine {
             if context.parquet_abac_required && abac_policy.is_none() {
                 return Err(ExecutionError::Context(format!(
                     "ABAC policy missing for governed Parquet table {name}"
-                )));
+                ))
+                .into());
             }
             // ADR-025 (relational cold path): a materialized table reads its cold
             // Parquet base reconciled with the authoritative post-snapshot WAL
@@ -316,7 +317,8 @@ impl DataFusionLocalEngine {
                         return Err(ExecutionError::Planning(format!(
                             "{}: {name}",
                             crate::query::execution::native_table_provider::MIXED_QUERY_ROW_CAP_DECLINE
-                        )));
+                        ))
+                        .into());
                     }
                     continue;
                 };
@@ -421,7 +423,9 @@ impl DataFusionLocalEngine {
                         None
                     }
                     Err(e) => {
-                        return Err(ExecutionError::Planning(format!("lower logical node: {e}")));
+                        return Err(
+                            ExecutionError::Planning(format!("lower logical node: {e}")).into()
+                        );
                     }
                 }
             }
@@ -436,14 +440,13 @@ impl DataFusionLocalEngine {
             Some(Err(e)) => {
                 return Err(ExecutionError::Planning(format!(
                     "shared relational frontend declined SQL: {e}"
-                )));
+                ))
+                .into());
             }
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => {
-                ctx.sql(sql).await.map_err(|e| datafusion_error("sql", e))?
-            }
+            None if pinned_uses_engine_sql => ctx.sql(sql).await.map_err(|e| typed("sql", e))?,
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -451,7 +454,7 @@ impl DataFusionLocalEngine {
                 );
                 ctx.execute_logical_plan(plan)
                     .await
-                    .map_err(|e| datafusion_error("execute logical plan", e))?
+                    .map_err(|e| typed("execute logical plan", e))?
             }
             None => {
                 tracing::debug!(
@@ -492,9 +495,7 @@ impl DataFusionLocalEngine {
                     }
                 }
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
-                ctx.sql(&repaired)
-                    .await
-                    .map_err(|e| datafusion_error("sql", e))?
+                ctx.sql(&repaired).await.map_err(|e| typed("sql", e))?
             }
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
@@ -515,6 +516,11 @@ impl DataFusionLocalEngine {
     }
 
     /// Execute a DataFusion query and fully materialize the result.
+    ///
+    /// The result is the one every caller of the engine always received: an
+    /// engine failure is [`ExecutionError::Execution`] with its phase in front
+    /// of its message. The typed form ([`EngineFailure`]) stays inside, for
+    /// the `FROM`-less `SELECT` alone.
     async fn execute_datafusion(
         &self,
         sql: &str,
@@ -523,7 +529,9 @@ impl DataFusionLocalEngine {
         // `_ctx` is held until after collection: the frame's table providers were
         // resolved against this session.
         let (_ctx, df) = self.prepare_dataframe(sql, &context).await?;
-        Self::collect_frame(df, &context.controls).await
+        Self::collect_frame(df, &context.controls)
+            .await
+            .map_err(ExecutionError::from)
     }
 
     /// Collect a planned frame into rows under `controls`: the tail of the
@@ -533,16 +541,15 @@ impl DataFusionLocalEngine {
     async fn collect_frame(
         df: datafusion::prelude::DataFrame,
         controls: &ExecutionControls,
-    ) -> Result<ExecutionPipelineResult, ExecutionError> {
+    ) -> Result<ExecutionPipelineResult, EngineFailure> {
         let arrow_schema = df.schema().as_arrow().clone();
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| datafusion_error("collect", e))?;
+        let batches = df.collect().await.map_err(|e| typed("collect", e))?;
         controls.check_cancelled()?;
         let result = record_batches_to_pipeline_result(&arrow_schema, &batches);
         match controls.row_limit_mode {
-            RowLimitMode::Error => result.enforce_row_limit(controls.max_rows),
+            RowLimitMode::Error => result
+                .enforce_row_limit(controls.max_rows)
+                .map_err(EngineFailure::from),
             RowLimitMode::Truncate => Ok(result),
         }
     }
@@ -568,7 +575,7 @@ impl DataFusionLocalEngine {
         let batch_stream = df
             .execute_stream()
             .await
-            .map_err(|e| datafusion_error("execute_stream", e))?;
+            .map_err(|e| ExecutionError::Execution(format!("execute_stream: {e}")))?;
 
         // Stream state: the session (held alive for the stream's lifetime), the
         // DataFusion batch stream, a row buffer drained from each batch, the count
@@ -589,7 +596,7 @@ impl DataFusionLocalEngine {
                     match batch_stream.next().await {
                         Some(Ok(batch)) => buffer.extend(record_batch_to_rows(&batch)),
                         Some(Err(e)) => {
-                            return Err(datafusion_error("scan", e));
+                            return Err(ExecutionError::Execution(format!("scan: {e}")));
                         }
                         None => return Ok(None),
                     }
@@ -1161,6 +1168,87 @@ mod tests {
             );
         }
     }
+
+    /// Every caller of the engine but the `FROM`-less `SELECT` gets what it
+    /// always got for an engine failure: `ExecutionError::Execution`, the
+    /// phase in front of the engine's message, and no cause behind it — on the
+    /// execution trait, on its stream (starting it and pulling it), and on the
+    /// pinned-table description. The typed failure stays inside the module.
+    ///
+    /// Fails without the conversion at the first `matches!`.
+    #[tokio::test]
+    async fn an_engine_failure_reaches_every_caller_but_the_from_less_select_as_text() {
+        let engine = DataFusionLocalEngine;
+        let context = || QueryExecutionContext {
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+        let missing = "SELECT * FROM nosuch_table_r6";
+        let no_table =
+            "sql: Error during planning: table 'datafusion.public.nosuch_table_r6' not found";
+
+        let error = engine
+            .execute_sql(missing, context())
+            .await
+            .expect_err("no such table");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "no cause behind the text: {error:?}"
+        );
+
+        let error = engine
+            .execute_sql("SELECT 1/0", context())
+            .await
+            .expect_err("division by zero");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "query execution error: collect: Arrow error: Divide by zero error"
+        );
+
+        // The stream result has no `Debug`, so the error is matched, not
+        // unwrapped with `expect_err`.
+        let error = match engine.execute_sql_stream(missing, context()).await {
+            Err(error) => error,
+            Ok(_) => panic!("no such table: the stream must not start"),
+        };
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+
+        // A failure that surfaces while the stream is pulled.
+        let streamed = engine
+            .execute_sql_stream("SELECT 1/0", context())
+            .await
+            .expect("the stream starts");
+        let mut rows = streamed.rows;
+        let error = match futures::StreamExt::next(&mut rows).await {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("the first pulled item was a row, not the failure"),
+            None => panic!("the stream ended before the failure surfaced"),
+        };
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "query execution error: scan: Arrow error: Divide by zero error"
+        );
+
+        let error = describe_pinned_projection(missing, Vec::new())
+            .await
+            .expect_err("no such table");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+    }
 }
 
 // Helpers copied from relational_pipeline.rs or shared utilities
@@ -1515,17 +1603,54 @@ pub(crate) fn arrow_type_to_proxima(
     }
 }
 
-/// A DataFusion failure as the typed [`ExecutionError::DataFusion`]: the same
-/// text `Execution` carried before the split, with the engine's own error kept
-/// as the source so a caller can classify it by its kind.
+/// A failure of the engine's own planning and collection, typed for the one
+/// caller that classifies it by its kind: the `FROM`-less `SELECT`
+/// ([`constant_select`]), which answers a PostgreSQL wire.
+///
+/// It is private to this module. Every other caller of the engine — the
+/// execution trait, its stream, the pinned-table description — receives
+/// [`ExecutionError::Execution`] with the text it always received,
+/// `{phase}: {error}`, through the conversion below; the public
+/// [`ExecutionError`] has no variant for it.
+#[derive(Debug)]
 #[cfg(feature = "datafusion-integration")]
-fn datafusion_error(
-    phase: &'static str,
-    error: datafusion::error::DataFusionError,
-) -> ExecutionError {
-    ExecutionError::DataFusion {
+enum EngineFailure {
+    /// The engine's own failure at `phase` of a statement (`sql`, `collect`).
+    DataFusion {
+        phase: &'static str,
+        source: datafusion::error::DataFusionError,
+    },
+    /// Any other failure of the same step, as every engine reports it.
+    Other(ExecutionError),
+}
+
+/// The engine's own failure at `phase`, typed.
+#[cfg(feature = "datafusion-integration")]
+fn typed(phase: &'static str, error: datafusion::error::DataFusionError) -> EngineFailure {
+    EngineFailure::DataFusion {
         phase,
-        source: Box::new(error),
+        source: error,
+    }
+}
+
+#[cfg(feature = "datafusion-integration")]
+impl From<ExecutionError> for EngineFailure {
+    fn from(error: ExecutionError) -> Self {
+        EngineFailure::Other(error)
+    }
+}
+
+/// What every caller but the `FROM`-less `SELECT` gets: the same variant and
+/// the same text as before the typed failure existed.
+#[cfg(feature = "datafusion-integration")]
+impl From<EngineFailure> for ExecutionError {
+    fn from(failure: EngineFailure) -> Self {
+        match failure {
+            EngineFailure::DataFusion { phase, source } => {
+                ExecutionError::Execution(format!("{phase}: {source}"))
+            }
+            EngineFailure::Other(error) => error,
+        }
     }
 }
 
@@ -1539,7 +1664,7 @@ fn datafusion_error(
 /// and classifies a failure for a PostgreSQL wire.
 #[cfg(feature = "datafusion-integration")]
 pub(crate) mod constant_select {
-    use super::{DataFusionLocalEngine, arrow_schema_to_relational};
+    use super::{DataFusionLocalEngine, EngineFailure, arrow_schema_to_relational};
     use crate::query::execution::engine::{
         ExecutionControls, ExecutionError, ExecutionPipelineResult, QueryExecutionContext,
     };
@@ -1752,7 +1877,7 @@ pub(crate) mod constant_select {
             return Err(DataFusionSqlError::with_message("42601", &message));
         }
         let started = std::time::Instant::now();
-        let outcome: Result<ExecutionPipelineResult, ExecutionError> = async {
+        let outcome: Result<ExecutionPipelineResult, EngineFailure> = async {
             // The session is held until after collection: the frame was planned
             // against it.
             let (_session, frame, names) = plan(sql, identity, controls.clone()).await?;
@@ -1793,7 +1918,7 @@ pub(crate) mod constant_select {
             datafusion::prelude::DataFrame,
             Option<Vec<String>>,
         ),
-        ExecutionError,
+        EngineFailure,
     > {
         let context = QueryExecutionContext {
             identity: identity.clone(),
@@ -1805,7 +1930,7 @@ pub(crate) mod constant_select {
         };
         match DataFusionLocalEngine.prepare_dataframe(sql, &context).await {
             Ok(planned) => Ok((planned.0, planned.1, None)),
-            Err(ExecutionError::DataFusion { source, phase })
+            Err(EngineFailure::DataFusion { source, phase })
                 if is_duplicate_projection_error(&source) =>
             {
                 match rename_unnamed_columns(sql) {
@@ -1815,7 +1940,7 @@ pub(crate) mod constant_select {
                             .await?;
                         Ok((session, frame, Some(renamed.columns)))
                     }
-                    None => Err(ExecutionError::DataFusion { phase, source }),
+                    None => Err(EngineFailure::DataFusion { phase, source }),
                 }
             }
             Err(other) => Err(other),
@@ -1983,12 +2108,12 @@ pub(crate) mod constant_select {
         }
     }
 
-    impl From<ExecutionError> for DataFusionSqlError {
-        fn from(error: ExecutionError) -> Self {
-            match error {
-                ExecutionError::Cancelled => Self::cancelled(),
-                ExecutionError::DataFusion { source, .. } => Self::classify(&source),
-                other => Self::with_message("XX000", &other.to_string()),
+    impl From<EngineFailure> for DataFusionSqlError {
+        fn from(failure: EngineFailure) -> Self {
+            match failure {
+                EngineFailure::DataFusion { source, .. } => Self::classify(&source),
+                EngineFailure::Other(ExecutionError::Cancelled) => Self::cancelled(),
+                EngineFailure::Other(other) => Self::with_message("XX000", &other.to_string()),
             }
         }
     }

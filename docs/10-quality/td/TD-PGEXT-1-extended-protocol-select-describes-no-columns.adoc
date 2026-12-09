@@ -188,7 +188,12 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   Arrow and DataFusion kinds map to their
   PostgreSQL classes (`22003`, `22P02`, `22000`, `22023`, `53200`, `0A000`, `57014`), anything
   else is `XX000` with the engine's message. The code reaches the wire through the pipeline's
-  text error channel (`coded_error`), which `send_relational_error` splits.
+  text error channel (`coded_error`), which `send_relational_error` splits. The engine's
+  typed failure is a private type of its module and reaches this path alone: every other
+  caller of the engine — the execution trait, its stream, the pinned-table description, and
+  through them REST, gRPC, MCP and pgwire's table reads — gets the `Execution(String)` it
+  always got, the phase in front of the engine's message
+  (`an_engine_failure_reaches_every_caller_but_the_from_less_select_as_text`).
 
 * A `$N` parameter is a placeholder token, outside every literal, comment and quoted name:
   the placeholder substitution, the parameter count and the parameter cap read the tokenizer's
