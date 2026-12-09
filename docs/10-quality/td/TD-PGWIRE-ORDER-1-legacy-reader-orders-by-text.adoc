@@ -50,9 +50,11 @@ The sort calls `relational_pipeline::order_of`, which orders every `ProximaValue
   a NULL comes after every other element, as it does in PostgreSQL's comparison of
   arrays.
 * JSON compares as PostgreSQL's `jsonb` does: a null, then a string, a number, a
-  boolean, an array and an object; a number by its value; an object by its number
-  of pairs, then by its keys in order and their values. Both rules were read off
-  PostgreSQL 14.25.
+  boolean, an array and an object; a number by its value; an array by its length
+  and then element by element; an object by its number of pairs, then by its keys
+  in order and their values. A JSON value that is itself an empty array is below
+  every other value. These rules and the one before were read off PostgreSQL
+  14.25.
 * Vectors, maps and structs compare deterministically within their kind.
 * Values of different kinds have a fixed order of kinds.
 
@@ -72,7 +74,7 @@ Unit tests, in `order_tests` in `src/network/postgres/relational_pipeline.rs`:
 * `order_is_by_value_not_by_text` holds one assertion for each rule above; it
   fails at its first assertion when numbers are compared as text.
 * `order_of_is_a_strict_weak_ordering_across_all_variants` checks reflexivity,
-  antisymmetry and transitivity on every triple of a 61-value corpus: every
+  antisymmetry and transitivity on every triple of a 65-value corpus: every
   variant, and the boundary values (2^53 and its neighbours, the smallest
   subnormal float, the largest float, each infinity and NaN).
 * `order_matches_exact_golden_vectors` checks 646 values computed outside this
@@ -84,6 +86,10 @@ Unit tests, in `order_tests` in `src/network/postgres/relational_pipeline.rs`:
   and spellings of one value. `scripts/gen_order_golden.py` writes them into
   `src/network/postgres/relational_pipeline_order_golden.rs`; run again, it
   writes the same file.
+* `json_orders_as_postgresql_orders_jsonb` sorts 43 JSON values from the
+  reverse of PostgreSQL's order back into it. PostgreSQL 14.25's order was read
+  with `ORDER BY v::jsonb`; strings a collation could order differently are
+  left out, since JSON strings compare by their bytes here.
 
 End to end, in `tests/pgwire_extended_relational_e2e.rs`, a target of CI's pgwire
 accuracy lane:
@@ -122,11 +128,19 @@ reverted, turned a test red every time:
   refused by this reader with 0A000, so `ORDER BY a + b` does not sort by the sum.
 * Text orders by bytes. PostgreSQL orders by a collation, so `ORDER BY name` on a
   text column differs from PostgreSQL wherever that collation would order case or
-  accents differently.
+  accents differently. JSON strings order by their bytes too, where PostgreSQL
+  orders them by the database's collation.
 * This is the single-table reader's sort alone. A `SELECT` with a join, an
   aggregate, a `GROUP BY` or a materialized table is planned and executed
   elsewhere, and orders its rows there.
 * The reader still fetches every row before it sorts.
+* A JSON number is compared as the whole number or the double that `serde_json`
+  holds, so two decimals that differ only beyond a double's precision are equal
+  here, where PostgreSQL's `jsonb` keeps them apart.
+* A decimal is scanned on every comparison, so one of very many digits costs
+  time in proportion to its digits: the second review measured 20,000 decimals
+  of 1,000 digits at 691 ms, against 51 ms for the old text sort. Decimals of a
+  few digits sort at the old speed.
 * The row engine has comparators of its own, and none of them is an order in this
   sense. `compare_values` in `src/query/execution/native_ops.rs` lets a NaN compare
   equal to everything, rounds an integer to a float and falls back to a decimal's

@@ -3201,9 +3201,10 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
 /// * An array compares element by element, a shorter prefix first; inside an
 ///   array a NULL comes after every other element, as in PostgreSQL.
 /// * JSON orders as PostgreSQL's `jsonb`: a null, then a string, a number, a
-///   boolean, an array and an object. A number compares by its value, an array
-///   element by element, an object by its number of pairs and then by its keys
-///   in order and their values.
+///   boolean, an array and an object. A number compares by its value; an array
+///   by its length and then element by element; an object by its number of
+///   pairs and then by its keys in order and their values. A JSON value that
+///   is itself an empty array is below every other value, as in PostgreSQL.
 /// * Vectors, maps and structs compare deterministically within their kind.
 /// * Values of two kinds keep a fixed order of kinds.
 pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
@@ -3234,7 +3235,7 @@ pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
             ix.cmp(iy).then_with(|| cmp_f32_slice(vx, vy))
         }
         (OrderKey::Array(x), OrderKey::Array(y)) => cmp_value_slice(x, y),
-        (OrderKey::Json(x), OrderKey::Json(y)) => cmp_json(x, y),
+        (OrderKey::Json(x), OrderKey::Json(y)) => cmp_json_root(x, y),
         (OrderKey::Map(x), OrderKey::Map(y)) | (OrderKey::Struct(x), OrderKey::Struct(y)) => {
             cmp_map(x, y)
         }
@@ -3833,8 +3834,10 @@ fn cmp_value_slice(a: &[ProximaValue], b: &[ProximaValue]) -> std::cmp::Ordering
     a.len().cmp(&b.len())
 }
 
-/// Two JSON values as PostgreSQL orders `jsonb`: a null first, then a string,
-/// a number, a boolean, an array and an object; two of one kind by their value.
+/// Two JSON values as PostgreSQL orders `jsonb` inside a value: a null first,
+/// then a string, a number, a boolean, an array and an object; two of one kind
+/// by their value. An array of a different length comes before a longer one,
+/// whatever either holds.
 fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
     use serde_json::Value as J;
     use std::cmp::Ordering;
@@ -3857,16 +3860,37 @@ fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering 
         (J::Number(x), J::Number(y)) => cmp_numeric(&json_number(x), &json_number(y)),
         (J::Bool(x), J::Bool(y)) => x.cmp(y),
         (J::Array(x), J::Array(y)) => {
+            // PostgreSQL orders two arrays of different lengths by the length.
+            let by_len = x.len().cmp(&y.len());
+            if by_len != Ordering::Equal {
+                return by_len;
+            }
             for (x, y) in x.iter().zip(y.iter()) {
                 let by_element = cmp_json(x, y);
                 if by_element != Ordering::Equal {
                     return by_element;
                 }
             }
-            x.len().cmp(&y.len())
+            Ordering::Equal
         }
         (J::Object(x), J::Object(y)) => cmp_json_object(x, y),
         _ => Ordering::Equal,
+    }
+}
+
+/// Two JSON values as PostgreSQL orders `jsonb` when each is a value of its
+/// own: at the root an empty array is below every other value. Inside a value
+/// PostgreSQL has no such rule, so an empty array there takes its place among
+/// the arrays.
+fn cmp_json_root(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
+    use serde_json::Value as J;
+    use std::cmp::Ordering;
+    let empty_array = |v: &J| matches!(v, J::Array(items) if items.is_empty());
+    match (empty_array(a), empty_array(b)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => cmp_json(a, b),
     }
 }
 
@@ -4771,8 +4795,12 @@ mod order_tests {
             ),
             Less
         );
+        // A boolean comes before an array that holds anything.
         assert_eq!(
-            order_of(&json(serde_json::json!(true)), &json(serde_json::json!([]))),
+            order_of(
+                &json(serde_json::json!(true)),
+                &json(serde_json::json!([null]))
+            ),
             Less
         );
         assert_eq!(
@@ -4816,6 +4844,135 @@ mod order_tests {
             ),
             Equal
         );
+        // Two arrays of different lengths: the shorter first, whatever either
+        // holds; two of one length: element by element.
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([true])),
+                &json(serde_json::json!([null, 1]))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([2])),
+                &json(serde_json::json!([1, 1]))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([null])),
+                &json(serde_json::json!([0]))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([1, null])),
+                &json(serde_json::json!([1, []]))
+            ),
+            Less
+        );
+        // A JSON value that is itself an empty array is below every other value.
+        assert_eq!(
+            order_of(&json(serde_json::json!([])), &json(serde_json::json!(null))),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!([])), &json(serde_json::json!([]))),
+            Equal
+        );
+    }
+
+    /// PostgreSQL 14.25's order of these JSON values, read on 2026-12-09 with
+    /// `ORDER BY v::jsonb`. Strings a collation could order differently are
+    /// left out: JSON strings compare by their bytes here.
+    ///
+    /// The answers are recorded here, so the test needs no PostgreSQL. To read
+    /// them again, on the PostgreSQL you target:
+    ///
+    /// ```sql
+    /// SELECT string_agg(v, chr(10) ORDER BY v::jsonb)
+    /// FROM unnest(ARRAY[<the values below, as quoted text>]::text[]) AS v;
+    /// ```
+    ///
+    /// One value per line comes back, least first. A different answer is a
+    /// finding about this order, not a fixture to refresh quietly.
+    const POSTGRESQL_JSONB_ORDER: &[&str] = &[
+        "[]",
+        "null",
+        "\"\"",
+        "\"a\"",
+        "\"ab\"",
+        "\"abc\"",
+        "\"b\"",
+        "-1e300",
+        "-1",
+        "0",
+        "0.5",
+        "2",
+        "3.14159",
+        "10",
+        "1000",
+        "100000000000000000000",
+        "false",
+        "true",
+        "[null]",
+        "[0]",
+        "[2]",
+        "[true]",
+        "[[1]]",
+        "[[[]]]",
+        "[{}]",
+        "[{\"a\":1}]",
+        "[null,1]",
+        "[0,9]",
+        "[1,1]",
+        "[1,2]",
+        "[1,[]]",
+        "[[],1]",
+        "[[1],[5]]",
+        "{}",
+        "{\"a\":null}",
+        "{\"a\":1}",
+        "{\"a\":2}",
+        "{\"a\":[]}",
+        "{\"a\":[1]}",
+        "{\"a\":{}}",
+        "{\"a\":1,\"b\":2}",
+        "{\"a\":2,\"b\":1}",
+        "{\"x\":1,\"y\":2,\"z\":3}",
+    ];
+
+    /// JSON orders as PostgreSQL orders `jsonb`: these values, sorted from
+    /// the reverse of PostgreSQL's order, come back in PostgreSQL's order.
+    #[test]
+    fn json_orders_as_postgresql_orders_jsonb() {
+        let parse =
+            |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("the golden JSON parses");
+        let want: Vec<String> = POSTGRESQL_JSONB_ORDER
+            .iter()
+            .map(|s| parse(s).to_string())
+            .collect();
+        let mut values: Vec<ProximaValue> = POSTGRESQL_JSONB_ORDER
+            .iter()
+            .rev()
+            .map(|s| ProximaValue::Json(parse(s)))
+            .collect();
+        values.sort_by(order_of);
+        let got: Vec<String> = values
+            .iter()
+            .map(|v| match v {
+                ProximaValue::Json(v) => v.to_string(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(got, want);
     }
 
     /// `order_of` satisfies reflexivity, antisymmetry, and transitivity on
@@ -4898,6 +5055,10 @@ mod order_tests {
             V::Jsonb(serde_json::json!({"k": 2})),
             V::Json(serde_json::json!({"a": 1, "b": 2})),
             V::Json(serde_json::json!({"b": 2, "a": 1})),
+            V::Json(serde_json::json!([])),
+            V::Json(serde_json::json!([true])),
+            V::Json(serde_json::json!([null, 1])),
+            V::Json(serde_json::json!([1, []])),
             V::Map(map_a),
             V::Map(map_b),
             V::Struct(map_c),
