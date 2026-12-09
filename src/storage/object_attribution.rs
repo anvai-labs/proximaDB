@@ -277,6 +277,15 @@
 //! root are Unresolved, `DuplicateCollectionClaim`; the same row listed
 //! twice is one claim.
 //!
+//! Two container names are the engine's own, and no storage stack opens
+//! either as a URL: `s3://bucket@account.r2.cloudflarestorage.com` (written
+//! as a URL, the first stack opens a bucket literally named
+//! `bucket@account.r2.cloudflarestorage.com`, and the crate reads the bucket
+//! `account.r2.cloudflarestorage.com`) and `az://container@account` with a
+//! bare account (the crate refuses it). They are what the engine calls a
+//! container it read out of a URL the server does open. A root is to be
+//! written in a spelling the server opens.
+//!
 //! **What the caller (step 12, part 2) must do** to keep those three
 //! unreachable in a working deployment: list only the configured bases,
 //! avoid overlapping roles whose readings disagree on keys in the same
@@ -645,10 +654,12 @@ pub enum BaseRole {
 pub struct ConfiguredBase {
     /// The bucket or container, as the listing names it: `s3://bucket`,
     /// `az://container`, `gs://bucket`. One trailing `/` is tolerated; the
-    /// scheme and DNS hosts (Azure accounts, R2 endpoints, HTTP/file hosts)
-    /// are folded to lower case, while bucket, container and path names keep
-    /// their case ([`normalize_container`]). An R2 bucket carries its endpoint
-    /// in its name (`s3://bucket@account.r2.cloudflarestorage.com`).
+    /// scheme, DNS hosts (Azure accounts, R2 endpoints, HTTP/file hosts), an
+    /// Azure container and a GCS bucket are folded to lower case, while an S3
+    /// bucket and a path keep their case ([`normalize_container`]). An R2
+    /// bucket carries its endpoint in its name
+    /// (`s3://bucket@account.r2.cloudflarestorage.com`). That name is the
+    /// engine's own: no storage stack opens it as a URL.
     pub container: String,
     /// This base's prefix inside the container, without surrounding slashes;
     /// empty for the container root.
@@ -667,10 +678,13 @@ pub struct ConfiguredBase {
 ///
 /// A URL's scheme and DNS hosts (Azure storage accounts and Fabric hosts after
 /// `@`, R2 endpoints after `@`, HTTP hosts, `file://` hosts) are folded to
-/// lower case. Bucket names (`s3://`, `gs://`), container names (`az://`), and
-/// anything after the authority keep their case and their leading `/`:
-/// S3-compatible and emulator stores can distinguish bucket or container case,
-/// and `object_store` preserves non-special scheme hosts verbatim.
+/// lower case. So are an Azure container name and a GCS bucket name: those
+/// are lower-case by the providers' rules (Microsoft Learn, container names:
+/// "All letters in a container name must be lowercase"), so two spellings
+/// that differ only in case can only be one container under two names. An S3
+/// bucket name keeps its case, because S3-compatible and emulator stores are
+/// case-sensitive, and `object_store` passes an opaque host as written. What
+/// follows the authority keeps its case and its leading `/`.
 pub fn normalize_container(container: &str) -> String {
     let container = match container.strip_suffix('/') {
         Some(authority) if !authority.ends_with(":/") => authority,
@@ -691,15 +705,18 @@ pub fn normalize_container(container: &str) -> String {
             };
             ("s3", auth)
         }
-        "gs" | "gcs" => ("gs", authority.to_string()),
+        // An Azure container and a GCS bucket are lower-case by their
+        // providers' rules, so their case folds with the scheme's: a
+        // difference in case can only be one container under two names.
+        "gs" | "gcs" => ("gs", authority.to_ascii_lowercase()),
         "az" | "azure" | "adl" | "adls" | "abfs" | "abfss" => {
             let auth = match authority.split_once('@') {
                 Some((name, host)) => {
                     let host_lower = host.to_ascii_lowercase();
                     let account = azure_account_of_host(&host_lower).unwrap_or(host_lower);
-                    format!("{name}@{account}")
+                    format!("{}@{account}", name.to_ascii_lowercase())
                 }
-                None => authority.to_string(),
+                None => authority.to_ascii_lowercase(),
             };
             ("az", auth)
         }
@@ -889,7 +906,7 @@ fn azure_https(url: &url::Url, host: &str) -> Result<(String, String), String> {
     let raw_container = first_segment(url)
         .filter(|segment| !segment.is_empty())
         .ok_or_else(|| {
-            "names no container: the server would take it from AZURE_STORAGE_CONTAINER_NAME, \
+            "names no container: the server would take it from AZURE_CONTAINER_NAME, \
              which a URL does not carry"
                 .to_string()
         })?;
@@ -955,6 +972,11 @@ impl ConfiguredBase {
     ///   the engine does not.)
     /// * `Ok(Some(base))` otherwise, with query strings, fragments, userinfo
     ///   and ports stripped where the crate ignores them.
+    ///
+    /// The container of the base is the engine's name, not always a URL: for
+    /// an R2 URL it is `s3://bucket@account.r2.cloudflarestorage.com`, and for
+    /// `az://container@account` with a bare account it stays as written. No
+    /// storage stack opens either as a URL (see the module docs).
     pub fn read_url(url: &str, role: BaseRole) -> Result<Option<Self>, String> {
         let is_file_one_slash = url
             .get(..6)
@@ -3328,7 +3350,7 @@ mod tests {
             ),
             (
                 "https://Account.Blob.Core.Windows.Net/Container/a",
-                "az://Container@account",
+                "az://container@account",
                 "a",
             ),
             (
@@ -6228,9 +6250,9 @@ mod tests {
     /// an authority.
     ///
     /// Fails without that reading at the first `assert_eq!`: the query, the
-    /// user and the port were kept in the key or the container, so a root
-    /// spelled with them was another directory. Fails without the slash at
-    /// `assert_eq!(normalize_container("s3://Bucket/sub"), "s3://Bucket/sub")`,
+    /// user and the port were kept in the key or the container. Fails without
+    /// the slash at the `("s3://Bucket/sub", "s3://Bucket/sub")` row of
+    /// `assert_eq!(normalize_container(container), expected, "{container}")`,
     /// which returned `s3://bucketsub`.
     #[test]
     fn a_url_is_read_without_its_query_fragment_userinfo_and_port() {
@@ -6296,27 +6318,91 @@ mod tests {
         for (container, expected) in [
             (
                 "AZ://Container@Account.dfs.core.windows.net/x",
-                "az://Container@account/x",
+                "az://container@account/x",
             ),
-            ("ADLS://Ops/x", "az://Ops/x"),
-            ("GS://Bucket/x", "gs://Bucket/x"),
-            ("az://Container@Account", "az://Container@account"),
+            ("ADLS://Ops/x", "az://ops/x"),
+            ("GS://Bucket/x", "gs://bucket/x"),
+            ("az://Container@Account", "az://container@account"),
+            ("gcs://Bucket/x", "gs://bucket/x"),
         ] {
             assert_eq!(normalize_container(container), expected, "{container}");
         }
-        // Bucket and container case stay distinct, while a DNS host (account,
-        // R2 endpoint, HTTP host) folds.
-        assert_ne!(
+        // An Azure container and a GCS bucket are lower-case by their
+        // providers' rules, so their case folds with the scheme's; a path
+        // keeps its case.
+        assert_eq!(
             normalize_container("gs://Bucket"),
             normalize_container("gs://bucket")
         );
-        assert_ne!(
+        assert_eq!(
             normalize_container("az://Container"),
             normalize_container("az://container")
         );
+        assert_eq!(normalize_container("az://c@a/D1/x"), "az://c@a/D1/x");
         assert_eq!(
             ConfiguredBase::from_url("https://Account.Blob.Core.Windows.Net/Container/a", other),
             ConfiguredBase::from_url("abfss://Container@Account.dfs.core.windows.net/a", other)
+        );
+    }
+
+    /// Two spellings of one Azure container or one GCS bucket that differ
+    /// only in case are one container. Those names are lower-case by their
+    /// providers' rules, so a difference in case can only be one container
+    /// under two names, listed twice. An S3 bucket keeps its case:
+    /// S3-compatible stores are case-sensitive, and two buckets that differ
+    /// only in case are two.
+    ///
+    /// Fails with the container's case kept at the first
+    /// `assert_eq!(first, second)`, and with an S3 bucket folded at
+    /// `assert_ne!`.
+    #[test]
+    fn a_container_that_cannot_differ_in_case_is_one_container() {
+        let store = BaseRole::CollectionStore;
+        for (first, second, container) in [
+            ("az://C@a/d1", "az://c@a/d1", "az://c@a"),
+            (
+                "az://C@a/d1",
+                "abfss://c@a.dfs.core.windows.net/d1",
+                "az://c@a",
+            ),
+            (
+                "abfss://C@A.dfs.core.windows.net/d1",
+                "https://a.blob.core.windows.net/c/d1",
+                "az://c@a",
+            ),
+            ("ADLS://Ops/d1", "az://ops/d1", "az://ops"),
+            ("gs://B/d1", "gs://b/d1", "gs://b"),
+            ("GCS://B/d1", "gs://b/d1", "gs://b"),
+        ] {
+            let first = ConfiguredBase::from_url(first, store).expect("a base");
+            let second = ConfiguredBase::from_url(second, store).expect("a base");
+            assert_eq!(first, second, "{first:?} and {second:?}");
+            assert_eq!(first.container, container);
+        }
+        // An S3 bucket keeps its case, and so does a path.
+        assert_ne!(
+            ConfiguredBase::from_url("s3://B/d1", store),
+            ConfiguredBase::from_url("s3://b/d1", store)
+        );
+        assert_eq!(
+            ConfiguredBase::from_url("gs://b/D1", store)
+                .expect("a base")
+                .key_prefix,
+            "D1"
+        );
+        // A listing's container spelled in either case is the configured one.
+        let view = CatalogView::build(
+            &[ConfiguredBase::from_url("az://c@a/d1", store).expect("a base")],
+            &[],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute("az://C@a", "d1/data/acme/t/x.pax", &view),
+            named("acme")
+        );
+        assert_eq!(
+            attribute("AZ://C@A", "d1/data/acme/t/x.pax", &view),
+            named("acme")
         );
     }
 
