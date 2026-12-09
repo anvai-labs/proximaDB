@@ -94,16 +94,27 @@ accuracy lane:
   `NULLS FIRST`, `NULLS LAST` and `LIMIT`, on the simple and the extended protocol;
   then a budgeted portal over the raw wire: one page of two rows, then the rest.
 
-Mutation probes, each applied alone to a committed tree and afterwards reverted,
-turned a test red every time:
+Thirteen mutation probes, each applied alone to a committed tree and afterwards
+reverted, turned a test red every time:
 
 * the sort comparing text again — the end-to-end test, which is also the proof
   that the reader was broken;
 * `DESC` not reversed, and `NULLS FIRST` inverted — the end-to-end test;
-* an integer against a float compared through a rounded float, and NaN made the
-  least value — both ordering tests;
-* a decimal never parsed — the end-to-end test and `order_is_by_value_not_by_text`;
-* a time's unit ignored — `order_is_by_value_not_by_text`.
+* a decimal never parsed — the end-to-end test, the golden test
+  (`order_matches_exact_golden_vectors`) and `order_is_by_value_not_by_text`;
+* the digits of two decimals ignored — the golden test and
+  `order_is_by_value_not_by_text`;
+* an integer against a float compared through a rounded float — all three unit
+  tests; the fraction of the float dropped in that comparison — the golden test
+  and `order_of_is_a_strict_weak_ordering_across_all_variants`;
+* NaN made the least value — `order_is_by_value_not_by_text` and
+  `order_of_is_a_strict_weak_ordering_across_all_variants`;
+* a time's unit ignored — `order_is_by_value_not_by_text`;
+* a float's decimal expansion written without its factor of 5^n — the golden
+  test;
+* JSON ordered by its text again, the places of a JSON number and a boolean
+  swapped, and a NULL made the first element of an array —
+  `order_is_by_value_not_by_text` each time.
 
 == Not changed here
 
