@@ -3826,18 +3826,6 @@ impl PostgresProtocol {
         Ok(statements)
     }
 
-    /// Split a multi-statement SQL query on top-level semicolons (token-aware).
-    fn split_sql_statements(query: &str) -> Vec<String> {
-        Self::split_sql_statements_checked(query).unwrap_or_else(|_| {
-            let trimmed = query.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                vec![trimmed.to_string()]
-            }
-        })
-    }
-
     fn is_set_statement(query: &str) -> bool {
         query.trim_start().to_ascii_uppercase().starts_with("SET ")
     }
@@ -9323,7 +9311,7 @@ impl PostgresProtocol {
                 self.active_result_types = p.result_types.clone();
                 self.active_described_fields = p.result_fields.clone();
                 // Execute dispatches on trimmed text, as the simple protocol
-                // does (`split_sql_statements`): a leading newline must not
+                // does (`split_sql_statements_checked`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
                 (p.bound_query.trim().to_string(), p.execute_refusal.clone())
             }

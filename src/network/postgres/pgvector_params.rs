@@ -40,9 +40,9 @@ fn parameter_number(token: &Token) -> Option<Result<usize, ()>> {
 /// Infer parameter types from `$N` placeholders for an extended-protocol Parse
 /// that carried no explicit type OIDs (TD-102). Returns one entry per
 /// placeholder index 1..=max(N) (capped at [`MAX_PARAMETERS`]). `LIMIT`/`OFFSET
-/// $N` is typed `int8`; every other placeholder defaults to `text` — which
-/// satisfies the shapes mem0's PGVector provider emits (pgvector text literals
-/// + integer limits) and keeps the downstream text-substitution path
+/// $N` is typed `int8`; every other placeholder defaults to `text`. That
+/// satisfies the shapes mem0's PGVector provider emits, a text vector and an
+/// integer limit, and keeps the downstream text-substitution path
 /// (`bind_parameters`) unchanged.
 ///
 /// Reads tokens from the SQL tokenizer so `$N` inside string literals (single-,

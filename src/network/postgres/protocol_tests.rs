@@ -272,9 +272,10 @@ fn transaction_control_classifies_every_statement_in_a_mixed_batch() {
     // former whole-batch rejection is gone, replaced by per-statement
     // classification in the loop (the historical silent-INSERT-drop bug stays
     // fixed by per-statement dispatch + abort-on-error).
-    let statements = PostgresProtocol::split_sql_statements(
+    let statements = PostgresProtocol::split_sql_statements_checked(
         "BEGIN; INSERT INTO orders (id) VALUES (1); COMMIT;",
-    );
+    )
+    .expect("the batch tokenizes");
     let kinds: Vec<bool> = statements
         .iter()
         .map(|s| {
@@ -2231,14 +2232,16 @@ fn a_token_is_located_after_newlines_and_wide_characters() {
         "INSERT INTO t\nVALUES\n('a;\nb', '42')"
     );
     assert_eq!(
-        PostgresProtocol::split_sql_statements("SELECT 'é;\n' AS a;\nSELECT 2 AS b"),
+        PostgresProtocol::split_sql_statements_checked("SELECT 'é;\n' AS a;\nSELECT 2 AS b")
+            .expect("the message tokenizes"),
         vec![
             "SELECT 'é;\n' AS a".to_string(),
             "SELECT 2 AS b".to_string()
         ]
     );
     assert_eq!(
-        PostgresProtocol::split_sql_statements("SELECT 1;\r\nSELECT 2"),
+        PostgresProtocol::split_sql_statements_checked("SELECT 1;\r\nSELECT 2")
+            .expect("the message tokenizes"),
         vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
     );
     assert_eq!(
