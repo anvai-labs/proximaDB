@@ -1209,8 +1209,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
       leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
       wiring passes is the operator-rooted one
-      (`src/network/shared_services.rs:2953-2955`; `PartitionLeaseStore::log_prefix`,
-      `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
+      (`src/network/shared_services.rs:2919-2921`; `PartitionLeaseStore::log_prefix`,
+      `src/cluster/partition_lease.rs:2074`); `DrPathBuilder::partition_lease_prefix`,
       `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
       fallback catalog, `_syscat/…` holds the native catalog's own control files
       (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:303`) and
@@ -1251,7 +1251,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       No tenant: the operator's.
   *** _Index persistence._ `{PROXIMADB_INDEX_PERSIST_URL}/{collection}/ivf.bin`
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`, used at `:776`; the
-      variable is read at `src/network/shared_services.rs:1696`), or `ivf.bin` below the
+      variable is read at `src/network/shared_services.rs:1662`), or `ivf.bin` below the
       catalog location of a projection (`manager.rs:762`). The key names no tenant.
       `{collection}` is the collection id on the SST flush path, and an external
       collection's registry id `ext_<32 hex>` on the other since 2026-12-04 (its spec NAME
@@ -1289,7 +1289,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       operator's line. Write and read take the same path.
   *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
       every graph collection of every tenant (`registry_url`, called at
-      `src/network/shared_services.rs:2058`; the object-store branch saves with
+      `src/network/shared_services.rs:2024`; the object-store branch saves with
       `write_atomic`, `src/services/graph_collection.rs:347`, and the local branch writes
       `graph_collections.json.tmp` beside it, `:339`, and renames it over the file, `:366`).
       The server's own record, naming no tenant: the operator's, read through
@@ -1312,7 +1312,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
       or the same below the manager's base when the collection has no storage assignment;
       production sets that base to the first storage location
-      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`).
+      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1752-1755`).
       `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
       `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:196`,
       through `event_log_state_path`, line 146) the second. Production builds one
@@ -1329,7 +1329,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       no row on a good read is a drop leftover. The reader recognizes persisted event logs
       even when the AXIS writer feature is disabled.
   *** _Audit log._ Under `{metadata_url}/auditlog/` (`join_storage_url`,
-      `src/network/shared_services.rs:2556`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
+      `src/network/shared_services.rs:2522`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
       `{entity}/event_NNNNNNNNNN.bin` when the entity-keyed gate is on (`get_event_path_by_seq`,
       `get_event_path`, `src/storage/engines/eventlog/mod.rs:732`, `745`), and, every
       `snapshot_interval` events, `entity_{entity}/snapshot_NNNNNNNNNN.json`
@@ -1351,7 +1351,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `crates/modalities/proximadb-graph/src/record.rs:55`; the key from
       `ColdGraphRecordStore::key_for`, `src/graph/cold_payload_store.rs:103`). The store is
       rooted at the first `storage_locations` entry, or `metadata_url` when there is none
-      (`src/network/shared_services.rs:2382`), so these keys arrive under a collection root's
+      (`src/network/shared_services.rs:2348`), so these keys arrive under a collection root's
       base. A named tenant's key names it: read from the key. The default tenant's names no
       tenant: unattributed, on the operator's line. The graph segment store,
       `graph-cold-seg/index.bin` and `graph-cold-seg/seg-{seq:016x}.gcseg`
@@ -1364,7 +1364,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `crates/modalities/proximadb-orion-engine/src/persistence.rs`). The root is the graph's own
       `storage_config.base_url` when it carries one, else the service's base storage URL
       (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
-      else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
+      else `metadata_url` (`src/network/shared_services.rs:2348-2353`); the engine is built
       with its WAL on at `src/graph/service_engine_factory.rs:127-139` (recovery:
       `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
       a bare `{graph_id}` for the default one, so the key names the tenant in the first case
@@ -1373,7 +1373,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `the_graph_engine_storage_names_its_tenant`). Not a bucket key: the time-series engine
       writes its WAL to a local path only (`src/services/timeseries_service.rs:133`; an
       object-store `metadata_url` falls back to a local directory,
-      `src/network/shared_services.rs:2591-2607`).
+      `src/network/shared_services.rs:2557-2573`).
   *** _Queue._ `{root}/{topic}/{partition}/{segment:010}.qseg`, with the `.qseg.uploaded` and
       `.qseg.uploading` sidecars (`segment_key`,
       `crates/horizontal/proximadb-queue/src/layout.rs:59`; `segment_path`,
@@ -1385,14 +1385,14 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       operator's line.
   *** _Shared WAL segments._ `{metadata_url}/document_wal/wal_{index:08}.log`
       (`DocumentService::new_with_wal`, the deprecated constructor, which production
-      builds at `src/network/shared_services.rs:2511`; the directory is composed at
+      builds at `src/network/shared_services.rs:2477`; the directory is composed at
       `src/storage/document/service.rs:299` and `:340`, the segment name by `wal_segment_name`,
       `src/storage/persistence/write_ahead_log/wal_operations.rs:157`). A document
       takes exactly one of two paths, both read in the tree and run on a real server
       (below).
       (1) _Its collection already exists as a vector collection._ Production builds that
       constructor, then wires the record route into the service
-      (`src/network/shared_services.rs:2649-2650`); the route's gate is on when unset
+      (`src/network/shared_services.rs:2615-2616`); the route's gate is on when unset
       (`src/storage/document/service.rs:154-171`); and an insert whose collection the route
       resolves (`canonical_route`, `src/storage/document/service.rs:389-403`, which asks
       `collection_exists`, `src/api_handlers/record_ops_service.rs:1186-1200`) takes the route
@@ -1433,7 +1433,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       read a 0-byte shared segment as proof that the route was the default: it proved only
       that the run's collection already existed. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
       (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
-      built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
+      built at `shared_services.rs:2500`), and under `{data_dir}/observability/` in
       `src/network/multi_server.rs:652`, which is a local directory. The engine reads
       both layouts at any base through the builders' inverses (`is_document_wal_key`,
       `src/storage/document/service.rs:2510`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
@@ -1464,7 +1464,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       stack, `ProximaObjectStore`, encodes TWICE under a prefixed root:
       `full_path` joins the base and the caller's path with
       `Path::from(format!("{base}/{path}"))` on a path that is already encoded,
-      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:222-229`;
+      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:309-316`;
       the trap <<fourthtrap>> records for deletes). Under an empty base it
       encodes once. So one tenant is listed as `é` on one provider, as `%C3%A9`
       on another, and as `%25C3%A9` under a prefixed root on the second stack.
@@ -1516,7 +1516,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _Still unverified._ The `object_store` version's own parsing of a listing (the next
       sub-item cites it), and the graph cold store's environment gate
       (`PROXIMADB_GRAPH_COLD_PAYLOADS`, seen in a log line at
-      `src/network/shared_services.rs:2456` and not read where it is tested).
+      `src/network/shared_services.rs:2422` and not read where it is tested).
   *** _Found while building this step, not changed._ (1) `save_snapshot` fails for a scoped
       graph id on a `file://` base: the snapshot file name embeds the id's `/`
       (`crates/modalities/proximadb-orion-engine/src/persistence.rs:625`), so the write lands
@@ -1691,7 +1691,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      +
      Each entry of `storage.storage_locations`: read at `src/core/config.rs:926`,
      and taken as the WAL data directories, the event log's base and the graph
-     base at `src/network/shared_services.rs:1335`, `:1788` and `:2383`. Role
+     base at `src/network/shared_services.rs:1301`, `:1754` and `:2349`. Role
      `CollectionStore`. Written under it by the collection create through
      `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`)
      and by the typed and legacy path builders; below the first entry, the metering
@@ -1724,7 +1724,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      +
      The warehouse root, `PROXIMADB_WAREHOUSE_ROOT_URL`, else
      `file://{data_dir}/warehouse`: resolved at
-     `src/network/shared_services.rs:166-220`. Role `Other`. Written under it by
+     `src/network/shared_services.rs:132-186`. Role `Other`. Written under it by
      the record store (`src/services/record_store.rs:678`) and MATERIALIZE
      (`src/services/dml/mod.rs:350`).
      +
@@ -1746,8 +1746,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      (`src/services/record_store.rs:461`).
      +
      Index persistence, `PROXIMADB_INDEX_PERSIST_URL`, else
-     `{data_dir}/axis_indexes`: read at `src/network/shared_services.rs:1696`, the
-     default at `:1698`. Role `IndexPersistence`. Written under it by
+     `{data_dir}/axis_indexes`: read at `src/network/shared_services.rs:1662`, the
+     default at `:1664`. Role `IndexPersistence`. Written under it by
      `index_persist_key` (`src/index/axis/management/manager.rs:700`).
      +
      MLflow artifacts, `PROXIMADB_MLFLOW_ARTIFACTS_URL`: read at
@@ -1793,7 +1793,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      The request count is the number of listing requests made through the
      `Lister`. `ProximaObjectStore::list` drains the stream that the
      `object_store` crate paginates internally
-     (`crates/storage/proximadb-object-store/src/lib.rs:467-478`), so the
+     (`crates/storage/proximadb-object-store/src/lib.rs:554-565`), so the
      production lister returns a whole root as one page and the scan does not
      page twice. With that lister the count is a lower bound on the provider's
      own requests: one a root, at least.
@@ -2038,7 +2038,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      Read by the fourth review before it was stopped by its model's usage
      limit, recorded and not changed: the scan is told of no index
      projection's location (`CatalogIndexLocationResolver`,
-     `src/network/shared_services.rs:1704-1712` honours a projection's own
+     `src/network/shared_services.rs:1670-1678` honours a projection's own
      `location`), so index files written under one are in no total; and an
      object whose key is exactly a listed directory's prefix is not returned
      by the object-store crate's listing, which lists under `{prefix}/` — no

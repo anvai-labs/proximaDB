@@ -107,7 +107,7 @@
 //!   not the cold store: production roots it at the graph's own storage
 //!   location when it carries one, else the first storage location
 //!   (`src/graph/service_engine_factory.rs:104-107`,
-//!   `src/network/shared_services.rs:2382-2387`) and builds the engine with
+//!   `src/network/shared_services.rs:2348-2353`) and builds the engine with
 //!   its WAL on (`src/graph/service_engine_factory.rs:127-139`,
 //!   `src/graph/service.rs:1089`), so a named tenant's graph writes
 //!   `graphs/{tenant}/{graph}/data/wal/…` and snapshots beside it
@@ -119,16 +119,16 @@
 //!   no key in a bucket: its WAL is a local path
 //!   (`src/services/timeseries_service.rs:133`; an object-store metadata URL
 //!   falls back to a local directory,
-//!   `src/network/shared_services.rs:2591-2607`).
+//!   `src/network/shared_services.rs:2557-2573`).
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
 //! * **The audit log is the server's own.** Production roots it at
-//!   `{metadata_url}/auditlog` (`src/network/shared_services.rs:2556`) and it
+//!   `{metadata_url}/auditlog` (`src/network/shared_services.rs:2522`) and it
 //!   records who did what; it names no tenant, so it is the operator's. The
 //!   AXIS event log is the collection's: the manager roots it at the
 //!   collection's storage assignment, else at the first storage location
 //!   (`get_queue_url`, `src/index/axis/eventlog/event_log_manager.rs:268`;
-//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`),
+//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1752-1755`),
 //!   so at a collection store its key resolves through the catalog by
 //!   collection id, at the location the row records, like any collection
 //!   root. A base recorded with a trailing slash gives
@@ -155,7 +155,7 @@
 //!   route never resolves the collection and every insert into it stays in the
 //!   shared WAL (`service.rs:1159-1163`), one directory of segments that names
 //!   no tenant and that no listing can split. The route is wired in production
-//!   (`src/network/shared_services.rs:2649-2650`) and its gate is on when unset
+//!   (`src/network/shared_services.rs:2615-2616`) and its gate is on when unset
 //!   (`service.rs:154-172`); it is also not taken when the gate is off for the
 //!   collection or no tenant context loads
 //!   (`record_ops_service.rs:1186-1200`). The observability WAL has no such

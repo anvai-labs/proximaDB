@@ -30,16 +30,16 @@
 //!
 //! | Root | Read at | Role | Written under it by |
 //! |---|---|---|---|
-//! | each `storage_locations[i].url` | `src/core/config.rs:926`; `src/network/shared_services.rs:1335` (WAL directories), `:1788` (event log), `:2383` (graph) | [`BaseRole::CollectionStore`] | the collection create, `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`); the typed and legacy path builders; below the first entry, the metering snapshot (`src/database.rs:416`, `src/metrics/metering_writer.rs:179`) |
+//! | each `storage_locations[i].url` | `src/core/config.rs:926`; `src/network/shared_services.rs:1301` (WAL directories), `:1754` (event log), `:2349` (graph) | [`BaseRole::CollectionStore`] | the collection create, `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`); the typed and legacy path builders; below the first entry, the metering snapshot (`src/database.rs:416`, `src/metrics/metering_writer.rs:179`) |
 //! | `storage.metadata_url` | `src/core/config.rs:929` | [`BaseRole::Other`] | the graph registry (`src/services/graph_collection.rs:161`), the shared document WAL (`src/storage/document/service.rs:2503`), the observability WAL (`src/observability/storage/mod.rs:44`), the tenant catalog shard (`src/storage/trait_components/path_resolver.rs:1523`) |
 //! | `storage.wal_config.write_buffer_directory` | `src/core/config.rs:1293` | [`BaseRole::Other`] | the first data directory when no storage location is set (`src/core/config.rs:1518`); the coordination lock (`apps/proximadb-server/src/storage_ownership.rs:99`) |
 //! | the WAL root: `PROXIMADB_WAL_LOCAL_DIR`, else `wal_local_dir`, else `file://{data_dir}/wal` in `local_volume` | `src/storage/persistence/write_ahead_log/mod.rs:133`, `:152`; the default at `write_ahead_log/config.rs:142` | [`BaseRole::CollectionWal`] | `WriteAheadLogDiskManager::collection_wal_url` and `manifest_url` (`write_ahead_log/disk_manager.rs:175`, `:220`) |
 //! | `wal_config.global_manifest_url`, else `{first data directory}/wal` | `src/core/config.rs:1297`; `write_ahead_log/manifest/singleton.rs:40-53` | [`BaseRole::Other`] | the global WAL manifest's log, segments and checkpoint (`write_ahead_log/manifest/service.rs:45`, `:51`, `:57`) |
-//! | the warehouse root: `PROXIMADB_WAREHOUSE_ROOT_URL`, else `file://{data_dir}/warehouse` | `src/network/shared_services.rs:166-220` (the variable at `:175`) | [`BaseRole::Other`] | the record store (`src/services/record_store.rs:678`), MATERIALIZE (`src/services/dml/mod.rs:350`) |
+//! | the warehouse root: `PROXIMADB_WAREHOUSE_ROOT_URL`, else `file://{data_dir}/warehouse` | `src/network/shared_services.rs:132-186` (the variable at `:141`) | [`BaseRole::Other`] | the record store (`src/services/record_store.rs:678`), MATERIALIZE (`src/services/dml/mod.rs:350`) |
 //! | the queue root and the object archive: `PROXIMADB_QUEUE_ROOT`, `PROXIMADB_QUEUE_OBJECT_ARCHIVE`, else `[queue]` | `src/core/config.rs:412`, `:418` | [`BaseRole::Queue`] | `proximadb_queue::layout::segment_key` (`crates/horizontal/proximadb-queue/src/layout.rs:59`) |
 //! | the trace sink: `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`, else `[observability.io_trace_sink].object_store_uri` | `src/core/config.rs:306` | [`BaseRole::Other`] | `src/observability/io_trace_sink.rs:298`, `io_trace_warehouse.rs:124` |
 //! | the relational spill: `PROXIMADB_RELATIONAL_SPILL_URL` | `src/services/spill_placement.rs:61`, `:495`, `:530` | [`BaseRole::RelationalSpill`] | `spill_partition_key` (`src/services/record_store.rs:461`) |
-//! | index persistence: `PROXIMADB_INDEX_PERSIST_URL`, else `{data_dir}/axis_indexes` | `src/network/shared_services.rs:1696` (the default at `:1698`) | [`BaseRole::IndexPersistence`] | `index_persist_key` (`src/index/axis/management/manager.rs:700`) |
+//! | index persistence: `PROXIMADB_INDEX_PERSIST_URL`, else `{data_dir}/axis_indexes` | `src/network/shared_services.rs:1662` (the default at `:1664`) | [`BaseRole::IndexPersistence`] | `index_persist_key` (`src/index/axis/management/manager.rs:700`) |
 //! | MLflow artifacts: `PROXIMADB_MLFLOW_ARTIFACTS_URL` | `src/network/rest/mlflow/mod.rs:49` | [`BaseRole::Other`] | `artifact_tenant_prefix` (`src/services/mlflow_artifact_s3.rs:50`) |
 //! | the writer-epoch control log: `[oltp.durable_volume].control_url`, else `PROXIMADB_OLTP_CONTROL_URL` | `src/core/config.rs:103`, `:134` | [`BaseRole::Other`] | `control_log_prefix` (`src/cluster/writer_epoch.rs:56`) |
 //! | the audit log's storage, whenever one is configured: `security.audit.storage_backend` | `src/audit/logger.rs:242-274` | [`BaseRole::AuditLog`] | `ObjectStoreAuditStorage::store_audit_event` (`src/audit/storage.rs`): one object per event, `audit_{timestamp}_{id}.jsonl`; on a local disk `FileAuditStorage`'s `audit_log_{timestamp}.jsonl` |
@@ -85,7 +85,7 @@
 //! [`Lister::list`] returns a [`ListedPage`] and the scan follows
 //! `next` until a page has none. The production store does its own paging:
 //! `ProximaObjectStore::list` drains the stream the `object_store` crate
-//! paginates internally (`crates/storage/proximadb-object-store/src/lib.rs:467-478`),
+//! paginates internally (`crates/storage/proximadb-object-store/src/lib.rs:554-565`),
 //! so [`ObjectStoreLister`] returns the whole root as one page and the scan
 //! never pages twice. Consequently the request count in a result is the number
 //! of listing requests made **through the [`Lister`]**: exact for a lister
@@ -125,7 +125,7 @@
 //! a key shape the engine does not read, which lands on the operator's line.
 //! Nor does it say every byte written outside the roots is reported: the scan
 //! is told of no index projection's location
-//! (`CatalogIndexLocationResolver`, `src/network/shared_services.rs:1704-1716`),
+//! (`CatalogIndexLocationResolver`, `src/network/shared_services.rs:1670-1682`),
 //! and index files written under one are in no total. All three are recorded
 //! in TD-METERDIR-1.
 //!
@@ -529,7 +529,7 @@ impl StorageRoots {
         // The global WAL manifest's base: the explicit location, else the
         // first data directory with `/wal` (`manifest/singleton.rs:40-53`).
         // The first data directory is `storage_locations[0]`, else the write
-        // buffer directory (`shared_services.rs:1335-1354`).
+        // buffer directory (`shared_services.rs:1301-1320`).
         let first_data_directory = storage
             .storage_locations
             .first()
@@ -552,7 +552,7 @@ impl StorageRoots {
         roots.push(manifest);
 
         // The warehouse root, through the one resolver every server caller
-        // uses (`shared_services.rs:166-220`): the override, or the default.
+        // uses (`shared_services.rs:132-186`): the override, or the default.
         let warehouse = resolve_warehouse_root(&config.server.data_dir, |key: &str| lookup(key));
         roots.push(StorageRoot::new(
             if warehouse.from_override {
@@ -631,7 +631,7 @@ impl StorageRoots {
         }
 
         // Index persistence: the override, else `{data_dir}/axis_indexes`
-        // (`shared_services.rs:1696-1699`).
+        // (`shared_services.rs:1662-1665`).
         let index_persistence = lookup("PROXIMADB_INDEX_PERSIST_URL")
             .map(|url| ("PROXIMADB_INDEX_PERSIST_URL", url))
             .unwrap_or_else(|| {
@@ -859,7 +859,7 @@ pub trait Lister: Send + Sync {
 /// directory, opened once.
 ///
 /// `ProximaObjectStore::list` pages internally and returns the whole root
-/// (`proximadb-object-store/src/lib.rs:467-478`), so each directory is one
+/// (`proximadb-object-store/src/lib.rs:554-565`), so each directory is one
 /// call and one page; a continuation is never issued. A directory whose store
 /// cannot be opened is not dropped: every request for it fails with what the
 /// store reported, and the scan records the root as failed. A directory no
