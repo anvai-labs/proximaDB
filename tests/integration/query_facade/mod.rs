@@ -31,8 +31,8 @@
 //!
 //! These tests validate the unified query facade, which has no feature flag: the
 //! former `unified-facade-routing` flag was empty and was removed on 2026-12-08.
-//! The server wires the facade unconditionally, so every query it serves goes through
-//! `UnifiedQueryFacade` for consistent execution.
+//! The server wires the facade unconditionally for its REST and gRPC handlers; pgwire
+//! SELECTs go straight to `ComputeScheduler`.
 //!
 //! ## Architecture Validation
 //!
