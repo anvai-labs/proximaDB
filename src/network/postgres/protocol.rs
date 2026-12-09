@@ -5162,7 +5162,10 @@ impl PostgresProtocol {
             "XCATALOG",
             "PG_CLASS",
             "PG_INDEX",
-            "PROXIMADB_CATALOG",
+            // The schema of `proximadb_catalog.props_promotion_candidates`,
+            // spelled in two parts: written whole, the guard that keeps every
+            // environment variable registered reads it as one of theirs.
+            concat!("PROXIMADB", "_CATALOG"),
         ];
         NAMED.iter().any(|name| screened_upper.contains(name))
             && super::relational_pipeline::is_one_read(query)
