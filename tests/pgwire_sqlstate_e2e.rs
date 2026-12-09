@@ -2230,10 +2230,19 @@ async fn a_statement_that_only_looks_like_a_one_value_statement_is_the_engines()
     }
     // `SELECT 'hello' current_user`: the literal, under the alias.
     let sql = "SELECT 'hello' current_user";
-    let extended = ask!(conn, parse(sql, &[]), bind(&[], &[]), execute());
+    let extended = ask!(
+        conn,
+        parse(sql, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        execute()
+    );
     let simple = simple(&client, sql).await;
     for (protocol, answer) in [("extended", extended), ("simple", simple)] {
-        if answer.error.is_some() || answer.rows != vec![vec![Some("hello".to_string())]] {
+        if answer.error.is_some()
+            || answer.rows != vec![vec![Some("hello".to_string())]]
+            || answer.shapes != vec![vec![("current_user".to_string(), TEXT_OID, 0)]]
+        {
             failures.push(format!("{protocol} {sql:?}: {}", show(&answer)));
         }
     }
