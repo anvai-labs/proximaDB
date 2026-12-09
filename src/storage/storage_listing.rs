@@ -59,11 +59,15 @@
 //! would not agree on the directory it names. One with an authority
 //! (`file://./metadata`, the configuration's built-in default) is a path
 //! relative to the working directory or a share on another machine, which the
-//! object-store crate does not open. One written with a single slash
-//! (`file:/srv/x`) or with `localhost` (`file://localhost/x`) is `/srv/x` and
-//! `/x` to the object-store crate, and a path relative to the working
-//! directory to the filesystem factory (`FilesystemFactory::resolve_path`): a
-//! listing cannot say which directory it names. A value no object store opens,
+//! object-store crate does not open. Every other spelling is refused too,
+//! because the server's two storage stacks read it differently: one written
+//! with a single slash (`file:/srv/x`) or with `localhost`
+//! (`file://localhost/x`) is `/srv/x` and `/x` to the object-store crate, and
+//! a path relative to the working directory to the filesystem factory; so is
+//! one whose scheme is not lower case (`FILE:///srv/x`), which the factory
+//! reads off its text as written (`FilesystemFactory::resolve_path`). A
+//! listing cannot say which directory any of them names. A `file` URL is
+//! listable only as it is written `file:///`. A value no object store opens,
 //! one the object-store crate's own builder refuses, is refused the same way
 //! ([`ConfiguredBase::read_url`]). Nothing configured is dropped silently:
 //! every root appears exactly once in a scan, either in
@@ -87,7 +91,11 @@
 //! `ProximaObjectStore::list` drains the stream the `object_store` crate
 //! paginates internally (`crates/storage/proximadb-object-store/src/lib.rs:554-565`),
 //! so [`ObjectStoreLister`] returns the whole root as one page and the scan
-//! never pages twice. Consequently the request count in a result is the number
+//! never pages twice. A local directory is not listed through a store: the
+//! production lister walks it itself and follows no symbolic link, where the
+//! crate's own lister follows them. The crate's paging inside one call is
+//! not bounded by [`ScanOptions::max_pages_per_directory`], which counts the
+//! requests made through the [`Lister`]. Consequently the request count in a result is the number
 //! of listing requests made **through the [`Lister`]**: exact for a lister
 //! whose page is one request, and a lower bound on the provider's own requests
 //! with [`ObjectStoreLister`], where one call is at least one request. A
@@ -150,17 +158,36 @@
 //! directory, because the engine reads a cloud `https` URL as the object-store
 //! crate reads it, and so are the spellings of one Azure container
 //! (`abfss://container@account.dfs.fabric.microsoft.com/d` and
-//! `https://account.blob.fabric.microsoft.com/d`). A Cloudflare R2 URL keeps
-//! its account in its container's name: the same bucket name under another
-//! account is another bucket. A bucket or container spelled bare
+//! `https://account.blob.fabric.microsoft.com/d`). Two S3 buckets that differ
+//! only in the case of their names are two, because S3-compatible stores keep
+//! the case; an Azure container or a GCS bucket spelled in another case is
+//! one, because those names are lower-case by the providers' rules. A
+//! Cloudflare R2 URL keeps its account in its container's name: the same
+//! bucket name under another account is another bucket. That name
+//! (`s3://bucket@account.r2.cloudflarestorage.com`) is the engine's own, as
+//! `az://container@account` is for an Azure container: no storage stack opens
+//! either as a URL, so a root is to be written in a spelling the server
+//! opens. A bucket or container spelled bare
 //! (`s3://bucket`, `az://container`) beside a spelling that carries what the
 //! bare one leaves to the server's environment (an R2 endpoint, an Azure
 //! account) may be that bucket or container, and the engine refuses the bare
 //! listing as `AmbiguousContainer`, so the scan is not billable. Name every
-//! Azure root with its account, and spell an R2 bucket one way. An endpoint the
-//! server gives its bare `s3://` URLs through its environment (`AWS_ENDPOINT`)
-//! is not in the URL and is not seen here: the bare spelling is then a bucket
-//! of its own.
+//! Azure root with its account, and spell an R2 bucket one way.
+//!
+//! The endpoint a bare `s3://` URL is opened against is not in the URL, and
+//! the server's two storage stacks do not read it alike. The first stack, the
+//! one the server writes through, builds its store from the environment and
+//! then sets the endpoint `PROXIMADB_S3_ENDPOINT` names when it is set, the
+//! region `PROXIMADB_S3_REGION` names, and path-style addressing when
+//! `PROXIMADB_S3_FORCE_PATH_STYLE` is set
+//! (`FilesystemFactory::aws_s3_config_from_env`, `aws_s3.rs`). The lister
+//! this module uses is the second stack: `store_for_url` hands the process
+//! environment to the object-store crate, which reads `AWS_ENDPOINT` (and
+//! `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`) and none of the
+//! `PROXIMADB_S3_*` variables. Where the two disagree, a bare root is opened
+//! by the lister against another endpoint than the one written under: the
+//! listing fails, which is a blocker, or it lists a bucket of the same name
+//! elsewhere. The scan does not read `PROXIMADB_S3_ENDPOINT`.
 //!
 //! A collection can be given a location of its creator's choosing when it is
 //! created, and nothing confines that choice to the configured roots. The
@@ -412,20 +439,90 @@ fn refused_file_url(trimmed: &str) -> Option<String> {
     if parsed.path().is_empty() || parsed.path() == "/" {
         return None;
     }
-    let three_slashes = trimmed
-        .get(..8)
-        .is_some_and(|head| head.eq_ignore_ascii_case("file:///"));
-    if three_slashes {
+    if trimmed.starts_with("file:///") {
         None
     } else {
         Some(
-            "a file URL written with one slash or with `localhost`: the server's two storage \
+            "a file URL not written `file:///`, in lower case: the server's two storage \
              stacks read it differently (`/srv/x` and `/x` to the object-store crate, a path \
-             relative to the working directory to the filesystem factory), so a listing \
-             cannot say which directory it names; write it `file:///srv/x`"
+             relative to the working directory to the filesystem factory, which strips \
+             `file://` as written and keeps the scheme's case), so a listing cannot say \
+             which directory it names; write it `file:///srv/x`"
                 .to_string(),
         )
     }
+}
+
+/// A local directory's root, from its `file:///` URL.
+fn local_root(url: &str) -> Result<Opened, String> {
+    let parsed = Url::parse(url).map_err(|error| format!("does not parse as a URL: {error}"))?;
+    let root = parsed
+        .to_file_path()
+        .map_err(|_| "a file URL with an authority names no path of this machine".to_string())?;
+    if !root.is_absolute() {
+        return Err("names no absolute path".to_string());
+    }
+    Ok(Opened::Local { root })
+}
+
+/// Every regular file below a local root, as the object-store crate's lister
+/// would name and measure it, with no symbolic link followed and none listed.
+/// A key is the file's path from the filesystem root, the local container.
+fn walk_local(root: &std::path::Path) -> Result<Vec<ListedObject>, String> {
+    let mut objects = Vec::new();
+    walk_directory(root, &mut objects).map_err(|error| format!("{}: {error}", root.display()))?;
+    Ok(objects)
+}
+
+fn walk_directory(
+    directory: &std::path::Path,
+    objects: &mut Vec<ListedObject>,
+) -> std::io::Result<()> {
+    // A directory that does not exist lists empty, as it does through the
+    // crate: a root the server has not created yet is no failed root.
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        // The type of an entry of `read_dir` is read without traversing a
+        // symbolic link.
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            walk_directory(&path, objects)?;
+        } else if kind.is_file()
+            && let Some(key) = local_key(&path)
+        {
+            objects.push(ListedObject {
+                key,
+                bytes: entry.metadata()?.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The key the object-store crate's lister gives a local file: its path from
+/// the filesystem root, as the crate's `Path`. `None` where the crate gives
+/// none.
+fn local_key(path: &std::path::Path) -> Option<String> {
+    let url = Url::from_file_path(path).ok()?;
+    let key = object_store::path::Path::from_url_path(url.path()).ok()?;
+    // The crate lists no file whose name ends in `#` and digits
+    // (`is_valid_file_path`, `local.rs`).
+    let name = key.filename()?;
+    if let Some((_, suffix)) = name.split_once('#')
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(key.to_string())
 }
 
 /// Every root the configuration names, in the order [`StorageRoots::from_config`]
@@ -855,23 +952,40 @@ pub trait Lister: Send + Sync {
     ) -> Result<ListedPage, ListError>;
 }
 
-/// The production [`Lister`]: one [`ProximaObjectStore`] per configured
-/// directory, opened once.
+/// What the production [`Lister`] lists one directory with.
+#[derive(Clone)]
+enum Opened {
+    /// A store the object-store crate opened for the directory's URL.
+    Store(Arc<ProximaObjectStore>),
+    /// A local directory: it is walked, and no store opens it.
+    Local { root: std::path::PathBuf },
+}
+
+/// The production [`Lister`]: one opened store, or one local directory, per
+/// configured directory.
 ///
-/// `ProximaObjectStore::list` pages internally and returns the whole root
-/// (`proximadb-object-store/src/lib.rs:554-565`), so each directory is one
-/// call and one page; a continuation is never issued. A directory whose store
-/// cannot be opened is not dropped: every request for it fails with what the
-/// store reported, and the scan records the root as failed. A directory no
-/// root names is refused.
+/// An object-store directory is listed through `ProximaObjectStore`, which
+/// pages internally and returns the whole root
+/// (`proximadb-object-store/src/lib.rs:554-565`): one call and one page, and a
+/// continuation is never issued. A local directory (`file:///`) is walked
+/// here with `std::fs::read_dir`, whose entry type is read without traversing
+/// a symbolic link. The crate's own lister follows links (`local.rs`,
+/// `follow_links(true)`), so a link to a directory outside the root added its
+/// bytes, and a second link to one file counted the file again under its
+/// second path. A link is skipped here, be it to a directory or to a file,
+/// and so is an entry that is neither a regular file nor a directory. A
+/// directory that does not exist lists empty, as it does through the crate.
+/// A directory whose store cannot be opened is not dropped: every request
+/// for it fails with what the store reported, and the scan records the root
+/// as failed. A directory no root names is refused.
 #[derive(Clone)]
 pub struct ObjectStoreLister {
-    stores: HashMap<(String, String), Result<Arc<ProximaObjectStore>, String>>,
+    stores: HashMap<(String, String), Result<Opened, String>>,
 }
 
 impl std::fmt::Debug for ObjectStoreLister {
     /// The directories the lister serves, in order, and for each whether
-    /// its store opened. The stores themselves do not implement `Debug`.
+    /// it opened. The stores themselves do not implement `Debug`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut directories: Vec<&(String, String)> = self.stores.keys().collect();
         directories.sort();
@@ -891,8 +1005,9 @@ impl std::fmt::Debug for ObjectStoreLister {
 }
 
 impl ObjectStoreLister {
-    /// Open a store for every directory these roots name. Never fails: a
-    /// store that cannot be opened is kept as its error.
+    /// Open a store for every object-store directory these roots name, and
+    /// take every local one as the directory its URL names. Never fails: a
+    /// directory that cannot be opened is kept as its error.
     pub fn open(roots: &StorageRoots) -> Self {
         Self::open_with(roots, |url| {
             ProximaObjectStore::from_url(url)
@@ -901,12 +1016,13 @@ impl ObjectStoreLister {
         })
     }
 
-    /// [`Self::open`] with the store's opener given: a directory is opened by
-    /// the first of its URLs that opens. Several configuration entries can
-    /// name one directory, and the server does not open every spelling of it
-    /// (`store_for_url` reads its `adls://` and `gcs://` aliases with a
-    /// case-sensitive prefix while the engine folds the scheme), so the first
-    /// entry's spelling may be one the store refuses.
+    /// [`Self::open`] with the store's opener given: an object-store
+    /// directory is opened by the first of its URLs that opens. Several
+    /// configuration entries can name one directory, and the server does not
+    /// open every spelling of it (`store_for_url` reads its `adls://` and
+    /// `gcs://` aliases with a case-sensitive prefix while the engine folds
+    /// the scheme), so the first entry's spelling may be one the store
+    /// refuses. A local directory is not opened: it is walked.
     fn open_with(
         roots: &StorageRoots,
         open: impl Fn(&str) -> Result<Arc<ProximaObjectStore>, String>,
@@ -914,24 +1030,31 @@ impl ObjectStoreLister {
         let stores = Directory::index(roots.roots.iter())
             .into_values()
             .map(|directory| {
-                let mut opened = Err("the directory names no URL".to_string());
-                for url in &directory.urls {
-                    opened = open(url);
-                    if opened.is_ok() {
-                        break;
+                let opened = if directory.container == "file://" {
+                    directory
+                        .urls
+                        .iter()
+                        .find_map(|url| local_root(url).ok())
+                        .ok_or_else(|| {
+                            "a local directory no URL names as a path of this machine".to_string()
+                        })
+                } else {
+                    let mut opened = Err("the directory names no URL".to_string());
+                    for url in &directory.urls {
+                        opened = open(url);
+                        if opened.is_ok() {
+                            break;
+                        }
                     }
-                }
+                    opened.map(Opened::Store)
+                };
                 ((directory.container, directory.key_prefix), opened)
             })
             .collect();
         Self { stores }
     }
 
-    fn store_for(
-        &self,
-        container: &str,
-        prefix: &str,
-    ) -> Result<Arc<ProximaObjectStore>, ListError> {
+    fn opened_for(&self, container: &str, prefix: &str) -> Result<Opened, ListError> {
         let key = (
             normalize_container(container),
             prefix.trim_matches('/').to_string(),
@@ -944,7 +1067,7 @@ impl ObjectStoreLister {
             Some(Err(message)) => Err(ListError::Store {
                 message: message.clone(),
             }),
-            Some(Ok(store)) => Ok(Arc::clone(store)),
+            Some(Ok(opened)) => Ok(opened.clone()),
         }
     }
 }
@@ -952,19 +1075,23 @@ impl ObjectStoreLister {
 #[async_trait]
 impl Lister for ObjectStoreLister {
     async fn list(&self, container: &str, prefix: &str) -> Result<ListedPage, ListError> {
-        let store = self.store_for(container, prefix)?;
-        let objects = store
-            .list(None)
-            .await
-            .map_err(|error| ListError::Store {
-                message: error.to_string(),
-            })?
-            .into_iter()
-            .map(|meta| ListedObject {
-                key: meta.location.to_string(),
-                bytes: meta.size,
-            })
-            .collect();
+        let objects = match self.opened_for(container, prefix)? {
+            Opened::Store(store) => store
+                .list(None)
+                .await
+                .map_err(|error| ListError::Store {
+                    message: error.to_string(),
+                })?
+                .into_iter()
+                .map(|meta| ListedObject {
+                    key: meta.location.to_string(),
+                    bytes: meta.size,
+                })
+                .collect(),
+            Opened::Local { root } => {
+                walk_local(&root).map_err(|message| ListError::Store { message })?
+            }
+        };
         Ok(ListedPage {
             objects,
             next: None,
@@ -1004,7 +1131,9 @@ impl Line {
 impl std::ops::AddAssign for Line {
     fn add_assign(&mut self, other: Self) {
         // Saturating: a total is summed over every object of every root, and
-        // a wrapped byte count would be a bill of the wrong size, not an error.
+        // a wrapped byte count would be a bill of the wrong size, not an
+        // error. A saturated total is not flagged: it takes 2^64 bytes, more
+        // than any store holds.
         self.objects = self.objects.saturating_add(other.objects);
         self.bytes = self.bytes.saturating_add(other.bytes);
     }
@@ -1386,8 +1515,9 @@ pub struct ScanOptions {
 }
 
 /// The most listing requests a scan makes for one directory unless asked
-/// otherwise. A page holds at least one object, so this admits a billion
-/// objects under one prefix.
+/// otherwise. A page holds at least one object, so this admits a million
+/// objects under one prefix, and a billion where a page holds a thousand (S3
+/// returns 1,000).
 pub const DEFAULT_MAX_PAGES_PER_DIRECTORY: u64 = 1_000_000;
 
 /// The catalog rows a scan is given, and the outcome of the read that
@@ -2610,7 +2740,7 @@ mod tests {
     /// Fails without correct attribution or totalling at
     /// `assert_eq!(scan.tenants, expected.tenants)` and the operator and
     /// total assertions beside it; fails without deduplication at
-    /// `assert_eq!(scan.total.objects, listed.len() as u64)` and at
+    /// `assert_eq!(scan.total, Line { objects: listed.len() as u64, … })` and at
     /// `scan.duplicates`, which must account for every second arrival.
     #[tokio::test]
     async fn totals_are_exact_on_a_realistic_inventory() {
@@ -2722,7 +2852,7 @@ mod tests {
 
     /// An object under a root nested inside another root is counted once.
     ///
-    /// Fails without deduplication at `assert_eq!(scan.tenants["acme"], …)`:
+    /// Fails without deduplication at `assert_eq!(scan.tenants.get("acme"), …)`:
     /// the object would be billed twice.
     #[tokio::test]
     async fn an_object_under_a_nested_root_is_counted_once() {
@@ -2760,7 +2890,7 @@ mod tests {
     /// An unresolved key makes the scan unbillable and is reported with its
     /// reason and its bytes.
     ///
-    /// Fails without the blocker at `assert!(scan.blockers.contains(…))` and
+    /// Fails without the blocker at `assert_eq!(scan.blockers, …)` and
     /// `assert!(!scan.billable)`; without the report at
     /// `assert_eq!(scan.unresolved.by_reason, …)` and the key it names.
     #[tokio::test]
@@ -3023,7 +3153,8 @@ mod tests {
     /// the skipped list; without the opt-in at `assert_eq!(included.requests, 2)`
     /// and `assert_eq!(included.tenants["acme"], …)`; without the empty-scan
     /// blocker at `assert_eq!(skipped.blockers, vec![Blocker::NothingListed])`;
-    /// with the absolute path refused at `assert!(included.blockers.is_empty(), …)`.
+    /// with the absolute path refused at
+    /// `assert!(billable.blockers.is_empty(), "{:?}", billable.blockers)`.
     #[tokio::test]
     async fn a_file_root_is_skipped_by_default_and_scanned_when_asked() {
         let bases = roots(vec![
@@ -3175,8 +3306,7 @@ mod tests {
     /// completely.
     ///
     /// Fails without the page continuation at
-    /// `assert_eq!(scan.total, Line { objects: 2500, … })`: one page is
-    /// 1,000.
+    /// `assert_eq!(scan.total, Line {`: one page is 1,000.
     #[tokio::test]
     async fn a_listing_longer_than_one_page_is_listed_completely() {
         let bases = roots(vec![root("store", "s3://b/d1", BaseRole::CollectionStore)]);
@@ -3209,7 +3339,8 @@ mod tests {
     /// A lister that repeats its continuation fails its root instead of
     /// being followed in a circle.
     ///
-    /// Fails without the guard at `assert_eq!(lister.calls.load(..), 2)` and at the
+    /// Fails without the guard at
+    /// `assert_eq!(lister.calls.load(Ordering::Relaxed), 2)` and at the
     /// blocker, which would never be reached.
     #[tokio::test]
     async fn a_repeated_continuation_fails_the_root() {
@@ -3680,15 +3811,16 @@ mod tests {
 
     // ─── The production lister ────────────────────────────────────────────
 
-    /// [`ObjectStoreLister`] lists a real root through the store, completely
-    /// and in one request, reads the sizes from the store, and refuses a
-    /// directory no root names.
+    /// [`ObjectStoreLister`] lists a real local root completely and in one
+    /// request, reads the sizes from the directory, and refuses a directory no
+    /// root names.
     ///
-    /// Fails without the store mapping at `assert_eq!(scan.total, …)`;
-    /// without the fail-closed refusal at
+    /// Fails without the root mapping at
+    /// `assert_eq!(scan.total, Line {` (the first, with 15 bytes and the
+    /// lock's) and without the fail-closed refusal at
     /// `assert_eq!(lister.list(BUCKET, "elsewhere").await, …)`.
     #[tokio::test]
-    async fn the_object_store_lister_lists_a_real_root_through_the_store() {
+    async fn the_production_lister_lists_a_real_local_root() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root_path = tmp.path().canonicalize().expect("a canonical tempdir");
         let store_dir = root_path.join("d1");
@@ -3808,20 +3940,25 @@ mod tests {
         drop(lock);
     }
 
-    /// The production lister opens a directory by the first of its URLs that
-    /// opens. Several configuration entries can name one directory, and the
-    /// server does not open every spelling of it: `store_for_url` reads its
-    /// `adls://` and `gcs://` aliases with a case-sensitive prefix, so the
-    /// uppercase alias is one the object-store crate refuses, while the
-    /// engine folds the scheme and merges it with the lowercase one. Opened
-    /// by the first entry's spelling alone, such a directory failed.
+    /// The production lister opens an object-store directory by the first of
+    /// its URLs that opens. Several configuration entries can name one
+    /// directory, and the server does not open every spelling of it:
+    /// `store_for_url` reads its `adls://` and `gcs://` aliases with a
+    /// case-sensitive prefix, so an upper-case alias is a URL the object-store
+    /// crate refuses, while the engine folds the scheme and merges it with the
+    /// lower-case one. Opened by the first entry's spelling alone, such a
+    /// directory failed.
     ///
-    /// Fails without the retry at `assert_eq!(scan.roots[0].state, RootState::Listed)`
-    /// and at `assert_eq!(scan.total, …)`: the root failed with the first
-    /// spelling's error.
+    /// Fails without the retry at
+    /// `assert_eq!(opened.roots[0].state, RootState::Listed)` and at
+    /// `assert_eq!(opened.requests, 1)`; fails without the failure where no
+    /// spelling opens at `assert_eq!(failed.roots[0].state, RootState::Failed {`
+    ///
+    /// A local directory is not opened at all: it is walked, whatever its
+    /// spelling (`the_production_lister_does_not_follow_links_out_of_a_local_root`).
     #[tokio::test]
     async fn the_lister_opens_a_directory_by_whichever_of_its_spellings_opens() {
-        // The premise: the crate refuses the uppercase alias outright.
+        // The premise: the crate refuses the upper-case alias outright.
         for refused in ["ADLS://ops/d", "GCS://b/d"] {
             assert!(
                 object_store::ObjectStoreScheme::parse(&Url::parse(refused).expect("a URL"))
@@ -3829,19 +3966,13 @@ mod tests {
                 "{refused}"
             );
         }
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root_path = tmp.path().canonicalize().expect("a canonical tempdir");
-        let store_dir = root_path.join("d1");
-        std::fs::create_dir_all(&store_dir).expect("mkdir");
-        std::fs::write(store_dir.join("a.bin"), [0u8; 10]).expect("write");
-        // The same directory, spelled with its scheme in upper case (which
-        // the engine folds) and as the server writes it. The opener below
-        // refuses the first, as the server's own refuses `ADLS://`.
-        let first = format!("FILE://{}", store_dir.display());
-        let second = format!("file://{}", store_dir.display());
+        // One directory of one in-memory store, spelled with the alias in
+        // upper case (the first entry) and as the engine names it.
+        let first = "ADLS://ops/d";
+        let second = "az://ops/d";
         let bases = roots(vec![
-            root("oddly spelled", &first, BaseRole::Other),
-            root("plainly", &second, BaseRole::Other),
+            root("oddly spelled", first, BaseRole::Other),
+            root("plainly", second, BaseRole::Other),
         ]);
         assert_eq!(
             bases.roots[0]
@@ -3855,11 +3986,11 @@ mod tests {
         );
         let lister = ObjectStoreLister::open_with(&bases, |url| {
             if url == first {
-                Err("object-store url: a spelling the server does not open".to_string())
+                Err("object-store url `ADLS://…`: unrecognised".to_string())
             } else {
-                ProximaObjectStore::from_url(url)
-                    .map(Arc::new)
-                    .map_err(|error| error.to_string())
+                Ok(Arc::new(ProximaObjectStore::new(Arc::new(
+                    object_store::memory::InMemory::new(),
+                ))))
             }
         });
         let opened = scan(
@@ -3867,47 +3998,35 @@ mod tests {
             &lister,
             succeeded(&[]),
             tick_clock(),
-            ScanOptions {
-                include_file_roots: true,
-                ..ScanOptions::default()
-            },
+            ScanOptions::default(),
         )
         .await;
         assert_eq!(opened.roots.len(), 1, "{:?}", opened.roots);
         assert_eq!(opened.roots[0].state, RootState::Listed);
         assert_eq!(opened.requests, 1);
-        assert_eq!(
-            opened.total,
-            Line {
-                objects: 1,
-                bytes: 10
-            }
-        );
-        assert!(opened.blockers.is_empty(), "{:?}", opened.blockers);
+        assert_eq!(opened.total, Line::default());
 
         // No spelling of it opens: the directory fails, with the last error.
         let lister =
             ObjectStoreLister::open_with(&bases, |url| Err(format!("nothing opens {url}")));
-        let scan = scan(
+        let failed = scan(
             &bases,
             &lister,
             succeeded(&[]),
             tick_clock(),
-            ScanOptions {
-                include_file_roots: true,
-                ..ScanOptions::default()
-            },
+            ScanOptions::default(),
         )
         .await;
         assert_eq!(
-            scan.roots[0].state,
+            failed.roots[0].state,
             RootState::Failed {
                 error: ListError::Store {
                     message: format!("nothing opens {second}")
                 }
             }
         );
-        assert!(matches!(scan.blockers[..], [Blocker::RootFailed { .. }]));
+        assert!(matches!(failed.blockers[..], [Blocker::RootFailed { .. }]));
+        assert!(!failed.billable);
     }
 
     /// The result is plain data.
@@ -3964,9 +4083,9 @@ mod tests {
     /// bytes.
     ///
     /// Fails without the report at
-    /// `assert_eq!(scan.uncovered_locations, …)`; without the blocker at
-    /// `assert!(scan.blockers.contains(…))` and `assert!(!scan.billable)`;
-    /// without the coverage test at `assert!(covered_scan.uncovered_locations.is_empty())`
+    /// `assert_eq!(uncovered_scan.uncovered_locations, …)`; without the
+    /// blocker at `uncovered_scan.blockers.contains(…)` and
+    /// `assert!(!uncovered_scan.billable)`; without the coverage test at `assert!(covered_scan.uncovered_locations.is_empty())`
     /// for the rows under configured roots, which must leave the scan billable.
     #[tokio::test]
     async fn a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan() {
@@ -4079,7 +4198,7 @@ mod tests {
     /// bucket, a replica), and each copy is billed.
     ///
     /// Fails without the container in the seen key at
-    /// `assert_eq!(scan.tenants["acme"], …)`: the second copy would be
+    /// `assert_eq!(scan.tenants.get("acme"), …)`: the second copy would be
     /// counted as a repeat of the first.
     #[tokio::test]
     async fn the_same_key_in_two_containers_is_two_objects() {
@@ -5042,8 +5161,9 @@ mod tests {
     /// name as written. The engine folded the bucket with the scheme, so the
     /// two were one directory and the first bucket's objects were in no total.
     ///
-    /// Fails with the bucket folded at `assert_eq!(scan.roots.len(), 2)` and
-    /// at `assert_eq!(scan.total, …)`: one object.
+    /// Fails with the bucket folded at
+    /// `assert_eq!(containers, vec!["s3://Bucket", "s3://bucket"])` and at
+    /// `assert_eq!(scan.total, …)`: one object.
     #[tokio::test]
     async fn two_buckets_that_differ_only_in_case_are_listed_both() {
         let bases = roots(vec![
@@ -5095,7 +5215,7 @@ mod tests {
     /// scan, whatever the options: no store opens it, so nothing can be listed
     /// under it. Each was a root of its own, listed as empty.
     ///
-    /// Fails without the refusal at `assert_eq!(refusals.len(), 2)` for each
+    /// Fails without the refusal at `assert_eq!(refusals, vec![` for either
     /// options.
     #[tokio::test]
     async fn a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options() {
@@ -5379,7 +5499,9 @@ mod tests {
     /// turned off: the bill is for what exists. A local audit directory is a
     /// root too, skipped unless local roots are asked for, like every other.
     ///
-    /// Fails without the root at `assert_eq!(audit(&roots), Some(…))` with
+    /// Fails without the root at
+    /// `assert_eq!(audit(&StorageRoots::from_config(&config, &no_env)), Some(…))`
+    /// with
     /// logging off and with security off; with the gate on audit logging at
     /// the same two; without the local directory at
     /// `assert_eq!(local.kind, RootKind::LocalPath)`.
@@ -5910,5 +6032,276 @@ mod tests {
             );
             assert!(!scan.billable);
         }
+    }
+
+    /// A `file` URL is listable only as it is written `file:///`, in lower
+    /// case. The first storage stack reads a local URL off its text: it strips
+    /// `file://` as written and keeps the scheme's case, so `FILE:///srv/x` is
+    /// a path relative to the working directory there. The object-store crate
+    /// lower-cases the scheme and lists `/srv/x`. The scan listed `/srv/x`,
+    /// found nothing, and stayed billable with the server's bytes in no total.
+    ///
+    /// Fails without the refusal at `assert_eq!(skipped.len(), 2)` and at
+    /// `assert_eq!(refusals, vec!["mixed", "upper"], …)`.
+    #[tokio::test]
+    async fn a_file_url_not_written_file_slash_slash_slash_is_refused() {
+        // The two readings the refusal rests on.
+        assert_eq!(
+            FilesystemFactory::resolve_path("FILE:///srv/x").expect("a path"),
+            "FILE:///srv/x",
+            "the first stack does not strip an upper-case scheme: a relative path"
+        );
+        let (scheme, path) =
+            object_store::ObjectStoreScheme::parse(&Url::parse("FILE:///srv/x").expect("a URL"))
+                .expect("a local store");
+        assert_eq!(scheme, object_store::ObjectStoreScheme::Local);
+        assert_eq!(path.as_ref(), "srv/x", "the crate lower-cases the scheme");
+
+        let bases = roots(vec![
+            root("store", "s3://b/collections", BaseRole::CollectionStore),
+            root("upper", "FILE:///srv/x", BaseRole::Other),
+            root("mixed", "File:///srv/y", BaseRole::Other),
+            root("lower", "file:///srv/z", BaseRole::Other),
+        ]);
+        let mut lister = MemoryLister::new();
+        lister.objects.insert(
+            ("file://".to_string(), "srv/z/data/acme/t/x.pax".to_string()),
+            10,
+        );
+        let dressed = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        let mut skipped: Vec<(&str, Option<String>)> = dressed
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.source.as_str(), skipped.detail.clone()))
+            .collect();
+        skipped.sort_by_key(|(source, _)| *source);
+        assert_eq!(skipped.len(), 2, "{:?}", dressed.skipped);
+        assert_eq!(skipped[0].0, "mixed");
+        assert_eq!(skipped[1].0, "upper");
+        for (source, detail) in &skipped {
+            let detail = detail.as_deref().unwrap_or_default();
+            assert!(detail.contains("two storage stacks"), "{source}: {detail}");
+            assert!(detail.contains("file:///srv/x"), "{source}: {detail}");
+        }
+        let mut directories = scan_directories(&dressed);
+        directories.sort();
+        assert_eq!(
+            directories,
+            vec![
+                (
+                    "file://".to_string(),
+                    "srv/z".to_string(),
+                    vec!["lower".to_string()]
+                ),
+                (
+                    "s3://b".to_string(),
+                    "collections".to_string(),
+                    vec!["store".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(dressed.total.objects, 1);
+        let mut refusals: Vec<&str> = dressed
+            .blockers
+            .iter()
+            .filter_map(|blocker| match blocker {
+                Blocker::UnlistableRoot { source, .. } => Some(source.as_str()),
+                _ => None,
+            })
+            .collect();
+        refusals.sort_unstable();
+        assert_eq!(refusals, vec!["mixed", "upper"], "{:?}", dressed.blockers);
+        assert!(!dressed.billable);
+
+        // Left out, like every local root, they are no blocker.
+        let excluded = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions::default(),
+        )
+        .await;
+        assert!(excluded.blockers.is_empty(), "{:?}", excluded.blockers);
+    }
+
+    /// Two spellings of one Azure container or one GCS bucket that differ only
+    /// in case are one directory. The engine kept the container's case, so
+    /// the two were two directories and a store that answers both spellings
+    /// had every object under it totalled twice. An S3 bucket keeps its case
+    /// (`two_buckets_that_differ_only_in_case_are_listed_both`).
+    ///
+    /// Fails with the case kept at `assert_eq!(scan.roots.len(), 1)` and at
+    /// `assert_eq!(scan.total, …)`: two objects for one.
+    #[tokio::test]
+    async fn two_spellings_of_one_container_that_differ_only_in_case_are_listed_once() {
+        for (first, second, container, prefix) in [
+            ("az://C@a/d1", "az://c@a/d1", "az://c@a", "d1"),
+            ("gs://B/d1", "gs://b/d1", "gs://b", "d1"),
+        ] {
+            let bases = roots(vec![
+                root("upper", first, BaseRole::CollectionStore),
+                root("lower", second, BaseRole::CollectionStore),
+            ]);
+            let key = format!("{prefix}/data/acme/t/x.pax");
+            let mut lister = MemoryLister::new();
+            // What a store that answers either spelling lists: the same
+            // object under both.
+            let container_of = |url: &str| {
+                let (scheme, rest) = url.split_once("://").expect("a URL");
+                let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+                format!("{scheme}://{authority}")
+            };
+            let upper_container = container_of(first);
+            let lower_container = container_of(second);
+            lister
+                .objects
+                .insert((upper_container.to_string(), key.clone()), 10);
+            lister
+                .objects
+                .insert((lower_container.to_string(), key.clone()), 10);
+            let scan = scan(
+                &bases,
+                &lister,
+                succeeded(&[]),
+                tick_clock(),
+                ScanOptions::default(),
+            )
+            .await;
+            assert!(scan.billable, "{first}: {:?}", scan.blockers);
+            assert_eq!(scan.roots.len(), 1, "{first}: {:?}", scan.roots);
+            assert_eq!(scan.roots[0].container, container, "{first}");
+            assert_eq!(scan.requests, 1, "{first}: one directory, one listing");
+            assert_eq!(
+                scan.total,
+                Line {
+                    objects: 1,
+                    bytes: 10
+                },
+                "{first}"
+            );
+            assert_eq!(scan.duplicates, Line::default(), "{first}");
+        }
+    }
+
+    /// The production lister does not follow a symbolic link out of a local
+    /// root. The object-store crate's own lister follows links, so a link to a
+    /// directory outside the root added its bytes, and a second link to one
+    /// file counted the file again (a repeat is told by its key, and the two
+    /// paths are two keys). A broken link is nothing. A local root that does
+    /// not exist lists empty.
+    ///
+    /// Fails with links followed at `assert_eq!(scan.total, …)`: three
+    /// objects and 2,000,010 bytes.
+    #[tokio::test]
+    async fn the_production_lister_does_not_follow_links_out_of_a_local_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("a canonical tempdir");
+        let root_path = base.join("d1");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root_path.join("a")).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(root_path.join("a").join("1.bin"), [0u8; 10]).expect("write");
+        std::fs::write(outside.join("big.bin"), [0u8; 1_000_000]).expect("write");
+        std::os::unix::fs::symlink(&outside, root_path.join("link")).expect("a directory link");
+        std::os::unix::fs::symlink(outside.join("big.bin"), root_path.join("flink"))
+            .expect("a file link");
+        std::os::unix::fs::symlink(base.join("nowhere"), root_path.join("broken"))
+            .expect("a broken link");
+
+        let bases = roots(vec![root(
+            "store",
+            &format!("file://{}", root_path.display()),
+            BaseRole::Other,
+        )]);
+        let lister = ObjectStoreLister::open(&bases);
+        let first_scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(first_scan.billable, "{:?}", first_scan.blockers);
+        assert_eq!(first_scan.roots[0].state, RootState::Listed);
+        assert_eq!(
+            first_scan.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+
+        // With the directory the link points to a root of its own, its file
+        // is listed once, under that root.
+        let both = roots(vec![
+            root(
+                "store",
+                &format!("file://{}", root_path.display()),
+                BaseRole::Other,
+            ),
+            root(
+                "outside",
+                &format!("file://{}", outside.display()),
+                BaseRole::Other,
+            ),
+        ]);
+        let lister = ObjectStoreLister::open(&both);
+        let both_scan = scan(
+            &both,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(both_scan.billable, "{:?}", both_scan.blockers);
+        assert_eq!(
+            both_scan.total,
+            Line {
+                objects: 2,
+                bytes: 1_000_010
+            }
+        );
+        assert_eq!(both_scan.duplicates, Line::default());
+
+        // A local root that does not exist lists empty and is no blocker.
+        let missing = roots(vec![root(
+            "missing",
+            &format!("file://{}/nowhere", base.display()),
+            BaseRole::Other,
+        )]);
+        let lister = ObjectStoreLister::open(&missing);
+        let missing_scan = scan(
+            &missing,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(missing_scan.billable, "{:?}", missing_scan.blockers);
+        assert_eq!(missing_scan.roots[0].state, RootState::Listed);
+        assert_eq!(missing_scan.total, Line::default());
     }
 }
