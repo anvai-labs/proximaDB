@@ -150,8 +150,8 @@ removed (ADR-093 stage 3 — wire value retained, rejected fail-closed) and RAPT
 `data/{tenant_id}/{namespace_id}/…` — never raw paths. Object-store abstraction:
 `crates/storage/proximadb-object-store`.
 
-**Feature flags** (root `Cargo.toml` `[features]`): defaults include `sql_frontend`,
-`datafusion-integration`, `canonical-document-store`. Notable opt-ins: `cluster` (Raft),
+**Feature flags** (root `Cargo.toml` `[features]`): defaults are `canonical-document-store`,
+`datafusion-integration`, `otlp-metering` and `axis`. Notable opt-ins: `cluster` (Raft),
 `experimental-engines` (RAPTOR/SWIFT), `experimental-turboquant`, `aws`/`azure`/`gcp`,
 `io-trace`, `onnx`.
 

@@ -23,7 +23,8 @@
 //! # Vector Search Through Facade Integration Tests
 //!
 //! Tests that validate vector search queries route correctly through the
-//! `UnifiedQueryFacade` when the `unified-facade-routing` feature is enabled.
+//! `UnifiedQueryFacade` (always; the `unified-facade-routing` feature was empty and
+//! was removed on 2026-12-08).
 //!
 //! ## Test Coverage
 //!
@@ -568,7 +569,7 @@ async fn test_concurrent_vector_searches() {
 /// This test documents the expected behavior when the feature is enabled
 #[tokio::test]
 async fn test_unified_facade_routing_concept() {
-    // When unified-facade-routing is enabled:
+    // Through the unified facade:
     // 1. All vector search requests should go through QueryFacadeAdapter
     // 2. Adapter converts proto request to QueryRequest
     // 3. Facade selects appropriate strategy

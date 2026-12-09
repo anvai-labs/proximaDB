@@ -136,7 +136,8 @@ impl PgTransport {
 
 **Feature gate**: `experimental-cdc-connectors` (existing flag, no new flag).
 
-**Testing**: Unit tests with mock protocol messages. Integration test with `testcontainers` PostgreSQL (ignored in CI by default, can be enabled via `test-integration` feature).
+**Testing**: Unit tests with mock protocol messages. Integration test with `testcontainers` PostgreSQL (ignored in CI by default, can be enabled via `test-integration` feature). _(Amended 2026-12-08: there is no
+`test-integration` feature; the `test-*` features were empty and were removed in #2624.)_
 
 === 3. SWIFT/RAPTOR Engine Lifecycle (Issue #60)
 

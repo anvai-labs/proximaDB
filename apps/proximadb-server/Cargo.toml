@@ -23,10 +23,7 @@ path = "src/main.rs"
 # Forward them explicitly so every build path matches the intended production binary.
 default = [
     "datafusion-integration",
-    "sql_frontend",
     "canonical-document-store",
-    "graph-first-sks",
-    "unified-facade-routing",
     "otlp-metering",
     "axis",
 ]
@@ -41,10 +38,7 @@ axis = ["proximadb/axis"]
 # cross-modal table functions (vector_search / timeseries_range). Without it, parquet-backed
 # tables route to the native Volcano engine and the cross-modal UDTFs are not registered.
 datafusion-integration = ["proximadb/datafusion-integration"]
-sql_frontend = ["proximadb/sql_frontend"]
 canonical-document-store = ["proximadb/canonical-document-store"]
-graph-first-sks = ["proximadb/graph-first-sks"]
-unified-facade-routing = ["proximadb/unified-facade-routing"]
 otlp-metering = ["proximadb/otlp-metering"]
 # Build with real ONNX inference. Adds the ort + ndarray runtime, downloads
 # a prebuilt ONNX Runtime binary at build time, and links the resulting

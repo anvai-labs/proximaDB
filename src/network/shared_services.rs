@@ -3089,8 +3089,9 @@ impl SharedServices {
         }
         let ddl_service = std::sync::Arc::new(ddl);
         // Wire QueryFacadeAdapter onto the runtime handler for unified SQL routing.
-        // This enables SQL queries to flow through the facade when the
-        // unified-facade-routing feature is enabled. The adapter carries the
+        // This enables SQL queries to flow through the facade, unconditionally
+        // (the `unified-facade-routing` feature was empty and was removed on
+        // 2026-12-08). The adapter carries the
         // DmlService (EXPLAIN `<DML>`) AND the DdlService (relational DDL) so the
         // port path (runtime handler → adapter.execute_sql) reproduces the former
         // ROOT SQL behavior (TD-104 / seam S1, single SQL authority).

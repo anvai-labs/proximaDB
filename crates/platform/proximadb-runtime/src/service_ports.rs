@@ -306,8 +306,8 @@ pub struct SqlExecutionResult {
 
 /// Port for unified query routing (SQL, hybrid, vector-via-facade).
 ///
-/// Implemented by root-crate `QueryFacadeAdapter` when the `unified-facade-routing`
-/// feature is active.
+/// Implemented by root-crate `QueryFacadeAdapter`, unconditionally (the
+/// `unified-facade-routing` feature was empty and was removed on 2026-12-08).
 #[async_trait]
 pub trait QueryAdapterPort: Send + Sync {
     /// Route a vector search through the unified query planner.
