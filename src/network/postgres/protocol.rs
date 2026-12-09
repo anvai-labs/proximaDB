@@ -4020,17 +4020,14 @@ impl PostgresProtocol {
         controls: ExecutionControls,
         from_show: bool,
     ) -> Result<()> {
-        if let Err(error) = tokenize_sql(query) {
-            return self
-                .send_error("ERROR", "42601", &format!("syntax error: {error}"))
-                .await;
-        }
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
         }
         let query = dispatchable_statement(query);
         // Every rule below that reads words reads them here, outside string
-        // literals, quoted identifiers and comments.
+        // literals, quoted identifiers and comments. Both protocols refuse
+        // text that does not tokenize before they come here (a Parse message
+        // at Parse, a simple message whole); this is the floor under them.
         let Some(screened) = Self::screened(query) else {
             return self
                 .send_error(
