@@ -31,7 +31,6 @@ members = [
     "crates/foundation/proximadb-graph-model",
     "crates/foundation/proximadb-graph-engine-traits",
     "crates/foundation/proximadb-distance-types",
-    "crates/foundation/proximadb-encoding-types",
     "crates/foundation/proximadb-filter-expression",
     "crates/foundation/proximadb-hardware",
     "crates/foundation/proximadb-hardware-caps",
@@ -143,7 +142,6 @@ members = [
     "crates/storage/proximadb-sst-engine",
     "crates/storage/proximadb-storage-transaction",
     "crates/query/proximadb-document-query",
-    "crates/query/proximadb-graph-arrow",
     "crates/query/proximadb-graph-query",
     "crates/query/proximadb-graph-subset",
     "crates/query/proximadb-multimodel-query",
@@ -155,7 +153,6 @@ members = [
     "crates/query/proximadb-relational-executor",
     "crates/query/proximadb-relational-frontend",
     "crates/query/proximadb-relational-engine",
-    "crates/contracts/quantization",
     "crates/query/proximadb-observability-query",
     "crates/query/proximadb-query",
     "crates/query/proximadb-query-capability",
@@ -602,7 +599,6 @@ mime_guess = { version = "2", optional = true }
 
 # Storage & Memory Management
 memmap2 = "0.9"
-rocksdb = { version = "0.21", optional = true }  # Optional for metadata backend
 tokio-postgres = { version = "0.7", optional = true }  # PostgreSQL client for CDC (experimental-cdc-connectors)
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-native-tls", "json", "chrono", "uuid"], optional = true }  # OLTP catalog backends (oltp-catalog)
 tempfile = "3.0"
@@ -819,7 +815,7 @@ serial_test = "3"
 # (in-memory-map-as-durable-source) path during one minor-release migration
 # window can opt OUT via `default-features = false` + explicit feature selection.
 # Plan: remove the feature flag entirely in v0.4 once the migration window closes.
-default = ["sql_frontend", "graph-first-sks", "unified-facade-routing", "canonical-document-store", "datafusion-integration", "otlp-metering", "axis"]
+default = ["canonical-document-store", "datafusion-integration", "otlp-metering", "axis"]
 # AXIS index engine (HNSW/IVF/RaBitQ ANN) + its recall-advisor / drift / hot-swap surfaces.
 # Default ON = zero behavior change (the canonical ANN path). Gate OFF for PAX exact-scan-only
 # builds (smaller binary, no AXIS boot/index-build cost); search then routes to the exact-scan
@@ -885,7 +881,6 @@ standalone = []
 # the `MultiServerConfig::cluster_config` field (both `#[cfg(feature = "cluster")]`
 # in bootstrap_config.rs) actually compile when this feature is on.
 cluster = ["proximadb-runtime/cluster"]
-rocksdb = ["dep:rocksdb"]  # RocksDB metadata backend support
 # Real ONNX-runtime embedding. Off by default (the `ort` runtime + model files
 # are heavyweight and not needed for the default build). Forwards to
 # proximadb-embedding/onnx so the in-process BGE embedder produces real vectors;
@@ -942,69 +937,13 @@ llm-joins = []
 # Protobuf compilation (for distributed gRPC service generation)
 compile_protobuf = []
 
-# ============================================================================
-# TEST CATEGORIZATION (Strategic CI/CD Gating)
-# ============================================================================
-# These feature flags categorize tests for efficient CI pipeline execution.
-# Usage in CI:
-#   - Fast CI: cargo test --lib (unit tests only, ~2-5s)
-#   - Standard CI: cargo test (unit + integration, ~30-60s)
-#   - Full CI: cargo test --features test-full (all tests, ~5-10min)
-#
-# Test Categories:
-#   - test-unit: Unit tests in src/ (always run, fastest)
-#   - test-integration: Integration tests in tests/ (run on PRs)
-#   - test-graph: Graph database tests (test_graph_*, graph_*)
-#   - test-storage: Storage engine tests (sst, helix, nova, swift, raptor)
-#   - test-query: Query engine tests (sql, unified_query, federated)
-#   - test-perf: Performance benchmarks (slow, CI-gated)
-#   - test-security: Security/penetration tests
-#   - test-cloud: Cloud backend tests (requires credentials)
-#
-# Example CI usage:
-#   cargo test --lib                           # Fast: unit tests only
-#   cargo test --features test-integration     # Standard: integration tests
-#   cargo test --features test-graph           # Graph-specific tests
-#   cargo test --features test-full            # All tests
-
-# Default test runs (lean - unit tests only in CI by default)
-perf_tests = []           # Legacy flag for performance tests
-
-# Strategic test categories for CI/CD
-test-unit = []        # Unit tests (always fast, always run)
-test-integration = [] # Integration tests (tests/*_test.rs)
-test-graph = []       # Graph database tests
-test-storage = []     # Storage engine tests
-test-query = []       # Query engine tests (SQL, unified, federated)
-test-perf = []        # Performance/benchmark tests
-test-security = []    # Security and penetration tests
-test-cloud = ["aws", "azure", "gcp"]  # Cloud backend tests
-
-# Composite test categories
-test-quick = ["test-unit"]  # Fast CI (<1min)
-test-standard = ["test-unit", "test-integration"]  # Standard CI (<5min)
-test-full = ["test-unit", "test-integration", "test-graph", "test-storage", "test-query"]  # Full CI
-
 # Cloud storage features (optional to avoid linking issues during testing)
 cloud-full = ["aws", "azure", "gcp"]
-
-# SQL frontend feature flag (default on). When disabled, the server uses legacy sql_engine path.
-sql_frontend = []
-
-# Unified facade routing feature flag.
-# When enabled, routes all queries through UnifiedQueryFacade for consistent execution.
-# When disabled, uses legacy direct handler paths for backward compatibility.
-unified-facade-routing = []
 
 # Canonical document CRUD path. When enabled and a RecordStore is injected,
 # DocumentService writes/reads durable document state through ProximaRecord while
 # keeping legacy v1 document API shapes at the service edge.
 canonical-document-store = []
-
-# SKS Graph-First Architecture (default on for production)
-# When enabled, uses OrionBackedEntityStore for 3-6x better performance
-# When disabled, falls back to legacy split storage
-graph-first-sks = []
 
 # DataFusion SQL and compute plus pinned external readers.
 datafusion-integration = ["dep:datafusion", "dep:datafusion-common", "dep:delta_kernel", "dep:delta_kernel_default_engine", "dep:tokio-util"]
@@ -1017,9 +956,6 @@ duckdb = ["dep:duckdb", "datafusion-integration"]
 # Hardware acceleration features
 gpu = ["metal", "proximadb-codec/gpu", "proximadb-hardware-caps/gpu", "proximadb-distance-kernel/gpu"]  # GPU acceleration support (CUDA, ROCm, MPS, OpenCL)
 metal = ["dep:metal", "proximadb-codec/metal"]  # Enable Metal/MPS GPU support on macOS ARM64
-# SIMD optimizations - ARM64 has NEON, not AVX
-simd = []  # Placeholder - would need ARM NEON implementation
-debug-filters = []  # Enable debug filtering for search operations
 
 # ============================================================================
 # CDC (CHANGE DATA CAPTURE) FEATURES
@@ -1062,9 +998,6 @@ oltp-catalog-postgres = ["oltp-catalog", "sqlx/postgres", "proximadb-catalog/olt
 oltp-catalog-mysql    = ["oltp-catalog", "sqlx/mysql", "proximadb-catalog/oltp-catalog-mysql"]
 oltp-catalog-sqlite   = ["oltp-catalog", "sqlx/sqlite", "proximadb-catalog/oltp-catalog-sqlite"]
 oltp-catalog-full     = ["oltp-catalog-postgres", "oltp-catalog-mysql", "oltp-catalog-sqlite"]
-
-# TLS/mTLS support (enabled by default)
-tls = []  # Enable TLS/mTLS certificate management and secure connections
 
 # External libraries
 # faiss-cpu = ["faiss"]  # Unused - no FAISS integration

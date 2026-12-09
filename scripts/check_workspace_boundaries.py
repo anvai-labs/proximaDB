@@ -51,7 +51,6 @@ MODALITY_ALLOWED_QUERY_CONTRACTS = {
 }
 QUERY_RUNTIME_CRATES = {"proximadb-query"}
 QUERY_ADAPTER_CRATES = {
-    "proximadb-graph-arrow",
     "proximadb-graph-subset",
     "proximadb-uql",
 }
@@ -59,7 +58,6 @@ QUERY_PLANNER_CRATES = {
     "proximadb-multimodel-plan",
 }
 QUERY_RUNTIME_DISALLOWED_ADAPTERS = {
-    "proximadb-graph-arrow",
     "proximadb-graph-subset",
 }
 QUERY_LAYERS = frozenset(

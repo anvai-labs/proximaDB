@@ -94,20 +94,14 @@ napi-derive = { version = "3.6", optional = true }
 # curated feature set) for an exact-scan-only embedded build.
 default = [
     "datafusion-integration",
-    "sql_frontend",
     "canonical-document-store",
-    "graph-first-sks",
-    "unified-facade-routing",
     "otlp-metering",
     "axis",
 ]
 # Forward each root feature (the dep is `default-features = false`, so every feature
 # the embedded default needs must be explicitly forwarded).
 datafusion-integration = ["proximadb/datafusion-integration"]
-sql_frontend = ["proximadb/sql_frontend"]
 canonical-document-store = ["proximadb/canonical-document-store"]
-graph-first-sks = ["proximadb/graph-first-sks"]
-unified-facade-routing = ["proximadb/unified-facade-routing"]
 otlp-metering = ["proximadb/otlp-metering"]
 # Provider backends for explicit cloud catalog/storage access. Keep opt-in,
 # matching the server artifact; these do not enable remote writer bootstrap.
