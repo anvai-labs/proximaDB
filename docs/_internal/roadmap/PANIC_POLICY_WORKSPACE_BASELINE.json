@@ -1,6 +1,5 @@
 {
   "generated_at_utc": "2026-12-09T02:30:44Z",
-  "mode": "report",
   "modules": {
     "proximadb-abac": {
       "expect": 1,
@@ -891,15 +890,10 @@
       "unwrap": 0
     }
   },
-  "repo": "chore-workspace-diet-dead-features-crates",
-  "scan_scope": "crates/*/*/ and apps/*/ (per-crate module groups) excluding tests/legacy/test-benchmark-example files and #[cfg(test)] blocks; ignores parser-internal self.expect(...) calls",
   "scope": "workspace",
-  "source_root": "workspace",
-  "status": "pass",
   "totals": {
     "expect": 95,
     "total": 138,
     "unwrap": 43
-  },
-  "violations": []
+  }
 }
