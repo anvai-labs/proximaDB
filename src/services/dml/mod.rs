@@ -2355,6 +2355,78 @@ impl DmlService {
         Some(enforcer.predicate_for(&subject, tenant, target))
     }
 
+    /// Resolve a Parquet-backed table's ABAC policy for governed DataFusion
+    /// execution.
+    ///
+    /// Returns:
+    /// * `Ok(Some(policy))` — enforceable on DataFusion (`Unrestricted`,
+    ///   `Restricted(FilterExpression)`, or `Denied`).
+    /// * `Ok(None)` — ABAC enforcement does not apply (passthrough).
+    /// * `Err(())` — policy carries column-level masking/forbids that the
+    ///   DataFusion Parquet path does not enforce; caller MUST fail closed
+    ///   (decline DataFusion and fall back to Volcano).
+    #[cfg(feature = "abac-policy")]
+    pub(crate) fn resolve_parquet_abac_policy(
+        &self,
+        identity: PortIdentity<'_>,
+        table_schema: &CatalogTableSchema,
+    ) -> std::result::Result<Option<crate::query::execution::engine::ParquetTableAbacPolicy>, ()>
+    {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+        use crate::security::rls::RelationalAbacDecision;
+
+        match proximadb_tenant::read_enforcement_composition(
+            self.abac_enforcer.is_some(),
+            identity.subject.is_some(),
+            identity.tenant_stable_id.is_some(),
+            identity.auth_class,
+        ) {
+            proximadb_tenant::ReadEnforcementComposition::Passthrough => return Ok(None),
+            proximadb_tenant::ReadEnforcementComposition::DenyMissingStableId => {
+                tracing::warn!(
+                    target: "proximadb::tenant_audit",
+                    subject = identity.subject,
+                    auth_class = %identity.auth_class,
+                    table = table_schema.name,
+                    "ABAC denied a governed Parquet read whose tenant has no stable policy key"
+                );
+                return Ok(Some(ParquetTableAbacPolicy::Denied));
+            }
+            proximadb_tenant::ReadEnforcementComposition::ResolvePolicy => {}
+        }
+        let Some(enforcer) = self.abac_enforcer.as_ref() else {
+            return Ok(None);
+        };
+        let Some(subject_str) = identity.subject else {
+            return Ok(None);
+        };
+        // Match `relational_read_prelude`: governed subjects must carry a
+        // non-empty tenant string as well as stable ids.
+        if identity.tenant_id.is_none_or(str::is_empty) {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        }
+        let (Some(namespace), Some(table)) =
+            (table_schema.stable_namespace_id, table_schema.object_id)
+        else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let Some(tenant) = identity.tenant_stable_id else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let Some(target) = Target::try_from_object_ids(namespace, table) else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let subject = SubjectId(subject_str.to_string());
+        match enforcer.relational_decision_for(&subject, tenant, target) {
+            RelationalAbacDecision::Unrestricted => Ok(Some(ParquetTableAbacPolicy::Unrestricted)),
+            RelationalAbacDecision::Restricted(expr) => {
+                Ok(Some(ParquetTableAbacPolicy::Restricted(expr)))
+            }
+            RelationalAbacDecision::Denied(_) => Ok(Some(ParquetTableAbacPolicy::Denied)),
+            RelationalAbacDecision::ColumnMasked => Err(()),
+        }
+    }
+
     /// Every visible record of a relational table as a bounded-memory, ordered
     /// chunk stream (P2.4): strictly ascending `oid`, each once, chunks of at
     /// most `chunk_rows`, the caller's ABAC row access applied per chunk. Returns

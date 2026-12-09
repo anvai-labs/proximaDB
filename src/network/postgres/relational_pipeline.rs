@@ -972,6 +972,19 @@ pub async fn try_run_select(
         String,
         crate::query::execution::olap_delta_merge::OlapDeltaTable,
     > = HashMap::new();
+    // Governed vectorized SQL: per-table ABAC policies for Parquet-backed tables.
+    // Fail-closed: if ANY referenced Parquet table has column masking or an
+    // un-lowerable row predicate, `parquet_abac_enforceable` flips to `false` and
+    // the query declines DataFusion and falls back to Volcano.
+    #[cfg(feature = "datafusion-integration")]
+    #[allow(unused_mut)]
+    let mut parquet_table_abac: HashMap<
+        String,
+        crate::query::execution::engine::ParquetTableAbacPolicy,
+    > = HashMap::new();
+    #[cfg(feature = "datafusion-integration")]
+    #[allow(unused_mut)]
+    let mut parquet_abac_enforceable = true;
     // TD-OLAP-1 Test 2.1: per-table PAX-backed flag (has ProximaBlock format layout)
     let mut pax_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (raw, sql_name) in names.iter().zip(sql_names) {
@@ -1028,6 +1041,40 @@ pub async fn try_run_select(
                     }
                     parquet_loc_by_key.insert(key.clone(), location);
                     parquet_trust_by_key.insert(key.clone(), parquet_stats_trust(&catalog_schema));
+                    #[cfg(feature = "abac-policy")]
+                    if relational_abac_required && parquet_abac_enforceable {
+                        match dml
+                            .resolve_parquet_abac_policy(identity.as_borrowed(), &catalog_schema)
+                        {
+                            Ok(Some(policy)) => {
+                                let lowerable = match &policy {
+                                    crate::query::execution::engine::ParquetTableAbacPolicy::Restricted(expr) => {
+                                        abac_filter_catalog_types_exact_parity(expr, &catalog_schema)
+                                            && crate::datafusion::engine_adapters::can_lower_abac_filter_for_schema(
+                                                expr,
+                                                &catalog_schema.to_arrow_schema(),
+                                            )
+                                    }
+                                    _ => true,
+                                };
+                                if lowerable {
+                                    parquet_table_abac.insert(key.clone(), policy);
+                                } else {
+                                    parquet_abac_enforceable = false;
+                                }
+                            }
+                            Ok(None) => {
+                                parquet_table_abac.insert(
+                                    key.clone(),
+                                    crate::query::execution::engine::ParquetTableAbacPolicy::Unrestricted,
+                                );
+                            }
+                            Err(()) => {
+                                // Column masking/forbid policy: fail closed off DataFusion Parquet.
+                                parquet_abac_enforceable = false;
+                            }
+                        }
+                    }
                 }
                 // TD-OLAP-1 Test 2.1: Track PAX-backed tables from catalog signals
                 if catalog_table_is_pax_backed(&catalog_schema) {
@@ -1131,8 +1178,23 @@ pub async fn try_run_select(
     // DECISION and the physical DISPATCH come from ONE place. Mixed Parquet+native
     // queries report `false` here; they reach the DataFusion floor through
     // `native_registerable` (ADR-097 P3.1 PR 8).
+    //
+    // Governed vectorized SQL: Parquet tables are now admitted under ABAC when
+    // EVERY referenced Parquet table's policy lowered losslessly to a mandatory
+    // DataFusion `AbacTableProvider` wrapper (no column masking, no UDTFs).
+    // Un-lowerable predicates or column-masked policies set
+    // `parquet_abac_enforceable = false` and fall back cleanly to Volcano.
     #[cfg(feature = "datafusion-integration")]
-    let parquet_backed = !relational_abac_required
+    let has_udtf = query_has_table_function(query);
+    #[cfg(feature = "datafusion-integration")]
+    let parquet_abac_admitted = !relational_abac_required
+        || (parquet_abac_enforceable
+            && !has_udtf
+            && parquet_loc_by_key
+                .keys()
+                .all(|k| parquet_table_abac.contains_key(k)));
+    #[cfg(feature = "datafusion-integration")]
+    let parquet_backed = parquet_abac_admitted
         && !tables.is_empty()
         && tables.keys().all(|k| parquet_loc_by_key.contains_key(k));
     #[cfg(not(feature = "datafusion-integration"))]
@@ -1144,36 +1206,33 @@ pub async fn try_run_select(
     // `ALTER TABLE … MATERIALIZE` — the capability cliff ADR-094 records as defect (b).
     //
     // ADR-097 P3.1 PR 8: a query MIXING Parquet-backed and native tables is admitted
-    // too — the floor registers the Parquet tables (with their ADR-025 delta merge)
-    // and the native ones side by side, so a cross-representation join no longer
-    // falls back to Volcano. Ungoverned sessions only: the Parquet side reads files
-    // directly and cannot apply a row filter, exactly as the Parquet arm.
+    // too — the floor registers the Parquet tables (with their ADR-025 delta merge
+    // and mandatory `AbacTableProvider` wrapper when governed) and the native ones
+    // side by side, so a cross-representation join no longer falls back to Volcano.
     //
     // TD-USUB-3: a governed (ABAC-scoped) session IS admitted for an all-native
-    // query (not a mixed one), unlike the Parquet arm. That asymmetry is the whole point — every row this path registers comes from
-    // `scan_table_relational`, which resolves the ABAC row filter itself, so the rows
-    // handed to DataFusion are already governed. The Parquet arm reads files directly
-    // and cannot apply a row filter, which is why it stays excluded under ABAC.
+    // query (every native row comes from `LayerATableProvider` / `scan_table_relational`,
+    // which resolves the ABAC row filter itself), and for Parquet / mixed queries
+    // whenever `parquet_abac_admitted` holds.
     //
     // The one hole is a table-valued function: a UDTF never appears in `tables` and
     // resolves through `vector_ops`/`graph_ops`, which do not apply the relational row
-    // filter. `query_has_table_function` is the fail-closed guard that keeps a governed
-    // query from mixing governed rows with an ungoverned source.
+    // filter. `has_udtf` is the fail-closed guard that keeps a governed query from
+    // mixing governed rows with an ungoverned source.
     //
     // ADR-097 P3.2: a query over table functions ALONE (no catalog table — e.g. an
     // aggregate or join over `vector_search(...)`) is admitted too: the frontend
     // cannot lower a table function, so it used to fall through to the legacy
     // single-table path. Ungoverned sessions only, by the same guard.
     #[cfg(feature = "datafusion-integration")]
-    let (native_registerable, mixed_registerable, has_udtf) = {
+    let (native_registerable, mixed_registerable) = {
         let gate = crate::query::execution::native_table_provider::native_table_provider_enabled();
         let parquet = |k: &String| parquet_loc_by_key.contains_key(k);
-        let has_udtf = query_has_table_function(query);
         let all_native = !tables.is_empty()
             && tables.keys().all(|k| !parquet(k))
             && (!relational_abac_required || !has_udtf);
         let mixed = gate
-            && !relational_abac_required
+            && parquet_abac_admitted
             && tables.keys().any(parquet)
             && tables.keys().any(|k| !parquet(k));
         // pgwire only (`require_engagement`): it hands the floor the vector and
@@ -1184,7 +1243,7 @@ pub async fn try_run_select(
             && !relational_abac_required
             && tables.is_empty()
             && query_reads_only_table_functions(query);
-        ((gate && all_native) || mixed || udtf_only, mixed, has_udtf)
+        ((gate && all_native) || mixed || udtf_only, mixed)
     };
     #[cfg(not(feature = "datafusion-integration"))]
     let native_registerable = false;
@@ -1246,12 +1305,17 @@ pub async fn try_run_select(
     // and thread them into the decision so `route_select_advised` — not the
     // dispatch — decides whether a native/duckdb primary is engaged. The decision
     // core stays env-free / unit-testable.
+    //
+    // Governed Parquet queries enforce ABAC via DataFusion's `AbacTableProvider`;
+    // disable Native/DuckDB primaries whenever `relational_abac_required` is true.
     let route_flags = crate::query::compute_scheduler::RouteFlags {
-        native_route: crate::query::execution::native_engine::native_route_enabled(),
+        native_route: !relational_abac_required
+            && crate::query::execution::native_engine::native_route_enabled(),
         // `duckdb_engine` compiles only under the `duckdb` feature; without it the
         // switch is inert (false), matching the absent DuckDB dispatch arm.
         #[cfg(feature = "duckdb")]
-        duckdb_route: crate::query::execution::duckdb_engine::duckdb_route_enabled(),
+        duckdb_route: !relational_abac_required
+            && crate::query::execution::duckdb_engine::duckdb_route_enabled(),
         #[cfg(not(feature = "duckdb"))]
         duckdb_route: false,
     };
@@ -1288,13 +1352,9 @@ pub async fn try_run_select(
     // TD-USUB-2 admits natively-registerable tables, so SQL capability stops depending
     // on whether someone ran `ALTER TABLE … MATERIALIZE`.
     //
-    // TD-USUB-3 splits the ABAC condition per arm rather than gating the whole block:
-    // the **Parquet** arm still requires `!relational_abac_required` (it reads files
-    // directly and cannot apply a row filter), while the **native** arm may serve a
-    // governed subject because its rows arrive pre-filtered by `scan_table_relational`.
-    // `native_registerable` already carries the no-UDTF guard, so it is safe to admit
-    // on its own here.
-    if ((!relational_abac_required && parquet_backed) || native_registerable)
+    // Governed vectorized SQL: `parquet_backed` and `native_registerable` both carry
+    // their respective ABAC admission checks (`parquet_abac_admitted` / `!has_udtf`).
+    if (parquet_backed || native_registerable)
         && matches!(
             decision.backend,
             crate::query::table_write_plan::ComputeBackend::DataFusionLocal
@@ -1340,7 +1400,7 @@ pub async fn try_run_select(
             // aggregates (ScalarAggregate) it measurably wins on. Its own fine
             // plan-shape gates (single-scan / width / trust) live inside
             // `try_native_over_parquet`; any decline falls to the floor.
-            crate::query::table_write_plan::ComputeBackend::Native => {
+            crate::query::table_write_plan::ComputeBackend::Native if !relational_abac_required => {
                 let native_snapshot = SnapshotCatalog {
                     dml: dml.clone(),
                     tables: tables.clone(),
@@ -1388,7 +1448,9 @@ pub async fn try_run_select(
             // check DataFusion itself pays at table open, so the common no-writes
             // case costs no scan.
             #[cfg(feature = "duckdb")]
-            crate::query::table_write_plan::ComputeBackend::DuckDbCompat => {
+            crate::query::table_write_plan::ComputeBackend::DuckDbCompat
+                if !relational_abac_required =>
+            {
                 let duckdb_delta_clean = {
                     use crate::query::execution::olap_delta_merge::OlapDeltaSource;
                     let mut clean = true;
@@ -1468,6 +1530,8 @@ pub async fn try_run_select(
             parquet_tables,
             pinned_external_tables: Vec::new(),
             parquet_table_trust,
+            parquet_abac_required: relational_abac_required,
+            parquet_table_abac,
             vector_ops,
             graph_ops,
             identity: identity.clone(),
@@ -1544,7 +1608,9 @@ pub async fn try_run_select(
         // Default-OFF, benchmark-only; the result is discarded (DataFusion's stands)
         // and any failure is swallowed, so it never affects correctness or latency
         // of the served query.
-        if crate::query::execution::native_engine::native_shadow_enabled() {
+        if !relational_abac_required
+            && crate::query::execution::native_engine::native_shadow_enabled()
+        {
             let probe_snapshot = SnapshotCatalog {
                 dml: dml.clone(),
                 tables: tables.clone(),
@@ -1581,6 +1647,21 @@ pub async fn try_run_select(
                 return Some(Err(format!(
                     "{e}; cannot fall back to native storage for published inputs without a shared snapshot"
                 )));
+            }
+            // Fail-closed ABAC lowering decline (e.g. Parquet file schema drifted
+            // from catalog schema so the predicate could not lower losslessly):
+            // fall through to Volcano rather than serving unfiltered rows.
+            Err(e)
+                if relational_abac_required
+                    && e.to_string().contains(
+                        crate::datafusion::engine_adapters::ABAC_PARQUET_DECLINE_MARKER,
+                    ) =>
+            {
+                tracing::debug!(
+                    target: "proximadb::compute_route",
+                    error = %e,
+                    "ABAC Parquet lowering declined at scan open; falling back to Volcano"
+                );
             }
             Err(e) => return Some(Err(e.to_string())),
         }
@@ -4033,41 +4114,104 @@ fn query_operation_class(query: &SqlQuery) -> crate::query::compute_scheduler::O
 /// Fail-closed by construction: anything that is not a plain
 /// `TableFactor::Table { args: None }` — including set-ops and non-`SELECT` bodies,
 /// via the wildcard arms — counts as carrying a table function.
+/// Verify that every column referenced by a compiled ABAC `FilterExpression`
+/// has a catalog [`ProximaType`] with exact, lossless Arrow/Parquet 3VL parity
+/// against Volcano's `admits_with_security`.
+///
+/// Types such as `Json`/`Jsonb` (which encode as JSON-serialized UTF-8 strings in
+/// Parquet but unwrap to structured `serde_json::Value` in Volcano), floats
+/// (`NaN`/`±Inf` → JSON `Null` in Volcano vs IEEE `total_cmp` in Arrow),
+/// temporal/binary/complex types, and case-only column mismatches return `false`
+/// (fail closed → Volcano). Truly absent fields return `true` so synthetic
+/// unsatisfiable sentinels remain lowerable.
+#[cfg(all(feature = "datafusion-integration", any(feature = "abac-policy", test)))]
+fn abac_filter_catalog_types_exact_parity(
+    expr: &proximadb_filter_expression::FilterExpression,
+    catalog_schema: &proximadb_catalog::CatalogTableSchema,
+) -> bool {
+    use proximadb_data_model::ProximaType;
+    use proximadb_filter_expression::FilterExpression;
+
+    match expr {
+        FilterExpression::And(parts) | FilterExpression::Or(parts) => {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| abac_filter_catalog_types_exact_parity(p, catalog_schema))
+        }
+        FilterExpression::Not(inner) => {
+            abac_filter_catalog_types_exact_parity(inner, catalog_schema)
+        }
+        FilterExpression::Comparison { field, .. } => {
+            if let Some(col) = catalog_schema
+                .columns
+                .iter()
+                .find(|c| !c.is_deleted && c.name == *field)
+            {
+                matches!(
+                    col.data_type,
+                    ProximaType::Boolean
+                        | ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                        | ProximaType::UInt8
+                        | ProximaType::UInt16
+                        | ProximaType::UInt32
+                        | ProximaType::UInt64
+                        | ProximaType::String
+                        | ProximaType::Symbol
+                )
+            } else if catalog_schema
+                .columns
+                .iter()
+                .any(|c| !c.is_deleted && c.name.eq_ignore_ascii_case(field))
+            {
+                // Case-only mismatch: fail closed to Volcano.
+                false
+            } else {
+                // Truly absent column: handled identically as absent/UNKNOWN by lowering.
+                true
+            }
+        }
+    }
+}
+
 fn query_has_table_function(query: &SqlQuery) -> bool {
-    fn factor_has_tvf(factor: &TableFactor) -> bool {
-        match factor {
-            TableFactor::Table { args: Some(_), .. } => true,
-            TableFactor::Table { args: None, .. } => false,
-            TableFactor::Derived { subquery, .. } => query_has_table_function(subquery),
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => twj_has_tvf(table_with_joins),
-            // Unknown/exotic factors are treated as carrying one — fail closed.
-            _ => true,
+    use std::ops::ControlFlow;
+
+    use sqlparser::ast::{Visit, Visitor};
+
+    struct TableFunctionDetector;
+    impl Visitor for TableFunctionDetector {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            if !query.pipe_operators.is_empty() {
+                return ControlFlow::Break(());
+            }
+            match query.body.as_ref() {
+                SetExpr::Select(select) if select.into.is_none() => ControlFlow::Continue(()),
+                SetExpr::Query(_) | SetExpr::Values(_) => ControlFlow::Continue(()),
+                // Set operations and exotic bodies are not decomposed here; fail closed.
+                _ => ControlFlow::Break(()),
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Table { args: None, .. }
+                | TableFactor::Derived { .. }
+                | TableFactor::NestedJoin { .. } => ControlFlow::Continue(()),
+                // Any table-valued function (`Table { args: Some(_), .. }`) or
+                // non-standard table factor anywhere in the AST (including scalar,
+                // EXISTS, IN, HAVING, QUALIFY, JOIN ON, ORDER BY subqueries) fails closed.
+                _ => ControlFlow::Break(()),
+            }
         }
     }
-    fn twj_has_tvf(twj: &TableWithJoins) -> bool {
-        factor_has_tvf(&twj.relation) || twj.joins.iter().any(|j| factor_has_tvf(&j.relation))
-    }
-    fn set_expr_has_tvf(body: &SetExpr) -> bool {
-        match body {
-            SetExpr::Select(select) => select.from.iter().any(twj_has_tvf),
-            SetExpr::Query(q) => query_has_table_function(q),
-            // A set operation is not decomposed here; treat it as carrying one.
-            SetExpr::SetOperation { .. } => true,
-            _ => true,
-        }
-    }
-    // A CTE body can hide the UDTF the outer query then scans.
-    if let Some(with) = &query.with
-        && with
-            .cte_tables
-            .iter()
-            .any(|cte| query_has_table_function(&cte.query))
-    {
-        return true;
-    }
-    set_expr_has_tvf(&query.body)
+
+    query.visit(&mut TableFunctionDetector).is_break()
 }
 
 /// The pinned external route admits set operators and subqueries only when all
@@ -5680,6 +5824,91 @@ mod tests {
         assert!(query_has_table_function(&parse_query(
             "SELECT id FROM users UNION ALL SELECT id FROM orders"
         )));
+
+        // Expression subqueries: projection, WHERE EXISTS, HAVING, JOIN ON, ORDER BY.
+        assert!(query_has_table_function(&parse_query(
+            "SELECT (SELECT props FROM documents('secret') LIMIT 1) FROM emp"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM graph_traverse('g', 'r', 'e', 2))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT dept FROM emp GROUP BY dept HAVING COUNT(*) > (SELECT COUNT(*) FROM timeseries_range('m', 0, 10))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT a.id FROM a JOIN b ON a.id = b.id AND EXISTS (SELECT 1 FROM documents('d'))"
+        )));
+        assert!(query_has_table_function(&parse_query(
+            "SELECT id FROM emp ORDER BY (SELECT COUNT(*) FROM documents('d'))"
+        )));
+    }
+
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn abac_catalog_type_parity_whitelist_rejects_json_and_non_parity_types() {
+        use proximadb_catalog::{CatalogColumn, CatalogTableSchema};
+        use proximadb_data_model::{ProximaType, TimeUnit};
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+        use serde_json::json;
+
+        let mut schema = CatalogTableSchema::new("docs_tbl");
+        schema.columns = vec![
+            CatalogColumn::new(0, "id", ProximaType::Int64),
+            CatalogColumn::new(1, "dept", ProximaType::String),
+            CatalogColumn::new(2, "active", ProximaType::Boolean),
+            CatalogColumn::new(3, "doc", ProximaType::Json),
+            CatalogColumn::new(4, "docb", ProximaType::Jsonb),
+            CatalogColumn::new(5, "score", ProximaType::Float64),
+            CatalogColumn::new(
+                6,
+                "created_at",
+                ProximaType::Timestamp(TimeUnit::Microsecond),
+            ),
+        ];
+
+        // Exact-parity types allowed.
+        for (field, op, val) in [
+            ("id", ComparisonOperator::GreaterThan, json!(10)),
+            ("dept", ComparisonOperator::Equals, json!("eng")),
+            ("active", ComparisonOperator::Equals, json!(true)),
+            // Truly absent sentinel column allowed.
+            (
+                "__proximadb_rls_unsatisfiable__",
+                ComparisonOperator::IsNull,
+                json!(null),
+            ),
+        ] {
+            let expr = FilterExpression::Comparison {
+                field: field.to_string(),
+                operator: op,
+                value: val,
+            };
+            assert!(
+                abac_filter_catalog_types_exact_parity(&expr, &schema),
+                "expected exact-parity column '{field}' to be admitted"
+            );
+        }
+
+        // Json / Jsonb (both NotEquals and IsNotNull), Float64, Timestamp, and case-drift rejected.
+        for (field, op, val) in [
+            ("doc", ComparisonOperator::NotEquals, json!("secret")),
+            ("doc", ComparisonOperator::IsNotNull, json!(null)),
+            ("docb", ComparisonOperator::NotEquals, json!("secret")),
+            ("docb", ComparisonOperator::IsNotNull, json!(null)),
+            ("score", ComparisonOperator::GreaterThanOrEqual, json!(1.0)),
+            ("created_at", ComparisonOperator::IsNotNull, json!(null)),
+            ("DEPT", ComparisonOperator::IsNull, json!(null)),
+        ] {
+            let expr = FilterExpression::Comparison {
+                field: field.to_string(),
+                operator: op.clone(),
+                value: val,
+            };
+            assert!(
+                !abac_filter_catalog_types_exact_parity(&expr, &schema),
+                "expected non-parity/case-drift column '{field}' ({op:?}) to be rejected fail-closed"
+            );
+        }
     }
 
     #[test]
@@ -5985,5 +6214,456 @@ mod tests {
             rendered.contains('-'),
             "UUID must be dashed (Postgres format)"
         );
+    }
+}
+
+#[cfg(all(test, feature = "datafusion-integration", feature = "abac-policy"))]
+mod governed_parquet_abac_tests {
+    use super::*;
+    use crate::security::rls::AbacEnforcer;
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use proximadb_abac::{
+        AttributeBinding, InMemoryAttributeAuthority, InMemoryPolicyEpochs,
+        InMemoryPredicateObjectStore,
+    };
+    use proximadb_catalog::fc_metamodel::{AttrValue, Effect, FieldMask, PolicyBinding, Scope};
+    use proximadb_catalog::{
+        CatalogAuthorityMode, CatalogColumn, CatalogManager, CatalogPhysicalFormat,
+        CatalogStorageLayout, CatalogTableSchema,
+    };
+    use proximadb_data_model::ProximaType;
+    use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+    use serde_json::json;
+
+    const TENANT_ID: &str = "tenant-abac-pq";
+    const TENANT_STABLE_ID: u64 = 77;
+    const NS_ID: u16 = 5;
+
+    fn write_test_parquet() -> (tempfile::TempDir, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("emp_pq.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("dept", DataType::Utf8, true),
+            Field::new("salary", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("eng"),
+                    Some("hr"),
+                    Some("eng"),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![100_i64, 200, 300, 400])),
+            ],
+        )
+        .unwrap();
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        (tmp, format!("file://{}", path.display()))
+    }
+
+    async fn setup_dml(
+        tmp_dir: &std::path::Path,
+        location: &str,
+        predicate: Option<FilterExpression>,
+        column_mask: Option<FieldMask>,
+    ) -> Arc<DmlService> {
+        let catalog_manager = Arc::new(CatalogManager::new());
+        let cat_dir = tmp_dir.join(format!("cat_{}", uuid::Uuid::new_v4()));
+        catalog_manager
+            .create_native_catalog("native", cat_dir.to_string_lossy().as_ref())
+            .await
+            .unwrap();
+        let mut table_schema = CatalogTableSchema::new("emp_pq");
+        table_schema.columns = vec![
+            CatalogColumn::new(0, "id", ProximaType::Int64),
+            CatalogColumn::new(1, "dept", ProximaType::String),
+            CatalogColumn::new(2, "salary", ProximaType::Int64),
+        ];
+        table_schema.stable_namespace_id = Some(NS_ID);
+        // FederatedRead Parquet-only layout: Volcano's `ensure_native_select_layout`
+        // rejects it, so a successful query PROVES execution ran on DataFusion.
+        table_schema.storage_layouts = vec![CatalogStorageLayout {
+            physical_format: CatalogPhysicalFormat::Parquet,
+            authority: CatalogAuthorityMode::FederatedRead,
+            location: Some(location.to_string()),
+            snapshot_semantics: Some("latest".to_string()),
+            ..CatalogStorageLayout::default()
+        }];
+        let (catalog, table_id) = catalog_manager
+            .resolve_table_scoped("emp_pq", Some(TENANT_ID))
+            .await
+            .unwrap();
+        let _ = catalog
+            .create_namespace(&table_id.namespace, HashMap::new())
+            .await;
+        catalog.create_table(&table_id, table_schema).await.unwrap();
+        let created = catalog.get_table(&table_id).await.unwrap();
+        let table_obj_id = created.object_id.expect("assigned object_id") as u32;
+
+        let mut authority = InMemoryAttributeAuthority::new();
+        authority.upsert(
+            AttributeBinding::new("alice", TENANT_STABLE_ID)
+                .with_attr("dept", AttrValue::Str("eng".into())),
+        );
+        authority.upsert(AttributeBinding::new("mallory", TENANT_STABLE_ID));
+
+        let mut store = InMemoryPredicateObjectStore::new();
+        let pred_ref = predicate.map(|expr| {
+            store.register(42, expr);
+            42
+        });
+
+        let mut bindings = vec![PolicyBinding {
+            object_id: 1,
+            tenant_stable_id: TENANT_STABLE_ID,
+            scope: Scope::Table(table_obj_id),
+            effect: Effect::Permit,
+            predicate_ref: pred_ref,
+            field_mask: None,
+        }];
+        if let Some(mask) = column_mask {
+            bindings.push(PolicyBinding {
+                object_id: 2,
+                tenant_stable_id: TENANT_STABLE_ID,
+                scope: Scope::Column {
+                    table: table_obj_id,
+                    column: 2,
+                },
+                effect: Effect::Permit,
+                predicate_ref: None,
+                field_mask: Some(mask),
+            });
+        }
+
+        let enforcer = AbacEnforcer::new(
+            Arc::new(authority),
+            Arc::new(store),
+            Arc::new(InMemoryPolicyEpochs::new()),
+        )
+        .with_bindings(bindings);
+
+        let wal_path = tmp_dir.join("abac_pq_test.wal");
+        let record_store = Arc::new(
+            crate::services::record_store::DirectWalTableRecordStore::new(
+                Arc::new(crate::services::MemtableRecordStorage::new()),
+                Arc::new(
+                    crate::services::FramedTableWalAppender::open(&wal_path)
+                        .await
+                        .unwrap(),
+                ),
+            ),
+        );
+        let dml = DmlService::with_record_store_and_table_write_executor(
+            catalog_manager,
+            record_store,
+            Arc::new(crate::query::table_write_executor::PlannedOnlyTableWriteExecutor::new()),
+        )
+        .with_abac_enforcer(Arc::new(enforcer));
+        Arc::new(dml)
+    }
+
+    fn governed_identity(subject: &'static str) -> PortIdentity<'static> {
+        PortIdentity {
+            tenant_id: Some(TENANT_ID),
+            subject: Some(subject),
+            tenant_stable_id: Some(TENANT_STABLE_ID),
+            auth_class: proximadb_tenant::AuthClass::Authenticated,
+        }
+    }
+
+    #[tokio::test]
+    async fn governed_parquet_query_runs_vectorized_on_datafusion_with_abac() {
+        let (tmp, location) = write_test_parquet();
+        let filter = FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: json!("$subject.dept"),
+        };
+        let dml = setup_dml(tmp.path(), &location, Some(filter), None).await;
+        let alice = governed_identity("alice");
+
+        // Positive + bypass attempt `OR 1 = 1` + aggregate omitting `dept`
+        let res = try_run_select(
+            "SELECT id, salary FROM emp_pq WHERE dept = 'hr' OR 1 = 1 ORDER BY id",
+            Some(&dml),
+            None,
+            None,
+            alice,
+            ExecutionControls::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("pipeline must handle governed parquet query")
+        .expect("governed parquet query must succeed on DataFusion");
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][0], ProximaValue::Int64(1));
+        assert_eq!(res.rows[1][0], ProximaValue::Int64(3));
+
+        let agg = try_run_select(
+            "SELECT COUNT(*), SUM(salary) FROM emp_pq",
+            Some(&dml),
+            None,
+            None,
+            alice,
+            ExecutionControls::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("pipeline must handle aggregate")
+        .expect("aggregate must succeed on DataFusion");
+        assert_eq!(agg.rows[0][0], ProximaValue::Int64(2));
+        assert_eq!(agg.rows[0][1], ProximaValue::Int64(400));
+
+        // Subject without required `$subject.dept` attribute fails closed (0 rows).
+        let mallory = governed_identity("mallory");
+        let denied_res = try_run_select(
+            "SELECT id FROM emp_pq",
+            Some(&dml),
+            None,
+            None,
+            mallory,
+            ExecutionControls::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("pipeline must handle mallory")
+        .expect("unsatisfiable subject predicate returns empty");
+        assert!(denied_res.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlowerable_regex_and_column_mask_decline_datafusion_parquet_fail_closed() {
+        let (tmp, location) = write_test_parquet();
+        let alice = governed_identity("alice");
+
+        // 1. Un-lowerable Regex ABAC predicate must decline DataFusion Parquet
+        //    and fall back cleanly to Volcano (native store has 0 rows; Parquet
+        //    has 4 rows — returning 0 proves DataFusion was declined and never
+        //    returned unfiltered Parquet rows).
+        let regex_filter = FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Regex,
+            value: json!("^eng.*"),
+        };
+        let dml_regex = setup_dml(tmp.path(), &location, Some(regex_filter), None).await;
+        let regex_out = try_run_select(
+            "SELECT COUNT(*) FROM emp_pq",
+            Some(&dml_regex),
+            None,
+            None,
+            alice,
+            ExecutionControls::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("pipeline must handle regex query");
+        match regex_out {
+            Err(_) => {}
+            Ok(res) => {
+                assert_eq!(
+                    res.rows,
+                    vec![vec![ProximaValue::Int64(0)]],
+                    "un-lowerable Regex predicate must fall back to Volcano (0 native rows), never leak Parquet rows"
+                );
+            }
+        }
+
+        // 2. Column-masked ABAC policy must decline DataFusion Parquet fail-closed.
+        let eq_filter = FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: json!("eng"),
+        };
+        let dml_masked = setup_dml(
+            tmp.path(),
+            &location,
+            Some(eq_filter),
+            Some(FieldMask::Redact),
+        )
+        .await;
+        let masked_schema = dml_masked
+            .resolve_relational_schema("emp_pq", Some(TENANT_ID))
+            .await
+            .unwrap();
+        assert!(
+            dml_masked
+                .resolve_parquet_abac_policy(alice, &masked_schema)
+                .is_err(),
+            "column-masked policy must decline DataFusion Parquet via Err(())"
+        );
+        let masked_out = try_run_select(
+            "SELECT COUNT(*) FROM emp_pq",
+            Some(&dml_masked),
+            None,
+            None,
+            alice,
+            ExecutionControls::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("pipeline must handle masked query");
+        match masked_out {
+            Err(_) => {}
+            Ok(res) => {
+                assert_eq!(
+                    res.rows,
+                    vec![vec![ProximaValue::Int64(0)]],
+                    "column-masked ABAC policy must fall back to Volcano (0 native rows), never serve unmasked Parquet rows"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn json_column_abac_predicate_declines_datafusion_parquet_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("json_pq.parquet");
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            // Parquet encodes Json/Jsonb as UTF-8 JSON text: "\"secret\"" and "null".
+            Field::new("doc", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2])),
+                Arc::new(StringArray::from(vec![Some("\"secret\""), Some("null")])),
+            ],
+        )
+        .unwrap();
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let location = format!("file://{}", path.display());
+        let alice = governed_identity("alice");
+
+        for (op, val) in [
+            (ComparisonOperator::NotEquals, json!("secret")),
+            (ComparisonOperator::IsNotNull, json!(null)),
+        ] {
+            let catalog_manager = Arc::new(CatalogManager::new());
+            let cat_dir = tmp.path().join(format!("cat_{}", uuid::Uuid::new_v4()));
+            catalog_manager
+                .create_native_catalog("native", cat_dir.to_string_lossy().as_ref())
+                .await
+                .unwrap();
+            let mut table_schema = CatalogTableSchema::new("json_pq");
+            table_schema.columns = vec![
+                CatalogColumn::new(0, "id", ProximaType::Int64),
+                CatalogColumn::new(1, "doc", ProximaType::Json),
+            ];
+            table_schema.stable_namespace_id = Some(NS_ID);
+            table_schema.storage_layouts = vec![CatalogStorageLayout {
+                physical_format: CatalogPhysicalFormat::Parquet,
+                authority: CatalogAuthorityMode::FederatedRead,
+                location: Some(location.clone()),
+                snapshot_semantics: Some("latest".to_string()),
+                ..CatalogStorageLayout::default()
+            }];
+            let (catalog, table_id) = catalog_manager
+                .resolve_table_scoped("json_pq", Some(TENANT_ID))
+                .await
+                .unwrap();
+            let _ = catalog
+                .create_namespace(&table_id.namespace, HashMap::new())
+                .await;
+            catalog.create_table(&table_id, table_schema).await.unwrap();
+            let created = catalog.get_table(&table_id).await.unwrap();
+            let table_obj_id = created.object_id.expect("assigned object_id") as u32;
+
+            let mut authority = InMemoryAttributeAuthority::new();
+            authority.upsert(AttributeBinding::new("alice", TENANT_STABLE_ID));
+            let mut store = InMemoryPredicateObjectStore::new();
+            store.register(
+                99,
+                FilterExpression::Comparison {
+                    field: "doc".to_string(),
+                    operator: op.clone(),
+                    value: val,
+                },
+            );
+            let enforcer = AbacEnforcer::new(
+                Arc::new(authority),
+                Arc::new(store),
+                Arc::new(InMemoryPolicyEpochs::new()),
+            )
+            .with_bindings(vec![PolicyBinding {
+                object_id: 1,
+                tenant_stable_id: TENANT_STABLE_ID,
+                scope: Scope::Table(table_obj_id),
+                effect: Effect::Permit,
+                predicate_ref: Some(99),
+                field_mask: None,
+            }]);
+            let wal_path = tmp.path().join(format!("wal_{}.wal", uuid::Uuid::new_v4()));
+            let record_store = Arc::new(
+                crate::services::record_store::DirectWalTableRecordStore::new(
+                    Arc::new(crate::services::MemtableRecordStorage::new()),
+                    Arc::new(
+                        crate::services::FramedTableWalAppender::open(&wal_path)
+                            .await
+                            .unwrap(),
+                    ),
+                ),
+            );
+            let dml = Arc::new(
+                DmlService::with_record_store_and_table_write_executor(
+                    catalog_manager,
+                    record_store,
+                    Arc::new(
+                        crate::query::table_write_executor::PlannedOnlyTableWriteExecutor::new(),
+                    ),
+                )
+                .with_abac_enforcer(Arc::new(enforcer)),
+            );
+
+            let out = try_run_select(
+                "SELECT COUNT(*) FROM json_pq",
+                Some(&dml),
+                None,
+                None,
+                alice,
+                ExecutionControls::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .expect("pipeline must handle json_pq query");
+            match out {
+                Err(_) => {}
+                Ok(res) => {
+                    assert_eq!(
+                        res.rows,
+                        vec![vec![ProximaValue::Int64(0)]],
+                        "Json column ABAC predicate ({op:?}) must decline DataFusion Parquet and fall back to Volcano (0 native rows), never fail open on JSON-stringified Parquet cells"
+                    );
+                }
+            }
+        }
     }
 }
