@@ -24,14 +24,14 @@
 //! - `test_vector_through_facade.rs`: Vector search routing tests
 //! - `test_sql_through_facade.rs`: SQL query routing tests
 //! - `test_graph_through_facade.rs`: Graph query routing tests
-//! - `test_rest_grpc_parity.rs`: REST/gRPC parity tests (feature: unified-facade-routing)
+//! - `test_rest_grpc_parity.rs`: REST/gRPC parity tests
 //! - `test_explain_plan_consistency.rs`: Explain plan format consistency tests
 //!
-//! ## Feature Flag
+//! ## Routing
 //!
-//! These tests validate the `unified-facade-routing` feature flag behavior.
-//! When enabled, all queries route through `UnifiedQueryFacade` for consistent
-//! execution. When disabled, legacy direct handler paths are used.
+//! These tests validate the unified query facade, which has no feature flag: the
+//! former `unified-facade-routing` flag was empty and was removed on 2026-12-08.
+//! All queries route through `UnifiedQueryFacade` for consistent execution.
 //!
 //! ## Architecture Validation
 //!

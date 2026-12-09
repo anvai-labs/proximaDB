@@ -16,7 +16,6 @@ graph TB
         F_FILTER["proximadb-filter-expression\nFilter predicates"]
         F_SEARCH_TYPES["proximadb-search-types\nSearch request/response"]
         F_COMPRESS_TYPES["proximadb-compression-types\nCompression configs"]
-        F_ENCODING_TYPES["proximadb-encoding-types\nEncoding configs"]
         F_FUNCTIONS["proximadb-functions\nScalar/aggregate UDFs"]
         F_BLOOM["proximadb-bloom\nBloom filters"]
         F_HARDWARE["proximadb-hardware\nHardware detection"]
@@ -65,7 +64,6 @@ graph TB
         Q_VECTOR_Q["proximadb-vector-query\nVector query types"]
         Q_DOC_Q["proximadb-document-query\nDocument query"]
         Q_GRAPH_Q["proximadb-graph-query\nGraph query (Cypher)"]
-        Q_GRAPH_ARROW["proximadb-graph-arrow\nArrow-encoded graph ops"]
         Q_GRAPH_SUBSET["proximadb-graph-subset\nSubgraph extraction"]
         Q_MM_PLAN["proximadb-multimodel-plan\nCross-modal planning"]
         Q_MM_QUERY["proximadb-multimodel-query\nUnified query AST"]
@@ -120,7 +118,6 @@ graph TB
 
     %% Dependencies (abbreviated)
     H_CODEC -.-> F_COMPRESS_TYPES
-    H_CODEC -.-> F_ENCODING_TYPES
     S_BLOCK -.-> F_RECORDS
     S_BLOCK -.-> F_DIST_TYPES
     S_OBJ_STORE -.-> F_TENANT
@@ -144,10 +141,10 @@ graph TB
     classDef l6 fill:#fce4ec,stroke:#e91e63
     classDef main fill:#ffebee,stroke:#d32f2f
 
-    class F_PROTO,F_DIST_TYPES,F_DIST_KERNEL,F_RECORDS,F_DATA_MODEL,F_TENANT,F_INDEX_TYPES,F_INDEX_TRAITS,F_QUANT_TYPES,F_REL_TYPES,F_FILTER,F_SEARCH_TYPES,F_COMPRESS_TYPES,F_ENCODING_TYPES,F_FUNCTIONS,F_BLOOM,F_HARDWARE,F_HW_CAPS,F_CACHE,F_MEM_POOL,F_PIPELINE,F_KERNEL,F_CONFIG l0
+    class F_PROTO,F_DIST_TYPES,F_DIST_KERNEL,F_RECORDS,F_DATA_MODEL,F_TENANT,F_INDEX_TYPES,F_INDEX_TRAITS,F_QUANT_TYPES,F_REL_TYPES,F_FILTER,F_SEARCH_TYPES,F_COMPRESS_TYPES,F_FUNCTIONS,F_BLOOM,F_HARDWARE,F_HW_CAPS,F_CACHE,F_MEM_POOL,F_PIPELINE,F_KERNEL,F_CONFIG l0
     class H_CODEC,H_COMPRESS,H_SERIAL,H_SECURITY,H_TELEMETRY,H_TLS,H_RUNTIME,H_EMBEDDED,H_RECALL_BENCH l1
     class S_BLOCK,S_OBJ_STORE,S_STORAGE_COMMON,S_STORAGE_ENCRYPTION,S_STORAGE_FS,S_STORAGE_KV,S_STORAGE_OPS,S_STORAGE_OPT,S_STORAGE_PORTS,S_STORAGE_STRAT,S_STORAGE_TENANT,S_STORAGE_TX,S_ICEBERG l2
-    class Q_EXEC_CTRCT,Q_QCAP,Q_QCLAUSES,Q_QFILTER,Q_QFUSION,Q_VECTOR_Q,Q_DOC_Q,Q_GRAPH_Q,Q_GRAPH_ARROW,Q_GRAPH_SUBSET,Q_MM_PLAN,Q_MM_QUERY,Q_REL_ALG,Q_REL_ENGINE,Q_REL_EXEC,Q_REL_FRONTEND,Q_REL_PLANNER,Q_REL_READER,Q_QUERY,Q_UQL,Q_OBS_Q l3
+    class Q_EXEC_CTRCT,Q_QCAP,Q_QCLAUSES,Q_QFILTER,Q_QFUSION,Q_VECTOR_Q,Q_DOC_Q,Q_GRAPH_Q,Q_GRAPH_SUBSET,Q_MM_PLAN,Q_MM_QUERY,Q_REL_ALG,Q_REL_ENGINE,Q_REL_EXEC,Q_REL_FRONTEND,Q_REL_PLANNER,Q_REL_READER,Q_QUERY,Q_UQL,Q_OBS_Q l3
     class M_VECTOR,M_GRAPH,M_DOC,M_EMBED,M_QUEUE,M_RANK_CORE,M_RANK_EXPR,M_RANK_FEAT,M_RANK_ONNX,M_RANK_PROFILE,M_OBS,M_QUANT_K l4
     class C_CATALOG l5
     class P_RUNTIME,P_API,P_MCP,P_ADMIN l6

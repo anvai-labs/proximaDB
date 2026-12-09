@@ -89,7 +89,7 @@ crates/control/ and crates/storage/
 crates/horizontal/
                 |
                 v
-crates/foundation/ and crates/contracts/
+crates/foundation/
 ----
 
 The long-term map remains the May 2026 workspace refactor plan:
@@ -111,10 +111,6 @@ The long-term map remains the May 2026 workspace refactor plan:
 | `proximadb-sdk`
 | Rust client SDK. Other SDKs live outside the Cargo workspace under `clients/`.
 
-| Contract
-| `proximadb-quantization-contracts`
-| Shared contract surface for quantization behavior and compatibility gates.
-
 | Control
 | `proximadb-catalog`
 | xCatalog schema, statistics, relational metadata, authority declarations, catalog cache, and
@@ -123,7 +119,7 @@ The long-term map remains the May 2026 workspace refactor plan:
 | Foundation
 | `proximadb-kernel`, `proximadb-data-model`, `proximadb-proto`, `proximadb-records`,
   `proximadb-filter-expression`, `proximadb-distance-types`, `proximadb-compression-types`,
-  `proximadb-encoding-types`, `proximadb-quantization-types`, `proximadb-config`,
+  `proximadb-quantization-types`, `proximadb-config`,
   `proximadb-hardware`, `proximadb-pipeline-operator`
 | Stable lowest-level types, generated protobufs, canonical records, expression contracts, errors,
   config, hardware capability, and common operator abstractions. High centrality; changes need
@@ -149,8 +145,7 @@ The long-term map remains the May 2026 workspace refactor plan:
 | `proximadb-query`, `proximadb-uql`, `proximadb-multimodel-query`,
   `proximadb-multimodel-plan`, `proximadb-query-capability`, `proximadb-query-filter`,
   `proximadb-query-clauses`, `proximadb-query-fusion`, `proximadb-vector-query`,
-  `proximadb-document-query`, `proximadb-graph-query`, `proximadb-graph-arrow`,
-  `proximadb-graph-subset`, `proximadb-observability-query`
+  `proximadb-document-query`, `proximadb-graph-query`, `proximadb-graph-subset`, `proximadb-observability-query`
 | Cross-model algebra, query clauses, planning, fusion, modality query contracts, and query
   adapters.
 

@@ -65,9 +65,6 @@ Plain `cargo test` still works but shares one process — prefer nextest.
 ```bash
 # Unit tests only (repo standard)
 cargo nxlib
-
-# With feature flag (equivalent libtest shape)
-cargo test --lib --features test-quick
 ```
 
 ### Standard Tests
@@ -76,11 +73,8 @@ cargo test --lib --features test-quick
 # Unit + integration (repo standard)
 cargo nx
 
-# With feature flag (equivalent libtest shape)
-cargo test --features test-standard
-
-# Include graph tests
-cargo test --features test-full
+# Integration tests only, sequential and port-safe
+cargo nxint
 ```
 
 ### Specific Tests
@@ -123,20 +117,11 @@ cargo test -- --test-threads=1
 
 ## Test Feature Flags
 
-```toml
-# Cargo.toml
-[features]
-test-quick = ["test-unit"]
-test-standard = ["test-unit", "test-integration"]
-test-full = ["test-unit", "test-integration", "test-graph", "test-storage", "test-query"]
-```
-
-```bash
-# Use feature flags
-cargo test --features test-quick
-cargo test --features test-standard
-cargo test --features test-full
-```
+There is none. The `test-quick`, `test-standard` and `test-full` features this page used
+to list were empty (nothing was gated on them) and were removed on 2026-12-08 (#2624).
+Tests are selected by target and by the nextest aliases: `cargo nxlib` for the unit
+tests, `cargo nxint` for the integration tests, `cargo nx` for both. One target still
+takes `cargo test --test <name>`.
 
 ---
 
@@ -266,7 +251,7 @@ fn random_vector(dim: usize) -> Vec<f32> {
 
 ```bash
 # Watch mode
-cargo watch -x 'test --features test-quick'
+cargo watch -x nxlib
 
 # 1. Red: Write failing test
 # 2. Green: Write minimal code to pass
@@ -408,7 +393,7 @@ cargo llvm-cov --lib --summary
 ```yaml
 # .github/workflows/ci.yml
 - name: Run tests
-  run: cargo test --features test-full
+  run: cargo nx
 
 - name: Generate coverage
   run: cargo llvm-cov --lcov

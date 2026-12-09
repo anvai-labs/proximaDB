@@ -1,14 +1,14 @@
-//! Compatibility shim for the extracted graph Arrow bridge crate.
+//! The graph Arrow bridge: conversion between graph rows and Arrow record batches.
 //!
-//! The canonical Arrow conversion/runtime helpers now live in the
-//! `proximadb-graph-arrow` workspace crate. This module preserves the
-//! historical root import path.
+//! This module holds the implementation. A `proximadb-graph-arrow` crate was once
+//! meant to hold it and existed for a while with no consumer; it was removed on
+//! 2026-12-08 (#2624).
 
 use async_trait::async_trait;
 use proximadb_graph_query::{GraphQueryContext, GraphQueryRow};
 use proximadb_kernel::error::VectorDBError;
 
-// TODO: Move implementation to proximadb-graph-arrow crate
+// The implementation stays in this module; no crate of its own is planned.
 // For now, provide stub implementations and use local QueryPlan
 
 /// Backwards-compat alias for [`QueryGraphArrowBridge`].

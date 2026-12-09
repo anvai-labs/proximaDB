@@ -173,6 +173,9 @@ Foundation impurity: `proximadb-kernel` depends on `tonic`; `proximadb-proto` ca
 `num_cpus`, `sysinfo`, `tracing`. Per WORKSPACE_REFACTOR_PLAN §"Validated Boundary Findings"
 this caps the rebuild-time payoff and contaminates foundation contracts.
 
+NOTE: 2026-12-08 (#2624): `proximadb-graph-arrow` was removed; it had no consumer. The
+Arrow graph bridge is the root crate's `src/query/arrow_graph_bridge.rs`.
+
 ==== G6: Application-Layer Tenant Filtering [P0]
 
 RBAC and rate limiting exist (`src/security/`), but tenant scoping happens above the engine
