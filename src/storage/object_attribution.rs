@@ -849,6 +849,9 @@ fn s3_https(url: &url::Url, host: &str) -> Result<(String, String), String> {
     };
     let bucket = match bucket_in_host {
         Some(bucket) => bucket,
+        // The builder's bucket is the first path segment, empty or not; empty,
+        // it is no bucket, and the engine refuses the URL where the crate would
+        // build a store with no bucket name.
         None => first_segment(url)
             .filter(|segment| !segment.is_empty())
             .ok_or_else(|| "names no bucket: an S3 endpoint is not a store".to_string())?,
@@ -941,7 +944,15 @@ impl ConfiguredBase {
     ///   authority nor path (`s3://`, `file://`, `file:///`, `file:/`).
     /// * `Err(reason)` when the object-store crate's own URL parser or builder
     ///   refuses the URL (object_store 0.14.2: `parse.rs`, `aws/builder.rs`,
-    ///   `azure/builder.rs`, `gcp/builder.rs`).
+    ///   `azure/builder.rs`, `gcp/builder.rs`), and when a provider's `https`
+    ///   URL names no bucket or container: an endpoint alone
+    ///   (`https://s3.us-west-2.amazonaws.com`, `https://account.blob.core.windows.net`,
+    ///   a Fabric one with no workspace), or a path-style S3 URL whose first
+    ///   path segment is empty (the crate reads an empty bucket name there).
+    ///   No directory is named, and the server would take the container from
+    ///   its environment. (The Azure builder alone accepts a Fabric URL with
+    ///   no workspace and leaves the container unset, `azure_test_parse_url`;
+    ///   the engine does not.)
     /// * `Ok(Some(base))` otherwise, with query strings, fragments, userinfo
     ///   and ports stripped where the crate ignores them.
     pub fn read_url(url: &str, role: BaseRole) -> Result<Option<Self>, String> {
@@ -6353,15 +6364,30 @@ mod tests {
             "https://b.s3.foo.bar.amazonaws.com/a",
             // The global endpoint, path style: three labels.
             "https://s3.amazonaws.com/bucket/a",
-            // Empty first path segment: `path_segments().next()` is `""`, which
-            // the S3 builder rejects as a missing bucket name.
-            "https://s3.us-west-2.amazonaws.com//a",
             "https://acct.x.y.r2.cloudflarestorage.com/b",
+            // An empty first path segment: the builder reads the empty segment
+            // as the bucket and would build a store with no bucket name.
+            "https://s3.us-west-2.amazonaws.com//a",
+            "https://account.r2.cloudflarestorage.com//b",
             // An endpoint with no bucket or container in the URL: the server
             // would take the container from its environment.
+            "https://s3.us-west-2.amazonaws.com",
+            "https://s3.dualstack.us-west-2.amazonaws.com",
+            "https://account.r2.cloudflarestorage.com",
             "https://account.blob.core.windows.net",
+            "https://account.dfs.core.windows.net",
             "https://a.b.c.dfs.core.windows.net/c",
             "https://acct.r2.cloudflarestorage.com",
+            // A Fabric endpoint with no workspace in the URL. The builder
+            // accepts it and leaves the container unset
+            // (`azure/builder.rs`, `azure_test_parse_url`); no directory is
+            // named.
+            "https://account.blob.fabric.microsoft.com",
+            "https://account.dfs.fabric.microsoft.com",
+            "https://onelake.dfs.fabric.microsoft.com",
+            // A workspace's private endpoint with no container in the URL.
+            "https://workspace.z28.dfs.fabric.microsoft.com",
+            "https://workspace.z28.blob.fabric.microsoft.com",
             // No bucket, a dotted container, an account the builder refuses.
             "s3:///a",
             "az://a.b",
