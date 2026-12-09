@@ -119,10 +119,11 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   `current_user_id`, or whose name contains `pg_settings`, is described with its column and paged
   like any other.
 * pgwire's one-value answers are for the statements drivers send, read from the parse tree:
-  `version()`, `current_schema()`, `current_database()` and `session_user()`, bare or qualified
-  by `pg_catalog` (`SELECT pg_catalog.version()` is SQLAlchemy's and psycopg 2's startup query),
-  `current_user` and `session_user`, and the two `pg_settings` lookups (`max_index_keys`,
-  `default_transaction_isolation`); each with the column the statement asks for — its alias
+  `version()`, `current_schema()` and `current_database()`, bare or qualified by `pg_catalog`
+  (`SELECT pg_catalog.version()` is SQLAlchemy's and psycopg 2's startup query),
+  `pg_catalog.session_user()`, `current_user` and `session_user`, and the two `pg_settings`
+  lookups (`max_index_keys`, `default_transaction_isolation`); each with the column the statement
+  asks for — its alias
   (`SELECT version() AS v` is `v`), else the function's name. A name in any other statement is a
   name: `SELECT 'hello' version()`, `SELECT version() 'garbage'` and `'garbage' SELECT …` are
   syntax errors, `SELECT "foo" current_user` a missing column, and `SELECT 'hello' current_user`

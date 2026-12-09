@@ -237,8 +237,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   error). pgwire keeps two answers of its own for the statements drivers send it, read from the
   statement's parse tree however they are written (`pg_catalog.version()`, with an alias): a
   `SHOW` translation (`SELECT 'UTC' AS timezone`) and a one-value statement (`version()`,
-  `current_schema()`, `current_database()`, `current_user`, `session_user`, the two
-  `pg_settings` lookups) are answered with the session's value, so pgwire's `SELECT version()`
+  `current_schema()`, `current_database()`, `current_user`, `session_user`,
+  `pg_catalog.session_user()`, the two `pg_settings` lookups) are answered with the session's
+  value, so pgwire's `SELECT version()`
   is its PostgreSQL compatibility string and `SELECT current_schema()` the session's schema. A
   FROM-less SELECT that names a relation — a scalar subquery, `EXISTS`, a CTE, a table function —
   is not evaluated this way: over pgwire it is an error (0A000), never an empty result, as is
