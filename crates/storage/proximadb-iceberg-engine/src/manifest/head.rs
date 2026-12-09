@@ -8,6 +8,25 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"PMHEAD\0\x01";
 const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of newest legacy snapshots archived into `_history/` during
+/// automatic mixed-read upgrade to `PMHEAD`. Preserves recent history while
+/// preventing an unbounded legacy log from timing out a single commit; legacy
+/// `v{N}.manifest` source objects are never deleted and remain readable via
+/// `read_versioned`'s legacy fallback.
+const AUTO_MIGRATE_MAX_HISTORY: usize = 32;
+
+fn deterministic_migration_authority(source_prefix: &str, encoding: LegacyEncoding) -> [u8; 16] {
+    let mut hash = Sha256::new();
+    hash.update(b"PMHEAD-AUTO-MIGRATE-V1\0");
+    hash.update(source_prefix.as_bytes());
+    hash.update([match encoding {
+        LegacyEncoding::Plain => 0u8,
+        LegacyEncoding::GenerationPrefixed => 1u8,
+    }]);
+    let mut authority = [0u8; 16];
+    authority.copy_from_slice(&hash.finalize()[..16]);
+    authority
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record {
@@ -42,6 +61,14 @@ pub(super) struct LoadedHead {
     pub(super) record: Record,
     bytes: Bytes,
     meta: ObjectMeta,
+}
+
+impl LoadedHead {
+    pub(super) fn into_latest_fenced(self) -> Option<(u64, u64, Bytes)> {
+        self.record
+            .snapshot
+            .map(|s| (s.version, s.generation, Bytes::from(s.payload)))
+    }
 }
 
 fn codec() -> impl Options {
@@ -292,16 +319,258 @@ impl ManifestCommitter {
         })
     }
 
+    /// Auto-provision `PMHEAD` on an empty prefix or upgrade a legacy
+    /// `v{N}.manifest` prefix (preserving all legacy source objects) using
+    /// atomic head-first cutover:
+    ///
+    /// - Fresh prefix: `_publication.head` (`v0`) is published FIRST via
+    ///   `put_if_absent` (single atomic cutover point), then `_publication.format`
+    ///   is written best-effort. Any crash/error before head publication leaves
+    ///   the prefix clean; any crash after leaves `_publication.head` readable.
+    /// - Legacy prefix: validates encoding + generation fence first, archives
+    ///   the retained tail into `_history/v*.snapshot` (invisible to legacy
+    ///   readers/writers, idempotent on `AlreadyExists`), re-checks legacy
+    ///   versions, then atomically publishes `_publication.head` (`expected_tip + 1`)
+    ///   via `put_if_absent`. `_publication.format` and `_publication.migration`
+    ///   are written best-effort only after `_publication.head` exists.
+    pub(super) async fn commit_with_auto_versioned_head(
+        &self,
+        parent: Option<u64>,
+        generation: Option<u64>,
+        payload: Bytes,
+    ) -> Result<CommitOutcome, StorageError> {
+        if self.prefix.is_empty() {
+            return Err(StorageError::AlreadyExists(
+                "manifest: versioned provisioning requires a nonempty prefix".into(),
+            ));
+        }
+        let versions = self.legacy_versions().await?;
+        let latest = versions.last().copied();
+        if parent != latest {
+            // Re-check whether a concurrent writer already provisioned PMHEAD.
+            if let Some(head) = self.load_head().await? {
+                return self
+                    .commit_versioned(head, parent, generation.unwrap_or(0), payload)
+                    .await;
+            }
+            return Ok(CommitOutcome::Conflict { latest });
+        }
+
+        match latest {
+            None => {
+                // Fresh empty prefix (`parent == None`): publish `_publication.head`
+                // directly via `put_if_absent` as the single atomic cutover point.
+                let next_gen = generation.unwrap_or(0);
+                let authority = *uuid::Uuid::new_v4().as_bytes();
+                let operation = *uuid::Uuid::new_v4().as_bytes();
+                let marker_bytes = encode(&Record {
+                    authority,
+                    snapshot: None,
+                })?;
+                let initial_head_bytes = encode(&Record {
+                    authority,
+                    snapshot: Some(Snapshot {
+                        version: 0,
+                        generation: next_gen,
+                        operation,
+                        payload: payload.to_vec(),
+                    }),
+                })?;
+                match self
+                    .store
+                    .put_if_absent(&self.head_path(), initial_head_bytes)
+                    .await
+                {
+                    Ok(()) => {
+                        self.pin_authority(authority)?;
+                        // Best-effort format marker after head is already durable.
+                        let _ = self
+                            .store
+                            .put_if_absent(&self.format_path(), marker_bytes)
+                            .await;
+                        Ok(CommitOutcome::Committed(0))
+                    }
+                    Err(StorageError::AlreadyExists(msg)) => {
+                        if let Some(head) = self.load_head().await?
+                            && head.record.version().is_none()
+                        {
+                            return self.commit_versioned(head, parent, next_gen, payload).await;
+                        }
+                        self.resolve_publication(
+                            0,
+                            operation,
+                            object_store::Error::AlreadyExists {
+                                path: self.head_path().to_string(),
+                                source: Box::new(std::io::Error::other(msg)),
+                            },
+                        )
+                        .await
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Some(expected_tip) => {
+                // Existing legacy `v{N}.manifest` prefix (`parent == Some(expected_tip)`):
+                // 1. Validate encoding and generation fence BEFORE touching storage.
+                if generation.is_some()
+                    != (self.legacy_encoding == LegacyEncoding::GenerationPrefixed)
+                {
+                    return Err(StorageError::Serialization(
+                        "manifest: write operation disagrees with declared legacy encoding".into(),
+                    ));
+                }
+                let next_gen = generation.unwrap_or(0);
+                let tip_source = self.read_legacy_manifest(expected_tip).await?;
+                let (existing_gen, _) = self.decode_legacy(&tip_source)?;
+                if next_gen < existing_gen {
+                    return Ok(CommitOutcome::Conflict {
+                        latest: Some(expected_tip),
+                    });
+                }
+                let target = expected_tip.checked_add(1).ok_or_else(|| {
+                    StorageError::Serialization("manifest: version counter overflow".into())
+                })?;
+
+                let source_prefix = self
+                    .store
+                    .full_path(&Path::from(self.prefix.as_str()))
+                    .to_string();
+                let authority =
+                    deterministic_migration_authority(&source_prefix, self.legacy_encoding);
+                let tail_start = versions.len().saturating_sub(AUTO_MIGRATE_MAX_HISTORY);
+                let retained_versions = &versions[tail_start..];
+                let mut snapshots = Vec::with_capacity(retained_versions.len());
+                let mut encoded_archives = Vec::with_capacity(retained_versions.len());
+                let tip_checksum: [u8; 32] = Sha256::digest(&tip_source).into();
+                for &version in retained_versions {
+                    let source = if version == expected_tip {
+                        tip_source.clone()
+                    } else {
+                        self.read_legacy_manifest(version).await?
+                    };
+                    let encoded = encode(&self.migration_record(authority, version, &source)?)?;
+                    snapshots.push((version, Sha256::digest(&source).into()));
+                    encoded_archives.push((version, encoded));
+                }
+                let operation = *uuid::Uuid::new_v4().as_bytes();
+                let next_head_bytes = encode(&Record {
+                    authority,
+                    snapshot: Some(Snapshot {
+                        version: target,
+                        generation: next_gen,
+                        operation,
+                        payload: payload.to_vec(),
+                    }),
+                })?;
+                let plan = MigrationPlan {
+                    authority,
+                    source_prefix,
+                    encoding: self.legacy_encoding,
+                    expected_tip,
+                    snapshots,
+                };
+                let plan_bytes = serde_json::to_vec(&plan)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                let marker_bytes = encode(&Record {
+                    authority,
+                    snapshot: None,
+                })?;
+
+                // 2. Populate `_history/v*.snapshot` archives FIRST (invisible to
+                // legacy readers/writers; `AlreadyExists` is idempotent because
+                // deterministic authority produces identical archive bytes).
+                let mut archive_futs = Vec::with_capacity(encoded_archives.len());
+                for (version, encoded) in encoded_archives {
+                    let archive_path = self.archive_path(version);
+                    archive_futs.push(async move {
+                        match self.store.put_if_absent(&archive_path, encoded).await {
+                            Ok(()) | Err(StorageError::AlreadyExists(_)) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    });
+                }
+                futures::future::try_join_all(archive_futs).await?;
+
+                // 3. Re-check legacy inventory; if a legacy writer advanced the log,
+                // return Conflict cleanly with ZERO corruption (head/format unwritten).
+                let current_legacy = self.legacy_versions().await?;
+                if current_legacy != versions {
+                    return Ok(CommitOutcome::Conflict {
+                        latest: current_legacy.last().copied(),
+                    });
+                }
+                let rechecked_tip = self.read_legacy_manifest(expected_tip).await?;
+                if Sha256::digest(&rechecked_tip)[..] != tip_checksum[..] {
+                    return Ok(CommitOutcome::Conflict {
+                        latest: Some(expected_tip),
+                    });
+                }
+
+                // 4. Single atomic cutover point: publish `_publication.head` with
+                // `expected_tip + 1` via `put_if_absent`.
+                match self
+                    .store
+                    .put_if_absent(&self.head_path(), next_head_bytes)
+                    .await
+                {
+                    Ok(()) => {
+                        self.pin_authority(authority)?;
+                        // 5. Write `_publication.format` and `_publication.migration`
+                        // best-effort AFTER `_publication.head` exists.
+                        let _ = self
+                            .store
+                            .put_if_absent(&self.format_path(), marker_bytes)
+                            .await;
+                        let plan_path =
+                            Path::from(format!("{}/_publication.migration", self.prefix));
+                        let _ = self
+                            .store
+                            .put_if_absent(&plan_path, plan_bytes.into())
+                            .await;
+                        Ok(CommitOutcome::Committed(target))
+                    }
+                    Err(StorageError::AlreadyExists(msg)) => {
+                        if let Some(head) = self.load_head().await?
+                            && head.record.version() == parent
+                        {
+                            return self.commit_versioned(head, parent, next_gen, payload).await;
+                        }
+                        self.resolve_publication(
+                            target,
+                            operation,
+                            object_store::Error::AlreadyExists {
+                                path: self.head_path().to_string(),
+                                source: Box::new(std::io::Error::other(msg)),
+                            },
+                        )
+                        .await
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+        }
+    }
+
     pub(super) async fn load_head(&self) -> Result<Option<LoadedHead>, StorageError> {
         match self.store.get_with_meta(&self.head_path()).await {
             Ok((bytes, meta)) => {
                 let record = decode(&bytes)?;
                 if self.authority.get().is_none() {
-                    let marker = decode(&self.store.get(&self.format_path()).await?)?;
-                    if marker.snapshot.is_some() || marker.authority != record.authority {
-                        return Err(StorageError::Corruption(
-                            "manifest: marker/head authority mismatch".into(),
-                        ));
+                    match self.store.get_with_meta(&self.format_path()).await {
+                        Ok((marker_bytes, _)) => {
+                            let marker = decode(&marker_bytes)?;
+                            if marker.snapshot.is_some() || marker.authority != record.authority {
+                                return Err(StorageError::Corruption(
+                                    "manifest: marker/head authority mismatch".into(),
+                                ));
+                            }
+                        }
+                        Err(object_store::Error::NotFound { .. }) => {
+                            // Head-first cutover landed `_publication.head` atomically
+                            // before the best-effort `_publication.format` write completed.
+                            // The checksummed head itself is authoritative.
+                        }
+                        Err(e) => return Err(io_error(e)),
                     }
                 }
                 self.pin_authority(record.authority)?;
@@ -361,13 +630,67 @@ impl ManifestCommitter {
                     "manifest version {version}"
                 )));
             }
-            let record = decode(&self.store.get(&self.archive_path(version)).await?)?;
-            if record.authority != head.record.authority || record.version() != Some(version) {
-                return Err(StorageError::Corruption(
-                    "manifest: archive identity mismatch".into(),
-                ));
+            match self.store.get(&self.archive_path(version)).await {
+                Ok(bytes) => {
+                    let record = decode(&bytes)?;
+                    if record.authority != head.record.authority
+                        || record.version() != Some(version)
+                    {
+                        return Err(StorageError::Corruption(
+                            "manifest: archive identity mismatch".into(),
+                        ));
+                    }
+                    record
+                }
+                Err(StorageError::NotFound(_)) => {
+                    // Mixed-read fallback: auto-upgrade archives at most
+                    // `AUTO_MIGRATE_MAX_HISTORY` predecessors into `_history/`
+                    // while preserving all legacy `v{version:020}.manifest`
+                    // objects untouched. If a caller (e.g. a live catalog root)
+                    // requests an older version absent from `_history/`, fall
+                    // back to the preserved legacy object.
+                    let plan_path = Path::from(format!("{}/_publication.migration", self.prefix));
+                    let encoding = match self.store.get(&plan_path).await {
+                        Ok(plan_bytes) => {
+                            let plan: MigrationPlan =
+                                serde_json::from_slice(&plan_bytes).map_err(|e| {
+                                    StorageError::Corruption(format!(
+                                        "manifest migration plan: {e}"
+                                    ))
+                                })?;
+                            if plan.authority == head.record.authority {
+                                // Never fall back to a stray post-cutover legacy slot
+                                // written above the migrated tip.
+                                if version > plan.expected_tip {
+                                    return Err(StorageError::NotFound(format!(
+                                        "manifest version {version}"
+                                    )));
+                                }
+                                plan.encoding
+                            } else {
+                                self.legacy_encoding
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => self.legacy_encoding,
+                        // Propagate transient I/O errors instead of silently falling
+                        // back to `self.legacy_encoding` (which could decode
+                        // GenerationPrefixed bytes as Plain).
+                        Err(e) => return Err(e),
+                    };
+                    match self.read_legacy_manifest(version).await {
+                        Ok(legacy_bytes) => {
+                            return Self::decode_legacy_with_encoding(encoding, &legacy_bytes);
+                        }
+                        Err(StorageError::NotFound(_)) => {
+                            return Err(StorageError::NotFound(format!(
+                                "manifest version {version}"
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            record
         };
         let snapshot = record
             .snapshot
