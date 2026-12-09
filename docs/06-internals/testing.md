@@ -73,7 +73,7 @@ cargo nxlib
 # Unit + integration (repo standard)
 cargo nx
 
-# Integration tests only, sequential and port-safe
+# All tests under the sequential `integration` profile
 cargo nxint
 ```
 
@@ -118,10 +118,12 @@ cargo test -- --test-threads=1
 ## Test Feature Flags
 
 There is none. The `test-quick`, `test-standard` and `test-full` features this page used
-to list were empty (nothing was gated on them) and were removed on 2026-12-08 (#2624).
+to list selected nothing (each was a list of other `test-*` features, and no code was
+gated on any of them); they were removed on 2026-12-08 (#2624).
 Tests are selected by target and by the nextest aliases: `cargo nxlib` for the unit
-tests, `cargo nxint` for the integration tests, `cargo nx` for both. One target still
-takes `cargo test --test <name>`.
+tests, `cargo nx` for all of them, and `cargo nxint` for all of them under the
+sequential `integration` profile, which tests that need a port are written for. One
+target still takes `cargo test --test <name>`.
 
 ---
 

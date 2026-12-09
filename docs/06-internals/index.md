@@ -254,7 +254,7 @@ cargo bench -- --baseline main
 # Unit tests (CI)
 cargo nxlib
 
-# Integration tests, sequential
+# All tests under the sequential `integration` profile
 cargo nxint
 
 # Full test suite
