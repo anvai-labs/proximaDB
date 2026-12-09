@@ -1549,19 +1549,196 @@ pub(crate) mod constant_select {
     use proximadb_data_model::ProximaType;
     use proximadb_runtime::OwnedPortIdentity;
 
+    /// Whether the engine refused a projection for two expressions with one
+    /// name ("Projections require unique expression names …"), under whichever
+    /// context it was reported.
+    fn is_duplicate_projection_error(error: &DataFusionError) -> bool {
+        match error {
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+                is_duplicate_projection_error(inner)
+            }
+            DataFusionError::Shared(inner) => is_duplicate_projection_error(inner),
+            DataFusionError::Collection(errors) => errors.iter().any(is_duplicate_projection_error),
+            DataFusionError::Plan(message) => {
+                message.contains("Projections require unique expression names")
+            }
+            _ => false,
+        }
+    }
+
+    /// A FROM-less SELECT the engine refused because two of its columns derive
+    /// one name, written again so that it plans, with the names PostgreSQL gives
+    /// its columns.
+    struct Renamed {
+        sql: String,
+        /// One name per result column, in order.
+        columns: Vec<String>,
+    }
+
+    /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
+    /// INTEGER)` and `SELECT 'a', 'a'` as two columns named after their literal:
+    /// the engine refuses a projection with two expressions of one name, where
+    /// PostgreSQL answers it (both columns `?column?`). The statement is
+    /// written again with a private alias on every unaliased column, which
+    /// makes the names unique for the engine, and the columns are then named as
+    /// PostgreSQL names them: the alias where there is one, a function's name,
+    /// a cast's type, and `?column?` for anything else. Columns the statement
+    /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
+    /// error. `None` where the text is not one query with a `SELECT` first.
+    fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
+        use sqlparser::ast::{DataType, Expr, ObjectNamePart, Select, SelectItem, SetExpr};
+
+        fn leftmost_select(body: &SetExpr) -> Option<&Select> {
+            match body {
+                SetExpr::Select(select) => Some(select),
+                SetExpr::SetOperation { left, .. } => leftmost_select(left),
+                SetExpr::Query(query) => leftmost_select(&query.body),
+                _ => None,
+            }
+        }
+
+        /// The name PostgreSQL gives the type a column is cast to.
+        fn type_name(data_type: &DataType) -> String {
+            match data_type.to_string().as_str() {
+                "INT" | "INTEGER" | "INT4" => "int4",
+                "SMALLINT" | "INT2" => "int2",
+                "BIGINT" | "INT8" => "int8",
+                "REAL" | "FLOAT4" => "float4",
+                "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => "float8",
+                "BOOLEAN" => "bool",
+                "CHARACTER VARYING" | "VARCHAR" => "varchar",
+                "CHARACTER" | "CHAR" => "bpchar",
+                "TIMESTAMP WITH TIME ZONE" => "timestamptz",
+                "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => "timestamp",
+                "TIME WITH TIME ZONE" => "timetz",
+                "TIME" | "TIME WITHOUT TIME ZONE" => "time",
+                "DECIMAL" | "DEC" | "NUMERIC" => "numeric",
+                other => return other.to_lowercase(),
+            }
+            .to_string()
+        }
+
+        let mut statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let [sqlparser::ast::Statement::Query(query)] = statements.as_mut_slice() else {
+            return None;
+        };
+        let select = leftmost_select(&query.body)?;
+        let mut columns = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let name = match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
+                    Some(ObjectNamePart::Identifier(name)) => Some(name.value.clone()),
+                    _ => None,
+                },
+                SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
+                SelectItem::UnnamedExpr(_) => Some("?column?".to_string()),
+                _ => None,
+            }?;
+            columns.push(name);
+        }
+        if !alias_unnamed_in_set_expr(&mut query.body) {
+            return None;
+        }
+        Some(Renamed {
+            sql: statements[0].to_string(),
+            columns,
+        })
+    }
+
+    fn alias_unnamed_in_set_expr(body: &mut sqlparser::ast::SetExpr) -> bool {
+        use sqlparser::ast::{Ident, SelectItem, SetExpr};
+        const PRIVATE_ALIAS: &str = "__proximadb_unnamed_";
+        match body {
+            SetExpr::Select(select) => {
+                let mut changed = false;
+                for (index, item) in select.projection.iter_mut().enumerate() {
+                    if let SelectItem::UnnamedExpr(expr) = item {
+                        let owned = std::mem::replace(
+                            expr,
+                            sqlparser::ast::Expr::Value(
+                                sqlparser::ast::Value::Null.with_empty_span(),
+                            ),
+                        );
+                        *item = SelectItem::ExprWithAlias {
+                            expr: owned,
+                            alias: Ident::with_quote('"', format!("{PRIVATE_ALIAS}{index}")),
+                        };
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                let a = alias_unnamed_in_set_expr(left);
+                let b = alias_unnamed_in_set_expr(right);
+                a || b
+            }
+            SetExpr::Query(query) => alias_unnamed_in_set_expr(&mut query.body),
+            _ => false,
+        }
+    }
+
+    /// The message of a syntax error PostgreSQL answers and the engine's
+    /// parser does not: a column alias in single quotes or backticks
+    /// (`SELECT version() 'garbage'`), which the engine reads as an alias and
+    /// answers. `None` where the statement is not one query.
+    fn syntax_postgresql_rejects(sql: &str) -> Option<String> {
+        use sqlparser::ast::{SelectItem, SetExpr};
+
+        fn first_rejected(body: &SetExpr) -> Option<String> {
+            match body {
+                SetExpr::Select(select) => select.projection.iter().find_map(|item| {
+                    let SelectItem::ExprWithAlias { alias, .. } = item else {
+                        return None;
+                    };
+                    let quote = alias.quote_style?;
+                    (quote != '"').then(|| {
+                        format!("syntax error at or near \"{quote}{}{quote}\"", alias.value)
+                    })
+                }),
+                SetExpr::SetOperation { left, right, .. } => {
+                    first_rejected(left).or_else(|| first_rejected(right))
+                }
+                SetExpr::Query(query) => first_rejected(&query.body),
+                _ => None,
+            }
+        }
+
+        let statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
+            return None;
+        };
+        first_rejected(&query.body)
+    }
+
     /// The result columns (name, type) of a FROM-less SELECT, read from the
     /// plan of it — the columns Execute emits. Plans, never runs.
     pub(crate) async fn describe(
         sql: &str,
         identity: &OwnedPortIdentity,
     ) -> Result<Vec<(String, ProximaType)>, DataFusionSqlError> {
-        let (session, frame) = plan(sql, identity, ExecutionControls::default()).await?;
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Err(DataFusionSqlError::with_message("42601", &message));
+        }
+        let (session, frame, names) = plan(sql, identity, ExecutionControls::default()).await?;
         drop(session);
-        Ok(arrow_schema_to_relational(frame.schema().as_arrow())
-            .columns
-            .into_iter()
-            .map(|column| (column.name, column.ty))
-            .collect())
+        let mut columns: Vec<(String, ProximaType)> =
+            arrow_schema_to_relational(frame.schema().as_arrow())
+                .columns
+                .into_iter()
+                .map(|column| (column.name, column.ty))
+                .collect();
+        if let Some(names) = names.filter(|names| names.len() == columns.len()) {
+            for (column, name) in columns.iter_mut().zip(names) {
+                column.0 = name;
+            }
+        }
+        Ok(columns)
     }
 
     /// Evaluate a FROM-less SELECT and convert its rows like every other
@@ -1571,12 +1748,21 @@ pub(crate) mod constant_select {
         identity: &OwnedPortIdentity,
         controls: ExecutionControls,
     ) -> Result<ExecutionPipelineResult, DataFusionSqlError> {
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Err(DataFusionSqlError::with_message("42601", &message));
+        }
         let started = std::time::Instant::now();
-        let outcome = async {
+        let outcome: Result<ExecutionPipelineResult, ExecutionError> = async {
             // The session is held until after collection: the frame was planned
             // against it.
-            let (_session, frame) = plan(sql, identity, controls.clone()).await?;
-            DataFusionLocalEngine::collect_frame(frame, &controls).await
+            let (_session, frame, names) = plan(sql, identity, controls.clone()).await?;
+            let mut result = DataFusionLocalEngine::collect_frame(frame, &controls).await?;
+            if let Some(names) = names.filter(|names| names.len() == result.schema.columns.len()) {
+                for (column, name) in result.schema.columns.iter_mut().zip(names) {
+                    column.name = name;
+                }
+            }
+            Ok(result)
         }
         .await;
         // ADR-030 / TD-158: time the execution so the billing observer can
@@ -1594,6 +1780,9 @@ pub(crate) mod constant_select {
     /// registered. The session's own functions are pure row-wise kernels, and
     /// a table function is reachable only through a `FROM`, which the caller
     /// (`relational_pipeline::is_constant_select`) has refused.
+    ///
+    /// The third element is the column names to report where the statement was
+    /// written again for the engine ([`rename_unnamed_columns`]).
     async fn plan(
         sql: &str,
         identity: &OwnedPortIdentity,
@@ -1602,6 +1791,7 @@ pub(crate) mod constant_select {
         (
             datafusion::prelude::SessionContext,
             datafusion::prelude::DataFrame,
+            Option<Vec<String>>,
         ),
         ExecutionError,
     > {
@@ -1613,7 +1803,23 @@ pub(crate) mod constant_select {
             controls,
             ..Default::default()
         };
-        DataFusionLocalEngine.prepare_dataframe(sql, &context).await
+        match DataFusionLocalEngine.prepare_dataframe(sql, &context).await {
+            Ok(planned) => Ok((planned.0, planned.1, None)),
+            Err(ExecutionError::DataFusion { source, phase })
+                if is_duplicate_projection_error(&source) =>
+            {
+                match rename_unnamed_columns(sql) {
+                    Some(renamed) => {
+                        let (session, frame) = DataFusionLocalEngine
+                            .prepare_dataframe(&renamed.sql, &context)
+                            .await?;
+                        Ok((session, frame, Some(renamed.columns)))
+                    }
+                    None => Err(ExecutionError::DataFusion { phase, source }),
+                }
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// A DataFusion failure classified for a PostgreSQL wire: the SQLSTATE of
@@ -1904,6 +2110,111 @@ pub(crate) mod constant_select {
                 let incoercible = failure("SELECT 1 + '1'").await;
                 assert_eq!(incoercible.sqlstate(), "42883", "{incoercible}");
             });
+        }
+
+        /// Two columns the engine derives one name for (`SELECT 'a', 'a'`, a
+        /// `SELECT $1, $2` planned as two `CAST(NULL AS INTEGER)`) are planned
+        /// again and named as PostgreSQL names them: `?column?` for a literal,
+        /// the type for a cast, the function's name, the statement's own alias.
+        /// The engine refused them, so Describe reported no column and Execute
+        /// sent two.
+        ///
+        /// Fails without the second planning at `described`.
+        #[test]
+        fn two_columns_of_one_name_are_planned_again_and_named_as_postgresql_names_them() {
+            crate::query::execution::test_runtime::run_with_timeout(30, async {
+                let names = |sql: &'static str| async move {
+                    describe(sql, &identity())
+                        .await
+                        .unwrap_or_else(|error| panic!("{sql:?}: {error}"))
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(names("SELECT 'a', 'a'").await, ["?column?", "?column?"]);
+                assert_eq!(names("SELECT 1, 1").await, ["?column?", "?column?"]);
+                assert_eq!(
+                    names(
+                        "SELECT CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS TEXT)"
+                    )
+                    .await,
+                    ["int4", "int4", "text"]
+                );
+                assert_eq!(
+                    names("SELECT abs(-1), 'a', 'a', 1 AS one").await,
+                    ["abs", "?column?", "?column?", "one"]
+                );
+                assert_eq!(
+                    names("SELECT 2 AS v UNION ALL SELECT $1::INTEGER").await,
+                    ["v"]
+                );
+                let result = execute("SELECT 'a', 'a'", &identity(), ExecutionControls::default())
+                    .await
+                    .expect("planned again");
+                assert_eq!(
+                    result.rows,
+                    vec![vec![ProximaValue::String("a".to_string()); 2]]
+                );
+                let names: Vec<&str> = result
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect();
+                assert_eq!(names, ["?column?", "?column?"]);
+
+                // A name the statement itself gives twice stays the engine's error.
+                let twice = execute(
+                    "SELECT 1 AS a, 2 AS a",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .err()
+                .expect("two columns the statement names alike are refused");
+                assert_eq!(twice.sqlstate(), "XX000", "{twice}");
+            });
+        }
+
+        /// A column alias in single quotes is a syntax error in PostgreSQL; the
+        /// engine's parser reads it as an alias and answered the statement.
+        ///
+        /// Fails without the check at the first `sqlstate()`.
+        #[test]
+        fn a_single_quoted_alias_is_a_syntax_error_as_in_postgresql() {
+            crate::query::execution::test_runtime::run_with_timeout(30, async {
+                for sql in [
+                    "SELECT version() 'garbage'",
+                    "SELECT 1 `x`",
+                    "SELECT 2 AS v UNION ALL SELECT version() 'garbage'",
+                ] {
+                    let described = describe(sql, &identity()).await.err();
+                    let executed = execute(sql, &identity(), ExecutionControls::default())
+                        .await
+                        .err();
+                    for failure in [described, executed] {
+                        let failure = failure.unwrap_or_else(|| panic!("{sql:?} must fail"));
+                        assert_eq!(failure.sqlstate(), "42601", "{sql:?}: {failure}");
+                        assert!(
+                            failure
+                                .into_message()
+                                .starts_with("syntax error at or near "),
+                            "{sql:?}"
+                        );
+                    }
+                }
+                // A double-quoted alias is PostgreSQL's own.
+                assert_eq!(names_of(r#"SELECT 1 "x""#).await, ["x"]);
+            });
+        }
+
+        async fn names_of(sql: &'static str) -> Vec<String> {
+            describe(sql, &identity())
+                .await
+                .unwrap_or_else(|error| panic!("{sql:?}: {error}"))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
         }
     }
 }

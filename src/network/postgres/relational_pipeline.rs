@@ -860,11 +860,12 @@ const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
 ///   a CTE, a function argument), which can read a relation;
 /// - no `FROM` item, table function call or wildcard (`*`, `t.*`) and no
 ///   qualified reference (`t.col`) — each names a relation;
-/// - a plain `SELECT` body, or a set operation whose every operand is a plain
-///   `SELECT` or a `VALUES` list (`SELECT 1 UNION SELECT 2`, `SELECT 1 UNION
-///   VALUES (2)`); a `TABLE t` operand, a parenthesised operand
-///   (`SELECT 1 UNION (SELECT 2)`, a nested query to the walk), a `VALUES`
-///   statement and data-changing bodies are not evaluated here;
+/// - a plain `SELECT` body, a parenthesised `SELECT` (`(SELECT 1) LIMIT 1`), or
+///   a set operation whose every operand is a plain or parenthesised `SELECT`
+///   or a `VALUES` list (`SELECT 1 UNION SELECT 2`, `(SELECT 1) UNION SELECT 2`,
+///   `SELECT 1 UNION (SELECT 2)`, `SELECT 1 UNION VALUES (2)`); a `TABLE t`
+///   operand, a bare `VALUES` statement and data-changing bodies are not
+///   evaluated here;
 /// - no CTE and no pipe operator (`SELECT 1 |> WHERE 1 = 1`).
 ///
 /// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
@@ -900,6 +901,14 @@ fn select_without_from_keyword(sql: &str) -> bool {
     keywords.next() == Some(Keyword::SELECT) && !keywords.any(|keyword| keyword == Keyword::FROM)
 }
 
+fn body_is_select_query(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) | SetExpr::SetOperation { .. } => true,
+        SetExpr::Query(inner) => body_is_select_query(inner.body.as_ref()),
+        _ => false,
+    }
+}
+
 fn query_names_no_relation(query: &SqlQuery) -> bool {
     // Clauses a FROM-less SELECT never has. A CTE names relations for its
     // body, and a pipe operator is another
@@ -910,36 +919,35 @@ fn query_names_no_relation(query: &SqlQuery) -> bool {
     if query.with.is_some() || !query.pipe_operators.is_empty() {
         return false;
     }
-    if !matches!(
-        query.body.as_ref(),
-        SetExpr::Select(_) | SetExpr::SetOperation { .. }
-    ) || !body_names_no_relation(query.body.as_ref())
-    {
+    if !body_is_select_query(query.body.as_ref()) || !body_names_no_relation(query.body.as_ref()) {
         return false;
     }
-    query.visit(&mut RelationNames { queries: 0 }).is_continue()
+    query.visit(&mut RelationNames).is_continue()
 }
 
-/// Whether a set-operation tree holds only plain `SELECT`s and `VALUES`
-/// lists. The walk below stops at a subquery, a `FROM` item and a table
-/// function, but it has no stop for `TABLE t` used as an operand of a set
-/// operation (`SELECT 1 UNION TABLE t`), which reads a relation; this does.
+/// Whether a set-operation tree holds only plain or parenthesised `SELECT`s and
+/// `VALUES` lists. The walk below stops at an expression subquery, a `FROM`
+/// item and a table function, and this stops `TABLE t` and data-changing bodies
+/// used as an operand of a set operation (`SELECT 1 UNION TABLE t`,
+/// `SELECT 1 UNION (DELETE FROM t RETURNING 1)`).
 fn body_names_no_relation(body: &SetExpr) -> bool {
     match body {
         SetExpr::Select(_) | SetExpr::Values(_) => true,
         SetExpr::SetOperation { left, right, .. } => {
             body_names_no_relation(left) && body_names_no_relation(right)
         }
+        SetExpr::Query(inner) => {
+            inner.with.is_none()
+                && inner.pipe_operators.is_empty()
+                && body_names_no_relation(inner.body.as_ref())
+        }
         _ => false,
     }
 }
 
 /// The sqlparser walk of [`query_names_no_relation`]: it stops at the first
-/// node that is, or names, a relation.
-struct RelationNames {
-    /// Queries entered so far; only the outermost is the candidate.
-    queries: usize,
-}
+/// node that is, or names, a relation, or is a subquery inside an expression.
+struct RelationNames;
 
 impl RelationNames {
     fn select_names_no_from(select: &sqlparser::ast::Select) -> bool {
@@ -965,15 +973,14 @@ impl RelationNames {
 impl sqlparser::ast::Visitor for RelationNames {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &SqlQuery) -> ControlFlow<()> {
-        // A query anywhere but the outermost position is a subquery, and a
-        // subquery can read a relation.
-        let outermost = self.queries == 0;
-        self.queries += 1;
-        if outermost {
-            ControlFlow::Continue(())
-        } else {
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+        if query.with.is_some()
+            || !query.pipe_operators.is_empty()
+            || !body_names_no_relation(query.body.as_ref())
+        {
             ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 
@@ -987,9 +994,25 @@ impl sqlparser::ast::Visitor for RelationNames {
 
     fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
         match expr {
-            // `t.col` names the relation it qualifies.
-            SqlExpr::CompoundIdentifier(_) => ControlFlow::Break(()),
-            SqlExpr::Function(function) if calls_table_function(function) => ControlFlow::Break(()),
+            // A subquery inside an expression (scalar, EXISTS, IN) can read a
+            // relation; `t.col` names the relation it qualifies.
+            SqlExpr::Subquery(_)
+            | SqlExpr::Exists { .. }
+            | SqlExpr::InSubquery { .. }
+            | SqlExpr::CompoundIdentifier(_) => ControlFlow::Break(()),
+            SqlExpr::Function(function)
+                if calls_table_function(function)
+                    || matches!(
+                        function.args,
+                        sqlparser::ast::FunctionArguments::Subquery(_)
+                    )
+                    || matches!(
+                        function.parameters,
+                        sqlparser::ast::FunctionArguments::Subquery(_)
+                    ) =>
+            {
+                ControlFlow::Break(())
+            }
             _ => ControlFlow::Continue(()),
         }
     }
@@ -1097,7 +1120,9 @@ fn query_only_reads(query: &SqlQuery) -> bool {
 
 fn body_only_reads(body: &SetExpr) -> bool {
     match body {
-        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
+        // `SELECT ... INTO` creates a table; it is not a read.
+        SetExpr::Select(select) => select.into.is_none(),
+        SetExpr::Values(_) | SetExpr::Table(_) => true,
         SetExpr::Query(query) => query_only_reads(query),
         SetExpr::SetOperation { left, right, .. } => {
             body_only_reads(left) && body_only_reads(right)
@@ -1126,10 +1151,7 @@ pub(super) fn is_from_less_select(sql: &str) -> bool {
         statements.as_slice(),
         [Statement::Query(query)]
             if query.with.is_none()
-                && matches!(
-                    query.body.as_ref(),
-                    SetExpr::Select(_) | SetExpr::SetOperation { .. }
-                )
+                && body_is_select_query(query.body.as_ref())
                 && body_has_no_from(query.body.as_ref())
     )
 }
@@ -1140,7 +1162,7 @@ fn body_has_no_from(body: &SetExpr) -> bool {
         SetExpr::SetOperation { left, right, .. } => {
             body_has_no_from(left) && body_has_no_from(right)
         }
-        SetExpr::Query(query) => body_has_no_from(query.body.as_ref()),
+        SetExpr::Query(query) => query.with.is_none() && body_has_no_from(query.body.as_ref()),
         SetExpr::Table(_) | SetExpr::Values(_) => true,
         _ => false,
     }
@@ -7965,6 +7987,9 @@ mod tests {
             "SELECT abs(-1), now()",
             "SELECT $1 + 1",
             "SELECT 1 UNION SELECT 2 ORDER BY 1",
+            "SELECT 1 UNION (SELECT 2)",
+            "(SELECT 1) UNION SELECT 2",
+            "(SELECT 1) LIMIT 1",
             "SELECT 1 UNION VALUES (2)",
             "SELECT nosuch_col",
             "SELECT 1;",
@@ -7976,6 +8001,9 @@ mod tests {
             "SELECT (SELECT max(id) FROM t)",
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
             "SELECT 1 UNION SELECT id FROM t",
+            "SELECT 1 UNION (SELECT id FROM t)",
+            "(WITH c AS (SELECT 1) SELECT * FROM c) UNION SELECT 2",
+            "SELECT 1 UNION (DELETE FROM t RETURNING 1)",
             // `TABLE t` reads a relation wherever it is an operand.
             "SELECT 1 UNION TABLE t",
             "SELECT 1 UNION ALL TABLE sch.t",
@@ -7988,6 +8016,7 @@ mod tests {
             "SELECT 1 + graph_traverse('g', 'a', 'edge', 2)",
             "SELECT timeseries_range('c', 0, 1) + documents('c')",
             "VALUES (1)",
+            "(VALUES (1)) LIMIT 1",
             "TABLE t",
             "INSERT INTO t VALUES (1)",
             "SELECT 1; SELECT 2",
@@ -7997,12 +8026,12 @@ mod tests {
             // A plain column list and an aggregate name the relation too.
             "SELECT id FROM t",
             "SELECT count(*) FROM t",
-            // A subquery is refused at any depth, although none of these
-            // reads a relation: each keeps the path it had.
+            // A subquery inside an expression is refused at any depth, although
+            // none of these reads a relation: each keeps the path it had.
             "SELECT (SELECT 1)",
             "SELECT 1 WHERE EXISTS (SELECT 1)",
             "SELECT 1 IN (SELECT 1)",
-            "SELECT 1 UNION (SELECT 2)",
+            "SELECT 1 UNION VALUES ((SELECT id FROM t))",
             "SELECT * INTO out",
             // A pipe operator is the one clause of another dialect the
             // generic parser accepts on a FROM-less SELECT.
@@ -8019,7 +8048,8 @@ mod tests {
 
     /// One statement that only reads, by its parse tree. The generic parser
     /// files a write behind a `WITH` as a query, so "is a query" took
-    /// `WITH … DELETE` for a read.
+    /// `WITH … DELETE` for a read; `SELECT … INTO` creates a table and is not a
+    /// read either.
     ///
     /// Fails at `assert!(!is_one_read("WITH c AS (SELECT 1) DELETE FROM t"))`.
     #[test]
@@ -8038,6 +8068,8 @@ mod tests {
             "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
             "WITH c AS (SELECT 1) UPDATE t SET a = 1",
             "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT * INTO new_tbl FROM information_schema.tables",
+            "WITH c AS (SELECT 1) SELECT * INTO new_tbl FROM information_schema.tables",
             "INSERT INTO t VALUES (1)",
             "SELECT 1; SELECT 2",
             "",

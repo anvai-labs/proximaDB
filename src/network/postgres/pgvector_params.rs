@@ -7,35 +7,70 @@
 
 use std::collections::HashSet;
 
+use sqlparser::dialect::GenericDialect;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, Tokenizer};
+
 use crate::network::postgres::types::{FieldDescription, PgType};
+
+/// The highest parameter index a PostgreSQL Bind message can carry (sixteen bits).
+const MAX_PARAMETERS: usize = u16::MAX as usize;
+
+/// The number of a PostgreSQL positional parameter (`$1`, `$2`, …) as a token
+/// writes it.
+///
+/// Returns `Some(Ok(n))` for `$N` with `N >= 1`, `Some(Err(()))` when the digit
+/// run overflows `usize` (still above [`MAX_PARAMETERS`]), and `None` for any
+/// other token (`$0`, `$foo`, `?`, a word, a literal).
+fn parameter_number(token: &Token) -> Option<Result<usize, ()>> {
+    // Read as written rather than by the token's variant: the variant's name
+    // is the word this repository's facade ratchet counts.
+    let written = token.to_string();
+    let digits = written.strip_prefix('$')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match digits.parse::<usize>() {
+        Ok(0) => None,
+        Ok(number) => Some(Ok(number)),
+        Err(_) => Some(Err(())),
+    }
+}
 
 /// Infer parameter types from `$N` placeholders for an extended-protocol Parse
 /// that carried no explicit type OIDs (TD-102). Returns one entry per
-/// placeholder index 1..=max(N). `LIMIT`/`OFFSET $N` is typed `int8`; every
-/// other placeholder defaults to `text` — which satisfies the shapes mem0's
-/// PGVector provider emits (pgvector text literals + integer limits) and keeps
-/// the downstream text-substitution path (`bind_parameters`) unchanged.
+/// placeholder index 1..=max(N) (capped at [`MAX_PARAMETERS`]). `LIMIT`/`OFFSET
+/// $N` is typed `int8`; every other placeholder defaults to `text` — which
+/// satisfies the shapes mem0's PGVector provider emits (pgvector text literals
+/// + integer limits) and keeps the downstream text-substitution path
+/// (`bind_parameters`) unchanged.
+///
+/// Reads tokens from the SQL tokenizer so `$N` inside string literals (single-,
+/// escape-, or dollar-quoted), comments, or double-quoted identifiers is never
+/// treated as a parameter.
 pub fn infer_param_types(query: &str) -> Vec<PgType> {
-    let re = match regex::Regex::new(r"\$(\d+)") {
-        Ok(re) => re,
-        Err(_) => return Vec::new(),
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, query).tokenize() else {
+        return Vec::new();
     };
     let mut max_n = 0usize;
     let mut int_positions = HashSet::new();
-    for caps in re.captures_iter(query) {
-        let Some(n) = caps.get(1).and_then(|g| g.as_str().parse::<usize>().ok()) else {
+    let mut prev_keyword = Keyword::NoKeyword;
+    for token in &tokens {
+        if matches!(token, Token::Whitespace(_) | Token::EOF) {
             continue;
+        }
+        if let Some(Ok(n)) = parameter_number(token)
+            && n <= MAX_PARAMETERS
+        {
+            max_n = max_n.max(n);
+            if matches!(prev_keyword, Keyword::LIMIT | Keyword::OFFSET) {
+                int_positions.insert(n);
+            }
+        }
+        prev_keyword = match token {
+            Token::Word(word) if word.quote_style.is_none() => word.keyword,
+            _ => Keyword::NoKeyword,
         };
-        if n == 0 {
-            continue;
-        }
-        max_n = max_n.max(n);
-        let start = caps.get(0).map(|g| g.start()).unwrap_or(0);
-        let trimmed = query[..start].to_ascii_uppercase();
-        let trimmed = trimmed.trim_end();
-        if trimmed.ends_with("LIMIT") || trimmed.ends_with("OFFSET") {
-            int_positions.insert(n);
-        }
     }
     (1..=max_n)
         .map(|i| {
@@ -48,16 +83,19 @@ pub fn infer_param_types(query: &str) -> Vec<PgType> {
         .collect()
 }
 
-/// The highest `$N` a statement names, read with [`infer_param_types`]'s own
-/// scan of the text and allocating nothing. A Parse of `SELECT $50000000` made
-/// the server grow one entry per index below it.
+/// The highest `$N` a statement names, as a token of its own, allocating
+/// nothing.
+///
+/// Reads tokens from the SQL tokenizer so `$100000` inside a string literal,
+/// dollar-quoted string, comment, or quoted identifier is ignored. A digit run
+/// that overflows `usize` (e.g. `$99999999999999999999999`) returns
+/// `Some(usize::MAX)` so the Parse-time cap still refuses it with 54000.
 pub fn highest_parameter_index(query: &str) -> Option<usize> {
-    let re = match regex::Regex::new(r"\$(\d+)") {
-        Ok(re) => re,
-        Err(_) => return None,
-    };
-    re.captures_iter(query)
-        .filter_map(|caps| caps.get(1).and_then(|g| g.as_str().parse::<usize>().ok()))
+    let tokens = Tokenizer::new(&GenericDialect {}, query).tokenize().ok()?;
+    tokens
+        .iter()
+        .filter_map(parameter_number)
+        .map(|parsed| parsed.unwrap_or(usize::MAX))
         .max()
 }
 
@@ -93,6 +131,34 @@ mod tests {
     #[test]
     fn infer_param_types_empty_when_no_placeholders() {
         assert!(infer_param_types("SELECT 1").is_empty());
+    }
+
+    #[test]
+    fn parameter_scan_skips_literals_comments_and_quoted_names_and_catches_overflow() {
+        for sql in [
+            "SELECT '$100000'",
+            "SELECT 1 -- $100000",
+            "SELECT /* $100000 */ 1",
+            "SELECT $$cost $75000$$",
+            "SELECT E'it\\'s $100000'",
+            "SELECT 1 AS \"$100000\"",
+        ] {
+            assert_eq!(highest_parameter_index(sql), None, "{sql}");
+            assert!(infer_param_types(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            highest_parameter_index("INSERT INTO t VALUES ($1, '$100000')"),
+            Some(1)
+        );
+        assert_eq!(
+            infer_param_types("INSERT INTO t VALUES ($1, '$100000')").len(),
+            1
+        );
+        assert_eq!(
+            highest_parameter_index("SELECT $99999999999999999999999999999"),
+            Some(usize::MAX)
+        );
+        assert!(infer_param_types("SELECT $99999999999999999999999999999").is_empty());
     }
 
     #[test]
