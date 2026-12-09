@@ -38,18 +38,27 @@ The sort calls `relational_pipeline::order_of`, which orders every `ProximaValue
 * Two floats compare as PostgreSQL orders them: a NaN is greater than every other
   value and equal to another NaN; a positive and a negative zero are equal.
 * A decimal compares by its digits and its exponent, exactly, against another
-  decimal, an integer or a float. A float against a decimal uses the float's
-  exact decimal expansion. `NaN` and `Infinity` written as a decimal order as the
-  floats do; a decimal that does not parse orders by its text, after every number.
+  decimal, an integer or a float. Two decimals are compared through their text,
+  with nothing copied; a float against a decimal uses the float's exact decimal
+  expansion. `NaN` and `Infinity` written as a decimal order as the floats do; a
+  decimal that does not parse orders by its text, after every number.
 * Booleans (`false` before `true`), dates (by days), times and timestamps (by
   nanoseconds, whatever unit each is written in), UUIDs, ULIDs, binary and binary
   vectors compare by their value.
 * Strings and symbols compare as text, by bytes.
-* Values of different kinds have a fixed order of kinds, and structured values
-  (arrays, maps, structs, JSON, dense and sparse vectors) compare deterministically.
+* An array compares element by element and a shorter prefix first. Inside an array
+  a NULL comes after every other element, as it does in PostgreSQL's comparison of
+  arrays.
+* JSON compares as PostgreSQL's `jsonb` does: a null, then a string, a number, a
+  boolean, an array and an object; a number by its value; an object by its number
+  of pairs, then by its keys in order and their values. Both rules were read off
+  PostgreSQL 14.25.
+* Vectors, maps and structs compare deterministically within their kind.
+* Values of different kinds have a fixed order of kinds.
 
-A column holds one kind, so the last two rules arise only in a column with mixed
-representations. They are there so that the relation is total: Rust's `sort_by`
+A column holds one kind, so the order of kinds, and the vector, map and struct
+rules, arise only in a column with mixed representations. They are there so that
+the relation is total: Rust's `sort_by`
 may panic or misorder under a comparison that is not transitive, and comparing
 numbers through a rounded float is not transitive (2^53 + 1 as an integer equals
 2^53 as a float, and is greater than 2^53 as an integer).
@@ -63,16 +72,18 @@ Unit tests, in `order_tests` in `src/network/postgres/relational_pipeline.rs`:
 * `order_is_by_value_not_by_text` holds one assertion for each rule above; it
   fails at its first assertion when numbers are compared as text.
 * `order_of_is_a_strict_weak_ordering_across_all_variants` checks reflexivity,
-  antisymmetry and transitivity on every triple of a 56-value corpus: every
+  antisymmetry and transitivity on every triple of a 61-value corpus: every
   variant, and the boundary values (2^53 and its neighbours, the smallest
   subnormal float, the largest float, each infinity and NaN).
-* `order_matches_exact_golden_vectors` checks 632 values computed outside this
+* `order_matches_exact_golden_vectors` checks 646 values computed outside this
   crate by Python's `decimal` and `fractions`, which are exact: for 59 floats the
   full decimal expansion and the value one step below and above it, 171 pairs of
   an integer and a float (2^127 and its neighbours among them), 312 pairs of a
-  decimal and an integer, and 90 pairs of two decimals. `scripts/gen_order_golden.py`
-  writes them into `src/network/postgres/relational_pipeline_order_golden.rs`;
-  run again it writes the same file.
+  decimal and an integer, and 104 pairs of two decimals. Fourteen of those pairs
+  were chosen by hand: decimals that share an exponent, so their digits decide,
+  and spellings of one value. `scripts/gen_order_golden.py` writes them into
+  `src/network/postgres/relational_pipeline_order_golden.rs`; run again, it
+  writes the same file.
 
 End to end, in `tests/pgwire_extended_relational_e2e.rs`, a target of CI's pgwire
 accuracy lane:
@@ -81,7 +92,7 @@ accuracy lane:
   over a table with negative ids, a `NUMERIC`, a `DOUBLE PRECISION`, a `BOOLEAN`
   and a `TEXT` column holding a NULL: ascending, descending, a second key,
   `NULLS FIRST`, `NULLS LAST` and `LIMIT`, on the simple and the extended protocol;
-  then a budgeted portal over the raw wire, paged two rows at a time and drained.
+  then a budgeted portal over the raw wire: one page of two rows, then the rest.
 
 Mutation probes, each applied alone to a committed tree and afterwards reverted,
 turned a test red every time:
@@ -105,3 +116,12 @@ turned a test red every time:
   aggregate, a `GROUP BY` or a materialized table is planned and executed
   elsewhere, and orders its rows there.
 * The reader still fetches every row before it sorts.
+* The row engine has comparators of its own, and none of them is an order in this
+  sense. `compare_values` in `src/query/execution/native_ops.rs` lets a NaN compare
+  equal to everything, rounds an integer to a float and falls back to a decimal's
+  text; the first review of this change read it in the sort of a grouped query's
+  output and in the `MIN` and `MAX` accumulators. Whether the `MIN` or the `MAX` of
+  a `NUMERIC` column answers wrongly through it was not run; it is a question for
+  its own TD.
+* `order_of` lives in the pgwire module. It belongs beside `ProximaValue` in a
+  foundation crate, with the other comparators delegating to it.

@@ -178,7 +178,17 @@ def order_decimal(da, db):
     return (da > db) - (da < db)
 
 
-decimal_pairs = []
+# Decimals that share an exponent, so that their digits decide; and spellings of one value.
+fixed_pairs = [
+    ("1.5", "1.25"), ("-1.5", "-1.25"), ("0.5", "0.50"), ("12", "13"),
+    ("2.00000000000000000001", "2"), ("9.99", "10"), ("0.001", "0.0009"),
+    ("+7.0", "7"), ("3.14e2", "314"), ("1e-3", "0.001"), ("0", "-0.0"),
+    ("1.0", "1.00"), ("123456789.123456789", "123456789.123456788"),
+    ("0.99999999999999999999999999999995", "1"),
+]
+decimal_pairs = [
+    (a, b, order_decimal(Decimal(a), Decimal(b))) for (a, b) in fixed_pairs
+]
 for _ in range(90):
     a, b = random_decimal(), random_decimal()
     decimal_pairs.append((a, b, order_decimal(Decimal(a), Decimal(b))))

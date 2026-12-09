@@ -3179,26 +3179,33 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
     })
 }
 
-/// Total, value-aware ordering over [`ProximaValue`] for `ORDER BY`.
+/// A total order over [`ProximaValue`] for `ORDER BY`.
 ///
-/// The legacy single-table reader used to compare the cells' text, which is
-/// right for strings and wrong for numbers: `ORDER BY id` answered 1, 2, 20,
-/// 3, 30.
+/// The single-table reader used to compare the cells' text, which is right
+/// for strings and wrong for numbers: `ORDER BY id` answered 1, 2, 20, 3, 30.
 ///
-/// Every variant belongs to an ordered kind bucket so the relation is a strict
-/// weak ordering (reflexive, antisymmetric, transitive) even across mixed-type
-/// cells, which `slice::sort_by` requires in Rust edition 2024:
+/// The relation is an order in the mathematical sense (reflexive, antisymmetric
+/// and transitive), across kinds too, which `slice::sort_by` relies on: since
+/// Rust 1.81 it may panic under a comparison that is not.
 ///
-/// * `Null` sorts first (callers handling SQL `NULLS FIRST` / `NULLS LAST`
-///   intercept nulls before calling `order_of`).
-/// * Numeric values — every integer width, floats, and parseable decimals —
-///   compare by their exact mathematical value (`-inf < finite < +inf < NaN`,
-///   `+0 == -0`, `NaN == NaN`, matching PostgreSQL).
-/// * Booleans, text (`String`/`Symbol`), `Binary`, `Uuid`, `ULID`, `Date`,
-///   `Time`, `Timestamp`, `TimestampTz` (the last three in nanoseconds across
-///   `TimeUnit`s), unparseable `Decimal`, `BinaryVector`, `DenseVector`,
-///   `SparseVector`, `Array`, `Json`/`Jsonb`, `Map`, and `Struct` each compare
-///   deterministically within their kind.
+/// * `Null` is the least value. A sort that places NULLs first or last decides
+///   that before it calls `order_of`.
+/// * Numbers (every integer width, floats and the decimals that parse) compare
+///   by their exact value, as PostgreSQL orders them: minus infinity below
+///   every finite value, plus infinity above it, a NaN above everything and
+///   equal to another NaN, and the two zeros equal. A decimal against another
+///   decimal is compared through its text, with nothing copied.
+/// * Booleans, text, binary, UUIDs, ULIDs, dates, times and timestamps compare
+///   by their value, times and timestamps by their nanoseconds whatever unit
+///   each is written in. A decimal that does not parse orders by its text.
+/// * An array compares element by element, a shorter prefix first; inside an
+///   array a NULL comes after every other element, as in PostgreSQL.
+/// * JSON orders as PostgreSQL's `jsonb`: a null, then a string, a number, a
+///   boolean, an array and an object. A number compares by its value, an array
+///   element by element, an object by its number of pairs and then by its keys
+///   in order and their values.
+/// * Vectors, maps and structs compare deterministically within their kind.
+/// * Values of two kinds keep a fixed order of kinds.
 pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -3227,7 +3234,7 @@ pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
             ix.cmp(iy).then_with(|| cmp_f32_slice(vx, vy))
         }
         (OrderKey::Array(x), OrderKey::Array(y)) => cmp_value_slice(x, y),
-        (OrderKey::Json(x), OrderKey::Json(y)) => x.to_string().cmp(&y.to_string()),
+        (OrderKey::Json(x), OrderKey::Json(y)) => cmp_json(x, y),
         (OrderKey::Map(x), OrderKey::Map(y)) | (OrderKey::Struct(x), OrderKey::Struct(y)) => {
             cmp_map(x, y)
         }
@@ -3239,7 +3246,7 @@ pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
 enum OrderKey<'a> {
     Null,
     Boolean(bool),
-    Number(Numeric),
+    Number(Numeric<'a>),
     Text(&'a str),
     Binary(&'a [u8]),
     Uuid(&'a [u8; 16]),
@@ -3274,7 +3281,7 @@ impl<'a> OrderKey<'a> {
             V::UInt64(x) => Self::Number(Numeric::Int(i128::from(*x))),
             V::Float16(x) | V::Float32(x) => Self::Number(Numeric::Float(f64::from(*x))),
             V::Float64(x) => Self::Number(Numeric::Float(*x)),
-            V::Decimal(s) => match parse_decimal(s) {
+            V::Decimal(s) => match DecimalRef::parse(s) {
                 Some(dec) => Self::Number(Numeric::Decimal(dec)),
                 None => Self::UnparsedDecimal(s),
             },
@@ -3321,10 +3328,34 @@ impl<'a> OrderKey<'a> {
     }
 }
 
-enum Numeric {
+#[derive(Clone, Copy)]
+enum Numeric<'a> {
     Int(i128),
     Float(f64),
-    Decimal(ParsedDecimal),
+    Decimal(DecimalRef<'a>),
+}
+
+/// A decimal as its text writes it. Nothing is copied: the significant
+/// digits are positions in the text, so a decimal against another decimal
+/// is compared without an allocation.
+#[derive(Clone, Copy)]
+enum DecimalRef<'a> {
+    NegInf,
+    Zero,
+    PosInf,
+    Nan,
+    Finite {
+        negative: bool,
+        /// The digits before and after the dot; every character is `0` to `9`.
+        whole: &'a str,
+        fraction: &'a str,
+        /// Where the significant digits start in `whole` followed by `fraction`,
+        /// and how many there are: no leading or trailing zero, at least one.
+        first: usize,
+        len: usize,
+        /// The value is `(-1)^negative * 0.d_0 d_1 ... * 10^exp10`.
+        exp10: i64,
+    },
 }
 
 enum ParsedDecimal {
@@ -3342,16 +3373,17 @@ enum ParsedDecimal {
 }
 
 fn cmp_numeric(a: &Numeric, b: &Numeric) -> std::cmp::Ordering {
+    use Numeric as N;
     match (a, b) {
-        (Numeric::Int(x), Numeric::Int(y)) => x.cmp(y),
-        (Numeric::Float(x), Numeric::Float(y)) => float_order(*x, *y),
-        (Numeric::Int(x), Numeric::Float(y)) => cmp_i128_f64(*x, *y),
-        (Numeric::Float(x), Numeric::Int(y)) => cmp_i128_f64(*y, *x).reverse(),
-        (Numeric::Decimal(x), Numeric::Decimal(y)) => cmp_decimal(x, y),
-        (Numeric::Int(x), Numeric::Decimal(y)) => cmp_decimal(&decimal_from_i128(*x), y),
-        (Numeric::Decimal(x), Numeric::Int(y)) => cmp_decimal(x, &decimal_from_i128(*y)),
-        (Numeric::Float(x), Numeric::Decimal(y)) => cmp_decimal(&decimal_from_f64(*x), y),
-        (Numeric::Decimal(x), Numeric::Float(y)) => cmp_decimal(x, &decimal_from_f64(*y)),
+        (N::Int(x), N::Int(y)) => x.cmp(y),
+        (N::Float(x), N::Float(y)) => float_order(*x, *y),
+        (N::Int(x), N::Float(y)) => cmp_i128_f64(*x, *y),
+        (N::Float(x), N::Int(y)) => cmp_i128_f64(*y, *x).reverse(),
+        (N::Decimal(x), N::Decimal(y)) => cmp_decimal_ref(*x, *y),
+        (N::Int(x), N::Decimal(y)) => cmp_decimal(&decimal_from_i128(*x), &y.into_owned()),
+        (N::Decimal(x), N::Int(y)) => cmp_decimal(&x.into_owned(), &decimal_from_i128(*y)),
+        (N::Float(x), N::Decimal(y)) => cmp_decimal(&decimal_from_f64(*x), &y.into_owned()),
+        (N::Decimal(x), N::Float(y)) => cmp_decimal(&x.into_owned(), &decimal_from_f64(*y)),
     }
 }
 
@@ -3395,86 +3427,201 @@ fn cmp_i128_f64(i: i128, f: f64) -> std::cmp::Ordering {
         .then_with(|| 0.0_f64.partial_cmp(&frac).unwrap_or(Ordering::Equal))
 }
 
-fn parse_decimal(text: &str) -> Option<ParsedDecimal> {
-    let s = text.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.eq_ignore_ascii_case("nan")
-        || s.eq_ignore_ascii_case("+nan")
-        || s.eq_ignore_ascii_case("-nan")
-    {
-        return Some(ParsedDecimal::Nan);
-    }
-    if s.eq_ignore_ascii_case("inf")
-        || s.eq_ignore_ascii_case("+inf")
-        || s.eq_ignore_ascii_case("infinity")
-        || s.eq_ignore_ascii_case("+infinity")
-    {
-        return Some(ParsedDecimal::PosInf);
-    }
-    if s.eq_ignore_ascii_case("-inf") || s.eq_ignore_ascii_case("-infinity") {
-        return Some(ParsedDecimal::NegInf);
-    }
-
-    let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, s)
-    };
-
-    let (mantissa, exp) = match rest.find(['e', 'E']) {
-        Some(pos) => {
-            let exp_str = &rest[pos + 1..];
-            if exp_str.is_empty() {
-                return None;
-            }
-            let exp_digits = exp_str.strip_prefix(['+', '-']).unwrap_or(exp_str);
-            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let exp_val = exp_str.parse::<i64>().ok()?;
-            (&rest[..pos], exp_val)
+impl<'a> DecimalRef<'a> {
+    /// The decimal a text writes, or `None` when it writes none.
+    fn parse(text: &'a str) -> Option<Self> {
+        let s = text.trim();
+        if s.is_empty() {
+            return None;
         }
-        None => (rest, 0_i64),
-    };
-
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(pos) => {
-            let after = &mantissa[pos + 1..];
-            if after.contains('.') {
-                return None;
-            }
-            (&mantissa[..pos], after)
+        if s.eq_ignore_ascii_case("nan")
+            || s.eq_ignore_ascii_case("+nan")
+            || s.eq_ignore_ascii_case("-nan")
+        {
+            return Some(Self::Nan);
         }
-        None => (mantissa, ""),
-    };
+        if s.eq_ignore_ascii_case("inf")
+            || s.eq_ignore_ascii_case("+inf")
+            || s.eq_ignore_ascii_case("infinity")
+            || s.eq_ignore_ascii_case("+infinity")
+        {
+            return Some(Self::PosInf);
+        }
+        if s.eq_ignore_ascii_case("-inf") || s.eq_ignore_ascii_case("-infinity") {
+            return Some(Self::NegInf);
+        }
 
-    if (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
+        let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+
+        let (mantissa, exp) = match rest.find(['e', 'E']) {
+            Some(pos) => {
+                let exp_str = &rest[pos + 1..];
+                if exp_str.is_empty() {
+                    return None;
+                }
+                let exp_digits = exp_str.strip_prefix(['+', '-']).unwrap_or(exp_str);
+                if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let exp_val = exp_str.parse::<i64>().ok()?;
+                (&rest[..pos], exp_val)
+            }
+            None => (rest, 0_i64),
+        };
+
+        let (whole, fraction) = match mantissa.find('.') {
+            Some(pos) => {
+                let after = &mantissa[pos + 1..];
+                if after.contains('.') {
+                    return None;
+                }
+                (&mantissa[..pos], after)
+            }
+            None => (mantissa, ""),
+        };
+
+        if (whole.is_empty() && fraction.is_empty())
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+
+        // The `i`-th digit of the mantissa, the dot left out.
+        let digit = |i: usize| -> u8 {
+            if i < whole.len() {
+                whole.as_bytes()[i] - b'0'
+            } else {
+                fraction.as_bytes()[i - whole.len()] - b'0'
+            }
+        };
+        let total = whole.len() + fraction.len();
+        let Some(first) = (0..total).find(|&i| digit(i) != 0) else {
+            return Some(Self::Zero);
+        };
+        let len = (first..total)
+            .rev()
+            .find(|&i| digit(i) != 0)
+            .map_or(0, |last| last - first + 1);
+        let dot_pos = i64::try_from(whole.len()).ok()?;
+        let exp10 = dot_pos
+            .checked_sub(i64::try_from(first).ok()?)?
+            .checked_add(exp)?;
+        Some(Self::Finite {
+            negative,
+            whole,
+            fraction,
+            first,
+            len,
+            exp10,
+        })
     }
 
-    let mut raw = Vec::with_capacity(int_part.len() + frac_part.len());
-    raw.extend_from_slice(int_part.as_bytes());
-    raw.extend_from_slice(frac_part.as_bytes());
-    let Some(first_nz) = raw.iter().position(|&b| b != b'0') else {
-        return Some(ParsedDecimal::Zero);
+    /// The `k`-th significant digit, counted from zero.
+    fn digit(self, k: usize) -> u8 {
+        let Self::Finite {
+            whole,
+            fraction,
+            first,
+            ..
+        } = self
+        else {
+            return 0;
+        };
+        let i = first + k;
+        if i < whole.len() {
+            whole.as_bytes()[i] - b'0'
+        } else {
+            fraction.as_bytes()[i - whole.len()] - b'0'
+        }
+    }
+
+    /// The same decimal with its digits copied out, for the comparison that
+    /// needs them: the rare one against an integer or a float.
+    fn into_owned(self) -> ParsedDecimal {
+        match self {
+            Self::NegInf => ParsedDecimal::NegInf,
+            Self::Zero => ParsedDecimal::Zero,
+            Self::PosInf => ParsedDecimal::PosInf,
+            Self::Nan => ParsedDecimal::Nan,
+            Self::Finite {
+                negative,
+                exp10,
+                len,
+                ..
+            } => ParsedDecimal::Finite {
+                negative,
+                digits: (0..len).map(|k| self.digit(k)).collect(),
+                exp10,
+            },
+        }
+    }
+}
+
+/// Two decimals written as text, by their value. Nothing is allocated: the
+/// exponents decide, then the digits, the shorter padded with zeros.
+fn cmp_decimal_ref(a: DecimalRef, b: DecimalRef) -> std::cmp::Ordering {
+    use DecimalRef as D;
+    use std::cmp::Ordering;
+    let tier = |d: D| -> u8 {
+        match d {
+            D::NegInf => 0,
+            D::Finite { negative: true, .. } => 1,
+            D::Zero => 2,
+            D::Finite {
+                negative: false, ..
+            } => 3,
+            D::PosInf => 4,
+            D::Nan => 5,
+        }
     };
-    let last_nz = raw.iter().rposition(|&b| b != b'0').unwrap_or(first_nz);
-    let dot_pos = i64::try_from(int_part.len()).ok()?;
-    let first_nz_i64 = i64::try_from(first_nz).ok()?;
-    let exp10 = dot_pos.checked_sub(first_nz_i64)?.checked_add(exp)?;
-    let digits = raw[first_nz..=last_nz].iter().map(|&b| b - b'0').collect();
-    Some(ParsedDecimal::Finite {
-        negative,
-        digits,
-        exp10,
-    })
+    let by_tier = tier(a).cmp(&tier(b));
+    if by_tier != Ordering::Equal {
+        return by_tier;
+    }
+    let (
+        D::Finite {
+            negative,
+            exp10: exp_a,
+            len: len_a,
+            ..
+        },
+        D::Finite {
+            exp10: exp_b,
+            len: len_b,
+            ..
+        },
+    ) = (a, b)
+    else {
+        return Ordering::Equal;
+    };
+    let by_exponent = exp_a.cmp(&exp_b);
+    if by_exponent != Ordering::Equal {
+        return if negative {
+            by_exponent.reverse()
+        } else {
+            by_exponent
+        };
+    }
+    for k in 0..len_a.max(len_b) {
+        let digit_a = if k < len_a { a.digit(k) } else { 0 };
+        let digit_b = if k < len_b { b.digit(k) } else { 0 };
+        let by_digit = digit_a.cmp(&digit_b);
+        if by_digit != Ordering::Equal {
+            return if negative {
+                by_digit.reverse()
+            } else {
+                by_digit
+            };
+        }
+    }
+    Ordering::Equal
 }
 
 fn decimal_from_i128(n: i128) -> ParsedDecimal {
@@ -3670,13 +3817,99 @@ fn cmp_f32_slice(a: &[f32], b: &[f32]) -> std::cmp::Ordering {
 }
 
 fn cmp_value_slice(a: &[ProximaValue], b: &[ProximaValue]) -> std::cmp::Ordering {
+    use ProximaValue as V;
+    use std::cmp::Ordering;
     for (x, y) in a.iter().zip(b.iter()) {
-        let c = order_of(x, y);
-        if c != std::cmp::Ordering::Equal {
-            return c;
+        let by_element = match (x, y) {
+            (V::Null, V::Null) => Ordering::Equal,
+            (V::Null, _) => Ordering::Greater,
+            (_, V::Null) => Ordering::Less,
+            _ => order_of(x, y),
+        };
+        if by_element != Ordering::Equal {
+            return by_element;
         }
     }
     a.len().cmp(&b.len())
+}
+
+/// Two JSON values as PostgreSQL orders `jsonb`: a null first, then a string,
+/// a number, a boolean, an array and an object; two of one kind by their value.
+fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
+    use serde_json::Value as J;
+    use std::cmp::Ordering;
+    let kind = |v: &J| -> u8 {
+        match v {
+            J::Null => 0,
+            J::String(_) => 1,
+            J::Number(_) => 2,
+            J::Bool(_) => 3,
+            J::Array(_) => 4,
+            J::Object(_) => 5,
+        }
+    };
+    let by_kind = kind(a).cmp(&kind(b));
+    if by_kind != Ordering::Equal {
+        return by_kind;
+    }
+    match (a, b) {
+        (J::String(x), J::String(y)) => x.cmp(y),
+        (J::Number(x), J::Number(y)) => cmp_numeric(&json_number(x), &json_number(y)),
+        (J::Bool(x), J::Bool(y)) => x.cmp(y),
+        (J::Array(x), J::Array(y)) => {
+            for (x, y) in x.iter().zip(y.iter()) {
+                let by_element = cmp_json(x, y);
+                if by_element != Ordering::Equal {
+                    return by_element;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (J::Object(x), J::Object(y)) => cmp_json_object(x, y),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Two JSON objects as PostgreSQL orders them: the one with fewer pairs
+/// first, then by their keys in order and the values under them.
+fn cmp_json_object(
+    a: &serde_json::Map<String, serde_json::Value>,
+    b: &serde_json::Map<String, serde_json::Value>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let by_len = a.len().cmp(&b.len());
+    if by_len != Ordering::Equal {
+        return by_len;
+    }
+    let a = sorted_pairs(a);
+    let b = sorted_pairs(b);
+    for ((key_a, value_a), (key_b, value_b)) in a.iter().zip(b.iter()) {
+        let by_pair = key_a.cmp(key_b).then_with(|| cmp_json(value_a, value_b));
+        if by_pair != Ordering::Equal {
+            return by_pair;
+        }
+    }
+    Ordering::Equal
+}
+
+/// A JSON object's pairs with their keys in order.
+fn sorted_pairs(m: &serde_json::Map<String, serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
+    let mut pairs: Vec<(&str, &serde_json::Value)> =
+        m.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    pairs.sort_unstable_by_key(|(k, _)| *k);
+    pairs
+}
+
+/// A JSON number for the numeric comparison: an integer of either width, or
+/// a float.
+fn json_number(n: &serde_json::Number) -> Numeric<'static> {
+    if let Some(i) = n.as_i64() {
+        Numeric::Int(i128::from(i))
+    } else if let Some(u) = n.as_u64() {
+        Numeric::Int(i128::from(u))
+    } else {
+        Numeric::Float(n.as_f64().unwrap_or(f64::NAN))
+    }
 }
 
 fn cmp_map(
@@ -4368,6 +4601,24 @@ mod order_tests {
             order_of(&V::Decimal("10".into()), &V::Decimal("9.5".into())),
             Greater
         );
+        // Two decimals that share an exponent: their digits decide, and a
+        // trailing zero or a plus sign makes no difference.
+        assert_eq!(
+            order_of(&V::Decimal("1.5".into()), &V::Decimal("1.25".into())),
+            Greater
+        );
+        assert_eq!(
+            order_of(&V::Decimal("-1.5".into()), &V::Decimal("-1.25".into())),
+            Less
+        );
+        assert_eq!(
+            order_of(&V::Decimal("0.5".into()), &V::Decimal("0.50".into())),
+            Equal
+        );
+        assert_eq!(
+            order_of(&V::Decimal("+7.0".into()), &V::Decimal("7".into())),
+            Equal
+        );
         // As PostgreSQL: NaN is greatest, and the two zeros are equal.
         assert_eq!(
             order_of(&V::Float64(f64::NAN), &V::Float64(f64::INFINITY)),
@@ -4424,15 +4675,15 @@ mod order_tests {
         );
         assert_eq!(order_of(&V::Null, &V::Int32(-5)), Less);
         assert_eq!(order_of(&V::Int32(5), &V::Null), Greater);
-        // Two values of different kinds order deterministically by kind rank;
-        // structured values order deterministically too.
+        // Two values of different kinds keep the order of kinds; JSON numbers,
+        // like every other number, compare by their value.
         assert_eq!(order_of(&V::Boolean(true), &V::String("zzz".into())), Less);
         assert_eq!(
             order_of(
                 &V::Json(serde_json::json!(10)),
                 &V::Json(serde_json::json!(9))
             ),
-            Less
+            Greater
         );
         // Exact precision across integers, floats, and arbitrary-precision decimals.
         assert_eq!(
@@ -4478,6 +4729,93 @@ mod order_tests {
             order_of(&V::Array(vec![V::Int32(2)]), &V::Array(vec![V::Int32(10)])),
             Less
         );
+        // An array compares element by element, and inside it a NULL comes last.
+        assert_eq!(
+            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Int32(1)])),
+            Greater
+        );
+        assert_eq!(
+            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Null])),
+            Equal
+        );
+        assert_eq!(
+            order_of(
+                &V::Array(vec![V::Int32(1)]),
+                &V::Array(vec![V::Int32(1), V::Null])
+            ),
+            Less
+        );
+
+        // JSON as PostgreSQL orders jsonb: a null, a string, a number, a
+        // boolean, an array, an object; a number by its value.
+        let json = |v: serde_json::Value| V::Json(v);
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!(null)),
+                &json(serde_json::json!("a"))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!("10")), &json(serde_json::json!(9))),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!(9)), &json(serde_json::json!(false))),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!(false)),
+                &json(serde_json::json!(true))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!(true)), &json(serde_json::json!([]))),
+            Less
+        );
+        assert_eq!(
+            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([1, 10])),
+                &json(serde_json::json!([1, 9]))
+            ),
+            Greater
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!([1])),
+                &json(serde_json::json!([1, null]))
+            ),
+            Less
+        );
+        // An object: fewer pairs first, then its keys in order and their values.
+        // The order its keys were written in does not matter.
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!({"a": 1})),
+                &json(serde_json::json!({"a": 1, "b": 2}))
+            ),
+            Less
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!({"a": 2, "b": 1})),
+                &json(serde_json::json!({"a": 1, "b": 9}))
+            ),
+            Greater
+        );
+        assert_eq!(
+            order_of(
+                &json(serde_json::json!({"a": 1, "b": 2})),
+                &json(serde_json::json!({"b": 2, "a": 1}))
+            ),
+            Equal
+        );
     }
 
     /// `order_of` satisfies reflexivity, antisymmetry, and transitivity on
@@ -4518,6 +4856,7 @@ mod order_tests {
             V::Decimal("0.1".into()),
             V::Float64(0.1),
             V::Float16(1.5),
+            V::Float32(0.5),
             V::Decimal("1.50".into()),
             V::UInt8(2),
             V::UInt16(10),
@@ -4527,6 +4866,7 @@ mod order_tests {
             V::Int64(9_007_199_254_740_993),
             V::Decimal("9007199254740993".into()),
             V::UInt64(u64::MAX),
+            V::Float64(f64::MAX),
             V::Decimal("1e400".into()),
             V::Float64(f64::INFINITY),
             V::Decimal("Infinity".into()),
@@ -4553,8 +4893,11 @@ mod order_tests {
             },
             V::Array(vec![V::Int32(2)]),
             V::Array(vec![V::Int32(10)]),
+            V::Array(vec![V::Null]),
             V::Json(serde_json::json!({"k": 1})),
             V::Jsonb(serde_json::json!({"k": 2})),
+            V::Json(serde_json::json!({"a": 1, "b": 2})),
+            V::Json(serde_json::json!({"b": 2, "a": 1})),
             V::Map(map_a),
             V::Map(map_b),
             V::Struct(map_c),
@@ -4665,7 +5008,8 @@ mod order_tests {
 
         for &(dec_str, i, want) in super::order_golden::DECIMAL_VS_INT {
             let expected = to_ord(want);
-            let parsed = parse_decimal(dec_str)
+            let parsed = DecimalRef::parse(dec_str)
+                .map(DecimalRef::into_owned)
                 .unwrap_or_else(|| panic!("golden decimal must parse: {dec_str}"));
             assert_eq!(
                 cmp_decimal(&parsed, &decimal_from_i128(i)),
