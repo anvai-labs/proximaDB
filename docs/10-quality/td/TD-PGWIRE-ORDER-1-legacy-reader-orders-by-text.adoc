@@ -100,8 +100,8 @@ accuracy lane:
   `NULLS FIRST`, `NULLS LAST` and `LIMIT`, on the simple and the extended protocol;
   then a budgeted portal over the raw wire: one page of two rows, then the rest.
 
-Thirteen mutation probes, each applied alone to a committed tree and afterwards
-reverted, turned a test red every time:
+Fifteen mutation probes, each applied alone to a committed tree of this change and
+afterwards reverted, turned a test red every time:
 
 * the sort comparing text again — the end-to-end test, which is also the proof
   that the reader was broken;
@@ -119,8 +119,10 @@ reverted, turned a test red every time:
 * a float's decimal expansion written without its factor of 5^n — the golden
   test;
 * JSON ordered by its text again, the places of a JSON number and a boolean
-  swapped, and a NULL made the first element of an array —
-  `order_is_by_value_not_by_text` each time.
+  swapped, the length of two JSON arrays ignored, and an empty JSON array not
+  made the least value — `order_is_by_value_not_by_text` each time, and
+  `json_orders_as_postgresql_orders_jsonb` each time too;
+* a NULL made the first element of an array — `order_is_by_value_not_by_text`.
 
 == Not changed here
 
