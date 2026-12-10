@@ -3,7 +3,7 @@ module github.com/proximadb/proximadb-go
 go 1.26.0
 
 require (
-	github.com/oapi-codegen/runtime v1.9.1
+	github.com/oapi-codegen/runtime v1.10.0
 	google.golang.org/grpc v1.85.0
 	gopkg.in/yaml.v3 v3.0.1
 )
