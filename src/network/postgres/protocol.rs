@@ -5505,12 +5505,10 @@ impl PostgresProtocol {
             .collect::<Vec<_>>();
 
         // Apply ORDER BY if present (ADR-018 Phase 2: multi-column +
-        // NULLS handling). Sort by the string representation of each
-        // column's value, lex-ordering across keys. Correct for
-        // TEXT/VARCHAR and ordering-preserving for canonical
-        // numeric/timestamp string forms produced by
-        // `text_encode`. Real type-aware sort lands with
-        // the relational planner in a later phase.
+        // NULLS handling). Each key compares by value
+        // (`relational_pipeline::order_of`), the first key that differs
+        // deciding the row. It used to compare the cells' text, which is
+        // not the numbers' order: `ORDER BY id` answered 1, 2, 20, 3, 30.
         if let Some(keys) = order_by.as_ref() {
             // Resolve each key's column to its row index up-front so
             // the per-row hot path is `Vec<usize>` lookups, not
@@ -5578,13 +5576,12 @@ impl PostgresProtocol {
                                 std::cmp::Ordering::Less
                             };
                         }
-                        let av = a_val
-                            .and_then(super::relational_pipeline::text_encode)
-                            .unwrap_or_default();
-                        let bv = b_val
-                            .and_then(super::relational_pipeline::text_encode)
-                            .unwrap_or_default();
-                        let cmp = if *desc { bv.cmp(&av) } else { av.cmp(&bv) };
+                        // Neither cell is null here: those cases returned.
+                        let (Some(av), Some(bv)) = (a_val, b_val) else {
+                            continue;
+                        };
+                        let cmp = super::relational_pipeline::order_of(av, bv);
+                        let cmp = if *desc { cmp.reverse() } else { cmp };
                         if cmp != std::cmp::Ordering::Equal {
                             return cmp;
                         }
