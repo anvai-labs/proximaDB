@@ -19,6 +19,11 @@
 //!
 //! # Parallel migration with 4 workers
 //! proximadb-migrate --all --parallel 4 --config config/config.toml
+//!
+//! # Move collection catalog entries under their owning tenant's key
+//! # (TD-COLLNAME-1; the server refuses to boot until this has run)
+//! proximadb-migrate --config config/config.toml rekey-collections --dry-run
+//! proximadb-migrate --config config/config.toml rekey-collections
 //! ```
 
 use anyhow::{Context, Result};
@@ -98,6 +103,15 @@ enum Commands {
         /// Show detailed status
         #[arg(short, long)]
         detailed: bool,
+    },
+
+    /// Move every collection catalog entry to the key of its owning tenant
+    /// (TD-COLLNAME-1). Run once, with the server stopped, when the server
+    /// refuses to boot because entries are not keyed by tenant.
+    RekeyCollections {
+        /// List the entries that would move, and move nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Rollback a migration
@@ -210,7 +224,46 @@ async fn main() -> Result<()> {
             collection,
             to_version,
         } => run_rollback(&collection, to_version, &cli.config).await,
+        Commands::RekeyCollections { dry_run } => {
+            let config = proximadb::core::ConfigLoader::load_with_defaults(
+                cli.config.to_string_lossy().as_ref(),
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
+            for line in rekey_collections(&config, dry_run).await? {
+                info!("{line}");
+            }
+            Ok(())
+        }
     }
+}
+
+/// TD-COLLNAME-1: open the catalog the server at `config` opens and move every
+/// collection entry that is not under its owning tenant's key. Returns one
+/// line per entry (moved, or to move under `dry_run`).
+async fn rekey_collections(
+    config: &proximadb::core::config::Config,
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    let catalog_manager = proximadb::catalog::CatalogManager::new();
+    proximadb::network::shared_services::SharedServices::register_default_catalog(
+        &catalog_manager,
+        &config.storage,
+        Some(config),
+    )
+    .await?;
+    let catalog = catalog_manager.default_catalog().await?;
+    let entries = if dry_run {
+        proximadb_catalog::collection_keys::misplaced_collection_entries(catalog.as_ref()).await?
+    } else {
+        proximadb_catalog::collection_keys::rekey_collection_entries(catalog.as_ref()).await?
+    };
+    let verb = if dry_run { "would move" } else { "moved" };
+    let mut lines: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("{verb}: {entry}"))
+        .collect();
+    lines.push(format!("{} collection entr{} {verb}", entries.len(), if entries.len() == 1 { "y" } else { "ies" }));
+    Ok(lines)
 }
 
 /// Run migration for collections

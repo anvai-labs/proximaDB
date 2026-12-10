@@ -584,6 +584,6 @@ pub use request_tenant::{OwnerlessCreateRefused, RequestTenant};
 // ============================================================================
 pub mod ownership;
 pub use ownership::{
-    CollectionOwner, clear_collection_owner, collection_entry_owner, collection_entry_visible_to,
+    CollectionOwner, CollectionScope, clear_collection_owner, collection_entry_owner, collection_entry_visible_to,
     collection_owner, collection_visible_to, effective_owner, stamp_collection_owner,
 };

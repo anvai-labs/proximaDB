@@ -67,7 +67,6 @@ the emergency off) · *config-mirror* (env overrides a config field) ·
 | `PROXIMADB_CATALOG_SNAPSHOT_MIN_AGE_SECS` | Min age (secs) a superseded snapshot must reach before pruning. | 900 | opt-in; TD-MANIFEST-1 | src/services/catalog_snapshot_store.rs
 | `PROXIMADB_CATALOG_SNAPSHOT_RETENTION` | Enable/disable catalog snapshot manifest pruning. | ON (true); set `=0` to disable | kill-switch; TD-MANIFEST-1 | src/services/catalog_snapshot_store.rs
 | `PROXIMADB_CATALOG_SNAPSHOT_THRESHOLD` | WAL-append count that triggers a new catalog snapshot. | 1000 (DEFAULT_SNAPSHOT_THRESHOLD; 0 ignored) | opt-in; — | src/services/system_catalog.rs
-| `PROXIMADB_CATALOG_TENANT_NAMESPACES` | Store collection catalog assets under a tenant-prefixed namespace. | OFF | opt-in; TD-CAT-2b S3a | src/services/collection/manager.rs
 | `PROXIMADB_CHURN_WORKING_SET_MB` | Soft ceiling (MB) for a Churn collection's in-memory working set; breach logs a dedup warn. | None = no ceiling (unset) | opt-in; TD-WLP-8 | crates/storage/proximadb-storage-common/src/storage_profile.rs
 | `PROXIMADB_COMPUTE_REGION` | Control-plane-stamped compute-region label for consumption/usage metrics. | "" (unwrap_or_default; warns on cloud) | config-mirror; — | src/metrics/consumption_metrics.rs
 | `PROXIMADB_CORPUS_VERSION_PATH` | Filesystem path for plan-cache corpus_version durability store. | unset = in-memory only (restart resets versions to 1) | opt-in; — | src/database.rs
@@ -463,3 +462,4 @@ layer; at GA, renames become alias-forever):
 * `PROXIMADB_REST_V1_COMPAT` — REMOVED, not renamed (2026-08-29): the v1_sunset middleware was deleted (TD-V1SUNSET-1 RESOLVED); /api/v1 now falls to `not_found_fallback` with a v2-replacement hint. Never repurpose.
 * `PROXIMADB_REST_V1_SUNSET` — REMOVED with the same middleware (2026-08-29); the RFC 8594 header had no producer left. Never repurpose.
 * `PROXIMADB_CACHE_NVME_MAX_GB` → `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB` (2026-07-29; pre-GA clean break)
+* `PROXIMADB_CATALOG_TENANT_NAMESPACES` — REMOVED, not renamed (2026-12-10, TD-COLLNAME-1 PR-1): collection catalog entries are always keyed by their owning tenant; the server refuses to boot on an entry under any other key and `proximadb-migrate rekey-collections` moves them. Never repurpose.

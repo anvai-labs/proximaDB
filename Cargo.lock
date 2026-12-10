@@ -7608,6 +7608,8 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
+ "proximadb",
+ "proximadb-catalog",
  "tokio",
  "tracing",
  "tracing-subscriber",

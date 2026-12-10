@@ -29,12 +29,10 @@
 //! collection service, the DDL service, the bulk write, the external
 //! collection, the Iceberg REST service and the catalog manager.
 //!
-//! The server runs with tenant-prefixed catalog namespaces
-//! (`PROXIMADB_CATALOG_TENANT_NAMESPACES`): that is the configuration in which
-//! a parsed pgwire `CREATE TABLE` adopts the row the DDL wrote instead of
-//! writing a collection of its own, so it is where the adoption is observable.
-//! The variable is read when the collection service is built, which is why the
-//! whole file sets it before any server boots.
+//! Collection catalog entries are keyed by their owning tenant
+//! (TD-COLLNAME-1), the key a parsed pgwire `CREATE TABLE` writes its row
+//! under, so the backing collection adopts that row instead of writing an
+//! entry of its own.
 //!
 //! Run: `cargo test --test multi_tenant_ownerless_create_e2e -- --test-threads=1`
 
@@ -141,13 +139,6 @@ fn multi_tenant_security() -> SecurityConfig {
 
 /// Boot the multi-tenant server this file's tests exercise.
 async fn start_multi_tenant_server() -> anyhow::Result<TestPgServer> {
-    // Read once, when the collection service is built (see the module docs).
-    // SAFETY (edition 2024): nextest runs each test in its own process; under
-    // `cargo test --test-threads=1` the file's tests run one at a time and
-    // every one of them sets the same value before booting a server.
-    unsafe {
-        std::env::set_var("PROXIMADB_CATALOG_TENANT_NAMESPACES", "1");
-    }
     TestPgServer::start_with(|config| {
         config.server.tenant.mode = proximadb_config::ServerTenantMode::MultiTenant;
         config.security = Some(multi_tenant_security());
@@ -571,12 +562,12 @@ async fn listed_collections(server: &TestPgServer, tenant: &str) -> Vec<String> 
         .collect()
 }
 
-/// A taken collection name is the caller's conflict (409), never a server
-/// failure (it was 500: the port turned the refusal into an error the REST
-/// mapper did not recognise). Names are unique across tenants today, so a
-/// stranger is refused too, and the refusal leaves the owner's collection as
-/// it was. A table a tenant creates over pgwire is in that tenant's REST
-/// list.
+/// TD-COLLNAME-1: a collection name is unique within a tenant. The same
+/// tenant taking its own name again is the caller's conflict (409, never a
+/// server failure); another tenant creates its own collection of that name.
+/// Each tenant then lists, reads and owns only its own, by name and by id: a
+/// stranger reading the other's id is answered "not found". A table a tenant
+/// creates over pgwire is in that tenant's REST list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
     let server = start_multi_tenant_server().await.expect("server start");
@@ -607,29 +598,61 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
     let (status, body) = create(GLOBEX).await;
     assert_eq!(
         status,
+        reqwest::StatusCode::OK,
+        "another tenant creates its own collection of a name acme holds: {body}"
+    );
+    let (status, body) = create(GLOBEX).await;
+    assert_eq!(
+        status,
         reqwest::StatusCode::CONFLICT,
-        "another tenant creating a taken name: {body}"
+        "globex taking its own name again: {body}"
     );
 
-    // The refusals changed nothing: acme still owns it, globex cannot see it.
-    assert!(
-        listed_collections(&server, ACME)
+    // Each tenant lists its own and reads its own by name: two collections.
+    let get = |tenant: &'static str, identifier: String| {
+        let server = &server;
+        async move {
+            rest(
+                server,
+                reqwest::Method::GET,
+                &format!("/api/v2/collections/{identifier}"),
+                Some(api_key(tenant)),
+                None,
+            )
             .await
-            .contains(&collection)
-    );
-    assert!(
-        !listed_collections(&server, GLOBEX)
-            .await
-            .contains(&collection)
-    );
-    let (status, _) = rest(
-        &server,
-        reqwest::Method::GET,
-        &format!("/api/v2/collections/{collection}"),
-        Some(api_key(GLOBEX)),
-        None,
-    )
-    .await;
+        }
+    };
+    let mut ids = Vec::new();
+    for tenant in [ACME, GLOBEX] {
+        assert!(
+            listed_collections(&server, tenant)
+                .await
+                .contains(&collection),
+            "{tenant} lists its own '{collection}'"
+        );
+        let (status, body) = get(tenant, collection.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{tenant}: {body}");
+        let id = body["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tenant}: no id in {body}"))
+            .to_string();
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1], "two tenants' collections are two collections");
+    // By id: the owner resolves it; the other tenant is answered "not found".
+    for (owner, stranger, id) in [(ACME, GLOBEX, &ids[0]), (GLOBEX, ACME, &ids[1])] {
+        let (status, body) = get(owner, id.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{owner} by its id: {body}");
+        assert_eq!(body["id"].as_str(), Some(id.as_str()));
+        let (status, body) = get(stranger, id.clone()).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "{stranger} reading {owner}'s id: {body}"
+        );
+    }
+    // The default tenant holds no collection of that name.
+    let (status, _) = get(DEFAULT, collection.clone()).await;
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
 
     // A pgwire-created table is listed for its tenant over REST, and only it.
@@ -647,11 +670,11 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
 }
 
 /// `CREATE TABLE IF NOT EXISTS` is a no-op only when the session's own
-/// tenant has the table. A name another tenant holds is refused with 42P07
-/// (the REST 409), in a message that does not name the other tenant; it
-/// used to succeed and create nothing.
+/// tenant has the table. A name another tenant holds is not this tenant's:
+/// the statement creates this tenant's own table and backing collection
+/// (TD-COLLNAME-1), and neither tenant sees the other's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_tenant_create_if_not_exists_on_a_foreign_name_is_refused_e2e() {
+async fn multi_tenant_create_if_not_exists_on_a_foreign_name_creates_its_own_e2e() {
     let server = start_multi_tenant_server().await.expect("server start");
     let table = server.unique_name("vec_ine");
     let statement =
@@ -667,20 +690,28 @@ async fn multi_tenant_create_if_not_exists_on_a_foreign_name_is_refused_e2e() {
     let globex = connect_as(&server, GLOBEX)
         .await
         .expect("connect as globex");
-    let error = globex
+    globex
         .simple_query(&statement)
         .await
-        .expect_err("globex cannot take acme's name");
-    let db = error.as_db_error().expect("a server error");
-    assert_eq!(db.code().code(), "42P07", "{}", db.message());
-    assert!(!db.message().contains(ACME), "{}", db.message());
-    let (status, _) = rest(
-        &server,
-        reqwest::Method::GET,
-        &format!("/api/v2/collections/{table}"),
-        Some(api_key(GLOBEX)),
-        None,
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+        .unwrap_or_else(|error| panic!("globex: {}", pg_server::db_err(&error)));
+
+    let mut ids = Vec::new();
+    for tenant in [ACME, GLOBEX] {
+        assert!(
+            listed_collections(&server, tenant).await.contains(&table),
+            "{tenant}'s backing collection '{table}' is in its REST list"
+        );
+        let (status, body) = rest(
+            &server,
+            reqwest::Method::GET,
+            &format!("/api/v2/collections/{table}"),
+            Some(api_key(tenant)),
+            None,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{tenant}: {body}");
+        ids.push(body["id"].as_str().unwrap_or_default().to_string());
+    }
+    assert_ne!(ids[0], ids[1], "each tenant has its own collection");
+    assert!(!ids[0].is_empty());
 }
