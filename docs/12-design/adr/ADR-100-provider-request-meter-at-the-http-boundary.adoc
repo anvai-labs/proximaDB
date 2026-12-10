@@ -148,10 +148,18 @@ to their credential clients, so those requests cross `HttpService::call` too: AW
 metadata, task-role and web-identity/STS providers (`object_store` 0.14.2
 `src/aws/builder.rs:1212`, `:1224`, `:1239`, `:1254`, `:1277`), Azure Entra/managed-identity token
 providers (`src/azure/builder.rs:1070`, `:1151`, `:1186`, `:1220`), and GCS OAuth token providers
-(`src/gcp/builder.rs:608-625`). The connector classifies them by endpoint (the instance-metadata
-addresses, STS, `login.microsoftonline.com` and the configured authority host,
-`oauth2.googleapis.com` and the GCE metadata server) as kind `credential` and records them on the
-operator line with reason `auth`, whatever trace is active: a token refresh is triggered by
+(`src/gcp/builder.rs:608-625`). A fixed list of credential hosts would not be reliable, because
+every credential endpoint can be overridden: AWS `aws_metadata_endpoint`
+(`src/aws/builder.rs:325-329`), `aws_container_credentials_full_uri` (any host, `:348-351`; the
+container default is `169.254.170.2`) and `aws_endpoint_url_sts` (`:392-397`, `:541`); Azure
+`authority_host` (`src/azure/builder.rs:270-272`), `msi_endpoint`/`IDENTITY_ENDPOINT` (`:44`,
+`:167`) and `fabric_token_service_url` (`:193`); GCS `GCE_METADATA_HOST`/`ROOT`/`IP`
+(`src/gcp/credential.rs:427-446`). `store_for_url` forwards every environment variable to
+`parse_url_opts` (`crates/storage/proximadb-object-store/src/lib.rs:124-126`), so those overrides
+reach the builders. The connector therefore classifies *by exclusion*: the factory knows the
+storage endpoint it built the client for (the bucket or account host, or the configured
+endpoint), and any request to a different authority (scheme, host and port) is kind `credential`.
+Those entries are recorded on the operator line with reason `auth`, whatever trace is active: a token refresh is triggered by
 whichever tenant's request happens to find the token expired, and is not that tenant's cost.
 
 Consequences for the two read-meter defects: a multi-range read is counted as the GETs actually
@@ -162,13 +170,22 @@ beside the new count.
 **Where entries go: the existing trace, not a new ledger.** Each entry increments counters on
 the `IoTrace` that owns it (`crates/modalities/proximadb-observability-engine/src/io_trace.rs:168`),
 extended with per-`(provider, kind, status)` request counts and byte totals. The billing observer
-(`install_billing_observer`, `consumption_metrics.rs:764`) emits them as one new family,
-`proximadb_object_store_provider_requests_total{tenant_id, provider, kind, status}` plus
-`…_provider_bytes_total{tenant_id, provider, direction, tier}`. The route cost model reads the
+(`install_billing_observer`, `consumption_metrics.rs:764`) emits them as a family that PR-1 adds
+(it does not exist on develop, whose per-tenant families are
+`proximadb_object_store_{ops,requests,gets,lists,bytes_read,write_bytes_by_tier}_total`):
+`proximadb_object_store_provider_requests_total{tenant_id, reason, provider, kind, status}` plus
+`…_provider_bytes_total{tenant_id, reason, provider, direction, tier}`. A metered request never
+carries an empty tenant: today's helpers map an empty tenant to `"default"`
+(`consumption_metrics.rs:668-672`), and the new family does not. An entry without a tenant is
+`_operator` with a reason. The route cost model reads the
 same snapshot (`io_trace.rs:2214-2222`), so cost-model requests and billed requests cannot
-diverge. The durable metering writer (`src/metrics/metering_writer.rs:198`) consumes the
-families as it consumes the current ones; how it selects families is checked in PR-1, not
-assumed here.
+diverge. This family is an in-memory Prometheus counter and resets when the process restarts. The
+durable metering writer (`src/metrics/metering_writer.rs:198`; module scope at `:4-30`, called
+from `src/database.rs:442-457`) persists only KSU snapshots and reservations today, not request
+counters. Whether, and how, the new family is persisted is checked and decided in PR-1. That
+includes the `_operator` rows: per-tenant system paths refuse `_operator` as a tenant
+(`DrPathBuilder::validate_id`, `src/storage/trait_components/path_resolver.rs:1306`), so those
+rows would go under `DrPathBuilder::operator_subprefix` (`:1388`).
 
 === D3. How the owner arrives: the existing task-local trace
 
@@ -214,10 +231,11 @@ assumed here.
      reason. No second scope primitive is added.
   ** *The process-level sink.* An entry with no trace at all (`unscoped`, `auth`) is recorded by
      the connector's injected recorder straight into the same metric family the billing observer
-     writes, `proximadb_object_store_provider_requests_total` / `…_provider_bytes_total` in
-     `src/metrics/consumption_metrics.rs`, with `tenant_id="_operator"` and its reason. That
-     family is the ledger of record; an `IoTrace` is only a per-scope accumulator that drains into
-     it at the end of the scope. Both paths increment the same counters, so there is still one
+     writes: the new family (PR-1), `proximadb_object_store_provider_requests_total` /
+     `…_provider_bytes_total` in `src/metrics/consumption_metrics.rs`, with
+     `tenant_id="_operator"` and its reason. That family is the counter family billing reads (its
+     persistence is decided in PR-1, D2); an `IoTrace` is only a per-scope accumulator that
+     drains into it at the end of the scope. Both paths increment the same counters, so there is still one
      ledger.
   ** *Late entries.* An entry can arrive after its trace was emitted: a request issued through a
      captured handle after the owning `instrument` returned, or response-body bytes still
@@ -284,7 +302,7 @@ Azurite job (`ci.yml:2937`, `object-store-restart-recovery`).
 
 | **PR-1 (the seam, lands first)**
 | `provider_store` factory; `MeteringHttpConnector` with classification; shadow counters on `IoTrace` and the new metric families; operator line with reasons; test-only strict gate and its registry row; the builder guard in `work-commit-check`.
-| Fake-provider tests per `kind` (a 3-page LIST = 3 entries; a coalesced `get_ranges` = the GETs sent; a multipart upload = create + N parts + complete; a retried 503 = 2 entries); an unscoped call is `_operator/unscoped`, and an error under strict mode; a credential refresh (a fake token endpoint that expires the token mid-test) produces a `credential` entry on `_operator/auth` and no tenant entry; a late entry (a request issued through a captured handle after its `instrument` returned) is counted exactly once, under that tenant with `reason="late"`; `supports_conditional_replace()` and `backend()` return the same values for factory-built S3, Azure and GCS stores as for the unwrapped stores; the guard goes red on a builder added outside the factory (observed, then removed); the server binary builds with `--features aws,azure,gcp`.
+| Fake-provider tests per `kind` (a 3-page LIST = 3 entries; a coalesced `get_ranges` = the GETs sent; a multipart upload = create + N parts + complete; a retried 503 = 2 entries); an unscoped call is `_operator/unscoped`, and an error under strict mode; a credential refresh through a *custom* token endpoint (an overridden metadata or authority host on a different authority from the fake storage endpoint, which expires the token mid-test) produces a `credential` entry on `_operator/auth` and no tenant entry; a late entry (a request issued through a captured handle after its `instrument` returned) is counted exactly once, under that tenant with `reason="late"`; `supports_conditional_replace()` and `backend()` return the same values for factory-built S3, Azure and GCS stores as for the unwrapped stores; the guard goes red on a builder added outside the factory (observed, then removed); the server binary builds with `--features aws,azure,gcp`.
 
 | PR-2
 | Background scopes: flush, compaction and input retirement, directory publish, staged commit, metadata GC; operator scopes for catalog root, WAL manifest log, event log, metering writes.
