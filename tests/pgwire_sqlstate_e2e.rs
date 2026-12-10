@@ -1625,9 +1625,11 @@ async fn a_from_less_select_sends_what_its_description_said() {
         )
         .await
         .expect("prepare");
+    // PostgreSQL names the column `?column?`; the engine named it after the
+    // NULL the parameter was planned as.
     assert_eq!(
         described(&statement),
-        vec![("NULL".to_string(), int8.clone())]
+        vec![("?column?".to_string(), int8.clone())]
     );
     let rows = client
         .query(&statement, &[&12_345_678i64, &87_654_321i64])
@@ -3168,8 +3170,8 @@ async fn show_takes_a_settings_name_and_nothing_else() {
     let client = connect(&server).await;
     let mut conn = RawConn::connect(&server).await;
     let mut failures = Vec::new();
-    // A comment in front (either protocol), a tab after `SHOW`, and the two
-    // abbreviations PostgreSQL accepts: each is the setting it names.
+    // A comment in front (either protocol), a tab after `SHOW`, and `SHOW
+    // TIME ZONE`, which PostgreSQL accepts: each is the setting it names.
     for (sql, column, value) in [
         (
             "/* driver */ SHOW server_version",
@@ -3178,11 +3180,6 @@ async fn show_takes_a_settings_name_and_nothing_else() {
         ),
         ("SHOW\tserver_version", "server_version", SERVER_VERSION),
         ("SHOW TIME ZONE", "timezone", "UTC"),
-        (
-            "SHOW TRANSACTION ISOLATION",
-            "transaction_isolation",
-            "read committed",
-        ),
     ] {
         let extended = ask!(
             conn,
@@ -3217,6 +3214,301 @@ async fn show_takes_a_settings_name_and_nothing_else() {
         || !simple.rows.is_empty()
     {
         failures.push(format!("simple {sql:?}: {}", show(&simple)));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ─── Round 7: the round-6 review ───────────────────────────────────────────
+// PostgreSQL 14.25's answers are the expectations, read over the same messages
+// with a raw frontend client.
+
+/// Bind the unnamed statement to the unnamed portal with text-format
+/// parameters given as raw bytes (`bind` takes text).
+fn bind_bytes(params: &[&[u8]]) -> (u8, Vec<u8>) {
+    let mut body = cstr("");
+    body.extend(cstr(""));
+    put_i16(&mut body, 0);
+    put_i16(&mut body, params.len() as i16);
+    for param in params {
+        put_i32(&mut body, param.len() as i32);
+        body.extend_from_slice(param);
+    }
+    put_i16(&mut body, 0);
+    (b'B', body)
+}
+
+/// A SELECT without FROM past the server's bounds — set-operation operands,
+/// operators, parentheses — is refused with 54001 on both protocols, before
+/// anything walks it. Deeper ones (a 2,000-operand UNION, a 20,000-term sum)
+/// aborted the server; they are run in a child process by
+/// `a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts`,
+/// on the server's worker stack. These are just past the bounds, so that the
+/// test server's smaller stack runs them as well. Parentheses around a
+/// statement are taken away in one pass: 50,000 pairs took 19.5 s, the
+/// matching done afresh for every pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_from_less_select_past_the_bounds_is_refused_with_54001() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let mut failures = Vec::new();
+    let statements = [
+        format!("SELECT 1{}", " UNION SELECT 1".repeat(300)),
+        format!("SELECT 1{}", " + 1".repeat(1100)),
+        format!("SELECT 'a'{}", " || 'a'".repeat(1100)),
+        format!("{}SELECT 1{}", "(".repeat(300), ")".repeat(300)),
+    ];
+    for sql in &statements {
+        let head: String = sql.chars().take(40).collect();
+        let answer = simple(&client, sql).await;
+        if answer.error.as_ref().map(|(code, _)| code.as_str()) != Some("54001") {
+            failures.push(format!("simple {head}…: {}", show(&answer)));
+        }
+        let answer = ask!(
+            conn,
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            execute()
+        );
+        if answer.error.as_ref().map(|(code, _)| code.as_str()) != Some("54001")
+            || !answer.rows.is_empty()
+        {
+            failures.push(format!("extended {head}…: {}", show(&answer)));
+        }
+    }
+    // Within the bounds the statement is answered, parentheses and all.
+    let answer = simple(
+        &client,
+        &format!("{}SELECT 7{}", "(".repeat(200), ")".repeat(200)),
+    )
+    .await;
+    if answer.rows != vec![vec![Some("7".to_string())]] {
+        failures.push(format!("200 pairs: {}", show(&answer)));
+    }
+    let started = std::time::Instant::now();
+    let answer = simple(
+        &client,
+        &format!("{}SELECT 1{}", "(".repeat(50_000), ")".repeat(50_000)),
+    )
+    .await;
+    if answer.error.as_ref().map(|(code, _)| code.as_str()) != Some("54001")
+        || started.elapsed() > Duration::from_secs(5)
+    {
+        failures.push(format!(
+            "50,000 pairs in {:?}: {}",
+            started.elapsed(),
+            show(&answer)
+        ));
+    }
+    // The server is still there.
+    let answer = simple(&client, "SELECT 1 + 1 AS two").await;
+    if answer.rows != vec![vec![Some("2".to_string())]] {
+        failures.push(format!("after: {}", show(&answer)));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The columns of a parameterised SELECT without FROM are named from the
+/// statement as the client wrote it, in both descriptions: `?column?` for a
+/// parameter, the type for a cast, the alias. The bound statement was
+/// described with columns named after the values (`Utf8("41")`), and a text
+/// parameter's own text became a column name. A text parameter with a NUL or
+/// bytes that are not UTF-8 is refused at Bind with 22021, as in PostgreSQL:
+/// the NUL went into the RowDescription, whose names end at a NUL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parameterised_from_less_select_is_named_from_its_own_text() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let mut failures = Vec::new();
+
+    let answer = ask!(
+        conn,
+        parse("SELECT $1, $2", &[Type::INT4, Type::INT4]),
+        describe(b'S'),
+        bind(&[Some("41"), Some("42")], &[]),
+        describe(b'P'),
+        execute()
+    );
+    let unnamed = vec![
+        ("?column?".to_string(), INT4_OID, 0),
+        ("?column?".to_string(), INT4_OID, 0),
+    ];
+    if answer.shapes != vec![unnamed.clone(), unnamed]
+        || answer.rows != vec![vec![Some("41".to_string()), Some("42".to_string())]]
+    {
+        failures.push(format!("SELECT $1, $2: {}", show(&answer)));
+    }
+
+    let answer = ask!(
+        conn,
+        parse("SELECT $1::int4, $2 AS x", &[Type::INT4, Type::INT4]),
+        describe(b'S'),
+        bind(&[Some("1"), Some("2")], &[]),
+        describe(b'P'),
+        execute()
+    );
+    let named = vec![
+        ("int4".to_string(), INT4_OID, 0),
+        ("x".to_string(), INT4_OID, 0),
+    ];
+    if answer.shapes != vec![named.clone(), named] {
+        failures.push(format!("SELECT $1::int4, $2 AS x: {}", show(&answer)));
+    }
+
+    let answer = ask!(
+        conn,
+        parse("SELECT $1::text", &[Type::TEXT]),
+        describe(b'S'),
+        bind(&[Some("s3cret")], &[]),
+        describe(b'P'),
+        execute()
+    );
+    let text = vec![("text".to_string(), TEXT_OID, 0)];
+    if answer.shapes != vec![text.clone(), text]
+        || answer.rows != vec![vec![Some("s3cret".to_string())]]
+    {
+        failures.push(format!("SELECT $1::text: {}", show(&answer)));
+    }
+
+    for (value, byte) in [(&b"a\x00b"[..], "0x00"), (&b"\xff\xfe"[..], "0xff")] {
+        let answer = ask!(
+            conn,
+            parse("SELECT $1::text", &[Type::TEXT]),
+            describe(b'S'),
+            bind_bytes(&[value]),
+            describe(b'P'),
+            execute()
+        );
+        let refused = Some((
+            "22021".to_string(),
+            format!("invalid byte sequence for encoding \"UTF8\": {byte}"),
+        ));
+        if answer.error != refused || answer.shapes.len() != 1 || !answer.rows.is_empty() {
+            failures.push(format!("text parameter {value:?}: {}", show(&answer)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The two settings lookups drivers send are read off the parse tree: the
+/// setting's name in any quoting PostgreSQL takes, or cast to a string type,
+/// the table's names quoted, and `DISTINCT`, `ORDER BY` and `GROUP BY`
+/// leaving the one row as it is. The text rule this replaced answered each of
+/// these with `32`; the first parse-tree rule answered them with nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_settings_lookups_are_read_off_the_parse_tree() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let mut failures = Vec::new();
+    for sql in [
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'::text",
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = E'max_index_keys'",
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = $$max_index_keys$$",
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = CAST('max_index_keys' AS name)",
+        "SELECT DISTINCT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'",
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys' ORDER BY setting",
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys' GROUP BY setting",
+        "SELECT setting FROM \"pg_catalog\".\"pg_settings\" WHERE name = 'max_index_keys'",
+    ] {
+        if let Err(failure) = one_value(&simple(&client, sql).await, "setting", "32", 1) {
+            failures.push(format!("simple {sql:?}: {failure}"));
+        }
+        let extended = ask!(
+            conn,
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            describe(b'P'),
+            execute()
+        );
+        if let Err(failure) = one_value(&extended, "setting", "32", 2) {
+            failures.push(format!("extended {sql:?}: {failure}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `version()` inside a SELECT without FROM is the server's version string,
+/// however it is called: the engine's own answered `SELECT version()::text`
+/// with "Apache DataFusion 56.0.0, aarch64 on macos".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_in_a_from_less_select_is_the_servers() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut failures = Vec::new();
+    for (sql, cells) in [
+        ("SELECT version()::text", 1),
+        ("SELECT version() || ''", 1),
+        ("SELECT version(), version()", 2),
+        ("SELECT upper(version())", 1),
+    ] {
+        let answer = simple(&client, sql).await;
+        let expected = if sql.contains("upper") {
+            SERVER_VERSION.to_uppercase()
+        } else {
+            SERVER_VERSION.to_string()
+        };
+        if answer.rows != vec![vec![Some(expected); cells]] {
+            failures.push(format!("{sql}: {}", show(&answer)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A UNION ALL of SELECTs without FROM answers its operands left to right,
+/// as PostgreSQL does, a page at a time as well. The engine plans one
+/// partition per operand, and collecting them as they finished answered the
+/// right operand first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_union_all_of_from_less_selects_answers_left_to_right() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let mut failures = Vec::new();
+    let answer = simple(&client, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3").await;
+    if answer.rows
+        != vec![
+            vec![Some("1".to_string())],
+            vec![Some("2".to_string())],
+            vec![Some("3".to_string())],
+        ]
+    {
+        failures.push(format!("three operands: {}", show(&answer)));
+    }
+    let answer = simple(&client, "SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4").await;
+    if answer.rows
+        != vec![
+            vec![Some("1".to_string()), Some("2".to_string())],
+            vec![Some("3".to_string()), Some("4".to_string())],
+        ]
+    {
+        failures.push(format!("two columns: {}", show(&answer)));
+    }
+    let answer = ask!(
+        conn,
+        parse(
+            "SELECT $1 UNION ALL SELECT $2::BIGINT",
+            &[Type::INT8, Type::INT8]
+        ),
+        bind(&[Some("1"), Some("2")], &[]),
+        execute()
+    );
+    if answer.rows != vec![vec![Some("1".to_string())], vec![Some("2".to_string())]] {
+        failures.push(format!("parameters: {}", show(&answer)));
+    }
+    let answer = ask!(
+        conn,
+        parse(
+            "SELECT $1 UNION ALL SELECT $2::BIGINT",
+            &[Type::INT8, Type::INT8]
+        ),
+        bind(&[Some("1"), Some("2")], &[]),
+        execute_with_limit(1)
+    );
+    if answer.rows != vec![vec![Some("1".to_string())]] || !answer.suspended {
+        failures.push(format!("first page: {}", show(&answer)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

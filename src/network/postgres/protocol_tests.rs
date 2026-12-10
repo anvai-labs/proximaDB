@@ -2215,6 +2215,34 @@ fn leading_comments_and_enclosing_parentheses_are_not_the_statement() {
     assert_eq!(dispatchable_statement("; SELECT 1;;"), "SELECT 1");
 }
 
+/// Enclosing parentheses are taken away in one pass, up to the bound on
+/// nesting; past it the statement stays as written, and the SELECT path
+/// refuses it with 54001. Matched afresh for every pair, 20,000 pairs took
+/// 4.5 s and 50,000 took 19.5 s.
+#[test]
+fn enclosing_parentheses_are_taken_away_in_one_pass_up_to_the_bound() {
+    use crate::network::postgres::relational_pipeline::MAX_PARENTHESIS_NESTING;
+
+    let wrapped = |pairs: usize| format!("{}SELECT 1{}", "(".repeat(pairs), ")".repeat(pairs));
+    let at_bound = wrapped(MAX_PARENTHESIS_NESTING);
+    assert_eq!(dispatchable_statement(&at_bound), "SELECT 1");
+    let past = wrapped(MAX_PARENTHESIS_NESTING + 1);
+    assert_eq!(dispatchable_statement(&past), past.as_str());
+    // A pair that does not enclose the whole statement stops the unwrapping.
+    assert_eq!(
+        dispatchable_statement("((SELECT 1) UNION (SELECT 2))"),
+        "(SELECT 1) UNION (SELECT 2)"
+    );
+    let started = std::time::Instant::now();
+    let deep = wrapped(50_000);
+    assert_eq!(dispatchable_statement(&deep), deep.as_str());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// A token's place in the text is found by walking the text forward from the
 /// tokenizer's line and column, which count characters: newlines, characters
 /// outside ASCII and a Windows line ending before a placeholder or a
@@ -2335,8 +2363,10 @@ fn a_value_is_not_a_statement() {
 }
 
 /// A `SHOW` is read by its tokens: the keyword, then one setting — a name,
-/// a qualified name, or one of the two abbreviations PostgreSQL accepts — and
-/// nothing else (`SHOW x AS timezone`, a bare `SHOW`).
+/// a qualified name, or one of the two multi-word forms PostgreSQL accepts
+/// (`TIME ZONE`, `TRANSACTION ISOLATION LEVEL`) — and nothing else (`SHOW x
+/// AS timezone`, a bare `SHOW`, `SHOW TRANSACTION ISOLATION`, which
+/// PostgreSQL 14.25 refuses as a syntax error).
 #[test]
 fn show_is_read_by_its_tokens() {
     for (sql, setting) in [
@@ -2349,7 +2379,6 @@ fn show_is_read_by_its_tokens() {
             "SHOW TRANSACTION ISOLATION LEVEL",
             "TRANSACTION ISOLATION LEVEL",
         ),
-        ("SHOW TRANSACTION ISOLATION", "TRANSACTION ISOLATION LEVEL"),
         ("SHOW TIME ZONE", "timezone"),
         ("SHOW server_version ;", "server_version"),
     ] {
@@ -2363,6 +2392,7 @@ fn show_is_read_by_its_tokens() {
         "SHOW a b",
         "SELECT 1",
         "SHOW 'timezone'",
+        "SHOW TRANSACTION ISOLATION",
     ] {
         assert_eq!(parse_show_setting(sql), None, "{sql:?}");
     }

@@ -500,17 +500,7 @@ impl DataFusionLocalEngine {
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
         record_logical_plan_geometry(df.logical_plan());
-        let df = match context.controls.max_rows {
-            Some(max_rows) => {
-                let fetch = match context.controls.row_limit_mode {
-                    RowLimitMode::Truncate => max_rows,
-                    RowLimitMode::Error => max_rows.saturating_add(1),
-                };
-                df.limit(0, Some(fetch))
-                    .map_err(|e| ExecutionError::Planning(format!("apply row cap: {e}")))?
-            }
-            None => df,
-        };
+        let df = cap_rows(df, &context.controls)?;
 
         Ok((ctx, df))
     }
@@ -544,8 +534,17 @@ impl DataFusionLocalEngine {
     ) -> Result<ExecutionPipelineResult, EngineFailure> {
         let arrow_schema = df.schema().as_arrow().clone();
         let batches = df.collect().await.map_err(|e| typed("collect", e))?;
+        Self::collected_rows(&arrow_schema, &batches, controls)
+    }
+
+    /// Collected batches as rows, under `controls`' row limit.
+    fn collected_rows(
+        arrow_schema: &arrow_schema::Schema,
+        batches: &[arrow_array::RecordBatch],
+        controls: &ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, EngineFailure> {
         controls.check_cancelled()?;
-        let result = record_batches_to_pipeline_result(&arrow_schema, &batches);
+        let result = record_batches_to_pipeline_result(arrow_schema, batches);
         match controls.row_limit_mode {
             RowLimitMode::Error => result
                 .enforce_row_limit(controls.max_rows)
@@ -1624,6 +1623,28 @@ enum EngineFailure {
     Other(ExecutionError),
 }
 
+/// `df` with the row cap of `controls` pushed into its plan, so the executor
+/// stops early instead of materializing the whole result. Under
+/// [`RowLimitMode::Error`] one row more is fetched, to tell a result at the
+/// cap from one past it.
+#[cfg(feature = "datafusion-integration")]
+fn cap_rows(
+    df: datafusion::prelude::DataFrame,
+    controls: &ExecutionControls,
+) -> Result<datafusion::prelude::DataFrame, ExecutionError> {
+    match controls.max_rows {
+        Some(max_rows) => {
+            let fetch = match controls.row_limit_mode {
+                RowLimitMode::Truncate => max_rows,
+                RowLimitMode::Error => max_rows.saturating_add(1),
+            };
+            df.limit(0, Some(fetch))
+                .map_err(|e| ExecutionError::Planning(format!("apply row cap: {e}")))
+        }
+        None => Ok(df),
+    }
+}
+
 /// The engine's own failure at `phase`, typed.
 #[cfg(feature = "datafusion-integration")]
 fn typed(phase: &'static str, error: datafusion::error::DataFusionError) -> EngineFailure {
@@ -1657,16 +1678,17 @@ impl From<EngineFailure> for ExecutionError {
 /// A SELECT without a FROM (`SELECT 1 + 1`): evaluated by the engine with no
 /// table source.
 ///
-/// The caller (`relational_pipeline::is_constant_select`) proves the statement
-/// names no relation. This module plans and runs it with the OLAP floor's own
-/// session and planner — [`DataFusionLocalEngine::prepare_dataframe`],
-/// [`DataFusionLocalEngine::collect_frame`] and the shared result conversion —
-/// and classifies a failure for a PostgreSQL wire.
+/// The caller (`relational_pipeline::from_less_select`) proves the statement
+/// names no relation and is within the bounds its walks can take. This module
+/// plans it in a session made by the OLAP floor's session factory, with
+/// DataFusion's SQL planner and the floor's row cap, collects it partition by
+/// partition, converts it with the shared result conversion, and classifies a
+/// failure for a PostgreSQL wire.
 #[cfg(feature = "datafusion-integration")]
 pub(crate) mod constant_select {
     use super::{DataFusionLocalEngine, EngineFailure, arrow_schema_to_relational};
     use crate::query::execution::engine::{
-        ExecutionControls, ExecutionError, ExecutionPipelineResult, QueryExecutionContext,
+        ExecutionControls, ExecutionError, ExecutionPipelineResult,
     };
     use crate::query::table_write_plan::ComputeBackend;
     use arrow_schema::ArrowError;
@@ -1765,12 +1787,29 @@ pub(crate) mod constant_select {
             columns.push(name);
         }
         if !alias_unnamed_in_set_expr(&mut query.body) {
-            return None;
+            return Some(Renamed {
+                sql: String::new(),
+                columns,
+            });
         }
         Some(Renamed {
             sql: statements[0].to_string(),
             columns,
         })
+    }
+
+    /// The names PostgreSQL gives the columns of the FROM-less SELECT `sql`,
+    /// read off the statement as the client wrote it: the alias, a function's
+    /// name, a cast's type, and `?column?` for anything else — a parameter
+    /// (`$1`) included. A statement with parameters is planned with each one
+    /// replaced (by a typed NULL at Parse, by its value at Bind), and the
+    /// engine names a column after what it planned: `SELECT $1, $2` bound
+    /// with 41 and 42 was described with columns named after the values, a
+    /// text parameter's value became a column name, and a NUL in it went
+    /// into the RowDescription. `None` where the text is not one query with a
+    /// `SELECT` first.
+    pub(crate) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
+        rename_unnamed_columns(sql).map(|renamed| renamed.columns)
     }
 
     fn alias_unnamed_in_set_expr(body: &mut sqlparser::ast::SetExpr) -> bool {
@@ -1881,7 +1920,20 @@ pub(crate) mod constant_select {
             // The session is held until after collection: the frame was planned
             // against it.
             let (_session, frame, names) = plan(sql, identity, controls.clone()).await?;
-            let mut result = DataFusionLocalEngine::collect_frame(frame, &controls).await?;
+            // Partition by partition, in order: a UNION ALL plans one
+            // partition per operand, and collecting them as they finished
+            // answered `SELECT 1 UNION ALL SELECT 2` with 2 first, where
+            // PostgreSQL answers its operands left to right.
+            let arrow_schema = frame.schema().as_arrow().clone();
+            let batches: Vec<arrow_array::RecordBatch> = frame
+                .collect_partitioned()
+                .await
+                .map_err(|e| super::typed("collect", e))?
+                .into_iter()
+                .flatten()
+                .collect();
+            let mut result =
+                DataFusionLocalEngine::collected_rows(&arrow_schema, &batches, &controls)?;
             if let Some(names) = names.filter(|names| names.len() == result.schema.columns.len()) {
                 for (column, name) in result.schema.columns.iter_mut().zip(names) {
                     column.name = name;
@@ -1899,12 +1951,37 @@ pub(crate) mod constant_select {
         outcome.map_err(DataFusionSqlError::from)
     }
 
-    /// Plan `sql` with the OLAP floor's session and planner, and nothing to
-    /// read: no catalog table, no pinned provider, and no vector or graph port,
-    /// so the two cross-modal table functions that need a port are not
-    /// registered. The session's own functions are pure row-wise kernels, and
-    /// a table function is reachable only through a `FROM`, which the caller
-    /// (`relational_pipeline::is_constant_select`) has refused.
+    /// `version()` in a FROM-less SELECT: the server's version string, the
+    /// one pgwire answers `SELECT version()` with. The engine's own names the
+    /// engine, its version and the host it runs on ("Apache DataFusion
+    /// 56.0.0, aarch64 on macos"), which `SELECT version()::text` and
+    /// `SELECT version(), version()` sent to the client.
+    fn server_version_udf() -> datafusion::logical_expr::ScalarUDF {
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
+        create_udf(
+            "version",
+            Vec::new(),
+            arrow_schema::DataType::Utf8,
+            Volatility::Immutable,
+            std::sync::Arc::new(|_| {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                    crate::network::postgres::protocol::PGWIRE_SERVER_VERSION.to_string(),
+                ))))
+            }),
+        )
+    }
+
+    /// Plan `sql` with the OLAP floor's session and DataFusion's SQL planner,
+    /// and nothing to read: no catalog table, no pinned provider, and no vector
+    /// or graph port, so the two cross-modal table functions that need a port
+    /// are not registered. The session's own functions are pure row-wise
+    /// kernels, `version()` is the server's ([`server_version_udf`]), and a
+    /// table function is reachable only through a `FROM`, which the caller
+    /// (`relational_pipeline::is_constant_select`) has refused. The shared
+    /// relational frontend, which the table path tries first, declines every
+    /// FROM-less SELECT, so it is not asked.
     ///
     /// The third element is the column names to report where the statement was
     /// written again for the engine ([`rename_unnamed_columns`]).
@@ -1920,31 +1997,44 @@ pub(crate) mod constant_select {
         ),
         EngineFailure,
     > {
-        let context = QueryExecutionContext {
-            identity: identity.clone(),
-            // The shared relational frontend declines every FROM-less SELECT;
-            // the engine's own SQL planner is the one that evaluates it.
-            allow_engine_sql_fallback: true,
-            controls,
-            ..Default::default()
-        };
-        match DataFusionLocalEngine.prepare_dataframe(sql, &context).await {
-            Ok(planned) => Ok((planned.0, planned.1, None)),
+        controls.check_cancelled()?;
+        let session_start = std::time::Instant::now();
+        let session =
+            crate::datafusion::create_session_context_with_ports(None, None, identity.clone())
+                .map_err(|e| ExecutionError::Context(format!("session: {e}")))?;
+        session.register_udf(server_version_udf());
+        crate::observability::io_trace::record_session_ms(
+            session_start.elapsed().as_millis() as u64
+        );
+        let plan_start = std::time::Instant::now();
+        let (frame, names) = match frame(&session, sql, &controls).await {
+            Ok(frame) => (frame, None),
             Err(EngineFailure::DataFusion { source, phase })
                 if is_duplicate_projection_error(&source) =>
             {
-                match rename_unnamed_columns(sql) {
-                    Some(renamed) => {
-                        let (session, frame) = DataFusionLocalEngine
-                            .prepare_dataframe(&renamed.sql, &context)
-                            .await?;
-                        Ok((session, frame, Some(renamed.columns)))
-                    }
-                    None => Err(EngineFailure::DataFusion { phase, source }),
+                match rename_unnamed_columns(sql).filter(|renamed| !renamed.sql.is_empty()) {
+                    Some(renamed) => (
+                        frame(&session, &renamed.sql, &controls).await?,
+                        Some(renamed.columns),
+                    ),
+                    None => return Err(EngineFailure::DataFusion { phase, source }),
                 }
             }
-            Err(other) => Err(other),
-        }
+            Err(other) => return Err(other),
+        };
+        crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
+        super::record_logical_plan_geometry(frame.logical_plan());
+        Ok((session, frame, names))
+    }
+
+    /// `sql` planned in `session`, with the row cap of `controls`.
+    async fn frame(
+        session: &datafusion::prelude::SessionContext,
+        sql: &str,
+        controls: &ExecutionControls,
+    ) -> Result<datafusion::prelude::DataFrame, EngineFailure> {
+        let frame = session.sql(sql).await.map_err(|e| super::typed("sql", e))?;
+        Ok(super::cap_rows(frame, controls)?)
     }
 
     /// A DataFusion failure classified for a PostgreSQL wire: the SQLSTATE of

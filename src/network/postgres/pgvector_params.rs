@@ -83,8 +83,8 @@ pub fn infer_param_types(query: &str) -> Vec<PgType> {
         .collect()
 }
 
-/// The highest `$N` a statement names, as a token of its own, allocating
-/// nothing.
+/// The highest `$N` a statement names, as a token of its own. Each token is
+/// read as written ([`parameter_number`]), one short string per token.
 ///
 /// Reads tokens from the SQL tokenizer so `$100000` inside a string literal,
 /// dollar-quoted string, comment, or quoted identifier is ignored. A digit run
