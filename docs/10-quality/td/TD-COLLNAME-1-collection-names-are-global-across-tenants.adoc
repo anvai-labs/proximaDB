@@ -74,7 +74,7 @@ tenant can never see, resolve, write to, overwrite or drop another tenant's `x`,
 A single-tenant server keeps its behaviour, because every request there is the default tenant.
 
 This stays a TD design section rather than an ADR: it introduces no new seam, it finishes
-TD-CAT-2b's tenant-prefixed key and applies ADR-0083 (the composite identity is the sole
+the tenant-prefixed key of TD-CAT-2 (its S3a slice) and applies ADR-0083 (the composite identity is the sole
 identity) to name resolution.
 
 === Questions for the owner
