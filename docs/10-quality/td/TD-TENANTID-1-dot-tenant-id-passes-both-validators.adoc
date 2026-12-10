@@ -1,0 +1,52 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-TENANTID-1: a tenant id of `.` passes both tenant validators and becomes a path segment
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-10).** Found by reading (first noted inside TD-METERDIR-1 step 12's census, "Encoded keys"); not reproduced end to end.
+| Priority | **HIGH** on a filesystem-backed deployment (a structural-isolation gap, CLAUDE.md co-design mandate #3), MEDIUM on object stores (the key is encoded and unattributable rather than aliased).
+| Component | `validate_request_tenant` (`crates/foundation/proximadb-tenant/src/lib.rs`); `DrPathBuilder::validate_id` (`src/storage/trait_components/path_resolver.rs`)
+| Relates to | link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] step 12 (the listing bills such keys to nobody), TD-164 (reserved system segments), link:TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc[TD-COLLNAME-1] (tenant-scoped keys make tenant ids load-bearing in more places)
+|===
+
+== Finding (develop `3024c6acb`)
+
+* `validate_request_tenant` (`crates/foundation/proximadb-tenant/src/lib.rs:217-233`) rejects
+  empty, a leading `_`, any `..` substring, `/`, `\`, NUL and whitespace. A lone `.` passes.
+* `DrPathBuilder::validate_id` (`src/storage/trait_components/path_resolver.rs:1260-1310`)
+  rejects empty, non-ASCII, separators, NUL, whitespace, `..` and the reserved system segments.
+  A lone `.` passes, and the unit test fixture says so on purpose:
+  `ACCEPTED_IDS` includes `"."` (`path_resolver.rs:2376`).
+* So `data/{tenant}/{namespace}/…` becomes `data/./{namespace}/…`.
+
+What that key does depends on the backend (by reading; not run):
+
+* **Object stores through `object_store::path::Path::from`** percent-encode a segment that is
+  exactly `.` (TD-METERDIR-1 step 12 cites `object_store` 0.14.2 `src/path/parts.rs:76-103`), so the
+  key is `data/%2E/…`: no aliasing, but the step-12 listing cannot attribute it.
+* **A filesystem path** treats `.` as the current directory: `data/./ns/coll` names the same
+  directory as `data/ns/coll`, which is where tenant `ns`'s namespace `coll` lives. Whether the
+  local backend passes the segment to the OS unnormalised was not traced. TD-METERDIR-1 step 12
+  describes the raw segment as "a traversal step one level up"; it is the same level, which is
+  what makes the alias.
+
+== Fix
+
+. Reject a segment that is exactly `.` in both validators (and, while there, any segment made
+  only of dots). Prefer one shared predicate: `validate_request_tenant` says it "mirrors the
+  structural guard in `DrPathBuilder::validate_id`" (`lib.rs:211-216`) — make it call one
+  function in the foundation crate instead of mirroring, so the two cannot drift again
+  (CLAUDE.md #19).
+. Move `"."` from `ACCEPTED_IDS` to `REFUSED_IDS` in `path_resolver.rs` and add it to the
+  tenant crate's tests.
+. Pre-GA: no migration gate. Before merging, check the tenant registry of any long-lived
+  environment for an existing `.` tenant (none is expected).
+
+== Tests
+
+* `validate_request_tenant(".")` and `DrPathBuilder::validate_id("tenant", ".")` are errors;
+  `"a.b"` stays accepted.
+* An ingress test per surface that resolves a tenant (REST header, pgwire startup `database`,
+  gRPC metadata): a request asserting tenant `.` is refused before any storage key is built.

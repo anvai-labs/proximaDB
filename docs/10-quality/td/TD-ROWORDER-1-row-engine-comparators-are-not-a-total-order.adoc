@@ -1,0 +1,78 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-ROWORDER-1: the row engines' value comparators are not a total order and compare decimals by text
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-10).** Found by reading. Whether `MIN`/`MAX` of a `NUMERIC` column answers wrongly through these paths has not been run.
+| Priority | **HIGH.** A wrong `MIN`/`MAX` or a wrong group order is a wrong answer with a success code; a comparator that is not an order can also make `slice::sort_by` panic (Rust 1.81+).
+| Component | `compare_values` in `src/query/execution/native_ops.rs`; its twin `compare_values` in `crates/query/proximadb-relational-executor/src/lib.rs`; the model `order_of` in `src/network/postgres/relational_pipeline.rs`
+| Relates to | link:TD-PGWIRE-ORDER-1-legacy-reader-orders-by-text.adoc[TD-PGWIRE-ORDER-1] (resolved for the pgwire single-table reader; its follow-up list asked for this TD), CLAUDE.md #19 (consolidate twins), link:TD-MVCC-ORDER-1-newest-copy-order-twins.adoc[TD-MVCC-ORDER-1] (a different comparator family: newest-copy ordering)
+|===
+
+== Finding (develop `3024c6acb`)
+
+=== Native pipeline: `native_ops::compare_values`
+
+`src/query/execution/native_ops.rs:852-871`. Its doc comment says "Total ordering over
+`ProximaValue` for MIN/MAX + deterministic group output". It is not one:
+
+* Numbers go through `numeric_to_f64` (`:842-850`, which uses
+  `ProximaValue::as_numeric_f64`, `crates/foundation/proximadb-data-model/src/lib.rs:701-715`)
+  and are compared with `x.partial_cmp(&y).unwrap_or(Ordering::Equal)` (`:867`). A NaN is
+  therefore equal to every number, which breaks transitivity (1 = NaN = 2 but 1 < 2).
+* `as_numeric_f64` casts `Int64`/`UInt64` to `f64`, so integers above 2^53 that differ can
+  compare equal.
+* `Float16` is excluded by `numeric_to_f64` and `Decimal(String)` (`data-model/src/lib.rs:654`)
+  returns `None` from `as_numeric_f64`, so both fall through to
+  `format!("{a:?}").cmp(&format!("{b:?}"))` (`:870`): a decimal is ordered by the text of its
+  `Debug` form, so `Decimal("10.0")` sorts before `Decimal("9.5")`. A number against a
+  string, or two values of different non-numeric kinds, is also ordered by `Debug` text.
+
+Consumers: the grouped-output sort (`:449-457`), and the `MIN`/`MAX` accumulators (`:538`,
+`:549`, `:745`, `:759`).
+
+=== Relational row executor: its own `compare_values`
+
+`crates/query/proximadb-relational-executor/src/lib.rs:1462-1494`: floats compare with
+`partial_cmp(..).unwrap_or(Equal)` (NaN equal to everything of its kind), `Decimal` compares its
+`String` with `x.cmp(y)` (text again), and every mixed-kind or unlisted pair returns
+`Ordering::Equal` (`:1490-1493`). Consumers: the ORDER BY comparator (`:1452`) and `MIN`/`MAX`
+(`:2435`, `:2450`).
+
+=== The model already exists
+
+`order_of` (`src/network/postgres/relational_pipeline.rs:3182-3211`, TD-PGWIRE-ORDER-1) is a
+total order across all variants with PostgreSQL semantics (NaN above every number and equal to
+NaN, decimals by exact value, a fixed order of kinds), pinned by
+`order_of_is_a_strict_weak_ordering_across_all_variants` (`:4998`) and golden values in
+`src/network/postgres/relational_pipeline_order_golden.rs`. It lives in the pgwire module, so
+the executor crate (`crates/query/…`, which cannot depend on the root crate) cannot call it.
+
+== Fix (consolidate, do not add a third comparator)
+
+. Move `order_of` and its `OrderKey` beside `ProximaValue` in
+  `crates/foundation/proximadb-data-model` (as `ProximaValue::total_cmp` or a free
+  `order_of`), with its property test and golden file. The pgwire module re-exports it.
+. Delete both `compare_values` functions and call the moved function from every consumer
+  listed above. Keep NULL placement where each caller decides it today (the relational
+  executor's `nulls_first`, the native path's NULL-first rule).
+. Keep `numeric_to_f64` for `SUM`/`AVG` only; it is not an ordering.
+. Other comparators named `compare_values` exist over different value types and are out of
+  scope here unless they order `ProximaValue`: `src/storage/document/storage/document_block.rs:313`
+  (`SqlValue`), `src/core/search/metadata_filter_pushdown.rs:525` and
+  `src/graph/hybrid/mod.rs:1380` (`serde_json::Value`),
+  `crates/control/proximadb-catalog/src/partition_pruning.rs:383`. Each should be checked for
+  the same NaN/decimal shape when this lands.
+
+== Tests
+
+* Before the change, run `SELECT MIN(x), MAX(x) FROM t` over a `NUMERIC` column holding
+  `9.5` and `10.0` on each executor path (native pipeline and relational row executor) and
+  record what it returns; the expected answer is `9.5`, `10.0`. That run decides whether the
+  priority stays HIGH.
+* A grouped query whose group key is a decimal returns its groups in numeric order.
+* A float column containing `NaN`: `MAX` is `NaN` and `MIN` is the least finite value
+  (PostgreSQL semantics), and sorting the column does not panic.
+* The moved property test runs in the foundation crate's unit lane.
