@@ -1672,9 +1672,9 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      server's environment, which the URL does not show.
      +
      _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
-     (`src/storage/storage_listing.rs:555`) names every root with the engine's
+     (`src/storage/storage_listing.rs:648`) names every root with the engine's
      role for it, reading the environment through an injected lookup:
-     `ENVIRONMENT_KEYS` (`:233`) lists the eleven variables it consults, and the
+     `ENVIRONMENT_KEYS` (`:249`) lists the eleven variables it consults, and the
      slice adds none. A value a root's own reader refuses (`canonical_spill_url`),
      a `file` URL the server's two storage stacks read differently, or a value
      no object store opens (`ConfiguredBase::read_url`) is kept with its reason
@@ -1682,20 +1682,20 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      its caller: an override it rejects falls back to `default:
      file://{data_dir}/warehouse`, which is then the root the server writes
      under). `scan(&roots, &lister, CatalogInput { rows, read }, now,
-     options)` (`:1788`) returns a `StorageScanResult` (`:1542`): each tenant's
+     options)` (`:1905`) returns a `StorageScanResult` (`:1655`): each tenant's
      objects and bytes; the operator's line, split into what the server owns and
      what no tenant owns, each by reason; the unresolved keys by reason, with a
-     sample of each; `billable` (`:1548`) with its `blockers` (`:1550`, the
-     kinds at `:1337`), empty exactly when
+     sample of each; `billable` (`:1661`) with its `blockers` (`:1663`, the
+     kinds at `:1450`), empty exactly when
      the scan is billable; and what a bill needs to be trusted, namely every
      listed root's objects, bytes and requests, the roots skipped and why, the
      catalog's state, and the start and finish times. The types are plain data
-     and serialize with `serde`. `Lister` (`:941`) is the scan's only I/O:
+     and serialize with `serde`. `Lister` (`:1040`) is the scan's only I/O:
      `list` returns a `ListedPage` with an optional continuation, which the scan
-     follows to the last page (`:1772`), for at most
+     follows to the last page (`:1889`), for at most
      `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
      a lister whose continuations never end fails its root at the limit).
-     `ObjectStoreLister::open(&roots)` (`:1011`) is the production lister, one `ProximaObjectStore` per configured
+     `ObjectStoreLister::open(&roots)` (`:1111`) is the production lister, one `ProximaObjectStore` per configured
      directory.
      *** _Where each root is read, and what was confirmed written under it._
      The module's documentation holds the same list as a table.
@@ -1913,10 +1913,10 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
      comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
      rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
-     *** _Tests._ One hundred and one unit tests in all: forty-six in the module
-     (`src/storage/storage_listing.rs:1951`) and fifty-five in the engine's
+     *** _Tests._ One hundred and five unit tests in all: fifty in the module
+     (`src/storage/storage_listing.rs:2068`) and fifty-five in the engine's
      (`src/storage/object_attribution.rs:2029`), the later ones in each added
-     with the third, fourth, fifth and sixth reviews, run by the root unit lane with
+     with the third to the seventh reviews, run by the root unit lane with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
      `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
      inventory from the same builders on an object-store bucket (the engine's
@@ -1924,15 +1924,17 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      against a table labelled without the engine. Each test's doc comment names
      the assertion that fails without the behaviour it pins.
 +
-     _Mutation probes_ (run on 2026-12-09 and 2026-12-10 against `b20f54e97`, the head before the last rebase, whose code the rebase did not change (the audit probe again alone after its first build failed on a broken pipe, and the link probe again on `a0bc6241c`, following links and skipping a broken one as the object-store crate walks); each applied alone, run with
+     _Mutation probes_ (run on 2026-12-09 and 2026-12-10 against `3e18a70ac` for the thirteen that round 8 added or rewrote, and against `b20f54e97` in round 7 for the others, which mutate code round 8 did not change (the audit probe again alone after its first build failed on a broken pipe); each applied alone, run with
      `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`,
-     the scan's forty-six tests and the engine's fifty-five each time, then reverted;
+     the module's tests of the head it ran on each time (fifty and fifty-five on
+     `3e18a70ac`, forty-six and fifty-five on `b20f54e97`), then reverted;
      every probe turned at least one test red):
 +
      * deduplication off: `a_bucket_spelled_in_another_case_is_one_bucket`,
        `a_bucket_under_two_spellings_is_listed_once`,
        `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
        `a_repeated_continuation_fails_the_root`,
+       `a_root_that_is_a_link_to_another_root_is_counted_once`,
        `an_object_under_a_nested_root_is_counted_once`,
        `the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill`,
        `totals_are_exact_on_a_realistic_inventory`;
@@ -2039,7 +2041,6 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
        `a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`,
        `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`;
      * a `file` URL with one slash or with `localhost` not refused:
-       `a_file_url_not_written_file_slash_slash_slash_is_refused`,
        `a_file_url_the_server_would_not_agree_on_is_refused`;
      * a `file` URL with an authority not refused as one:
        `a_file_url_the_server_would_not_agree_on_is_refused`;
@@ -2145,6 +2146,23 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
        `a_file_url_not_written_file_slash_slash_slash_is_refused`;
      * the local walk following symbolic links:
        `the_production_lister_does_not_follow_links_out_of_a_local_root`;
+     * a local file the crate cannot name skipped instead of failing its root:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
+     * a file removed during the walk failing its root:
+       `an_entry_removed_while_the_walk_reads_it_is_skipped`;
+     * a directory removed during the walk failing its root:
+       `an_entry_removed_while_the_walk_reads_it_is_skipped`,
+       `the_production_lister_does_not_follow_links_out_of_a_local_root`;
+     * a walk error naming the root instead of the path it was read at:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
+     * a local file told by its key alone:
+       `a_root_that_is_a_link_to_another_root_is_counted_once`;
+     * a `file:///` URL with `%` in its path not refused:
+       `a_file_url_with_a_percent_or_an_empty_segment_is_refused`;
+     * a `file:///` URL with an empty segment not refused:
+       `a_file_url_with_a_percent_or_an_empty_segment_is_refused`;
+     * a file whose name ends in `#` and digits listed:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
      * the case of a GCS bucket kept:
        `a_container_that_cannot_differ_in_case_is_one_container`,
        `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
@@ -2449,6 +2467,54 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      `fabric.microsoft.com` are one account to the engine; the engine accepts
      `az://container@account` with a bare account, which the crate refuses, so
      a root written that way fails to list (a blocker).
+     +
+     *** _The seventh review (2026-12-10), and what it changed._ A fresh
+     independent review of `560ca4dd4` confirmed, by running, that the
+     findings of the sixth review are fixed. It found the scan's own walk of a
+     local directory, new in that round, wrong in two ways, and a double count
+     older than it. Each is a test that failed on `560ca4dd4` and is fixed in
+     the commit after it:
+     +
+     . _A local file the crate cannot name was dropped._ A name with a control
+     character is no key to the object-store crate
+     (`object_store::path::Path::from_url_path` refuses it), whose listing
+     fails there. The walk skipped the file and billed the root without its
+     bytes. It fails the root now, naming the file; the crate's one skip, a
+     name ending in `#` and digits, is kept
+     (`a_local_file_the_crate_cannot_name_fails_its_root`).
+     +
+     . _A file removed during the walk failed its root._ The server writes and
+     removes temporary files under its roots while it runs. The walk passed
+     `NotFound` up: with a writer running, 172 of 300 scans in the review were
+     not billable, where the crate's listing failed none. The walk skips an
+     entry removed while it reads it, as the crate does (`convert_entry` and
+     `convert_walkdir_result`, `local.rs`), and an error names the path it was
+     read at, not the root (`an_entry_removed_while_the_walk_reads_it_is_skipped`,
+     whose lister removes a file and a directory between `read_dir` and the
+     read of their type and size). The review's reproduction gives 0 of 300
+     now.
+     +
+     . _A root that is a symbolic link to another root counted every file
+     twice._ `data_dir=/data` beside `file:///mnt/data`, with `/data` a link
+     to `/mnt/data`, are two directories, and each file has a key in both.
+     Resolving the link would not do: the catalog records each collection's
+     location in the server's configured spelling and the engine compares the
+     two as text, so every collection of a server whose data directory sits
+     under a link (`/tmp` on macOS) would fall outside its location. A local
+     file is told by its device and inode as well as its key instead: the
+     repeat goes on the duplicates line, the copy listed first is attributed,
+     and a hard link is one file
+     (`a_root_that_is_a_link_to_another_root_is_counted_once`).
+     +
+     . _Two `file:///` spellings were read two ways._ The first stack writes
+     `file:///srv/%64` as `/srv/%64`; the crate decodes it to `/srv/d`.
+     `file:///srv//x` is one directory to both, but the walk names its files
+     `srv/x/…` where the engine reads the root as `srv//x`, so none would be
+     under it. Both are refused with their reason
+     (`a_file_url_with_a_percent_or_an_empty_segment_is_refused`).
+     +
+     . _The walk blocked the runtime._ It read the filesystem with blocking
+     calls inside an async `list`. It runs on a blocking thread now.
      +
      *** _Not built in this slice._ The independent inventory and the 5% coverage
      check; the comparison of each tenant's total with the live counter (slice
