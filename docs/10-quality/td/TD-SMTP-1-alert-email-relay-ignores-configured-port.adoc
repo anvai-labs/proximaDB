@@ -51,8 +51,8 @@ needs a real SMTP account, so nothing in CI exercises this path.
   for STARTTLS (587), chosen by an explicit `tls` field on `EmailConfig` (`implicit` |
   `starttls`; default by port: 465 ⇒ implicit, otherwise STARTTLS). `builder_dangerous` (no
   TLS) only behind an explicit `tls = "none"` for local relays, never as a fallback.
-. Do not call the blocking `SmtpTransport` from `spawn_blocking` per recipient; one transport
-  per send is enough (the current loop builds one per recipient).
+. Build one transport per send, not one per recipient (the current loop at
+  `notifications.rs:262-293` builds a new one for each recipient).
 
 == Tests
 

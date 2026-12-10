@@ -2081,8 +2081,10 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   own store with `object_store::parse_url` (`src/storage/engines/nova/nova_ranged_reader.rs:65`,
   `:127`, `:170`).
 * *Correction to step 12, "Encoded keys".* A raw `.` segment on a filesystem path is not "a
-  traversal step one level up": it names the same level, so `data/./ns/…` and `data/ns/…` are one
-  directory. The fix for the tenant id `.` is filed as
+  traversal step one level up": it names the same level, so tenant `.`'s `data/./{ns}/{coll}/…`
+  is the path `data/{ns}/{coll}/…`, inside tenant `ns`'s prefix. Its keys overlap tenant `ns`'s
+  only if the ids happen to line up, but every prefix operation on tenant `ns` (LIST, this
+  step's bill, a drop) also covers them. The fix for the tenant id `.` is filed as
   link:TD-TENANTID-1-dot-tenant-id-passes-both-validators.adoc[TD-TENANTID-1].
 * *Relational WAL (step 13).* The fix the step leaves out is owned by
   link:TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[TD-RELWAL-1].

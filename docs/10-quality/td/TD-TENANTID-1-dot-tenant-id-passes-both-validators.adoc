@@ -26,11 +26,15 @@ What that key does depends on the backend (by reading; not run):
 * **Object stores through `object_store::path::Path::from`** percent-encode a segment that is
   exactly `.` (TD-METERDIR-1 step 12 cites `object_store` 0.14.2 `src/path/parts.rs:76-103`), so the
   key is `data/%2E/…`: no aliasing, but the step-12 listing cannot attribute it.
-* **A filesystem path** treats `.` as the current directory: `data/./ns/coll` names the same
-  directory as `data/ns/coll`, which is where tenant `ns`'s namespace `coll` lives. Whether the
-  local backend passes the segment to the OS unnormalised was not traced. TD-METERDIR-1 step 12
-  describes the raw segment as "a traversal step one level up"; it is the same level, which is
-  what makes the alias.
+* **A filesystem path** treats `.` as the current directory, so tenant `.`'s
+  `data/./{ns}/{coll}/…` is the path `data/{ns}/{coll}/…`: every segment moves up one slot, and
+  tenant `.`'s namespace `ns` sits where tenant `ns`'s tree starts. The keys collide with
+  another tenant's data only if the ids happen to line up (tenant `ns` holding a namespace named
+  `{coll}` with the same object names below it). The concrete harm is that every prefix operation
+  on tenant `ns` (a LIST, the step-12 storage bill, a drop) also covers tenant `.`'s keys. Whether
+  the local backend passes the segment to the OS unnormalised was not traced. TD-METERDIR-1 step
+  12 calls the raw segment "a traversal step one level up"; the path itself does not go up, it
+  stays at the same level, and that is why tenant `.`'s keys land under another tenant's prefix.
 
 == Fix
 

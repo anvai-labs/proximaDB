@@ -7,7 +7,7 @@
 
 [cols="1,3"]
 |===
-| Status | **Proposed (2026-12-10).** Awaiting the owner's answers to the questions below. No code yet.
+| Status | **Accepted (2026-12-10).** The owner decided the open questions ("continue as recommended"), recorded under <<decisions>>. No code yet.
 | Date | 2026-12-10
 | Deciders | Vijaykumar Singh
 | Implements | link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] fix steps 5 (count physical requests), 7 (retire the engine estimates), 8 (verify read accounting), 9 (close the bypass) and 10 (plumb the tenant). Step 6 (tier at rest and on read) is scoped only as far as the ledger field it needs.
@@ -16,39 +16,34 @@
 
 toc::[]
 
-== Questions for the owner
+[[decisions]]
+== Decisions (2026-12-10)
 
-Each has a recommendation; the decision below assumes it until answered.
+The questions this record was filed with, as the owner decided them on 2026-12-10 ("continue as
+recommended"):
 
-. *Failed requests.* Record every attempt with its status class (2xx, 3xx, 4xx, 5xx,
-  transport error) and leave which classes are priced to the control plane's rate card, which
-  is outside this repository? _Recommended: yes._ The OSS side emits neutral counts only
-  (the convention stated at `src/storage/flush_materializer.rs:752-755`).
-. *Retries.* `object_store` retries inside its client; each attempt reaches the provider. Count
-  each attempt as its own entry? _Recommended: yes_, because the provider sees each one.
-. *The GCS leaf backend.* `src/storage/persistence/filesystem/gcs_store.rs` talks to GCS through
-  the `google_cloud_storage` SDK (`:41`, `:263-293`) and a raw `reqwest::Client` for the JSON
-  metadata plane (`:83-100`), not through `object_store`, so the HTTP seam chosen here does not
-  reach it. Either (a) move that backend onto `object_store`'s `GoogleCloudStorage` (the second
-  stack already builds one for `gs://` URLs through `parse_url_opts`,
-  `crates/storage/proximadb-object-store/src/lib.rs:126`), or (b)
-  record its requests at each of its methods. _Recommended: (a)_ if the reasons its module docs
-  give for the SDK (`gcs_store.rs:28-40`, fake-gcs verification) can be met; otherwise (b), as
-  a named, tested exception.
-. *The operator line's identity.* TD-METERDIR-1 step 10 notes that the system has no
-  identifier for the operator. Use the reserved segment `_operator` (already refused as a user id
-  by `DrPathBuilder::validate_id`, `src/storage/trait_components/path_resolver.rs:1300-1310`) as
-  the `tenant_id` label, with a separate `reason` label? _Recommended: yes._
-. *A request with no owner at the boundary.* By the 2026-11-28 answer, accounting never fails
-  the I/O. Record it on the operator line with reason `unscoped`, and make it an error only in a
-  test-only strict mode that CI runs? _Recommended: yes._
-. *Who owns a cross-tenant read.* A query is charged to the requesting tenant's trace. A read of
-  another tenant's granted collection (TD-TIER-1 residency grants) would be charged to the
-  reader. Confirm that, or charge the collection's owner?
-. *Tier on a GET.* The HTTP layer sees the tier on a PUT (the request header) but not reliably on
-  a GET. Take the read tier from the segment directory record that step 6 adds, joined after the
-  fact, rather than from response headers? _Recommended: yes_ (response-header behaviour per
-  provider was not verified for this record).
+. *Failed requests: every attempt is recorded with its status class* (2xx, 3xx, 4xx, 5xx,
+  transport error). Which classes are priced is the rate card's decision, outside this
+  repository; the OSS side emits neutral counts only (the convention stated at
+  `src/storage/flush_materializer.rs:752-755`).
+. *Retries: each attempt is its own entry*, because the provider sees each one.
+. *The GCS leaf backend* (`src/storage/persistence/filesystem/gcs_store.rs`: the
+  `google_cloud_storage` SDK, `:41`, `:263-293`, plus a raw `reqwest::Client` for the JSON metadata
+  plane, `:83-100`, so the HTTP seam does not reach it) *moves onto `object_store`'s
+  `GoogleCloudStorage`* (the second stack already builds one for `gs://` URLs through
+  `parse_url_opts`, `crates/storage/proximadb-object-store/src/lib.rs:126`), provided the
+  fake-gcs verification its module docs require (`gcs_store.rs:20-37`) still works. If it does not,
+  each of its methods is instrumented instead, and the PR states which of the two it did.
+. *The operator line* uses the reserved segment `_operator` (already refused as a user id by
+  `DrPathBuilder::validate_id`, `src/storage/trait_components/path_resolver.rs:1306`) as the
+  `tenant_id` label, with a separate `reason` label.
+. *A call with no owner at the boundary* is recorded as `_operator` with reason `unscoped`, never
+  failed. It is an error only under a test-only strict mode, and CI runs that mode.
+. *A read of another tenant's granted collection is paid by the reader* (the requesting trace's
+  tenant). The owner gave no explicit answer to this question; it was defaulted on the 2026-11-28
+  rule that cost goes to the tenant that caused it, and it can be reversed.
+. *The tier of a GET comes from the segment directory record* that TD-METERDIR-1 step 6 adds,
+  joined after the fact, not from response headers.
 
 == Context
 
@@ -60,7 +55,7 @@ section keeps only what the decision rests on.
 . *The `FileSystem` stack.* `FilesystemFactory::get_filesystem`
   (`src/storage/persistence/filesystem/mod.rs:725`) returns a leaf backend. The S3 and Azure
   leaves build `object_store` clients with `AmazonS3Builder` (`aws_s3.rs:105-127`) and
-  `MicrosoftAzureBuilder` (`azure_blob.rs:140-175`); GCS uses its own SDK (question 3). The
+  `MicrosoftAzureBuilder` (`azure_blob.rs:140-175`); GCS uses its own SDK (decision 3). The
   leaves record reads into the per-query trace through `record_physical_full_read`,
   `record_physical_range_read` and `traced_request` (`filesystem/mod.rs:323-371`). Nothing on
   this stack records a PUT or a DELETE for billing.
@@ -127,7 +122,7 @@ calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
   else. A guard script (the ADR-039 allow-list pattern) fails when `AmazonS3Builder`,
   `MicrosoftAzureBuilder`, `GoogleCloudStorageBuilder`, `object_store::parse_url` or
   `parse_url_opts` appears outside the factory file, and joins `make work-commit-check`.
-. **The GCS leaf backend** is the one path the connector cannot see (question 3); until it is
+. **The GCS leaf backend** is the one path the connector cannot see (decision 3); until it is
   moved or instrumented it is listed as an exception in the guard and in this record.
 
 Rejected placements are under <<alternatives>>.
@@ -140,13 +135,24 @@ One `HttpService::call` is one entry:
 |===
 | Field | Value
 | `provider` | `s3`, `azure`, `gcs` (from the factory; `object_store`'s `ObjectBackendKind` detection, `lib.rs:254`, is reused)
-| `kind` | Classified from method, query string and headers: `get`, `get_range` (a `Range` header), `head`, `put`, `put_conditional` (`If-None-Match` / `If-Match`), `copy` (`x-amz-copy-source` / `x-ms-copy-source`), `multipart_create`, `multipart_part` (S3 `partNumber`+`uploadId`; Azure `comp=block`), `multipart_complete` (S3 `POST ?uploadId`; Azure `comp=blocklist`), `multipart_abort`, `delete`, `delete_bulk` (S3 `POST ?delete`; Azure batch), `list_page` (S3 `list-type=2`, Azure `comp=list`, GCS objects list), `other`. An unrecognised shape is `other`: counted, never dropped, and itself counted so a new `object_store` version's request shapes show up in a test, not on a bill.
-| `status` | `2xx` / `3xx` / `4xx` / `5xx` / `transport` (question 1)
+| `kind` | Classified from method, query string and headers: `get`, `get_range` (a `Range` header), `head`, `put`, `put_conditional` (`If-None-Match` / `If-Match`), `copy` (`x-amz-copy-source` / `x-ms-copy-source`), `multipart_create`, `multipart_part` (S3 `partNumber`+`uploadId`; Azure `comp=block`), `multipart_complete` (S3 `POST ?uploadId`; Azure `comp=blocklist`), `multipart_abort`, `credential` (D2a), `delete`, `delete_bulk` (S3 `POST ?delete`; Azure batch), `list_page` (S3 `list-type=2`, Azure `comp=list`, GCS objects list), `other`. An unrecognised shape is `other`: counted, never dropped, and itself counted so a new `object_store` version's request shapes show up in a test, not on a bill.
+| `status` | `2xx` / `3xx` / `4xx` / `5xx` / `transport` (decision 1)
 | `bytes_out` | request body length (PUT, part)
 | `bytes_in` | response `Content-Length` when present; otherwise the body length counted as it streams
-| `tier` | on PUT/copy, from the `x-amz-storage-class` / `x-ms-access-tier` header the canonical `ObjectAccessTier` mapping already sets (ADR-036); empty otherwise (question 7)
-| `owner` | `Tenant(id)` or `Operator(reason)` (D3)
+| `tier` | on PUT/copy, from the `x-amz-storage-class` / `x-ms-access-tier` header the canonical `ObjectAccessTier` mapping already sets (ADR-036); empty otherwise (decision 7)
+| `owner` | `Tenant(id)` or `Operator(reason)` (D3); emitted as the `tenant_id` label (`_operator` for the operator line) plus a `reason` label, empty for a tenant
 |===
+
+**D2a. Credential requests are never billed to a tenant.** The builders hand the same connector
+to their credential clients, so those requests cross `HttpService::call` too: AWS instance
+metadata, task-role and web-identity/STS providers (`object_store` 0.14.2
+`src/aws/builder.rs:1212`, `:1224`, `:1239`, `:1254`, `:1277`), Azure Entra/managed-identity token
+providers (`src/azure/builder.rs:1070`, `:1151`, `:1186`, `:1220`), and GCS OAuth token providers
+(`src/gcp/builder.rs:608-625`). The connector classifies them by endpoint (the instance-metadata
+addresses, STS, `login.microsoftonline.com` and the configured authority host,
+`oauth2.googleapis.com` and the GCE metadata server) as kind `credential` and records them on the
+operator line with reason `auth`, whatever trace is active: a token refresh is triggered by
+whichever tenant's request happens to find the token expired, and is not that tenant's cost.
 
 Consequences for the two read-meter defects: a multi-range read is counted as the GETs actually
 sent after coalescing, and a LIST is counted per page on every provider, by construction. Both
@@ -187,12 +193,41 @@ assumed here.
   `ObjectStore` decorator whose only job is ownership: `put_multipart_opts` captures
   `current_handle()` and returns a `MultipartUpload` wrapper whose `put_part`, `complete` and
   `abort` futures are wrapped in `scope_with_handle(captured, …)`, so the scope travels inside the
-  spawned future. The decorator counts nothing. No other spawn on a request path was found in
+  spawned future. The decorator counts nothing. It must not change how the store is detected:
+  `ObjectBackendKind::detect` matches the Display with `contains` (`lib.rs:51-62`) and is
+  unaffected, but `detect_conditional_replace_with` (`lib.rs:187-199`) matches an anchored
+  `starts_with` after `strip_transparent_wrappers` (`lib.rs:146-160`) removes only `LimitStore(` and
+  `ThrottledStore(`, and an unknown wrapper reads as "no conditional replace". Left alone, the
+  decorator would quietly turn S3, Azure and GCS catalog commits into create-only. So the
+  decorator's Display is `MeterOwnerStore(<inner>)` and `strip_transparent_wrappers` strips that
+  prefix too. No other spawn on a request path was found in
   `object_store`'s non-test sources (grep of `spawn` in `upload.rs`, `buffered.rs`,
   `client/`, `aws/`, `azure/`); our own `tokio::spawn` of storage I/O without a scope is what the
   strict mode below catches.
-. **Background work** opens a scope where it starts, with an explicit owner and a route label
-  `bg:<kind>`: flush (`flush_materializer.rs`, which already holds `plan.tenant_id`, `:762`),
+. **Emission: when the counts reach billing.** Billing is emitted only when
+  `instrument_with_stable_tenant` ends: it snapshots the trace and calls the billing observer
+  inside the scope (`io_trace.rs:2340-2373`); `scope()` and `scope_with_handle` (`:2276-2293`)
+  never emit. Three rules follow:
+  ** *Owner scopes emit.* Background work is wrapped in `instrument_with_stable_tenant` itself,
+     never in a bare `scope()`. The trace gains an operator-reason field, stamped at entry the way
+     the tenant is (`set_tenant`, `:736-747`), so an operator scope emits `_operator` with its
+     reason. No second scope primitive is added.
+  ** *The process-level sink.* An entry with no trace at all (`unscoped`, `auth`) is recorded by
+     the connector's injected recorder straight into the same metric family the billing observer
+     writes, `proximadb_object_store_provider_requests_total` / `…_provider_bytes_total` in
+     `src/metrics/consumption_metrics.rs`, with `tenant_id="_operator"` and its reason. That
+     family is the ledger of record; an `IoTrace` is only a per-scope accumulator that drains into
+     it at the end of the scope. Both paths increment the same counters, so there is still one
+     ledger.
+  ** *Late entries.* An entry can arrive after its trace was emitted: a request issued through a
+     captured handle after the owning `instrument` returned, or response-body bytes still
+     streaming. The trace is marked closed when it emits. Recording into a closed trace sends
+     the entry to the process-level sink, labelled with the trace's tenant (or operator reason)
+     and `reason="late"`, so it is neither lost nor counted twice. A streamed GET is recorded at
+     its response head (request count, `bytes_out`); its `bytes_in` count as the body is read, and
+     bytes read after the close follow the late path.
+. **Background work** opens an owner scope (above) where it starts, with an explicit owner and a
+  route label `bg:<kind>`: flush (`flush_materializer.rs`, which already holds `plan.tenant_id`, `:762`),
   compaction and `retire_compaction_input`, the directory publish
   (`refresh_directory_after_flush`, `refresh_centroid_directory`), the staged commit
   (`finalize_atomic_operation`), and metadata GC. A collection's work is owned by the collection's
@@ -249,7 +284,7 @@ Azurite job (`ci.yml:2937`, `object-store-restart-recovery`).
 
 | **PR-1 (the seam, lands first)**
 | `provider_store` factory; `MeteringHttpConnector` with classification; shadow counters on `IoTrace` and the new metric families; operator line with reasons; test-only strict gate and its registry row; the builder guard in `work-commit-check`.
-| Fake-provider tests per `kind` (a 3-page LIST = 3 entries; a coalesced `get_ranges` = the GETs sent; a multipart upload = create + N parts + complete; a retried 503 = 2 entries); an unscoped call is `_operator/unscoped`, and an error under strict mode; the guard goes red on a builder added outside the factory (observed, then removed); the server binary builds with `--features aws,azure,gcp`.
+| Fake-provider tests per `kind` (a 3-page LIST = 3 entries; a coalesced `get_ranges` = the GETs sent; a multipart upload = create + N parts + complete; a retried 503 = 2 entries); an unscoped call is `_operator/unscoped`, and an error under strict mode; a credential refresh (a fake token endpoint that expires the token mid-test) produces a `credential` entry on `_operator/auth` and no tenant entry; a late entry (a request issued through a captured handle after its `instrument` returned) is counted exactly once, under that tenant with `reason="late"`; `supports_conditional_replace()` and `backend()` return the same values for factory-built S3, Azure and GCS stores as for the unwrapped stores; the guard goes red on a builder added outside the factory (observed, then removed); the server binary builds with `--features aws,azure,gcp`.
 
 | PR-2
 | Background scopes: flush, compaction and input retirement, directory publish, staged commit, metadata GC; operator scopes for catalog root, WAL manifest log, event log, metering writes.
@@ -268,7 +303,7 @@ Azurite job (`ci.yml:2937`, `object-store-restart-recovery`).
 | One flush bills each request once; a test fails if `"flush_write"` or `"write_parquet"` is emitted again.
 
 | PR-6
-| GCS leaf backend per question 3.
+| GCS leaf backend per decision 3.
 | The guard's GCS exception is removed; the fake-provider suite covers a GCS-shaped LIST.
 |===
 

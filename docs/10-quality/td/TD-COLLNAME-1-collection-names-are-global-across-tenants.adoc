@@ -67,7 +67,7 @@ Scoping only the existence check would make things worse:
   (`multi_tenant_taken_collection_name_is_a_conflict_e2e`) then flips its cross-tenant
   409 assertion to success.
 
-== Design (2026-12-10, Proposed)
+== Design (2026-12-10, Accepted 2026-12-10)
 
 Read on develop `3024c6acb`. The goal: two tenants can each hold a collection called `x`; a
 tenant can never see, resolve, write to, overwrite or drop another tenant's `x`, on any surface.
@@ -77,19 +77,19 @@ This stays a TD design section rather than an ADR: it introduces no new seam, it
 the tenant-prefixed key of TD-CAT-2 (its S3a slice) and applies ADR-0083 (the composite identity is the sole
 identity) to name resolution.
 
-=== Questions for the owner
+=== Decisions (Accepted 2026-12-10)
 
-. *Existing assets under the bare key.* Pre-GA rule: no compatibility gate. Choose between
-  (a) the server refuses to start while any collection asset sits under an untenanted namespace,
-  naming a one-shot re-key command in `apps/proximadb-migrate`, or (b) a read fallback to the
-  bare key (what "What closing it takes" step 1 says today). _Recommended: (a)_, because a read
-  fallback is exactly the global-name lookup this TD removes, and it would have to stay forever.
-. *A collection id used across tenants.* Ids (UUIDs) stay global and unique. When tenant B asks
-  for A's collection by A's id, answer "not found" (as `get_collection_with_tenant_context` does
-  now), never "forbidden", so ids reveal nothing. _Recommended: yes._
-. *System-scope name lookups.* Background and recovery code should carry ids. A system-scope
-  lookup by *name* becomes an error when two tenants hold that name. _Recommended: yes_, and
-  PR-2 below converts the remaining name-carrying system callers to ids.
+The owner accepted this design on 2026-12-10 ("continue as recommended"):
+
+. *Existing assets under the bare key: refuse to boot, no read fallback.* The server refuses to
+  start while any collection asset sits under an untenanted namespace and names a one-shot re-key
+  command in `apps/proximadb-migrate`. A read fallback would be exactly the global-name lookup
+  this TD removes. This replaces "with a read fallback" in step 1 of "What closing it takes".
+. *A cross-tenant lookup by id answers "not found", never "forbidden"*, as
+  `get_collection_with_tenant_context` does now, so an id reveals nothing. Ids (UUIDs) stay global
+  and unique.
+. *A system-scope lookup by name errors when two tenants hold the name*, and the system callers
+  that still carry names move to ids (PR-2).
 
 === The resolvers today
 
@@ -143,6 +143,18 @@ Every place that turns a name into a collection, and whether it is tenant-scoped
 | Through `get_collection_with_tenant_context` or a tenant argument
 | Scoped only as far as the filter-after-global-lookup row above.
 
+| `CollectionService::collection_for_tenant` (`src/services/collection/manager.rs:936-948`), which backs the port's `get_collection` (`:8535`)
+| Filter after a global lookup
+| Builds the request tenant's context and calls `get_collection_with_tenant_context`, so it inherits that row's global-then-filter shape.
+
+| `RecordOpsService::resolve_collection_id_internal` (`src/api_handlers/record_ops_service.rs:435`), `resolve_collection_id_and_name` (`:459`), `resolve_collection_identity_for_tenant` (`:483`)
+| Filter after a global lookup
+| Resolve through `collection_for_tenant` (`:446`, `:469`), so the same shape.
+
+| `CatalogManager::resolve_table_scoped` (`crates/control/proximadb-catalog/src/manager.rs:960-968`)
+| Scoped, with a fallback
+| When the tenant's own namespace has no entry of that name, it falls back to the bare, untenanted key if that entry records a collection visible to the tenant. PR-1 removes this fallback, as decision 1 requires.
+
 | External collections: `ExternalCollectionRegistry::get_by_name(name, tenant)` (`src/services/external_collection/registry.rs:95`, called at `service.rs:696`)
 | **Yes**
 | Already keyed by `(name, tenant)`; the model for the rest.
@@ -191,7 +203,7 @@ first task of PR-1; if either is name-keyed it joins PR-1's scope.
 | PR | Content | Acceptance
 
 | **PR-1 (the seam, lands first)**
-| AXIS / storage-path census (above); `resolve(scope, identifier)`; unconditional tenant-scoped catalog key; scoped existence check; the scan-by-name removed; gate retired; boot refusal and the `proximadb-migrate` re-key command.
+| AXIS / storage-path census (above); `resolve(scope, identifier)`; unconditional tenant-scoped catalog key; scoped existence check; the scan-by-name removed; the bare-key fallback in `resolve_table_scoped` removed; gate retired; boot refusal and the `proximadb-migrate` re-key command.
 | Unit: two tenants create `x`; each resolves its own id; B resolving A's id is `None`; a `System` name lookup with two holders is an error. `multi_tenant_taken_collection_name_is_a_conflict_e2e` (`tests/multi_tenant_ownerless_create_e2e.rs:581`) flips from 409 to created, and same-tenant stays 409. `tenant_namespaces_isolate_same_named_namespace` (`manager.rs:6815`) is rewritten to the new rule. Boot with a bare-key asset refuses; after the re-key command it starts.
 
 | PR-2
