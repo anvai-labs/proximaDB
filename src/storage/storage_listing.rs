@@ -67,7 +67,10 @@
 //! one whose scheme is not lower case (`FILE:///srv/x`), which the factory
 //! reads off its text as written (`FilesystemFactory::resolve_path`). A
 //! listing cannot say which directory any of them names. A `file` URL is
-//! listable only as it is written `file:///`. A value no object store opens,
+//! listable only as it is written `file:///`, with no `%` in its path and no
+//! empty segment: the first stack writes `%64` as written where the crate
+//! decodes it to `d`, and the walk names the files of `file:///srv//x`
+//! `srv/x/…` where the engine reads the root as `srv//x`. A value no object store opens,
 //! one the object-store crate's own builder refuses, is refused the same way
 //! ([`ConfiguredBase::read_url`]). Nothing configured is dropped silently:
 //! every root appears exactly once in a scan, either in
@@ -93,7 +96,13 @@
 //! so [`ObjectStoreLister`] returns the whole root as one page and the scan
 //! never pages twice. A local directory is not listed through a store: the
 //! production lister walks it itself and follows no symbolic link, where the
-//! crate's own lister follows them. The crate's paging inside one call is
+//! crate's own lister follows them. Like the crate's, the walk skips an entry
+//! removed while it reads the directory (the server writes and removes
+//! temporary files under its roots while it runs) and a file whose name ends
+//! in `#` and digits, and it fails the root at a file the crate can give no
+//! key (a name with a control character), naming the file: the crate fails
+//! its listing there, and dropping the file would bill the root without its
+//! bytes. The walk runs on a blocking thread. The crate's paging inside one call is
 //! not bounded by [`ScanOptions::max_pages_per_directory`], which counts the
 //! requests made through the [`Lister`]. Consequently the request count in a result is the number
 //! of listing requests made **through the [`Lister`]**: exact for a lister
@@ -144,6 +153,13 @@
 //! manifest's base and the WAL root are one directory). The engine reads each
 //! key under both roles and answers one way, or returns `ConflictingBaseRoles`,
 //! which is an unresolved key; the roles alone block nothing. An object under a root nested inside another is counted once.
+//! A local file is told by its device and inode as well as its key, so a
+//! root that is a symbolic link to another root (`data_dir=/data` beside
+//! `file:///mnt/data`, `/data` a link to `/mnt/data`), or a hard link, counts
+//! the file once, under the spelling listed first. Each root keeps its
+//! configured spelling: the catalog's locations are compared with it, so
+//! resolving the link would put every collection of a server whose data
+//! directory sits under a link (`/tmp` on macOS) outside its location.
 //! Every object a root returned is totalled, including those a page brought
 //! in before a later page failed, and the result carries the identity a
 //! reader can check: the sum of the roots' objects minus
@@ -439,8 +455,26 @@ fn refused_file_url(trimmed: &str) -> Option<String> {
     if parsed.path().is_empty() || parsed.path() == "/" {
         return None;
     }
-    if trimmed.starts_with("file:///") {
-        None
+    if let Some(path) = trimmed.strip_prefix("file://")
+        && path.starts_with('/')
+    {
+        if path.contains('%') {
+            Some(
+                "a file URL whose path holds `%`: the first storage stack writes `%64` as \
+                 written and the object-store crate decodes it to `d`, so the two name two \
+                 directories; write the path without an escape"
+                    .to_string(),
+            )
+        } else if path.contains("//") {
+            Some(
+                "a file URL with an empty segment (`//`): the walk names its files without \
+                 it while the engine reads the root with it, so no file would be under its \
+                 root; write each separator once"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
     } else {
         Some(
             "a file URL not written `file:///`, in lower case: the server's two storage \
@@ -452,6 +486,11 @@ fn refused_file_url(trimmed: &str) -> Option<String> {
         )
     }
 }
+
+/// Called with each entry of a local walk before the walk reads the entry's
+/// type: a test removes the entry here to stand for a file the server removes
+/// while the walk runs. `None` in production.
+type BeforeEntry = Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>;
 
 /// A local directory's root, from its `file:///` URL.
 fn local_root(url: &str) -> Result<Opened, String> {
@@ -468,61 +507,115 @@ fn local_root(url: &str) -> Result<Opened, String> {
 /// Every regular file below a local root, as the object-store crate's lister
 /// would name and measure it, with no symbolic link followed and none listed.
 /// A key is the file's path from the filesystem root, the local container.
-fn walk_local(root: &std::path::Path) -> Result<Vec<ListedObject>, String> {
+fn walk_local(
+    root: &std::path::Path,
+    before_entry: &BeforeEntry,
+) -> Result<Vec<ListedObject>, String> {
     let mut objects = Vec::new();
-    walk_directory(root, &mut objects).map_err(|error| format!("{}: {error}", root.display()))?;
+    walk_directory(root, before_entry, &mut objects)?;
     Ok(objects)
 }
 
+/// One directory of a local walk. An entry removed while the walk reads it
+/// is skipped, as the object-store crate skips it (`local.rs`,
+/// `convert_entry` and `convert_walkdir_result` take `NotFound` for nothing):
+/// the server writes and removes temporary files under its roots while it
+/// runs. Any other error fails the walk and names the path it was read at.
 fn walk_directory(
     directory: &std::path::Path,
+    before_entry: &BeforeEntry,
     objects: &mut Vec<ListedObject>,
-) -> std::io::Result<()> {
+) -> Result<(), String> {
+    let failed =
+        |path: &std::path::Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     // A directory that does not exist lists empty, as it does through the
     // crate: a root the server has not created yet is no failed root.
     let entries = match std::fs::read_dir(directory) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
+        Ok(entries) => entries,
+        Err(error) if gone(&error) => return Ok(()),
+        Err(error) => return Err(failed(directory, error)),
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(failed(directory, error)),
+        };
+        let path = entry.path();
+        if let Some(hook) = before_entry {
+            hook(&path);
+        }
         // The type of an entry of `read_dir` is read without traversing a
         // symbolic link.
-        let kind = entry.file_type()?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(failed(&path, error)),
+        };
         if kind.is_symlink() {
             continue;
         }
-        let path = entry.path();
         if kind.is_dir() {
-            walk_directory(&path, objects)?;
-        } else if kind.is_file()
-            && let Some(key) = local_key(&path)
-        {
+            walk_directory(&path, before_entry, objects)?;
+        } else if kind.is_file() {
+            let Some(key) = local_key(&path)? else {
+                continue;
+            };
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(failed(&path, error)),
+            };
             objects.push(ListedObject {
                 key,
-                bytes: entry.metadata()?.len(),
+                bytes: metadata.len(),
+                file: file_identity(&metadata),
             });
         }
     }
     Ok(())
 }
 
+/// The device and inode of a local file.
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// No identity where the platform gives none: a file is then told by its key.
+#[cfg(not(unix))]
+fn file_identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 /// The key the object-store crate's lister gives a local file: its path from
-/// the filesystem root, as the crate's `Path`. `None` where the crate gives
-/// none.
-fn local_key(path: &std::path::Path) -> Option<String> {
-    let url = Url::from_file_path(path).ok()?;
-    let key = object_store::path::Path::from_url_path(url.path()).ok()?;
-    // The crate lists no file whose name ends in `#` and digits
-    // (`is_valid_file_path`, `local.rs`).
-    let name = key.filename()?;
+/// the filesystem root, as the crate's `Path`. `Ok(None)` for a file the
+/// crate skips, one whose name ends in `#` and digits (`is_valid_file_path`,
+/// `local.rs`). A file the crate can give no key (a name with a control
+/// character, or not UTF-8) fails the crate's listing, and fails the walk
+/// here: dropping it would bill the root without its bytes.
+fn local_key(path: &std::path::Path) -> Result<Option<String>, String> {
+    let unnamed = |why: String| {
+        format!(
+            "{}: the object-store crate gives this file no key ({why}), and fails the listing",
+            path.display()
+        )
+    };
+    let url = Url::from_file_path(path).map_err(|()| unnamed("not a file URL".to_string()))?;
+    let key = object_store::path::Path::from_url_path(url.path())
+        .map_err(|error| unnamed(error.to_string()))?;
+    let Some(name) = key.filename() else {
+        return Err(unnamed("no file name".to_string()));
+    };
     if let Some((_, suffix)) = name.split_once('#')
         && !suffix.is_empty()
         && suffix.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return None;
+        return Ok(None);
     }
-    Some(key.to_string())
+    Ok(Some(key.to_string()))
 }
 
 /// Every root the configuration names, in the order [`StorageRoots::from_config`]
@@ -867,6 +960,12 @@ pub struct ListedObject {
     pub key: String,
     /// The object's size in bytes.
     pub bytes: u64,
+    /// The device and inode of a local file, which tell one file listed
+    /// under two spellings of its directory (a root that is a symbolic link
+    /// to another root, a hard link) from two files. `None` for an object in
+    /// an object store, which is told by its key alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<(u64, u64)>,
 }
 
 /// An opaque continuation a lister issues for the rest of a listing.
@@ -981,6 +1080,7 @@ enum Opened {
 #[derive(Clone)]
 pub struct ObjectStoreLister {
     stores: HashMap<(String, String), Result<Opened, String>>,
+    before_entry: BeforeEntry,
 }
 
 impl std::fmt::Debug for ObjectStoreLister {
@@ -1051,7 +1151,10 @@ impl ObjectStoreLister {
                 ((directory.container, directory.key_prefix), opened)
             })
             .collect();
-        Self { stores }
+        Self {
+            stores,
+            before_entry: None,
+        }
     }
 
     fn opened_for(&self, container: &str, prefix: &str) -> Result<Opened, ListError> {
@@ -1086,10 +1189,20 @@ impl Lister for ObjectStoreLister {
                 .map(|meta| ListedObject {
                     key: meta.location.to_string(),
                     bytes: meta.size,
+                    file: None,
                 })
                 .collect(),
             Opened::Local { root } => {
-                walk_local(&root).map_err(|message| ListError::Store { message })?
+                // The walk reads the filesystem with blocking calls: it runs
+                // where blocking does not stall the runtime's workers.
+                let before_entry = self.before_entry.clone();
+                let shown = root.display().to_string();
+                tokio::task::spawn_blocking(move || walk_local(&root, &before_entry))
+                    .await
+                    .map_err(|error| ListError::Store {
+                        message: format!("{shown}: the walk stopped: {error}"),
+                    })?
+                    .map_err(|message| ListError::Store { message })?
             }
         };
         Ok(ListedPage {
@@ -1582,6 +1695,8 @@ pub struct StorageScanResult {
 #[derive(Default)]
 struct Totals {
     seen: HashSet<(String, String)>,
+    /// The local files totalled, by device and inode.
+    seen_files: HashSet<(u64, u64)>,
     total: Line,
     duplicates: Line,
     tenants: BTreeMap<String, Line>,
@@ -1591,12 +1706,14 @@ struct Totals {
 }
 
 impl Totals {
-    /// Total one listed object, once per physical key.
+    /// Total one listed object, once per physical key, and a local file once
+    /// whatever its keys.
     fn add(&mut self, container: &str, object: &ListedObject, view: &CatalogView) {
-        if !self
+        let new_key = self
             .seen
-            .insert((container.to_string(), object.key.clone()))
-        {
+            .insert((container.to_string(), object.key.clone()));
+        let new_file = object.file.is_none_or(|file| self.seen_files.insert(file));
+        if !new_key || !new_file {
             self.duplicates += Line::of(object.bytes);
             return;
         }
@@ -2152,6 +2269,7 @@ mod tests {
                     .map(|entry_key| ListedObject {
                         key: entry_key.clone(),
                         bytes: self.objects[&(key.0.clone(), entry_key.clone())],
+                        file: None,
                     })
                     .collect(),
                 next,
@@ -2190,6 +2308,7 @@ mod tests {
                 objects: vec![ListedObject {
                     key: "d1/77/again.pax".to_string(),
                     bytes: 3,
+                    file: None,
                 }],
                 next: Some(PageToken("again".to_string())),
             })
@@ -6303,5 +6422,215 @@ mod tests {
         assert!(missing_scan.billable, "{:?}", missing_scan.blockers);
         assert_eq!(missing_scan.roots[0].state, RootState::Listed);
         assert_eq!(missing_scan.total, Line::default());
+    }
+
+    /// The scan of one local root, with local roots included.
+    async fn scan_local(urls: &[String], lister: &ObjectStoreLister) -> StorageScanResult {
+        let bases = roots(
+            urls.iter()
+                .enumerate()
+                .map(|(index, url)| root(&format!("r{index}"), url, BaseRole::Other))
+                .collect(),
+        );
+        scan(
+            &bases,
+            lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// A local file the object-store crate cannot name fails its root, as it
+    /// fails the crate's listing: a name with a control character is no key
+    /// (`object_store::path::Path::from_url_path` refuses it), and dropping
+    /// the file would bill a root without its bytes. The error names the
+    /// file. A name ending in `#` and digits is skipped, as the crate skips
+    /// it (`is_valid_file_path`): `x#1` is no object, `x#1a` and `x#` are.
+    ///
+    /// Fails with an unnamed file skipped at `assert!(!named.billable, …)`.
+    #[tokio::test]
+    async fn a_local_file_the_crate_cannot_name_fails_its_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("a canonical tempdir");
+        let directory = base.join("d");
+        std::fs::create_dir_all(&directory).expect("mkdir");
+        std::fs::write(directory.join("plain.bin"), [0u8; 10]).expect("write");
+        std::fs::write(directory.join("x#1"), [0u8; 5]).expect("write");
+        std::fs::write(directory.join("x#1a"), [0u8; 3]).expect("write");
+        std::fs::write(directory.join("x#"), [0u8; 2]).expect("write");
+        let url = format!("file://{}", directory.display());
+        let bases = roots(vec![root("r0", &url, BaseRole::Other)]);
+        let plain = scan_local(&[url.clone()], &ObjectStoreLister::open(&bases)).await;
+        assert!(plain.billable, "{:?}", plain.blockers);
+        assert_eq!(
+            plain.total,
+            Line {
+                objects: 3,
+                bytes: 15
+            }
+        );
+
+        std::fs::write(directory.join("tab\tname"), [0u8; 7]).expect("write");
+        let named = scan_local(&[url.clone()], &ObjectStoreLister::open(&bases)).await;
+        assert!(!named.billable, "{:?}", named.total);
+        match named.blockers.as_slice() {
+            [
+                Blocker::RootFailed {
+                    error: ListError::Store { message },
+                    ..
+                },
+            ] => assert!(message.contains("tab\tname"), "{message}"),
+            other => panic!("one failed root expected: {other:?}"),
+        }
+    }
+
+    /// A file or a directory removed while the walk reads its directory is
+    /// skipped, as the object-store crate skips it (`local.rs`,
+    /// `convert_entry` and `convert_walkdir_result` take `NotFound` for
+    /// nothing): the server writes and removes temporary files under its
+    /// roots while it runs, and one of them must not fail the root.
+    ///
+    /// Fails with a removed entry failing the walk at
+    /// `assert!(churned.billable, …)`.
+    #[tokio::test]
+    async fn an_entry_removed_while_the_walk_reads_it_is_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("a canonical tempdir");
+        let directory = base.join("d");
+        std::fs::create_dir_all(directory.join("sub")).expect("mkdir");
+        std::fs::write(directory.join("keep.bin"), [0u8; 10]).expect("write");
+        std::fs::write(directory.join("gone.bin"), [0u8; 7]).expect("write");
+        std::fs::write(directory.join("sub").join("inner.bin"), [0u8; 4]).expect("write");
+        let url = format!("file://{}", directory.display());
+        let bases = roots(vec![root("r0", &url, BaseRole::Other)]);
+        let mut lister = ObjectStoreLister::open(&bases);
+        let gone = directory.join("gone.bin");
+        let sub = directory.join("sub");
+        lister.before_entry = Some(Arc::new(move |path: &std::path::Path| {
+            if path == gone {
+                std::fs::remove_file(path).expect("remove a file");
+            } else if path == sub {
+                std::fs::remove_dir_all(path).expect("remove a directory");
+            }
+        }));
+        let churned = scan_local(&[url], &lister).await;
+        assert!(churned.billable, "{:?}", churned.blockers);
+        assert_eq!(
+            churned.total,
+            Line {
+                objects: 1,
+                bytes: 10
+            }
+        );
+    }
+
+    /// A local root that is a symbolic link to another configured root names
+    /// the same files, and each is counted once: `data_dir=/data` beside
+    /// `file:///mnt/data`, with `/data` a link to `/mnt/data`. The repeat is
+    /// told by the file's device and inode, not its key, for the two
+    /// spellings give it two keys; it goes on the duplicates line. Each
+    /// root keeps its configured spelling, which the catalog's locations are
+    /// compared with. A hard link is one file too.
+    ///
+    /// Fails with repeats told by key alone at `assert_eq!(aliased.total, …)`:
+    /// four objects and 60 bytes.
+    #[tokio::test]
+    async fn a_root_that_is_a_link_to_another_root_is_counted_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("a canonical tempdir");
+        let real = base.join("d1");
+        std::fs::create_dir_all(real.join("b")).expect("mkdir");
+        std::fs::write(real.join("a.bin"), [0u8; 10]).expect("write");
+        std::fs::write(real.join("b").join("c.bin"), [0u8; 20]).expect("write");
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).expect("a directory link");
+        let urls = [
+            format!("file://{}", alias.display()),
+            format!("file://{}", real.display()),
+        ];
+        let bases = roots(
+            urls.iter()
+                .enumerate()
+                .map(|(index, url)| root(&format!("r{index}"), url, BaseRole::Other))
+                .collect(),
+        );
+        let aliased = scan_local(&urls, &ObjectStoreLister::open(&bases)).await;
+        assert!(aliased.billable, "{:?}", aliased.blockers);
+        assert_eq!(
+            aliased.total,
+            Line {
+                objects: 2,
+                bytes: 30
+            }
+        );
+        assert_eq!(
+            aliased.duplicates,
+            Line {
+                objects: 2,
+                bytes: 30
+            }
+        );
+
+        std::fs::hard_link(real.join("a.bin"), real.join("h.bin")).expect("a hard link");
+        let one = [format!("file://{}", real.display())];
+        let single = roots(vec![root("r0", &one[0], BaseRole::Other)]);
+        let linked = scan_local(&one, &ObjectStoreLister::open(&single)).await;
+        assert_eq!(
+            linked.total,
+            Line {
+                objects: 2,
+                bytes: 30
+            }
+        );
+        assert_eq!(linked.duplicates, Line::of(10));
+    }
+
+    /// A `file:///` URL whose path holds `%` or an empty segment is refused.
+    /// The first stack writes `%64` as written while the object-store crate
+    /// decodes it to `d`: two directories. `file:///srv//x` is one directory
+    /// to both, but the walk names its files `srv/x/…` while the engine
+    /// reads the root as `srv//x`, so no file would be under its root.
+    ///
+    /// Fails without the refusal at `assert_eq!(percent.kind, …)`.
+    #[test]
+    fn a_file_url_with_a_percent_or_an_empty_segment_is_refused() {
+        assert_eq!(
+            FilesystemFactory::resolve_path("file:///srv/%64").expect("a path"),
+            "/srv/%64",
+            "the first stack keeps the escape"
+        );
+        assert_eq!(
+            Url::parse("file:///srv/%64")
+                .expect("a URL")
+                .to_file_path()
+                .expect("a path"),
+            std::path::PathBuf::from("/srv/d"),
+            "the crate decodes it"
+        );
+        let percent = StorageRoot::new("p", "file:///srv/%64", BaseRole::Other);
+        assert_eq!(percent.kind, RootKind::NotALocation);
+        assert!(
+            percent.problem.as_deref().unwrap_or_default().contains('%'),
+            "{:?}",
+            percent.problem
+        );
+        let empty = StorageRoot::new("e", "file:///srv//x", BaseRole::Other);
+        assert_eq!(empty.kind, RootKind::NotALocation);
+        assert!(
+            empty
+                .problem
+                .as_deref()
+                .unwrap_or_default()
+                .contains("empty segment"),
+            "{:?}",
+            empty.problem
+        );
+        let plain = StorageRoot::new("q", "file:///srv/x", BaseRole::Other);
+        assert_eq!(plain.kind, RootKind::File);
     }
 }
