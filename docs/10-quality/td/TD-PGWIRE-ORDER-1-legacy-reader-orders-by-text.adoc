@@ -101,7 +101,7 @@ accuracy lane:
   `NULLS FIRST`, `NULLS LAST` and `LIMIT`, on the simple and the extended protocol;
   then a budgeted portal over the raw wire: one page of two rows, then the rest.
 
-Fifteen mutation probes, each applied alone to a committed tree of this change and
+Sixteen mutation probes, each applied alone to a committed tree of this change and
 afterwards reverted, turned a test red every time:
 
 * the sort comparing text again — the end-to-end test, which is also the proof
@@ -123,7 +123,9 @@ afterwards reverted, turned a test red every time:
   swapped, the length of two JSON arrays ignored, and an empty JSON array not
   made the least value — `order_is_by_value_not_by_text` each time, and
   `json_orders_as_postgresql_orders_jsonb` each time too;
-* a NULL made the first element of an array — `order_is_by_value_not_by_text`.
+* a NULL made the first element of an array — `order_is_by_value_not_by_text`;
+* a JSON object's keys taken by their bytes alone, not shorter first —
+  `json_orders_as_postgresql_orders_jsonb`.
 
 == Not changed here
 
