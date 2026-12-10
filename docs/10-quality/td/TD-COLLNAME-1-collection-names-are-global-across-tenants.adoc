@@ -66,3 +66,143 @@ Scoping only the existence check would make things worse:
   searches only its own; `tests/multi_tenant_ownerless_create_e2e.rs`
   (`multi_tenant_taken_collection_name_is_a_conflict_e2e`) then flips its cross-tenant
   409 assertion to success.
+
+== Design (2026-12-10, Proposed)
+
+Read on develop `3024c6acb`. The goal: two tenants can each hold a collection called `x`; a
+tenant can never see, resolve, write to, overwrite or drop another tenant's `x`, on any surface.
+A single-tenant server keeps its behaviour, because every request there is the default tenant.
+
+This stays a TD design section rather than an ADR: it introduces no new seam, it finishes
+TD-CAT-2b's tenant-prefixed key and applies ADR-0083 (the composite identity is the sole
+identity) to name resolution.
+
+=== Questions for the owner
+
+. *Existing assets under the bare key.* Pre-GA rule: no compatibility gate. Choose between
+  (a) the server refuses to start while any collection asset sits under an untenanted namespace,
+  naming a one-shot re-key command in `apps/proximadb-migrate`, or (b) a read fallback to the
+  bare key (what "What closing it takes" step 1 says today). _Recommended: (a)_, because a read
+  fallback is exactly the global-name lookup this TD removes, and it would have to stay forever.
+. *A collection id used across tenants.* Ids (UUIDs) stay global and unique. When tenant B asks
+  for A's collection by A's id, answer "not found" (as `get_collection_with_tenant_context` does
+  now), never "forbidden", so ids reveal nothing. _Recommended: yes._
+. *System-scope name lookups.* Background and recovery code should carry ids. A system-scope
+  lookup by *name* becomes an error when two tenants hold that name. _Recommended: yes_, and
+  PR-2 below converts the remaining name-carrying system callers to ids.
+
+=== The resolvers today
+
+Every place that turns a name into a collection, and whether it is tenant-scoped:
+
+[cols="3,2,4", options="header"]
+|===
+| Site | Scoped? | What it does
+
+| `CollectionService::collection` (`src/services/collection/manager.rs:2093-2109`) → `get_native_proto` (`:2112-2121`) → `collection_from_catalog_asset` → `read_collection_asset` (`:4133-4163`)
+| **No**
+| Resolves the table identifier first, then scans every collection asset in the default catalog and returns the first whose id **or name** matches (`:4152-4160`). The single-tenant hot cache path keys `(DEFAULT_VERSION_TENANT, name)` (`:2100-2106`) and is used only when there is no tenant manager.
+
+| `upsert_collection_catalog_asset` (`:3795-3830`) with `tenant_scoped_identifier` (`:800-814`)
+| Only with `PROXIMADB_CATALOG_TENANT_NAMESPACES` (read at `:776`; registry row `ENV_GATE_REGISTRY.adoc:69`, default OFF)
+| Off: every tenant's asset key is `default.<name>`, so a second tenant's create would overwrite the first's.
+
+| `create_collection_inner` (`:1368`), the `COLLECTION_EXISTS` check
+| **No**
+| Looks the name up through `collection()`, across tenants (the finding above).
+
+| `get_collection_with_tenant_context` (`:1102-1130`) and `validate_tenant_collection_access` (`:875-900`)
+| Filter after a global lookup
+| Resolve globally through `collection()`, then drop the result if `collection_visible_to` fails (`:890-896`). With two same-named collections the global lookup can return the other tenant's and answer "not found" for the caller's own.
+
+| `collection_internal` (`:1135`), `resolve_collection_id` (`:2128-2149`), `resolve_collection_name` (`:2153`); the port's `get_collection_internal` / `resolve_collection_id` (`:8624-8640`; trait at `crates/platform/proximadb-runtime/src/service_ports.rs:46`, `:85`)
+| **No** (system by design)
+| Used by request paths too; see the next rows.
+
+| SQL lowering `resolve_collection_id` (`src/query/sql_frontend/lowering.rs:842`); semantic analysis (`src/query/semantic_analysis/analyzer.rs:106`); federated execution with no tenant (`src/query/federated/execution/mod.rs:607`, `:699`); `src/core/search/search_interface.rs:282`; the vector facade (`src/query/facade/strategies/vector.rs:208`); vector operations (`src/services/operations/vectors/legacy.rs:1317`, `:1867`; `resolver.rs:61`)
+| **No**
+| Name → collection through `get_collection_internal`, i.e. across tenants.
+
+| `RecordOpsService::resolve_collection_id_cached` (`src/api_handlers/record_ops_service.rs:385-400`)
+| **No**
+| Cache keyed by the bare identifier: the first tenant to resolve `x` fixes `x`'s id for everyone.
+
+| `resolve_collection_meta_from_catalog` (`src/storage/persistence/write_ahead_log/mod.rs:1064`)
+| **No**
+| Write and flush path: walks every namespace of the default catalog and matches by id or name.
+
+| `DmlService::resolve_collection_id` → `resolve_select_table` → `CatalogManager::resolve_table_scoped` (`src/services/dml/mod.rs:4415-4440`)
+| **Yes**
+| pgwire SELECT/DML (called from `src/network/postgres/relational_pipeline.rs:4417`).
+
+| pgwire `execute_collection_query` (`src/network/postgres/protocol.rs:5311-5330`), `ensure_relational_backing_collection` (`:3920`)
+| Port call with a tenant
+| `collection_port.get_collection(name, tenant_scope)`; the backing-collection create is refused by the global check and swallowed (the finding above).
+
+| REST v2 collections (`src/network/rest/v2/collections.rs:3471`), documents (`src/network/rest/v2/documents.rs:251`); Arrow Flight (`src/network/arrow_ipc/service.rs:1443`, `:1520`, `:1593`, `:2120`, `:2347`, `:2419`); gRPC v2 (`src/network/grpc/v2/record_service.rs:2114`, `:2154`); MCP (`src/network/mcp/backend.rs:106-140`, through `handle_collection_operation_for_tenant`)
+| Through `get_collection_with_tenant_context` or a tenant argument
+| Scoped only as far as the filter-after-global-lookup row above.
+
+| External collections: `ExternalCollectionRegistry::get_by_name(name, tenant)` (`src/services/external_collection/registry.rs:95`, called at `service.rs:696`)
+| **Yes**
+| Already keyed by `(name, tenant)`; the model for the rest.
+
+| `single_index::get_by_name` (`src/storage/metadata/single_index.rs:202`, `:406`)
+| No
+| Callers are only this file's own tests (`:530`, `:592`, `:643`); a dead-twin candidate under CLAUDE.md #19, not a live resolver.
+|===
+
+Not traced for this note: index state under AXIS (`src/index/axis/`), and whether every
+storage path below `DrPathBuilder` is keyed by collection id rather than name. Both are the
+first task of PR-1; if either is name-keyed it joins PR-1's scope.
+
+=== The change
+
+. **Identity.** A collection is identified by its id; a name is an alias that is unique *within
+  a tenant*. The catalog key is always `[tenant, namespace…, name]`: `tenant_scoped_identifier`
+  becomes unconditional for every named tenant (the default tenant included, so there is one
+  key shape), and `PROXIMADB_CATALOG_TENANT_NAMESPACES` is retired to the registry's "Retired
+  names" section.
+. **One resolver.** `CollectionService::resolve(scope, identifier)` with
+  `scope = Tenant(id) | System`. `Tenant`: a name is read directly from that tenant's key (no
+  scan); an id is read by id and returned only if the collection belongs to the tenant.
+  `System`: ids only; a name that matches more than one tenant is an error (question 3).
+  `read_collection_asset`'s scan-by-name (`:4152-4160`) is removed. `collection()`,
+  `get_collection_with_tenant_context`, `validate_tenant_collection_access` and the port's
+  `get_collection` / `get_collection_internal` delegate to it.
+. **Create.** The existence check uses `resolve(Tenant(t), name)`: same tenant ⇒ 409, other
+  tenant ⇒ created. pgwire's `ensure_relational_backing_collection` stops swallowing "already
+  exists" for a name another tenant holds, because that case no longer occurs.
+. **Callers that carry a name must carry the tenant.** The tenantless rows above take the
+  request's `TenantContext` (all of them run inside a request) or switch to ids. The port's
+  `get_collection_internal(identifier)` is narrowed to ids, so a request path cannot resolve a
+  name without a tenant at compile time.
+. **Caches** key by `(tenant, name)`: `resolve_collection_id_cached`, and the syscat hot cache,
+  which can then serve multi-tenant reads too.
+. **Write path.** `resolve_collection_meta_from_catalog` resolves ids; where a write still
+  arrives by name, the batch carries its tenant.
+. **Migration.** Pre-GA clean break per question 1: version bytes kept, no gate; the boot
+  check refuses untenanted collection assets and names the re-key command.
+
+=== Phased PR plan
+
+[cols="1,3,4", options="header"]
+|===
+| PR | Content | Acceptance
+
+| **PR-1 (the seam, lands first)**
+| AXIS / storage-path census (above); `resolve(scope, identifier)`; unconditional tenant-scoped catalog key; scoped existence check; the scan-by-name removed; gate retired; boot refusal and the `proximadb-migrate` re-key command.
+| Unit: two tenants create `x`; each resolves its own id; B resolving A's id is `None`; a `System` name lookup with two holders is an error. `multi_tenant_taken_collection_name_is_a_conflict_e2e` (`tests/multi_tenant_ownerless_create_e2e.rs:581`) flips from 409 to created, and same-tenant stays 409. `tenant_namespaces_isolate_same_named_namespace` (`manager.rs:6815`) is rewritten to the new rule. Boot with a bare-key asset refuses; after the re-key command it starts.
+
+| PR-2
+| Every tenantless resolver row moves to `resolve(Tenant(..))` or to ids; `get_collection_internal` narrowed to ids; `resolve_collection_meta_from_catalog` by id.
+| A grep guard (in `work-commit-check`) finds no name lookup through `get_collection_internal` outside system modules; SQL lowering, semantic analysis, federated execution, search and vector operations each have a two-tenant same-name unit test.
+
+| PR-3
+| Caches keyed by `(tenant, name)`.
+| Two tenants resolve `x` in alternation through `resolve_collection_id_cached` and each always gets its own id (negative control: the old bare key fails it).
+
+| PR-4 (the isolation matrix)
+| One e2e per surface — REST v2, gRPC v2, Arrow Flight, pgwire (simple and extended protocol), MCP — on a multi-tenant server with A and B both holding `x`.
+| For each surface: list shows only the caller's `x`; get, insert, search/SELECT and count touch only the caller's data; B's DROP leaves A's `x` and its rows; B's re-create after drop does not see A's rows; pgwire `CREATE TABLE x` for B creates B's backing collection (visible in B's REST list). Each target is wired into a CI lane in the same PR (TD-LANECOV-1).
+|===
