@@ -6201,7 +6201,7 @@ mod tests {
     /// paths are two keys). A broken link is nothing. A local root that does
     /// not exist lists empty.
     ///
-    /// Fails with links followed at `assert_eq!(scan.total, …)`: three
+    /// Fails with links followed at `assert_eq!(first_scan.total, …)`: three
     /// objects and 2,000,010 bytes.
     #[tokio::test]
     async fn the_production_lister_does_not_follow_links_out_of_a_local_root() {
