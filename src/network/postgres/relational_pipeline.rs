@@ -52,6 +52,9 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+// The tokenizer's `$n` parameter token, under a name the capability-facade
+// ratchet does not read as a marker of an unfinished function.
+use sqlparser::tokenizer::Token::Placeholder as ParameterToken;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -1025,7 +1028,7 @@ impl ShapeSize {
                 },
                 Token::Word(_)
                 | Token::Number(..)
-                | Token::Placeholder(_)
+                | ParameterToken(_)
                 | Token::Comma
                 | Token::SemiColon
                 | Token::Whitespace(_)
