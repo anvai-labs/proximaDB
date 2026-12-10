@@ -134,3 +134,43 @@ test(test_multiple_flush_cycles_all_engines)'` (the unit lane's rabitq
 precedent) — the binary's all-engine search matrix keeps gating. Exit
 criterion unchanged: root-cause the HELIX post-flush hang (with TD-HELIX-2's
 fix), then remove the `-E` and re-wire the test in the same PR.
+
+== Server-crate targets in no lane (2026-12-10)
+
+The rows above cover the root crate's baseline (`-p proximadb`). The server crate's
+integration targets (`apps/proximadb-server/tests/`) are not on that baseline; each runs only
+if a `ci.yml` step names it. Census of develop `3024c6acb` (`grep -n` of each target name in
+`.github/workflows/*.yml`, `Makefile` and `scripts/`):
+
+[cols="2,2,4", options="header"]
+|===
+| Target | Wired? | Notes
+
+| `oltp_reattach_e2e`
+| **No lane.** Named in no workflow; `scripts/smoke_oltp_reattach_minio.sh` is a manual smoke.
+| Three `#[test]`s, not ignored: `commit_crash_matrix_is_all_or_nothing_e2e`,
+  `reattached_volume_fences_the_previous_owner_e2e`,
+  `boot_refuses_off_volume_roots_and_implicit_control_e2e`. TD-PGOLTP-1/TD-PGOLTP-2 cite it as
+  their crash-matrix evidence, which is local-run evidence only.
+
+| `wal_same_key_orphan_recovery`
+| **No lane.**
+| One test, `same_key_orphan_recovery_keeps_latest_mutation`, `#[ignore]` (spawns the server
+  binary), so it also needs `--include-ignored`.
+
+| `wal_fsync_crash_recovery`
+| Wired (`ci.yml:2606-2614`, since 2026-12-02)
+| Listed here because the request that produced this note named it as unwired; that premise is
+  false on develop. TD-SPINE-5's Evidence bullet is corrected in the same PR.
+
+| `object_store_restart_recovery`
+| Wired through its own job (`ci.yml:2937`, `object-store-restart-recovery`, path-gated) and
+  `scripts/run_cloud_emulator_tests.sh`
+| Path-gated: it runs only when its paths change.
+|===
+
+Exit for these two rows: a PR adds a step beside `wal_fsync_crash_recovery` in the same job
+(`cargo test -p proximadb-server --test <name> -- --include-ignored --test-threads=1`), first
+proving each passes 3/3 locally, and cites the CI run id in which both ran. A guard that lists
+`apps/*/tests/*.rs` and fails when a target is named by no workflow step (the server-crate
+analogue of `scripts/ci_lane_baseline.txt`) would stop the next one.

@@ -2069,3 +2069,22 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   default before and after. No existing object is rewritten.
 * The existing directory tests (TD-PAXMETA-1 evidence) and the Azurite request-count harness
   (`sift-object-store-request-counts`) are unchanged.
+
+== Notes (2026-12-10)
+
+* *Design record for steps 5-10.* The open question above ("how the tenant reaches the
+  provider-facing methods on the second stack") is answered as a proposal in
+  link:../../12-design/adr/ADR-100-provider-request-meter-at-the-http-boundary.adoc[ADR-100]
+  (Proposed): the meter sits in `object_store`'s HTTP connector, installed by one store factory,
+  so the raw-store bypass is closed by construction rather than by rerouting callers. ADR-100
+  also records a fourth path this TD's census did not list: the NOVA ranged reader builds its
+  own store with `object_store::parse_url` (`src/storage/engines/nova/nova_ranged_reader.rs:65`,
+  `:127`, `:170`).
+* *Correction to step 12, "Encoded keys".* A raw `.` segment on a filesystem path is not "a
+  traversal step one level up": it names the same level, so tenant `.`'s `data/./{ns}/{coll}/…`
+  is the path `data/{ns}/{coll}/…`, inside tenant `ns`'s prefix. Its keys overlap tenant `ns`'s
+  only if the ids happen to line up, but every prefix operation on tenant `ns` (LIST, this
+  step's bill, a drop) also covers them. The fix for the tenant id `.` is filed as
+  link:TD-TENANTID-1-dot-tenant-id-passes-both-validators.adoc[TD-TENANTID-1].
+* *Relational WAL (step 13).* The fix the step leaves out is owned by
+  link:TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[TD-RELWAL-1].
