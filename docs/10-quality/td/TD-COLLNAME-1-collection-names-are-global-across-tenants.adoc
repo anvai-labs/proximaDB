@@ -168,6 +168,40 @@ Not traced for this note: index state under AXIS (`src/index/axis/`), and whethe
 storage path below `DrPathBuilder` is keyed by collection id rather than name. Both are the
 first task of PR-1; if either is name-keyed it joins PR-1's scope.
 
+==== Census note (2026-12-10, PR-1's first task): storage paths and AXIS state are keyed by id
+
+*Run.* A throwaway e2e (not committed) booted a server, created `census_aaa` for `acme`,
+`census_bbb` for `globex` and `census_ccc` for the default tenant over REST (SST engine),
+inserted 600 records into each, forced a flush of each and listed every file under the data
+directory. Every file a collection wrote is keyed by its numeric collection id, none by name:
+
+----
+1/data/L0_…_61bbcd19.pax           1/data/centroids-0000000000000001.pxcd     (acme)
+9/data/L0_…_1c2c80ca.pax           9/data/centroids-0000000000000001.pxcd     (globex)
+17/data/L0_…_84e374a9.pax          17/data/centroids-0000000000000001.pxcd    (default)
+metadata/_operator/leases/{acme/1,globex/9,default/17}/_manifests/v…manifest
+wal/manifest_…jsonl, metadata/system-catalog.{wal,hw}   (shared; entries carry ids)
+----
+
+The only name-keyed object is the collection's catalog entry itself (the subject of this TD).
+
+*Read.* AXIS state (`src/index/axis/management/manager.rs`: `insert_record`, `is_suspended`,
+`has_persisted_ivf_index`, IVF rebuild/persist under `axis/indexes/{collection_id}/…`) is keyed
+by the string it is handed; the write paths hand it the object id
+(`services/operations/vectors/legacy.rs` → `resolve_collection_object_id`; the SST flush,
+per `storage/object_attribution.rs`), and external collections hand it the registry id
+`ext_<hex>` since 2026-12-04 (files written before then are keyed by the external spec's
+name and are already left unattributed by the storage listing). `DrPathBuilder` roots are
+`data/{tenant}/{namespace}/{collection_id}/` or the typed `accounts/{…}/{…}/{…}/`; neither
+carries the name.
+
+*Verdict.* Nothing in storage or AXIS joins PR-1's scope; the PR split stands. One read-only
+side finding for PR-2: the route-health diagnostic
+(`network/rest/v2/collections.rs`, `collection_id_for_discovery`) asks AXIS and the pin
+registry with the identifier from the URL path, which is a name when the caller used one, so
+it reports "no index" for a collection whose index is keyed by id. It resolves the
+collection within the caller's tenant first, so it leaks nothing across tenants.
+
 === The change
 
 . **Identity.** A collection is identified by its id; a name is an alias that is unique *within

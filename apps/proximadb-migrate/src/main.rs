@@ -244,25 +244,19 @@ async fn rekey_collections(
     config: &proximadb::core::config::Config,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    let catalog_manager = proximadb::catalog::CatalogManager::new();
-    proximadb::network::shared_services::SharedServices::register_default_catalog(
-        &catalog_manager,
-        &config.storage,
-        Some(config),
-    )
-    .await?;
-    let catalog = catalog_manager.default_catalog().await?;
-    let entries = if dry_run {
-        proximadb_catalog::collection_keys::misplaced_collection_entries(catalog.as_ref()).await?
-    } else {
-        proximadb_catalog::collection_keys::rekey_collection_entries(catalog.as_ref()).await?
-    };
+    let entries =
+        proximadb::services::collection::catalog_rekey::rekey_collection_catalog(config, dry_run)
+            .await?;
     let verb = if dry_run { "would move" } else { "moved" };
     let mut lines: Vec<String> = entries
         .iter()
         .map(|entry| format!("{verb}: {entry}"))
         .collect();
-    lines.push(format!("{} collection entr{} {verb}", entries.len(), if entries.len() == 1 { "y" } else { "ies" }));
+    lines.push(format!(
+        "{} collection entr{} {verb}",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    ));
     Ok(lines)
 }
 

@@ -1033,6 +1033,54 @@ mod tests {
     };
     use proximadb_data_model::ProximaType;
 
+    /// TD-COLLNAME-1: a tenant's table name resolves to that tenant's key and
+    /// nowhere else. An entry under the unprefixed key that records the
+    /// tenant's own collection is not a fallback (the server refuses to boot
+    /// on such an entry until it is re-keyed); the tenant's own entry, once
+    /// written, is what resolves (positive control).
+    #[tokio::test]
+    async fn a_tenant_name_never_falls_back_to_the_unprefixed_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = CatalogManager::new();
+        let catalog = manager
+            .create_native_catalog("default", &format!("file://{}", dir.path().display()))
+            .await?;
+        manager.set_default_catalog("default").await?;
+        let entry = |name: &str| {
+            let mut schema = CatalogTableSchema::new(name).with_column(CatalogColumn::new(
+                1,
+                "id",
+                ProximaType::Int64,
+            ));
+            schema
+                .properties
+                .insert("collection.id".to_string(), "7".to_string());
+            schema
+                .properties
+                .insert("tags".to_string(), "tenant:acme".to_string());
+            schema
+        };
+        let bare = TableIdentifier::new(vec!["default".to_string()], "x");
+        catalog
+            .create_namespace(&bare.namespace, HashMap::new())
+            .await?;
+        catalog.create_table(&bare, entry("x")).await?;
+
+        let own = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "x");
+        let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
+        assert_eq!(resolved, own, "acme's name is acme's key, never the bare one");
+        assert!(!catalog.table_exists(&resolved).await?);
+
+        catalog
+            .create_namespace_for_tenant(&own.namespace, HashMap::new(), Some("acme"))
+            .await?;
+        catalog.create_table(&own, entry("x")).await?;
+        let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
+        assert_eq!(resolved, own);
+        assert!(catalog.table_exists(&resolved).await?);
+        Ok(())
+    }
+
     /// `table_schemas` finds tables in nested namespaces exactly once, and
     /// `include` filters whole catalogs.
     #[tokio::test]

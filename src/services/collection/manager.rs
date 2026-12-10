@@ -4007,9 +4007,9 @@ impl CollectionService {
             return Ok(());
         };
 
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(());
-        };
+        }
 
         let catalog = catalog_manager.default_catalog().await?;
         // TD-CAT-2b (S3a): mirror the write-side scoping so a drop targets the
@@ -8786,9 +8786,9 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         let Some(collection) = self.get_collection(id, tenant_id).await? else {
             return Ok(());
         };
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(());
-        };
+        }
         let catalog = catalog_manager.default_catalog().await?;
         let identifier = Self::collection_asset_identifier(&collection)?;
         // TD-CATREPLACE-1 (review m4): fail closed. The canonical columns are
@@ -8844,9 +8844,9 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         let Some(collection) = self.get_collection(id, tenant_id).await? else {
             return Ok(None);
         };
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(None);
-        };
+        }
         let catalog = catalog_manager.default_catalog().await?;
         let identifier = Self::collection_asset_identifier(&collection)?;
         if !catalog.table_exists(&identifier).await.unwrap_or(false) {
