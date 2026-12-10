@@ -3203,7 +3203,8 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
 /// * JSON orders as PostgreSQL's `jsonb`: a null, then a string, a number, a
 ///   boolean, an array and an object. A number compares by its value; an array
 ///   by its length and then element by element; an object by its number of
-///   pairs and then by its keys in order and their values. A JSON value that
+///   pairs and then pair by pair, its keys taken shorter first and keys of one
+///   length by their bytes, as PostgreSQL stores them. A JSON value that
 ///   is itself an empty array is below every other value, as in PostgreSQL.
 /// * Vectors, maps and structs compare deterministically within their kind.
 /// * Values of two kinds keep a fixed order of kinds.
@@ -3895,7 +3896,8 @@ fn cmp_json_root(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Orde
 }
 
 /// Two JSON objects as PostgreSQL orders them: the one with fewer pairs
-/// first, then by their keys in order and the values under them.
+/// first, then pair by pair in the order PostgreSQL stores the keys (the
+/// shorter key first), each key by its bytes and then the value under it.
 fn cmp_json_object(
     a: &serde_json::Map<String, serde_json::Value>,
     b: &serde_json::Map<String, serde_json::Value>,
@@ -3916,11 +3918,13 @@ fn cmp_json_object(
     Ordering::Equal
 }
 
-/// A JSON object's pairs with their keys in order.
+/// A JSON object's pairs in the order PostgreSQL's `jsonb` stores them and
+/// walks them when it compares two objects: the shorter key first, keys of
+/// one length by their bytes.
 fn sorted_pairs(m: &serde_json::Map<String, serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
     let mut pairs: Vec<(&str, &serde_json::Value)> =
         m.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    pairs.sort_unstable_by_key(|(k, _)| *k);
+    pairs.sort_unstable_by_key(|(k, _)| (k.len(), *k));
     pairs
 }
 
@@ -4930,6 +4934,8 @@ mod order_tests {
         "[[[]]]",
         "[{}]",
         "[{\"a\":1}]",
+        "[{\"ab\":1,\"b\":1}]",
+        "[{\"aa\":1,\"c\":1}]",
         "[null,1]",
         "[0,9]",
         "[1,1]",
@@ -4944,8 +4950,18 @@ mod order_tests {
         "{\"a\":[]}",
         "{\"a\":[1]}",
         "{\"a\":{}}",
+        "{\"aa\":1}",
+        "{\"abc\":1}",
+        "{\"b\":1}",
+        "{\"x\":{\"ab\":1,\"b\":1}}",
+        "{\"x\":{\"aa\":1,\"c\":1}}",
         "{\"a\":1,\"b\":2}",
         "{\"a\":2,\"b\":1}",
+        "{\"zz\":1,\"a\":9}",
+        "{\"b\":0,\"c\":0}",
+        "{\"b\":1,\"aa\":2}",
+        "{\"ab\":1,\"b\":1}",
+        "{\"aa\":1,\"c\":1}",
         "{\"x\":1,\"y\":2,\"z\":3}",
     ];
 

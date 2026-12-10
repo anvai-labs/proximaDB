@@ -51,8 +51,9 @@ The sort calls `relational_pipeline::order_of`, which orders every `ProximaValue
   arrays.
 * JSON compares as PostgreSQL's `jsonb` does: a null, then a string, a number, a
   boolean, an array and an object; a number by its value; an array by its length
-  and then element by element; an object by its number of pairs, then by its keys
-  in order and their values. A JSON value that is itself an empty array is below
+  and then element by element; an object by its number of pairs, then pair by
+  pair with its keys taken as PostgreSQL stores them (the shorter key first, keys
+  of one length by their bytes). A JSON value that is itself an empty array is below
   every other value. These rules and the one before were read off PostgreSQL
   14.25.
 * Vectors, maps and structs compare deterministically within their kind.
@@ -86,7 +87,7 @@ Unit tests, in `order_tests` in `src/network/postgres/relational_pipeline.rs`:
   and spellings of one value. `scripts/gen_order_golden.py` writes them into
   `src/network/postgres/relational_pipeline_order_golden.rs`; run again, it
   writes the same file.
-* `json_orders_as_postgresql_orders_jsonb` sorts 43 JSON values from the
+* `json_orders_as_postgresql_orders_jsonb` sorts 55 JSON values from the
   reverse of PostgreSQL's order back into it. PostgreSQL 14.25's order was read
   with `ORDER BY v::jsonb`; strings a collation could order differently are
   left out, since JSON strings compare by their bytes here.
