@@ -85,9 +85,9 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   out of a comment. One predicate decides it (`PostgresProtocol::from_less_select_is_refused`),
   and nothing else describes or serves such a statement: neither Describe nor the portal's
   single-table reader, which with a row limit read the table a comment named
-  (`a_table_named_only_in_a_comment_is_neither_described_nor_read`). A parenthesised operand of
-  a set operation (`SELECT 1 UNION (SELECT 2)`) is a nested query to the detector and is refused
-  the same way, and so is a pipe operator (`SELECT 1 |> WHERE 1 = 1`).
+  (`a_table_named_only_in_a_comment_is_neither_described_nor_read`). A pipe operator
+  (`SELECT 1 |> WHERE 1 = 1`) is refused the same way. A parenthesised operand of a set
+  operation (`SELECT 1 UNION (SELECT 2)`) is an operand like any other and is evaluated.
 * A `SELECT` that reaches the end of the dispatcher is an error, where it was an empty result
   with `SELECT 0`: 42601 with the parser's words where the statement is not SQL
   (`SELECT 1 FROM`), and otherwise 0A000, that no path serves it
@@ -159,7 +159,8 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
 * Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
   so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
   unaliased expression column carries the engine's derived name (`Int64(1)`) where PostgreSQL
-  says `?column?` — as every DataFusion-routed pipeline answer does.
+  says `?column?` — as every DataFusion-routed pipeline answer does. A statement with
+  parameters is the exception: it is named from its own text (below).
 * A column whose Arrow type is `Null` (NULL in every row, `SELECT NULL`) is converted to a NULL
   cell (`arrow_cell_to_proxima`, `D::Null`). It fell through the conversion's match before and
   read as an empty string. The conversion is the DataFusion route's for table data too, so a
@@ -169,8 +170,9 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   undeclared, of the inferred one (text, unless the statement casts it). Bind renders the value
   as a literal of the same type (`'41'::INTEGER`), so the statement planned at Parse and the
   one bound for Execute have one type per column, and a client that decodes by what
-  Describe(statement) reported reads what Execute sent. Bind takes the bound statement's own
-  column names for Describe(portal) and the binary cell encoding. Where the bound statement's
+  Describe(statement) reported reads what Execute sent. Describe(portal) and the binary cell
+  encoding take the names and types the statement was described with at Parse, once the bound
+  statement is planned with those types. Where the bound statement's
   column types still differ from the described ones — a parameter whose type the engine has no
   SQL type for, bytea among them — Execute is refused with 0A000, `cached plan must not change
   result type`, as PostgreSQL refuses a plan that changed its type. Planned with bare NULLs
@@ -221,18 +223,63 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   any other (`parentheses_and_comments_around_a_select_do_not_change_what_it_is`). The enclosing
   parentheses are found with the tokenizer; the hand that found them read the apostrophe inside
   the comment as a quote.
-* Only COMMIT and ROLLBACK pass the gate of a failed transaction, on both protocols, in a batch
-  and through a portal, with a comment in front: `/* cleanup */ ROLLBACK` was refused 25P02,
-  and `BEGIN` and `SET TRANSACTION READ ONLY` went through, the latter marking the NEXT
-  transaction read-only (`only_commit_and_rollback_pass_the_gate_of_a_failed_transaction`). A
-  portal Execute refused at Bind answers 25P02 first inside a failed transaction.
+* Only a COMMIT or a ROLLBACK passes the gate of a failed transaction: sent alone over the
+  simple protocol, through Parse and a portal, or as the statement of a batch of extended
+  messages, and with a comment in front. `/* cleanup */ ROLLBACK` was refused 25P02, and `BEGIN`
+  and `SET TRANSACTION READ ONLY` went through, the latter marking the NEXT transaction
+  read-only (`only_commit_and_rollback_pass_the_gate_of_a_failed_transaction`). A portal Execute
+  refused at Bind answers 25P02 first inside a failed transaction. A simple-protocol message of
+  several statements is refused whole with 25P02 in a failed transaction, even when it starts
+  with COMMIT or ROLLBACK (`ROLLBACK; SELECT 1`), as it was before this fix; see Remaining.
 * An engine failure keeps its code when the statement's own text says `query execution was
   cancelled`: `SELECT "query execution was cancelled"` is 42703, not 57014
   (`an_engine_failure_keeps_its_code_when_the_statement_says_cancelled`).
-* `SHOW` takes a setting's name, and `SHOW TIME ZONE` and `SHOW TRANSACTION ISOLATION` are the
-  settings they abbreviate in PostgreSQL: `SHOW x AS timezone` is a syntax error, as in
-  PostgreSQL, where it was answered with the time zone
-  (`show_takes_a_settings_name_and_nothing_else`).
+* `SHOW` takes a setting's name, and the two multi-word forms PostgreSQL accepts: `SHOW TIME
+  ZONE` is `timezone` and `SHOW TRANSACTION ISOLATION LEVEL` the isolation level. `SHOW x AS
+  timezone` is a syntax error, as in PostgreSQL, where it was answered with the time zone
+  (`show_takes_a_settings_name_and_nothing_else`), and so is `SHOW TRANSACTION ISOLATION`, which
+  PostgreSQL 14.25 refuses (42601) and an earlier round of this fix answered with the
+  isolation level (`show_is_read_by_its_tokens`).
+* A SELECT without FROM past the server's bounds — more than 256 operands in a set operation,
+  more than 1,024 operators, or parentheses nested more than 256 deep — is refused with 54001
+  (`statement too complex`) before anything walks it. The parse tree of a long operator chain or
+  set operation is as deep as the chain is long, and the relation check's walk and the engine's
+  planner recurse once per level: `SELECT 1 UNION SELECT 1 …` with 2,000 operands, `SELECT 1 +
+  1 + …` or `'a' || 'a' …` with 20,000 terms, `SELECT 1 WHERE (1 = 1) AND …` with 10,000 and
+  20,000 parentheses around `SELECT 1` aborted the server (`thread 'tokio-rt-worker' has
+  overflowed its stack`, exit 134), over pgwire and `POST /api/v2/sql` alike. The size is read
+  off the statement's tokens and its set operation's spine is followed with a loop, so nothing
+  recursive runs first; a statement with a `FROM` is not measured and keeps its path. The bounds
+  are the server's own: PostgreSQL 14.25 answers the 2,000-operand UNION with its rows and the
+  20,000-term sum with 54001 (`stack depth limit exceeded`)
+  (`a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts`, run in a child
+  process on the server's worker stack; `a_from_less_select_past_the_bounds_is_refused_with_54001`).
+  Enclosing parentheses are taken away in one pass, and past the bound not at all: matched afresh
+  for every pair, 20,000 pairs took 4.5 s and 50,000 took 19.5 s
+  (`enclosing_parentheses_are_taken_away_in_one_pass_up_to_the_bound`).
+* A parameterised SELECT without FROM is named from the statement as the client wrote it, in
+  Describe(statement) and Describe(portal) alike: `?column?` for a parameter, the type for a
+  cast, the alias. Planned with its parameters replaced, it was named after what replaced them:
+  `SELECT $1, $2` was `int4, int4` at Parse and `Utf8("41"), Utf8("42")` once bound, and a text
+  parameter's own text became a column name. A text-format parameter with a NUL byte or bytes
+  that are not UTF-8 is refused at Bind with 22021, as in PostgreSQL: the NUL went into the
+  RowDescription, whose names end at a NUL, and the other bytes were replaced in silence
+  (`a_parameterised_from_less_select_is_named_from_its_own_text`).
+* The two `pg_settings` lookups are read off the parse tree in every form PostgreSQL answers
+  them in: the setting's name in any quoting (`E'…'`, `$$…$$`) or cast to a string type, the
+  table's names quoted, and `DISTINCT`, `ORDER BY setting` and `GROUP BY setting`, which leave
+  the one row as it is. The text rule before this fix answered each with `32`; the first
+  parse-tree rule answered them with an empty result
+  (`the_settings_lookups_are_read_off_the_parse_tree`).
+* `version()` in a SELECT without FROM is the server's version string, the one `SELECT
+  version()` gets: the engine's own (`Apache DataFusion 56.0.0, aarch64 on macos`) answered
+  `SELECT version()::text` and `SELECT version(), version()`. The statement is planned in a
+  session of its own, which registers that function
+  (`version_in_a_from_less_select_is_the_servers`).
+* A UNION ALL of SELECTs without FROM answers its operands left to right, a page at a time as
+  well: the engine plans one partition per operand, and collecting them as they finished
+  answered the right operand first, so a client paging one row at a time got PostgreSQL's
+  second row first (`a_union_all_of_from_less_selects_answers_left_to_right`).
 
 Remaining after this fix:
 
@@ -254,7 +301,11 @@ Remaining after this fix:
   an empty result: the dispatcher's compatibility shorthand for them is unchanged. The legacy
   readers of the other stores answer an empty result for a missing or failed collection too
   (`SELECT * FROM doc_missing`, `vec_missing`, `log_missing`, `metric_missing`), where PostgreSQL
-  answers 42P01. A `SELECT` that reaches the relational paths is never answered empty.
+  answers 42P01. The legacy single-table reader answers `SELECT * FROM t WHERE id = ANY
+  (ARRAY[1, 2])` with no rows (PostgreSQL: two), and reads `SELECT name AS n`, `SELECT id + 1`
+  and an `OFFSET` as if the alias, the arithmetic and the offset were not there; all four are
+  as they were before this fix. Every other `SELECT` that reaches the relational paths is
+  answered or refused, never empty.
 * A statement that does not parse but has `FROM <name>` in its text
   (`SELECT 1 UNION VALUES (SELECT id FROM t)`, `SELECT 1 |> SELECT * FROM t`) is read by the
   legacy single-table reader off its text and fails with that reader's error: 42P01, `Table 't)'
@@ -300,8 +351,39 @@ Remaining after this fix:
 * Describe of an unknown unnamed portal answers an empty RowDescription, where PostgreSQL
   answers 34000.
 * Describe of a `SHOW` the translation table has no entry for reports one text column under the
-  setting's name, and Execute then fails the statement it was translated to (`SHOW TIME ZONE`)
-  or answers it with an empty string. Unchanged.
+  setting's name, and Execute then fails the statement it was translated to (`SHOW
+  pg_catalog.server_version`: 42601, PostgreSQL 42704) or answers it with an empty string.
+  Unchanged.
+* In a failed transaction a simple-protocol message of several statements is refused whole with
+  25P02 even when it starts with COMMIT or ROLLBACK (`ROLLBACK; SELECT 1`, `COMMIT; SELECT 1`);
+  PostgreSQL ends the transaction and runs the rest. `ROLLBACK TO SAVEPOINT` and `COMMIT AND
+  CHAIN` are refused with 25P02 there too (PostgreSQL: 3B001 without the savepoint, and a
+  rollback). Unchanged by this fix. `SET TRANSACTION READ ONLY` outside a transaction makes the
+  NEXT transaction read-only (`INSERT` then fails 25006); PostgreSQL warns (25P01) and does
+  nothing. Unchanged.
+* A UNION ALL of SELECTs without FROM under a `LIMIT` of its own (`SELECT 1 UNION ALL SELECT 2
+  LIMIT 1`) takes its rows in the order the engine's partitions finish, not the operands'
+  order: the limit is planned over a merge of the partitions. Only the collection of a whole
+  result is in order.
+* Bind is lenient about parameter counts: a Bind with fewer values than the statement's
+  parameters is accepted, Describe(portal) names the missing one's column `$2` and Execute
+  fails XX000 (`Placeholder '$2' was not provided a value`); one with more is accepted; and
+  `SELECT $0` is XX000. PostgreSQL answers 08P01 at Bind for the counts and 42P02 for `$0`.
+  Unchanged.
+* Parameters of some types are read differently: a bytea parameter in text format (`\x41`) is
+  taken as its four characters (`\x5c783431`); a timestamptz parameter comes back as a
+  timestamp in UTC, and `SELECT $1::timestamp` with an offset in the value shifts it where
+  PostgreSQL ignores the offset; ParameterDescription answers OID 0 for numeric, char and time
+  parameters, which the type table has no entry for. Unchanged.
+* `SELECT current_user, session_user`, `SELECT user` and `SELECT version() FROM t` are errors
+  (42703): one-value answers are for a single-column statement, and the engine has no such
+  columns. Before this fix the first answered one column, the second the text `user`, the third
+  one row; PostgreSQL answers all three. `SELECT 1.0 / 0` is `inf` (PostgreSQL: 22012) and
+  `SELECT length(1)` is 1 (42883): the engine's answers.
+* `DROP TABLE x` followed by `CREATE TABLE x` leaves a table that reads as its backing
+  collection's system columns: found while reviewing this fix, the same before it, outside it.
+* The bounds on a SELECT without FROM are the server's: a UNION of 257 operands, which
+  PostgreSQL answers, is refused with 54001.
 * Planning failures the engine reports without a class of their own are XX000 with the engine's
   message: `SELECT 1 ORDER BY 2` (PostgreSQL: 42P10), `sqrt(-1)` and an invalid regular
   expression (2201F, 2201B).

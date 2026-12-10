@@ -234,7 +234,12 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   and column types are the engine's (an integer literal is `bigint`; cast it for `integer`);
   over the extended protocol Describe reports the columns Execute sends; a failure carries
   PostgreSQL's code (`22012` division by zero, `42883` undefined function, `42601` syntax
-  error). pgwire keeps two answers of its own for the statements drivers send it, read from the
+  error). One past the server's bounds — more than 256 operands in a set operation, 1,024
+  operators, or parentheses 256 deep — is refused with 54001 (`statement too complex`) before
+  anything walks it; `version()` in it is the server's compatibility string; a UNION ALL answers
+  its operands left to right; a parameterised one is named from its own text (`$1` is
+  `?column?`); and over pgwire a text parameter with a NUL byte or bytes that are not UTF-8 is
+  refused at Bind with 22021. pgwire keeps two answers of its own for the statements drivers send it, read from the
   statement's parse tree however they are written (`pg_catalog.version()`, with an alias): a
   `SHOW` translation (`SELECT 'UTC' AS timezone`) and a one-value statement (`version()`,
   `current_schema()`, `current_database()`, `current_user`, `session_user`,
@@ -248,7 +253,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   it reaches the engine. Two kinds of `SELECT` still answer an empty result there, as they
   always have: a catalog `SELECT` the catalog service does not serve, and a read of a collection
   of another store (document, vector, log, metric) that does not exist, where PostgreSQL answers
-  42P01. A write against a catalog relation is an error. A statement is read by its tokens —
+  42P01; and pgwire's single-table reader answers `WHERE id = ANY (ARRAY[…])` with no rows. A write against a catalog relation is an error. A statement is read by its tokens —
   outside string literals, quoted names and comments — and on its parse tree for all of this, so
   a value that says `FROM PG_CATALOG` or `version()` is a value, text that does not tokenize is
   a syntax error, and a FROM-less `SELECT`'s parameters are of the types its description
