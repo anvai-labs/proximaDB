@@ -46,6 +46,7 @@ fn free_port() -> u16 {
 
 struct PgwireTestServer {
     pg_port: u16,
+    rest_port: u16,
     db: Option<ProximaDB>,
     _tmp_data: TempDir,
 }
@@ -99,6 +100,7 @@ impl PgwireTestServer {
 
         Ok(Self {
             pg_port,
+            rest_port,
             db: Some(db),
             _tmp_data: tmp_data,
         })
@@ -1120,6 +1122,24 @@ fn parse(query: &str, param_types: &[Type]) -> (u8, Vec<u8>) {
         put_i32(&mut body, ty.oid() as i32);
     }
     (b'P', body)
+}
+
+/// Parse, into the statement `name`, with the parameter types given by OID.
+fn parse_named(name: &str, query: &str, param_types: &[Type]) -> (u8, Vec<u8>) {
+    let mut body = cstr(name);
+    body.extend(cstr(query));
+    put_i16(&mut body, param_types.len() as i16);
+    for ty in param_types {
+        put_i32(&mut body, ty.oid() as i32);
+    }
+    (b'P', body)
+}
+
+/// Describe the statement `b'S'` or the portal `b'P'` called `name`.
+fn describe_named(kind: u8, name: &str) -> (u8, Vec<u8>) {
+    let mut body = vec![kind];
+    body.extend(cstr(name));
+    (b'D', body)
 }
 
 /// Describe the unnamed statement (`b'S'`) or the unnamed portal (`b'P'`).
@@ -3238,8 +3258,8 @@ fn bind_bytes(params: &[&[u8]]) -> (u8, Vec<u8>) {
 }
 
 /// A SELECT without FROM past the server's bounds — set-operation operands,
-/// operators, parentheses — is refused with 54001 on both protocols, before
-/// anything walks it. Deeper ones (a 2,000-operand UNION, a 20,000-term sum)
+/// operators, parentheses — is refused with 54001 on both protocols: Parse
+/// answers it, and the simple protocol's dispatcher. Deeper ones (a 2,000-operand UNION, a 20,000-term sum)
 /// aborted the server; they are run in a child process by
 /// `a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts`,
 /// on the server's worker stack. These are just past the bounds, so that the
@@ -3306,6 +3326,195 @@ async fn a_from_less_select_past_the_bounds_is_refused_with_54001() {
     if answer.rows != vec![vec![Some("2".to_string())]] {
         failures.push(format!("after: {}", show(&answer)));
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A SELECT without FROM past the bounds is refused before anything reads
+/// it, on every entry path: Parse — and so Describe, Bind and Execute, which
+/// never receive it —, the simple protocol, and REST within its 1 MiB cap on
+/// both of its SQL surfaces.
+/// PostgreSQL 14.25 answers 54001 (`stack depth limit exceeded`) at Parse of
+/// the same statements, and skips the rest of the transaction block. Each of
+/// these aborted the server instead: Describe read the names of a statement
+/// with parameters with a walk that recursed once per operand; the
+/// dispatcher's one-value rule and its catalog shortcut, and the port's read
+/// classification, parsed the statement before the pipeline's bound was
+/// reached; the REST handler parsed it to count its statements, and the port
+/// to classify it; and the classifier itself parsed every statement before it
+/// applied its own bound, and dropping a tree a million levels deep overflowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_from_less_select_past_the_bounds_is_refused_before_anything_reads_it() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let mut failures = Vec::new();
+    let is_54001 =
+        |answer: &Answer| answer.error.as_ref().map(|(code, _)| code.as_str()) == Some("54001");
+    let parameterised = format!("SELECT $1{}", " UNION SELECT 1".repeat(19_999));
+
+    // Parse: one ErrorResponse, then ReadyForQuery — with the parameter's
+    // type declared and with it inferred.
+    for (label, types) in [("declared", vec![Type::TEXT]), ("inferred", vec![])] {
+        let messages = conn.round_trip(&[parse(&parameterised, &types)]).await;
+        let tags: Vec<char> = messages.iter().map(|(tag, _)| *tag as char).collect();
+        let error = first_error(&messages);
+        if tags != vec!['E', 'Z'] || error.as_ref().map(|(code, _)| code.as_str()) != Some("54001")
+        {
+            failures.push(format!("Parse, {label}: {tags:?} {error:?}"));
+        }
+    }
+    // A named statement is not left behind.
+    let messages = conn
+        .round_trip(&[parse_named("too_deep", &parameterised, &[])])
+        .await;
+    if first_error(&messages).map(|(code, _)| code) != Some("54001".to_string()) {
+        failures.push(format!("Parse, named: {:?}", first_error(&messages)));
+    }
+    let messages = conn.round_trip(&[describe_named(b'S', "too_deep")]).await;
+    if first_error(&messages).map(|(code, _)| code) != Some("26000".to_string()) {
+        failures.push(format!(
+            "Describe of the named one: {:?}",
+            first_error(&messages)
+        ));
+    }
+    // A driver's whole round trip: Parse, Describe, Bind, Describe, Execute.
+    let answer = ask!(
+        conn,
+        parse(&parameterised, &[Type::TEXT]),
+        describe(b'S'),
+        bind(&[Some("x")], &[]),
+        describe(b'P'),
+        execute()
+    );
+    if !is_54001(&answer)
+        || !answer.rows.is_empty()
+        || !answer.shapes.is_empty()
+        || !answer.tags.is_empty()
+    {
+        failures.push(format!("round trip: {}", show(&answer)));
+    }
+    // Without parameters the same statement.
+    let plain = format!("SELECT 1{}", " UNION SELECT 1".repeat(19_999));
+    let answer = ask!(
+        conn,
+        parse(&plain, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        execute()
+    );
+    if !is_54001(&answer) || !answer.rows.is_empty() {
+        failures.push(format!("round trip, plain: {}", show(&answer)));
+    }
+    // The session answers as before.
+    let answer = ask!(
+        conn,
+        parse("SELECT 1 + 1 AS two", &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        execute()
+    );
+    if answer.rows != vec![vec![Some("2".to_string())]] {
+        failures.push(format!("after, extended: {}", show(&answer)));
+    }
+
+    // The simple protocol: the classifier, the one-value rule and the catalog
+    // shortcut each read one of these first.
+    let client = connect(&server).await;
+    for (label, sql) in [
+        (
+            "classifier",
+            format!("SELECT 1{}", " + 1".repeat(1_000_000)),
+        ),
+        (
+            "one-value rule",
+            format!("SELECT version(){}", " + 1".repeat(1_000_000)),
+        ),
+        (
+            "catalog shortcut",
+            format!("SELECT pg_catalog.pg_class{}", " + 1".repeat(1_000_000)),
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let answer = simple(&client, &sql).await;
+        if !is_54001(&answer) || !answer.rows.is_empty() {
+            failures.push(format!("simple, {label}: {}", show(&answer)));
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            failures.push(format!("simple, {label}: {:?}", started.elapsed()));
+        }
+    }
+    let answer = simple(&client, "SELECT 1 + 1 AS two").await;
+    if answer.rows != vec![vec![Some("2".to_string())]] {
+        failures.push(format!("after, simple: {}", show(&answer)));
+    }
+
+    // In a failed transaction the gate answers first, as for every other
+    // statement.
+    client.execute("BEGIN", &[]).await.expect("BEGIN");
+    let (code, _) = db_error(client.query("SELECT 1/0", &[]).await, "SELECT 1/0");
+    assert_eq!(code, "22012");
+    let answer = simple(
+        &client,
+        &format!("SELECT 1{}", " UNION SELECT 1".repeat(300)),
+    )
+    .await;
+    if answer.error.as_ref().map(|(code, _)| code.as_str()) != Some("25P02") {
+        failures.push(format!("failed transaction: {}", show(&answer)));
+    }
+    client.execute("ROLLBACK", &[]).await.expect("ROLLBACK");
+
+    // REST, within its 1 MiB cap, on both of its SQL surfaces: `/api/v2/sql`
+    // counts the statement's statements by parsing it, and `/api/v2/query`
+    // (the port every other SQL surface enters by) classifies it by parsing
+    // it. Each refused before that, with the answer a shorter statement past
+    // the same bounds gets.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .no_proxy()
+        .build()
+        .expect("http client");
+    let base = format!("http://127.0.0.1:{}", server.rest_port);
+    let surfaces: [(&str, fn(&str) -> serde_json::Value); 2] = [
+        ("/api/v2/sql", |sql| serde_json::json!({ "query": sql })),
+        (
+            "/api/v2/query",
+            |sql| serde_json::json!({ "language": "uql", "query": sql }),
+        ),
+    ];
+    let long = format!("SELECT 1{}", "+1".repeat(524_000));
+    let short = format!("SELECT 1{}", " + 1".repeat(1_100));
+    let mut answers = Vec::new();
+    for (path, body) in surfaces {
+        for sql in [&long, &short] {
+            let response = http
+                .post(format!("{base}{path}"))
+                .json(&body(sql))
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("POST {path}: {error}"));
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("the body");
+            answers.push((path, status, text));
+        }
+    }
+    if answers
+        .iter()
+        .any(|(_, status, text)| *status != 500 || !text.contains("54001"))
+    {
+        failures.push(format!("REST: {answers:?}"));
+    }
+    let health = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .map_or(0, |response| response.status().as_u16());
+    if health != 200 {
+        failures.push(format!("REST health after: {health}"));
+    }
+    let answer = simple(&client, "SELECT 1 + 1 AS two").await;
+    if answer.rows != vec![vec![Some("2".to_string())]] {
+        failures.push(format!("after, REST: {}", show(&answer)));
+    }
+
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -3432,26 +3641,48 @@ async fn the_settings_lookups_are_read_off_the_parse_tree() {
 
 /// `version()` inside a SELECT without FROM is the server's version string,
 /// however it is called: the engine's own answered `SELECT version()::text`
-/// with "Apache DataFusion 56.0.0, aarch64 on macos".
+/// with "Apache DataFusion 56.0.0, aarch64 on macos", and the engine did not
+/// know the schema-qualified name at all (`SELECT pg_catalog.version()::text`
+/// was 42883, where PostgreSQL 14.25 and the text answer before this change
+/// gave the version).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version_in_a_from_less_select_is_the_servers() {
     let server = PgwireTestServer::start().await.expect("server start");
     let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
     let mut failures = Vec::new();
     for (sql, cells) in [
         ("SELECT version()::text", 1),
         ("SELECT version() || ''", 1),
         ("SELECT version(), version()", 2),
         ("SELECT upper(version())", 1),
+        // The engine looks a schema-qualified call up as written: these
+        // failed with 42883, where PostgreSQL, and the text answer before
+        // this change, gave the version.
+        ("SELECT pg_catalog.version()::text", 1),
+        ("SELECT pg_catalog.version() || ''", 1),
+        ("SELECT pg_catalog.version(), version()", 2),
+        ("SELECT upper(pg_catalog.version())", 1),
     ] {
-        let answer = simple(&client, sql).await;
         let expected = if sql.contains("upper") {
             SERVER_VERSION.to_uppercase()
         } else {
             SERVER_VERSION.to_string()
         };
-        if answer.rows != vec![vec![Some(expected); cells]] {
+        let wanted = || vec![vec![Some(expected.clone()); cells]];
+        let answer = simple(&client, sql).await;
+        if answer.rows != wanted() {
             failures.push(format!("{sql}: {}", show(&answer)));
+        }
+        let answer = ask!(
+            conn,
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            execute()
+        );
+        if answer.rows != wanted() {
+            failures.push(format!("{sql}, extended: {}", show(&answer)));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

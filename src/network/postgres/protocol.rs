@@ -4144,6 +4144,14 @@ impl PostgresProtocol {
             }
         }
 
+        // A SELECT without FROM past the bounds is refused before anything
+        // below parses it (the one-value rule and the catalog shortcut read
+        // the parse tree first); the pipeline would refuse it with the same
+        // 54001. A Parse of it never gets this far.
+        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(query) {
+            return self.send_relational_error(&message).await;
+        }
+
         // Handle SHOW commands converted to SELECT, and the other one-value
         // queries drivers send. Describe reports the same column from the same
         // parse-tree classifier, so both protocols agree.
@@ -8830,12 +8838,11 @@ impl PostgresProtocol {
         let identity = self.select_identity().await;
         // A statement with parameters is named from its own text (`$1` is
         // `?column?`): the planned one has a NULL or a value in each place.
+        // Past the bounds there are no names and no walk
+        // (`relational_pipeline::postgresql_column_names`); the planned text
+        // below is then refused with 54001 by `describe_constant_select`.
         let written_names = (!param_types.is_empty())
-            .then(|| {
-                crate::query::execution::datafusion_engine::constant_select::postgresql_column_names(
-                    query,
-                )
-            })
+            .then(|| super::relational_pipeline::postgresql_column_names(query))
             .flatten();
         match super::relational_pipeline::describe_constant_select(&planned, identity.as_borrowed())
             .await
@@ -8986,6 +8993,17 @@ impl PostgresProtocol {
             )
             .await?;
             return Ok(());
+        }
+
+        // A SELECT without FROM past the bounds is refused here, as PostgreSQL
+        // refuses a statement deeper than its stack allows at Parse (54001),
+        // and the rest of this transaction block is skipped until Sync:
+        // nothing below reads it — not the shape, not the translator — and no
+        // portal is ever bound from it. Before this, Describe planned a
+        // statement with parameters from its own text first, with a walk that
+        // recursed once per operand.
+        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(&query) {
+            return self.send_relational_error(&message).await;
         }
 
         // TD-102: when the client supplies no explicit parameter OIDs (or

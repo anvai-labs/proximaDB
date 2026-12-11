@@ -930,30 +930,29 @@ pub(super) enum FromLessSelect {
 /// Classify `sql` for the FROM-less SELECT path.
 ///
 /// The parse tree of a long operator chain or set operation is as deep as the
-/// chain is long, and every walk of it — the relation check below, the
-/// engine's planner — recurses once per level: one statement deep enough
-/// (`SELECT 1 UNION SELECT 1 …` with 2,000 operands, `SELECT 1 + 1 + …` with
-/// 20,000 terms) overflowed a worker's stack and aborted the server. The
-/// statement's size is therefore read off its tokens first, and its set
-/// operation's spine is followed with a loop, so that a FROM-less SELECT past
-/// the bounds is refused before any recursive walk runs. A statement with a
-/// `FROM` is not measured: it keeps the path it had.
+/// chain is long, and every walk of it recurses once per level: the relation
+/// check below, the engine's planner, and dropping the tree itself — one
+/// statement deep enough (`SELECT 1 UNION SELECT 1 …` with 2,000 operands,
+/// `SELECT 1 + 1 + …` with 20,000 terms) overflowed a worker's stack and
+/// aborted the server. The statement's size is therefore read off its tokens
+/// first, and a SELECT without `FROM` past the bounds is refused there, before
+/// anything parses it: [`from_less_select_is_too_complex`] is the same reading
+/// for pgwire's entry points. Within the bounds the tree is shallow enough
+/// for the walks below, and the set operation's spine is followed with a loop
+/// anyway. A statement with a `FROM` is not measured: it keeps the path it
+/// had.
 pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
     use sqlparser::tokenizer::Tokenizer;
 
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
         return FromLessSelect::No;
     };
-    let too_complex = ShapeSize::of(&tokens).exceeds_bounds();
+    if too_complex_by_tokens(&tokens) {
+        return FromLessSelect::TooComplex;
+    }
     let statements = match Parser::parse_sql(&GenericDialect {}, sql) {
         Ok(statements) => statements,
-        Err(_) if select_without_from_keyword(&tokens) => {
-            return if too_complex {
-                FromLessSelect::TooComplex
-            } else {
-                FromLessSelect::Unparsed
-            };
-        }
+        Err(_) if select_without_from_keyword(&tokens) => return FromLessSelect::Unparsed,
         Err(_) => return FromLessSelect::No,
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -965,13 +964,57 @@ pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
     {
         return FromLessSelect::No;
     }
-    if too_complex {
-        FromLessSelect::TooComplex
-    } else if query_names_no_relation(query) {
+    if query_names_no_relation(query) {
         FromLessSelect::Evaluated
     } else {
         FromLessSelect::Refused
     }
+}
+
+/// A SELECT without a `FROM` keyword, past the bounds: read off the tokens
+/// alone, so that nothing has to parse the statement to know it is refused.
+fn too_complex_by_tokens(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+    ShapeSize::of(tokens).exceeds_bounds() && select_without_from_keyword(tokens)
+}
+
+/// The 54001 a FROM-less SELECT past the bounds is refused with, for each
+/// entry point to answer before anything else reads the statement: Parse, the
+/// dispatcher both protocols execute through, the port every other SQL
+/// surface enters by, and [`try_run_select`] ahead of its pgvector lowering.
+/// Read off the statement's tokens; `None` for every
+/// other statement, and whenever this build does not evaluate a FROM-less
+/// SELECT ([`constant_selects_are_evaluated`]).
+pub(crate) fn from_less_select_is_too_complex(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::Tokenizer;
+
+    if !constant_selects_are_evaluated() {
+        return None;
+    }
+    let too_complex = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .is_ok_and(|tokens| too_complex_by_tokens(&tokens));
+    // The code in front of the message, as `coded_error` writes it. That
+    // function belongs to the build with the engine; this is read without it.
+    too_complex.then(|| {
+        format!(
+            "{STATEMENT_TOO_COMPLEX}: {}",
+            statement_too_complex_message()
+        )
+    })
+}
+
+/// The names PostgreSQL gives the columns of a FROM-less SELECT that has
+/// parameters, read off the statement as the client wrote it. A statement
+/// past the bounds has none: it is refused with 54001 and nothing walks it.
+#[cfg(feature = "datafusion-integration")]
+pub(super) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
+    (from_less_select(sql) != FromLessSelect::TooComplex)
+        .then(|| {
+            crate::query::execution::datafusion_engine::constant_select::postgresql_column_names(
+                sql,
+            )
+        })
+        .flatten()
 }
 
 /// The size of a statement, read off its tokens: the operands of its set
@@ -1459,6 +1502,15 @@ pub async fn try_run_select(
         context.tenant_stable_id = identity.tenant_stable_id;
         context
     });
+
+    // A SELECT without FROM past the bounds is refused here, before the
+    // pgvector lowering below parses the statement: the bounds are read off
+    // its tokens, and dropping a tree a million levels deep overflowed a
+    // worker's stack. Within them the order below is unchanged.
+    #[cfg(feature = "datafusion-integration")]
+    if let Some(error) = from_less_select_is_too_complex(sql) {
+        return Some(Err(error));
+    }
 
     // TD-XMODAL-4: pgvector operators are a logical vector source in this
     // pipeline, not a protocol-level string-dispatch escape hatch. Parse them
@@ -8326,6 +8378,15 @@ mod tests {
     /// worker stack (32 MiB, `apps/proximadb-server`), through the detectors,
     /// the pipeline every SQL surface shares and Describe: a regression aborts
     /// the child and fails this test, instead of aborting the test runner.
+    ///
+    /// Two readers pgwire had ahead of the bounds are taken on the same
+    /// statement. The names of a parameterised statement were read by a walk
+    /// that recursed once per operand (`SELECT $1 UNION SELECT 1 …` with
+    /// 20,000 operands aborted the server at Parse, after round 7 fixed
+    /// Describe's names): past the bounds there are none, and nothing walks.
+    /// A million-term sum is refused off its tokens: this classifier parsed
+    /// every statement before it applied the bound, and dropping a tree that
+    /// deep overflowed too.
     #[cfg(feature = "datafusion-integration")]
     #[test]
     fn a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts() {
@@ -8361,6 +8422,16 @@ mod tests {
             (
                 "parentheses",
                 format!("{}SELECT 1{}", "(".repeat(20_000), ")".repeat(20_000)),
+                Some("54001"),
+            ),
+            (
+                "parameter_union",
+                format!("SELECT $1{}", " UNION SELECT 1".repeat(19_999)),
+                Some("54001"),
+            ),
+            (
+                "sum_million",
+                format!("SELECT 1{}", " + 1".repeat(1_000_000)),
                 Some("54001"),
             ),
             ("union_at_bound", at_bound_union, None),
@@ -8408,7 +8479,13 @@ mod tests {
                             Some(Err(error)) => code(&error),
                             None => "declined".to_string(),
                         };
-                        format!("{from_less} {described} {ran}")
+                        // The names of a parameterised statement, as pgwire
+                        // reads them at Parse.
+                        let names = match super::postgresql_column_names(&sql) {
+                            Some(names) => format!("some:{}", names.len()),
+                            None => "none".to_string(),
+                        };
+                        format!("{from_less} {described} {ran} names:{names}")
                     })
                 })
                 .expect("spawn")
@@ -8439,15 +8516,18 @@ mod tests {
                 .lines()
                 .find_map(|line| line.split_once("PROBE_ANSWER ").map(|(_, answer)| answer))
                 .unwrap_or_else(|| panic!("{name}: no answer in {stdout}"));
+            // The names of a statement past the bounds are not read; one at
+            // the bounds has one column.
             let want = match expected {
-                Some(code) => format!("true {code} {code}"),
+                Some(code) => format!("true {code} {code} names:none"),
                 None if *name == "union_at_bound" => {
-                    format!("true columns:1 rows:{FROM_LESS_MAX_OPERANDS}")
+                    format!("true columns:1 rows:{FROM_LESS_MAX_OPERANDS} names:some:1")
                 }
-                None => "true columns:1 rows:1".to_string(),
+                None => "true columns:1 rows:1 names:some:1".to_string(),
             };
             assert_eq!(answer, want, "{name}");
-            // Refused before any walk, so quickly; the at-bound ones run.
+            // Refused off its tokens, before any walk, so quickly; the
+            // at-bound ones run.
             if expected.is_some() {
                 assert!(
                     started.elapsed() < std::time::Duration::from_secs(30),

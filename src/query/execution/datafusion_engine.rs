@@ -1713,6 +1713,22 @@ pub(crate) mod constant_select {
         }
     }
 
+    /// The first `SELECT` of a set operation: its leftmost operand, past
+    /// parenthesised wrappers. A loop, not a recursion: the spine of a set
+    /// operation is as long as the statement has operands.
+    fn leftmost_select(mut body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Select> {
+        use sqlparser::ast::SetExpr;
+
+        loop {
+            match body {
+                SetExpr::Select(select) => return Some(select),
+                SetExpr::SetOperation { left, .. } => body = left,
+                SetExpr::Query(query) => body = query.body.as_ref(),
+                _ => return None,
+            }
+        }
+    }
+
     /// A FROM-less SELECT the engine refused because two of its columns derive
     /// one name, written again so that it plans, with the names PostgreSQL gives
     /// its columns.
@@ -1733,16 +1749,7 @@ pub(crate) mod constant_select {
     /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
     /// error. `None` where the text is not one query with a `SELECT` first.
     fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
-        use sqlparser::ast::{DataType, Expr, ObjectNamePart, Select, SelectItem, SetExpr};
-
-        fn leftmost_select(body: &SetExpr) -> Option<&Select> {
-            match body {
-                SetExpr::Select(select) => Some(select),
-                SetExpr::SetOperation { left, .. } => leftmost_select(left),
-                SetExpr::Query(query) => leftmost_select(&query.body),
-                _ => None,
-            }
-        }
+        use sqlparser::ast::{DataType, Expr, ObjectNamePart, SelectItem};
 
         /// The name PostgreSQL gives the type a column is cast to.
         fn type_name(data_type: &DataType) -> String {
@@ -1808,41 +1815,54 @@ pub(crate) mod constant_select {
     /// text parameter's value became a column name, and a NUL in it went
     /// into the RowDescription. `None` where the text is not one query with a
     /// `SELECT` first.
+    ///
+    /// The parse here and the rendering in [`rename_unnamed_columns`] recurse
+    /// once per level of the statement. pgwire reaches this through
+    /// `relational_pipeline::postgresql_column_names`, which answers `None`
+    /// for a statement past the bounds before calling this; within them the
+    /// tree is shallow enough.
     pub(crate) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
         rename_unnamed_columns(sql).map(|renamed| renamed.columns)
     }
 
+    /// Give every unaliased column of the set operation's SELECTs a private
+    /// alias, and say whether anything changed. A loop over the operation's
+    /// spine and its parenthesised operands, not a recursion: the spine is as
+    /// long as the statement has operands, and one level per operand overflowed
+    /// a worker's stack.
     fn alias_unnamed_in_set_expr(body: &mut sqlparser::ast::SetExpr) -> bool {
         use sqlparser::ast::{Ident, SelectItem, SetExpr};
         const PRIVATE_ALIAS: &str = "__proximadb_unnamed_";
-        match body {
-            SetExpr::Select(select) => {
-                let mut changed = false;
-                for (index, item) in select.projection.iter_mut().enumerate() {
-                    if let SelectItem::UnnamedExpr(expr) = item {
-                        let owned = std::mem::replace(
-                            expr,
-                            sqlparser::ast::Expr::Value(
-                                sqlparser::ast::Value::Null.with_empty_span(),
-                            ),
-                        );
-                        *item = SelectItem::ExprWithAlias {
-                            expr: owned,
-                            alias: Ident::with_quote('"', format!("{PRIVATE_ALIAS}{index}")),
-                        };
-                        changed = true;
+        let mut pending = vec![body];
+        let mut changed = false;
+        while let Some(body) = pending.pop() {
+            match body {
+                SetExpr::Select(select) => {
+                    for (index, item) in select.projection.iter_mut().enumerate() {
+                        if let SelectItem::UnnamedExpr(expr) = item {
+                            let owned = std::mem::replace(
+                                expr,
+                                sqlparser::ast::Expr::Value(
+                                    sqlparser::ast::Value::Null.with_empty_span(),
+                                ),
+                            );
+                            *item = SelectItem::ExprWithAlias {
+                                expr: owned,
+                                alias: Ident::with_quote('"', format!("{PRIVATE_ALIAS}{index}")),
+                            };
+                            changed = true;
+                        }
                     }
                 }
-                changed
+                SetExpr::SetOperation { left, right, .. } => {
+                    pending.push(right);
+                    pending.push(left);
+                }
+                SetExpr::Query(query) => pending.push(query.body.as_mut()),
+                _ => {}
             }
-            SetExpr::SetOperation { left, right, .. } => {
-                let a = alias_unnamed_in_set_expr(left);
-                let b = alias_unnamed_in_set_expr(right);
-                a || b
-            }
-            SetExpr::Query(query) => alias_unnamed_in_set_expr(&mut query.body),
-            _ => false,
         }
+        changed
     }
 
     /// The message of a syntax error PostgreSQL answers and the engine's
@@ -1923,15 +1943,23 @@ pub(crate) mod constant_select {
             // Partition by partition, in order: a UNION ALL plans one
             // partition per operand, and collecting them as they finished
             // answered `SELECT 1 UNION ALL SELECT 2` with 2 first, where
-            // PostgreSQL answers its operands left to right.
+            // PostgreSQL answers its operands left to right. A limit above
+            // them merges the partitions into one, also as they finish, so
+            // that merge reads them in order too ([`in_order`]).
             let arrow_schema = frame.schema().as_arrow().clone();
-            let batches: Vec<arrow_array::RecordBatch> = frame
-                .collect_partitioned()
+            let task = std::sync::Arc::new(frame.task_ctx());
+            let physical = frame
+                .create_physical_plan()
                 .await
-                .map_err(|e| super::typed("collect", e))?
-                .into_iter()
-                .flatten()
-                .collect();
+                .and_then(in_order::coalesced_in_order)
+                .map_err(|e| super::typed("collect", e))?;
+            let batches: Vec<arrow_array::RecordBatch> =
+                datafusion::physical_plan::collect_partitioned(physical, task)
+                    .await
+                    .map_err(|e| super::typed("collect", e))?
+                    .into_iter()
+                    .flatten()
+                    .collect();
             let mut result =
                 DataFusionLocalEngine::collected_rows(&arrow_schema, &batches, &controls)?;
             if let Some(names) = names.filter(|names| names.len() == result.schema.columns.len()) {
@@ -1955,13 +1983,17 @@ pub(crate) mod constant_select {
     /// one pgwire answers `SELECT version()` with. The engine's own names the
     /// engine, its version and the host it runs on ("Apache DataFusion
     /// 56.0.0, aarch64 on macos"), which `SELECT version()::text` and
-    /// `SELECT version(), version()` sent to the client.
-    fn server_version_udf() -> datafusion::logical_expr::ScalarUDF {
+    /// `SELECT version(), version()` sent to the client. Registered under the
+    /// name given: the engine looks a schema-qualified call up as written, so
+    /// `pg_catalog.version()` needs a function of that name, which
+    /// `SELECT pg_catalog.version()::text` failed with 42883 without
+    /// (PostgreSQL and the text answer before this change answer it).
+    fn server_version_udf(name: &'static str) -> datafusion::logical_expr::ScalarUDF {
         use datafusion::common::ScalarValue;
         use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 
         create_udf(
-            "version",
+            name,
             Vec::new(),
             arrow_schema::DataType::Utf8,
             Volatility::Immutable,
@@ -2002,7 +2034,8 @@ pub(crate) mod constant_select {
         let session =
             crate::datafusion::create_session_context_with_ports(None, None, identity.clone())
                 .map_err(|e| ExecutionError::Context(format!("session: {e}")))?;
-        session.register_udf(server_version_udf());
+        session.register_udf(server_version_udf("version"));
+        session.register_udf(server_version_udf("pg_catalog.version"));
         crate::observability::io_trace::record_session_ms(
             session_start.elapsed().as_millis() as u64
         );
@@ -2035,6 +2068,124 @@ pub(crate) mod constant_select {
     ) -> Result<datafusion::prelude::DataFrame, EngineFailure> {
         let frame = session.sql(sql).await.map_err(|e| super::typed("sql", e))?;
         Ok(super::cap_rows(frame, controls)?)
+    }
+
+    /// Merging partitions in their order. DataFusion merges a plan's
+    /// partitions into one (`CoalescePartitionsExec`, below every limit) by
+    /// running them all and taking batches as they arrive, so a `UNION ALL`
+    /// of FROM-less SELECTs under a `LIMIT`, an `OFFSET` or Execute's row cap
+    /// answered whichever operand finished first (`SELECT 1 UNION ALL SELECT
+    /// 2 LIMIT 1` answered 2). Here each such merge is replaced by one that
+    /// runs the partitions one after another, first to last: the operands
+    /// are constants, so running them in turn costs nothing.
+    mod in_order {
+        use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+        use datafusion::error::Result as DFResult;
+        use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+            PlanProperties,
+        };
+        use futures::{StreamExt, TryStreamExt};
+        use std::sync::Arc;
+
+        /// `plan` with every `CoalescePartitionsExec` replaced by a merge in
+        /// partition order, its row limit kept.
+        pub(super) fn coalesced_in_order(
+            plan: Arc<dyn ExecutionPlan>,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            plan.transform_up(|node| {
+                let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let merged: Arc<dyn ExecutionPlan> =
+                    Arc::new(InOrderCoalesceExec::new(Arc::clone(coalesce.input())));
+                Ok(Transformed::yes(match node.fetch() {
+                    Some(fetch) => Arc::new(GlobalLimitExec::new(merged, 0, Some(fetch))),
+                    None => merged,
+                }))
+            })
+            .map(|transformed| transformed.data)
+        }
+
+        /// One partition: the input's partitions, first to last.
+        #[derive(Debug)]
+        struct InOrderCoalesceExec {
+            input: Arc<dyn ExecutionPlan>,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl InOrderCoalesceExec {
+            fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+                let properties = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(input.schema()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                ));
+                Self { input, properties }
+            }
+        }
+
+        impl DisplayAs for InOrderCoalesceExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "InOrderCoalesceExec")
+            }
+        }
+
+        impl ExecutionPlan for InOrderCoalesceExec {
+            fn name(&self) -> &str {
+                "InOrderCoalesceExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DFResult<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self::new(children.swap_remove(0))))
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                context: Arc<TaskContext>,
+            ) -> DFResult<SendableRecordBatchStream> {
+                let input = Arc::clone(&self.input);
+                let partitions = input.output_partitioning().partition_count();
+                // Each partition is started only when the one before it ended.
+                let batches = futures::stream::iter(0..partitions)
+                    .map(move |partition| input.execute(partition, Arc::clone(&context)))
+                    .try_flatten();
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    batches,
+                )))
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+            ) -> DFResult<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        }
     }
 
     /// A DataFusion failure classified for a PostgreSQL wire: the SQLSTATE of
@@ -2421,6 +2572,124 @@ pub(crate) mod constant_select {
                 // A double-quoted alias is PostgreSQL's own.
                 assert_eq!(names_of(r#"SELECT 1 "x""#).await, ["x"]);
             });
+        }
+
+        /// A `UNION ALL` of FROM-less SELECTs under a `LIMIT`, an `OFFSET` or
+        /// Execute's row cap answers its operands left to right, every time.
+        /// The engine plans one partition per operand, and a limit over them
+        /// took rows as the partitions finished: `SELECT 1 UNION ALL SELECT 2
+        /// LIMIT 1` answered 2. PostgreSQL 14.25's answers; each case runs 50
+        /// times on a multi-threaded runtime, as the server's.
+        #[test]
+        fn a_union_all_under_a_limit_answers_its_operands_left_to_right() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("a multi-threaded runtime");
+            let capped = |max_rows: usize| ExecutionControls {
+                max_rows: Some(max_rows),
+                row_limit_mode: crate::query::execution::engine::RowLimitMode::Truncate,
+                ..ExecutionControls::default()
+            };
+            let cases: [(&str, ExecutionControls, &[i64]); 7] = [
+                (
+                    "SELECT 1 UNION ALL SELECT 2 LIMIT 1",
+                    ExecutionControls::default(),
+                    &[1],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 LIMIT 2",
+                    ExecutionControls::default(),
+                    &[1, 2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2",
+                    ExecutionControls::default(),
+                    &[1, 2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 OFFSET 1",
+                    ExecutionControls::default(),
+                    &[2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 1 OFFSET 1",
+                    ExecutionControls::default(),
+                    &[2],
+                ),
+                (
+                    "(SELECT 1 UNION ALL SELECT 2) LIMIT 1",
+                    ExecutionControls::default(),
+                    &[1],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3",
+                    capped(2),
+                    &[1, 2],
+                ),
+            ];
+            for (sql, controls, expected) in cases {
+                for round in 0..50 {
+                    let result = runtime
+                        .block_on(execute(sql, &identity(), controls.clone()))
+                        .unwrap_or_else(|error| panic!("{sql:?}: {error}"));
+                    let values: Vec<i64> = result
+                        .rows
+                        .iter()
+                        .map(|row| match row.first() {
+                            Some(ProximaValue::Int64(value)) => *value,
+                            other => panic!("{sql:?}: not an integer: {other:?}"),
+                        })
+                        .collect();
+                    assert_eq!(values, expected, "{sql:?}, round {round}");
+                }
+            }
+        }
+
+        /// The two walks of a set operation's spine are loops. On a 2 MiB
+        /// stack they cross 300,000 operands; a recursion once per operand does
+        /// not fit there (the server's workers have 32 MiB, and a statement
+        /// with 20,000 operands overflowed one). Fails without either loop by
+        /// overflowing the stack, which ends the test process.
+        #[test]
+        fn the_walks_of_a_set_operations_spine_are_loops() {
+            use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Statement};
+            use sqlparser::dialect::GenericDialect;
+            use sqlparser::parser::Parser;
+
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    // One query's body, parsed.
+                    let body = |sql: &str| -> Box<SetExpr> {
+                        let statements = Parser::parse_sql(&GenericDialect {}, sql)
+                            .unwrap_or_else(|error| panic!("{sql:?}: {error}"));
+                        let Some(Statement::Query(query)) = statements.into_iter().next() else {
+                            panic!("{sql:?} is one query");
+                        };
+                        query.body
+                    };
+                    let mut spine = body("SELECT 1");
+                    let operand = body("VALUES (1)");
+                    for _ in 1..300_000 {
+                        spine = Box::new(SetExpr::SetOperation {
+                            left: spine,
+                            op: SetOperator::Union,
+                            set_quantifier: SetQuantifier::All,
+                            right: operand.clone(),
+                        });
+                    }
+                    let columns = leftmost_select(&spine).map(|select| select.projection.len());
+                    assert_eq!(columns, Some(1));
+                    assert!(alias_unnamed_in_set_expr(&mut spine));
+                    // Dropping a tree this deep recurses once per operand as
+                    // well: it is leaked instead.
+                    std::mem::forget(spine);
+                })
+                .expect("spawn")
+                .join()
+                .expect("the walk stayed within the stack");
         }
 
         async fn names_of(sql: &'static str) -> Vec<String> {
