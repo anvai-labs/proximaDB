@@ -1,0 +1,502 @@
+"""Regression tests for scripts/bench/multi_tenant_bed.py (SC6 2c harness fixes)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/bench"))
+import multi_tenant_bed as bed
+
+
+class _RecordingServer:
+    """Loopback HTTP stub capturing received paths and headers."""
+
+    def __init__(self, handler_fn):
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self._handler_fn = handler_fn
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parent.requests.append(
+                    ("GET", self.path, {k.lower(): v for k, v in self.headers.items()})
+                )
+                status, content_type, body = parent._handler_fn(
+                    "GET", self.path, self.headers
+                )
+                payload = body.encode("utf-8") if isinstance(body, str) else body
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self._httpd.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _RecordingServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+class TestMultiTenantBedHarness(unittest.TestCase):
+    def test_write_config_emits_valid_multi_tenant_security_and_disables_pgwire(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.toml"
+            pool = {
+                "id": bed.POOL_ID,
+                "path": str(root / "pool"),
+                "allocatable_bytes": 3 << 30,
+                "tenant_limit_bytes": 3 << 30,
+                "overhead_factor": 0.1,
+                "default_grant_bytes": 1 << 30,
+                "idle_reclaim_secs": 120,
+                "idle_reclaim_min_lifetime_secs": 60,
+                "warm_bandwidth_mib_per_s": 64,
+                "dram_budget_bytes": None,
+            }
+            bed.write_config(
+                path=cfg_path,
+                root=root,
+                data_dir=root / "data",
+                port=5995,
+                storage_url=f"file://{root / 'objects'}",
+                write_buffer_mb=512,
+                pool=pool,
+            )
+            parsed = tomllib.loads(cfg_path.read_text())
+
+        self.assertEqual(parsed["server"]["tenant"]["mode"], "multi_tenant")
+        self.assertIs(parsed["security"]["enabled"], True)
+        self.assertEqual(parsed["security"]["mode"], "development")
+        self.assertEqual(
+            parsed["security"]["tenant"]["header_trust"], "authenticated-only"
+        )
+
+        auth = parsed["security"]["authentication"]
+        self.assertIs(auth["enabled"], True)
+        self.assertEqual(auth["methods"], ["api_key"])
+        self.assertIs(auth["jwt"]["enabled"], False)
+        self.assertEqual(auth["jwt"]["secret"], "")
+        api_keys = auth["api_keys"]
+        self.assertEqual(api_keys[bed.DEFAULT_API_KEY]["tenant_id"], "default")
+        for tenant, key in bed.API_KEY_BY_TENANT.items():
+            self.assertEqual(api_keys[key]["tenant_id"], tenant)
+
+        # Required non-optional SecurityConfig sections are present.
+        for section in ("rbac", "audit", "tls", "compliance"):
+            self.assertIn(section, parsed["security"])
+
+        # REST-only bed disables pgwire (TD-PGWIRE-AUTH-1 boot gate).
+        self.assertIs(parsed["api"]["enable_pgwire"], False)
+        self.assertNotIn("pg_port", parsed["api"])
+
+    def test_bench_api_key_rejects_unknown_tenant(self) -> None:
+        self.assertEqual(bed.bench_api_key(None), bed.DEFAULT_API_KEY)
+        self.assertEqual(bed.bench_api_key("default"), bed.DEFAULT_API_KEY)
+        self.assertEqual(bed.bench_api_key("sc6-perf-a"), "sc6-key-a")
+        with self.assertRaises(bed.BedError):
+            bed.bench_api_key("unknown-tenant")
+
+    def test_http_and_prometheus_helpers_stamp_api_key_scheme(self) -> None:
+        def handler(_method: str, path: str, _headers: object) -> tuple[int, str, str]:
+            if path == "/metrics/prometheus":
+                body = (
+                    'proximadb_object_store_gets_total{collection="c1"} 7\n'
+                    'proximadb_wal_size_bytes{collection="col-1"} 42\n'
+                )
+                return 200, "text/plain", body
+            if path == "/api/v2/collections/__liveness__":
+                return 404, "application/json", json.dumps({"error": "not found"})
+            return 200, "application/json", json.dumps({"ok": True})
+
+        with _RecordingServer(handler) as stub:
+            res = bed.request_json(stub.url + "/ping", tenant="sc6-perf-a")
+            self.assertEqual(res, {"ok": True})
+
+            status, _, body = bed.request_json_status(
+                stub.url + "/api/v2/collections/__liveness__", tenant="default"
+            )
+            self.assertEqual(status, 404)
+            self.assertEqual(body, {"error": "not found"})
+
+            metrics = bed.scrape(stub.url)
+            self.assertEqual(metrics["proximadb_object_store_gets_total"], 7.0)
+            self.assertEqual(bed.labelled_wal_bytes(stub.url, "col-1"), 42.0)
+
+        self.assertEqual(len(stub.requests), 4)
+        self.assertEqual(
+            stub.requests[0][2]["authorization"],
+            f"API-Key {bed.API_KEY_BY_TENANT['sc6-perf-a']}",
+        )
+        self.assertEqual(stub.requests[0][2]["x-tenant-id"], "sc6-perf-a")
+        self.assertEqual(
+            stub.requests[1][2]["authorization"], f"API-Key {bed.DEFAULT_API_KEY}"
+        )
+        self.assertEqual(stub.requests[1][2]["x-tenant-id"], "default")
+        self.assertEqual(
+            stub.requests[2][2]["authorization"], f"API-Key {bed.DEFAULT_API_KEY}"
+        )
+        self.assertEqual(
+            stub.requests[3][2]["authorization"], f"API-Key {bed.DEFAULT_API_KEY}"
+        )
+
+    def test_request_json_status_handles_http_client_exception(self) -> None:
+        with mock.patch.object(
+            bed.urllib.request,
+            "urlopen",
+            side_effect=http.client.RemoteDisconnected("closed"),
+        ):
+            status, text, parsed = bed.request_json_status(
+                "http://127.0.0.1:1/api/v2/collections/__liveness__",
+                tenant="default",
+            )
+        self.assertEqual(status, 0)
+        self.assertIn("transport error", text)
+        self.assertIsNone(parsed)
+
+    def test_owned_server_liveness_succeeds_on_authenticated_404(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "sleep-bin"
+            fake_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+            fake_bin.chmod(0o755)
+            cfg = root / "config.toml"
+            cfg.write_text("")
+
+            with _RecordingServer(
+                lambda *_: (404, "application/json", '{"error":"not found"}')
+            ) as stub:
+                server = bed.OwnedServer(
+                    binary=fake_bin,
+                    config=cfg,
+                    server=stub.url,
+                    log_path=root / "server.log",
+                    metering_interval_secs=15,
+                    minio_endpoint=None,
+                    s3_region="us-east-1",
+                )
+                try:
+                    server.start()
+                finally:
+                    server.stop()
+
+            self.assertGreaterEqual(len(stub.requests), 1)
+            method, path, headers = stub.requests[0]
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/api/v2/collections/__liveness__")
+            self.assertEqual(headers["x-tenant-id"], "default")
+            self.assertEqual(headers["authorization"], f"API-Key {bed.DEFAULT_API_KEY}")
+
+    def test_owned_server_liveness_timeout_reaps_process_and_closes_log_fd(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "sleep-bin"
+            fake_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+            fake_bin.chmod(0o755)
+            cfg = root / "config.toml"
+            cfg.write_text("")
+
+            spawned_pids: list[int] = []
+            opened_logs: list[object] = []
+            real_popen = subprocess.Popen
+
+            def tracking_popen(*args: object, **kwargs: object) -> subprocess.Popen:
+                opened_logs.append(kwargs.get("stdout"))
+                proc = real_popen(*args, **kwargs)
+                spawned_pids.append(proc.pid)
+                return proc
+
+            # Answer 503 on every liveness probe until the startup deadline expires.
+            with _RecordingServer(
+                lambda *_: (503, "text/plain", "unavailable")
+            ) as stub:
+                server = bed.OwnedServer(
+                    binary=fake_bin,
+                    config=cfg,
+                    server=stub.url,
+                    log_path=root / "server.log",
+                    metering_interval_secs=15,
+                    minio_endpoint=None,
+                    s3_region="us-east-1",
+                )
+                real_sleep = time.sleep
+                with (
+                    mock.patch.object(bed.subprocess, "Popen", tracking_popen),
+                    mock.patch.object(bed, "HEALTH_TIMEOUT_SECONDS", 0.15),
+                    mock.patch.object(bed.time, "sleep", lambda _s: real_sleep(0.03)),
+                ):
+                    with self.assertRaises(bed.BedError):
+                        server.start()
+
+            self.assertEqual(len(spawned_pids), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(spawned_pids[0], 0)
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.log_file)
+            self.assertTrue(opened_logs[0].closed)
+
+    def test_owned_server_popen_failure_closes_log_fd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.toml"
+            cfg.write_text("")
+            server = bed.OwnedServer(
+                binary=root / "missing-binary",
+                config=cfg,
+                server="http://127.0.0.1:1",
+                log_path=root / "server.log",
+                metering_interval_secs=15,
+                minio_endpoint=None,
+                s3_region="us-east-1",
+            )
+            opened_logs: list[object] = []
+            real_open = Path.open
+
+            def tracking_open(self_path: Path, *args: object, **kwargs: object):
+                handle = real_open(self_path, *args, **kwargs)
+                opened_logs.append(handle)
+                return handle
+
+            with mock.patch.object(Path, "open", tracking_open):
+                with self.assertRaises(FileNotFoundError):
+                    server.start()
+
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.log_file)
+            self.assertEqual(len(opened_logs), 1)
+            self.assertTrue(opened_logs[0].closed)
+
+    def test_owned_server_early_exit_closes_log_fd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "exit-bin"
+            fake_bin.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n")
+            fake_bin.chmod(0o755)
+            cfg = root / "config.toml"
+            cfg.write_text("")
+
+            server = bed.OwnedServer(
+                binary=fake_bin,
+                config=cfg,
+                server="http://127.0.0.1:1",
+                log_path=root / "server.log",
+                metering_interval_secs=15,
+                minio_endpoint=None,
+                s3_region="us-east-1",
+            )
+            opened_logs: list[object] = []
+            real_popen = subprocess.Popen
+
+            def tracking_popen(*args: object, **kwargs: object) -> subprocess.Popen:
+                opened_logs.append(kwargs.get("stdout"))
+                return real_popen(*args, **kwargs)
+
+            with mock.patch.object(bed.subprocess, "Popen", tracking_popen):
+                with self.assertRaises(bed.BedError) as ctx:
+                    server.start()
+            self.assertIn("server exited with 2", str(ctx.exception))
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.log_file)
+            self.assertTrue(opened_logs[0].closed)
+
+    def test_wait_settled_handles_zero_none_positive_and_wal_reset(self) -> None:
+        # 1. Zero record_count is treated as unmaintained context; settles on WAL=0.
+        with (
+            mock.patch.object(bed, "labelled_wal_bytes", return_value=0.0),
+            mock.patch.object(
+                bed, "collection_detail", return_value={"stats": {"record_count": 0}}
+            ),
+            mock.patch.object(bed, "POLL_SECONDS", 0.0),
+        ):
+            settled = bed.wait_settled(
+                server="http://127.0.0.1:1",
+                tenant="sc6-perf-a",
+                collection_id="col-1",
+                expected_rows=100,
+                timeout_secs=5,
+                stable_secs=0,
+            )
+            self.assertTrue(settled["settled"])
+            self.assertEqual(settled["record_count"], 0)
+
+        # 2. Absent WAL gauge and absent record_count also settle cleanly.
+        with (
+            mock.patch.object(bed, "labelled_wal_bytes", return_value=None),
+            mock.patch.object(bed, "collection_detail", return_value={"stats": {}}),
+            mock.patch.object(bed, "POLL_SECONDS", 0.0),
+        ):
+            settled = bed.wait_settled(
+                server="http://127.0.0.1:1",
+                tenant="sc6-perf-a",
+                collection_id="col-1",
+                expected_rows=100,
+                timeout_secs=5,
+                stable_secs=0,
+            )
+            self.assertTrue(settled["settled"])
+            self.assertIsNone(settled["wal_bytes"])
+            self.assertIsNone(settled["record_count"])
+
+        # 3. Positive record_count >= expected_rows settles cleanly.
+        with (
+            mock.patch.object(bed, "labelled_wal_bytes", return_value=0.0),
+            mock.patch.object(
+                bed, "collection_detail", return_value={"stats": {"record_count": 100}}
+            ),
+            mock.patch.object(bed, "POLL_SECONDS", 0.0),
+        ):
+            settled = bed.wait_settled(
+                server="http://127.0.0.1:1",
+                tenant="sc6-perf-a",
+                collection_id="col-1",
+                expected_rows=100,
+                timeout_secs=5,
+                stable_secs=0,
+            )
+            self.assertTrue(settled["settled"])
+            self.assertEqual(settled["record_count"], 100)
+
+        # 4. Positive record_count < expected_rows blocks settle until timeout.
+        with (
+            mock.patch.object(bed, "labelled_wal_bytes", return_value=0.0),
+            mock.patch.object(
+                bed, "collection_detail", return_value={"stats": {"record_count": 50}}
+            ),
+            mock.patch.object(bed, "POLL_SECONDS", 0.0),
+        ):
+            with self.assertRaises(bed.BedError):
+                bed.wait_settled(
+                    server="http://127.0.0.1:1",
+                    tenant="sc6-perf-a",
+                    collection_id="col-1",
+                    expected_rows=100,
+                    timeout_secs=0.05,
+                    stable_secs=0,
+                )
+
+        # 5. Non-zero WAL resets the stability window before final quiescence.
+        # Poll timestamps are keyed by poll count (not an iterator) so deleting
+        # `stable_since = None` cannot skew clock reads: poll 4 at t=12.0 would
+        # falsely settle against t=1.0 (11 >= 10), whereas after the reset at
+        # poll 2 it must wait until poll 5 at t=16.0 (16 - 5 >= 10).
+        wal_seq = [0.0, 128.0, 0.0, 0.0, 0.0]
+        clock_by_poll = {0: 0.0, 1: 1.0, 2: 2.0, 3: 5.0, 4: 12.0, 5: 16.0}
+        polls = 0
+
+        def fake_wal(*_args: object) -> float:
+            nonlocal polls
+            val = wal_seq[polls]
+            polls += 1
+            return val
+
+        with (
+            mock.patch.object(bed, "labelled_wal_bytes", side_effect=fake_wal),
+            mock.patch.object(
+                bed, "collection_detail", return_value={"stats": {"record_count": 0}}
+            ),
+            mock.patch.object(
+                bed.time, "monotonic", side_effect=lambda: clock_by_poll[polls]
+            ),
+            mock.patch.object(bed.time, "sleep", lambda _s: None),
+        ):
+            settled = bed.wait_settled(
+                server="http://127.0.0.1:1",
+                tenant="sc6-perf-a",
+                collection_id="col-1",
+                expected_rows=100,
+                timeout_secs=30,
+                stable_secs=10,
+            )
+            self.assertTrue(settled["settled"])
+            self.assertEqual(polls, 5)
+
+    def test_wait_for_port_free_checks_unified_and_internal_ports_only(self) -> None:
+        bound_ports: list[int] = []
+
+        class RecordingSocket:
+            def __enter__(self) -> RecordingSocket:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def bind(self, addr: tuple[str, int]) -> None:
+                bound_ports.append(addr[1])
+
+        with mock.patch.object(bed.socket, "socket", RecordingSocket):
+            bed.wait_for_port_free(5995, timeout=1.0)
+        self.assertEqual(bound_ports, [5995, 15995, 15996])
+
+        # Contending internal REST port (+10000) fails; contending port+3 does not.
+        class BusyInternalRestSocket(RecordingSocket):
+            def bind(self, addr: tuple[str, int]) -> None:
+                if addr[1] == 15995:
+                    raise OSError("address in use")
+
+        with (
+            mock.patch.object(bed.socket, "socket", BusyInternalRestSocket),
+            mock.patch.object(bed.time, "sleep", lambda _s: None),
+        ):
+            with self.assertRaises(bed.BedError):
+                bed.wait_for_port_free(5995, timeout=0.05)
+
+    def test_owned_server_stop_closes_log_fd_even_if_wait_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "server.log"
+            server = bed.OwnedServer(
+                binary=root / "unused",
+                config=root / "config.toml",
+                server="http://127.0.0.1:1",
+                log_path=log_path,
+                metering_interval_secs=15,
+                minio_endpoint=None,
+                s3_region="us-east-1",
+            )
+            handle = log_path.open("wb")
+            server.log_file = handle
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.wait.side_effect = OSError("wait failed")
+            server.process = fake_proc
+
+            with self.assertRaises(OSError):
+                server.stop()
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.log_file)
+            self.assertTrue(handle.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

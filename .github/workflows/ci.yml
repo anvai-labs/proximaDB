@@ -1037,6 +1037,8 @@ jobs:
         run: python3 scripts/check_release_smoke.py
       - name: Test release-evidence negative controls + script verdicts
         run: python3 -m unittest discover -s tests/scripts -p 'test_release_smoke.py'
+      - name: Test SC6 multi-tenant soak harness contracts
+        run: python3 -m unittest discover -s tests/scripts -p 'test_multi_tenant_bed.py'
 
   repository-identity:
     name: Canonical Repository Identity

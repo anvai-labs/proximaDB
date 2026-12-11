@@ -190,6 +190,7 @@ deterministic-commit-contract-check:
 	python3 scripts/check_deterministic_commit_contract.py
 	python3 -m unittest discover -s tests/scripts -p 'test_deterministic_commit_contract.py'
 	python3 -m unittest discover -s tests/scripts -p 'test_cloud_emulator_harness.py'
+	python3 -m unittest discover -s tests/scripts -p 'test_multi_tenant_bed.py'
 
 branch-promotion-policy-check:
 	@echo "🌿 Validating pull-request branch routes..."
