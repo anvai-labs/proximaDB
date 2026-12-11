@@ -1068,7 +1068,10 @@ mod tests {
 
         let own = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "x");
         let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
-        assert_eq!(resolved, own, "acme's name is acme's key, never the bare one");
+        assert_eq!(
+            resolved, own,
+            "acme's name is acme's key, never the bare one"
+        );
         assert!(!catalog.table_exists(&resolved).await?);
 
         catalog

@@ -638,7 +638,10 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
             .to_string();
         ids.push(id);
     }
-    assert_ne!(ids[0], ids[1], "two tenants' collections are two collections");
+    assert_ne!(
+        ids[0], ids[1],
+        "two tenants' collections are two collections"
+    );
     // By id: the owner resolves it; the other tenant is answered "not found".
     for (owner, stranger, id) in [(ACME, GLOBEX, &ids[0]), (GLOBEX, ACME, &ids[1])] {
         let (status, body) = get(owner, id.clone()).await;

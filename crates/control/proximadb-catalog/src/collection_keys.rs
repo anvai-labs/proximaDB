@@ -145,7 +145,11 @@ pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::R
         "{} collection catalog entr{} not keyed by owning tenant (TD-COLLNAME-1): {}. \
          Stop the server and run `{}` once to move them.",
         misplaced.len(),
-        if misplaced.len() == 1 { "y is" } else { "ies are" },
+        if misplaced.len() == 1 {
+            "y is"
+        } else {
+            "ies are"
+        },
         listed.join("; "),
         REKEY_COMMAND
     )
@@ -206,10 +210,7 @@ mod tests {
     fn every_key_starts_with_its_tenant() {
         assert_eq!(collection_key("x", "acme"), id(&["acme", "default"], "x"));
         assert_eq!(collection_key("x", "default"), id(&["default"], "x"));
-        assert_eq!(
-            collection_key("s.x", "default"),
-            id(&["default", "s"], "x")
-        );
+        assert_eq!(collection_key("s.x", "default"), id(&["default", "s"], "x"));
         assert_eq!(collection_key("acme.x", "acme"), id(&["acme"], "x"));
         // Another tenant's name is never another tenant's key.
         assert_eq!(
@@ -218,7 +219,10 @@ mod tests {
         );
         for (name, tenant) in [("x", "acme"), ("default.x", "globex"), ("a.b.c", "t")] {
             assert_eq!(
-                collection_key(name, tenant).namespace.first().map(String::as_str),
+                collection_key(name, tenant)
+                    .namespace
+                    .first()
+                    .map(String::as_str),
                 Some(tenant)
             );
         }
@@ -255,9 +259,10 @@ mod tests {
         let mut schema = crate::CatalogTableSchema::new(at.name.clone()).with_column(
             crate::CatalogColumn::new(1, "id", proximadb_data_model::ProximaType::Int64),
         );
-        schema
-            .properties
-            .insert(COLLECTION_ID_PROPERTY.to_string(), collection_id.to_string());
+        schema.properties.insert(
+            COLLECTION_ID_PROPERTY.to_string(),
+            collection_id.to_string(),
+        );
         schema
             .properties
             .insert(COLLECTION_NAME_PROPERTY.to_string(), name.to_string());
@@ -266,7 +271,10 @@ mod tests {
                 .properties
                 .insert("tags".to_string(), tags.to_string());
         }
-        catalog.create_table(at, schema).await.expect("create table");
+        catalog
+            .create_table(at, schema)
+            .await
+            .expect("create table");
     }
 
     /// The boot check refuses an entry keyed under another tenant's key and
@@ -292,9 +300,11 @@ mod tests {
         catalog
             .create_table(
                 &id(&["default"], "sql_only"),
-                crate::CatalogTableSchema::new("sql_only").with_column(
-                    crate::CatalogColumn::new(1, "id", proximadb_data_model::ProximaType::Int64),
-                ),
+                crate::CatalogTableSchema::new("sql_only").with_column(crate::CatalogColumn::new(
+                    1,
+                    "id",
+                    proximadb_data_model::ProximaType::Int64,
+                )),
             )
             .await
             .expect("sql table");
@@ -327,11 +337,19 @@ mod tests {
             .expect("moved entry");
         assert_eq!(after.object_id, object_id, "the move keeps the object id");
         assert_eq!(
-            after.properties.get(COLLECTION_ID_PROPERTY).map(String::as_str),
+            after
+                .properties
+                .get(COLLECTION_ID_PROPERTY)
+                .map(String::as_str),
             Some("11")
         );
         // A second run has nothing to move.
-        assert!(rekey_collection_entries(&catalog).await.expect("rerun").is_empty());
+        assert!(
+            rekey_collection_entries(&catalog)
+                .await
+                .expect("rerun")
+                .is_empty()
+        );
     }
 
     /// An entry whose owner record is conflicting cannot be placed: the re-key
@@ -353,7 +371,10 @@ mod tests {
 
     #[test]
     fn conflicting_owners_have_no_key() {
-        assert_eq!(owner_tenant(&CollectionOwner::Unattributed), Some("default"));
+        assert_eq!(
+            owner_tenant(&CollectionOwner::Unattributed),
+            Some("default")
+        );
         assert_eq!(
             owner_tenant(&CollectionOwner::Tenant("acme".into())),
             Some("acme")

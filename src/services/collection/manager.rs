@@ -506,8 +506,8 @@ impl CollectionService {
             catalog_manager: None,
             syscat_cache: None,    // Built in `with_catalog_manager`.
             syscat_warm_dir: None, // Set via `with_syscat_warm_dir` / env.
-            tenant_manager: None, // Will be set via with_tenant_manager()
-            rbac_enforcer: None,  // Will be set via with_rbac_enforcer()
+            tenant_manager: None,  // Will be set via with_tenant_manager()
+            rbac_enforcer: None,   // Will be set via with_rbac_enforcer()
             tenant_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             #[cfg(feature = "experimental-turboquant")]
             turboquant_registry: None, // Will be set via with_turboquant_registry()
@@ -6631,30 +6631,33 @@ mod tests {
         }
     }
 
-    /// A taken name comes back from the port as an "already exists" error,
-    /// which every surface maps to its conflict answer (REST 409); it was an
-    /// opaque "returned no collection" error, which REST answered with 500.
+    /// A name the tenant already holds comes back from the port as an "already
+    /// exists" error, which every surface maps to its conflict answer (REST
+    /// 409); it was an opaque "returned no collection" error, which REST
+    /// answered with 500. Names are unique per tenant (TD-COLLNAME-1): another
+    /// tenant creating that name gets its own collection.
     #[tokio::test]
     async fn port_create_of_a_taken_name_is_an_already_exists_error() -> Result<()> {
         use proximadb_runtime::CollectionPort;
         let (service, _dir) = service_with_catalog().await?;
-        CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
-            .await
-            .context("first create")?;
-        for tenant in ["acme", "globex"] {
-            let error = CollectionPort::create_collection(
-                &service,
-                scope_config("taken_name"),
-                Some(tenant),
-            )
-            .await
-            .expect_err("a taken name is refused");
-            let message = error.to_string();
-            assert!(
-                message.contains("already exists") && message.contains("taken_name"),
-                "{tenant}: {message}"
-            );
-        }
+        let acme =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
+                .await
+                .context("first create")?;
+        let error =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
+                .await
+                .expect_err("a name the tenant holds is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("already exists") && message.contains("taken_name"),
+            "{message}"
+        );
+        let globex =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("globex"))
+                .await
+                .context("another tenant creates its own")?;
+        assert_ne!(acme.id, globex.id);
         Ok(())
     }
 
@@ -6882,7 +6885,10 @@ mod tests {
                 }
                 // The other tenant's id: not found, not the other's collection.
                 assert!(
-                    service.resolve(Tenant(tenant), &ids[other]).await?.is_none(),
+                    service
+                        .resolve(Tenant(tenant), &ids[other])
+                        .await?
+                        .is_none(),
                     "{tenant} must not resolve {other}'s id"
                 );
                 // The request-path resolvers answer the same.

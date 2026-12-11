@@ -107,7 +107,13 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let (status, body) = call(port, reqwest::Method::GET, &format!("/api/v2/collections/{NAME}"), None).await;
+    let (status, body) = call(
+        port,
+        reqwest::Method::GET,
+        &format!("/api/v2/collections/{NAME}"),
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     let id = body["id"].as_str().expect("collection id").to_string();
     db.shutdown().await?;
@@ -155,7 +161,13 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
 
     // The server boots, and acme reads its own collection, same id.
     let (mut db, port) = boot(config(&tmp)).await?;
-    let (status, body) = call(port, reqwest::Method::GET, &format!("/api/v2/collections/{NAME}"), None).await;
+    let (status, body) = call(
+        port,
+        reqwest::Method::GET,
+        &format!("/api/v2/collections/{NAME}"),
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["id"].as_str(), Some(id.as_str()));
     db.shutdown().await?;
