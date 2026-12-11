@@ -114,7 +114,12 @@ pub async fn misplaced_collection_entries(
     let mut tables = catalog.list_all_tables_in_scope(None).await?;
     let default_namespace = vec!["default".to_string()];
     if !catalog.namespace_exists(&default_namespace).await? {
-        tables.extend(catalog.list_tables(&default_namespace).await.unwrap_or_default());
+        tables.extend(
+            catalog
+                .list_tables(&default_namespace)
+                .await
+                .unwrap_or_default(),
+        );
     }
     for at in tables {
         let schema = catalog.get_table(&at).await?;
@@ -137,7 +142,7 @@ pub async fn misplaced_collection_entries(
             });
         }
     }
-    misplaced.sort_by(|a, b| a.at.to_string().cmp(&b.at.to_string()));
+    misplaced.sort_by_key(|entry| entry.at.to_string());
     Ok(misplaced)
 }
 

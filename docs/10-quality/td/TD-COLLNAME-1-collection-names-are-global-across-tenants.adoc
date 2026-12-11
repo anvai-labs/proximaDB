@@ -8,7 +8,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open; PR-1 of 4 landed in feat/collname-pr1 (2026-12-10).** Collection catalog entries are keyed by their owning tenant (every tenant, the default one included), `CollectionService::resolve(CollectionScope, identifier)` is the one resolver, the existence check is scoped to the tenant, the `resolve_table_scoped` bare-key fallback and `PROXIMADB_CATALOG_TENANT_NAMESPACES` are gone, and the server refuses to boot on an entry under any other key until `proximadb-migrate rekey-collections` moves it. PR-2..4 below remain.
+| Status | **Open; PR-1 of 4 (feat/collname-pr1, 2026-12-10).** Collection catalog entries are keyed by their owning tenant (every tenant, the default one included), `CollectionService::resolve(CollectionScope, identifier)` is the one resolver, the existence check is scoped to the tenant, the `resolve_table_scoped` bare-key fallback and `PROXIMADB_CATALOG_TENANT_NAMESPACES` are gone, and the server refuses to boot on an entry under any other key until `proximadb-migrate rekey-collections` moves it. PR-2..4 below remain.
 | Relates to | TD-CAT-2 (its `PROXIMADB_CATALOG_TENANT_NAMESPACES` slice), link:TD-COLLID-1-duplicate-collection-id-rows-stay-hidden.adoc[TD-COLLID-1], TD-064 (pgwire tenant-prefixed tables), link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1]
 |===
 

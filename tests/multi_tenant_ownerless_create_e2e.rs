@@ -713,7 +713,12 @@ async fn multi_tenant_create_if_not_exists_on_a_foreign_name_creates_its_own_e2e
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::OK, "{tenant}: {body}");
-        ids.push(body["collection_id"].as_str().unwrap_or_default().to_string());
+        ids.push(
+            body["collection_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        );
     }
     assert_ne!(ids[0], ids[1], "each tenant has its own collection");
     assert!(!ids[0].is_empty());
