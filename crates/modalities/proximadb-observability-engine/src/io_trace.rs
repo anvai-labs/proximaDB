@@ -437,7 +437,49 @@ pub struct IoTrace {
     /// cache fair-sharing, and authorization joins. Unlike `tenant_id`, this
     /// stays numeric and is never derived from an alias.
     tenant_stable_id: Mutex<Option<u64>>,
+    /// ADR-100 D2/D3: the per-scope provider-request ledger (one entry per
+    /// physical HTTP request the metered connector saw). Drained once, when an
+    /// owner scope emits; recording into a drained ledger is refused so the
+    /// entry goes to the process sink as `late` instead (exactly once).
+    provider: Mutex<ProviderLedger>,
+    /// ADR-100 D3: set by `instrument_with_stable_tenant` — this trace will emit
+    /// to billing, so it can own provider entries. A bare `scope()` never
+    /// emits, so its entries are unscoped.
+    billing_scope: std::sync::atomic::AtomicBool,
 }
+
+/// ADR-100: the provider-request counters of one trace.
+#[derive(Debug, Default)]
+struct ProviderLedger {
+    closed: bool,
+    /// (provider, kind, status) -> requests.
+    requests: BTreeMap<(&'static str, &'static str, &'static str), u64>,
+    /// (provider, direction, tier) -> bytes.
+    bytes: BTreeMap<(&'static str, &'static str, &'static str), u64>,
+}
+
+/// ADR-100: one provider-request counter cell in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ProviderRequestCount {
+    pub provider: String,
+    pub kind: String,
+    pub status: String,
+    pub requests: u64,
+}
+
+/// ADR-100: one provider-byte counter cell in a snapshot. `direction` is `in`
+/// (provider → us) or `out` (us → provider); `tier` is empty when unknown.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ProviderBytesCount {
+    pub provider: String,
+    pub direction: String,
+    pub tier: String,
+    pub bytes: u64,
+}
+
+/// ADR-100: the trace already emitted to billing; the entry is late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderLedgerClosed;
 
 /// Per-query cap on recorded request intervals (TD-PAXDIR-1 D7). A P5b
 /// query issues tens; the cap only bounds a pathological scan's memory.
@@ -716,6 +758,58 @@ impl IoTrace {
     /// TD-PAXDIR-1 D7: record one physical HEAD / existence check.
     pub fn record_head(&self) {
         self.head_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-100 D3: mark this trace as one that emits to billing at its end.
+    pub fn mark_billing_scope(&self) {
+        self.billing_scope.store(true, Ordering::Relaxed);
+    }
+
+    /// ADR-100 D3: whether this trace emits to billing (see `billing_scope`).
+    pub fn is_billing_scope(&self) -> bool {
+        self.billing_scope.load(Ordering::Relaxed)
+    }
+
+    /// ADR-100 D2: record one provider-request entry. `Err` when the trace has
+    /// already emitted: the caller sends the entry to the process sink as late.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_provider_request(
+        &self,
+        provider: &'static str,
+        kind: &'static str,
+        status: &'static str,
+        requests: u64,
+        bytes_out: u64,
+        bytes_in: u64,
+        tier: &'static str,
+    ) -> Result<(), ProviderLedgerClosed> {
+        let mut ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+        if ledger.closed {
+            return Err(ProviderLedgerClosed);
+        }
+        if requests > 0 {
+            *ledger.requests.entry((provider, kind, status)).or_default() += requests;
+        }
+        if bytes_out > 0 {
+            *ledger.bytes.entry((provider, "out", tier)).or_default() += bytes_out;
+        }
+        if bytes_in > 0 {
+            *ledger.bytes.entry((provider, "in", "")).or_default() += bytes_in;
+        }
+        Ok(())
+    }
+
+    /// ADR-100 D3: close the ledger and take its counts (once; later calls
+    /// return empty). Entries recorded afterwards are refused as late.
+    pub fn close_provider_ledger(&self) -> (Vec<ProviderRequestCount>, Vec<ProviderBytesCount>) {
+        let mut ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+        ledger.closed = true;
+        let requests = std::mem::take(&mut ledger.requests);
+        let bytes = std::mem::take(&mut ledger.bytes);
+        (
+            provider_request_cells(&requests),
+            provider_byte_cells(&bytes),
+        )
     }
 
     /// The query's sequential request waves so far: `None` when it issued no
@@ -1330,8 +1424,46 @@ impl IoTrace {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
             query_id: self.query_id(),
+            provider_requests: {
+                let ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+                provider_request_cells(&ledger.requests)
+            },
+            provider_bytes: {
+                let ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+                provider_byte_cells(&ledger.bytes)
+            },
         }
     }
+}
+
+type ProviderCells = BTreeMap<(&'static str, &'static str, &'static str), u64>;
+
+fn provider_request_cells(cells: &ProviderCells) -> Vec<ProviderRequestCount> {
+    cells
+        .iter()
+        .map(
+            |(&(provider, kind, status), &requests)| ProviderRequestCount {
+                provider: provider.to_string(),
+                kind: kind.to_string(),
+                status: status.to_string(),
+                requests,
+            },
+        )
+        .collect()
+}
+
+fn provider_byte_cells(cells: &ProviderCells) -> Vec<ProviderBytesCount> {
+    cells
+        .iter()
+        .map(
+            |(&(provider, direction, tier), &bytes)| ProviderBytesCount {
+                provider: provider.to_string(),
+                direction: direction.to_string(),
+                tier: tier.to_string(),
+                bytes,
+            },
+        )
+        .collect()
 }
 
 /// Bounded labels for external source bindings. Identifiers and locations stay
@@ -1595,6 +1727,13 @@ pub struct IoTraceSnapshot {
     /// only on the metered `EXPLAIN ANALYZE` path — empty for a normal query.
     #[serde(default)]
     pub exec_ops: Vec<ExecOpTrace>,
+    /// ADR-100: physical provider requests seen by the metered HTTP connector,
+    /// per (provider, kind, status). Shadow counts in PR-1: no bill reads them.
+    #[serde(default)]
+    pub provider_requests: Vec<ProviderRequestCount>,
+    /// ADR-100: provider bytes per (provider, direction, tier).
+    #[serde(default)]
+    pub provider_bytes: Vec<ProviderBytesCount>,
 }
 
 impl IoTraceSnapshot {
@@ -2343,9 +2482,17 @@ where
             // consumers (per-tenant cache keys) can read it ambiently.
             let _ = IO_TRACE.try_with(|t| t.set_tenant(tenant_id.clone()));
             let _ = IO_TRACE.try_with(|t| t.set_tenant_stable_id(tenant_stable_id));
+            let _ = IO_TRACE.try_with(|t| t.mark_billing_scope());
             let out = future.await;
             // Still inside the scope: read and emit before the binding drops.
-            if let Ok((snap, stamped_route)) = IO_TRACE.try_with(|t| (t.snapshot(), t.route())) {
+            // ADR-100 D3: the provider ledger is closed and drained into this
+            // snapshot, so an entry arriving later is `late`, never lost or
+            // counted twice.
+            if let Ok((mut snap, stamped_route, provider)) =
+                IO_TRACE.try_with(|t| (t.snapshot(), t.route(), t.close_provider_ledger()))
+            {
+                snap.provider_requests = provider.0;
+                snap.provider_bytes = provider.1;
                 snap.emit(tenant_id.as_deref(), &route);
                 // C4 ingestion: if a route was stamped, feed the cost model the
                 // measured cost of this (shape-class, backend). Skip empty traces.
@@ -2365,7 +2512,7 @@ where
                 // ADR-030 billing fan-out (always-on): emit the per-tenant
                 // consumption meters (KRU) from the same snapshot. Tenant + the
                 // per-engine compute_ms are both in hand here.
-                if !snap.is_empty() {
+                if !snap.is_empty() || !snap.provider_requests.is_empty() {
                     notify_billing_observer(&snap, tenant_id.as_deref());
                 }
                 // TD-TRACE-2 durable trace sink (separate, default-OFF observer —

@@ -37,7 +37,6 @@ use object_store::ObjectStore;
 // handle. Required in scope here or the bridge calls below fail to resolve
 // (E0599) — this file is feature-gated (`azure`) and not built by default CI.
 use object_store::ObjectStoreExt;
-use object_store::azure::MicrosoftAzureBuilder;
 use object_store::path::Path as ObjPath;
 use object_store::{
     Attribute, Attributes, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
@@ -137,43 +136,47 @@ impl AzureBlobFileSystem {
         if let Some(s) = self.stores.get(container) {
             return Ok(s.clone());
         }
-        let mut builder = MicrosoftAzureBuilder::new().with_container_name(container);
-        if self.config.use_emulator {
-            // Azurite speaks plaintext HTTP; allow it ONLY for the emulator.
-            // Real ADLS keeps the object_store default (HTTPS enforced) so MVP
-            // traffic is never downgraded to cleartext.
-            builder = builder.with_allow_http(true).with_use_emulator(true);
-        } else {
-            builder = builder.with_account(self.config.account.clone());
-            // Shared key (a secret) — only when explicitly supplied.
-            if let Some(key) = &self.config.access_key {
-                builder = builder.with_access_key(key.clone());
-            }
-            // Secret-less identity. object_store's build() resolves credentials
-            // in this order: access_key → (client_id + tenant_id +
-            // federated_token_file) Workload Identity → client-secret → Azure
-            // CLI → IMDS Managed Identity. Setting just `client_id` selects a
-            // user-assigned MI; setting nothing here leaves the system-assigned
-            // MI (IMDS) as the default — so an AKS pod with an attached identity
-            // needs no secret in config.
-            if let Some(client_id) = &self.config.client_id {
-                builder = builder.with_client_id(client_id.clone());
-            }
-            if let Some(tenant_id) = &self.config.tenant_id {
-                builder = builder.with_tenant_id(tenant_id.clone());
-            }
-            if let Some(token_file) = &self.config.federated_token_file {
-                builder = builder.with_federated_token_file(token_file.clone());
-            }
-            if let Some(ep) = &self.config.endpoint {
-                builder = builder.with_endpoint(ep.clone());
-            }
-        }
-        let store: Arc<dyn ObjectStore> = Arc::new(
-            builder
-                .build()
-                .map_err(|e| FilesystemError::Config(format!("Azure store build: {e}")))?,
-        );
+        let config = &self.config;
+        // ADR-100 D1: built by the one metered factory.
+        let store = proximadb_object_store::provider_store::azure_store(
+            |builder| {
+                let mut builder = builder.with_container_name(container);
+                if config.use_emulator {
+                    // Azurite speaks plaintext HTTP; allow it ONLY for the emulator.
+                    // Real ADLS keeps the object_store default (HTTPS enforced) so MVP
+                    // traffic is never downgraded to cleartext.
+                    builder = builder.with_allow_http(true).with_use_emulator(true);
+                } else {
+                    builder = builder.with_account(config.account.clone());
+                    // Shared key (a secret) — only when explicitly supplied.
+                    if let Some(key) = &config.access_key {
+                        builder = builder.with_access_key(key.clone());
+                    }
+                    // Secret-less identity. object_store's build() resolves credentials
+                    // in this order: access_key → (client_id + tenant_id +
+                    // federated_token_file) Workload Identity → client-secret → Azure
+                    // CLI → IMDS Managed Identity. Setting just `client_id` selects a
+                    // user-assigned MI; setting nothing here leaves the system-assigned
+                    // MI (IMDS) as the default — so an AKS pod with an attached identity
+                    // needs no secret in config.
+                    if let Some(client_id) = &config.client_id {
+                        builder = builder.with_client_id(client_id.clone());
+                    }
+                    if let Some(tenant_id) = &config.tenant_id {
+                        builder = builder.with_tenant_id(tenant_id.clone());
+                    }
+                    if let Some(token_file) = &config.federated_token_file {
+                        builder = builder.with_federated_token_file(token_file.clone());
+                    }
+                    if let Some(ep) = &config.endpoint {
+                        builder = builder.with_endpoint(ep.clone());
+                    }
+                }
+                builder
+            },
+            proximadb_object_store::ProviderStoreOptions::new(),
+        )
+        .map_err(|e| FilesystemError::Config(format!("Azure store build: {e}")))?;
         self.stores.insert(container.to_string(), store.clone());
         Ok(store)
     }

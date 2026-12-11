@@ -15,7 +15,15 @@ path = "src/lib.rs"
 [dependencies]
 # MUST match proximadb-storage-common's object_store (ObjectStoreBridge) so the
 # Arc<dyn ObjectStore> types unify across the warehouse base tier.
-object_store.workspace = true
+# ADR-100: the cloud builders are always compiled so the provider-request meter
+# (an `HttpConnector`, `object_store::client`) is never behind a feature gate
+# (billing class, ADR-027). The root graph already enables all three through
+# `delta_kernel`, so this adds no code to the server build.
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+async-trait.workspace = true
+# `http_body::Body` for the byte-counting response body (ADR-100 D2 `bytes_in`).
+http-body = "1"
+http = { version = "1", optional = true }
 bytes = "1.5"
 futures.workspace = true
 url = "2"
@@ -26,14 +34,18 @@ proximadb-storage-filesystem-types.workspace = true
 
 [features]
 default = []
+# Kept as aliases: the cloud builders are always on (see `object_store` above).
 aws = ["object_store/aws"]
 azure = ["object_store/azure"]
 gcp = ["object_store/gcp"]
+# ADR-100: the in-process fake provider (an `HttpConnector` that answers S3- and
+# Azure-shaped requests). Test support only; enabled by dev-dependencies.
+fake-provider = ["dep:http"]
 
 [dev-dependencies]
-async-trait.workspace = true
+http = "1"
 tempfile.workspace = true
-tokio = { version = "1.37", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

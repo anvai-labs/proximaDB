@@ -28,7 +28,21 @@ use object_store::{
 };
 use proximadb_kernel::error::StorageError;
 use proximadb_storage_filesystem_types::ObjectAccessTier;
-use url::Url;
+
+#[cfg(any(test, feature = "fake-provider"))]
+pub mod fake_provider;
+pub mod meter_owner_store;
+pub mod provider_meter;
+#[cfg(test)]
+mod provider_meter_tests;
+pub mod provider_store;
+
+pub use meter_owner_store::MeterOwnerStore;
+pub use provider_meter::{
+    CapturedOwner, MeterAttribution, MeterOperatorReason, MeteredProvider, ProviderMeterSink,
+    ProviderRequestEntry, ProviderRequestKind, ProviderStatusClass, install_provider_meter_sink,
+};
+pub use provider_store::{ProviderStoreOptions, provider_store};
 
 /// Which cloud backend an [`ObjectStore`] handle is, detected from its `Display`
 /// type name (stable `object_store` store names: `MicrosoftAzure`, `AmazonS3`,
@@ -87,12 +101,6 @@ fn os_err(context: &str, e: object_store::Error) -> StorageError {
     }
 }
 
-fn url_err(url: &str, e: impl std::fmt::Display) -> StorageError {
-    StorageError::DiskIO(std::io::Error::other(format!(
-        "object-store url `{url}`: {e}"
-    )))
-}
-
 /// Build an object store backend + base `Path` from a URL.
 ///
 /// `file://` and `memory://` always work. `s3://`/`gs://`/`az://` (incl. `adls://`/`abfs://`)
@@ -121,11 +129,8 @@ pub fn store_for_url(url: &str) -> Result<(Arc<dyn ObjectStore>, Path), StorageE
     } else {
         url.to_string()
     };
-    let parsed = Url::parse(&url).map_err(|e| url_err(&url, e))?;
-    let env_opts = std::env::vars().map(|(k, v)| (k.to_ascii_lowercase(), v));
-    let (store, path) = object_store::parse_url_opts(&parsed, env_opts)
-        .map_err(|e| os_err(&format!("parse_url({url})"), e))?;
-    Ok((Arc::from(store), path))
+    // ADR-100 D1: every cloud store is built by the one metered factory.
+    provider_store::provider_store(&url, provider_store::ProviderStoreOptions::from_env())
 }
 
 /// A store handle bundled with a base prefix; all helper paths are taken relative to it.
@@ -149,6 +154,8 @@ fn strip_transparent_wrappers(mut display: &str) -> &str {
         if let Some(inner) = trimmed
             .strip_prefix("LimitStore(")
             .or_else(|| trimmed.strip_prefix("ThrottledStore("))
+            // ADR-100 D3: the ownership decorator is transparent to detection.
+            .or_else(|| trimmed.strip_prefix(meter_owner_store::METER_OWNER_STORE_PREFIX))
             .and_then(|s| s.strip_suffix(')'))
         {
             display = inner;
@@ -981,12 +988,17 @@ mod tests {
     }
 
     #[test]
-    fn cloud_scheme_without_feature_errors_not_panics() {
-        // s3:// needs the `aws` feature; the default build must error gracefully.
-        let result = store_for_url("s3://bucket/key");
-        #[cfg(not(feature = "aws"))]
-        assert!(result.is_err());
-        let _ = result;
+    fn cloud_scheme_is_built_by_the_metered_factory() {
+        // ADR-100 D1: the cloud builders are always compiled, and a cloud URL
+        // goes through the one factory, which wraps the ownership decorator.
+        let (store, path) = store_for_url("s3://bucket/key").expect("s3 store");
+        assert_eq!(path.as_ref(), "key");
+        assert!(
+            store.to_string().starts_with("MeterOwnerStore(AmazonS3("),
+            "{store}"
+        );
+        let (local, _) = store_for_url("memory://").expect("memory store");
+        assert_eq!(local.to_string(), "InMemory", "no provider, no meter");
     }
 
     // ── Cloud-emulator integration: put_with_tier against real Azure/S3/GCS APIs ──

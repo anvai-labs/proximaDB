@@ -242,8 +242,9 @@ rows would go under `DrPathBuilder::operator_subprefix` (`:1388`).
      streaming. The trace is marked closed when it emits. Recording into a closed trace sends
      the entry to the process-level sink, labelled with the trace's tenant (or operator reason)
      and `reason="late"`, so it is neither lost nor counted twice. A streamed GET is recorded at
-     its response head (request count, `bytes_out`); its `bytes_in` count as the body is read, and
-     bytes read after the close follow the late path.
+     its response head (request count, `bytes_out`, and `bytes_in` from the response
+     `Content-Length`, per the D2 table); only a response WITHOUT a `Content-Length` has its
+     `bytes_in` counted as the body is read, and bytes read after the close follow the late path.
 . **Background work** opens an owner scope (above) where it starts, with an explicit owner and a
   route label `bg:<kind>`: flush (`flush_materializer.rs`, which already holds `plan.tenant_id`, `:762`),
   compaction and `retire_compaction_input`, the directory publish
@@ -354,3 +355,58 @@ before/after numbers from one recorded workload (a measured trace, per co-design
   network round trip.
 * A provider's request shapes are now a dependency: an `object_store` upgrade must keep the
   classification test green (it is a unit test on recorded request shapes).
+
+[[pr1-notes]]
+== Notes (2026-12-10, PR-1)
+
+What PR-1 built, and where it departs from or settles what the text above leaves open.
+
+. *Persistence of the new family: not in PR-1; PR-4 does it.* `src/metrics/metering_writer.rs`
+  persists only the hourly KSU snapshot and reservation intervals; no request counter
+  (`requests_total`, `gets_total`, `lists_total`) is persisted today either. The new family is a
+  shadow in PR-1 (no bill reads it), so persisting it now would write a durable record nobody
+  prices, and its record shape would have to be revised when PR-4 makes it the read meter.
+  PR-4 adds the durable rows: per-tenant rows under each tenant's `_metering` prefix, and the
+  `_operator` rows under `DrPathBuilder::operator_subprefix`, at the writer's hourly cadence
+  (deltas of the counter family per period). Until then the family is Prometheus-only and
+  resets on restart, like every other request counter.
+. *`bytes_in` of a streamed GET.* D2's table (response `Content-Length` when present, otherwise
+  the body counted as it streams) and D3's late-entries rule ("its `bytes_in` count as the body
+  is read") disagreed; D3 is corrected (2026-12-11) to match the table. PR-1 implements the
+  table: `bytes_in` is taken at the response head from `Content-Length`; only a response without
+  one is counted as it streams, recorded once when the body ends or is dropped (late if the
+  trace has emitted). A HEAD response's `Content-Length` describes the object, so a HEAD records
+  `bytes_in = 0`. *Known upper bound:* when a `Content-Length` is present but the body is cut
+  short (truncated read, dropped stream), the head value is recorded, which over-counts `bytes_in`
+  by the unread remainder (request counts are exact). PR-4 closes it, because that is the PR that
+  starts pricing `bytes_in`; until then the family is shadow and no bill reads it.
+. *A bare `scope()` owns nothing.* Only a trace opened by `instrument_with_stable_tenant` (which
+  emits to billing) can own an entry; the sink's `capture()` returns no owner for a bare
+  `scope()` trace, so its requests are `_operator/unscoped` and count against strict mode. This
+  is the rule D3 states ("background work is wrapped in `instrument_with_stable_tenant` itself,
+  never in a bare `scope()`") applied at the boundary.
+. *The trace's operator-reason field moves to PR-2.* PR-1's operator reasons (`unscoped`, `auth`,
+  `late`) are set by the connector and the sink; an operator scope (`bg:` work with a named
+  reason) is PR-2's first user, so the field lands there.
+. *The cloud builders are always compiled.* `proximadb-object-store` now enables
+  `object_store`'s `aws`, `azure` and `gcp` features unconditionally, so the meter is never
+  behind a feature gate (billing class). With DEFAULT features the server build gains no code:
+  the root graph already enabled all three through `delta_kernel`. A `--no-default-features`
+  graph is different — it now carries the three cloud builders through this crate alone, so its
+  object_store dependency grows. The crate's `aws`/`azure`/`gcp` features remain as aliases.
+. *NOVA now forwards the environment.* The three NOVA sites called `object_store::parse_url`
+  (no options); they now call `store_for_url`, which forwards the process environment like every
+  other cloud store. For `file://` paths nothing changes. *Behaviour change:* a store URL the
+  factory cannot meter now fails at store construction where `parse_url` accepted it — today
+  that is exactly one shape, an S3 Express zonal endpoint (`aws_s3_express`), which the metered
+  factory refuses (NOVA's readers treat a construction failure as their full-read fallback, so
+  reads still succeed, unmetered and on the fallback path).
+. *GCS through the factory.* `gs://` URLs built by `store_for_url` are metered (PR-1). The GCS
+  leaf `FileSystem` backend is not (decision 3 / PR-6); the guard lists it as a known unmetered
+  path and fails when that file disappears so PR-6 removes the entry. A `gcs_base_url` carried
+  inside a service-account key file is not visible to the factory; such a store's data requests
+  would classify as `credential` (operator over-count, never a tenant over-charge).
+. *The strict gate* is `PROXIMADB_METER_STRICT_UNSCOPED` (tier test-only). It is read by the
+  factory, once per store build, in production code; it is never set in production. CI runs the
+  object-store crate's suite twice, once with it on. The crate's suite ran in no gating lane
+  before this PR; both runs are new steps.
