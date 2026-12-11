@@ -6910,8 +6910,8 @@ mod tests {
     /// another file. An inode of `0` names no file, and two files with it are
     /// two.
     ///
-    /// Fails with a file told by its device and inode alone at
-    /// `assert_eq!(scan.total, …)`: three objects and 30 bytes.
+    /// Fails with a file told without its last modification at
+    /// `assert_eq!(scan.total, …)`: four objects and 30 bytes.
     #[tokio::test]
     async fn a_local_file_is_its_device_inode_size_and_modification() {
         let file = |inode: u64, modified: i64| {
