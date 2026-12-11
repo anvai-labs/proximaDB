@@ -469,7 +469,8 @@ pub struct IcebergRegisterTableRequest {
 }
 
 /// Iceberg error response per spec
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[error("{}", .error.message)]
 pub struct IcebergErrorResponse {
     pub error: IcebergError,
 }
@@ -487,10 +488,18 @@ pub struct IcebergError {
 
 impl IcebergErrorResponse {
     pub fn not_found(message: impl Into<String>) -> Self {
+        Self::missing("NoSuchTableException", message)
+    }
+
+    pub fn namespace_not_found(message: impl Into<String>) -> Self {
+        Self::missing("NoSuchNamespaceException", message)
+    }
+
+    fn missing(kind: &str, message: impl Into<String>) -> Self {
         Self {
             error: IcebergError {
                 message: message.into(),
-                error_type: "NoSuchTableException".to_string(),
+                error_type: kind.to_owned(),
                 code: 404,
                 stack: vec![],
             },
@@ -671,11 +680,15 @@ impl IcebergRestService {
     }
 
     fn missing_table(table: &str) -> anyhow::Error {
-        anyhow::anyhow!("Table '{table}' does not exist")
+        IcebergErrorResponse::not_found(format!("Table '{table}' does not exist")).into()
     }
 
     fn missing_namespace(namespace: &[String]) -> anyhow::Error {
-        anyhow::anyhow!("Namespace '{}' does not exist", namespace.join("."))
+        IcebergErrorResponse::namespace_not_found(format!(
+            "Namespace '{}' does not exist",
+            namespace.join(".")
+        ))
+        .into()
     }
 
     /// Collections are managed through the collections API only.

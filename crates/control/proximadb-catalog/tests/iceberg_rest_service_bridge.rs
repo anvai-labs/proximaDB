@@ -176,11 +176,32 @@ async fn rest_namespace_listing_returns_only_direct_tenant_children() {
             .is_empty()
     );
     assert!(!svc.drop_namespace("tenant", orphan).await.unwrap());
-    assert!(
+    for error in [
         svc.list_namespaces("tenant", Some("missing"))
             .await
-            .is_err()
-    );
+            .unwrap_err(),
+        svc.get_namespace("tenant", vec!["missing".into()])
+            .await
+            .unwrap_err(),
+        svc.list_tables("tenant", vec!["missing".into()])
+            .await
+            .unwrap_err(),
+    ] {
+        let response = error
+            .downcast_ref::<proximadb_catalog::iceberg_rest_service::IcebergErrorResponse>()
+            .expect("namespace misses must carry a typed REST error into the HTTP handler");
+        assert_eq!(response.error.code, 404);
+        assert_eq!(response.error.error_type, "NoSuchNamespaceException");
+    }
+    let table_error = svc
+        .load_table("tenant", vec!["finance".into()], "missing".into())
+        .await
+        .unwrap_err();
+    let table_wire = table_error
+        .downcast_ref::<proximadb_catalog::iceberg_rest_service::IcebergErrorResponse>()
+        .unwrap();
+    assert_eq!(table_wire.error.code, 404);
+    assert_eq!(table_wire.error.error_type, "NoSuchTableException");
 }
 
 #[tokio::test]
