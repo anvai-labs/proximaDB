@@ -49,7 +49,8 @@
 //! | 1 | `_control/…` | Operator, `ControlLog` | `writer_epoch::is_control_log_key` |
 //! | 1 | `access.lock`, `leader.lock` (the last segment, at any depth) | Operator, `CoordinationLock` | `file_lock::is_coordination_lock_key` |
 //! | 1 | `graph_collections.json` (the graph collection registry) | Operator, `GraphRegistry` | `GraphCollectionService::is_registry_key` |
-//! | 1 | `auditlog/…` (the audit log) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
+//! | 1 | `auditlog/…` (the event-log audit directory) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
+//! | 1 | (audit-storage base) `audit_{timestamp}_{id}.jsonl`, `audit_log_{timestamp}.jsonl` | Operator, `AuditLog` | `audit::storage::is_audit_storage_key` |
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
 //! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
@@ -106,7 +107,7 @@
 //!   not the cold store: production roots it at the graph's own storage
 //!   location when it carries one, else the first storage location
 //!   (`src/graph/service_engine_factory.rs:104-107`,
-//!   `src/network/shared_services.rs:2382-2387`) and builds the engine with
+//!   `src/network/shared_services.rs:2348-2353`) and builds the engine with
 //!   its WAL on (`src/graph/service_engine_factory.rs:127-139`,
 //!   `src/graph/service.rs:1089`), so a named tenant's graph writes
 //!   `graphs/{tenant}/{graph}/data/wal/…` and snapshots beside it
@@ -118,16 +119,16 @@
 //!   no key in a bucket: its WAL is a local path
 //!   (`src/services/timeseries_service.rs:133`; an object-store metadata URL
 //!   falls back to a local directory,
-//!   `src/network/shared_services.rs:2591-2607`).
+//!   `src/network/shared_services.rs:2557-2573`).
 //!   The id must pass `validate_request_tenant`; a key whose tenant segment
 //!   is `_operator`, `..` or empty names nobody and falls through.
 //! * **The audit log is the server's own.** Production roots it at
-//!   `{metadata_url}/auditlog` (`src/network/shared_services.rs:2556`) and it
+//!   `{metadata_url}/auditlog` (`src/network/shared_services.rs:2522`) and it
 //!   records who did what; it names no tenant, so it is the operator's. The
 //!   AXIS event log is the collection's: the manager roots it at the
 //!   collection's storage assignment, else at the first storage location
 //!   (`get_queue_url`, `src/index/axis/eventlog/event_log_manager.rs:268`;
-//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`),
+//!   `src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1752-1755`),
 //!   so at a collection store its key resolves through the catalog by
 //!   collection id, at the location the row records, like any collection
 //!   root. A base recorded with a trailing slash gives
@@ -154,7 +155,7 @@
 //!   route never resolves the collection and every insert into it stays in the
 //!   shared WAL (`service.rs:1159-1163`), one directory of segments that names
 //!   no tenant and that no listing can split. The route is wired in production
-//!   (`src/network/shared_services.rs:2649-2650`) and its gate is on when unset
+//!   (`src/network/shared_services.rs:2615-2616`) and its gate is on when unset
 //!   (`service.rs:154-172`); it is also not taken when the gate is off for the
 //!   collection or no tenant context loads
 //!   (`record_ops_service.rs:1186-1200`). The observability WAL has no such
@@ -262,20 +263,35 @@
 //! that it lies under. A [`BaseRole::CollectionStore`] base is the directory
 //! whose direct children are collection roots: a `storage_locations` entry.
 //! Pass each such entry as its own base, and each other root the server
-//! writes (the global manifest's `{first data dir}/wal` among them, and the
-//! local-volume WAL root as [`BaseRole::CollectionWal`]). Two bases on one
+//! writes (the global manifest's `{first data dir}/wal` among them, the
+//! local-volume WAL root as [`BaseRole::CollectionWal`], and the security
+//! audit storage as [`BaseRole::AuditLog`]). Two bases on one
 //! directory under different roles both read the key; if they disagree it
-//! is Unresolved, `ConflictingBaseRoles`. A listing container without an
-//! Azure account that matches bases of two accounts is Unresolved,
-//! `AmbiguousContainer`. Two different rows on one collection id or typed
+//! is Unresolved, `ConflictingBaseRoles`. A bare listing container
+//! (`az://container` or `s3://bucket`) is Unresolved, `AmbiguousContainer`,
+//! as soon as any base names that container with what the bare spelling leaves
+//! to the server's environment — an Azure account (`az://container@account`)
+//! or a custom S3 endpoint (`s3://bucket@account.r2.cloudflarestorage.com`):
+//! the listing does not say which account or endpoint the bare root was opened
+//! with. Two different rows on one collection id or typed
 //! root are Unresolved, `DuplicateCollectionClaim`; the same row listed
 //! twice is one claim.
 //!
+//! Two container names are the engine's own, and no storage stack opens
+//! either as a URL: `s3://bucket@account.r2.cloudflarestorage.com` (written
+//! as a URL, the first stack opens a bucket literally named
+//! `bucket@account.r2.cloudflarestorage.com`, and the crate reads the bucket
+//! `account.r2.cloudflarestorage.com`) and `az://container@account` with a
+//! bare account (the crate refuses it). They are what the engine calls a
+//! container it read out of a URL the server does open. A root is to be
+//! written in a spelling the server opens.
+//!
 //! **What the caller (step 12, part 2) must do** to keep those three
 //! unreachable in a working deployment: list only the configured bases,
-//! name each configured directory under one role, list Azure containers
-//! with their account, and pass the catalog rows as the catalog holds them,
-//! each once.
+//! avoid overlapping roles whose readings disagree on keys in the same
+//! directory, list Azure containers with their account (and never mix a bare
+//! `s3://bucket` with an endpoint-qualified spelling of the same name), and
+//! pass the catalog rows as the catalog holds them, each once.
 //!
 //! A base that is an ancestor of a collection store reads keys below the
 //! store as tenant-named layouts. Two such readings are refused, as
@@ -622,6 +638,10 @@ pub enum BaseRole {
     /// The relational spill root (`PROXIMADB_RELATIONAL_SPILL_URL`):
     /// `{tenant}/{collection}/spill-{seq}.parquet` and two marker files.
     RelationalSpill,
+    /// The security audit log's storage (`security.audit.storage_backend`):
+    /// one object per event (`audit_{timestamp}_{id}.jsonl`) or rotated local
+    /// file (`audit_log_{timestamp}.jsonl`) directly under the base.
+    AuditLog,
     /// Any other configured root, whose layouts are recognised by their
     /// shape alone: the warehouse root, the MLflow artifacts URL, the
     /// metadata URL, the control URL, the global manifest URL, the index
@@ -633,7 +653,13 @@ pub enum BaseRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredBase {
     /// The bucket or container, as the listing names it: `s3://bucket`,
-    /// `az://container`, `gs://bucket`. One trailing `/` is tolerated.
+    /// `az://container`, `gs://bucket`. One trailing `/` is tolerated; the
+    /// scheme, DNS hosts (Azure accounts, R2 endpoints, HTTP/file hosts), an
+    /// Azure container and a GCS bucket are folded to lower case, while an S3
+    /// bucket and a path keep their case ([`normalize_container`]). An R2
+    /// bucket carries its endpoint in its name
+    /// (`s3://bucket@account.r2.cloudflarestorage.com`). That name is the
+    /// engine's own: no storage stack opens it as a URL.
     pub container: String,
     /// This base's prefix inside the container, without surrounding slashes;
     /// empty for the container root.
@@ -647,39 +673,267 @@ pub struct ConfiguredBase {
 
 /// The container as the view stores it and as [`attribute`] compares it: one
 /// trailing `/` off, except for a bare `scheme://`, which names no authority
-/// (`file://` is the filesystem root). The one place the two spellings of a
+/// (`file://` is the filesystem root). The one place the spellings of a
 /// container are brought together.
+///
+/// A URL's scheme and DNS hosts (Azure storage accounts and Fabric hosts after
+/// `@`, R2 endpoints after `@`, HTTP hosts, `file://` hosts) are folded to
+/// lower case. So are an Azure container name and a GCS bucket name: those
+/// are lower-case by the providers' rules (Microsoft Learn, container names:
+/// "All letters in a container name must be lowercase"), so two spellings
+/// that differ only in case can only be one container under two names. An S3
+/// bucket name keeps its case, because S3-compatible and emulator stores are
+/// case-sensitive, and `object_store` passes an opaque host as written. What
+/// follows the authority keeps its case and its leading `/`.
 pub fn normalize_container(container: &str) -> String {
     let container = match container.strip_suffix('/') {
         Some(authority) if !authority.ends_with(":/") => authority,
         _ => container,
     };
-    if let Some((scheme, authority)) = container.split_once("://") {
-        match scheme {
-            "s3a" => return format!("s3://{authority}"),
-            "adl" => return format!("az://{authority}"),
-            "abfs" | "abfss" | "az" | "azure" | "adls" => {
-                if let Some((name, host)) = authority.split_once('@')
-                    && let Some(account) = host
-                        .strip_suffix(".blob.core.windows.net")
-                        .or_else(|| host.strip_suffix(".dfs.core.windows.net"))
-                {
-                    return format!("az://{name}@{account}");
+    let Some((scheme, rest)) = container.split_once("://") else {
+        return proximadb_cache::canonical_location(container);
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (canonical_scheme, canonical_authority) = match scheme.as_str() {
+        "s3" | "s3a" => {
+            let auth = match authority.split_once('@') {
+                Some((bucket, endpoint)) => {
+                    format!("{bucket}@{}", endpoint.to_ascii_lowercase())
                 }
+                None => authority.to_string(),
+            };
+            ("s3", auth)
+        }
+        // An Azure container and a GCS bucket are lower-case by their
+        // providers' rules, so their case folds with the scheme's: a
+        // difference in case can only be one container under two names.
+        "gs" | "gcs" => ("gs", authority.to_ascii_lowercase()),
+        "az" | "azure" | "adl" | "adls" | "abfs" | "abfss" => {
+            let auth = match authority.split_once('@') {
+                Some((name, host)) => {
+                    let host_lower = host.to_ascii_lowercase();
+                    let account = azure_account_of_host(&host_lower).unwrap_or(host_lower);
+                    format!("{}@{account}", name.to_ascii_lowercase())
+                }
+                None => authority.to_ascii_lowercase(),
+            };
+            ("az", auth)
+        }
+        "http" | "https" | "file" => (scheme.as_str(), authority.to_ascii_lowercase()),
+        _ => (scheme.as_str(), authority.to_string()),
+    };
+    if path.is_empty() {
+        format!("{canonical_scheme}://{canonical_authority}")
+    } else {
+        format!("{canonical_scheme}://{canonical_authority}/{path}")
+    }
+}
+
+/// The storage account an Azure host names, as `MicrosoftAzureBuilder` reads
+/// it (object_store 0.14.2, `azure/builder.rs:727-753`): the single label
+/// before `.blob.core.windows.net`, `.dfs.core.windows.net`,
+/// `.blob.fabric.microsoft.com` or `.dfs.fabric.microsoft.com`; or, for a
+/// workspace's private endpoint (`{workspace}.z??.{dfs|blob|…}.fabric.microsoft.com`),
+/// the two labels `{workspace}.{zone}`.
+fn azure_account_of_host(host: &str) -> Option<String> {
+    if let Some((account, suffix)) = host.split_once('.') {
+        if matches!(
+            suffix,
+            "blob.core.windows.net"
+                | "dfs.core.windows.net"
+                | "blob.fabric.microsoft.com"
+                | "dfs.fabric.microsoft.com"
+        ) && !account.is_empty()
+        {
+            return Some(account.to_string());
+        }
+        // As the builder reads it, with no label boundary before `fabric`.
+        if suffix.starts_with('z') && suffix.ends_with("fabric.microsoft.com") {
+            let (zone, _) = suffix.split_once('.').unwrap_or((suffix, ""));
+            if !account.is_empty() && !zone.is_empty() {
+                return Some(format!("{account}.{zone}"));
             }
-            _ => {}
         }
     }
-    proximadb_cache::canonical_location(container)
+    None
 }
 
 fn container_matches(configured: &str, listed: &str) -> bool {
-    configured == listed
-        || (listed.starts_with("az://")
-            && !listed.contains('@')
-            && configured
-                .strip_prefix(listed)
-                .is_some_and(|suffix| suffix.starts_with('@')))
+    if configured == listed {
+        return true;
+    }
+    let bare = ["s3://", "az://"].into_iter().any(|scheme| {
+        listed
+            .strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '@']))
+    });
+    bare && configured
+        .strip_prefix(listed)
+        .is_some_and(|suffix| suffix.starts_with('@'))
+}
+
+/// What an `https` URL names, as `ObjectStoreScheme::parse` dispatches it
+/// (object_store 0.14.2, `src/parse.rs:117-134`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpsCloud {
+    /// Any other host: an `HttpStore` rooted at the URL before its path.
+    Http,
+    /// Amazon S3 or Cloudflare R2.
+    S3,
+    /// Azure Blob, Data Lake, or Fabric (`dfs`/`blob`).
+    Azure,
+}
+
+fn https_cloud_url(url: &url::Url) -> Result<HttpsCloud, String> {
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "is not a URL the object-store crate opens: it names no host".to_string())?;
+    if [
+        "dfs.core.windows.net",
+        "blob.core.windows.net",
+        "dfs.fabric.microsoft.com",
+        "blob.fabric.microsoft.com",
+    ]
+    .iter()
+    .any(|suffix| host.ends_with(suffix))
+    {
+        return Ok(HttpsCloud::Azure);
+    }
+    if host.ends_with("amazonaws.com") || host.ends_with("r2.cloudflarestorage.com") {
+        return Ok(HttpsCloud::S3);
+    }
+    Ok(HttpsCloud::Http)
+}
+
+/// First path segment, empty or not (`Url::path_segments().next()`).
+fn first_segment(url: &url::Url) -> Option<&str> {
+    url.path_segments().and_then(|mut segments| segments.next())
+}
+
+/// Path after the first segment (`strip_bucket` in `object_store::parse`).
+fn after_first_segment(url: &url::Url) -> String {
+    url.path()
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_default()
+}
+
+/// `AmazonS3Builder::parse_url` for an `https` host (object_store 0.14.2,
+/// `aws/builder.rs:805-868`).
+fn s3_https(url: &url::Url, host: &str) -> Result<(String, String), String> {
+    let refused = || {
+        format!(
+            "is not a URL the object-store crate opens: `{host}` is not an S3 endpoint it reads"
+        )
+    };
+    let labels: Vec<&str> = host.splitn(4, '.').collect();
+    let (bucket_in_host, endpoint, strip_first) = match labels.as_slice() {
+        // Path style: `s3.<region>.amazonaws.com` and dual-stack.
+        ["s3", _, "amazonaws", "com"] => (None, None, true),
+        ["s3", "dualstack", _, "amazonaws.com"] => (None, None, true),
+        // Virtual hosted: `<bucket>.s3.amazonaws.com` and regional / dual-stack.
+        [bucket, "s3", "amazonaws", "com"] if !bucket.is_empty() => {
+            (Some(*bucket), None, host.starts_with("s3"))
+        }
+        [bucket, "s3", "dualstack", rest] if !bucket.is_empty() => {
+            if !rest.ends_with(".amazonaws.com") {
+                return Err(refused());
+            }
+            (Some(*bucket), None, host.starts_with("s3"))
+        }
+        [bucket, "s3", region, "amazonaws.com"] if !bucket.is_empty() && !region.is_empty() => {
+            (Some(*bucket), None, host.starts_with("s3"))
+        }
+        // Cloudflare R2: `<account>.r2.cloudflarestorage.com` and jurisdictional.
+        [account, "r2", "cloudflarestorage", "com"] if !account.is_empty() => (
+            None,
+            Some(format!("{account}.r2.cloudflarestorage.com")),
+            true,
+        ),
+        [account, jurisdiction, "r2", "cloudflarestorage.com"]
+            if !account.is_empty() && !jurisdiction.is_empty() =>
+        {
+            (
+                None,
+                Some(format!("{account}.{jurisdiction}.r2.cloudflarestorage.com")),
+                true,
+            )
+        }
+        _ => return Err(refused()),
+    };
+    let bucket = match bucket_in_host {
+        Some(bucket) => bucket,
+        // The builder's bucket is the first path segment, empty or not; empty,
+        // it is no bucket, and the engine refuses the URL where the crate would
+        // build a store with no bucket name.
+        None => first_segment(url)
+            .filter(|segment| !segment.is_empty())
+            .ok_or_else(|| "names no bucket: an S3 endpoint is not a store".to_string())?,
+    };
+    let path = if strip_first {
+        after_first_segment(url)
+    } else {
+        url.path()
+            .strip_prefix('/')
+            .unwrap_or_else(|| url.path())
+            .to_string()
+    };
+    let container = match endpoint {
+        Some(endpoint) => format!("s3://{bucket}@{endpoint}"),
+        None => format!("s3://{bucket}"),
+    };
+    Ok((container, path))
+}
+
+/// `MicrosoftAzureBuilder::parse_url` for an `https` host (object_store 0.14.2,
+/// `azure/builder.rs:758-808`).
+fn azure_https(url: &url::Url, host: &str) -> Result<(String, String), String> {
+    let refused = || {
+        format!(
+            "is not a URL the object-store crate opens: `{host}` is not an Azure endpoint it reads"
+        )
+    };
+    let validate = |name: &str| {
+        if name.is_empty() || name.contains('.') {
+            Err(refused())
+        } else {
+            Ok(name.to_string())
+        }
+    };
+    let raw_container = first_segment(url)
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| {
+            "names no container: the server would take it from AZURE_CONTAINER_NAME, \
+             which a URL does not carry"
+                .to_string()
+        })?;
+    let (account, container) = match host.split_once('.') {
+        // Workspace private link: `{workspace}.z??.{dfs|blob}.fabric.microsoft.com`.
+        Some((workspace, rest))
+            if !workspace.is_empty()
+                && rest.starts_with('z')
+                && (rest.ends_with(".dfs.fabric.microsoft.com")
+                    || rest.ends_with(".blob.fabric.microsoft.com")) =>
+        {
+            let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
+            (format!("{workspace}.{zone}"), validate(raw_container)?)
+        }
+        Some((account, "dfs.core.windows.net" | "blob.core.windows.net")) => {
+            (validate(account)?, validate(raw_container)?)
+        }
+        Some((account, "dfs.fabric.microsoft.com" | "blob.fabric.microsoft.com")) => {
+            // Fabric workspace names may contain dots (`azure/builder.rs:803`).
+            (validate(account)?, raw_container.to_string())
+        }
+        _ => return Err(refused()),
+    };
+    Ok((
+        format!("az://{container}@{account}"),
+        after_first_segment(url),
+    ))
 }
 
 impl ConfiguredBase {
@@ -700,26 +954,190 @@ impl ConfiguredBase {
         }
     }
 
-    /// Split an object-store URL the way a listing sees it: everything up to
-    /// the first `/` after `scheme://` is the container, the rest is the key
-    /// prefix. `s3://bucket/a/b` gives (`s3://bucket`, `a/b`); `file:///x/y`
-    /// gives (`file://`, `x/y`) — a `file://` URL names no authority, and
-    /// its container is the filesystem root. `None` without a `scheme://`
-    /// head, with an empty scheme, or with neither an authority nor a path
-    /// (`s3://` would otherwise cover a whole provider).
-    pub fn from_url(url: &str, role: BaseRole) -> Option<Self> {
-        let (scheme, rest) = url.split_once("://")?;
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if scheme.is_empty() || (authority.is_empty() && path.is_empty()) {
-            return None;
+    /// Split an object-store URL the way a listing sees it.
+    ///
+    /// * `Ok(None)` when `url` names no location: a bare local path (no
+    ///   `scheme://` and not `file:/`), or a bare scheme with neither
+    ///   authority nor path (`s3://`, `file://`, `file:///`, `file:/`).
+    /// * `Err(reason)` when the object-store crate's own URL parser or builder
+    ///   refuses the URL (object_store 0.14.2: `parse.rs`, `aws/builder.rs`,
+    ///   `azure/builder.rs`, `gcp/builder.rs`), and when a provider's `https`
+    ///   URL names no bucket or container: an endpoint alone
+    ///   (`https://s3.us-west-2.amazonaws.com`, `https://account.blob.core.windows.net`,
+    ///   a Fabric one with no workspace), or a path-style S3 URL whose first
+    ///   path segment is empty (the crate reads an empty bucket name there).
+    ///   No directory is named, and the server would take the container from
+    ///   its environment. (The Azure builder alone accepts a Fabric URL with
+    ///   no workspace and leaves the container unset, `azure_test_parse_url`;
+    ///   the engine does not.)
+    /// * `Ok(Some(base))` otherwise, with query strings, fragments, userinfo
+    ///   and ports stripped where the crate ignores them.
+    ///
+    /// The container of the base is the engine's name, not always a URL: for
+    /// an R2 URL it is `s3://bucket@account.r2.cloudflarestorage.com`, and for
+    /// `az://container@account` with a bare account it stays as written. No
+    /// storage stack opens either as a URL (see the module docs).
+    pub fn read_url(url: &str, role: BaseRole) -> Result<Option<Self>, String> {
+        let is_file_one_slash = url
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:/"));
+        if !url.contains("://") && !is_file_one_slash {
+            return Ok(None);
         }
-        let mut base = Self::new(format!("{scheme}://{authority}"), path, role);
-        base.wrapper_prefix = url::Url::parse(url)
-            .ok()
-            .and_then(|url| object_store::path::Path::from_url_path(url.path()).ok())
+        if url.starts_with("://") {
+            return Ok(None);
+        }
+        let parsed =
+            url::Url::parse(url).map_err(|error| format!("does not parse as a URL: {error}"))?;
+        let scheme = parsed.scheme();
+        let path = parsed.path();
+        if scheme == "file" && parsed.host_str().is_none() {
+            if path.is_empty() || path == "/" {
+                return Ok(None);
+            }
+            let mut base = Self::new("file://", path, role);
+            base.wrapper_prefix = object_store::path::Path::from_url_path(path)
+                .ok()
+                .map(|path| path.to_string())
+                .filter(|path| path != &base.key_prefix);
+            return Ok(Some(base));
+        }
+
+        let refused = |what: &str| format!("is not a URL the object-store crate opens: {what}");
+        let require_host = || -> Result<Option<&str>, String> {
+            match parsed.host_str().filter(|host| !host.is_empty()) {
+                Some(host) => Ok(Some(host)),
+                None if path.is_empty() || path == "/" => Ok(None),
+                None => Err(refused("it names no bucket or container")),
+            }
+        };
+
+        let (container, key_path, path_within_the_store): (String, String, Option<String>) =
+            match scheme {
+                "file" => match parsed.host_str().filter(|host| !host.is_empty()) {
+                    Some(host) => (
+                        format!("file://{host}"),
+                        path.trim_start_matches('/').to_string(),
+                        None,
+                    ),
+                    None => return Ok(None),
+                },
+                "s3" | "s3a" => {
+                    let Some(bucket) = require_host()? else {
+                        return Ok(None);
+                    };
+                    (
+                        format!("s3://{bucket}"),
+                        path.trim_start_matches('/').to_string(),
+                        None,
+                    )
+                }
+                "gs" | "gcs" => {
+                    let Some(bucket) = require_host()? else {
+                        return Ok(None);
+                    };
+                    (
+                        format!("gs://{bucket}"),
+                        path.trim_start_matches('/').to_string(),
+                        None,
+                    )
+                }
+                "adl" | "azure" => {
+                    let Some(container) = require_host()? else {
+                        return Ok(None);
+                    };
+                    if container.contains('.') {
+                        return Err(refused(&format!("`{container}` is no container name")));
+                    }
+                    (
+                        format!("az://{container}"),
+                        path.trim_start_matches('/').to_string(),
+                        None,
+                    )
+                }
+                "az" | "adls" | "abfs" | "abfss" => {
+                    let Some(host) = require_host()? else {
+                        return Ok(None);
+                    };
+                    let container = if parsed.username().is_empty() {
+                        if host.contains('.') {
+                            return Err(refused(&format!("`{host}` is no container name")));
+                        }
+                        format!("az://{host}")
+                    } else {
+                        let name = parsed.username();
+                        if name.contains('.') {
+                            return Err(refused(&format!("`{name}` is no container name")));
+                        }
+                        let host_lower = host.to_ascii_lowercase();
+                        let account = if scheme == "az" && !host_lower.contains('.') {
+                            // Canonical engine spelling (`az://container@account`).
+                            host_lower
+                        } else {
+                            azure_account_of_host(&host_lower).ok_or_else(|| {
+                                refused(&format!("`{host}` names no account it reads"))
+                            })?
+                        };
+                        format!("az://{name}@{account}")
+                    };
+                    (container, path.trim_start_matches('/').to_string(), None)
+                }
+                "https" => {
+                    let Some(host) = require_host()? else {
+                        return Ok(None);
+                    };
+                    match https_cloud_url(&parsed)? {
+                        HttpsCloud::Http => (
+                            parsed[..url::Position::BeforePath].to_string(),
+                            path.trim_start_matches('/').to_string(),
+                            None,
+                        ),
+                        HttpsCloud::S3 => {
+                            let (container, key_path) = s3_https(&parsed, host)?;
+                            (container, key_path.clone(), Some(key_path))
+                        }
+                        HttpsCloud::Azure => {
+                            let (container, key_path) = azure_https(&parsed, host)?;
+                            (container, key_path.clone(), Some(key_path))
+                        }
+                    }
+                }
+                "http" => {
+                    let Some(_) = require_host()? else {
+                        return Ok(None);
+                    };
+                    (
+                        parsed[..url::Position::BeforePath].to_string(),
+                        path.trim_start_matches('/').to_string(),
+                        None,
+                    )
+                }
+                // Any other scheme (`memory://`, custom schemes): kept as
+                // configured so the listing reports what the store says of it.
+                _ => {
+                    let host = parsed.host_str().unwrap_or("");
+                    let trimmed_path = path.trim_start_matches('/');
+                    if host.is_empty() && trimmed_path.is_empty() {
+                        return Ok(None);
+                    }
+                    (format!("{scheme}://{host}"), trimmed_path.to_string(), None)
+                }
+            };
+        let mut base = Self::new(container, key_path, role);
+        let path_of_the_url = path_within_the_store
+            .map_or_else(|| Some(path.to_string()), |path| Some(format!("/{path}")));
+        base.wrapper_prefix = path_of_the_url
+            .as_deref()
+            .and_then(|path| object_store::path::Path::from_url_path(path).ok())
             .map(|path| path.to_string())
             .filter(|path| path != &base.key_prefix);
-        Some(base)
+        Ok(Some(base))
+    }
+
+    /// [`Self::read_url`] without the reason: `None` when the URL names no
+    /// location and when the object-store crate refuses it.
+    pub fn from_url(url: &str, role: BaseRole) -> Option<Self> {
+        Self::read_url(url, role).ok().flatten()
     }
 
     fn physical_prefixes(&self) -> Vec<String> {
@@ -1116,9 +1534,14 @@ enum CollectionRootRef<'a> {
 ///
 /// `container` is the bucket or container as the listing names it and `key`
 /// the object's key inside it. Pure; see the module docs for the rules.
+///
+/// A bare listing container (`az://container`, `s3://bucket`) is unresolved
+/// (`AmbiguousContainer`) as soon as one base names that container with what
+/// the bare spelling leaves to the server's environment: an Azure account or
+/// a custom S3 endpoint (`s3://bucket@account.r2.cloudflarestorage.com`).
 pub fn attribute(container: &str, key: &str, view: &CatalogView) -> Attribution {
     let listed = normalize_container(container);
-    if listed.starts_with("az://")
+    if (listed.starts_with("az://") || listed.starts_with("s3://"))
         && !listed.contains('@')
         && view
             .bases
@@ -1250,6 +1673,19 @@ fn attribute_in_base(base: &BaseIndex, rel: &str, view: &CatalogView) -> Attribu
     if role == BaseRole::IndexPersistence {
         return if collection_of_index_persist_key(rel).is_some() {
             unattributed_key(UnattributedReason::IndexPersistKeyAmbiguous)
+        } else {
+            rule_four(role, view)
+        };
+    }
+    // The security audit log's storage: one object per event (object store) or
+    // rotated JSONL file (local directory), directly under the base. Anything
+    // else returns rule four so a shared directory falls through to its other
+    // role without conflict.
+    if role == BaseRole::AuditLog {
+        return if crate::audit::storage::is_audit_storage_key(rel) {
+            Attribution::Operator {
+                reason: OperatorReason::AuditLog,
+            }
         } else {
             rule_four(role, view)
         };
@@ -2813,7 +3249,29 @@ mod tests {
             ConfiguredBase::from_url("file:///x/y", other),
             Some(ConfiguredBase::new("file://", "x/y", other))
         );
-        for none in ["bucket/a", "://bucket", "s3://", "s3:///", ""] {
+        // The same directory spelled with one slash and with `localhost`:
+        // one base, as the object-store crate opens them. Another authority
+        // is a listing's container of its own.
+        for same in ["file:/x/y", "file://localhost/x/y", "file://LOCALHOST/x/y"] {
+            assert_eq!(
+                ConfiguredBase::from_url(same, other),
+                Some(ConfiguredBase::new("file://", "x/y", other)),
+                "{same}"
+            );
+        }
+        assert_eq!(
+            ConfiguredBase::from_url("file://srv/x/y", other),
+            Some(ConfiguredBase::new("file://srv", "x/y", other))
+        );
+        for none in [
+            "bucket/a",
+            "://bucket",
+            "s3://",
+            "s3:///",
+            "",
+            "file:/",
+            "file://localhost",
+        ] {
             assert_eq!(ConfiguredBase::from_url(none, other), None, "{none:?}");
         }
         assert_eq!(ConfiguredBase::new("s3://", "", other).container, "s3://");
@@ -2830,6 +3288,148 @@ mod tests {
             attribute(BUCKET, "dup/events/3/0000000007.qseg", &twice),
             unattributed(UnattributedReason::QueueObject)
         );
+    }
+
+    /// An `https` URL of a cloud provider names its bucket or container in
+    /// its path or in the first label of its host, and is one base with the
+    /// `scheme://` spelling of that bucket or container. Read as a container
+    /// of its own, the `https` spelling of a bucket was listed beside it and
+    /// every object under both was totalled twice. The URL forms are the ones
+    /// the object-store crate accepts (`src/parse.rs`, 0.14.2).
+    ///
+    /// Fails without that reading at the first `assert_eq!`.
+    #[test]
+    fn https_cloud_urls_are_the_base_of_their_scheme_spelling() {
+        let other = BaseRole::Other;
+        for (url, container, prefix) in [
+            (
+                "https://s3.us-west-2.amazonaws.com/bucket/a/b",
+                "s3://bucket",
+                "a/b",
+            ),
+            (
+                "https://s3.dualstack.us-west-2.amazonaws.com/bucket/a",
+                "s3://bucket",
+                "a",
+            ),
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b",
+                "s3://bucket",
+                "a/b",
+            ),
+            ("https://bucket.s3.amazonaws.com/a", "s3://bucket", "a"),
+            (
+                "https://bucket.s3.dualstack.us-west-2.amazonaws.com/a",
+                "s3://bucket",
+                "a",
+            ),
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com",
+                "s3://bucket",
+                "",
+            ),
+            (
+                "https://account.r2.cloudflarestorage.com/bucket/a",
+                "s3://bucket@account.r2.cloudflarestorage.com",
+                "a",
+            ),
+            (
+                "https://account.eu.r2.cloudflarestorage.com/bucket/a",
+                "s3://bucket@account.eu.r2.cloudflarestorage.com",
+                "a",
+            ),
+            (
+                "https://account.blob.core.windows.net/container/a/b",
+                "az://container@account",
+                "a/b",
+            ),
+            (
+                "https://account.dfs.core.windows.net/container/a",
+                "az://container@account",
+                "a",
+            ),
+            (
+                "https://Account.Blob.Core.Windows.Net/Container/a",
+                "az://container@account",
+                "a",
+            ),
+            (
+                "https://account.blob.fabric.microsoft.com/container/a",
+                "az://container@account",
+                "a",
+            ),
+            (
+                "https://workspace.z28.dfs.fabric.microsoft.com/container/a",
+                "az://container@workspace.z28",
+                "a",
+            ),
+        ] {
+            assert_eq!(
+                ConfiguredBase::from_url(url, other),
+                Some(ConfiguredBase::new(container, prefix, other)),
+                "{url}"
+            );
+        }
+        // The `scheme://` spellings of those buckets and containers are the
+        // same bases.
+        for (https, scheme) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a",
+                "s3://bucket/a",
+            ),
+            (
+                "https://s3.us-west-2.amazonaws.com/bucket/a",
+                "s3a://bucket/a",
+            ),
+            (
+                "https://account.blob.core.windows.net/container/a",
+                "abfss://container@account.dfs.core.windows.net/a",
+            ),
+        ] {
+            assert_eq!(
+                ConfiguredBase::from_url(https, other),
+                ConfiguredBase::from_url(scheme, other),
+                "{https}"
+            );
+        }
+        // Two spellings that differ only in the case of the scheme or DNS host
+        // are one base, while bucket and container names keep their case.
+        for (first, second) in [
+            ("S3://bucket/a", "s3://bucket/a"),
+            ("s3A://bucket/a", "s3a://bucket/a"),
+            (
+                "abfss://Data@Account.dfs.core.windows.net/x",
+                "https://account.blob.core.windows.net/Data/x",
+            ),
+            (
+                "AZ://Container@Account.dfs.core.windows.net/x",
+                "az://Container@account/x",
+            ),
+            ("GS://Bucket/x", "gs://Bucket/x"),
+        ] {
+            let first = ConfiguredBase::from_url(first, other).expect("a base");
+            let second = ConfiguredBase::from_url(second, other).expect("a base");
+            assert_eq!(first.container, second.container, "{first:?} {second:?}");
+            assert_eq!(first.key_prefix, second.key_prefix, "{first:?} {second:?}");
+        }
+        assert_eq!(
+            ConfiguredBase::from_url("FILE:///x/y", other),
+            Some(ConfiguredBase::new("file://", "x/y", other))
+        );
+        // Any other host is an HTTP store rooted at the host, as before.
+        assert_eq!(
+            ConfiguredBase::from_url("https://example.com/a/b", other),
+            Some(ConfiguredBase::new("https://example.com", "a/b", other))
+        );
+        // A provider's endpoint with no bucket or container in the URL:
+        // no store opens it.
+        for none in [
+            "https://s3.us-west-2.amazonaws.com",
+            "https://account.r2.cloudflarestorage.com",
+            "https://account.blob.core.windows.net",
+        ] {
+            assert_eq!(ConfiguredBase::from_url(none, other), None, "{none:?}");
+        }
     }
 
     /// The same inputs give the same output, and the order of the catalog
@@ -5566,6 +6166,426 @@ mod tests {
             );
         }
         assert_eq!(inventory.len(), 43, "{inventory:#?}");
+    }
+
+    /// Microsoft Fabric names one container three ways: by the Data Lake or
+    /// Blob host (`a.dfs.fabric.microsoft.com`, `a.blob.fabric.microsoft.com`)
+    /// and through a workspace's private link (`ws.z28.…`). The object-store
+    /// crate reads the account off the host in every one of them, so the
+    /// `abfss` spelling and the `https` spelling of one container are one base.
+    ///
+    /// Fails without the Fabric hosts in `normalize_container` at the first
+    /// `assert_eq!(first.container, container)`: the `abfss` spelling kept
+    /// `a.dfs.fabric.microsoft.com` for its account, beside the `https`
+    /// spelling's `a`, and an object under both was totalled twice.
+    #[test]
+    fn fabric_spellings_of_one_container_are_one_base() {
+        let other = BaseRole::Other;
+        for (scheme_form, https_form, container) in [
+            (
+                "abfss://c@a.dfs.fabric.microsoft.com/d1",
+                "https://a.dfs.fabric.microsoft.com/c/d1",
+                "az://c@a",
+            ),
+            (
+                "abfss://c@a.blob.fabric.microsoft.com/d1",
+                "https://a.blob.fabric.microsoft.com/c/d1",
+                "az://c@a",
+            ),
+            (
+                "abfss://c@ws.z28.dfs.fabric.microsoft.com/d1",
+                "https://ws.z28.dfs.fabric.microsoft.com/c/d1",
+                "az://c@ws.z28",
+            ),
+            (
+                "abfss://c@ws.z28.blob.fabric.microsoft.com/d1",
+                "https://ws.z28.blob.fabric.microsoft.com/c/d1",
+                "az://c@ws.z28",
+            ),
+        ] {
+            let first = ConfiguredBase::from_url(scheme_form, other).expect("a base");
+            let second = ConfiguredBase::from_url(https_form, other).expect("a base");
+            assert_eq!(first.container, container, "{scheme_form}");
+            assert_eq!(first, second, "{scheme_form} and {https_form}");
+            assert_eq!(first.key_prefix, "d1", "{scheme_form}");
+        }
+    }
+
+    /// A Cloudflare R2 bucket belongs to one account: the same bucket name
+    /// under another account, or on Amazon S3, is another bucket. The
+    /// object-store crate opens an R2 URL against the account's endpoint, so
+    /// the account is part of the container's name.
+    ///
+    /// Fails without the account in the name at
+    /// `assert_eq!(one.container, "s3://prod@acct1.r2.cloudflarestorage.com")`:
+    /// both accounts' URLs read as `s3://prod`, one base covered both, and
+    /// the listing of the second was never asked for.
+    #[test]
+    fn two_r2_accounts_with_one_bucket_name_are_two_containers() {
+        let other = BaseRole::Other;
+        let one = ConfiguredBase::from_url("https://acct1.r2.cloudflarestorage.com/prod/x", other)
+            .expect("a base");
+        let two = ConfiguredBase::from_url("https://acct2.r2.cloudflarestorage.com/prod/x", other)
+            .expect("a base");
+        assert_eq!(one.container, "s3://prod@acct1.r2.cloudflarestorage.com");
+        assert_ne!(one.container, two.container);
+        assert_eq!(two.container, "s3://prod@acct2.r2.cloudflarestorage.com");
+        let jurisdiction =
+            ConfiguredBase::from_url("https://acct1.eu.r2.cloudflarestorage.com/prod/x", other)
+                .expect("a base");
+        assert_eq!(
+            jurisdiction.container,
+            "s3://prod@acct1.eu.r2.cloudflarestorage.com"
+        );
+        let amazon = ConfiguredBase::from_url("https://prod.s3.us-west-2.amazonaws.com/x", other)
+            .expect("a base");
+        assert_eq!(amazon.container, "s3://prod");
+        assert_ne!(amazon.container, one.container);
+    }
+
+    /// A URL is read without what does not name its store or its directory: a
+    /// query string, a fragment, userinfo and a port. The object-store crate
+    /// reads a bucket or container off the host and the key off the path, and
+    /// reads none of those. `normalize_container` keeps the slash that follows
+    /// an authority.
+    ///
+    /// Fails without that reading at the first `assert_eq!`: the query, the
+    /// user and the port were kept in the key or the container. Fails without
+    /// the slash at the `("s3://Bucket/sub", "s3://Bucket/sub")` row of
+    /// `assert_eq!(normalize_container(container), expected, "{container}")`,
+    /// which returned `s3://bucketsub`.
+    #[test]
+    fn a_url_is_read_without_its_query_fragment_userinfo_and_port() {
+        let other = BaseRole::Other;
+        for (dressed, plain) in [
+            ("s3://b/collections?foo=bar", "s3://b/collections"),
+            ("s3://b/collections#fragment", "s3://b/collections"),
+            ("s3://user@b/collections", "s3://b/collections"),
+            ("s3://b:443/collections", "s3://b/collections"),
+            (
+                "https://account.blob.core.windows.net/container/a?sv=2022-11-02&sig=x",
+                "https://account.blob.core.windows.net/container/a",
+            ),
+            (
+                "https://account.dfs.core.windows.net/container/a?sv=1&sig=x#y",
+                "https://account.blob.core.windows.net/container/a",
+            ),
+            (
+                "https://s3.us-west-2.amazonaws.com/bucket/a?x=1",
+                "s3://bucket/a",
+            ),
+            ("az://container/p?x=1", "az://container/p"),
+        ] {
+            let dressed = ConfiguredBase::from_url(dressed, other).expect("a base");
+            let plain = ConfiguredBase::from_url(plain, other).expect("a base");
+            assert_eq!(dressed, plain, "{dressed:?} and {plain:?}");
+            assert!(
+                !dressed.key_prefix.contains(['?', '#', '@', ':']),
+                "{dressed:?}"
+            );
+        }
+        for (container, expected) in [
+            ("s3://Bucket/sub", "s3://Bucket/sub"),
+            ("s3://Bucket", "s3://Bucket"),
+            ("file:///srv/x", "file:///srv/x"),
+            ("az://c@a.dfs.core.windows.net/x", "az://c@a/x"),
+        ] {
+            assert_eq!(normalize_container(container), expected, "{container}");
+        }
+    }
+
+    /// A URL's scheme is case-insensitive and the server opens `S3://b` as
+    /// `s3://b`. A bucket is not: S3-compatible stores keep the case of a
+    /// bucket name, and the object-store crate passes it as written, so
+    /// `s3://MyBucket` and `s3://mybucket` are two buckets. An Azure account,
+    /// container or GCS bucket spelled in another case is the same name: those
+    /// names are lowercase by the providers' own rules, so no two of them
+    /// differ only in case.
+    ///
+    /// Fails without the scheme's folding at
+    /// `assert_eq!(upper, lower)`; fails with the bucket folded too at
+    /// `assert_eq!(kept.container, "s3://MyBucket")`.
+    #[test]
+    fn a_scheme_is_folded_an_s3_bucket_keeps_its_case() {
+        let other = BaseRole::Other;
+        let upper = ConfiguredBase::from_url("S3://MyBucket/a", other).expect("a base");
+        let lower = ConfiguredBase::from_url("s3://MyBucket/a", other).expect("a base");
+        assert_eq!(upper, lower);
+        let kept = ConfiguredBase::from_url("s3://MyBucket/a", other).expect("a base");
+        assert_eq!(kept.container, "s3://MyBucket");
+        let other_case = ConfiguredBase::from_url("s3://mybucket/a", other).expect("a base");
+        assert_ne!(kept.container, other_case.container);
+        for (container, expected) in [
+            (
+                "AZ://Container@Account.dfs.core.windows.net/x",
+                "az://container@account/x",
+            ),
+            ("ADLS://Ops/x", "az://ops/x"),
+            ("GS://Bucket/x", "gs://bucket/x"),
+            ("az://Container@Account", "az://container@account"),
+            ("gcs://Bucket/x", "gs://bucket/x"),
+        ] {
+            assert_eq!(normalize_container(container), expected, "{container}");
+        }
+        // An Azure container and a GCS bucket are lower-case by their
+        // providers' rules, so their case folds with the scheme's; a path
+        // keeps its case.
+        assert_eq!(
+            normalize_container("gs://Bucket"),
+            normalize_container("gs://bucket")
+        );
+        assert_eq!(
+            normalize_container("az://Container"),
+            normalize_container("az://container")
+        );
+        assert_eq!(normalize_container("az://c@a/D1/x"), "az://c@a/D1/x");
+        assert_eq!(
+            ConfiguredBase::from_url("https://Account.Blob.Core.Windows.Net/Container/a", other),
+            ConfiguredBase::from_url("abfss://Container@Account.dfs.core.windows.net/a", other)
+        );
+    }
+
+    /// Two spellings of one Azure container or one GCS bucket that differ
+    /// only in case are one container. Those names are lower-case by their
+    /// providers' rules, so a difference in case can only be one container
+    /// under two names, listed twice. An S3 bucket keeps its case:
+    /// S3-compatible stores are case-sensitive, and two buckets that differ
+    /// only in case are two.
+    ///
+    /// Fails with the container's case kept at the first
+    /// `assert_eq!(first, second)`, and with an S3 bucket folded at
+    /// `assert_ne!`.
+    #[test]
+    fn a_container_that_cannot_differ_in_case_is_one_container() {
+        let store = BaseRole::CollectionStore;
+        for (first, second, container) in [
+            ("az://C@a/d1", "az://c@a/d1", "az://c@a"),
+            (
+                "az://C@a/d1",
+                "abfss://c@a.dfs.core.windows.net/d1",
+                "az://c@a",
+            ),
+            (
+                "abfss://C@A.dfs.core.windows.net/d1",
+                "https://a.blob.core.windows.net/c/d1",
+                "az://c@a",
+            ),
+            ("ADLS://Ops/d1", "az://ops/d1", "az://ops"),
+            ("gs://B/d1", "gs://b/d1", "gs://b"),
+            ("GCS://B/d1", "gs://b/d1", "gs://b"),
+        ] {
+            let first = ConfiguredBase::from_url(first, store).expect("a base");
+            let second = ConfiguredBase::from_url(second, store).expect("a base");
+            assert_eq!(first, second, "{first:?} and {second:?}");
+            assert_eq!(first.container, container);
+        }
+        // An S3 bucket keeps its case, and so does a path.
+        assert_ne!(
+            ConfiguredBase::from_url("s3://B/d1", store),
+            ConfiguredBase::from_url("s3://b/d1", store)
+        );
+        assert_eq!(
+            ConfiguredBase::from_url("gs://b/D1", store)
+                .expect("a base")
+                .key_prefix,
+            "D1"
+        );
+        // A listing's container spelled in either case is the configured one.
+        let view = CatalogView::build(
+            &[ConfiguredBase::from_url("az://c@a/d1", store).expect("a base")],
+            &[],
+            CatalogRead::Succeeded,
+        );
+        assert_eq!(
+            attribute("az://C@a", "d1/data/acme/t/x.pax", &view),
+            named("acme")
+        );
+        assert_eq!(
+            attribute("AZ://C@A", "d1/data/acme/t/x.pax", &view),
+            named("acme")
+        );
+    }
+
+    /// The host grammar is the object-store crate's (0.14.2: `parse.rs` and
+    /// the S3 and Azure builders). What its builders refuse, the engine
+    /// refuses: no store opens such a URL, so no key of it can be attributed.
+    ///
+    /// Fails without the builder's order at the first row
+    /// (`s3.s3.us-west-2.amazonaws.com` is the bucket `s3`, virtual hosted; it
+    /// was read path style, as bucket `a`), and without the refusals at
+    /// `assert_eq!(ConfiguredBase::from_url(refused, other), None, …)`: each
+    /// was a base of its own.
+    #[test]
+    fn the_host_grammar_is_the_object_store_builders() {
+        let other = BaseRole::Other;
+        for (url, container, prefix) in [
+            // The bucket named `s3`, virtual hosted: the crate's own reading
+            // (`parse.rs` strips the first segment when the host starts with
+            // `s3`, and `aws/builder.rs` reads `bucket = "s3"`).
+            ("https://s3.s3.us-west-2.amazonaws.com/a", "s3://s3", ""),
+            // `parse.rs` routes `onelake.fabric.microsoft.com` and non-Fabric
+            // hosts to `HttpStore`, not Azure.
+            (
+                "https://ws.z28.onelake.fabric.microsoft.com/c/a",
+                "https://ws.z28.onelake.fabric.microsoft.com",
+                "c/a",
+            ),
+            (
+                "https://x.z.evilfabric.microsoft.com/c/a",
+                "https://x.z.evilfabric.microsoft.com",
+                "c/a",
+            ),
+        ] {
+            assert_eq!(
+                ConfiguredBase::from_url(url, other),
+                Some(ConfiguredBase::new(container, prefix, other)),
+                "{url}"
+            );
+        }
+        for refused in [
+            // Not Amazon's endpoint: no label boundary before `amazonaws.com`.
+            "https://s3.evilamazonaws.com/a",
+            "https://b.s3.evilamazonaws.com/a",
+            // Five labels: the builder has no pattern for them.
+            "https://b.s3.foo.bar.amazonaws.com/a",
+            // The global endpoint, path style: three labels.
+            "https://s3.amazonaws.com/bucket/a",
+            "https://acct.x.y.r2.cloudflarestorage.com/b",
+            // An empty first path segment: the builder reads the empty segment
+            // as the bucket and would build a store with no bucket name.
+            "https://s3.us-west-2.amazonaws.com//a",
+            "https://account.r2.cloudflarestorage.com//b",
+            // An endpoint with no bucket or container in the URL: the server
+            // would take the container from its environment.
+            "https://s3.us-west-2.amazonaws.com",
+            "https://s3.dualstack.us-west-2.amazonaws.com",
+            "https://account.r2.cloudflarestorage.com",
+            "https://account.blob.core.windows.net",
+            "https://account.dfs.core.windows.net",
+            "https://a.b.c.dfs.core.windows.net/c",
+            "https://acct.r2.cloudflarestorage.com",
+            // A Fabric endpoint with no workspace in the URL. The builder
+            // accepts it and leaves the container unset
+            // (`azure/builder.rs`, `azure_test_parse_url`); no directory is
+            // named.
+            "https://account.blob.fabric.microsoft.com",
+            "https://account.dfs.fabric.microsoft.com",
+            "https://onelake.dfs.fabric.microsoft.com",
+            // A workspace's private endpoint with no container in the URL.
+            "https://workspace.z28.dfs.fabric.microsoft.com",
+            "https://workspace.z28.blob.fabric.microsoft.com",
+            // No bucket, a dotted container, an account the builder refuses.
+            "s3:///a",
+            "az://a.b",
+            "abfss://c@a.example.com/p",
+        ] {
+            assert_eq!(
+                ConfiguredBase::from_url(refused, other),
+                None,
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// A bucket spelled bare (`s3://prod`) beside a spelling that carries its
+    /// endpoint (`https://acct.r2.cloudflarestorage.com/prod`) may be that
+    /// bucket: a bare `s3://` URL takes its endpoint from the server's
+    /// environment, which a URL does not show. The listing of the bare
+    /// spelling is unresolved, as a bare Azure container beside a qualified
+    /// one is; the listing that carries its endpoint is read.
+    ///
+    /// Fails without the rule at the first `assert_eq!`: the bare listing was
+    /// attributed like the other, and had the two been one bucket every object
+    /// under both would have been totalled twice.
+    #[test]
+    fn a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous() {
+        let store = BaseRole::CollectionStore;
+        let bare = ConfiguredBase::from_url("s3://prod/collections", store).expect("a base");
+        let r2 = ConfiguredBase::from_url(
+            "https://acct.r2.cloudflarestorage.com/prod/collections",
+            store,
+        )
+        .expect("a base");
+        let view = CatalogView::build(&[bare.clone(), r2], &[], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute("s3://prod", "collections/77/seg.pax", &view),
+            Attribution::Unresolved {
+                reason: UnresolvedReason::AmbiguousContainer
+            }
+        );
+        assert_eq!(
+            attribute(
+                "s3://prod@acct.r2.cloudflarestorage.com",
+                "collections/77/seg.pax",
+                &view
+            ),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+        // Amazon's own spellings of a bucket carry no endpoint of their own:
+        // they are the bare spelling.
+        let amazon =
+            ConfiguredBase::from_url("https://prod.s3.us-west-2.amazonaws.com/collections", store)
+                .expect("a base");
+        assert_eq!(amazon, bare);
+        let view = CatalogView::build(&[amazon], &[], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute("s3://prod", "collections/77/seg.pax", &view),
+            unattributed(UnattributedReason::DropLeftover)
+        );
+    }
+
+    /// An object of the security audit's storage is the server's own at a
+    /// base of the audit role: the keys its writers form,
+    /// `audit_{timestamp}_{id}.jsonl` on an object store and
+    /// `audit_log_{timestamp}.jsonl` on a local disk, directly under the base.
+    /// At the role of any other directory the same key named no tenant and no
+    /// collection, and went on the operator's line as unattributed, counted
+    /// toward the operator-share alert. A key of another layout under the
+    /// audit role reads nothing, so a directory it shares with another root
+    /// is read under that root's role.
+    ///
+    /// Fails without the role at the first `assert_eq!`.
+    #[test]
+    fn an_audit_object_at_the_audit_root_is_the_servers() {
+        let audit = base("s3://ops-logs/audit", BaseRole::AuditLog);
+        let view = CatalogView::build(std::slice::from_ref(&audit), &[], CatalogRead::Succeeded);
+        let own = operator(OperatorReason::AuditLog);
+        for key in [
+            "audit/audit_20261208_101500.123_7ce9f1a2.jsonl",
+            "audit/audit_log_20261208_101500.jsonl",
+        ] {
+            assert_eq!(attribute("s3://ops-logs", key, &view), own, "{key}");
+        }
+        // Not an object of the audit's: nothing is read under this role.
+        let none = unattributed(UnattributedReason::KeyNamesNoTenant);
+        for key in [
+            "audit/audit_.jsonl",
+            "audit/audit_x.jsonl",
+            "audit/auditx.jsonl",
+            "audit/other/audit_20261208_101500.123_7ce9f1a2.jsonl",
+            "audit/data/acme/x",
+        ] {
+            assert_eq!(attribute("s3://ops-logs", key, &view), none, "{key}");
+        }
+        // A directory the audit storage shares with a root of another role:
+        // the audit's objects are the server's, and the rest is that role's.
+        let shared = [
+            base("s3://ops-logs/audit", BaseRole::AuditLog),
+            base("s3://ops-logs/audit", BaseRole::Other),
+        ];
+        let both = CatalogView::build(&shared, &[], CatalogRead::Succeeded);
+        assert_eq!(
+            attribute(
+                "s3://ops-logs",
+                "audit/audit_20261208_101500.123_7ce9f1a2.jsonl",
+                &both
+            ),
+            own
+        );
+        assert_eq!(
+            attribute("s3://ops-logs", "audit/data/acme/x", &both),
+            named("acme")
+        );
     }
 
     /// Every regular file below `dir`, recursively.

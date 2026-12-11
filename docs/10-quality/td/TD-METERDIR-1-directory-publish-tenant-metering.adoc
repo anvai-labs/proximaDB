@@ -1209,8 +1209,8 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       catalog `_operator/catalog/…` (`system_catalog_subprefix`, `:1422`) and the partition
       leases `_operator/leases/{tenant}/{collection}/_manifests/…`. The lease prefix the boot
       wiring passes is the operator-rooted one
-      (`src/network/shared_services.rs:2953-2955`; `PartitionLeaseStore::log_prefix`,
-      `src/cluster/partition_lease.rs:1935`); `DrPathBuilder::partition_lease_prefix`,
+      (`src/network/shared_services.rs:2919-2921`; `PartitionLeaseStore::log_prefix`,
+      `src/cluster/partition_lease.rs:2074`); `DrPathBuilder::partition_lease_prefix`,
       `_catalog/leases/` (`path_resolver.rs:1434`), is declared and has no writer. On the
       fallback catalog, `_syscat/…` holds the native catalog's own control files
       (`SYSTEM_CATALOG_DIR`, `crates/control/proximadb-catalog/src/native.rs:303`) and
@@ -1251,7 +1251,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       No tenant: the operator's.
   *** _Index persistence._ `{PROXIMADB_INDEX_PERSIST_URL}/{collection}/ivf.bin`
       (`index_persist_key`, `src/index/axis/management/manager.rs:700`, used at `:776`; the
-      variable is read at `src/network/shared_services.rs:1696`), or `ivf.bin` below the
+      variable is read at `src/network/shared_services.rs:1662`), or `ivf.bin` below the
       catalog location of a projection (`manager.rs:762`). The key names no tenant.
       `{collection}` is the collection id on the SST flush path, and an external
       collection's registry id `ext_<32 hex>` on the other since 2026-12-04 (its spec NAME
@@ -1289,7 +1289,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       operator's line. Write and read take the same path.
   *** _Graph collection registry._ `{metadata_url}/graph_collections.json`, one file for
       every graph collection of every tenant (`registry_url`, called at
-      `src/network/shared_services.rs:2058`; the object-store branch saves with
+      `src/network/shared_services.rs:2024`; the object-store branch saves with
       `write_atomic`, `src/services/graph_collection.rs:347`, and the local branch writes
       `graph_collections.json.tmp` beside it, `:339`, and renames it over the file, `:366`).
       The server's own record, naming no tenant: the operator's, read through
@@ -1312,7 +1312,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _AXIS event log._ `{storage_assignment.base_location}/queue/queue/{collection}/state.json`,
       or the same below the manager's base when the collection has no storage assignment;
       production sets that base to the first storage location
-      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1786-1789`).
+      (`src/services/events/log.rs:60-65`, `src/network/shared_services.rs:1752-1755`).
       `get_queue_url` (`src/index/axis/eventlog/event_log_manager.rs:268`) appends
       `/queue`, and `queue_state_path` (`src/index/axis/eventlog/event_log.rs:196`,
       through `event_log_state_path`, line 146) the second. Production builds one
@@ -1329,7 +1329,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       no row on a good read is a drop leftover. The reader recognizes persisted event logs
       even when the AXIS writer feature is disabled.
   *** _Audit log._ Under `{metadata_url}/auditlog/` (`join_storage_url`,
-      `src/network/shared_services.rs:2556`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
+      `src/network/shared_services.rs:2522`): `partition_NNNNN/event_NNNNNNNNNN.bin`, or
       `{entity}/event_NNNNNNNNNN.bin` when the entity-keyed gate is on (`get_event_path_by_seq`,
       `get_event_path`, `src/storage/engines/eventlog/mod.rs:732`, `745`), and, every
       `snapshot_interval` events, `entity_{entity}/snapshot_NNNNNNNNNN.json`
@@ -1351,7 +1351,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `crates/modalities/proximadb-graph/src/record.rs:55`; the key from
       `ColdGraphRecordStore::key_for`, `src/graph/cold_payload_store.rs:103`). The store is
       rooted at the first `storage_locations` entry, or `metadata_url` when there is none
-      (`src/network/shared_services.rs:2382`), so these keys arrive under a collection root's
+      (`src/network/shared_services.rs:2348`), so these keys arrive under a collection root's
       base. A named tenant's key names it: read from the key. The default tenant's names no
       tenant: unattributed, on the operator's line. The graph segment store,
       `graph-cold-seg/index.bin` and `graph-cold-seg/seg-{seq:016x}.gcseg`
@@ -1364,7 +1364,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `crates/modalities/proximadb-orion-engine/src/persistence.rs`). The root is the graph's own
       `storage_config.base_url` when it carries one, else the service's base storage URL
       (`src/graph/service_engine_factory.rs:104-107`), which is the first storage location,
-      else `metadata_url` (`src/network/shared_services.rs:2382-2387`); the engine is built
+      else `metadata_url` (`src/network/shared_services.rs:2348-2353`); the engine is built
       with its WAL on at `src/graph/service_engine_factory.rs:127-139` (recovery:
       `src/graph/service.rs:1089`). The scoped id is `{tenant}/{graph_id}` for a named tenant and
       a bare `{graph_id}` for the default one, so the key names the tenant in the first case
@@ -1373,7 +1373,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       `the_graph_engine_storage_names_its_tenant`). Not a bucket key: the time-series engine
       writes its WAL to a local path only (`src/services/timeseries_service.rs:133`; an
       object-store `metadata_url` falls back to a local directory,
-      `src/network/shared_services.rs:2591-2607`).
+      `src/network/shared_services.rs:2557-2573`).
   *** _Queue._ `{root}/{topic}/{partition}/{segment:010}.qseg`, with the `.qseg.uploaded` and
       `.qseg.uploading` sidecars (`segment_key`,
       `crates/horizontal/proximadb-queue/src/layout.rs:59`; `segment_path`,
@@ -1385,14 +1385,14 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       operator's line.
   *** _Shared WAL segments._ `{metadata_url}/document_wal/wal_{index:08}.log`
       (`DocumentService::new_with_wal`, the deprecated constructor, which production
-      builds at `src/network/shared_services.rs:2511`; the directory is composed at
+      builds at `src/network/shared_services.rs:2477`; the directory is composed at
       `src/storage/document/service.rs:299` and `:340`, the segment name by `wal_segment_name`,
       `src/storage/persistence/write_ahead_log/wal_operations.rs:157`). A document
       takes exactly one of two paths, both read in the tree and run on a real server
       (below).
       (1) _Its collection already exists as a vector collection._ Production builds that
       constructor, then wires the record route into the service
-      (`src/network/shared_services.rs:2649-2650`); the route's gate is on when unset
+      (`src/network/shared_services.rs:2615-2616`); the route's gate is on when unset
       (`src/storage/document/service.rs:154-171`); and an insert whose collection the route
       resolves (`canonical_route`, `src/storage/document/service.rs:389-403`, which asks
       `collection_exists`, `src/api_handlers/record_ops_service.rs:1186-1200`) takes the route
@@ -1433,7 +1433,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       read a 0-byte shared segment as proof that the route was the default: it proved only
       that the run's collection already existed. The same shape for traces: `{metadata_url}/observability_wal/wal_{index:08}.log`
       (`ObservabilityStorage::new_with_wal`, `src/observability/storage/mod.rs:106`,
-      built at `shared_services.rs:2534`), and under `{data_dir}/observability/` in
+      built at `shared_services.rs:2500`), and under `{data_dir}/observability/` in
       `src/network/multi_server.rs:652`, which is a local directory. The engine reads
       both layouts at any base through the builders' inverses (`is_document_wal_key`,
       `src/storage/document/service.rs:2510`; `is_observability_wal_key`, `storage/mod.rs:52`) and returns
@@ -1464,7 +1464,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       stack, `ProximaObjectStore`, encodes TWICE under a prefixed root:
       `full_path` joins the base and the caller's path with
       `Path::from(format!("{base}/{path}"))` on a path that is already encoded,
-      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:222-229`;
+      so every `%` becomes `%25` (`crates/storage/proximadb-object-store/src/lib.rs:309-316`;
       the trap <<fourthtrap>> records for deletes). Under an empty base it
       encodes once. So one tenant is listed as `é` on one provider, as `%C3%A9`
       on another, and as `%25C3%A9` under a prefixed root on the second stack.
@@ -1516,7 +1516,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
   *** _Still unverified._ The `object_store` version's own parsing of a listing (the next
       sub-item cites it), and the graph cold store's environment gate
       (`PROXIMADB_GRAPH_COLD_PAYLOADS`, seen in a log line at
-      `src/network/shared_services.rs:2456` and not read where it is tested).
+      `src/network/shared_services.rs:2422` and not read where it is tested).
   *** _Found while building this step, not changed._ (1) `save_snapshot` fails for a scoped
       graph id on a `file://` base: the snapshot file name embeds the id's `/`
       (`crates/modalities/proximadb-orion-engine/src/persistence.rs:625`), so the write lands
@@ -1594,11 +1594,13 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      named graph (`AmbiguousGraphScope`), and a key that reads both as tenant-named and as a
      collection root below a nested store (`AmbiguousCollectionLocation`) are Unattributed.
      On a good read, Unresolved is left for contradictory inputs only: conflicting owner
-     signals on a row, duplicate rows, two configured roles on one root that disagree, an
-     Azure container that matches two accounts, and a key under no configured base. Part 2
-     keeps the middle three unreachable by listing only configured bases, configuring each
-     directory under one role, and passing each catalog row once (the engine treats the same
-     row listed twice as one claim, and two different rows on one id as corrupt). The
+     signals on a row, duplicate rows, two configured roles on one directory that read a
+     key differently, a bare container beside a base that names it with its account or
+     endpoint, and a key under no configured base. Part 2 leaves the middle three to a
+     configuration that says two things of one key: it lists only configured bases, reads a
+     directory under every role it is configured with, and passes each catalog row once (the
+     engine treats the same row listed twice as one claim, and two different rows on one id
+     as corrupt). The
      engine's test `a_realistic_inventory_is_billable_and_bills_only_owners` builds a
      server-like inventory with the real writers and asserts that none of its keys is
      Unresolved on a good read and none is billed to a tenant that does not own it.
@@ -1642,6 +1644,926 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      differ by more than 5% of the larger. No setting for the 5% exists yet. It is added with
      the comparison.
   ** How a storage cap uses the counter and the listing is set in step 15.
+  ** _Part 2, slice a: the scan._ Built 2026-12-05 in `src/storage/storage_listing.rs`:
+     a library with injected inputs. It names every root this step names, lists
+     each directory once, hands every key to the engine
+     (`src/storage/object_attribution.rs`) and totals the bytes per tenant. It
+     has no schedule, no endpoint and no persisted result. Of the four duties
+     the engine's docs give this caller, three are met: only configured
+     directories are listed (the production lister refuses any other), a
+     directory two configured roles name is read under both and is unbillable
+     exactly where the engine's readings of a key disagree, and the catalog
+     rows are the caller's parameter. The fourth, to list Azure containers with their
+     account, is met for every spelling that carries one
+     (`abfss://container@account.dfs.core.windows.net/…`,
+     `https://account.blob.core.windows.net/container/…`) and cannot be for the
+     bare one the first storage stack uses, `az://container`: the listing does
+     not say which account such a root was opened with, the first stack reading
+     it from `AZURE_STORAGE_ACCOUNT`
+     (`src/storage/persistence/filesystem/mod.rs:657`) and the object-store
+     crate from `AZURE_STORAGE_ACCOUNT_NAME`. Named beside an
+     account-qualified spelling of the same container, a bare root makes every
+     one of its keys Unresolved, `AmbiguousContainer`: the scan is not
+     billable, and no tenant is billed twice. Name every Azure root with its
+     account. Telling the scan the account a bare root is opened with is open
+     work (the third review, below). A bare `s3://bucket` beside a spelling
+     that carries an endpoint (a Cloudflare R2 URL) is refused the same way,
+     since the fifth review: the bare spelling takes its endpoint from the
+     server's environment, which the URL does not show.
+     +
+     _The API, in one paragraph._ `StorageRoots::from_config(&config, &env)`
+     (`src/storage/storage_listing.rs:658`) names every root with the engine's
+     role for it, reading the environment through an injected lookup:
+     `ENVIRONMENT_KEYS` (`:255`) lists the eleven variables it consults, and the
+     slice adds none. A value a root's own reader refuses (`canonical_spill_url`),
+     a `file` URL the server's two storage stacks read differently, or a value
+     no object store opens (`ConfiguredBase::read_url`) is kept with its reason
+     and reported, never dropped (`resolve_warehouse_root` does not refuse to
+     its caller: an override it rejects falls back to `default:
+     file://{data_dir}/warehouse`, which is then the root the server writes
+     under). `scan(&roots, &lister, CatalogInput { rows, read }, now,
+     options)` (`:2032`) returns a `StorageScanResult` (`:1683`): each tenant's
+     objects and bytes; the operator's line, split into what the server owns and
+     what no tenant owns, each by reason; the unresolved keys by reason, with a
+     sample of each; `billable` (`:1689`) with its `blockers` (`:1691`, the
+     kinds at `:1478`), empty exactly when
+     the scan is billable; and what a bill needs to be trusted, namely every
+     listed root's objects, bytes and requests, the roots skipped and why, the
+     catalog's state, and the start and finish times. The types are plain data
+     and serialize with `serde`. `Lister` (`:1064`) is the scan's only I/O:
+     `list` returns a `ListedPage` with an optional continuation, which the scan
+     follows to the last page (`:2016`), for at most
+     `ScanOptions::max_pages_per_directory` requests per directory (a million unless set;
+     a lister whose continuations never end fails its root at the limit).
+     `ObjectStoreLister::open(&roots)` (`:1135`) is the production lister, one `ProximaObjectStore` per configured
+     directory.
+     *** _Where each root is read, and what was confirmed written under it._
+     The module's documentation holds the same list as a table.
+     +
+     Each entry of `storage.storage_locations`: read at `src/core/config.rs:926`,
+     and taken as the WAL data directories, the event log's base and the graph
+     base at `src/network/shared_services.rs:1301`, `:1754` and `:2349`. Role
+     `CollectionStore`. Written under it by the collection create through
+     `StoragePath::tenant_root_path` (`src/services/collection/manager.rs:1926-1930`)
+     and by the typed and legacy path builders; below the first entry, the metering
+     snapshot (`src/database.rs:416`, `src/metrics/metering_writer.rs:179`).
+     +
+     `storage.metadata_url`: read at `src/core/config.rs:929`. Role `Other`.
+     Written under it by the graph registry (`src/services/graph_collection.rs:161`),
+     the shared document WAL (`src/storage/document/service.rs:2503`), the
+     observability WAL (`src/observability/storage/mod.rs:44`) and the tenant catalog
+     shard (`src/storage/trait_components/path_resolver.rs:1523`).
+     +
+     `storage.wal_config.write_buffer_directory`: read at `src/core/config.rs:1293`.
+     Role `Other`.
+     +
+     The WAL root, `PROXIMADB_WAL_LOCAL_DIR`, else `wal_local_dir`, else
+     `file://{data_dir}/wal` in `local_volume` and none in
+     `object_store_serverless`: read at
+     `src/storage/persistence/write_ahead_log/mod.rs:133` and `:152`, the default
+     at `src/storage/persistence/write_ahead_log/config.rs:142`. Role
+     `CollectionWal`. Written under it by
+     `WriteAheadLogDiskManager::collection_wal_url` and `manifest_url`
+     (`src/storage/persistence/write_ahead_log/disk_manager.rs:175`, `:220`).
+     +
+     The global manifest's base, `wal_config.global_manifest_url`, else the first
+     data directory with `/wal`: read at `src/core/config.rs:1297` and
+     `src/storage/persistence/write_ahead_log/manifest/singleton.rs:40-53`. Role
+     `Other`. Written under it by the manifest's log, segments and checkpoint
+     (`src/storage/persistence/write_ahead_log/manifest/service.rs:45`, `:51`,
+     `:57`).
+     +
+     The warehouse root, `PROXIMADB_WAREHOUSE_ROOT_URL`, else
+     `file://{data_dir}/warehouse`: resolved at
+     `src/network/shared_services.rs:132-186`. Role `Other`. Written under it by
+     the record store (`src/services/record_store.rs:678`) and MATERIALIZE
+     (`src/services/dml/mod.rs:350`).
+     +
+     The queue root and the object archive, `PROXIMADB_QUEUE_ROOT` and
+     `PROXIMADB_QUEUE_OBJECT_ARCHIVE`, else `[queue]`: read at
+     `src/core/config.rs:412` and `:418`. Role `Queue`. Written under them by
+     `proximadb_queue::layout::segment_key`
+     (`crates/horizontal/proximadb-queue/src/layout.rs:59`).
+     +
+     The trace sink's object store, `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`,
+     else `[observability.io_trace_sink].object_store_uri`: read at
+     `src/core/config.rs:306`. Role `Other`. Written under it by the sink
+     (`src/observability/io_trace_sink.rs:298`) and its warehouse
+     (`src/observability/io_trace_warehouse.rs:124`).
+     +
+     The relational spill, `PROXIMADB_RELATIONAL_SPILL_URL`: read at
+     `src/services/spill_placement.rs:61`, `:495` and `:530`. Role
+     `RelationalSpill`. Written under it by `spill_partition_key`
+     (`src/services/record_store.rs:461`).
+     +
+     Index persistence, `PROXIMADB_INDEX_PERSIST_URL`, else
+     `{data_dir}/axis_indexes`: read at `src/network/shared_services.rs:1662`, the
+     default at `:1664`. Role `IndexPersistence`. Written under it by
+     `index_persist_key` (`src/index/axis/management/manager.rs:700`).
+     +
+     MLflow artifacts, `PROXIMADB_MLFLOW_ARTIFACTS_URL`: read at
+     `src/network/rest/mlflow/mod.rs:49`. Role `Other`. Written under it by
+     `artifact_tenant_prefix` (`src/services/mlflow_artifact_s3.rs:50`).
+     +
+     The writer-epoch control log, `[oltp.durable_volume].control_url`, else
+     `PROXIMADB_OLTP_CONTROL_URL`: read at `src/core/config.rs:103` and `:134`.
+     It is not a field of `CoreStorageConfig`, as the text above placed it, but
+     of `[oltp.durable_volume]`, and it exists only with a durable volume. Role
+     `Other`. Written under it by `control_log_prefix`
+     (`src/cluster/writer_epoch.rs:56`).
+     +
+     The audit log's storage, `security.audit.storage_backend`, whenever one
+     is configured (`src/audit/logger.rs:242-274`). Role `AuditLog`. Written
+     under it by `ObjectStoreAuditStorage::store_audit_event`, one object per
+     event, and by `FileAuditStorage` on a local disk (`src/audit/storage.rs`).
+     +
+     `global_manifest_url` and `wal_local_dir` are likewise fields of
+     `WriteBufferUserConfig` (`src/core/config.rs:1297`, `:1307`), reached as
+     `storage.wal_config`.
+     *** _Decisions taken while building it._
+     The note above, that `wal/global_manifest.log` is read at the storage base
+     unless part 2 registers `{location}/wal` as a base of its own, is closed:
+     the manifest's fallback base is registered.
+     +
+     Four roots take their environment through resolvers that read it inside
+     `src/core/config.rs` or through a process-wide cache
+     (`QueueRuntimeConfig::resolve`, `IoTraceSinkConfig::try_resolve`,
+     `OltpConfig::resolve_durable_volume`, `local_wal_dir_env`), so they cannot
+     be given an injected lookup. `from_config` folds the same env-over-TOML
+     precedence for those four and cites the line of each. They are mirrors: a
+     change to one of those precedences must be made there too. An
+     injected-lookup form of those resolvers, as `resolve_warehouse_root` has,
+     would remove the mirrors.
+     +
+     A local directory is the operator's disk. A `file://` root and an
+     absolute local path are skipped unless `ScanOptions::include_file_roots`
+     is set; a relative local path is never listed. Nothing configured is
+     dropped: every root appears exactly once in a result, listed or skipped
+     with its reason.
+     +
+     Two configuration entries may name one directory. The shipped presets do:
+     `storage_locations[0]` is the data directory, so the global manifest's
+     base (`{first data directory}/wal`) and the WAL root (`{data_dir}/wal`)
+     are one directory under two roles. It is listed once, and each of its
+     keys is read under both roles: the engine answers one way, or returns
+     `ConflictingBaseRoles`, which is an unresolved key. Until the fifth
+     review the scan blocked on the roles alone, and no preset could be
+     billed.
+     +
+     The scan lists directories, not configuration entries. Entries that name one
+     directory are listed once and reported under all their sources. An object
+     under a root nested inside another is counted once, and the result carries
+     the identity a reader can check: what the roots returned is the total plus
+     the repeats.
+     +
+     The request count is the number of listing requests made through the
+     `Lister`. `ProximaObjectStore::list` drains the stream that the
+     `object_store` crate paginates internally
+     (`crates/storage/proximadb-object-store/src/lib.rs:554-565`), so the
+     production lister returns a whole root as one page and the scan does not
+     page twice. With that lister the count is a lower bound on the provider's
+     own requests: one a root, at least.
+     +
+     A scan is unbillable for a root that failed to list, a failed catalog read,
+     an unresolved key, a root it was asked for and cannot list, a collection
+     the catalog records at a location no listed directory covers, or a scan
+     that listed no root at all. An unresolved key is a record the scan needed
+     and could not get, two roles reading one key differently, or a bare
+     container beside a spelling that carries its account or endpoint
+     (`AmbiguousContainer`). Every byte total saturates instead of wrapping
+     (`u64`): a wrapped total would be a bill of the wrong size. The other
+     roots are still totalled when one fails, and so are
+     the objects a root returned before a later page failed. The last blocker is
+     this slice's addition to the four the text above implies: an empty scan
+     must not read as a bill of zero.
+     +
+     No `TenantContext` enters the scan. The listing is an operator's read of
+     every tenant's key names and sizes: it isolates no tenant and is billed to
+     none, and the repository has no operator `TenantContext` to carry (the
+     operator is a role on `UnifiedUserContext`). The isolation that applies is
+     structural: the lister refuses every directory the configuration does not
+     name. Slice c must put the scan behind the operator role and meter its
+     requests to the operator.
+     *** _Left out, or not confirmed._
+     `sst_config.data_directory` is not registered. Both cloud presets set it to
+     the storage location's URL (`config/cloud-object-store-volume.toml:74`,
+     `config/cloud-object-store.toml:58`), and no writer in `src/` reads it: the
+     loader resolves it (`src/core/config_loader.rs:452`) and the ownership plan
+     lists it (`apps/proximadb-server/src/storage_ownership.rs:106`). A writer
+     found under it would be a root to add.
+     +
+     `server.data_dir` is a local path and is not registered. Its two children
+     that can sit on an object store are reached through their own defaults
+     instead: the warehouse and index persistence.
+     +
+     Three registered roots have no writer under every configuration. The trace
+     sink's object store is collected whenever its URI is configured, enabled or
+     not: the sink writes nothing while disabled (`src/core/config.rs:251`), and
+     segments written while it was enabled remain. The MLflow root is written
+     only in a build with the `aws` feature
+     (`src/services/mlflow_artifact_s3.rs:458`). The serverless preset's
+     write-buffer directory, `…/wal` (`config/cloud-object-store.toml:48`), is
+     registered because it is configured; no writer under it was found, and the
+     boot record names it the effective WAL root
+     (`apps/proximadb-server/src/durable_locations.rs:180-187`) while the WAL
+     writer places a collection's WAL under its catalog base.
+     _Locations no configured root covers._ A collection may be given a location of its
+     creator's choosing when it is created: `create_collection_inner` takes
+     `storage_config.storage_path` when it is set
+     (`src/services/collection/manager.rs:1828-1835`), and the performance admission accepts any
+     path that carries a scheme (`src/services/collection/storage_class.rs:469-540`). Nothing
+     confines that choice to the configured roots. The catalog records where each collection
+     is, so the scan checks every row against the directories it lists: a location none of
+     them covers is reported in `StorageScanResult::uncovered_locations` and is a blocker, because
+     its bytes are in no total and a reader could not tell that from a tenant that has none
+     (`a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`;
+     `a_location_that_only_contains_a_listed_directory_is_uncovered`).
+     The rule looks at what a row records. A row that records no location is not
+     looked for: such a collection has no location of its creator's choosing, and
+     its bytes lie under a configured root. A SQL table is not a row the scan
+     is given. The three open-table authorities that read from a location
+     outside the server's tree are confined to the operator's allow-list
+     (`add_open_table_layouts`, `src/services/ddl/mod.rs:2611-2618`,
+     `PROXIMADB_EXTERNAL_TABLE_ROOTS`); the publication authorities keep a
+     `location` as the user gave it (`:2649-2660`), and no writer targets one
+     today (`OpenFormatManifest` has no executor, and an external-authoritative
+     location is written only by external commits). The rule reads one location
+     per row, the one `storage_assignment.base_location` records
+     (`storage_layouts.first()`, `src/storage/metadata/collection_mapping.rs:556-601`).
+     Were a table written to a publication `location` outside every configured
+     root, its bytes would be in no total and unreported.
+     +
+     _The scan holds what it lists in memory._ The production lister returns a
+     whole root as one page and the scan keeps the key of every object it has
+     totalled: a scan of ten million keys is several gigabytes. Streaming is not
+     built here.
+     +
+     _Found while building this slice, not changed._
+     (1) A graph's storage root is taken from the request
+     (`collection.storage_config.base_url`, `src/graph/service_engine_factory.rs:104-106`,
+     unvalidated), and the scan is told of no graph's location: a graph written outside
+     every configured root is in no total and is not reported. Closing it takes the graph
+     registry as an input to the scan, or a refusal at admission.
+     (2) _Decision for the owner:_ whether a tenant may keep a collection in a bucket of its
+     own. If it may, the operator does not pay for that storage and must not bill it; until
+     each such location is added to the configured roots or declared the tenant's own, the
+     blocker stands.
+     (3) A collection's vector WAL before its flush lies at
+     `{write-buffer directory}/wal/{collection id}/wal/*.bcwal` when no storage location is
+     configured (seen in the smoke of 2026-12-03). The engine reads no such shape: the key
+     comes back `KeyNamesNoTenant`, and a tenant's bytes land on the operator's line. The
+     rule belongs to the engine (`src/storage/object_attribution.rs`), not to the scan.
+     *** _Tests._ One hundred and eight unit tests in all: fifty-three in the module
+     (`src/storage/storage_listing.rs:2196`) and fifty-five in the engine's
+     (`src/storage/object_attribution.rs:2029`), the later ones in each added
+     with the third to the eighth reviews, run by the root unit lane with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`.
+     `totals_are_exact_on_a_realistic_inventory` rebuilds the engine's realistic
+     inventory from the same builders on an object-store bucket (the engine's
+     fixture is private to its own test module) and checks each tenant's bytes
+     against a table labelled without the engine. Each test's doc comment names
+     the assertion that fails without the behaviour it pins.
++
+     _Mutation probes_ (run on 2026-12-09 to 2026-12-11 against `7b3f12878` for the eight that round 9 added or re-anchored, `3e18a70ac` for the thirteen round 8 added or rewrote, and `b20f54e97` in round 7 for the others, which mutate code neither round changed (the audit probe again alone after its first build failed on a broken pipe); each applied alone, run with
+     `cargo nextest run -p proximadb --lib -E 'test(storage_listing) | test(object_attribution)'`,
+     the module's tests of the head it ran on each time, then reverted;
+     every probe turned at least one test red):
++
+     * deduplication off: `a_bucket_spelled_in_another_case_is_one_bucket`,
+       `a_bucket_under_two_spellings_is_listed_once`,
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
+       `a_repeated_continuation_fails_the_root`,
+       `an_object_under_a_nested_root_is_counted_once`,
+       `the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill`,
+       `totals_are_exact_on_a_realistic_inventory`;
+     * the seen set without the container: `the_same_key_in_two_containers_is_two_objects`,
+       `two_buckets_that_differ_only_in_case_are_listed_both`;
+     * a failed root no longer blocks billing:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`,
+       `a_repeated_continuation_fails_the_root`,
+       `a_root_that_fails_midway_keeps_what_it_listed`,
+       `a_root_that_fails_to_list_does_not_abort_the_others`,
+       `the_lister_opens_a_directory_by_whichever_of_its_spellings_opens`;
+     * an unresolved key no longer blocks billing:
+       `a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous`,
+       `an_unresolved_key_makes_the_scan_unbillable`, `the_result_is_plain_data`,
+       `two_roles_on_one_directory_are_decided_key_by_key`;
+     * only the first page listed:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`,
+       `a_listing_longer_than_one_page_is_listed_completely`,
+       `a_repeated_continuation_fails_the_root`,
+       `a_root_that_fails_midway_keeps_what_it_listed`,
+       `the_request_count_equals_the_requests_the_lister_made`;
+     * a failed catalog read no longer blocks billing:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_failed_catalog_read_leaves_exactly_the_catalog_settled_keys_unresolved`,
+       `the_result_is_plain_data`;
+     * requests not counted: fifteen tests fail, among them
+       `the_request_count_equals_the_requests_the_lister_made` and
+       `the_production_lister_lists_a_real_local_root`, and
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit` does not
+       terminate: without the count the page limit never fires, and nextest's slow timeout
+       stops it;
+     * a `file://` root always scanned:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `every_configured_root_appears_exactly_once`;
+     * an uncovered location no longer blocking billing:
+       `a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`,
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`,
+       `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`,
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * a listed directory below a location counted as covering it:
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * the segment boundary dropped, so that `p/qx` reads as covered by `p/q`:
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_location_that_only_contains_a_listed_directory_is_uncovered`;
+     * the page limit reported one page off:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
+     * the default page limit changed:
+       `a_lister_whose_continuations_never_end_fails_its_root_at_the_page_limit`;
+     * a `file://` URL that names no directory listed as a root:
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`,
+       `a_file_url_that_names_no_directory_never_blocks_however_it_is_written`;
+     * the skipped list emptied: `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_file_url_not_written_file_slash_slash_slash_is_refused`,
+       `a_file_url_that_names_no_directory_is_skipped_not_lost`,
+       `a_file_url_that_names_no_directory_never_blocks_however_it_is_written`,
+       `a_file_url_the_server_would_not_agree_on_is_refused`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `an_absolute_local_root_is_listed_when_local_roots_are_included`,
+       `every_configured_root_appears_exactly_once`;
+     * a root the scan cannot list no longer a blocker:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_file_url_not_written_file_slash_slash_slash_is_refused`,
+       `a_file_url_the_server_would_not_agree_on_is_refused`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
+       `a_refused_object_store_value_blocks_the_scan_whatever_the_options`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `an_absolute_local_root_is_listed_when_local_roots_are_included`,
+       `an_audit_bucket_that_names_no_bucket_is_refused`;
+     * the blocker for a local root also raised when local roots are left out:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_file_url_not_written_file_slash_slash_slash_is_refused`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
+       `an_absolute_local_root_is_listed_when_local_roots_are_included`;
+     * the audit log's storage never named as a root:
+       `an_audit_bucket_that_names_no_bucket_is_refused`,
+       `an_audit_object_is_on_the_operators_audit_line`,
+       `the_audit_logs_storage_is_a_root_whenever_one_is_configured`;
+     * the audit root named only with audit logging on:
+       `the_audit_logs_storage_is_a_root_whenever_one_is_configured`;
+     * the audit root given the role of any other directory:
+       `an_audit_object_is_on_the_operators_audit_line`;
+     * two roles on one directory a blocker again, whatever the keys:
+       `the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill`,
+       `two_roles_on_one_directory_are_decided_key_by_key`;
+     * an absolute local path never listed:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `an_absolute_local_root_is_listed_when_local_roots_are_included`,
+       `the_production_lister_lists_a_real_local_root`,
+       `the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill`;
+     * a relative local path no longer a blocker:
+       `a_file_root_is_skipped_by_default_and_scanned_when_asked`,
+       `a_local_root_the_scan_was_asked_for_and_cannot_list_blocks_the_scan`,
+       `an_absolute_local_root_is_listed_when_local_roots_are_included`;
+     * a location no listing can address, or no store opens, not reported:
+       `a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`,
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`;
+     * a local location looked for with local roots left out:
+       `a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`,
+       `a_collection_recorded_outside_every_listed_root_is_reported_and_blocks_the_scan`,
+       `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`;
+     * a local location never looked for:
+       `a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`,
+       `a_file_location_no_listed_directory_covers_is_reported_when_file_roots_are_included`;
+     * a `file` URL with one slash or with `localhost` not refused:
+       `a_file_url_the_server_would_not_agree_on_is_refused`;
+     * a `file` URL with an authority not refused as one:
+       `a_file_url_the_server_would_not_agree_on_is_refused`;
+     * the lister opening a directory by its first spelling only:
+       `the_lister_opens_a_directory_by_whichever_of_its_spellings_opens`;
+     * byte totals added with wrapping: `byte_totals_saturate_rather_than_wrap`;
+     * a root's byte total added with wrapping: `byte_totals_saturate_rather_than_wrap`;
+     * an absolute local path passed raw to the production lister instead of as a `file:///`
+       URL: `the_production_lister_lists_a_real_local_root`;
+     * an `https` cloud URL taken as a container named by its host (the reading before the
+       third review): `a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+       `a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous`,
+       `a_bucket_under_two_spellings_is_listed_once`,
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`,
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_fabric_container_under_its_two_spellings_is_listed_once`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `a_url_is_read_without_its_query_fragment_userinfo_and_port`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `fabric_spellings_of_one_container_are_one_base`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `the_audit_logs_storage_is_a_root_whenever_one_is_configured`,
+       `the_host_grammar_is_the_object_store_builders`,
+       `two_accounts_with_one_bucket_name_are_listed_both`,
+       `two_r2_accounts_with_one_bucket_name_are_two_containers`;
+     * a virtual-hosted S3 `https` URL read path style:
+       `a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+       `a_bucket_under_two_spellings_is_listed_once`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `the_host_grammar_is_the_object_store_builders`,
+       `two_r2_accounts_with_one_bucket_name_are_two_containers`;
+     * a path-style S3 `https` URL read virtual hosted:
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`,
+       `a_url_is_read_without_its_query_fragment_userinfo_and_port`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `the_host_grammar_is_the_object_store_builders`;
+     * an Azure `https` URL read without its account:
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_fabric_container_under_its_two_spellings_is_listed_once`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `fabric_spellings_of_one_container_are_one_base`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `the_audit_logs_storage_is_a_root_whenever_one_is_configured`;
+     * `file:/x` and `file://localhost/x` not read as `file:///x` in the engine:
+       `bases_and_urls_normalize`, `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * the case of the scheme kept:
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`;
+     * the Fabric hosts not read off an account:
+       `a_fabric_container_under_its_two_spellings_is_listed_once`,
+       `fabric_spellings_of_one_container_are_one_base`;
+     * a workspace's private endpoint not read:
+       `fabric_spellings_of_one_container_are_one_base`;
+     * an R2 URL's account dropped from the container's name:
+       `a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+       `a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `two_accounts_with_one_bucket_name_are_listed_both`,
+       `two_r2_accounts_with_one_bucket_name_are_two_containers`;
+     * a bare `s3://bucket` beside its endpoint spelling not refused:
+       `a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+       `a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous`;
+     * a query string and a fragment kept in the key:
+       `a_root_dressed_with_a_query_a_fragment_a_user_or_a_port_is_the_root`,
+       `a_url_is_read_without_its_query_fragment_userinfo_and_port`,
+       `physical_cold_root_is_derived_from_the_wrapper_base`;
+     * the slash after an authority dropped, so that `s3://Bucket/sub` reads as
+       `s3://Bucketsub`: `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `a_url_is_read_without_its_query_fragment_userinfo_and_port`;
+     * the case of an S3 bucket folded with the scheme's:
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `a_url_is_read_without_its_query_fragment_userinfo_and_port`,
+       `two_buckets_that_differ_only_in_case_are_listed_both`;
+     * any host beginning with `s3` and ending in `amazonaws.com` read path style:
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `the_host_grammar_is_the_object_store_builders`;
+     * a virtual-hosted bucket named `s3` read path style:
+       `a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+       `a_bucket_under_two_spellings_is_listed_once`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`;
+     * the global endpoint, `s3.amazonaws.com`, read path style:
+       `a_collection_recorded_where_no_store_opens_is_reported_whatever_the_options`,
+       `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`,
+       `the_host_grammar_is_the_object_store_builders`;
+     * a `s3://` URL with no bucket read as the container `s3://`:
+       `an_audit_bucket_that_names_no_bucket_is_refused`,
+       `the_host_grammar_is_the_object_store_builders`;
+     * an S3 endpoint with no bucket in the URL not refused:
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `the_host_grammar_is_the_object_store_builders`;
+     * an Azure endpoint with no container in the URL not refused:
+       `the_host_grammar_is_the_object_store_builders`;
+     * the audit role reading nothing of its own:
+       `an_audit_object_at_the_audit_root_is_the_servers`,
+       `an_audit_object_is_on_the_operators_audit_line`;
+     * two roles reading a key differently no longer unresolved:
+       `root_collisions_are_order_independent`,
+       `two_roles_on_one_directory_are_decided_key_by_key`;
+     * a `file` URL with its scheme in upper case not refused:
+       `a_file_url_not_written_file_slash_slash_slash_is_refused`;
+     * the local walk following symbolic links:
+       `the_production_lister_does_not_follow_links_out_of_a_local_root`;
+     * a local file the crate cannot name skipped instead of failing its root:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
+     * a file removed during the walk failing its root:
+       `an_entry_removed_while_the_walk_reads_it_is_skipped`;
+     * a directory removed during the walk failing its root:
+       `an_entry_removed_while_the_walk_reads_it_is_skipped`,
+       `the_production_lister_does_not_follow_links_out_of_a_local_root`;
+     * a walk error naming the root instead of the path it was read at:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
+     * a local file told by its key alone: `a_hard_link_between_two_tenants_is_unresolved`,
+       `a_local_file_is_its_device_inode_size_and_modification`,
+       `a_root_that_is_a_link_to_another_root_is_counted_once`,
+       `one_file_read_two_ways_through_a_link_is_unresolved_whatever_the_order`;
+     * a `file:///` URL with `%` in its path not refused:
+       `a_file_url_with_a_percent_or_an_empty_segment_is_refused`;
+     * a `file:///` URL with an empty segment not refused:
+       `a_file_url_with_a_percent_or_an_empty_segment_is_refused`;
+     * a file whose name ends in `#` and digits listed:
+       `a_local_file_the_crate_cannot_name_fails_its_root`;
+     * only the first copy of a local file read:
+       `a_hard_link_between_two_tenants_is_unresolved`,
+       `one_file_read_two_ways_through_a_link_is_unresolved_whatever_the_order`;
+     * copies read two ways put on the operator's line instead of blocking:
+       `a_hard_link_between_two_tenants_is_unresolved`,
+       `one_file_read_two_ways_through_a_link_is_unresolved_whatever_the_order`;
+     * a local file told without its last modification:
+       `a_local_file_is_its_device_inode_size_and_modification`;
+     * the sizes of two copies compared only up to ten bytes:
+       `a_local_file_is_its_device_inode_size_and_modification`,
+       `a_root_that_is_a_link_to_another_root_is_counted_once`,
+       `the_production_lister_does_not_follow_links_out_of_a_local_root`,
+       `the_production_lister_lists_a_real_local_root`;
+     * an inode of 0 taken for a file:
+       `a_local_file_is_its_device_inode_size_and_modification`;
+     * the case of a GCS bucket kept:
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `two_spellings_of_one_container_that_differ_only_in_case_are_listed_once`;
+     * the case of an Azure container kept:
+       `a_container_that_cannot_differ_in_case_is_one_container`,
+       `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+       `https_cloud_urls_are_the_base_of_their_scheme_spelling`,
+       `two_spellings_of_one_container_that_differ_only_in_case_are_listed_once`;
++
+     Three of these turned nothing red on earlier heads, and each said something
+     true about the tests of that head. On `fc011f100`: the probe that drops the
+     container from the seen set, and the one that lets a listed directory below a
+     location cover it. The test named for the same key in two containers gave the
+     two containers different keys, and the test named for a location above a listed
+     directory had none. Both hold the case they name since `ad99c3f78`. On
+     `29ecdf7c0`: the probe that empties the skipped list.
+     `every_configured_root_appears_exactly_once` had no skipped root in its fixture,
+     so its skipped half could not fail. It holds one since `ae9b310a8`. On
+     `b8ec9e872` (the commit `89e8e3118` names above, before its rebase): the
+     probe that lets an Azure endpoint with no container through. The test's one
+     such URL was refused a second time, by the check that refuses an empty
+     name, and no Fabric endpoint stood in the list. It holds its rule in
+     `68b1bf297`.
+     *** _The third review (2026-12-07), and what it changed._ A fresh
+     independent review of `29ecdf7c0` was not clear. Fixed in `1e89cb190` and
+     `ae9b310a8`:
+     +
+     . _One bucket under two spellings was totalled twice, with no blocker._
+     The engine split every URL at the first slash after its scheme, so the
+     host of a cloud `https` URL became the container. A bucket named
+     `s3://b` in one entry and `https://b.s3.<region>.amazonaws.com` in another
+     was two directories, every object under both came back twice under two
+     container names, and the identity a reader checks (the sum of the roots'
+     objects minus the duplicates is the total) still held. The engine reads
+     those URLs as the object-store crate's builders do (S3 path style and
+     virtual hosted, with their dual-stack forms; R2 and its jurisdictional
+     form; Azure Blob, Data Lake and Fabric, and a workspace's private endpoint)
+     and names the bucket or container as its `scheme://` spelling names it.
+     The same misreading had put every key of an `https` URL of R2, Azure Blob
+     and path-style S3 under no base, which blocked a scan for good.
+     +
+     . _`every_configured_root_appears_exactly_once` could not fail for its
+     skipped half:_ its fixture held no skipped root. It holds a `file://` one.
+     +
+     . _A `file` URL with an authority_ (`file://./metadata`, the built-in
+     default) _was a failed root carrying the crate's message._ It is refused
+     when the roots are collected, with the reason and the remedy.
+     +
+     . _Under `include_file_roots`, a collection recorded at a `file://`
+     location no listed directory covers was not looked for._ It is reported
+     like a location on an object store, for in that mode its bytes would be
+     totalled.
+     +
+     . _`file:/x` and `file://localhost/x` were not the `file:///x` they are_
+     to a URL parser and to the object-store crate. In the engine they are.
+     The scan refuses both spellings since the fifth review: the server's
+     first storage stack reads them differently (below).
+     +
+     Recorded, not changed: the Azure account of a bare root (above); a blank
+     environment value is unset to the scan and an empty string to the queue
+     and trace-sink resolvers, which no store opens either way; a root that
+     lists nothing is not a blocker (a collection with nothing flushed has no
+     object; slice b's coverage check tells an empty root from a mistyped
+     prefix); the module's documentation now says what `billable` does not say
+     (a graph's storage root and a collection's pre-flush vector WAL are in no
+     total).
+     +
+     Read by the fourth review before it was stopped by its model's usage
+     limit, recorded and not changed: the scan is told of no index
+     projection's location (`CatalogIndexLocationResolver`,
+     `src/network/shared_services.rs:1670-1678` honours a projection's own
+     `location`), so index files written under one are in no total; and an
+     object whose key is exactly a listed directory's prefix is not returned
+     by the object-store crate's listing, which lists under `{prefix}/` — no
+     writer is known to place one. With the production lister a root is one
+     page, so a listing that fails midway gives the root no objects at all;
+     the root fails, which is a blocker. The module's documentation said both
+     precisely after that reading.
+     +
+     *** _The fourth review (2026-12-08), and what it changed._ A fresh
+     independent review of `3aece06d5` was not clear. Its four lanes and its
+     five probes passed; what it found is fixed in the commits after it:
+     +
+     . _Two spellings of one bucket or container that differed only in case
+     were two directories, and an object under both was totalled twice._ The
+     engine kept the case of a URL's scheme, account and container, and the
+     server opens `S3://b` as `s3://b`. The engine folds the scheme and the
+     authority now; a path keeps its case.
+     +
+     . _A root the scan was asked for and could not list did not block._ With
+     `file://` roots included, a `file://` URL with an authority (which is
+     every built-in default of a server started without an absolute `-d`) and
+     a bare local path were skipped, and the scan stayed billable with every
+     collection byte absent: the defaults are relative, the server writes
+     under them, and the scan lists none of them. Each was made a blocker
+     (`Blocker::UnlistableRoot`), as was a refused value of any other kind,
+     whatever the options. (The fifth review, below, narrows the second: a
+     local path is listed when it is absolute, and only a relative one
+     blocks.) A value that names no location (`file://`, `file:///`, an empty
+     value) never is, and a local root the caller left out (no
+     `include_file_roots`) is skipped as before.
+     +
+     . _The audit log's storage was not a root._ With audit logging on and its
+     storage on an object store — `S3 = { bucket }`, or `File = { directory }`
+     naming an object store — the server writes one object per event under it
+     (`src/audit/logger.rs:242-274`). It was made a root then, role `Other`.
+     The fifth review, below, gives it a role of its own and names it whenever
+     a storage is configured.
+     +
+     *** _The fifth review (2026-12-08), and what it changed._ A fresh
+     independent review of `6f5cba5d1` was stopped by its model's usage limit
+     before a verdict. Its lanes passed. What it had read by then was
+     confirmed by running, each as a test that failed on `6f5cba5d1`, and is
+     fixed in the commits after it:
+     +
+     . _One container under two spellings was two directories (Fabric)._ The
+     engine read the account off a Fabric host (`a.dfs.fabric.microsoft.com`,
+     `a.blob.fabric.microsoft.com`, and a workspace's private endpoint,
+     `ws.z28.…`) for the `https` spelling and kept the host for the `abfss`
+     one. Both are one base now
+     (`fabric_spellings_of_one_container_are_one_base`,
+     `a_fabric_container_under_its_two_spellings_is_listed_once`).
+     +
+     . _Two Cloudflare R2 accounts with one bucket name were one directory._
+     The object-store crate opens an R2 URL against the account's endpoint, and
+     the engine named the bucket alone: the second account's objects were in
+     no total and the scan stayed billable. The account is part of the
+     container's name now, `s3://bucket@account.r2.cloudflarestorage.com`
+     (`two_r2_accounts_with_one_bucket_name_are_two_containers`,
+     `two_accounts_with_one_bucket_name_are_listed_both`).
+     +
+     . _A bare `s3://bucket` beside a spelling that carries its endpoint._ The
+     bare spelling may be that bucket: a bare `s3://` URL takes its endpoint
+     from the server's environment. The listing of the bare spelling is
+     unresolved now, as a bare Azure container beside a qualified one is
+     (`a_bare_beside_an_endpoint_spelling_of_one_bucket_is_ambiguous`,
+     `a_bare_bucket_beside_its_endpoint_spelling_is_ambiguous`).
+     +
+     . _The URL grammar._ A query string, a fragment, userinfo and a port were
+     kept in the key or the container; `normalize_container` dropped the slash
+     after an authority (a change of the fourth round: `s3://Bucket/sub` read
+     as `s3://bucketsub`); the case of an S3 bucket was folded with the
+     scheme's (a change of the fourth round too: two MinIO buckets that differ
+     only in case were one); the host grammar was wider than the crate's
+     (`s3.evilamazonaws.com`, `s3.s3.<region>.amazonaws.com` read path style);
+     `s3:///a` read as the container `s3://`; an endpoint with no bucket or
+     container in it named nothing and blocked nothing. The engine reads a URL
+     as the crate's `parse.rs` and builders do, and refuses what they refuse
+     (`a_url_is_read_without_its_query_fragment_userinfo_and_port`,
+     `a_scheme_is_folded_an_s3_bucket_keeps_its_case`,
+     `the_host_grammar_is_the_object_store_builders`,
+     `a_root_dressed_with_a_query_a_fragment_a_user_or_a_port_is_the_root`,
+     `two_buckets_that_differ_only_in_case_are_listed_both`,
+     `a_value_the_object_store_builders_refuse_blocks_the_scan_whatever_the_options`).
+     +
+     . _An absolute local root was never listed._ The server names its write
+     buffer by a bare local path under an absolute data directory, so with
+     local roots included no server started with an absolute `-d` could be
+     billed. An absolute local path is listed as the `file:///` root it names;
+     a relative one still blocks (`an_absolute_local_root_is_listed_when_local_roots_are_included`).
+     +
+     . _A collection recorded at a local location no listing can address was
+     not reported._ With local roots included a bare local path and a
+     `file://./…` URL were skipped by the coverage check, and the scan stayed
+     billable with the collection's bytes absent. They are reported like a
+     location no listed directory covers
+     (`a_collection_at_a_local_location_no_listing_can_address_is_reported_when_local_roots_are_included`).
+     A location no object store opens is looked for whatever the options.
+     +
+     . _`file:/x` and `file://localhost/x` were listed as `file:///x`._ The
+     server's first storage stack reads them differently from the
+     object-store crate (`FilesystemFactory::resolve_path`): a listing cannot
+     say which directory they name. The scan refuses them with that reason;
+     `file:/` names no directory and never blocks
+     (`a_file_url_the_server_would_not_agree_on_is_refused`,
+     `a_file_url_that_names_no_directory_never_blocks_however_it_is_written`).
+     +
+     . _The audit root._ It was named only with audit logging on, a local
+     audit directory was dropped, an empty bucket read as the container
+     `s3://`, and the audit objects, `audit_{timestamp}_{id}.jsonl`, came back
+     unattributed and counted toward the operator-share alert. The root is
+     named whenever a storage is configured, with the role `AuditLog`, and its
+     objects are the server's own
+     (`the_audit_logs_storage_is_a_root_whenever_one_is_configured`,
+     `an_audit_object_is_on_the_operators_audit_line`,
+     `an_audit_bucket_that_names_no_bucket_is_refused`,
+     `an_audit_object_at_the_audit_root_is_the_servers`).
+     +
+     . _Two roles on one directory blocked the scan._ The fourth review
+     recorded that as harmless, and the presets hit it: with local roots
+     included no shipped preset could be billed. The engine decides per key
+     now (`two_roles_on_one_directory_are_decided_key_by_key`,
+     `the_shipped_presets_put_the_wal_and_the_manifest_in_one_directory_the_scan_can_bill`).
+     +
+     . _Tests that could not fail for their names._ The audit test turned
+     logging off on a local directory; the two-spellings test spelled one
+     bucket with two prefixes; the case test's store held the object under one
+     spelling only. Each holds its case now, and the production lister opens a
+     directory by the first of its spellings that opens
+     (`the_lister_opens_a_directory_by_whichever_of_its_spellings_opens`).
+     +
+     . _Byte totals could wrap._ A comment on the pull request: the sums
+     saturate (`byte_totals_saturate_rather_than_wrap`).
+     +
+     The probes found one more test that could not fail for its rule, on the
+     fixed head, and it holds it now:
+     +
+     . _The test named for an Azure endpoint with no container could not fail
+     for it._ Its one such URL was refused a second time, by the check that
+     refuses an empty name, and no Fabric endpoint stood in the list. (The
+     Azure builder alone accepts a Fabric URL with no workspace and leaves the
+     container unset, `azure_test_parse_url`.) The list holds a Fabric
+     endpoint, Data Lake's `onelake` and a workspace's private endpoint now
+     (`the_host_grammar_is_the_object_store_builders`).
+     +
+     Recorded, not changed: the endpoint a bare `s3://` URL is opened against
+     is not in the URL (stated exactly under the sixth review); the server's
+     `store_for_url` reads its `adls://` and `gcs://` aliases with a
+     case-sensitive prefix, so an upper-case alias is a URL it does not open
+     (the scan lists such a directory by its other spelling, and fails it when
+     it has none); the Azure account of a bare `az://` root (above); an index
+     projection's own location is still no root.
+     +
+     *** _The sixth review (2026-12-09), and what it changed._ A fresh
+     independent review of `7eba01f62` confirmed, by running, that everything
+     the fifth review found is fixed. Its verdict was a draft, written before
+     its own gates and probes had finished; what it had established was confirmed again by
+     running, each as a test that failed on `7eba01f62`, and is fixed in the
+     commits after it:
+     +
+     . _A `file` URL with its scheme in upper case was listed._ `FILE:///srv/x`
+     was taken for `/srv/x`, which the object-store crate lists, while the
+     first storage stack reads a `file` URL off its text and strips `file://`
+     as written (`FilesystemFactory::resolve_path`): to it the URL is a path
+     relative to the working directory. The scan listed `/srv/x`, found
+     nothing, and stayed billable with the server's bytes in no total. A `file`
+     URL is listable only as it is written `file:///`, in lower case; every
+     other spelling is refused with its reason
+     (`a_file_url_not_written_file_slash_slash_slash_is_refused`).
+     +
+     . _Two spellings of one Azure container or one GCS bucket that differed
+     only in case were two directories._ The fifth review had the engine keep
+     the case of every container, which is right for an S3 bucket (S3-
+     compatible stores are case-sensitive) and wrong for these two: their names
+     are lower-case by the providers' rules, so a difference in case can only
+     be one container under two names, listed twice. The engine folds the case
+     of an Azure container and of a GCS bucket now, and keeps an S3 bucket's
+     (`a_container_that_cannot_differ_in_case_is_one_container`,
+     `two_spellings_of_one_container_that_differ_only_in_case_are_listed_once`;
+     `two_buckets_that_differ_only_in_case_are_listed_both` holds the S3 side).
+     +
+     . _The production lister followed a symbolic link out of a local root._
+     The object-store crate's own lister walks with `follow_links(true)`
+     (`local.rs`): a link to a directory outside the root added its bytes, and
+     a second link to one file counted the file again under its second path.
+     A local directory is walked by the scan's lister itself now, with
+     `std::fs::read_dir`, whose entry type is read without traversing a link;
+     a link is skipped, be it to a directory or to a file, and a broken one is
+     nothing. An object-store directory is still listed through the crate. A
+     local directory that does not exist lists empty, as it did
+     (`the_production_lister_does_not_follow_links_out_of_a_local_root`,
+     `the_production_lister_lists_a_real_local_root`).
+     +
+     . _The endpoint of a bare `s3://` URL was stated wrongly._ This TD and the
+     pull request named `AWS_ENDPOINT`. The server's two storage stacks do not
+     read it alike. The first stack, the one the server writes through, builds
+     its store with `AmazonS3Builder::from_env()`, which reads `AWS_ENDPOINT`
+     (and `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`), sets the region
+     `PROXIMADB_S3_REGION` names, else `AWS_REGION`, `AWS_DEFAULT_REGION`, else
+     `us-east-1`, and then, when `PROXIMADB_S3_ENDPOINT` is set, that endpoint
+     instead, and path-style addressing when
+     `PROXIMADB_S3_FORCE_PATH_STYLE` is set
+     (`FilesystemFactory::aws_s3_config_from_env`, `src/storage/persistence/filesystem/aws_s3.rs`).
+     The scan's lister is the second stack: `store_for_url` hands the process
+     environment to the object-store crate, which reads `AWS_ENDPOINT` (and
+     `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`) and none of the
+     `PROXIMADB_S3_*` variables. Where the two disagree, the lister opens a
+     bare root against another endpoint than the one written under: the
+     listing fails, which is a blocker, or it lists a bucket of the same name
+     elsewhere. The scan does not read `PROXIMADB_S3_ENDPOINT`. Giving the
+     lister the first stack's endpoint is not built in this slice.
+     +
+     . _Smaller corrections._ The refusal of an Azure URL with no container
+     named `AZURE_STORAGE_CONTAINER_NAME`; the crate reads
+     `AZURE_CONTAINER_NAME` (`azure/builder.rs`, `ContainerName`). Sixteen of
+     the 84 assertions that test doc comments cited were paraphrased; the
+     reviewer's own check, run again, finds all 92 cited now verbatim. The arithmetic in the doc of
+     `DEFAULT_MAX_PAGES_PER_DIRECTORY` said a billion objects where a million
+     pages hold at least a million; it says both. The engine's docs presented
+     `s3://bucket@account.r2.cloudflarestorage.com` as a spelling of a URL: it
+     is the engine's name for that container, which no storage stack opens as a
+     URL (the first stack would open a bucket literally named
+     `bucket@account.r2.cloudflarestorage.com`), as `az://container@account`
+     with a bare account is for Azure. The docs say so.
+     +
+     Recorded, not changed: a saturated byte total is not flagged (it takes
+     2^64 bytes, more than any store holds); the crate's own paging inside one
+     listing call is not bounded by `ScanOptions::max_pages_per_directory`,
+     which counts the requests made through the `Lister`; two Azure accounts
+     whose names differ only by the suffix `core.windows.net` or
+     `fabric.microsoft.com` are one account to the engine; the engine accepts
+     `az://container@account` with a bare account, which the crate refuses, so
+     a root written that way fails to list (a blocker).
+     +
+     *** _The seventh review (2026-12-10), and what it changed._ A fresh
+     independent review of `560ca4dd4` confirmed, by running, that the
+     findings of the sixth review are fixed. It found the scan's own walk of a
+     local directory, new in that round, wrong in two ways, and a double count
+     older than it. Each is a test that failed on `560ca4dd4` and is fixed in
+     the commit after it:
+     +
+     . _A local file the crate cannot name was dropped._ A name with a control
+     character is no key to the object-store crate
+     (`object_store::path::Path::from_url_path` refuses it), whose listing
+     fails there. The walk skipped the file and billed the root without its
+     bytes. It fails the root now, naming the file; the crate's one skip, a
+     name ending in `#` and digits, is kept
+     (`a_local_file_the_crate_cannot_name_fails_its_root`).
+     +
+     . _A file removed during the walk failed its root._ The server writes and
+     removes temporary files under its roots while it runs. The walk passed
+     `NotFound` up: with a writer running, 172 of 300 scans in the review were
+     not billable, where the crate's listing failed none. The walk skips an
+     entry removed while it reads it, as the crate does (`convert_entry` and
+     `convert_walkdir_result`, `local.rs`), and an error names the path it was
+     read at, not the root (`an_entry_removed_while_the_walk_reads_it_is_skipped`,
+     whose lister removes a file and a directory between `read_dir` and the
+     read of their type and size). The review's reproduction gives 0 of 300
+     now.
+     +
+     . _A root that is a symbolic link to another root counted every file
+     twice._ `data_dir=/data` beside `file:///mnt/data`, with `/data` a link
+     to `/mnt/data`, are two directories, and each file has a key in both.
+     Resolving the link would not do: the catalog records each collection's
+     location in the server's configured spelling and the engine compares the
+     two as text, so every collection of a server whose data directory sits
+     under a link (`/tmp` on macOS) would fall outside its location. A local
+     file is told by its device and inode as well as its key instead: the
+     repeat goes on the duplicates line, and a hard link is one file
+     (`a_root_that_is_a_link_to_another_root_is_counted_once`). Which copy
+     is attributed is stated under the eighth review.
+     +
+     . _Two `file:///` spellings were read two ways._ The first stack writes
+     `file:///srv/%64` as `/srv/%64`; the crate decodes it to `/srv/d`.
+     `file:///srv//x` is one directory to both, but the walk names its files
+     `srv/x/…` where the engine reads the root as `srv//x`, so none would be
+     under it. Both are refused with their reason
+     (`a_file_url_with_a_percent_or_an_empty_segment_is_refused`).
+     +
+     . _The walk blocked the runtime._ It read the filesystem with blocking
+     calls inside an async `list`. It runs on a blocking thread now.
+     +
+     *** _The eighth review (2026-12-10), and what it changed._ A fresh
+     independent review of `5b7da6865` confirmed, by running, that the
+     seventh review's findings are fixed. It found one more: the copy of a
+     local file the walk reached second was never attributed, so who was
+     billed for the file depended on the order of the paths. An audit logs'
+     root that is a link into a collection store billed nobody when it sorted
+     first and the collection's tenant when it sorted second; a hard link
+     between two tenants' directories billed whichever the walk reached
+     first. Every copy of a local file is read now before the file is
+     totalled. Copies the engine reads alike are one file, totalled once,
+     and the others go on the duplicates line. Copies it reads two ways are
+     an unresolved key, `LinkedCopiesDisagree`, which blocks the scan as a key
+     two configured roles read differently does
+     (`one_file_read_two_ways_through_a_link_is_unresolved_whatever_the_order`,
+     `a_hard_link_between_two_tenants_is_unresolved`; both failed on
+     `5b7da6865`).
+     +
+     A local file is told by its device, inode, size and last modification,
+     so a file that took the inode of one removed while the scan ran is
+     another file; an inode of `0` names no file and dedupes nothing
+     (`a_local_file_is_its_device_inode_size_and_modification`).
+     +
+     Recorded, not changed: a local root that does not exist lists empty, by
+     design, for a root the server has not written to yet is no failure. So
+     an unmounted volume's empty mount point lists as an empty root and bills
+     nothing for the bytes on the volume. The independent inventory below is
+     what would catch it.
+     +
+     *** _Not built in this slice._ The independent inventory and the 5% coverage
+     check; the comparison of each tenant's total with the live counter (slice
+     b); the daily schedule; the operator endpoint and the metrics (slice c). No
+     result is persisted: slice c decides where it goes. Until an inventory is
+     configured, no storage bill is produced from the listing, as above.
 . **Declare the WAL mode in the deployment presets, and tie the existing volume check to it.**
   Answer of 2026-11-28, qualified 2026-11-29. The EC2, EKS and ECS-on-EC2 presets set
   `durability_mode = "local_volume"`,
