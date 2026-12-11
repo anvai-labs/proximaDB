@@ -471,3 +471,125 @@ async fn strict_unscoped_env_gate_decides_whether_an_unscoped_request_fails() {
     .expect("scoped work passes in both modes");
     assert_eq!(sink.count("t1", K::Put), 1);
 }
+
+/// A data request misclassified as a credential lands on `_operator/auth` and
+/// the tenant shows zero requests, so the metered authority must be exactly
+/// what the built store addresses. Each case here is a real URL shape where
+/// `object_store`'s `build` resolves an endpoint DIFFERENT from the obvious
+/// one (a pre-build read of the builder's config), from the PR-1 review:
+/// - Azure workspace Private Link (`{ws}.z??.dfs.fabric.microsoft.com`):
+///   `parse_url` sets the endpoint to the URL host itself.
+/// - S3 legacy global endpoint (`https://bucket.s3.amazonaws.com`) with a
+///   configured region: `build` sends to `bucket.s3.{region}.amazonaws.com`.
+/// - `aws_bucket` configured to another name + virtual-hosted style with an
+///   `s3://bucket` URL: `build` re-parses the URL and its bucket wins.
+#[tokio::test]
+async fn fabric_workspace_private_link_data_goes_to_the_url_host() {
+    let fake = FakeProvider::new();
+    let sink = Arc::new(TestSink::default());
+    let opts = ProviderStoreOptions::new()
+        .with_config("azure_storage_access_key", "a2V5")
+        .with_connector(Arc::new(fake.clone()))
+        .with_sink(sink.clone());
+    let store = provider_store(
+        "abfss://container@ws.z12.dfs.fabric.microsoft.com/",
+        opts,
+    )
+    .expect("fabric workspace store")
+    .0;
+    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
+        .await
+        .expect("put");
+    assert_eq!(sink.count("t1", K::Put), 1, "attributed to the owner");
+    assert_eq!(sink.count("_operator/auth", K::Put), 0, "no misclassification");
+    assert!(
+        fake.received()
+            .iter()
+            .any(|r| r.authority.contains("ws.z12.dfs.fabric.microsoft.com")),
+        "the request went to the URL host: {:?}",
+        fake.received()
+    );
+}
+
+#[tokio::test]
+async fn s3_legacy_global_endpoint_with_region_config_matches_the_region_endpoint() {
+    let fake = FakeProvider::new();
+    let sink = Arc::new(TestSink::default());
+    let opts = ProviderStoreOptions::new()
+        .with_config("aws_region", "us-east-1")
+        .with_config("aws_access_key_id", "k")
+        .with_config("aws_secret_access_key", "s")
+        .with_connector(Arc::new(fake.clone()))
+        .with_sink(sink.clone());
+    let store = provider_store("https://bucket.s3.amazonaws.com", opts)
+        .expect("legacy global endpoint store")
+        .0;
+    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
+        .await
+        .expect("put");
+    assert_eq!(sink.count("t1", K::Put), 1);
+    assert_eq!(sink.count("_operator/auth", K::Put), 0);
+    assert!(
+        fake.received()
+            .iter()
+            .any(|r| r.authority.contains("bucket.s3.us-east-1.amazonaws.com")),
+        "the request went to the region endpoint: {:?}",
+        fake.received()
+    );
+}
+
+#[tokio::test]
+async fn s3_url_bucket_wins_over_config_bucket_under_virtual_hosting() {
+    let fake = FakeProvider::new();
+    let sink = Arc::new(TestSink::default());
+    let opts = ProviderStoreOptions::new()
+        .with_config("aws_bucket", "other")
+        .with_config("aws_virtual_hosted_style_request", "true")
+        .with_config("aws_region", "us-east-1")
+        .with_config("aws_access_key_id", "k")
+        .with_config("aws_secret_access_key", "s")
+        .with_connector(Arc::new(fake.clone()))
+        .with_sink(sink.clone());
+    let store = provider_store("s3://bucket", opts).expect("s3 store").0;
+    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
+        .await
+        .expect("put");
+    assert_eq!(sink.count("t1", K::Put), 1);
+    assert_eq!(sink.count("_operator/auth", K::Put), 0);
+    assert!(
+        fake.received()
+            .iter()
+            .any(|r| r.authority.contains("bucket.s3.us-east-1.amazonaws.com")),
+        "the URL bucket's virtual-hosted endpoint: {:?}",
+        fake.received()
+    );
+    assert!(
+        !fake
+            .received()
+            .iter()
+            .any(|r| r.authority.contains("other.s3.")),
+        "the config bucket must not win: {:?}",
+        fake.received()
+    );
+}
+
+/// Pins the strict CI lane's signal: if the test-build read of the gate were
+/// removed, `strict_unscoped_env_gate_decides_whether_an_unscoped_request_fails`
+/// would silently take its default branch and the strict lane would stay green
+/// while testing nothing. Trivially true in the default lane.
+#[test]
+fn strict_lane_actually_enables_strict_mode() {
+    if std::env::var(crate::provider_meter::STRICT_UNSCOPED_ENV)
+        .ok()
+        .is_some_and(|v| {
+            // Mirrors the gate's own flag parsing; the gate's reader is
+            // `#[cfg(test)]`, so reading the variable here stays test-only.
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+        })
+    {
+        assert!(
+            crate::provider_meter::strict_unscoped_from_env(),
+            "the gate is set but strict mode is not active: the test-build read was removed"
+        );
+    }
+}

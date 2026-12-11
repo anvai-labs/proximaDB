@@ -130,45 +130,231 @@ fn wrap(store: Arc<dyn ObjectStore>, sink: MeterSinkSource) -> Arc<dyn ObjectSto
     Arc::new(MeterOwnerStore::new(store, sink))
 }
 
-fn is_http_url(url: Option<&Url>) -> Option<&Url> {
-    url.filter(|u| matches!(u.scheme(), "http" | "https"))
+/// What `AmazonS3Builder::parse_url` (object_store 0.14.2 `aws/builder.rs:791-867`)
+/// writes into the builder for a URL. `build` runs `parse_url` FIRST, so these
+/// values win over anything the config fold set — except where noted.
+struct S3UrlParsed {
+    bucket: Option<String>,
+    region: Option<String>,
+    /// Endpoint parse_url sets itself (dualstack / R2): beats the config
+    /// endpoint, because it runs later.
+    endpoint: Option<String>,
+    /// `Some(true)` where parse_url forces virtual-hosted style.
+    virtual_hosted: Option<bool>,
 }
 
-/// The authority `object_store`'s S3 client sends data requests to
-/// (mirrors `AmazonS3Builder::build`, object_store 0.14.2 `aws/builder.rs:1286-1299`).
+fn s3_parse_url_mirror(url: &Url) -> Result<S3UrlParsed, StorageError> {
+    let host = url.host_str().ok_or_else(|| {
+        build_err("s3", format!("url `{url}` has no host"))
+    })?;
+    let path_bucket = || {
+        url.path_segments()
+            .and_then(|mut s| s.next())
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+    };
+    let none = || S3UrlParsed {
+        bucket: None,
+        region: None,
+        endpoint: None,
+        virtual_hosted: None,
+    };
+    match url.scheme() {
+        "s3" | "s3a" => Ok(S3UrlParsed {
+            bucket: Some(host.to_string()),
+            ..none()
+        }),
+        "https" => match host.splitn(4, '.').collect::<Vec<_>>()[..] {
+            ["s3", region, "amazonaws", "com"] => Ok(S3UrlParsed {
+                bucket: path_bucket(),
+                region: Some(region.to_string()),
+                ..none()
+            }),
+            // Path-style dual-stack endpoint, e.g. `s3.dualstack.<region>.amazonaws.com`.
+            ["s3", "dualstack", region, "amazonaws.com"] => Ok(S3UrlParsed {
+                bucket: path_bucket(),
+                region: Some(region.to_string()),
+                endpoint: Some(format!("https://s3.dualstack.{region}.amazonaws.com")),
+                virtual_hosted: None,
+            }),
+            [bucket, "s3", "amazonaws", "com"] => Ok(S3UrlParsed {
+                bucket: Some(bucket.to_string()),
+                virtual_hosted: Some(true),
+                ..none()
+            }),
+            // Virtual-hosted dual-stack, e.g. `<bucket>.s3.dualstack.<region>.amazonaws.com`.
+            [bucket, "s3", "dualstack", rest] => {
+                let region = rest.strip_suffix(".amazonaws.com").ok_or_else(|| {
+                    build_err("s3", format!("unrecognised S3 URL host `{host}`"))
+                })?;
+                Ok(S3UrlParsed {
+                    bucket: Some(bucket.to_string()),
+                    region: Some(region.to_string()),
+                    endpoint: Some(format!(
+                        "https://{bucket}.s3.dualstack.{region}.amazonaws.com"
+                    )),
+                    virtual_hosted: Some(true),
+                })
+            }
+            [bucket, "s3", region, "amazonaws.com"] => Ok(S3UrlParsed {
+                bucket: Some(bucket.to_string()),
+                region: Some(region.to_string()),
+                virtual_hosted: Some(true),
+                ..none()
+            }),
+            [account, "r2", "cloudflarestorage", "com"] => Ok(S3UrlParsed {
+                bucket: path_bucket(),
+                region: Some("auto".to_string()),
+                endpoint: Some(format!("https://{account}.r2.cloudflarestorage.com")),
+                virtual_hosted: None,
+            }),
+            [account, jurisdiction, "r2", "cloudflarestorage.com"] => Ok(S3UrlParsed {
+                bucket: path_bucket(),
+                region: Some("auto".to_string()),
+                endpoint: Some(format!(
+                    "https://{account}.{jurisdiction}.r2.cloudflarestorage.com"
+                )),
+                virtual_hosted: None,
+            }),
+            _ => Err(build_err(
+                "s3",
+                format!("unrecognised S3 URL host `{host}` (the builder would reject it too)"),
+            )),
+        },
+        scheme => Err(build_err("s3", format!("unknown URL scheme `{scheme}`"))),
+    }
+}
+
+/// The authority `object_store`'s S3 client sends data requests to: the
+/// `bucket_endpoint` `build` resolves (object_store 0.14.2 `aws/builder.rs:1286-1299`),
+/// computed the way `build` computes it — URL parse first (its values beat the
+/// config fold), then `s3_endpoint.or(endpoint)` and the final match.
 fn s3_storage_authority(b: &AmazonS3Builder, url: Option<&Url>) -> Result<Authority, StorageError> {
     let cfg = |k: AmazonS3ConfigKey| b.get_config_value(&k).filter(|v| !v.is_empty());
-    if let Some(ep) =
-        cfg(AmazonS3ConfigKey::S3Endpoint).or_else(|| cfg(AmazonS3ConfigKey::Endpoint))
-    {
-        return authority_of("s3", &ep);
-    }
-    if let Some(u) = is_http_url(url) {
-        return Authority::from_url(u)
-            .ok_or_else(|| build_err("s3", format!("url `{u}` has no host")));
-    }
     if cfg(AmazonS3ConfigKey::S3Express).is_some_and(|v| v.eq_ignore_ascii_case("true")) {
         return Err(build_err(
             "s3",
             "S3 Express zonal endpoints are not supported by the metered factory",
         ));
     }
-    let bucket = cfg(AmazonS3ConfigKey::Bucket)
-        .or_else(|| url.and_then(|u| u.host_str().map(str::to_string)))
+    let parsed = match url {
+        Some(u) => s3_parse_url_mirror(u)?,
+        None => S3UrlParsed {
+            bucket: None,
+            region: None,
+            endpoint: None,
+            virtual_hosted: None,
+        },
+    };
+    let bucket = parsed
+        .bucket
+        .or_else(|| cfg(AmazonS3ConfigKey::Bucket))
         .ok_or_else(|| build_err("s3", "no bucket name"))?;
-    let region = cfg(AmazonS3ConfigKey::Region).unwrap_or_else(|| "us-east-1".to_string());
-    let virtual_hosted = cfg(AmazonS3ConfigKey::VirtualHostedStyleRequest)
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let endpoint = if virtual_hosted {
-        format!("https://{bucket}.s3.{region}.amazonaws.com")
-    } else {
-        format!("https://s3.{region}.amazonaws.com")
+    let region = parsed
+        .region
+        .or_else(|| cfg(AmazonS3ConfigKey::Region))
+        .unwrap_or_else(|| "us-east-1".to_string());
+    // `s3_endpoint` wins over `endpoint` (build: `self.s3_endpoint.or(self.endpoint)`),
+    // and a parse_url-set endpoint beats one from the config fold.
+    let endpoint = cfg(AmazonS3ConfigKey::S3Endpoint)
+        .or_else(|| parsed.endpoint.clone().or_else(|| cfg(AmazonS3ConfigKey::Endpoint)));
+    let virtual_hosted = parsed
+        .virtual_hosted
+        .unwrap_or_else(|| {
+            cfg(AmazonS3ConfigKey::VirtualHostedStyleRequest)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        });
+    // The path of the resolved bucket endpoint carries no authority.
+    let endpoint = match (endpoint, virtual_hosted) {
+        (Some(ep), _) => ep,
+        (None, true) => format!("https://{bucket}.s3.{region}.amazonaws.com"),
+        (None, false) => format!("https://s3.{region}.amazonaws.com/{bucket}"),
     };
     authority_of("s3", &endpoint)
 }
 
-/// The authority `object_store`'s Azure client sends data requests to
-/// (mirrors `MicrosoftAzureBuilder::build`, object_store 0.14.2 `azure/builder.rs:1242-1277`).
+/// What `MicrosoftAzureBuilder::parse_url` (object_store 0.14.2
+/// `azure/builder.rs`) writes for a URL: the account, the container, whether
+/// the Fabric endpoint applies, and — for workspace Private-Link hosts — the
+/// endpoint itself, which beats the config endpoint (parse_url runs after the
+/// config fold).
+#[derive(Default)]
+struct AzureUrlParsed {
+    account: Option<String>,
+    endpoint: Option<String>,
+    fabric: Option<bool>,
+}
+
+fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
+    let host = url.host_str().ok_or_else(|| {
+        build_err("azure", format!("url `{url}` has no host"))
+    })?;
+    let mut parsed = AzureUrlParsed::default();
+    match url.scheme() {
+        "adl" | "azure" => {}
+        "az" | "abfs" | "abfss" => {
+            if url.username().is_empty() {
+                // abfs(s)://<container>/<path>
+            } else {
+                match host.split_once('.') {
+                    // Workspace-level Private Link: "{ws}.z??.(onelake|dfs|blob).fabric.microsoft.com"
+                    Some((ws, rest))
+                        if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
+                    {
+                        let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
+                        parsed.account = Some(format!("{ws}.{zone}"));
+                        parsed.endpoint = Some(format!("https://{host}"));
+                        parsed.fabric = Some(true);
+                    }
+                    Some((a, "dfs.core.windows.net"))
+                    | Some((a, "blob.core.windows.net")) => parsed.account = Some(a.to_string()),
+                    Some((a, "dfs.fabric.microsoft.com"))
+                    | Some((a, "blob.fabric.microsoft.com")) => {
+                        parsed.account = Some(a.to_string());
+                        parsed.fabric = Some(true);
+                    }
+                    _ => {
+                        return Err(build_err(
+                            "azure",
+                            format!("unrecognised Azure URL host `{host}`"),
+                        ))
+                    }
+                }
+            }
+        }
+        "https" => match host.split_once('.') {
+            Some((ws, rest))
+                if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
+            {
+                let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
+                parsed.account = Some(format!("{ws}.{zone}"));
+                parsed.endpoint = Some(format!("https://{host}"));
+                parsed.fabric = Some(true);
+            }
+            Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                parsed.account = Some(a.to_string())
+            }
+            Some((a, "dfs.fabric.microsoft.com"))
+            | Some((a, "blob.fabric.microsoft.com")) => {
+                parsed.account = Some(a.to_string());
+                parsed.fabric = Some(true);
+            }
+            _ => {
+                return Err(build_err(
+                    "azure",
+                    format!("unrecognised Azure URL host `{host}`"),
+                ))
+            }
+        },
+        scheme => return Err(build_err("azure", format!("unknown URL scheme `{scheme}`"))),
+    }
+    Ok(parsed)
+}
+
+/// The authority `object_store`'s Azure client sends data requests to: the
+/// `account_url` `build` resolves (object_store 0.14.2 `azure/builder.rs:1242-1277`),
+/// computed the way `build` computes it — URL parse first, then
+/// `endpoint.take()` (a parse_url-set endpoint beats the config endpoint).
 fn azure_storage_authority(
     b: &MicrosoftAzureBuilder,
     url: Option<&Url>,
@@ -179,20 +365,22 @@ fn azure_storage_authority(
             .unwrap_or_else(|_| "http://127.0.0.1:10000".to_string());
         return authority_of("azure", &emulator);
     }
-    if let Some(ep) = cfg(AzureConfigKey::Endpoint) {
-        return authority_of("azure", &ep);
+    let parsed = match url {
+        Some(u) => azure_parse_url_mirror(u)?,
+        None => AzureUrlParsed::default(),
+    };
+    // build: `match self.endpoint.take()` — parse_url's value wins over the fold's.
+    let account_url = parsed
+        .endpoint
+        .or_else(|| cfg(AzureConfigKey::Endpoint));
+    if let Some(url) = account_url {
+        return authority_of("azure", &url);
     }
-    // `az://container@account.blob.core.windows.net`, `abfss://…@account.dfs…`
-    // and `https://account.{blob,dfs}.core.windows.net` all name the account in
-    // the host; the URL wins over configuration, as in `build`.
-    let host = url.and_then(|u| u.host_str()).unwrap_or("");
-    let fabric = host.ends_with(".fabric.microsoft.com")
-        || cfg(AzureConfigKey::UseFabricEndpoint).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let account_from_host = (host.ends_with(".core.windows.net")
-        || host.ends_with(".fabric.microsoft.com"))
-    .then(|| host.split('.').next().unwrap_or("").to_string())
-    .filter(|a| !a.is_empty());
-    let account = account_from_host
+    let fabric = parsed.fabric.unwrap_or_else(|| {
+        cfg(AzureConfigKey::UseFabricEndpoint).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    });
+    let account = parsed
+        .account
         .or_else(|| cfg(AzureConfigKey::AccountName))
         .ok_or_else(|| build_err("azure", "no storage account name"))?;
     let endpoint = if fabric {

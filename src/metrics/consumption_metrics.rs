@@ -79,6 +79,11 @@ lazy_static! {
     /// of [`OBJECT_STORE_REQUESTS_TOTAL`] priced per LIST rather than per GET
     /// (requests − ranged GETs − LISTs = HEADs plus whole-object GETs, which
     /// this surface does not split). Neutral count only.
+    pub static ref OBJECT_STORE_LISTS_TOTAL: CounterVec = registered_counter_vec(
+        "proximadb_object_store_lists_total",
+        "Per-tenant physical object-store LIST requests (TD-FPRUNE-1 PR-A)",
+        &["tenant_id"]
+    );
     /// ADR-100: one count per physical provider request the metered HTTP
     /// connector saw (LIST pages, coalesced GETs, multipart parts, retries,
     /// credential refreshes). `tenant_id` is never empty: an entry with no
@@ -97,7 +102,6 @@ lazy_static! {
         "Physical object-store provider bytes per owner (ADR-100)",
         &["tenant_id", "reason", "provider", "direction", "tier"]
     );
-    pub static ref OBJECT_STORE_LISTS_TOTAL: CounterVec = registered_counter_vec(
         "proximadb_object_store_lists_total",
         "Per-tenant physical object-store LIST requests (TD-FPRUNE-1 PR-A)",
         &["tenant_id"]

@@ -33,18 +33,32 @@ use object_store::client::{
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 use url::Url;
 
-/// Test-only gate (ENV_GATE_REGISTRY.adoc): when `1`/`true`, a provider request
-/// with no owning billing scope fails instead of landing on `_operator/unscoped`.
-/// Read once per store build by the factory.
+/// Test-only gate (ENV_GATE_REGISTRY.adoc, tier *test-only* — never read in
+/// production paths): when `1`/`true` in a TEST build of this crate, a provider
+/// request with no owning billing scope fails instead of landing on
+/// `_operator/unscoped`. [`strict_unscoped_from_env`] reads it only under
+/// `#[cfg(test)]`; a production build compiles the read out entirely, so a
+/// production store always records (never fails) an unscoped request. Tests
+/// that need strict behaviour on a store built outside a test target pass
+/// `ProviderStoreOptions::with_strict(true)` explicitly.
 pub const STRICT_UNSCOPED_ENV: &str = "PROXIMADB_METER_STRICT_UNSCOPED";
 
-/// Whether the strict-unscoped test mode is on for this process.
+/// Whether the strict-unscoped test mode is on for this process. Test builds
+/// only: see [`STRICT_UNSCOPED_ENV`].
+#[cfg(test)]
 pub fn strict_unscoped_from_env() -> bool {
     std::env::var(STRICT_UNSCOPED_ENV)
         .map(|v| parse_strict_flag(&v))
         .unwrap_or(false)
 }
 
+/// Production builds never read the gate: see [`STRICT_UNSCOPED_ENV`].
+#[cfg(not(test))]
+pub fn strict_unscoped_from_env() -> bool {
+    false
+}
+
+#[cfg(test)]
 fn parse_strict_flag(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
 }
