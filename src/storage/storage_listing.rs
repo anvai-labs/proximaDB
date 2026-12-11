@@ -153,10 +153,16 @@
 //! manifest's base and the WAL root are one directory). The engine reads each
 //! key under both roles and answers one way, or returns `ConflictingBaseRoles`,
 //! which is an unresolved key; the roles alone block nothing. An object under a root nested inside another is counted once.
-//! A local file is told by its device and inode as well as its key, so a
-//! root that is a symbolic link to another root (`data_dir=/data` beside
+//! A local file is told by its device, inode, size and last modification as
+//! well as its key (an inode of `0` tells nothing), so a root that is a
+//! symbolic link to another root (`data_dir=/data` beside
 //! `file:///mnt/data`, `/data` a link to `/mnt/data`), or a hard link, counts
-//! the file once, under the spelling listed first. Each root keeps its
+//! the file once. Every copy is read before the file is totalled: copies the
+//! engine reads alike are one file, and the others go on the duplicates
+//! line; copies it reads two ways (a link from the audit logs' storage into
+//! a collection store, a hard link between two tenants' directories) are an
+//! unresolved key, `LinkedCopiesDisagree`, which blocks the scan. Which copy
+//! is listed first decides nothing. Each root keeps its
 //! configured spelling: the catalog's locations are compared with it, so
 //! resolving the link would put every collection of a server whose data
 //! directory sits under a link (`/tmp` on macOS) outside its location.
@@ -577,16 +583,20 @@ fn walk_directory(
     Ok(())
 }
 
-/// The device and inode of a local file.
+/// The device, inode and last modification of a local file.
 #[cfg(unix)]
-fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn file_identity(metadata: &std::fs::Metadata) -> Option<LocalFile> {
     use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
+    Some(LocalFile {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+    })
 }
 
 /// No identity where the platform gives none: a file is then told by its key.
 #[cfg(not(unix))]
-fn file_identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn file_identity(_metadata: &std::fs::Metadata) -> Option<LocalFile> {
     None
 }
 
@@ -960,12 +970,26 @@ pub struct ListedObject {
     pub key: String,
     /// The object's size in bytes.
     pub bytes: u64,
-    /// The device and inode of a local file, which tell one file listed
-    /// under two spellings of its directory (a root that is a symbolic link
-    /// to another root, a hard link) from two files. `None` for an object in
-    /// an object store, which is told by its key alone.
+    /// A local file's identity, which tells one file listed under two keys
+    /// (a root that is a symbolic link to another root, a hard link) from two
+    /// files. `None` for an object in an object store, which is told by its
+    /// key alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<(u64, u64)>,
+    pub file: Option<LocalFile>,
+}
+
+/// A local file as the walk read it. With the file's size, it tells one file
+/// listed under two keys from two files, and from a file that took the inode
+/// of one removed while the scan ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LocalFile {
+    /// The device the file is stored on.
+    pub device: u64,
+    /// Its inode on that device. An inode of `0` names no file: a file with
+    /// it is told by its key alone.
+    pub inode: u64,
+    /// Its last modification, as seconds and nanoseconds since the Unix epoch.
+    pub modified: (i64, i64),
 }
 
 /// An opaque continuation a lister issues for the rest of a listing.
@@ -1391,6 +1415,10 @@ pub enum UnresolvedCode {
     AmbiguousContainer,
     /// The key lies under no configured root.
     NotUnderConfiguredRoot,
+    /// One local file listed under several keys (a root that is a symbolic
+    /// link to another root, a hard link) that the engine reads two ways: as
+    /// two tenants', or as a tenant's and the server's.
+    LinkedCopiesDisagree,
 }
 
 impl UnresolvedCode {
@@ -1695,8 +1723,10 @@ pub struct StorageScanResult {
 #[derive(Default)]
 struct Totals {
     seen: HashSet<(String, String)>,
-    /// The local files totalled, by device and inode.
-    seen_files: HashSet<(u64, u64)>,
+    /// The local files listed, by identity and size, each with every key it
+    /// was listed under: a local file is totalled once all of them are read
+    /// ([`Totals::finish`]).
+    files: BTreeMap<(LocalFile, u64), Vec<(String, String)>>,
     total: Line,
     duplicates: Line,
     tenants: BTreeMap<String, Line>,
@@ -1705,55 +1735,152 @@ struct Totals {
     sampled: HashMap<UnresolvedCode, usize>,
 }
 
+/// The line an attribution puts bytes on: what two copies of one file must
+/// agree on.
+#[derive(Debug, PartialEq, Eq)]
+enum Reading {
+    Tenant(String),
+    Operator(OperatorCode),
+    Unattributed(UnattributedCode),
+    Unresolved(UnresolvedCode),
+}
+
+impl Reading {
+    fn of(attribution: &Attribution) -> Self {
+        match attribution {
+            Attribution::Tenant { tenant, .. } => Self::Tenant(tenant.clone()),
+            Attribution::Operator { reason } => Self::Operator(OperatorCode::of(reason)),
+            Attribution::Unattributed { reason } => {
+                Self::Unattributed(UnattributedCode::of(reason))
+            }
+            Attribution::Unresolved { reason } => Self::Unresolved(UnresolvedCode::of(reason)),
+        }
+    }
+}
+
 impl Totals {
-    /// Total one listed object, once per physical key, and a local file once
-    /// whatever its keys.
+    /// Take one listed object: once per physical key, and a local file once
+    /// whatever its keys. An object in an object store is totalled here; a
+    /// local file is held until every key it is listed under is known.
     fn add(&mut self, container: &str, object: &ListedObject, view: &CatalogView) {
-        let new_key = self
+        if !self
             .seen
-            .insert((container.to_string(), object.key.clone()));
-        let new_file = object.file.is_none_or(|file| self.seen_files.insert(file));
-        if !new_key || !new_file {
+            .insert((container.to_string(), object.key.clone()))
+        {
             self.duplicates += Line::of(object.bytes);
             return;
         }
-        self.total += Line::of(object.bytes);
-        match attribute(container, &object.key, view) {
+        if let Some(file) = object.file.filter(|file| file.inode != 0) {
+            self.files
+                .entry((file, object.bytes))
+                .or_default()
+                .push((container.to_string(), object.key.clone()));
+            return;
+        }
+        let attribution = attribute(container, &object.key, view);
+        self.count(container, &object.key, object.bytes, attribution);
+    }
+
+    /// Total the local files, each once, read under every key it was listed
+    /// under. Copies the engine reads alike are one file, totalled once, and
+    /// the others go on the duplicates line. Copies it reads two ways are an
+    /// unresolved key, as a key two configured roles read differently is:
+    /// which copy was listed first decides nothing.
+    fn finish(&mut self, view: &CatalogView) {
+        for ((_, bytes), mut copies) in std::mem::take(&mut self.files) {
+            copies.sort();
+            for _ in 1..copies.len() {
+                self.duplicates += Line::of(bytes);
+            }
+            let readings: Vec<Attribution> = copies
+                .iter()
+                .map(|(container, key)| attribute(container, key, view))
+                .collect();
+            let (Some((container, key)), Some(first)) = (copies.first(), readings.first()) else {
+                continue;
+            };
+            let first = Reading::of(first);
+            if readings.iter().all(|reading| Reading::of(reading) == first) {
+                if let Some(attribution) = readings.into_iter().next() {
+                    self.count(container, key, bytes, attribution);
+                }
+            } else {
+                let detail = copies
+                    .iter()
+                    .zip(&readings)
+                    .map(|((container, key), reading)| format!("{container}/{key}: {reading:?}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.total += Line::of(bytes);
+                self.unresolve(
+                    container,
+                    key,
+                    bytes,
+                    UnresolvedCode::LinkedCopiesDisagree,
+                    detail,
+                );
+            }
+        }
+    }
+
+    /// Total one object on the line its attribution names.
+    fn count(&mut self, container: &str, key: &str, bytes: u64, attribution: Attribution) {
+        self.total += Line::of(bytes);
+        match attribution {
             Attribution::Tenant { tenant, .. } => {
-                *self.tenants.entry(tenant).or_default() += Line::of(object.bytes);
+                *self.tenants.entry(tenant).or_default() += Line::of(bytes);
             }
             Attribution::Operator { reason } => {
                 *self
                     .operator
                     .owned
                     .entry(OperatorCode::of(&reason))
-                    .or_default() += Line::of(object.bytes);
-                self.operator.line += Line::of(object.bytes);
+                    .or_default() += Line::of(bytes);
+                self.operator.line += Line::of(bytes);
             }
             Attribution::Unattributed { reason } => {
                 *self
                     .operator
                     .unattributed
                     .entry(UnattributedCode::of(&reason))
-                    .or_default() += Line::of(object.bytes);
-                self.operator.line += Line::of(object.bytes);
+                    .or_default() += Line::of(bytes);
+                self.operator.line += Line::of(bytes);
             }
             Attribution::Unresolved { reason } => {
-                let code = UnresolvedCode::of(&reason);
-                *self.unresolved.by_reason.entry(code).or_default() += Line::of(object.bytes);
-                self.unresolved.line += Line::of(object.bytes);
-                let sampled = self.sampled.entry(code).or_default();
-                if *sampled < MAX_UNSOLVED_KEYS_PER_REASON {
-                    *sampled += 1;
-                    self.unresolved.keys.push(UnresolvedKey {
-                        container: container.to_string(),
-                        key: object.key.clone(),
-                        bytes: object.bytes,
-                        reason: code,
-                        detail: format!("{reason:?}"),
-                    });
-                }
+                self.unresolve(
+                    container,
+                    key,
+                    bytes,
+                    UnresolvedCode::of(&reason),
+                    format!("{reason:?}"),
+                );
             }
+        }
+    }
+
+    /// Put one object's bytes on the unresolved line under `code`, and keep
+    /// the key while fewer than [`MAX_UNSOLVED_KEYS_PER_REASON`] are kept for
+    /// it.
+    fn unresolve(
+        &mut self,
+        container: &str,
+        key: &str,
+        bytes: u64,
+        code: UnresolvedCode,
+        detail: String,
+    ) {
+        *self.unresolved.by_reason.entry(code).or_default() += Line::of(bytes);
+        self.unresolved.line += Line::of(bytes);
+        let sampled = self.sampled.entry(code).or_default();
+        if *sampled < MAX_UNSOLVED_KEYS_PER_REASON {
+            *sampled += 1;
+            self.unresolved.keys.push(UnresolvedKey {
+                container: container.to_string(),
+                key: key.to_string(),
+                bytes,
+                reason: code,
+                detail,
+            });
         }
     }
 }
@@ -2020,6 +2147,7 @@ pub async fn scan(
         result.requests = result.requests.saturating_add(report.requests);
         result.roots.push(report);
     }
+    totals.finish(&view);
 
     for root in &result.roots {
         if let RootState::Failed { error } = &root.state {
@@ -6632,5 +6760,211 @@ mod tests {
         );
         let plain = StorageRoot::new("q", "file:///srv/x", BaseRole::Other);
         assert_eq!(plain.kind, RootKind::File);
+    }
+
+    /// The scan of local roots, each with its role.
+    async fn scan_local_roles(urls: &[(String, BaseRole)]) -> StorageScanResult {
+        let bases = roots(
+            urls.iter()
+                .enumerate()
+                .map(|(index, (url, role))| root(&format!("r{index}"), url, *role))
+                .collect(),
+        );
+        scan(
+            &bases,
+            &ObjectStoreLister::open(&bases),
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// One file under two roots that read it two ways is unresolved, and the
+    /// scan is blocked, whichever root is listed first: a collection store
+    /// and, through a symbolic link to it, the audit logs' storage. Every
+    /// copy of a file is read before the file is totalled; the copies agree,
+    /// or the file is a key two readings disagree on.
+    ///
+    /// Fails with the copy listed first attributed at
+    /// `assert!(!linked.billable, …)`.
+    #[tokio::test]
+    async fn one_file_read_two_ways_through_a_link_is_unresolved_whatever_the_order() {
+        let mut outcomes = Vec::new();
+        for (real_name, alias_name) in [("z_real", "a_alias"), ("a_real", "z_alias")] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let base = tmp.path().canonicalize().expect("a canonical tempdir");
+            let real = base.join(real_name);
+            std::fs::create_dir_all(real.join("data/acme/t")).expect("mkdir");
+            std::fs::write(real.join("data/acme/t/x.pax"), [0u8; 10]).expect("write");
+            let alias = base.join(alias_name);
+            std::os::unix::fs::symlink(&real, &alias).expect("a directory link");
+            let linked = scan_local_roles(&[
+                (
+                    format!("file://{}", real.display()),
+                    BaseRole::CollectionStore,
+                ),
+                (format!("file://{}", alias.display()), BaseRole::AuditLog),
+            ])
+            .await;
+            assert!(!linked.billable, "{real_name}: {:?}", linked.tenants);
+            assert_eq!(linked.unresolved.line, Line::of(10), "{real_name}");
+            assert_eq!(linked.duplicates, Line::of(10), "{real_name}");
+            assert!(
+                linked
+                    .blockers
+                    .iter()
+                    .any(|blocker| format!("{blocker:?}").contains("LinkedCopiesDisagree")),
+                "{real_name}: {:?}",
+                linked.blockers
+            );
+            outcomes.push((
+                linked.total,
+                linked.tenants,
+                linked.operator.line,
+                linked.unresolved.line,
+            ));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+
+    /// A hard link between two tenants' directories is one file two tenants'
+    /// keys name: it is unresolved, not billed to the copy the walk reaches
+    /// first. A hard link inside one tenant's directory is that tenant's
+    /// file, counted once.
+    ///
+    /// Fails with the copy listed first attributed at
+    /// `assert!(!crossed.billable, …)`.
+    #[tokio::test]
+    async fn a_hard_link_between_two_tenants_is_unresolved() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("a canonical tempdir");
+        let store = base.join("d");
+        std::fs::create_dir_all(store.join("data/acme/t")).expect("mkdir");
+        std::fs::create_dir_all(store.join("data/globex/t")).expect("mkdir");
+        std::fs::write(store.join("data/acme/t/x.pax"), [0u8; 10]).expect("write");
+        std::fs::hard_link(
+            store.join("data/acme/t/x.pax"),
+            store.join("data/acme/t/y.pax"),
+        )
+        .expect("a hard link inside one tenant");
+        let url = format!("file://{}", store.display());
+        let within = scan_local_roles(&[(url.clone(), BaseRole::CollectionStore)]).await;
+        assert!(within.billable, "{:?}", within.blockers);
+        assert_eq!(within.tenants.get("acme"), Some(&Line::of(10)));
+        assert_eq!(within.duplicates, Line::of(10));
+
+        std::fs::hard_link(
+            store.join("data/acme/t/x.pax"),
+            store.join("data/globex/t/x.pax"),
+        )
+        .expect("a hard link to another tenant");
+        let crossed = scan_local_roles(&[(url, BaseRole::CollectionStore)]).await;
+        assert!(!crossed.billable, "{:?}", crossed.tenants);
+        assert!(crossed.tenants.is_empty(), "{:?}", crossed.tenants);
+        assert_eq!(crossed.unresolved.line, Line::of(10));
+        assert_eq!(
+            crossed.duplicates,
+            Line {
+                objects: 2,
+                bytes: 20
+            }
+        );
+    }
+
+    /// A lister that serves fixed objects, one page per directory.
+    struct FixedLister(BTreeMap<(String, String), Vec<ListedObject>>);
+
+    #[async_trait]
+    impl Lister for FixedLister {
+        async fn list(&self, container: &str, prefix: &str) -> Result<ListedPage, ListError> {
+            Ok(ListedPage {
+                objects: self
+                    .0
+                    .get(&(container.to_string(), prefix.trim_matches('/').to_string()))
+                    .cloned()
+                    .unwrap_or_default(),
+                next: None,
+            })
+        }
+
+        async fn list_next(
+            &self,
+            container: &str,
+            prefix: &str,
+            _from: &PageToken,
+        ) -> Result<ListedPage, ListError> {
+            Err(ListError::ContinuationUnsupported {
+                container: container.to_string(),
+                key_prefix: prefix.to_string(),
+            })
+        }
+    }
+
+    /// A local file is one file under two keys only when its device, inode,
+    /// size and last modification all agree: a file that took the inode of
+    /// one removed while the scan ran differs in size or time, and is
+    /// another file. An inode of `0` names no file, and two files with it are
+    /// two.
+    ///
+    /// Fails with a file told by its device and inode alone at
+    /// `assert_eq!(scan.total, …)`: three objects and 30 bytes.
+    #[tokio::test]
+    async fn a_local_file_is_its_device_inode_size_and_modification() {
+        let file = |inode: u64, modified: i64| {
+            Some(LocalFile {
+                device: 1,
+                inode,
+                modified: (modified, 0),
+            })
+        };
+        let object = |key: &str, bytes: u64, file: Option<LocalFile>| ListedObject {
+            key: key.to_string(),
+            bytes,
+            file,
+        };
+        let lister = FixedLister(BTreeMap::from([
+            (
+                ("file://".to_string(), "a".to_string()),
+                vec![object("a/x", 10, file(5, 100))],
+            ),
+            (
+                ("file://".to_string(), "b".to_string()),
+                vec![
+                    object("b/y", 10, file(5, 100)),
+                    object("b/z", 12, file(5, 100)),
+                    object("b/w", 10, file(5, 200)),
+                    object("b/u", 4, file(0, 100)),
+                    object("b/v", 4, file(0, 100)),
+                ],
+            ),
+        ]));
+        let bases = roots(vec![
+            root("a", "file:///a", BaseRole::Other),
+            root("b", "file:///b", BaseRole::Other),
+        ]);
+        let scan = scan(
+            &bases,
+            &lister,
+            succeeded(&[]),
+            tick_clock(),
+            ScanOptions {
+                include_file_roots: true,
+                ..ScanOptions::default()
+            },
+        )
+        .await;
+        assert!(scan.billable, "{:?}", scan.blockers);
+        assert_eq!(
+            scan.total,
+            Line {
+                objects: 5,
+                bytes: 40
+            }
+        );
+        assert_eq!(scan.duplicates, Line::of(10));
     }
 }
