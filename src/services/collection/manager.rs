@@ -2781,19 +2781,17 @@ impl CollectionService {
         let listed_record = listed.and_then(|slice| {
             listed_at.and_then(|position| slice.get(position).map(|record| (record, slice)))
         });
+        // Renamed or dropped since the listing, or the catalog could not
+        // tell: the index decides.
         if let Some((record, _)) = listed_record
             && let Ok(identifier) = Self::collection_asset_identifier(record)
+            && let Ok(row) = catalog.get_table(&identifier).await
+            && row
+                .properties
+                .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                == Some(&collection_object_id.to_string())
         {
-            if let Ok(row) = catalog.get_table(&identifier).await
-                && row
-                    .properties
-                    .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
-                    == Some(&collection_object_id.to_string())
-            {
-                return DataSizeRowLookup::Found(identifier);
-            }
-            // Renamed or dropped since the listing, or the catalog could not
-            // tell: the index decides.
+            return DataSizeRowLookup::Found(identifier);
         }
         match catalog
             .get_table_by_collection_id(collection_object_id)

@@ -23,7 +23,7 @@ cloud-full = ["aws", "azure", "gcp"]
 [dependencies]
 anyhow.workspace = true
 # `rekey-collections` opens the server's catalog exactly as the server does.
-proximadb = { path = "../../", default-features = false }
+proximadb = { path = "../../" }
 clap.workspace = true
 tokio.workspace = true
 tracing = "0.1"
