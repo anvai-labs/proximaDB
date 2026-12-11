@@ -131,11 +131,25 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
         .await?;
         let catalog = catalog_manager.default_catalog().await?;
         assert!(catalog.table_exists(&key(&[ACME, "default"])).await?);
+        let bare_namespace = vec!["default".to_string()];
+        if !catalog.namespace_exists(&bare_namespace).await? {
+            catalog
+                .create_namespace(&bare_namespace, Default::default())
+                .await?;
+        }
         catalog
             .rename_table(&key(&[ACME, "default"]), &key(&["default"]))
             .await?;
     }
 
+    // A dry run lists it and moves nothing.
+    let planned = proximadb::services::collection::catalog_rekey::rekey_collection_catalog(
+        &config(&tmp),
+        true,
+    )
+    .await?;
+    assert_eq!(planned.len(), 1, "{planned:?}");
+    assert_eq!(planned[0].belongs_at, Some(key(&[ACME, "default"])));
     // The server refuses to boot and names the re-key command.
     let refused = match boot(config(&tmp)).await {
         Ok(_) => panic!("a server with an entry not keyed by its tenant must not boot"),
@@ -144,14 +158,7 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     assert!(refused.contains("rekey-collections"), "{refused}");
     assert!(refused.contains(&format!("default.{NAME}")), "{refused}");
 
-    // A dry run lists it and moves nothing; the re-key moves it.
-    let planned = proximadb::services::collection::catalog_rekey::rekey_collection_catalog(
-        &config(&tmp),
-        true,
-    )
-    .await?;
-    assert_eq!(planned.len(), 1, "{planned:?}");
-    assert_eq!(planned[0].belongs_at, Some(key(&[ACME, "default"])));
+    // The re-key moves it.
     let moved = proximadb::services::collection::catalog_rekey::rekey_collection_catalog(
         &config(&tmp),
         false,

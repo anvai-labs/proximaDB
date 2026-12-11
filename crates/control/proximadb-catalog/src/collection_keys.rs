@@ -108,7 +108,15 @@ pub async fn misplaced_collection_entries(
     catalog: &dyn Catalog,
 ) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
     let mut misplaced = Vec::new();
-    for at in catalog.list_all_tables_in_scope(None).await? {
+    // Every namespace, plus the bare `default` one, which a catalog may hold
+    // tables in without a namespace record (the collection listing reads it
+    // the same way).
+    let mut tables = catalog.list_all_tables_in_scope(None).await?;
+    let default_namespace = vec!["default".to_string()];
+    if !catalog.namespace_exists(&default_namespace).await? {
+        tables.extend(catalog.list_tables(&default_namespace).await.unwrap_or_default());
+    }
+    for at in tables {
         let schema = catalog.get_table(&at).await?;
         let Some(collection_id) = schema.properties.get(COLLECTION_ID_PROPERTY) else {
             continue;
