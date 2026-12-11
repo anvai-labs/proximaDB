@@ -102,10 +102,6 @@ lazy_static! {
         "Physical object-store provider bytes per owner (ADR-100)",
         &["tenant_id", "reason", "provider", "direction", "tier"]
     );
-        "proximadb_object_store_lists_total",
-        "Per-tenant physical object-store LIST requests (TD-FPRUNE-1 PR-A)",
-        &["tenant_id"]
-    );
     pub static ref IVF_CELLS_TOTAL: CounterVec = registered_counter_vec(
         "proximadb_ivf_cells_total",
         "Persisted-IVF cells considered by vector queries (TD-RDSTRAT-8)",

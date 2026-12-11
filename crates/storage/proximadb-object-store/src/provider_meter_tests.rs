@@ -491,17 +491,21 @@ async fn fabric_workspace_private_link_data_goes_to_the_url_host() {
         .with_config("azure_storage_access_key", "a2V5")
         .with_connector(Arc::new(fake.clone()))
         .with_sink(sink.clone());
-    let store = provider_store(
-        "abfss://container@ws.z12.dfs.fabric.microsoft.com/",
-        opts,
+    let store = provider_store("abfss://container@ws.z12.dfs.fabric.microsoft.com/", opts)
+        .expect("fabric workspace store")
+        .0;
+    owned(
+        "t1",
+        store.put(&Path::from("a"), PutPayload::from_static(b"x")),
     )
-    .expect("fabric workspace store")
-    .0;
-    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
-        .await
-        .expect("put");
+    .await
+    .expect("put");
     assert_eq!(sink.count("t1", K::Put), 1, "attributed to the owner");
-    assert_eq!(sink.count("_operator/auth", K::Put), 0, "no misclassification");
+    assert_eq!(
+        sink.count("_operator/auth", K::Put),
+        0,
+        "no misclassification"
+    );
     assert!(
         fake.received()
             .iter()
@@ -524,9 +528,12 @@ async fn s3_legacy_global_endpoint_with_region_config_matches_the_region_endpoin
     let store = provider_store("https://bucket.s3.amazonaws.com", opts)
         .expect("legacy global endpoint store")
         .0;
-    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
-        .await
-        .expect("put");
+    owned(
+        "t1",
+        store.put(&Path::from("a"), PutPayload::from_static(b"x")),
+    )
+    .await
+    .expect("put");
     assert_eq!(sink.count("t1", K::Put), 1);
     assert_eq!(sink.count("_operator/auth", K::Put), 0);
     assert!(
@@ -551,9 +558,12 @@ async fn s3_url_bucket_wins_over_config_bucket_under_virtual_hosting() {
         .with_connector(Arc::new(fake.clone()))
         .with_sink(sink.clone());
     let store = provider_store("s3://bucket", opts).expect("s3 store").0;
-    owned("t1", store.put(&Path::from("a"), PutPayload::from_static(b"x")))
-        .await
-        .expect("put");
+    owned(
+        "t1",
+        store.put(&Path::from("a"), PutPayload::from_static(b"x")),
+    )
+    .await
+    .expect("put");
     assert_eq!(sink.count("t1", K::Put), 1);
     assert_eq!(sink.count("_operator/auth", K::Put), 0);
     assert!(

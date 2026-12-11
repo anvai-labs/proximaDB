@@ -144,9 +144,9 @@ struct S3UrlParsed {
 }
 
 fn s3_parse_url_mirror(url: &Url) -> Result<S3UrlParsed, StorageError> {
-    let host = url.host_str().ok_or_else(|| {
-        build_err("s3", format!("url `{url}` has no host"))
-    })?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| build_err("s3", format!("url `{url}` has no host")))?;
     let path_bucket = || {
         url.path_segments()
             .and_then(|mut s| s.next())
@@ -184,9 +184,9 @@ fn s3_parse_url_mirror(url: &Url) -> Result<S3UrlParsed, StorageError> {
             }),
             // Virtual-hosted dual-stack, e.g. `<bucket>.s3.dualstack.<region>.amazonaws.com`.
             [bucket, "s3", "dualstack", rest] => {
-                let region = rest.strip_suffix(".amazonaws.com").ok_or_else(|| {
-                    build_err("s3", format!("unrecognised S3 URL host `{host}`"))
-                })?;
+                let region = rest
+                    .strip_suffix(".amazonaws.com")
+                    .ok_or_else(|| build_err("s3", format!("unrecognised S3 URL host `{host}`")))?;
                 Ok(S3UrlParsed {
                     bucket: Some(bucket.to_string()),
                     region: Some(region.to_string()),
@@ -256,14 +256,16 @@ fn s3_storage_authority(b: &AmazonS3Builder, url: Option<&Url>) -> Result<Author
         .unwrap_or_else(|| "us-east-1".to_string());
     // `s3_endpoint` wins over `endpoint` (build: `self.s3_endpoint.or(self.endpoint)`),
     // and a parse_url-set endpoint beats one from the config fold.
-    let endpoint = cfg(AmazonS3ConfigKey::S3Endpoint)
-        .or_else(|| parsed.endpoint.clone().or_else(|| cfg(AmazonS3ConfigKey::Endpoint)));
-    let virtual_hosted = parsed
-        .virtual_hosted
-        .unwrap_or_else(|| {
-            cfg(AmazonS3ConfigKey::VirtualHostedStyleRequest)
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        });
+    let endpoint = cfg(AmazonS3ConfigKey::S3Endpoint).or_else(|| {
+        parsed
+            .endpoint
+            .clone()
+            .or_else(|| cfg(AmazonS3ConfigKey::Endpoint))
+    });
+    let virtual_hosted = parsed.virtual_hosted.unwrap_or_else(|| {
+        cfg(AmazonS3ConfigKey::VirtualHostedStyleRequest)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    });
     // The path of the resolved bucket endpoint carries no authority.
     let endpoint = match (endpoint, virtual_hosted) {
         (Some(ep), _) => ep,
@@ -286,9 +288,9 @@ struct AzureUrlParsed {
 }
 
 fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
-    let host = url.host_str().ok_or_else(|| {
-        build_err("azure", format!("url `{url}` has no host"))
-    })?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| build_err("azure", format!("url `{url}` has no host")))?;
     let mut parsed = AzureUrlParsed::default();
     match url.scheme() {
         "adl" | "azure" => {}
@@ -306,8 +308,9 @@ fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
                         parsed.endpoint = Some(format!("https://{host}"));
                         parsed.fabric = Some(true);
                     }
-                    Some((a, "dfs.core.windows.net"))
-                    | Some((a, "blob.core.windows.net")) => parsed.account = Some(a.to_string()),
+                    Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                        parsed.account = Some(a.to_string())
+                    }
                     Some((a, "dfs.fabric.microsoft.com"))
                     | Some((a, "blob.fabric.microsoft.com")) => {
                         parsed.account = Some(a.to_string());
@@ -317,15 +320,13 @@ fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
                         return Err(build_err(
                             "azure",
                             format!("unrecognised Azure URL host `{host}`"),
-                        ))
+                        ));
                     }
                 }
             }
         }
         "https" => match host.split_once('.') {
-            Some((ws, rest))
-                if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
-            {
+            Some((ws, rest)) if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") => {
                 let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
                 parsed.account = Some(format!("{ws}.{zone}"));
                 parsed.endpoint = Some(format!("https://{host}"));
@@ -334,8 +335,7 @@ fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
             Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
                 parsed.account = Some(a.to_string())
             }
-            Some((a, "dfs.fabric.microsoft.com"))
-            | Some((a, "blob.fabric.microsoft.com")) => {
+            Some((a, "dfs.fabric.microsoft.com")) | Some((a, "blob.fabric.microsoft.com")) => {
                 parsed.account = Some(a.to_string());
                 parsed.fabric = Some(true);
             }
@@ -343,7 +343,7 @@ fn azure_parse_url_mirror(url: &Url) -> Result<AzureUrlParsed, StorageError> {
                 return Err(build_err(
                     "azure",
                     format!("unrecognised Azure URL host `{host}`"),
-                ))
+                ));
             }
         },
         scheme => return Err(build_err("azure", format!("unknown URL scheme `{scheme}`"))),
@@ -370,9 +370,7 @@ fn azure_storage_authority(
         None => AzureUrlParsed::default(),
     };
     // build: `match self.endpoint.take()` — parse_url's value wins over the fold's.
-    let account_url = parsed
-        .endpoint
-        .or_else(|| cfg(AzureConfigKey::Endpoint));
+    let account_url = parsed.endpoint.or_else(|| cfg(AzureConfigKey::Endpoint));
     if let Some(url) = account_url {
         return authority_of("azure", &url);
     }
