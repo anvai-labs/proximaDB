@@ -2088,3 +2088,11 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   link:TD-TENANTID-1-dot-tenant-id-passes-both-validators.adoc[TD-TENANTID-1].
 * *Relational WAL (step 13).* The fix the step leaves out is owned by
   link:TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[TD-RELWAL-1].
+* *Step 5 seam and step 9 guard (ADR-100 PR-1).* Every cloud store is now built by
+  `proximadb_object_store::provider_store` (`crates/storage/proximadb-object-store/src/provider_store.rs`),
+  which installs the provider-request meter; the S3 and Azure leaves and the NOVA ranged reader's
+  three sites moved onto it, and `scripts/check_provider_store_factory.py` (in
+  `make work-commit-check` and CI) refuses a cloud client built elsewhere. The meter records a
+  shadow family, `proximadb_object_store_provider_{requests,bytes}_total`; no bill reads it yet
+  (PR-4 switches reads, PR-5 writes). The GCS leaf backend is still unmetered (ADR-100 PR-6).
+  Decisions and departures: ADR-100 <<../../12-design/adr/ADR-100-provider-request-meter-at-the-http-boundary.adoc#pr1-notes,Notes (2026-12-10, PR-1)>>.

@@ -7700,6 +7700,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "http",
+ "http-body",
  "object_store",
  "proximadb-kernel",
  "proximadb-storage-filesystem-types",

@@ -14,11 +14,8 @@
 //! (unknown scheme, cloud feature/credentials absent, `head` failure) — the
 //! caller falls back to a full read, so the search never fails for this reason.
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use futures::StreamExt;
-use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 // arrow-rs 59.2 deprecated ParquetObjectReader (wants direct AsyncFileReader impls,
 // apache/arrow-rs#10308). Contained here; the migration is a tracked follow-up.
@@ -60,16 +57,17 @@ pub(crate) async fn read_selected_row_groups(
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    // `parse_url` maps the scheme to a concrete ObjectStore (file:// + memory://
-    // always; cloud schemes only when their feature/credentials are present).
-    let (store, path) = match object_store::parse_url(&url) {
+    // ADR-100 D1: the one metered factory maps the scheme to a concrete store
+    // (file:// + memory:// unmetered; cloud schemes metered).
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
         Err(e) => {
-            tracing::debug!("NOVA ranged reader: parse_url({url}) failed, full-read fallback: {e}");
+            tracing::debug!(
+                "NOVA ranged reader: store_for_url({url}) failed, full-read fallback: {e}"
+            );
             return Ok(None);
         }
     };
-    let store: Arc<dyn ObjectStore> = Arc::from(store);
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
         Err(e) => {
@@ -124,11 +122,10 @@ pub(crate) async fn read_row_group_row_counts(file_path: &str) -> Result<Option<
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    let (store, path) = match object_store::parse_url(&url) {
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
         Err(_) => return Ok(None),
     };
-    let store: Arc<dyn ObjectStore> = Arc::from(store);
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
         Err(_) => return Ok(None),
@@ -167,11 +164,10 @@ pub(crate) async fn read_version_keys(
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    let (store, path) = match object_store::parse_url(&url) {
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
         Err(_) => return Ok(None),
     };
-    let store: Arc<dyn ObjectStore> = Arc::from(store);
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
         Err(_) => return Ok(None),

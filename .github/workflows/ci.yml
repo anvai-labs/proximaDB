@@ -968,6 +968,10 @@ jobs:
       # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
       - name: Check creation paths are classified
         run: python3 scripts/check_ownerless_create_guard.py
+      # ADR-100 D1: no cloud object-store client is built outside the metered
+      # factory (crates/storage/proximadb-object-store/src/provider_store.rs).
+      - name: Check cloud stores are built by the metered factory
+        run: python3 scripts/check_provider_store_factory.py
       # Duplication ratchet (redundancy pass 3): the jscpd census percentage
       # may not rise above the committed baseline + tolerance. Refresh the
       # baseline via `make dup-ratchet-baseline` only with justification.
@@ -999,6 +1003,8 @@ jobs:
         run: python3 scripts/check_deterministic_commit_contract.py
       - name: Test deterministic guard negative controls
         run: python3 -m unittest discover -s tests/scripts -p 'test_deterministic_commit_contract.py'
+      - name: Test provider-store factory guard negative controls
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_provider_store_factory.py'
       - name: Test type-name collision ratchet
         run: python3 -m unittest discover -s tests/scripts -p 'test_type_name_collisions.py'
       - name: Test cloud-emulator image contract
@@ -3731,6 +3737,23 @@ jobs:
         # not gating. A red guard therefore stayed unseen on develop after
         # #2614. Green locally before being added.
         run: cargo nextest run -p proximadb-runtime --retries 0
+
+      - name: Run proximadb-object-store crate tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # ADR-100 PR-1: the provider-request meter's fake-provider suite
+        # (per-kind entries, credential-by-exclusion, ownership decorator) lives
+        # in this crate, which the root-only unit lane does not run.
+        run: cargo nextest run -p proximadb-object-store --retries 0
+
+      - name: Run proximadb-object-store crate tests (strict unscoped meter)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          # ADR-100 D3 test-only gate: an unscoped provider request is an
+          # error. strict_unscoped_env_gate_decides_whether_an_unscoped_request_fails
+          # asserts the refusal in this run and the recording in the one above.
+          PROXIMADB_METER_STRICT_UNSCOPED: "1"
+        run: cargo nextest run -p proximadb-object-store --retries 0
 
       - name: Job timing (report)
         if: always()
