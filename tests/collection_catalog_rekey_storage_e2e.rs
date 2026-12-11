@@ -115,7 +115,7 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let id = body["id"].as_str().expect("collection id").to_string();
+    let id = body["collection_id"].as_str().expect("collection id").to_string();
     db.shutdown().await?;
     drop(db);
 
@@ -169,7 +169,7 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["id"].as_str(), Some(id.as_str()));
+    assert_eq!(body["collection_id"].as_str(), Some(id.as_str()));
     db.shutdown().await?;
     Ok(())
 }

@@ -632,7 +632,7 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
         );
         let (status, body) = get(tenant, collection.clone()).await;
         assert_eq!(status, reqwest::StatusCode::OK, "{tenant}: {body}");
-        let id = body["id"]
+        let id = body["collection_id"]
             .as_str()
             .unwrap_or_else(|| panic!("{tenant}: no id in {body}"))
             .to_string();
@@ -646,7 +646,7 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
     for (owner, stranger, id) in [(ACME, GLOBEX, &ids[0]), (GLOBEX, ACME, &ids[1])] {
         let (status, body) = get(owner, id.clone()).await;
         assert_eq!(status, reqwest::StatusCode::OK, "{owner} by its id: {body}");
-        assert_eq!(body["id"].as_str(), Some(id.as_str()));
+        assert_eq!(body["collection_id"].as_str(), Some(id.as_str()));
         let (status, body) = get(stranger, id.clone()).await;
         assert_eq!(
             status,
@@ -713,7 +713,7 @@ async fn multi_tenant_create_if_not_exists_on_a_foreign_name_creates_its_own_e2e
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::OK, "{tenant}: {body}");
-        ids.push(body["id"].as_str().unwrap_or_default().to_string());
+        ids.push(body["collection_id"].as_str().unwrap_or_default().to_string());
     }
     assert_ne!(ids[0], ids[1], "each tenant has its own collection");
     assert!(!ids[0].is_empty());

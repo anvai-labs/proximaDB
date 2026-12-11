@@ -112,12 +112,6 @@ mod tests {
             "storage path resolution for a collection id already resolved by its caller",
         ),
         ("src/catalog/mod.rs", 5, "unit tests"),
-        (
-            "src/services/collection/manager.rs",
-            1,
-            "the internal collection lookup (collection_internal); request paths apply the \
-             ownership rule on its result",
-        ),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
             "src/services/dml/tests.rs",
@@ -178,13 +172,25 @@ mod tests {
             6,
             "operator-only API (authorize_operator) over all tenants' placement, by design",
         ),
-        ("src/network/shared_services.rs", 2, "startup wiring"),
+        (
+            "src/network/shared_services.rs",
+            3,
+            "startup wiring, and the TD-COLLNAME-1 boot check that every collection entry is \
+             keyed by its owning tenant (no request reaches it)",
+        ),
+        (
+            "src/services/collection/catalog_rekey.rs",
+            1,
+            "the offline TD-COLLNAME-1 re-key (proximadb-migrate rekey-collections); the \
+             server is stopped, no request reaches it",
+        ),
         (
             "src/services/collection/manager.rs",
-            21,
-            "collection writer/reader internals; request paths apply the ownership rule; the \
-             at-rest pass reads every row to write its byte figure (no request reaches it); the \
-             rest are unit tests",
+            22,
+            "collection writer/reader internals; a request-scoped read goes through \
+             resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
+             the at-rest pass reads every row to write its byte figure (no request reaches it); \
+             the rest are unit tests",
         ),
         (
             "src/services/ddl/mod.rs",
