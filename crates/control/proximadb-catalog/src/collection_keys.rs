@@ -73,28 +73,67 @@ pub fn owner_tenant(owner: &CollectionOwner) -> Option<&str> {
     }
 }
 
+/// Why a collection entry cannot simply be moved to its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MisplacedReason {
+    /// Its key does not match its name and owner (the common case).
+    KeyMismatch,
+    /// Its owner record names several tenants.
+    ConflictingOwners,
+    /// It records a collection id but no `collection.name`, so no key can be
+    /// derived for it (review F7): such an entry is invisible to its owner.
+    NoCollectionName,
+    /// Its owning tenant id contains a dot, which collides with another
+    /// tenant's namespaced key on the string-keyed catalog backends
+    /// (review F8; TD-TENANTID-1).
+    DottedTenantId,
+}
+
 /// A collection entry that is not under the key its name and owner give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MisplacedCollectionEntry {
     /// Where the entry is.
     pub at: TableIdentifier,
-    /// Where it belongs; `None` when its owner record is conflicting.
+    /// Where it belongs; `None` when it cannot be derived (see `reason`).
     pub belongs_at: Option<TableIdentifier>,
     /// The collection id the entry records.
     pub collection_id: String,
+    /// Why this entry cannot simply be moved.
+    pub reason: MisplacedReason,
 }
 
 impl std::fmt::Display for MisplacedCollectionEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.belongs_at {
-            Some(to) => write!(
+        if let Some(to) = &self.belongs_at {
+            return write!(
                 f,
                 "collection {} at '{}' belongs at '{}'",
                 self.collection_id, self.at, to
-            ),
-            None => write!(
+            );
+        }
+        match &self.reason {
+            MisplacedReason::ConflictingOwners => write!(
                 f,
                 "collection {} at '{}' records conflicting owners",
+                self.collection_id, self.at
+            ),
+            MisplacedReason::NoCollectionName => write!(
+                f,
+                "collection {} at '{}' records no collection name, so its key \
+                 cannot be derived; re-create the collection or correct the \
+                 entry by hand",
+                self.collection_id, self.at
+            ),
+            MisplacedReason::DottedTenantId => write!(
+                f,
+                "collection {} at '{}' is owned by a tenant id containing a dot, \
+                 which collides with another tenant's namespaced key \
+                 (TD-TENANTID-1); rename the tenant or the collection by hand",
+                self.collection_id, self.at
+            ),
+            MisplacedReason::KeyMismatch => write!(
+                f,
+                "collection {} at '{}' is not keyed by its owner",
                 self.collection_id, self.at
             ),
         }
@@ -127,15 +166,42 @@ pub async fn misplaced_collection_entries(
             continue;
         };
         let Some(name) = schema.properties.get(COLLECTION_NAME_PROPERTY) else {
+            // Review F7: a collection entry with no recorded name cannot be
+            // keyed and is invisible to its owner — refuse boot, with a
+            // remedy the re-key names.
+            misplaced.push(MisplacedCollectionEntry {
+                at,
+                belongs_at: None,
+                collection_id: collection_id.clone(),
+                reason: MisplacedReason::NoCollectionName,
+            });
             continue;
         };
         let owner = collection_entry_owner(
             schema.properties.get("owner").map(String::as_str),
             schema.properties.get("tags").map(String::as_str),
         );
+        // Review F8 / TD-TENANTID-1: a dotted tenant id collides with
+        // another tenant's namespaced key on the string-keyed backends;
+        // refuse with a remedy instead of silently keying into the wrong
+        // tenant.
+        if owner_tenant(&owner).is_some_and(|tenant| tenant.contains('.')) {
+            misplaced.push(MisplacedCollectionEntry {
+                at,
+                belongs_at: None,
+                collection_id: collection_id.clone(),
+                reason: MisplacedReason::DottedTenantId,
+            });
+            continue;
+        }
         let belongs_at = owner_tenant(&owner).map(|tenant| collection_key(name, tenant));
         if belongs_at.as_ref() != Some(&at) {
             misplaced.push(MisplacedCollectionEntry {
+                reason: if belongs_at.is_some() {
+                    MisplacedReason::KeyMismatch
+                } else {
+                    MisplacedReason::ConflictingOwners
+                },
                 at,
                 belongs_at,
                 collection_id: collection_id.clone(),
@@ -208,7 +274,30 @@ pub async fn move_collection_entry(
             .create_namespace_for_tenant(&to.namespace, Default::default(), tenant)
             .await?;
     }
-    catalog.rename_table(from, to).await
+    // A rename is a move, not a schema change: keep the entry's recorded
+    // timestamps (review F5). Backends that stamp `updated_at_ms` on rename
+    // get them restored with one in-place write; a backend that fails the
+    // restore still completes the move (the timestamps are bookkeeping).
+    let timestamps = match catalog.get_table(from).await {
+        Ok(schema) => Some((schema.created_at_ms, schema.updated_at_ms)),
+        Err(_) => None,
+    };
+    catalog.rename_table(from, to).await?;
+    if let Some((created_at_ms, updated_at_ms)) = timestamps
+        && let Ok(mut schema) = catalog.get_table(to).await
+        && (schema.created_at_ms != created_at_ms || schema.updated_at_ms != updated_at_ms)
+    {
+        schema.created_at_ms = created_at_ms;
+        schema.updated_at_ms = updated_at_ms;
+        if let Err(e) = catalog.replace_table(to, schema).await {
+            tracing::warn!(
+                table = %to,
+                error = %e,
+                "re-key: could not restore the entry's original timestamps"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -330,6 +419,7 @@ mod tests {
                 at: bare.clone(),
                 belongs_at: Some(id(&["acme", "default"], "x")),
                 collection_id: "11".to_string(),
+                reason: MisplacedReason::KeyMismatch,
             }]
         );
         let refused = ensure_collection_entries_keyed(&catalog)
@@ -380,6 +470,115 @@ mod tests {
             .expect_err("conflicting owners need an operator");
         assert!(catalog.table_exists(&movable).await.expect("exists"));
         assert!(catalog.table_exists(&conflicting).await.expect("exists"));
+    }
+
+    /// Review F7: a collection entry that records an id but no name cannot be
+    /// keyed; the boot check refuses (fail closed) instead of passing it, and
+    /// the re-key refuses with a remedy instead of skipping it.
+    #[tokio::test]
+    async fn an_entry_without_a_collection_name_refuses_boot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let catalog = native_catalog(&tmp).await;
+        let at = id(&["default"], "nameless");
+        // Write it by hand: `write_entry` always records a name.
+        catalog
+            .create_namespace(&at.namespace, Default::default())
+            .await
+            .expect("ns");
+        let mut schema = crate::CatalogTableSchema::new(at.name.clone()).with_column(
+            crate::CatalogColumn::new(1, "id", proximadb_data_model::ProximaType::Int64),
+        );
+        schema
+            .properties
+            .insert(COLLECTION_ID_PROPERTY.to_string(), "31".to_string());
+        catalog
+            .create_table(&at, schema)
+            .await
+            .expect("create table");
+
+        let misplaced = misplaced_collection_entries(&catalog).await.expect("scan");
+        assert_eq!(misplaced.len(), 1, "{misplaced:?}");
+        assert_eq!(misplaced[0].reason, MisplacedReason::NoCollectionName);
+        assert!(misplaced[0].belongs_at.is_none());
+        let refused = ensure_collection_entries_keyed(&catalog)
+            .await
+            .expect_err("an entry without a name refuses boot");
+        assert!(
+            refused.to_string().contains("records no collection name"),
+            "{refused}"
+        );
+        let rekey_refused = rekey_collection_entries(&catalog)
+            .await
+            .expect_err("the re-key cannot derive a key either");
+        assert!(
+            rekey_refused
+                .to_string()
+                .contains("records no collection name"),
+            "{rekey_refused}"
+        );
+        // Nothing moved.
+        assert!(catalog.table_exists(&at).await.expect("exists"));
+    }
+
+    /// Review F8 / TD-TENANTID-1: an entry owned by a tenant id containing a
+    /// dot collides with another tenant's namespaced key on string-keyed
+    /// backends, so the boot check refuses it with the remedy text.
+    #[tokio::test]
+    async fn a_dotted_tenant_id_refuses_boot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let catalog = native_catalog(&tmp).await;
+        write_entry(
+            &catalog,
+            &id(&["default"], "dotted"),
+            "dotted",
+            "41",
+            Some("tenant:a.b"),
+        )
+        .await;
+        let misplaced = misplaced_collection_entries(&catalog).await.expect("scan");
+        assert_eq!(misplaced.len(), 1, "{misplaced:?}");
+        assert_eq!(misplaced[0].reason, MisplacedReason::DottedTenantId);
+        let refused = ensure_collection_entries_keyed(&catalog)
+            .await
+            .expect_err("a dotted tenant id refuses boot");
+        assert!(refused.to_string().contains("TD-TENANTID-1"), "{refused}");
+        let rekey_refused = rekey_collection_entries(&catalog)
+            .await
+            .expect_err("the re-key cannot place it either");
+        assert!(
+            rekey_refused.to_string().contains("TD-TENANTID-1"),
+            "{rekey_refused}"
+        );
+        assert!(
+            catalog
+                .table_exists(&id(&["default"], "dotted"))
+                .await
+                .expect("exists"),
+            "nothing moved"
+        );
+    }
+
+    /// Review F5: a re-key is a move, not a schema change — the entry's
+    /// recorded timestamps survive it.
+    #[tokio::test]
+    async fn rekey_preserves_the_recorded_timestamps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let catalog = native_catalog(&tmp).await;
+        let bare = id(&["default"], "ts");
+        write_entry(&catalog, &bare, "ts", "51", Some("tenant:acme")).await;
+        let before = catalog.get_table(&bare).await.expect("bare");
+        let (created, updated) = (before.created_at_ms, before.updated_at_ms);
+        assert_ne!(updated, 0, "the backend stamps a created/updated time");
+
+        move_collection_entry(&catalog, &bare, &id(&["acme", "default"], "ts"))
+            .await
+            .expect("move");
+        let after = catalog
+            .get_table(&id(&["acme", "default"], "ts"))
+            .await
+            .expect("moved");
+        assert_eq!(after.created_at_ms, created, "created_at_ms preserved");
+        assert_eq!(after.updated_at_ms, updated, "updated_at_ms preserved");
     }
 
     #[test]

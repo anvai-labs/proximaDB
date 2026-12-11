@@ -975,26 +975,51 @@ impl CollectionService {
         // it to that tenant's key. A tenant that already holds the name keeps
         // its own collection; this one stays the default tenant's.
         let to = Self::collection_asset_identifier(&record)?;
-        if to != from && catalog.table_exists(&to).await? {
-            warn!(
-                collection = %record.id,
-                tenant = %tenant,
-                "owner not assigned: the tenant already holds a collection named '{}'",
-                name
-            );
-            return Ok(false);
+        // TD-COLLNAME-1 (review F4): move FIRST, stamp second. The move fails
+        // clean when the tenant created the name meanwhile, leaving the entry
+        // untouched under its old key (still unattributed — no misplaced
+        // state). Stamping before the move would record the new owner on an
+        // entry that then cannot move: misplaced at a key whose target is
+        // taken, which `rekey-collections` refuses forever.
+        if to != from {
+            if catalog.table_exists(&to).await? {
+                warn!(
+                    collection = %record.id,
+                    tenant = %tenant,
+                    "owner not assigned: the tenant already holds a collection named '{}'",
+                    name
+                );
+                return Ok(false);
+            }
+            if let Err(e) = proximadb_catalog::collection_keys::move_collection_entry(
+                catalog.as_ref(),
+                &from,
+                &to,
+            )
+            .await
+            {
+                // The rename is atomic and failed, so nothing moved; the entry
+                // keeps its old key and stays unattributed. Not an error: the
+                // backfill simply does not claim this collection.
+                warn!(
+                    collection = %record.id,
+                    tenant = %tenant,
+                    error = %e,
+                    "owner not assigned: the name was taken while the entry was being moved"
+                );
+                return Ok(false);
+            }
         }
+        // Stamp the owner at the key the entry now lives at. If this fails
+        // after the move, the entry sits at the tenant's key unattributed:
+        // still recoverable (`rekey-collections` moves it back to the default
+        // tenant's key), and the boot check refuses until then — fail closed.
         if !self
-            .write_owner_metadata_in_place(&record, &from)
+            .write_owner_metadata_in_place(&record, &to)
             .await
             .context("Failed to record collection owner")?
         {
             return Ok(false);
-        }
-        if to != from {
-            proximadb_catalog::collection_keys::move_collection_entry(catalog.as_ref(), &from, &to)
-                .await
-                .with_context(|| format!("moving collection entry '{from}' to '{to}'"))?;
         }
         let _ = Self::bump_corpus_versions(tenant, &name).await;
         Ok(true)
@@ -1188,7 +1213,11 @@ impl CollectionService {
             });
         };
 
-        let response = self.delete_collection(collection_name).await?;
+        // TD-COLLNAME-1 (review F1): act on the record the tenant scoping
+        // resolved, never re-resolve the name system-wide — with two tenants
+        // holding the name, a system lookup by name refuses and this tenant's
+        // own delete would fail.
+        let response = self.delete_collection(&target.id).await?;
         // TD-TIER-1 SC3-2: the inner delete is the authoritative release
         // (keyed by the record it removed). This belt-and-braces release keys
         // the REQUEST tenant against the outer-resolved target — idempotent
@@ -6926,6 +6955,150 @@ mod tests {
             assert_eq!(again.error_code.as_deref(), Some("COLLECTION_EXISTS"));
         }
 
+        use proximadb_runtime::CollectionPort;
+        // TD-COLLNAME-1 review F1: with a sibling holding the same name, a
+        // tenant still deletes and updates ITS OWN collection by name — the
+        // action acts on the record the tenant scoping resolved, never
+        // re-resolves the name system-wide (which refuses on two holders).
+        {
+            let name = "shared_action";
+            let mut ids = std::collections::HashMap::new();
+            for tenant in ["acme", "globex"] {
+                let created = service.create_collection(&config(name, tenant)).await?;
+                assert!(created.success, "{tenant} creates {name}");
+                ids.insert(tenant, created.collection.expect("created").id);
+            }
+
+            // Delete by name: globex deletes its own; acme's survives.
+            let ctx = service.request_tenant_context(Some("globex"))?;
+            let deleted = service
+                .delete_collection_with_tenant_context(name, ctx.as_ref())
+                .await?;
+            assert!(
+                deleted.success,
+                "globex deletes its own {name}: {deleted:?}"
+            );
+            assert!(service.resolve(Tenant("globex"), name).await?.is_none());
+            assert!(
+                service.resolve(Tenant("acme"), name).await?.is_some(),
+                "acme's {name} survives globex's delete"
+            );
+
+            // Update by name through the port: acme updates its own.
+            CollectionPort::update_collection(&service, name, config(name, "acme"), Some("acme"))
+                .await
+                .expect("acme updates its own collection by name");
+            let updated = service.resolve(Tenant("acme"), name).await?;
+            assert_eq!(
+                updated.and_then(|c| c.config).map(|c| c.dimension),
+                Some(config(name, "acme").dimension),
+            );
+
+            // Deleting by ID is unchanged: acme deletes its own by id.
+            let ctx = service.request_tenant_context(Some("acme"))?;
+            let deleted = service
+                .delete_collection_with_tenant_context(&ids["acme"], ctx.as_ref())
+                .await?;
+            assert!(deleted.success, "acme deletes by id: {deleted:?}");
+        }
+
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 review F4: `assign_owner_if_unattributed` moves the entry
+    /// FIRST and stamps the owner second, so a tenant that already holds the
+    /// name leaves the source entry untouched (unattributed at its key). The
+    /// old order stamped the new owner at the OLD key first and only then
+    /// tried to move — a taken target stranded a stamped, misplaced entry the
+    /// boot check refuses and `rekey-collections` refuses forever.
+    #[tokio::test]
+    async fn owner_backfill_taken_target_leaves_the_entry_unstamped() -> Result<()> {
+        use proximadb_tenant::CollectionScope::Tenant;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().context("temp dir")?;
+        let temp_path = format!("file://{}", temp_dir.path().display());
+        let catalog_manager = Arc::new(CatalogManager::new());
+        catalog_manager
+            .create_native_catalog("default", &temp_path)
+            .await
+            .context("xcatalog")?;
+        let service = CollectionService::new(StorageConfig::default())
+            .await
+            .context("service")?
+            .with_catalog_manager(catalog_manager.clone());
+        let catalog = catalog_manager.default_catalog().await?;
+        let config = |name: &str, tenant: &str| CollectionConfig {
+            name: name.to_string(),
+            dimension: 8,
+            primary_index: Some("default".to_string()),
+            auto_index_selection: Some(false),
+            tags: vec![format!("tenant:{tenant}")],
+            ..Default::default()
+        };
+
+        // An unattributed collection under the default tenant's key.
+        let mut unattributed = config("adopt_me", "default");
+        unattributed.tags.clear();
+        let created = service.create_collection(&unattributed).await?;
+        assert!(created.success, "default creates adopt_me");
+
+        // The tenant already holds that name.
+        let taken = service
+            .create_collection(&config("adopt_me", "acme"))
+            .await?;
+        assert!(taken.success, "acme holds adopt_me");
+
+        // The backfill declines without stamping or moving anything.
+        let assigned = service
+            .assign_owner_if_unattributed("adopt_me", "acme")
+            .await?;
+        assert!(!assigned, "the backfill declines a taken target");
+
+        // The entry is exactly where it was, with no owner recorded.
+        let from = proximadb_catalog::collection_keys::collection_key("adopt_me", "default");
+        let schema = catalog.get_table(&from).await?;
+        assert_eq!(
+            schema.properties.get("collection.id").map(String::as_str),
+            Some(created.collection.as_ref().expect("created").id.as_str()),
+        );
+        assert!(
+            !schema.properties.contains_key("owner"),
+            "no owner was stamped at the old key"
+        );
+        // And the catalog is boot-clean: nothing misplaced anywhere.
+        let misplaced =
+            proximadb_catalog::collection_keys::misplaced_collection_entries(catalog.as_ref())
+                .await?;
+        assert!(
+            misplaced.is_empty(),
+            "a declined backfill must not strand a misplaced entry: {misplaced:?}"
+        );
+
+        // Control: with the name FREE, the same call succeeds and moves the
+        // entry (the positive shape the decline protects).
+        let mut unattributed2 = config("adopt_me_later", "default");
+        unattributed2.tags.clear();
+        assert!(service.create_collection(&unattributed2).await?.success);
+        let assigned = service
+            .assign_owner_if_unattributed("adopt_me_later", "globex")
+            .await?;
+        assert!(assigned, "the backfill claims a free name");
+        assert!(
+            service
+                .resolve(Tenant("globex"), "adopt_me_later")
+                .await?
+                .is_some(),
+            "the moved entry resolves for its new owner"
+        );
+        assert!(
+            service
+                .resolve(Tenant("default"), "adopt_me_later")
+                .await?
+                .is_none(),
+            "the default tenant no longer resolves the moved entry"
+        );
+
         Ok(())
     }
 
@@ -8722,13 +8895,15 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         config: crate::proto::proximadb_v1::CollectionConfig,
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::Collection> {
-        // Scoped to the request tenant (no tenant ⇒ deny).
-        if self.collection_for_tenant(id, tenant_id).await?.is_none() {
-            return Err(
-                proximadb_search_types::client_argument::CollectionNotFound::new(id).into(),
-            );
-        }
-        let resp = CollectionService::update_collection(self, id, Some(config)).await?;
+        // Scoped to the request tenant (no tenant ⇒ deny). TD-COLLNAME-1
+        // (review F1): the update must act on the record the tenant scoping
+        // resolved (by id) — re-resolving the caller's identifier system-wide
+        // would refuse when another tenant holds the same name.
+        let target = self
+            .collection_for_tenant(id, tenant_id)
+            .await?
+            .ok_or(proximadb_search_types::client_argument::CollectionNotFound::new(id))?;
+        let resp = CollectionService::update_collection(self, &target.id, Some(config)).await?;
         resp.collection.ok_or_else(|| {
             anyhow::anyhow!(
                 "update_collection returned no collection: error_code={:?}",

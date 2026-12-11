@@ -69,12 +69,13 @@ All gates are **presence-based** (set to any value = on) and **default-OFF**.
 | unset = pure legacy name-keyed paths
 
 | `PROXIMADB_CATALOG_TENANT_NAMESPACES`
-| **Tenant isolation for collections.** Stores a collection's catalog asset under a
-  tenant-prefixed namespace `[tenant, ...levels]` (the same convention the DDL/DML
-  path already uses), so two tenants' identically-named namespaces stay structurally
-  distinct instead of colliding on the bare `levels.join(".")` key. The read path is
-  unchanged (collection lookup enumerates all namespaces and matches by identity).
-| unset = bare namespaces (single-tenant behaviour)
+| **RETIRED (TD-COLLNAME-1 PR-1, 2026-12-12).** Tenant-keyed catalog entries are now
+unconditional: a collection's entry lives at `[tenant, ...levels, name]` for EVERY
+tenant, the default one included, and a name is unique per tenant. There is no gate
+and no bare-key read fallback; an entry under any other key refuses boot until
+`proximadb-migrate rekey-collections` moves it (see
+`docs/10-quality/td/TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc`).
+| retired; kept here so a stale env var in a deploy config is recognizable (it does nothing)
 
 | object-store catalog URL (no env)
 | `s3://` / `gs://` / `az://` catalog URLs now persist durably by routing catalog
@@ -104,8 +105,8 @@ bytes). Consequences:
 tenant's bare-minimum system namespace (`[tenant, "default"]`, recorded with its
 `tenant_id`) so the first list/collection for a freshly signed-up tenant does not hit
 a cold namespace. It is **idempotent** (a re-signup is a no-op; a partial failure is
-safe to retry) and a **no-op unless `PROXIMADB_CATALOG_TENANT_NAMESPACES` is on** and
-a catalog is configured. Exposed as a `CollectionService` method + a catalog-only
+safe to retry) and runs whenever a catalog is configured — the former gate
+(`PROXIMADB_CATALOG_TENANT_NAMESPACES`) is retired with TD-COLLNAME-1 PR-1. Exposed as a `CollectionService` method + a catalog-only
 free function; wiring it into a production signup endpoint is a follow-up (no such
 endpoint exists today).
 
@@ -116,8 +117,9 @@ endpoint exists today).
 . **`PROXIMADB_CATALOG_OBJECT_ID_PATHS`**: turn on the storage cutover. Existing
   catalogs rebuild the durable index once, then dual-write. Verify reads/lists, then
   soak — rollback is free.
-. **`PROXIMADB_CATALOG_TENANT_NAMESPACES`**: turn on tenant isolation for new
-  collections. Call `provision_tenant_system_catalog` at tenant onboarding.
+. **Tenant-keyed collection entries (TD-COLLNAME-1 PR-1)**: unconditional — no
+  gate to turn on. Existing catalogs whose entries predate it must run
+  `proximadb-migrate rekey-collections` once; the server refuses to boot until then.
 
 == Status & pointers
 

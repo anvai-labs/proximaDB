@@ -823,6 +823,22 @@ impl SharedServices {
     /// Open the server's default catalog backend into `catalog_manager` (when
     /// none is registered yet) and designate it the default. Shared by the
     /// server boot and `proximadb-migrate`, so both open the same catalog.
+    /// TD-COLLNAME-1: collection names are unique per tenant and every
+    /// collection's catalog entry is keyed by its owning tenant. An entry
+    /// written under another key would be invisible to its owner (there is
+    /// no read fallback), so refuse to serve until it is re-keyed. Fail
+    /// closed (review F11): a catalog that cannot be opened at boot is a
+    /// boot failure, not a skipped check.
+    pub async fn ensure_collection_entries_keyed_at_boot(
+        catalog_manager: &crate::catalog::CatalogManager,
+    ) -> Result<()> {
+        let catalog = catalog_manager
+            .default_catalog()
+            .await
+            .context("TD-COLLNAME-1 boot check: the default catalog is not available")?;
+        proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref()).await
+    }
+
     pub async fn register_default_catalog(
         catalog_manager: &crate::catalog::CatalogManager,
         storage_config: &crate::core::config::StorageConfig,
@@ -1126,14 +1142,7 @@ impl SharedServices {
             .await;
 
         Self::register_default_catalog(&catalog_manager, storage_config, opt_config).await?;
-        // TD-COLLNAME-1: collection names are unique per tenant and every
-        // collection's catalog entry is keyed by its owning tenant. An entry
-        // written under another key would be invisible to its owner (there is
-        // no read fallback), so refuse to serve until it is re-keyed.
-        if let Ok(catalog) = catalog_manager.default_catalog().await {
-            proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref())
-                .await?;
-        }
+        Self::ensure_collection_entries_keyed_at_boot(&catalog_manager).await?;
 
         // TD-ABAC-11 / ADR-087: make the policy-lookup key total before any
         // authenticated request can reach an armed enforcer. This is an
@@ -4554,5 +4563,75 @@ mod warehouse_root_tests {
         );
         assert_eq!(resolved.url, "file:///data/warehouse");
         assert!(!resolved.from_override);
+    }
+}
+
+#[cfg(test)]
+mod td_collname_boot_check_tests {
+    use super::*;
+
+    /// TD-COLLNAME-1 review F11: the boot check fails closed. A catalog that
+    /// cannot be opened is a boot failure, not a skipped check; a catalog with
+    /// a misplaced collection entry refuses boot naming the re-key command;
+    /// a clean catalog boots.
+    #[tokio::test]
+    async fn boot_check_fails_closed() {
+        // No default catalog registered: an error, never a skip.
+        let manager = crate::catalog::CatalogManager::new();
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("an unopenable catalog refuses boot");
+        assert!(refused.to_string().contains("boot check"), "{refused}");
+
+        // A clean catalog passes.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = crate::catalog::CatalogManager::new();
+        manager
+            .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
+            .await
+            .expect("catalog");
+        manager
+            .set_default_catalog("default")
+            .await
+            .expect("default");
+        SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect("a clean catalog boots");
+
+        // A misplaced collection entry refuses, naming the remedy.
+        let catalog = manager.default_catalog().await.expect("catalog");
+        let bare =
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "x".to_string());
+        let mut schema = proximadb_catalog::CatalogTableSchema::new("x".to_string()).with_column(
+            proximadb_catalog::CatalogColumn::new(
+                1,
+                "id",
+                proximadb_data_model::ProximaType::Int64,
+            ),
+        );
+        schema.properties.insert(
+            proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY.to_string(),
+            "61".to_string(),
+        );
+        schema.properties.insert(
+            proximadb_catalog::collection_keys::COLLECTION_NAME_PROPERTY.to_string(),
+            "x".to_string(),
+        );
+        schema
+            .properties
+            .insert("tags".to_string(), "tenant:acme".to_string());
+        catalog
+            .create_table(&bare, schema)
+            .await
+            .expect("misplaced entry");
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("a misplaced entry refuses boot");
+        assert!(
+            refused
+                .to_string()
+                .contains("proximadb-migrate --config <server config> rekey-collections"),
+            "{refused}"
+        );
     }
 }

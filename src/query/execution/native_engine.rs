@@ -250,6 +250,7 @@ pub(crate) async fn run_native_over_parquet(
 /// already emits the final result row (footer `MIN`/`MAX`/`COUNT`), recording the
 /// `native-vectorized` compute + route sample like the scan path. No plan lowering
 /// — the aggregate is elided, so there is no scan and no HashAggregate.
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 pub(crate) async fn run_native_source_only(
     source: Box<dyn proximadb_execution_contracts::ExecutionOperator>,
 ) -> Result<Option<ExecutionPipelineResult>, ExecutionError> {
