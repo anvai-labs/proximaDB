@@ -1567,11 +1567,26 @@ impl NativeCatalog {
                     {
                         continue;
                     }
-                    if !entry.metadata.is_directory
-                        && let Some(stem) = entry.name.strip_suffix(".json")
-                    {
-                        stems.push(stem.to_string());
+                    let mut name = entry.name;
+                    if entry.metadata.is_directory || !name.ends_with(".json") {
+                        continue;
                     }
+                    // S3 and Azure list the encoded object key. Undo exactly
+                    // one layer before get_table encodes the logical name again.
+                    // GCS and local listings already contain the raw name.
+                    if entry.url.starts_with("s3://") || entry.url.starts_with("az://") {
+                        use object_store::path::Path;
+                        let decoded = Path::from_url_path(&name)
+                            .map_err(|e| anyhow!("invalid catalog object name '{name}': {e}"))?;
+                        anyhow::ensure!(
+                            decoded.parts_count() == 1
+                                && Path::from(decoded.as_ref()).as_ref() == name,
+                            "noncanonical catalog object name '{name}'"
+                        );
+                        name = decoded.into();
+                    }
+                    name.truncate(name.len() - ".json".len());
+                    stems.push(name);
                 }
             }
         }
@@ -3707,11 +3722,9 @@ mod tests {
 
     use crate::testfs::{IoFault, MemFs};
 
-    #[tokio::test]
-    async fn native_listing_keeps_recursive_cloud_results_in_their_namespace() -> Result<()> {
-        use crate::collection_keys::{ensure_collection_entries_keyed, rekey_collection_entries};
-
-        for (scheme, listed) in [
+    fn cloud_listing_stores() -> impl Iterator<Item = (String, Option<Arc<dyn FileSystem>>)> {
+        [
+            ("s3", "s3"),
             ("s3a", "s3"),
             ("az", "az"),
             ("adls", "az"),
@@ -3719,19 +3732,81 @@ mod tests {
             ("azure", "az"),
             ("gcs", "gs"),
             ("gs", "gs"),
-        ] {
-            let fs = Arc::new(MemFs::with_recursive_listing(listed));
-            let open = || {
-                NativeCatalog::new_with_filesystem(
-                    "test".into(),
-                    NativeCatalogConfig {
-                        storage_url: format!("{scheme}://bucket/catalog#1/"),
-                        ..Default::default()
-                    },
-                    Arc::new(CatalogCache::new(64, 60)),
-                    Some(fs.clone()),
-                )
-            };
+        ]
+        .into_iter()
+        .map(|(scheme, listed)| {
+            let fs: Arc<dyn FileSystem> = Arc::new(MemFs::with_recursive_listing(listed));
+            (format!("{scheme}://bucket/catalog#1/"), Some(fs))
+        })
+    }
+
+    async fn open_listing_store(
+        (storage_url, fs): &(String, Option<Arc<dyn FileSystem>>),
+    ) -> Result<NativeCatalog> {
+        NativeCatalog::new_with_filesystem(
+            "test".into(),
+            NativeCatalogConfig {
+                storage_url: storage_url.clone(),
+                ..Default::default()
+            },
+            Arc::new(CatalogCache::new(64, 60)),
+            fs.clone(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn native_listing_preserves_distinct_encoded_names_across_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = (format!("file://{}", tmp.path().display()), None);
+        for store in cloud_listing_stores().chain([local]) {
+            let open = || open_listing_store(&store);
+            let cat = open().await?;
+            let ns = vec!["default".to_string()];
+            cat.create_namespace(&ns, HashMap::new()).await?;
+            let mut expected = Vec::new();
+            for name in ["sales#1", "sales%231", "café"] {
+                let id = TableIdentifier::new(ns.clone(), name);
+                let schema = cat.create_table(&id, schema_with_id_col(name)).await?;
+                expected.push((name.to_string(), schema.object_id));
+            }
+            drop(cat);
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(false);
+            let mut found = Vec::new();
+            for id in cat.list_tables(&ns).await? {
+                found.push((id.name.clone(), cat.get_table(&id).await?.object_id));
+            }
+            expected.sort();
+            found.sort();
+            assert_eq!(found, expected, "{}", store.0);
+            crate::collection_keys::ensure_collection_entries_keyed(&cat).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_rejects_noncanonical_encoded_names() -> Result<()> {
+        // Inject raw provider basenames that cannot come from a single
+        // catalog key. They must neither alias another table nor disappear.
+        for name in ["sales%2F1", "sales%31", "sales%FF"] {
+            let fs: Arc<dyn FileSystem> = Arc::new(MemFs::default());
+            let cat = open_listing_store(&("s3://bucket/catalog".into(), Some(fs))).await?;
+            let id = TableIdentifier::new(vec!["default".into()], name);
+            cat.io_write(&NativeCatalog::table_metadata_rel(&id), b"{}")
+                .await?;
+            let error = cat.list_tables(&id.namespace).await.unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_keeps_recursive_cloud_results_in_their_namespace() -> Result<()> {
+        use crate::collection_keys::{ensure_collection_entries_keyed, rekey_collection_entries};
+
+        for store in cloud_listing_stores() {
+            let open = || open_listing_store(&store);
             let cat = open().await?;
             let parent = vec!["default".to_string()];
             let nested = TableIdentifier::new(vec!["default".into(), "sales".into()], "orders");

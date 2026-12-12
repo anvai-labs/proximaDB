@@ -112,17 +112,16 @@ impl FileSystem for MemFs {
             let Some(rest) = key.strip_prefix(prefix) else {
                 continue;
             };
-            let (name, url) = if let Some(scheme) = self.recursive_list_scheme {
+            let url = if let Some(scheme) = self.recursive_list_scheme {
                 // Cloud listings can return all prefix matches with just the
                 // basename in `name` and the provider's canonical scheme in `url`.
                 let (_, path) = key
                     .split_once("://")
                     .ok_or_else(|| FilesystemError::InvalidPath(key.clone()))?;
-                let url = match scheme {
+                match scheme {
                     "s3" | "az" => format!("{scheme}://{}", object_store::path::Path::from(path)),
                     _ => format!("{scheme}://{path}"),
-                };
-                (key.rsplit('/').next().unwrap_or(key), url)
+                }
             } else {
                 let Some(name) = rest.strip_prefix('/') else {
                     continue;
@@ -130,10 +129,10 @@ impl FileSystem for MemFs {
                 if name.is_empty() || name.contains('/') {
                     continue;
                 }
-                (name, key.clone())
+                key.clone()
             };
             entries.push(proximadb_storage_filesystem_types::DirEntry {
-                name: name.to_string(),
+                name: url.rsplit('/').next().unwrap_or(&url).to_string(),
                 url,
                 metadata: proximadb_storage_filesystem_types::FsFileMetadata::default(),
             });
