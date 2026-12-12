@@ -135,6 +135,21 @@ Before the measured arm, three 20k SIFT scout runs exposed and closed four furth
   allowing `perf-a` to age out alongside `perf-b`. Fixed by loading disjoint uncached
   `keepalive_queries` from `sift_query.fvecs` after the measured query slice.
 
+=== Verifying a new run
+
+For a live run, supply a remote storage URL or a MinIO endpoint.
+Use a fresh storage prefix and keep a local copy of its data tree synchronized
+while the bed runs. Pass the root of that copy as `--usage-mirror`. The harness
+reads the copy at each release check. It does not fetch or synchronize objects.
+A lagging mirror can fail qualification. Without a mirror the harness reports
+remote accrual as unchecked.
+
+The current verifier matches the original grant and release reason for idle
+reclamation, drop and recreation. It checks ledger boundaries, record identity,
+byte units and sequence order within one producer epoch. A zero-duration grant
+needs no interval. These checks apply to new runs. The historical run below
+still lacks its final four seconds of usage evidence.
+
 === Provenance & parameters (n=1, local MinIO S3 emulator)
 
 * **Window (UTC):** `2026-12-12T13:33:38Z` .. `2026-12-12T13:54:59Z` (21 min 21 s wall time)

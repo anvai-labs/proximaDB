@@ -405,11 +405,24 @@ def live_grant_for(ledger: dict, tenant: str, collection_id: str) -> dict | None
     return None
 
 
-def any_grant_for(ledger: dict, collection_id: str) -> dict | None:
-    for grant in ledger.get("grants", []):
-        if grant.get("collection_id") == collection_id:
-            return grant
-    return None
+def released_grant(ledger: dict, original: dict | None, reason: str) -> dict | None:
+    """Only the original grant's terminal transition is proof of release."""
+    if not original or not original.get("id"):
+        return None
+    matches = [g for g in ledger.get("grants", []) if g.get("id") == original["id"]]
+    if len(matches) != 1:
+        return None
+    grant = matches[0]
+    if grant_state_label(grant.get("state")) != "Released":
+        return None
+    for key in ("tenant_id", "collection_id", "bytes", "created_unix_secs"):
+        if key not in original or grant.get(key) != original[key]:
+            raise BedError(f"grant changed {key} on release")
+    if grant.get("release_reason") != reason:
+        raise BedError(
+            f"expected {reason} release, got {grant.get('release_reason')!r}"
+        )
+    return grant
 
 
 def ledger_view(ledger: dict, overhead_factor: float, note: str) -> dict:
@@ -570,7 +583,8 @@ def resolve_dataset(
             "note": "synthetic corpus; truth is in-slice brute force",
         }
 
-    sift_dir = args.sift_dir or Path(os.environ.get("SIFT_DIR", ""))
+    configured = os.environ.get("SIFT_DIR")
+    sift_dir = args.sift_dir or (Path(configured) if configured else None)
     base_path = args.base_path or (sift_dir / "sift_base.fvecs" if sift_dir else None)
     query_path = args.query_path or (
         sift_dir / "sift_query.fvecs" if sift_dir else None
@@ -740,8 +754,8 @@ class OwnedServer:
         minio_endpoint: str | None,
         s3_region: str,
     ) -> None:
-        self.binary = binary
-        self.config = config
+        self.binary = binary.resolve()
+        self.config = config.resolve()
         self.server = server
         self.log_path = log_path
         self.metering_interval_secs = metering_interval_secs
@@ -1307,12 +1321,42 @@ def usage_records(storage_root: Path, pool_id: str) -> list[dict]:
     ):
         try:
             payload = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(payload, dict):
-            payload["storage_tenant"] = path.relative_to(storage_root).parts[1]
-            records.append(payload)
+        except (OSError, ValueError) as exc:
+            raise BedError(f"unreadable usage object: {path}") from exc
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("grant_id"), str
+        ):
+            raise BedError(f"unidentified usage object: {path}")
+        payload["storage_tenant"] = path.relative_to(storage_root).parts[1]
+        payload["storage_key"] = path.name
+        records.append(payload)
     return records
+
+
+def _integer(value: object, *, signed: bool) -> bool:
+    # JSON booleans and integral-looking floats do not decode as Rust integers.
+    if type(value) is not int:
+        return False
+    return -(1 << 63) <= value < (1 << 63) if signed else 0 <= value < (1 << 64)
+
+
+def valid_usage(record: dict, grant: dict) -> bool:
+    """Mirror ReservationUsageRecord and reservation_usage_object_url in Rust."""
+    return (
+        type(record.get("schema_version")) is int
+        and record["schema_version"] == 1
+        and record.get("kind") == "tier1_reservation_usage"
+        and record.get("unit") == "bytes"
+        and record.get("tenant_id") == record["storage_tenant"] == grant["tenant_id"]
+        and record.get("pool_id") == POOL_ID
+        and record.get("reserved_bytes") == grant["bytes"]
+        and all(
+            _integer(record.get(k), signed=False)
+            for k in ("reserved_bytes", "producer_epoch", "sequence")
+        )
+        and record["storage_key"]
+        == f"usage-{record['producer_epoch']}-{record['sequence']}.json"
+    )
 
 
 def contiguous_accrual(
@@ -1321,16 +1365,16 @@ def contiguous_accrual(
     """Idle-accrual evidence: this grant's intervals tile its live lifetime
     without gaps or overlaps (coalesced-interval semantics). Absent records
     are disclosed as None, not failed."""
-    mine = sorted(
-        (
-            int(record.get("interval_start_unix_secs", 0)),
-            int(record.get("interval_end_unix_secs", 0)),
-        )
-        for record in records
-        if record.get("grant_id") == grant_id
-    )
+    selected = [r for r in records if r.get("grant_id") == grant_id]
+    mine = [
+        (r.get("interval_start_unix_secs"), r.get("interval_end_unix_secs"))
+        for r in selected
+    ]
     if not mine:
         return {"records": 0, "contiguous": None}
+    if not all(_integer(t, signed=True) for span in mine for t in span):
+        return {"records": len(mine), "contiguous": False}
+    mine.sort()
     gaps = sum(
         1
         for (_start_a, end_a), (start_b, _end_b) in zip(mine, mine[1:], strict=False)
@@ -1353,8 +1397,15 @@ def accrual_receipt(
     storage_url: str, grant: dict, usage_mirror: Path | None = None
 ) -> dict:
     """Compare a released grant against durable intervals when locally readable."""
-    created = int(grant["created_unix_secs"])
-    released = int(grant["last_interval_end_unix_secs"])
+    created = grant["created_unix_secs"]
+    released = grant["last_interval_end_unix_secs"]
+    if not (
+        _integer(created, signed=True)
+        and _integer(released, signed=True)
+        and _integer(grant.get("bytes"), signed=False)
+        and created <= released
+    ):
+        raise BedError("invalid grant ledger boundaries or byte count")
     receipt = {
         "grant_id": grant["id"],
         "tenant_id": grant["tenant_id"],
@@ -1382,14 +1433,20 @@ def accrual_receipt(
         if record.get("grant_id") == grant["id"]
     ]
     coverage = contiguous_accrual(records, grant["id"], created, released)
-    if not records or any(
-        record.get("tenant_id") != grant["tenant_id"]
-        or record["storage_tenant"] != grant["tenant_id"]
-        or record.get("pool_id") != POOL_ID
-        or record.get("reserved_bytes") != grant["bytes"]
-        for record in records
-    ):
+    if not records:
+        # close_open_interval emits nothing for a same-second release.
+        coverage["contiguous"] = created == released
+    elif not all(valid_usage(r, grant) for r in records):
         coverage["contiguous"] = False
+    elif coverage["contiguous"]:
+        # Sequence gaps are legal when grants interleave. Epoch changes
+        # mark unobserved restart gaps even if clock boundaries happen to meet.
+        ordered = sorted(records, key=lambda r: r["interval_start_unix_secs"])
+        coverage["contiguous"] = all(
+            prev["producer_epoch"] == cur["producer_epoch"]
+            and prev["sequence"] < cur["sequence"]
+            for prev, cur in zip(ordered, ordered[1:], strict=False)
+        )
     return {**receipt, **coverage}
 
 
@@ -1583,6 +1640,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     root = args.root.resolve()
+    args.binary = args.binary.resolve()
     if args.skip_ingest and not args.prior_result:
         raise SystemExit("--skip-ingest requires --prior-result")
     if args.skip_ingest and args.dry_run:
@@ -1590,7 +1648,7 @@ def main() -> int:
             "--dry-run starts nothing; --skip-ingest is meaningless with it"
         )
 
-    config_out = args.config_out or (root / "config.toml")
+    config_out = (args.config_out or (root / "config.toml")).resolve()
     # Resolve before interpolating into the TOML and recording: a relative
     # --data-dir must not depend on the spawned server inheriting the bed cwd,
     # and result.json must name the absolute path the server actually uses.
@@ -2162,7 +2220,7 @@ def main() -> int:
             failures.append(
                 "idle_reclaim: perf-b holds no live grant before the idle phase"
             )
-            grant_b = any_grant_for(pre_idle, perf_b_id) or {}
+            grant_b = {}
         idle_started_wall = int(time.time())
         result["ledger"]["idle_phase"] = {
             "grant_id": grant_b.get("id"),
@@ -2191,11 +2249,8 @@ def main() -> int:
                     args.top_k,
                 )
             )
-            grant_now = any_grant_for(read_ledger(pool_dir), perf_b_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), grant_b, "idle_reclaim")
+            if grant_now is not None:
                 reclaimed_at = grant_now
                 break
             time.sleep(poll_interval)
@@ -2255,7 +2310,8 @@ def main() -> int:
         before_drop = read_ledger(pool_dir)
         pre_drop = ledger_view(before_drop, args.overhead_factor, "before drop phase")
         perf_a_id = collection_ids["sc6-perf-a"]["perf-a"]
-        if live_grant_for(before_drop, "sc6-perf-a", perf_a_id) is None:
+        grant_a = live_grant_for(before_drop, "sc6-perf-a", perf_a_id)
+        if grant_a is None:
             failures.append("idle_reclaim: perf-a control grant missing before drop")
 
         # Balanced drop: never touches the ledger (no grant exists).
@@ -2278,11 +2334,8 @@ def main() -> int:
         deadline = time.monotonic() + 60
         released_a: dict | None = None
         while time.monotonic() < deadline:
-            grant_now = any_grant_for(read_ledger(pool_dir), perf_a_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), grant_a, "explicit")
+            if grant_now is not None:
                 released_a = grant_now
                 break
             time.sleep(POLL_SECONDS)
@@ -2337,16 +2390,17 @@ def main() -> int:
                 f"{after_recreate['charged_effective']} != "
                 f"{pre_drop['charged_effective']} (double charge or leak)"
             )
+        released_recreated = None
         delete_collection(server, "sc6-perf-a", recreated_id)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            grant_now = any_grant_for(read_ledger(pool_dir), recreated_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), re_admitted, "explicit")
+            if grant_now is not None:
+                released_recreated = grant_now
                 break
             time.sleep(POLL_SECONDS)
+        if released_recreated is None:
+            failures.append("drop_release: recreated grant missing explicit release")
         final_ledger = snapshot_ledger("final")
         result["ledger"]["final"] = final_ledger
         # Every grant created in this bed is terminally Released by now — any
@@ -2360,10 +2414,16 @@ def main() -> int:
 
         # Release parks the final interval until the next metering tick.
         # Give the writer a full cadence before stopping the owned server.
-        if released_a is not None:
+        if released_a is not None or released_recreated is not None:
             time.sleep(args.metering_interval_secs + POLL_SECONDS)
-            accrual = accrual_receipt(storage_url, released_a, args.usage_mirror)
-            result["ledger"]["drop_phase"]["accrual_records"] = accrual
+        for arm, released in (
+            ("drop_phase", released_a),
+            ("recreate_arm", released_recreated),
+        ):
+            if released is None:
+                continue
+            accrual = accrual_receipt(storage_url, released, args.usage_mirror)
+            result["ledger"][arm]["accrual_records"] = accrual
             if accrual["contiguous"] is False:
                 failures.append(
                     f"drop_release: usage disagrees with ledger ({accrual})"

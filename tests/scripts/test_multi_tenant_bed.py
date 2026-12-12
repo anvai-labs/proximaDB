@@ -196,8 +196,8 @@ class TestMultiTenantBedHarness(unittest.TestCase):
                 lambda *_: (404, "application/json", '{"error":"not found"}')
             ) as stub:
                 server = bed.OwnedServer(
-                    binary=fake_bin,
-                    config=cfg,
+                    binary=Path(os.path.relpath(fake_bin)),
+                    config=Path(os.path.relpath(cfg)),
                     server=stub.url,
                     log_path=root / "server.log",
                     metering_interval_secs=15,
@@ -577,6 +577,42 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             self.assertEqual(plan["storage_url"], "s3://dry-run-placeholder")
             self.assertTrue(plan["storage_placeholder"])
 
+    def test_default_dry_run_does_not_open_sift_files(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(sys, "argv", ["bed", "--dry-run", "--root", tmp]),
+            mock.patch.dict(os.environ, {"SIFT_DIR": ""}),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(bed.main(), 0)
+
+    def test_released_grant_requires_original_id_and_reason(self):
+        original = dict(
+            id="g", collection_id="c", tenant_id="a", bytes=40, created_unix_secs=1
+        )
+        released = dict(original, state="Released", release_reason="explicit")
+        stale = dict(released, id="stale")
+        ledger = {"grants": [stale, released]}
+        self.assertEqual(bed.released_grant(ledger, original, "explicit"), released)
+        self.assertIsNone(bed.released_grant({"grants": [stale]}, original, "explicit"))
+        with self.assertRaisesRegex(bed.BedError, "idle_reclaim"):
+            bed.released_grant(ledger, original, "idle_reclaim")
+        with self.assertRaisesRegex(bed.BedError, "changed tenant_id"):
+            bed.released_grant(ledger, dict(original, tenant_id="b"), "explicit")
+
+    def test_same_second_release_needs_no_accrual_object(self):
+        grant = dict(
+            id="g",
+            tenant_id="a",
+            bytes=40,
+            created_unix_secs=8,
+            last_interval_end_unix_secs=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = bed.accrual_receipt("s3://bench", grant, Path(tmp))
+            self.assertIs(receipt["contiguous"], True)
+            self.assertEqual(receipt["records"], 0)
+
     def test_real_placement_can_verify_mirrored_usage_and_reject_short_tail(self):
         grant = {
             "id": "g",
@@ -598,6 +634,11 @@ class TestMultiTenantBedHarness(unittest.TestCase):
                             "grant_id": "g",
                             "tenant_id": "a",
                             "pool_id": bed.POOL_ID,
+                            "schema_version": 1,
+                            "kind": "tier1_reservation_usage",
+                            "unit": "bytes",
+                            "producer_epoch": 1,
+                            "sequence": 0,
                             "reserved_bytes": 40,
                             "interval_start_unix_secs": 1,
                             "interval_end_unix_secs": end,
@@ -607,6 +648,67 @@ class TestMultiTenantBedHarness(unittest.TestCase):
                 receipt = bed.accrual_receipt("s3://bench", grant, root)
                 self.assertIs(receipt["contiguous"], expected)
                 self.assertEqual(receipt["evidence"], "local_mirror")
+
+    def test_mirror_requires_the_writer_schema_and_object_identity(self) -> None:
+        grant = {
+            "id": "g",
+            "tenant_id": "a",
+            "created_unix_secs": 10,
+            "last_interval_end_unix_secs": 30,
+            "bytes": 40,
+        }
+        first = {
+            "schema_version": 1,
+            "kind": "tier1_reservation_usage",
+            "tenant_id": "a",
+            "pool_id": bed.POOL_ID,
+            "grant_id": "g",
+            "reserved_bytes": 40,
+            "unit": "bytes",
+            "interval_start_unix_secs": 10,
+            "interval_end_unix_secs": 20,
+            "producer_epoch": 1,
+            "sequence": 0,
+        }
+        second = dict(
+            first, sequence=2, interval_start_unix_secs=20, interval_end_unix_secs=30
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "data/a/_metering/reservations" / bed.POOL_ID
+            folder.mkdir(parents=True)
+            (folder / "usage-1-0.json").write_text(json.dumps(first))
+            tail = folder / "usage-1-2.json"
+
+            def verified() -> bool:
+                return bed.accrual_receipt("s3://bench", grant, root)["contiguous"]
+
+            # The authority can also emit intervals for another grant.
+            tail.write_text(json.dumps(second))
+            self.assertTrue(verified())
+            for field, bad in [
+                ("sequence", 0),
+                ("sequence", 2.0),
+                ("producer_epoch", 2),
+                ("producer_epoch", True),
+                ("unit", "rows"),
+                ("kind", "ksu_storage_snapshot"),
+                ("schema_version", True),
+                ("schema_version", 2),
+                ("reserved_bytes", 40.0),
+                ("interval_start_unix_secs", 20.999),
+                ("interval_end_unix_secs", "30"),
+                ("interval_start_unix_secs", None),
+            ]:
+                with self.subTest(field=field, bad=bad):
+                    tail.write_text(json.dumps(dict(second, **{field: bad})))
+                    self.assertIs(verified(), False)
+            # An epoch change breaks evidence even when clock boundaries touch.
+            tail.unlink()
+            (folder / "usage-2-0.json").write_text(
+                json.dumps(dict(second, producer_epoch=2, sequence=0))
+            )
+            self.assertIs(verified(), False)
 
     def test_accrual_receipt_checks_tenant_and_labels_remote(self) -> None:
         grant = {
@@ -629,6 +731,11 @@ class TestMultiTenantBedHarness(unittest.TestCase):
                 "grant_id": "a",
                 "tenant_id": "sc6-perf-a",
                 "pool_id": bed.POOL_ID,
+                "schema_version": 1,
+                "kind": "tier1_reservation_usage",
+                "unit": "bytes",
+                "producer_epoch": 1,
+                "sequence": 0,
                 "reserved_bytes": 42,
                 "interval_start_unix_secs": 10,
                 "interval_end_unix_secs": 30,

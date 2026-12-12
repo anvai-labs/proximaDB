@@ -1697,7 +1697,7 @@ asserted_in = [
   "docs/10-quality/td/TD-TIER-1-collection-storage-policy-and-residency.adoc",
 ]
 bench_source = "scripts/bench/multi_tenant_bed.py"
-bench_command = "AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… python3 scripts/bench/multi_tenant_bed.py --binary target/release-server/proximadb-server --root /home/vsingh/bench-beds/sc6-2c-sift1m-20261212 --minio-endpoint http://127.0.0.1:12100 --minio-bucket sc6-2c-sift1m-20261212 --sift-dir /home/vsingh/sift1m --rows-per-tenant 300000 --queries 1000 --duration-secs 120 --idle-reclaim-secs 600 --idle-reclaim-min-lifetime-secs 540 --metering-interval-secs 15 --stable-secs 30 --pool-allocatable-gb 3.0 --pool-grant-gb 1.0"
+bench_command = "AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… python3 scripts/bench/multi_tenant_bed.py --binary \"$PWD/target/release-server/proximadb-server\" --root /home/vsingh/bench-beds/sc6-2c-sift1m-20261212 --minio-endpoint http://127.0.0.1:12100 --minio-bucket sc6-2c-sift1m-20261212 --sift-dir /home/vsingh/sift1m --rows-per-tenant 300000 --queries 1000 --duration-secs 120 --idle-reclaim-secs 600 --idle-reclaim-min-lifetime-secs 540 --metering-interval-secs 15 --stable-secs 30 --pool-allocatable-gb 3.0 --pool-grant-gb 1.0"
 artifact = "docs/history/evidence/TIER1_SC6_2C_MULTI_TENANT_SOAK_2026_11_06.adoc"
 hardware = "Linux WSL2 x86_64, 16 vCPU, 125 GiB RAM (103 GiB available), 165 GiB free disk; local MinIO S3 emulator on 127.0.0.1:12100"
 date = "2026-12-12"
