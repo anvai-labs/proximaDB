@@ -2369,9 +2369,11 @@ async fn tpc_perf_ledger() {
         let server = TestPgServer::start().await.expect("server start (tpch)");
         // Override the process billing observer (installed by db.start()) with
         // a collector that captures each query's snapshot for this harness.
-        io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-            CAPTURE.lock().expect("capture lock").push(snap.clone());
-        })));
+        io_trace::set_billing_observer(Some(Box::new(
+            |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+                CAPTURE.lock().expect("capture lock").push(snap.clone());
+            },
+        )));
         let client = connect(&server).await;
         let tpch_stats = run_benchmark(
             &client,
@@ -2408,9 +2410,11 @@ async fn tpc_perf_ledger() {
         let server = TestPgServer::start().await.expect("server start (tpcds)");
         // Override the process billing observer (installed by db.start()) with
         // a collector that captures each query's snapshot for this harness.
-        io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-            CAPTURE.lock().expect("capture lock").push(snap.clone());
-        })));
+        io_trace::set_billing_observer(Some(Box::new(
+            |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+                CAPTURE.lock().expect("capture lock").push(snap.clone());
+            },
+        )));
         let client = connect(&server).await;
         let tpcds_stats = run_benchmark(
             &client,
@@ -2766,9 +2770,11 @@ async fn materialize_publishes_clustered_row_groups() {
     let server = TestPgServer::start().await.expect("server start");
     // Override the process billing observer (installed by db.start()) with
     // a collector that captures each query's snapshot for this harness.
-    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-        CAPTURE.lock().expect("capture lock").push(snap.clone());
-    })));
+    io_trace::set_billing_observer(Some(Box::new(
+        |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+            CAPTURE.lock().expect("capture lock").push(snap.clone());
+        },
+    )));
     let client = connect(&server).await;
 
     let _ = client.simple_query("DROP TABLE IF EXISTS diag").await;
@@ -2897,9 +2903,11 @@ async fn manifest_levers_cut_footer_gets_over_pgwire() {
         }
     };
     let server = TestPgServer::start().await.expect("server start");
-    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-        CAPTURE.lock().expect("capture lock").push(snap.clone());
-    })));
+    io_trace::set_billing_observer(Some(Box::new(
+        |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+            CAPTURE.lock().expect("capture lock").push(snap.clone());
+        },
+    )));
     let client = connect(&server).await;
     let _ = client.simple_query("DROP TABLE IF EXISTS mlev").await;
     client
@@ -3094,9 +3102,11 @@ async fn manifest_levers_cut_footer_gets_over_pgwire_object_store() {
         .map(|meta| meta.location.to_string())
         .collect();
     let server = TestPgServer::start().await.expect("server start");
-    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-        CAPTURE.lock().expect("capture lock").push(snap.clone());
-    })));
+    io_trace::set_billing_observer(Some(Box::new(
+        |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+            CAPTURE.lock().expect("capture lock").push(snap.clone());
+        },
+    )));
     let client = connect(&server).await;
     let _ = client
         .simple_query(&format!("DROP TABLE IF EXISTS {table}"))

@@ -59,6 +59,7 @@
 //! to a `tracing-appender` JSON file sink.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2360,25 +2361,31 @@ fn notify_cache_observer(snap: &IoTraceSnapshot) {
 /// Unlike the route/cache observers this is the **billing class** — always-on,
 /// never wrapped in the perf `io-trace` feature gate (ADR-027 non-entanglement;
 /// CI-guarded).
-type BillingObserver = dyn Fn(&IoTraceSnapshot, Option<&str>) + Send + Sync;
+type BillingObserver = dyn Fn(&IoTraceSnapshot, Option<&str>, Option<&str>) + Send + Sync;
 
 static BILLING_OBSERVER: Mutex<Option<Box<BillingObserver>>> = Mutex::new(None);
 
 /// Install (or clear with `None`) the billing-trace observer. Called once at
 /// startup by the metering layer; replaceable in tests.
+/// `observer(snapshot, tenant_id, operator_reason)`: the tenant label, or why
+/// the scope belongs to the operator line (`_operator` + `reason`).
 pub fn set_billing_observer(observer: Option<Box<BillingObserver>>) {
     *BILLING_OBSERVER.lock().unwrap_or_else(|p| p.into_inner()) = observer;
 }
 
 /// Feed the registered billing observer, if any, with a completed query's trace
 /// and the owning tenant. Called after the route + cache observers at scope close.
-fn notify_billing_observer(snap: &IoTraceSnapshot, tenant_id: Option<&str>) {
+fn notify_billing_observer(
+    snap: &IoTraceSnapshot,
+    tenant_id: Option<&str>,
+    operator_reason: Option<&str>,
+) {
     if let Some(obs) = BILLING_OBSERVER
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
     {
-        obs(snap, tenant_id);
+        obs(snap, tenant_id, operator_reason);
     }
 }
 
@@ -2471,7 +2478,58 @@ pub async fn instrument_with_stable_tenant<F>(
 where
     F: std::future::Future,
 {
+    instrument_inner(tenant_id, tenant_stable_id, None, route, future).await
+}
+
+/// ADR-100 D3 (PR-2): an operator owner scope for background work that serves
+/// no collection (the WAL manifest log, the event log, the metering writer's
+/// own PUTs, the catalog root). The SAME emission path as
+/// [`instrument_with_stable_tenant`] — no second scope primitive — with the
+/// operator reason stamped at entry, so the scope emits `_operator` with its
+/// `reason` and owns the provider entries issued inside it.
+pub async fn instrument_operator<F>(
+    reason: impl Into<String>,
+    route: impl Into<String>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    instrument_inner(None, None, Some(reason.into()), route, future).await
+}
+
+/// ADR-100 D3 (PR-2): the owner scope for background work on a collection.
+/// A tenant opens a tenant scope; a collection whose owner cannot be resolved
+/// is `Operator("ownerless_collection")` — recorded, alertable, never dropped.
+pub fn with_collection_scope<'a, F>(
+    tenant_id: Option<&'a str>,
+    route: &'a str,
+    future: F,
+) -> Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future<Output: Send> + Send + 'a,
+{
+    use futures::FutureExt;
+    match tenant_id.filter(|t| !t.is_empty()) {
+        Some(tenant) => {
+            instrument_with_stable_tenant(Some(tenant.to_string()), None, route, future).boxed()
+        }
+        None => instrument_operator("ownerless_collection", route, future).boxed(),
+    }
+}
+
+async fn instrument_inner<F>(
+    tenant_id: Option<String>,
+    tenant_stable_id: Option<u64>,
+    operator_reason: Option<String>,
+    route: impl Into<String>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
     let route = route.into();
+    let reason_for_emit = operator_reason.clone();
     IO_TRACE
         .scope(Arc::new(IoTrace::new()), async move {
             // TD-TRACE-2: mint a stable per-query id at scope entry so the durable
@@ -2482,6 +2540,7 @@ where
             // consumers (per-tenant cache keys) can read it ambiently.
             let _ = IO_TRACE.try_with(|t| t.set_tenant(tenant_id.clone()));
             let _ = IO_TRACE.try_with(|t| t.set_tenant_stable_id(tenant_stable_id));
+
             let _ = IO_TRACE.try_with(|t| t.mark_billing_scope());
             let out = future.await;
             // Still inside the scope: read and emit before the binding drops.
@@ -2513,7 +2572,11 @@ where
                 // consumption meters (KRU) from the same snapshot. Tenant + the
                 // per-engine compute_ms are both in hand here.
                 if !snap.is_empty() || !snap.provider_requests.is_empty() {
-                    notify_billing_observer(&snap, tenant_id.as_deref());
+                    notify_billing_observer(
+                        &snap,
+                        tenant_id.as_deref(),
+                        reason_for_emit.as_deref(),
+                    );
                 }
                 // TD-TRACE-2 durable trace sink (separate, default-OFF observer —
                 // billing above stays always-on/never-gated). Fires last; only

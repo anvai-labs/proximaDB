@@ -223,6 +223,23 @@ impl DurableMeteringWriter {
         account_id: Option<&str>,
         snapshot_unix_secs: i64,
     ) -> usize {
+        // ADR-100 D3 (PR-2): the metering writer's own PUTs serve no
+        // collection — metering must not bill itself (module doc). Operator
+        // scope with a named reason.
+        crate::observability::io_trace::instrument_operator(
+            "metering_writer",
+            "bg:metering",
+            self.write_storage_snapshot_inner(usage, account_id, snapshot_unix_secs),
+        )
+        .await
+    }
+
+    async fn write_storage_snapshot_inner(
+        &self,
+        usage: &[TenantStorageUsage],
+        account_id: Option<&str>,
+        snapshot_unix_secs: i64,
+    ) -> usize {
         let mut written = 0usize;
         for u in usage {
             match self.write_one(u, account_id, snapshot_unix_secs).await {
@@ -275,6 +292,20 @@ impl DurableMeteringWriter {
     /// snapshot sweep this surfaces per-record errors: reservation billing
     /// correctness must not silently drop intervals.
     pub async fn write_reservation_usage(
+        &self,
+        record: &ReservationUsageRecord,
+        account_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        // ADR-100 D3 (PR-2): operator scope, as [`Self::write_storage_snapshot`].
+        crate::observability::io_trace::instrument_operator(
+            "metering_writer",
+            "bg:metering",
+            self.write_reservation_usage_inner(record, account_id),
+        )
+        .await
+    }
+
+    async fn write_reservation_usage_inner(
         &self,
         record: &ReservationUsageRecord,
         account_id: Option<&str>,

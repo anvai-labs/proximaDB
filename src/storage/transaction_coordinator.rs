@@ -584,8 +584,18 @@ impl UnifiedTransactionCoordinator {
     }
 
     /// Finalize atomic operation - move from staging to final location
+    ///
+    /// ADR-100 D3 (PR-2): the staged commit is collection work; the operation
+    /// metadata carries a collection id but no owner, so until owners ride the
+    /// staged path this is scoped to the operator line as
+    /// `ownerless_collection` — recorded and alertable, never unscoped.
     pub async fn finalize_atomic_operation(&self, operation_id: &OperationId) -> Result<()> {
-        self.finalize_operation(operation_id, None).await
+        crate::observability::io_trace::instrument_operator(
+            "ownerless_collection",
+            "bg:staged_commit",
+            self.finalize_operation(operation_id, None),
+        )
+        .await
     }
 
     pub(crate) fn track_pax_staging<'a>(

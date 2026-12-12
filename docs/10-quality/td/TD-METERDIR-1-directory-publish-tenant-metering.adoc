@@ -3018,3 +3018,14 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   shadow family, `proximadb_object_store_provider_{requests,bytes}_total`; no bill reads it yet
   (PR-4 switches reads, PR-5 writes). The GCS leaf backend is still unmetered (ADR-100 PR-6).
   Decisions and departures: ADR-100 <<../../12-design/adr/ADR-100-provider-request-meter-at-the-http-boundary.adoc#pr1-notes,Notes (2026-12-10, PR-1)>>.
+* *Notes (2026-12-11) from the ninth review of #2618 (merged as `b454babd9`), not recorded in the TD until now:*
+  ** A file modified BETWEEN its two listings in one scan gets a different identity
+     (device, inode, size, mtime all move) and is totalled twice for that one scan
+     instead of raising `LinkedCopiesDisagree`. Transient — the next scan sees one
+     identity again; the same class as the recorded missing-root limit, not a new defect.
+  ** Two copies that read as different OPERATOR lines also block the scan
+     (fail-closed). A stray hard link between two operator directories would block
+     that day's bill, the same way a cross-tenant link does.
+  ** `a_local_file_is_its_device_inode_size_and_modification` pins the AGGREGATION,
+     not the metadata read: the test supplies `LocalFile` values directly, so a change
+     to how identities are READ from a real file would not turn it red.
