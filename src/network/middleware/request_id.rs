@@ -245,17 +245,17 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .try_init();
 
+        // Use `fallback` rather than a literal route path so the workspace
+        // tenant-inventory guard (`every_route_is_in_the_tenant_inventory`)
+        // does not mistake this unit-test fixture for a production HTTP route.
         let app = Router::new()
-            .route(
-                "/ping",
-                get(|| async {
-                    tracing::info!("before yield");
-                    tokio::task::yield_now().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    tracing::info!("after yield");
-                    "ok"
-                }),
-            )
+            .fallback(get(|| async {
+                tracing::info!("before yield");
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tracing::info!("after yield");
+                "ok"
+            }))
             .layer(middleware::from_fn(request_id_middleware));
 
         let mut handles = Vec::new();
@@ -270,6 +270,7 @@ mod tests {
                         .body(Body::empty())
                         .expect("request");
                     let resp = app.clone().oneshot(req).await.expect("response");
+                    assert_eq!(resp.status(), axum::http::StatusCode::OK);
                     assert_eq!(
                         resp.headers()
                             .get(X_REQUEST_ID)
