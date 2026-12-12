@@ -646,7 +646,7 @@ impl CollectionService {
     pub fn with_catalog_manager(mut self, catalog_manager: Arc<CatalogManager>) -> Self {
         // Build the hot read cache over a catalog-manager-only inner source (no
         // `Arc` cycle back to this service). Usage is gated at read time on
-        // absence of a tenant manager + a name key — see `collection()`.
+        // single-tenant mode without a tenant manager and a name key.
         let canonical: Arc<dyn crate::catalog::syscat_cache::CatalogMetadataSource> =
             Arc::new(CatalogAssetSource {
                 catalog_manager: catalog_manager.clone(),
@@ -2172,6 +2172,7 @@ impl CollectionService {
                 // version bumped by a config update.
                 if let Some(cache) = &self.syscat_cache
                     && self.tenant_manager.is_none()
+                    && !self.tenant_mode.is_multi_tenant()
                     && identifier.parse::<u64>().is_err()
                     && uuid::Uuid::parse_str(identifier).is_err()
                 {

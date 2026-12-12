@@ -125,9 +125,8 @@ mod tests {
         ),
         (
             "src/services/snapshot/coordinator.rs",
-            2,
-            "discovery projections for a collection the caller already resolved within its \
-             tenant, and background discovery",
+            1,
+            "background discovery of a legacy SQL table without a backing collection id",
         ),
     ];
 
@@ -198,7 +197,11 @@ mod tests {
             "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
         ),
         ("src/services/discovery/executor.rs", 1, "unit test"),
-        ("src/services/snapshot/coordinator.rs", 1, "unit test"),
+        (
+            "src/services/snapshot/coordinator.rs",
+            3,
+            "background discovery resolves an exact collection id, plus two test calls",
+        ),
         (
             "src/storage/persistence/write_ahead_log/mod.rs",
             3,
