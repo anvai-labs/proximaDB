@@ -103,6 +103,15 @@ impl DiscoveryJob {
         }
     }
 
+    /// Only a canonical decimal object id can be pinned for discovery.
+    /// This checks the encoding, not provenance: v1 registry entries may
+    /// contain a collection *name* that is also a valid decimal string.
+    pub(super) fn has_canonical_target(&self) -> bool {
+        self.collection_id
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == self.collection_id)
+    }
+
     /// Whether the job has reached a terminal (`Complete`/`Failed`) state.
     pub fn is_terminal(&self) -> bool {
         matches!(
