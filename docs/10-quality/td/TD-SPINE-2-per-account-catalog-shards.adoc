@@ -77,10 +77,11 @@
 * **Version spaces (review HIGH-2, fixed 2026-11-22):** the root and legacy
   logs number their snapshots independently (each from 0). Reload
   comparisons are space-aware (`reload_needed`): a pod whose loaded version
-  comes from the OTHER log reloads exactly once on the crossover, so a
+  comes from the other log compares fencing generations before adopting it. A
   follower that booted under the legacy log adopts the freshly migrated
   root at version 0 instead of freezing until the root counter passes the
-  legacy count.
+  legacy count. With sharding disabled, a follower that boots from a root
+  retains its version and waits for a strictly newer whole-image generation.
 * **Dropped-id memory across recovery (review MED-1, fixed 2026-11-22):**
   the whole-image snapshot AND the root carry the per-account namespace-id
   high-water (`account_ns_high_water`, additive `#[serde(default)]`), so a
@@ -242,7 +243,7 @@
   `_operator/catalog/_shards/{hex(account)}/`
   (`DrPathBuilder::system_catalog_shard_manifests_subprefix`,
   `src/storage/trait_components/path_resolver.rs`), not under the tenant prefix. The placement in
-  this item is still required; it is R1. Shard logs also have no retention prune yet (R5).
+  this item is tracked by R1. See R5 for versioned log retention.
 . A DDL publishes its account's shard, then the root. Followers compare shard generations and fetch
   only changed shards.
 . The namespace floor becomes per-account **for new allocations only**; existing ids are never
@@ -303,12 +304,11 @@ Implemented. Owner mapping: ADR-098 "Completion ledger (2026-11-25)" G7 and G8.
   root commit between the coverage read and the CAS. The commit then publishes no root (a
   conflict, surfaced as the refusal error or a step-down) and the other owner's accounts
   survive. Reverting to the fresh-parent read turns the test red.
-* **R5. Prune the catalog root and shard manifest logs.** Moved here from TD-SPINE-3 on
-  2026-11-25, so one TD owns the catalog logs. Root and shard commits (`commit_root`,
-  `commit_shards` in `src/services/catalog_snapshot_store.rs`) never call `prune_retention`, so
-  each DDL leaves one immutable object per touched account plus one root object, forever. The
-  legacy whole-image log already prunes on write. Use the same rank-based keep-k (k ≥ 2, never
-  the tip, best-effort deletes, a failed delete never fails the DDL). *Acceptance:* after N DDLs
+* **R5. Prune the catalog root and shard manifest logs. Partial.** #2621 added periodic
+  best-effort retention for versioned (`PMHEAD`) logs. Legacy logs remain unpruned.
+  After the root commits, rank shard archives from the version pinned by that root.
+  Newer, unpublished versions cannot consume the keep-k slots or become deletion
+  candidates. Stride and minimum age can leave extra history. *Acceptance:* after N DDLs
   on one account, the root log and that account's shard log each hold at most k objects. A
   follower one version behind still reloads. A failing delete leaves the DDL successful.
 
