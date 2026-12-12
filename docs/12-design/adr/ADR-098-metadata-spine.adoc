@@ -97,10 +97,12 @@ sharded).
   `CatalogTableSchema` is a separate, later decision; the envelope makes it a non-flag-day change.
   The existing `catalog.proto` messages are a smaller wire API and are not the persisted schema.
 . **Per-account shards.** The single global snapshot is replaced by a small root
-  (global registries, id high-waters, `account → shard generation`) plus one shard per account,
+  (global registries, id high-waters, `account → shard version`) plus one shard per account,
   each committed through `ManifestCommitter` and stored **under the account's tenant prefix via
   `DrPathBuilder`** (structural isolation, carrying TD-CAT-2). A DDL publishes its account's shard and the root;
-  followers adopt only changed shards. Bytes written per DDL become O(account), not O(fleet).
+  followers adopt only changed shards. Versioned shard retention ranks history from the
+  published root's pin even if another writer has already advanced the shard (TD-SPINE-2 R5).
+  Bytes written per DDL scale with the changed account plus the root.
 +
 *Status 2026-11-26:* the root/shard split, changed-shard reload and the per-account floor are
 built (TD-SPINE-2, #2566), and since TD-SPINE-2 R1 each account's shard is **under its tenant

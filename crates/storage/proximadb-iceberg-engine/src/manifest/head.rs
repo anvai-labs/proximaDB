@@ -813,6 +813,7 @@ impl ManifestCommitter {
         head: LoadedHead,
         keep_k: usize,
         min_age: std::time::Duration,
+        pinned_version: Option<u64>,
     ) -> Result<usize, StorageError> {
         let min_age = chrono::Duration::from_std(min_age).map_err(|_| {
             StorageError::Serialization("manifest: retention age out of range".into())
@@ -820,6 +821,9 @@ impl ManifestCommitter {
         let Some(tip) = head.record.version() else {
             return Ok(0);
         };
+        // Bound the very list used to rank candidates. A separate preflight
+        // check would race a writer advancing the head before this pass.
+        let tip = pinned_version.map_or(tip, |pin| tip.min(pin));
         let history = Path::from(format!("{}/_history", self.prefix));
         let mut entries: Vec<_> = self
             .store

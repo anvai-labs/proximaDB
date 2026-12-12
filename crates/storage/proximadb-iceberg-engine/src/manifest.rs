@@ -392,7 +392,7 @@ impl ManifestCommitter {
         min_age: std::time::Duration,
     ) -> Result<usize, StorageError> {
         if let Some(head) = self.load_head().await? {
-            return self.prune_versioned(head, keep_k, min_age).await;
+            return self.prune_versioned(head, keep_k, min_age, None).await;
         }
         Err(StorageError::TransactionCommitFailed(
             "manifest: legacy retention is disabled; migrate before pruning".into(),
@@ -407,7 +407,24 @@ impl ManifestCommitter {
         min_age: std::time::Duration,
     ) -> Result<usize, StorageError> {
         if let Some(head) = self.load_head().await? {
-            return self.prune_versioned(head, keep_k, min_age).await;
+            return self.prune_versioned(head, keep_k, min_age, None).await;
+        }
+        Ok(0)
+    }
+
+    /// Apply versioned retention relative to the snapshot pinned by a published
+    /// parent. Newer versions may still be unpublished and must neither be
+    /// deleted nor count toward `keep_k`. Legacy logs are left untouched.
+    pub async fn prune_retention_at_pin(
+        &self,
+        pinned_version: u64,
+        keep_k: usize,
+        min_age: std::time::Duration,
+    ) -> Result<usize, StorageError> {
+        if let Some(head) = self.load_head().await? {
+            return self
+                .prune_versioned(head, keep_k, min_age, Some(pinned_version))
+                .await;
         }
         Ok(0)
     }

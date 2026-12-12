@@ -49,10 +49,8 @@ fn version_is_newer(loaded: u64, candidate: u64) -> bool {
 /// candidate from the other — a follower that booted under the legacy log
 /// (say version 7) and sees the freshly migrated root (version 0) must not
 /// treat 0 as "not newer than 7" and freeze. Crossing the log boundary
-/// always reloads exactly once (the image behind the other log is by
-/// construction current: boot reconciles the two logs by fencing
-/// generation, and reload adopts the winner); within one log the plain
-/// monotonic comparison applies.
+/// requires checking the candidate's fencing generation under the write
+/// lock. Within one log the plain monotonic comparison applies.
 fn reload_needed(
     loaded: u64,
     loaded_is_root: bool,
@@ -678,20 +676,21 @@ impl SystemCatalog {
                             false,
                         )
                     }
-                    (Some(root_read), legacy_read) => {
+                    (Some(root_read), _) => {
                         let (state, versions) =
                             Self::assemble_root_and_shards(&root_read, snapshot_store.as_ref())
                                 .await?;
                         state.replay_recoverable(&entries, remote_staging)?;
-                        let legacy_generation =
-                            legacy_read.map(|read| read.generation).unwrap_or(0);
+                        // Followers keep the root's identity until an owner
+                        // publishes a newer whole image. A successful owner
+                        // checkpoint below records the legacy version itself.
                         needs_legacy_reseed = claim_owner;
                         (
                             state,
-                            NO_VERSION,
-                            root_read.generation.max(legacy_generation),
+                            root_read.version,
+                            root_read.generation,
                             versions,
-                            false,
+                            true,
                         )
                     }
                     (None, legacy_read) => match legacy_read {
@@ -1808,6 +1807,15 @@ impl SystemCatalog {
         if !reload_needed(loaded, loaded_is_root, read.version, false) {
             // Another reload already pulled this version (or newer); never reload
             // an older snapshot over a current one (monotonic reads).
+            return Ok(ReloadOutcome::UpToDate);
+        }
+
+        // Match boot reconciliation even when the legacy log's independent
+        // version counter is higher. The root wins a generation tie.
+        let loaded_generation = self.loaded_generation.load(Ordering::SeqCst);
+        if read.generation < loaded_generation
+            || (loaded_is_root && read.generation == loaded_generation)
+        {
             return Ok(ReloadOutcome::UpToDate);
         }
 
@@ -6683,6 +6691,66 @@ mod tests {
                  by the legacy GLOBAL high-water — ids 2..5 must not be re-minted"
             );
         }
+        Ok(())
+    }
+
+    /// A follower may start after disabling sharding but before an owner
+    /// re-seeds the whole-image log. Only the owner can advance that log.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disabled_sharding_follower_preserves_root_pin_until_reseed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backing: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = object_store(&backing);
+        let namespace = nslevels(&["s"]);
+        {
+            let _guard = EnvGuard::set("PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE", "1");
+            let owner = open_owner(&dir.path().join("legacy.wal"), &backing).await?;
+            owner.create_namespace(&namespace, HashMap::new()).await?;
+            create_named(&owner, &namespace, "old").await?;
+        }
+        {
+            let owner = open_owner(&dir.path().join("sharded.wal"), &backing).await?;
+            assert!(owner.drop_table(&tid("old"), false).await?);
+            create_named(&owner, &namespace, "current").await?;
+        }
+        let root = store.read_root().await?.expect("published root");
+        let legacy = store.read().await?.expect("stale whole image");
+        assert!(root.generation > legacy.generation);
+
+        let _guard = EnvGuard::set("PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE", "1");
+        let follower = open_follower(&dir.path().join("follower.wal"), &backing).await?;
+        // EmbeddedCatalogFollower requires a published version at open.
+        assert_eq!(follower.loaded_version(), Some(root.version));
+        assert!(follower.loaded_version_is_root.load(Ordering::SeqCst));
+        assert_eq!(follower.reload_if_stale().await?, ReloadOutcome::UpToDate);
+        assert!(!follower.table_exists(&tid("old")).await?);
+        assert!(follower.table_exists(&tid("current")).await?);
+        assert_eq!(store.latest_version().await?, Some(legacy.version));
+
+        // Even a late whole-image write at the root's generation loses the
+        // tie, just as it would if the follower restarted now.
+        assert!(matches!(
+            store.write_atomic(root.generation, &legacy.bytes).await?,
+            SnapshotWrite::Published { .. }
+        ));
+        assert_eq!(follower.reload_if_stale().await?, ReloadOutcome::UpToDate);
+        assert!(follower.table_exists(&tid("current")).await?);
+
+        let owner = open_owner(&dir.path().join("reseed.wal"), &backing).await?;
+        let reseed = store.read().await?.expect("re-seeded whole image");
+        assert!(reseed.generation > root.generation);
+        assert_eq!(owner.loaded_version(), Some(reseed.version));
+        assert!(matches!(
+            follower.reload_if_stale().await?,
+            ReloadOutcome::Reloaded { .. }
+        ));
+        assert!(!follower.loaded_version_is_root.load(Ordering::SeqCst));
+        assert_eq!(follower.loaded_version(), Some(reseed.version));
+        assert!(!follower.table_exists(&tid("old")).await?);
+        assert!(follower.table_exists(&tid("current")).await?);
+        assert_eq!(follower.reload_if_stale().await?, ReloadOutcome::UpToDate);
         Ok(())
     }
 
