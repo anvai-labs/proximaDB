@@ -808,7 +808,7 @@ serde_yaml = "0.9"
 # process-global state (env gates, global counters, fault injection) must be
 # mutually serialized; nextest isolates them per process but the plain
 # libtest runner does not. `#[serial]` gives those tests one shared lock.
-serial_test = "3"
+serial_test = "4"
 
 [features]
 # Default feature set as of 2026-05-26 (ADR-020 Tier 2.2 / TD-065 default-enable).
