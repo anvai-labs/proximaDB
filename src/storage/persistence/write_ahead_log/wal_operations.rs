@@ -441,6 +441,10 @@ impl UnifiedWALEntry {
     }
 }
 
+/// Writer and recovery must accept exactly the same serialized frame sizes.
+/// Otherwise replay stops before later, independently committed operations.
+const MAX_FRAME_BYTES: usize = 10 * 1024 * 1024;
+
 /// WAL writer extension for unified operations
 pub struct UnifiedWALWriter {
     /// Base path for WAL files
@@ -651,6 +655,10 @@ impl UnifiedWALWriter {
         // Serialize the entry
         let serialized = bincode::serialize(&entry)?;
         let size = serialized.len();
+        anyhow::ensure!(
+            (1..=MAX_FRAME_BYTES).contains(&size),
+            "serialized WAL frame of {size} bytes exceeds replay limit of {MAX_FRAME_BYTES} bytes"
+        );
 
         tracing::debug!(
             "WAL append: seq={}, size={} bytes, checksum={}",
@@ -1051,8 +1059,7 @@ impl UnifiedWALReader {
             cursor += 4;
 
             // Sanity check on size
-            if size == 0 || size > 10 * 1024 * 1024 {
-                // 10MB max per entry
+            if !(1..=MAX_FRAME_BYTES).contains(&size) {
                 tracing::warn!(
                     "Invalid WAL entry size {} at cursor {}, skipping rest of segment",
                     size,
@@ -1301,6 +1308,30 @@ mod tests {
                 updated_at_ms: 0,
             },
         })
+    }
+
+    #[tokio::test]
+    async fn wal_rejects_unreplayable_frame_before_append() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = format!("file://{}", temp.path().display());
+        let mut writer = UnifiedWALWriter::new(path.clone()).await?;
+        let first = writer.append_durable(node_op("g", "before")).await?;
+        let empty = UnifiedWALEntry::new(0, node_op("g", ""));
+        let bytes = 10 * 1024 * 1024 - bincode::serialize(&empty)?.len();
+        let boundary = writer
+            .append_durable(node_op("g", &"x".repeat(bytes)))
+            .await?;
+        assert!(
+            writer
+                .append_durable(node_op("g", &"x".repeat(bytes + 1)))
+                .await
+                .is_err()
+        );
+        let last = writer.append_durable(node_op("g", "after")).await?;
+        drop(writer);
+        let reader = UnifiedWALReader::new(path).await?;
+        assert_eq!(seqs(&reader.read_all().await?), vec![first, boundary, last]);
+        Ok(())
     }
 
     fn seqs(entries: &[UnifiedWALEntry]) -> Vec<u64> {
