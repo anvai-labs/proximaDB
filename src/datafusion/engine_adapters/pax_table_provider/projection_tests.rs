@@ -10,7 +10,7 @@ use proximadb_records::{ProximaRecord, ProximaTreeNode};
 use proximadb_storage_common::pax_block::PaxSegmentWriter;
 
 #[cfg(feature = "cloud-full")]
-mod cloud_replay;
+mod cloud_replay_tests;
 
 struct ResetGate;
 impl Drop for ResetGate {
