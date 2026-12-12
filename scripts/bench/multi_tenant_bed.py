@@ -589,6 +589,9 @@ def resolve_dataset(
             if in_slice:
                 per_query.append(set(in_slice))
             else:
+                # Keep 1-to-1 query-index alignment with outcomes[index];
+                # recall_for skips empty truth sets.
+                per_query.append(set())
                 skip += 1
         truth[label] = per_query
         skipped[label] = skip
