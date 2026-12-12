@@ -43,6 +43,14 @@ pub const SURVIVOR_CACHE_COLLECTION_SERIES_CAP: usize = 200;
 pub const SURVIVOR_CACHE_COLLECTION_SERIES_IDLE_SECS: u64 = 86_400;
 
 lazy_static! {
+    /// ADR-100 PR-1 review r2: NOVA ranged reads that fell back to a FULL read
+    /// because the metered factory refused the URL (today: an S3 Express zonal
+    /// endpoint). Warned once per URL at the fallback site.
+    pub static ref NOVA_RANGED_FACTORY_FALLBACKS_TOTAL: Option<IntCounterVec> = counter_vec(
+        "proximadb_nova_ranged_factory_fallbacks_total",
+        "NOVA ranged reads degraded to a full read: the metered factory refused the URL",
+        &["stage"]
+    );
     /// TD-COMPACT-13: compaction input deletes that failed and are pending
     /// reconciliation. >0 means superseded segments are still serving (cost
     /// defect, results correct) — observable rot, never silent.

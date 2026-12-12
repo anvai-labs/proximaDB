@@ -3785,10 +3785,18 @@ impl DmlService {
         //     `metadata_prefix` only (DrPathBuilder-derived), clock-free, and
         //     best effort: a failure here never fails the publication.
         if !proximadb_iceberg_engine::retention::metadata_gc_disabled() {
-            match bridge
-                .gc_iceberg_metadata(&metadata_prefix, version, retained)
-                .await
-            {
+            // ADR-100 D3 (PR-2): metadata GC is collection work. On the DML
+            // publication path it inherits the request's tenant scope; when
+            // none is active (a background publication) it is scoped to
+            // `ownerless_collection` so it is recorded, never unscoped.
+            let gc_tenant = crate::observability::io_trace::current_tenant();
+            let gc_work = bridge.gc_iceberg_metadata(&metadata_prefix, version, retained);
+            let gc_fut = crate::observability::io_trace::with_collection_scope(
+                gc_tenant.as_deref(),
+                "bg:metadata_gc",
+                gc_work,
+            );
+            match gc_fut.await {
                 Ok(report) => {
                     if let Some(reason) = &report.skipped {
                         debug!(table = %table_name, version, "MATERIALIZE metadata GC skipped: {reason}");

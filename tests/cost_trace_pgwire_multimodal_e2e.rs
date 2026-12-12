@@ -409,9 +409,11 @@ async fn cost_trace_multimodal() {
     let server = TestPgServer::start().await.expect("server start");
     // Override the process billing observer (installed by db.start()) with a
     // collector that captures each query's snapshot for this harness.
-    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-        CAPTURE.lock().expect("capture lock").push(snap.clone());
-    })));
+    io_trace::set_billing_observer(Some(Box::new(
+        |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+            CAPTURE.lock().expect("capture lock").push(snap.clone());
+        },
+    )));
     let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await
         .expect("connect");

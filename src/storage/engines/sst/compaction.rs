@@ -2192,68 +2192,80 @@ impl Compaction {
                 // hung on the worker. `perform_compaction` only reads through
                 // the Arc-shared reader/compactor/factory, so concurrent
                 // invocation across workers + flush is safe.
-                let (succeeded, journal_outcome) = match compaction
-                    .perform_compaction_with_plan(&task, resource_plan)
+                // ADR-100 D3 (PR-2): the compaction task carries no owner
+                // today (`SstCompactionTask` has an identity but no tenant
+                // string, and nothing on the enqueue path resolves one), so
+                // the work is scoped to the operator line as
+                // `ownerless_collection` — recorded and alertable, never
+                // unscoped. OPEN (owner decision): thread the tenant through
+                // the task from flush so an owned collection's compaction
+                // bills its tenant.
+                let (succeeded, journal_outcome) =
+                    match crate::observability::io_trace::instrument_operator(
+                        "ownerless_collection",
+                        "bg:compaction",
+                        compaction.perform_compaction_with_plan(&task, resource_plan),
+                    )
                     .await
-                {
-                    // Declined: inputs untouched, already counted + warned in
-                    // `record_compaction_declined`. No follow-up: the level
-                    // geometry did not change, so re-evaluating would only
-                    // re-decline in a loop.
-                    Ok(CompactionOutcome::Declined(reason)) => {
-                        debug!(
-                            collection_object_id = task.collection_object_id,
-                            reason = reason.label(),
-                            "Compaction declined for level {}",
-                            task.level
-                        );
-                        (false, Some(PassOutcome::Declined(reason.label())))
-                    }
-                    Ok(CompactionOutcome::Completed(compaction_stats)) => {
-                        info!(
-                            "Compaction completed for level {} in {}ms: {} files merged -> {}",
-                            task.level,
-                            start_time.elapsed().as_millis(),
-                            compaction_stats.files_merged,
-                            task.output_file.display()
-                        );
-
-                        // Update statistics
-                        {
-                            let mut stats_guard = stats.write().await;
-                            stats_guard.total_compactions += 1;
-                            stats_guard.bytes_written += compaction_stats.bytes_written;
-                            stats_guard.bytes_read += compaction_stats.bytes_read;
-                            stats_guard.files_merged += compaction_stats.files_merged;
-                            stats_guard.last_compaction_time = Some(Utc::now());
-
-                            // Update average compaction time
-                            let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                            if stats_guard.total_compactions == 1 {
-                                stats_guard.avg_compaction_time_ms = elapsed_ms;
-                            } else {
-                                stats_guard.avg_compaction_time_ms =
-                                    (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
-                            }
+                    {
+                        // Declined: inputs untouched, already counted + warned in
+                        // `record_compaction_declined`. No follow-up: the level
+                        // geometry did not change, so re-evaluating would only
+                        // re-decline in a loop.
+                        Ok(CompactionOutcome::Declined(reason)) => {
+                            debug!(
+                                collection_object_id = task.collection_object_id,
+                                reason = reason.label(),
+                                "Compaction declined for level {}",
+                                task.level
+                            );
+                            (false, Some(PassOutcome::Declined(reason.label())))
                         }
-                        (
-                            true,
-                            Some(PassOutcome::Completed {
-                                bytes_read: compaction_stats.bytes_read,
-                                bytes_written: compaction_stats.bytes_written,
-                            }),
-                        )
-                    }
-                    Err(e) => {
-                        error!(
-                            "Compaction failed for level {} -> {}: {}",
-                            task.level,
-                            task.output_file.display(),
-                            e
-                        );
-                        (false, Some(PassOutcome::Failed(e.to_string())))
-                    }
-                };
+                        Ok(CompactionOutcome::Completed(compaction_stats)) => {
+                            info!(
+                                "Compaction completed for level {} in {}ms: {} files merged -> {}",
+                                task.level,
+                                start_time.elapsed().as_millis(),
+                                compaction_stats.files_merged,
+                                task.output_file.display()
+                            );
+
+                            // Update statistics
+                            {
+                                let mut stats_guard = stats.write().await;
+                                stats_guard.total_compactions += 1;
+                                stats_guard.bytes_written += compaction_stats.bytes_written;
+                                stats_guard.bytes_read += compaction_stats.bytes_read;
+                                stats_guard.files_merged += compaction_stats.files_merged;
+                                stats_guard.last_compaction_time = Some(Utc::now());
+
+                                // Update average compaction time
+                                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                                if stats_guard.total_compactions == 1 {
+                                    stats_guard.avg_compaction_time_ms = elapsed_ms;
+                                } else {
+                                    stats_guard.avg_compaction_time_ms =
+                                        (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
+                                }
+                            }
+                            (
+                                true,
+                                Some(PassOutcome::Completed {
+                                    bytes_read: compaction_stats.bytes_read,
+                                    bytes_written: compaction_stats.bytes_written,
+                                }),
+                            )
+                        }
+                        Err(e) => {
+                            error!(
+                                "Compaction failed for level {} -> {}: {}",
+                                task.level,
+                                task.output_file.display(),
+                                e
+                            );
+                            (false, Some(PassOutcome::Failed(e.to_string())))
+                        }
+                    };
                 if let Some(outcome) = journal_outcome {
                     let mut journal = compaction.pass_outcomes.write().await;
                     if journal.len() >= 64 {

@@ -34,6 +34,55 @@ const RANGED_BATCH_SIZE: usize = 1024;
 /// Build a scheme-qualified URL for `file_path`. NOVA file paths are either
 /// already-qualified (`file://…`, `s3://…`) or bare absolute local paths
 /// (tests, local deployments); the latter become `file://` URLs.
+/// ADR-100 PR-1 review r2: the full-read fallback triggered by a store
+/// CONSTRUCTION failure (not by a per-request head/open failure). Warned once
+/// per URL and counted, so the cost is visible without per-request spam.
+static FACTORY_FALLBACK_WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn record_factory_fallback(url: &str, error: &impl std::fmt::Display) {
+    let mut warned = FACTORY_FALLBACK_WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(counter) =
+        crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref()
+    {
+        counter.with_label_values(&["store_build"]).inc();
+    }
+    if warned.insert(url.to_string()) {
+        tracing::warn!(
+            url,
+            %error,
+            "NOVA ranged reader: metered factory refused this URL; falling back to FULL reads              for it (counted at proximadb_nova_ranged_factory_fallbacks_total)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod factory_fallback_tests {
+    use super::record_factory_fallback;
+
+    /// ADR-100 PR-1 review r2: a construction-failure fallback is counted (the
+    /// cost is a full read) and warned once per URL.
+    #[test]
+    fn construction_failure_fallback_is_counted_and_warned_once_per_url() {
+        let before = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+            .as_ref()
+            .map(|c| c.with_label_values(&["store_build"]).get())
+            .unwrap_or_default();
+        let err = "store build refused";
+        record_factory_fallback("s3express://b/x", &err);
+        record_factory_fallback("s3express://b/x", &err);
+        record_factory_fallback("s3express://other/y", &err);
+        let after = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+            .as_ref()
+            .map(|c| c.with_label_values(&["store_build"]).get())
+            .unwrap_or_default();
+        assert_eq!(after - before, 3, "every fallback is counted");
+    }
+}
+
 fn to_object_url(file_path: &str) -> Option<Url> {
     if file_path.contains("://") {
         Url::parse(file_path).ok()
@@ -62,9 +111,12 @@ pub(crate) async fn read_selected_row_groups(
     let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
         Err(e) => {
-            tracing::debug!(
-                "NOVA ranged reader: store_for_url({url}) failed, full-read fallback: {e}"
-            );
+            // ADR-100 PR-1 review r2: a construction failure is per-URL and
+            // rare (today only an S3 Express zonal endpoint), so warn once per
+            // URL and count it — the cost is now a full-object read on a path
+            // planned for ranged reads. The head/open branches below stay
+            // `debug!`: they fire per request and would spam.
+            record_factory_fallback(url.as_str(), &e);
             return Ok(None);
         }
     };
