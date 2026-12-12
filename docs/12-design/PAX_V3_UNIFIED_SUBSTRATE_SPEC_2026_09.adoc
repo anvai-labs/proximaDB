@@ -143,11 +143,64 @@ stripe may need no bytes. Cache no row values. A cold or incomplete plan,
 unsupported shape, filter requiring evaluation, or eviction must retain
 complete-block semantics. No new footer version or global route change.
 
+The catalog must authorize and pin the split set. For a tenant-scoped scan,
+reject a mixed block, check a present tenant stripe and rely on the fixed
+catalog context for segments that omit it. A tenant hash alone cannot authorize
+a split. Verify full-file fallback through checked iteration. Treat a short
+read, a mismatched descriptor or a failed checksum as an error when reading
+selected data. A projected read cannot detect changes to unrequested bytes.
+Replace the provider on object, schema or visibility changes.
+
 *Next boundaries.* A cold shortcut requires trustworthy persisted stripe checks
 and bounded directory growth. Then support multi-column output and gathering
 only final ANN winners after global merge. Verify against residual and WAL
 reconstruction, deletes, scope changes and concurrent compaction before promotion.
 An exact request must cover every eligible row or prove exclusions for its metric.
+
+==== Parquet capabilities and native filter policy
+
+Keep Parquet selectable for relational data, interchange and external Iceberg
+tables. Use the snapshot's selected files and delete semantics before pruning.
+Discover capabilities per column chunk in those files. A table property or the
+writer's name alone cannot establish coverage.
+
+[cols="2,3,3",options="header"]
+|===
+|Structure |Parquet contract |Reader decision
+|File schema, row groups, chunk locations and data pages
+|Core information required to read ordinary populated columns
+|Validate structural metadata. Surface damage.
+|Chunk and data page statistics, size statistics, key/value metadata
+|Optional. Individual bounds and counts can also be absent.
+|Use only valid bounds with known comparison semantics. Unknown counts stay unknown.
+|Bloom filter
+|Optional per chunk. Offset and length are optional fields. Older files can
+provide only the offset and a self-describing header.
+|Use a compatible negative result for equality or exclude an IN list when
+every candidate is absent. A hit still requires evaluation.
+|Page index
+|Optional. A ColumnIndex requires an OffsetIndex. An OffsetIndex can stand alone.
+|Use proven row ranges across projected columns. Otherwise scan the chunk.
+|Dictionary page and page CRC
+|Dictionary depends on encoding. Page CRC is optional.
+|Require a dictionary when referenced. Verify present checksums. A missing
+checksum cannot stand in for integrity evidence.
+|===
+
+Sources are the https://github.com/apache/parquet-format/blob/master/src/main/thrift/parquet.thrift[Parquet Thrift schema],
+https://parquet.apache.org/docs/file-format/pageindex/[page index] and
+https://parquet.apache.org/docs/file-format/bloomfilter/[Bloom specification].
+The Parquet split-block filter and native PAX salted hash probes have different
+encodings. Rebuild from visible typed values if needed. Never copy the bitsets.
+
+The PAX writer supplies a Bloom for nonempty scalar text domains including OIDs
+and typed strings. Elide it for all-null columns. Missing optional information
+must keep candidates. This supports negative metadata predicates, never ANN
+distance bounds. Measure false positives separately from hash bounds. Grow
+selected filters only if saved reads exceed extra footer bytes, cache pressure
+and requests. The 32-byte block Bloom, the separate segment pruning statistics
+and the PXCD 64 KiB aggregate prune-statistics cap are independent. Require multi-writer fixtures
+with missing and partial indexes before claiming external pruning coverage.
 
 === 2.2 Adaptive structural encoding
 

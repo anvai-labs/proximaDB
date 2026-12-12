@@ -2912,25 +2912,38 @@ impl PaxSegmentScanner {
         Ok(SegmentIndex { blocks })
     }
 
-    /// Yield the next block that passes predicate pruning.
+    /// Legacy best-effort iteration skips invalid blocks. SQL scans should
+    /// use [`Self::try_next_block`] to avoid returning partial results.
     pub fn next_block(&mut self) -> Option<PaxBlockReader<'_>> {
-        while self.cursor < self.index.blocks.len() {
-            let entry = &self.index.blocks[self.cursor];
+        self.next_matching_block(false).ok().flatten()
+    }
+
+    /// Return the next matching block or surface the first damaged extent or block.
+    pub fn try_next_block(&mut self) -> Result<Option<PaxBlockReader<'_>>> {
+        self.next_matching_block(true)
+    }
+
+    fn next_matching_block(&mut self, strict: bool) -> Result<Option<PaxBlockReader<'_>>> {
+        while let Some(entry) = self.index.blocks.get(self.cursor) {
             self.cursor += 1;
-
-            let start = entry.offset as usize;
-            let end = start + entry.size as usize;
-            if end > self.data.len() {
-                continue; // corrupted index entry — skip
-            }
-
-            let block_data = &self.data[start..end];
-            let reader = match PaxBlockReader::open(block_data) {
-                Ok(r) => r,
+            let data = usize::try_from(entry.offset).ok().and_then(|start| {
+                self.data
+                    .get(start..start.checked_add(entry.size as usize)?)
+            });
+            let Some(data) = data else {
+                if strict {
+                    bail!("PAX block outside segment at {}", entry.offset);
+                }
+                continue;
+            };
+            let reader = match PaxBlockReader::open(data) {
+                Ok(reader) => reader,
+                Err(e) if strict => return Err(e),
                 Err(_) => continue,
             };
-
-            // Block-level predicate pruning
+            if strict && reader.header().block_size != entry.size {
+                bail!("PAX block size differs from its index entry");
+            }
             if let Some(th) = self.predicate.tenant_hash
                 && !reader.tenant_matches(th)
             {
@@ -2941,23 +2954,9 @@ impl PaxSegmentScanner {
             {
                 continue;
             }
-
-            // SAFETY: we extend the lifetime here because `self.data` owns the
-            // bytes and outlives the returned reader. The borrow checker cannot
-            // see through the index indirection, so we use a raw pointer.
-            // INVARIANT: `block_data` is a sub-slice of `self.data`; as long as
-            // `self.data` is not modified (which PaxSegmentScanner does not do
-            // after construction), this is sound.
-            let reader: PaxBlockReader<'_> = unsafe {
-                let ptr = block_data.as_ptr();
-                let len = block_data.len();
-                let static_slice: &'static [u8] = std::slice::from_raw_parts(ptr, len);
-                PaxBlockReader::open(static_slice).ok()?
-            };
-
-            return Some(reader);
+            return Ok(Some(reader));
         }
-        None
+        Ok(None)
     }
 
     pub fn block_count(&self) -> usize {
@@ -4699,6 +4698,37 @@ mod tests {
             !mixed_block.has_exact_vector_authority(),
             "a lossy sibling must prevent exact output authority"
         );
+    }
+
+    #[test]
+    fn checked_scanner_reports_invalid_extent_and_corruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("strict.pax");
+        let mut writer = PaxSegmentWriter::new(
+            &path,
+            BlockMode::Pax,
+            BlockCompression::None,
+            "docs",
+            0,
+            0,
+            Some(1),
+        );
+        for id in ["a", "b"] {
+            writer.add_record(&make_record(id, "t", 1000))?;
+        }
+        writer.finish()?;
+        let mut invalid = PaxSegmentScanner::open(&path, ScanPredicate::default())?;
+        invalid.index.blocks[0].offset = u64::MAX;
+        assert!(invalid.try_next_block().is_err());
+        let mut corrupt = PaxSegmentScanner::open(&path, ScanPredicate::default())?;
+        let start = corrupt.index.blocks[0].offset as usize;
+        corrupt.data[start + proximadb_block_format::HEADER_SIZE] ^= 1;
+        assert!(corrupt.try_next_block().is_err());
+        corrupt.cursor = 0;
+        // Best effort callers keep their previous skip semantics.
+        assert!(corrupt.next_block().is_some());
+        assert!(corrupt.next_block().is_none());
+        Ok(())
     }
 
     #[test]

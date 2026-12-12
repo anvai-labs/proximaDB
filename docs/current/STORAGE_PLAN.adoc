@@ -23,8 +23,18 @@ and decoded bytes, transient memory, cache displacement, physical GETs and
 dependent waves. Separate scan, rerank and payload costs. A warm metadata hit
 does not establish a cold improvement.
 
-PXCD v3 limits the whole statistics table per segment to 64 KiB. A footer Bloom
-that exceeds that aggregate limit can remove directory pruning for every field.
+In the link:../../bench_results/pax_payload_20261212/README.md[20-block local probe],
+adjacent merging reduced the full read to one request while the narrow plan
+needed 20. Before any default rollout, compare full and projected plans after
+coalescing under the actual provider profile, including read waves, bytes and
+decode work. Test grouping frequently projected fields across adjacent blocks
+at compaction while keeping one authoritative payload. Reject a layout that
+improves narrow scans by regressing point lookups beyond the workload budget.
+
+PXCD v3 caps serialized `SegmentFilterFacts.prune_stats` per segment at 64 KiB.
+Overflow omits that aggregate table. Directory zone summaries survive. The
+block-local 32-byte text Bloom stays in the PAX block. Separate segment footer
+pruning statistics can use exact sets or their own limited Bloom representation.
 Compare a size-aware inline selection, a 256 KiB ceiling under a collection
 budget and independently fetchable overflow pages before changing that limit.
 Reserve mandatory metadata first. Never truncate a set to simulate absence.

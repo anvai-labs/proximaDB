@@ -35,6 +35,9 @@ use crate::{
 use proximadb_codec::functions::{rabitq, sq8};
 use proximadb_codec::{RaBitQCode, RaBitQParams};
 
+mod verified_text;
+pub use verified_text::VerifiedTextStripe;
+
 /// A parsed but not yet decoded PAX block.
 ///
 /// Holds the header, footer, and column metadata. Stripe bytes are sliced
