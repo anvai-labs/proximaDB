@@ -2,13 +2,18 @@
 
 See [workload decisions and cost model](WORKLOADS.md) for the resident shortlist, output-sensitive reranking and price sensitivity experiments.
 
+The figures here record the [earlier planner](https://github.com/anvai-labs/proximaDB/tree/a9c457c4b891ee4cca69e4a1a0ae8a7fc2de6158/bench_results/pax_windows_20261212).
+For current bounded growth on uniformly spaced inputs see the
+[uniform gap replay](../pax_payload_20261212/CLOUD.md#dense-budget-accounting).
+The tight exact arm can now spend budget that a span break previously left unused.
+
 ## Decision
 
 Enable bounded growth as an experiment on pruned Arrow reads. Retain the existing defaults. Start with four concurrent physical reads and a byte ceiling derived from the surviving projection. Prefer adjacent reads for sparse reranking. A larger GET may save one request at the cost of fetching many unrelated vectors.
 
 The DataFusion PAX adapter calls the filesystem factory for uncovered ranges. In that path, set `PROXIMADB_FS_READ_RANGES_COALESCE_GAP` to the maximum gap in bytes and optionally `PROXIMADB_FS_READ_RANGES_COALESCE_MAX` to tighten the backend span limit. The new `PROXIMADB_FS_READ_RANGES_GROWTH_BYTES` limits **total** gap bytes per batch after pruning. Zero permits only adjacency and overlap. An absent or malformed budget preserves serial factory behavior. Without a gap policy the factory delegates as before. Explicit growth uses the existing `PROXIMADB_READ_RANGES_INFLIGHT` bound. Encrypted waves use the backend's batch reader so they do not decrypt one whole object per concurrent request.
 
-The shared planner prioritizes short eligible gaps, checks the actual window size at merge time, and retains one mapping per logical input. It is a heuristic. A window that reaches the span limit may leave budget unused. Duplicate and overlapping selections cannot offset the accounting for unrelated bytes. Per-wave extra bytes exclude requested content, transfer framing and retries. The total memory limit also needs the projected payload, concurrent waves and result buffers.
+For irregular inputs the shared planner prioritizes short eligible gaps, checks the actual window size at merge time, and retains one mapping per logical input. A window that reaches the span limit may leave budget unused on this path. Duplicate and overlapping selections cannot offset the accounting for unrelated bytes. Per-wave extra bytes exclude requested content, transfer framing and retries. The total memory limit also needs the projected payload, concurrent waves and result buffers.
 
 ## Reproduce
 

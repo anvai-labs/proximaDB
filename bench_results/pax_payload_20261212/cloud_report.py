@@ -89,11 +89,14 @@ def validate_backend(samples):
             if not 0 <= size - 128 * 512 <= cap:
                 raise ValueError(f"per-query growth violation for {cap} {seq}")
     for cap in LIMITS:
+        # The exact mask has 391 extents separated by 390 four-KiB holes.
+        # At most eight extents fit a MiB, so at least 49 GETs remain.
+        joins = min(cap // 4096, 391 - 49)
         for route, expected_plan in (
             ("cold", (3, 820593)),
             ("full", (1, 812313)),
             ("warm", None),
-            ("exact", None),
+            ("exact", (391 - joins, 49_602_560 + joins * 4096)),
         ):
             cases = {plans[cap, route, seq] for seq in ROUTES[route]}
             if len(cases) != 1 or (

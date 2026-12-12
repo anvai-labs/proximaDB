@@ -116,6 +116,22 @@ pub fn coalesce_ranges_with_mapping(
     coalesce_ranges_budgeted(ranges, policy, u64::MAX)
 }
 
+// Equal positive gaps make every saved GET cost the same. For sorted,
+// disjoint extents, taking the longest feasible prefix minimizes the number
+// of windows under the span cap. Stopping after budget / gap successful
+// joins therefore reaches the lower bound under both constraints.
+fn uniform_positive_gaps(ordered: &[(usize, Range<u64>)]) -> bool {
+    let mut gaps = ordered.windows(2).map(|pair| {
+        let (_, left) = &pair[0];
+        let (_, right) = &pair[1];
+        right.start.saturating_sub(left.end)
+    });
+    match gaps.next() {
+        None => true,
+        Some(first) => first > 0 && gaps.all(|gap| gap == first),
+    }
+}
+
 /// Grow each window only towards already selected extents. A shared budget
 /// bounds all gap bytes across the wave, in addition to the per-gap and
 /// per-request limits. No speculative suffix is fetched past the last extent.
@@ -153,7 +169,9 @@ pub fn coalesce_ranges_budgeted(
     // threshold: the actual span and remaining bytes are checked on every
     // merge, even when overlaps or oversized ranges split a window.
     let mut cutoff = (policy.max_gap_bytes, u64::MAX);
-    if remaining_gap_bytes < u64::MAX {
+    // On regular filtered scans, charge only joins that actually fit. A
+    // cutoff by file offset would strand a reservation at each span break.
+    if remaining_gap_bytes < u64::MAX && !uniform_positive_gaps(&ordered) {
         let mut gaps = Vec::new();
         let mut previous_extent: Option<(u64, u64)> = None;
         for (_, r) in &ordered {
@@ -258,6 +276,9 @@ pub fn slice_from_physical(buffer: &[u8], slice: PlanSlice) -> Vec<u8> {
     let hi = slice.offset.saturating_add(slice.len).min(buffer.len());
     buffer[lo..hi.max(lo)].to_vec()
 }
+
+#[cfg(test)]
+mod uniform_gap_tests;
 
 #[cfg(test)]
 mod tests {

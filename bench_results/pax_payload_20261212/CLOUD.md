@@ -3,14 +3,15 @@
 This experiment tests whether a growth budget buys enough fewer requests to
 justify reading extra data. It replays the [local frontier](README.md) through
 the Rust S3, Azure Blob and GCS adapters on Garage, Azurite and fake-gcs-server.
-All three use the same unoptimized `cloud-full` test executable. It exercises
+All three use the same unoptimized `cloud-full` test executable. The capture uses the
+uniform gap change applied to base `a9c457c4b`. It exercises
 an opt-in DataFusion reader and a separate vector I/O trace. No production
 defaults, storage format or query routing change.
 
 ## Results and policy implications
 
-All 9,204 observations passed. Each emulator logged 266,748 data GETs, for
-800,244 across the three backends. The planned GET counts and body bytes
+All 9,204 observations passed. Each emulator logged 265,740 data GETs, for
+797,220 across the three backends. The planned GET counts and body bytes
 agreed for every query. The following medians in milliseconds use width 16.
 Each cell shows **zero growth / 1 MiB / unlimited growth**. Read each row
 across budgets within one emulator. Different servers and SDKs on a shared
@@ -18,48 +19,83 @@ host cannot rank hosted providers.
 
 | Local backend | ANN input | Dense exact input | Warm title | Full control |
 |---|---:|---:|---:|---:|
-| Garage | 379.56 / 275.71 / 267.80 | 739.72 / 358.77 / 171.51 | 90.04 / 7.78 / 7.91 | 9.26 / 8.85 / 9.23 |
-| Azurite | 84.04 / 64.50 / 63.71 | 428.95 / 309.03 / 227.39 | 14.78 / 6.73 / 7.19 | 7.52 / 8.32 / 8.64 |
-| Fake GCS | 27.24 / 19.78 / 19.34 | 150.04 / 107.86 / 90.61 | 4.88 / 2.22 / 2.30 | 3.10 / 3.33 / 3.21 |
+| Garage | 379.75 / 277.67 / 271.69 | 713.43 / 313.03 / 172.50 | 90.05 / 7.84 / 7.88 | 8.88 / 8.92 / 8.97 |
+| Azurite | 95.58 / 68.43 / 69.37 | 446.99 / 271.44 / 217.55 | 17.72 / 7.47 / 7.18 | 8.86 / 8.80 / 8.45 |
+| Fake GCS | 26.40 / 18.96 / 18.21 | 139.49 / 93.58 / 77.20 | 4.70 / 1.92 / 1.62 | 3.00 / 2.94 / 2.67 |
 
 The plans explain why one universal growth budget is a poor fit.
 
 * **Sparse ANN.** At 1 MiB the mean falls from 127.06 to 87.81 GETs while
   bytes rise from 65,536 to 1,029,568. Removing the cap saves only 2.28
-  more GETs at a further 135,408 bytes per query. Median times change by
-  1–3% in that last step. The fixed full-read control also moves by several
-  percent. Keep a cap and measure the value of each remaining gap against
-  the cost of a request, cache pressure and provider concurrency.
-* **Dense exact.** The three plans use 391, 167 and 49 GETs. Going from the
-  middle to the last saves 118 GETs for just 483,328 additional bytes.
-  Median times fall by 16–52%. The current planner can reproduce the
-  uncapped plan with a bounded 1,597,440-byte budget on this object.
+  more GETs at a further 135,408 bytes per query. The last step changes
+  the median by less than 4% in either direction. The fixed full-read
+  control also moves by several percent. Keep a cap and measure the value
+  of each remaining gap against the cost of a request, cache pressure and
+  provider concurrency.
+* **Dense exact.** The three plans use 391, 135 and 49 GETs. Going from the
+  middle to the last saves 86 GETs for 352,256 additional bytes.
+  Median times fall by 18–45%. On this object the planner can reproduce
+  the uncapped plan with a 1,400,832-byte growth limit.
   Larger objects need their own gap distribution and in-flight memory cap.
 * **Titles.** Zero growth fetches 1,915 bytes in 20 requests. It is slower
   here than the contiguous 812,313-byte full control. At 1 MiB the warm
   projection makes one request for 771,147 bytes. The same plan is possible
   at 769,232 bytes of growth. Consider packing adjacent title stripes, or
   choosing the contiguous read when predicted round trips dominate.
-* **Concurrency.** With 1 MiB growth the single width-32 ANN pass on Garage
-  reached 173.93 ms versus 275.71 ms at width 16. Azurite went from 64.50
-  to 68.78 ms and fake GCS from 19.78 to 19.17 ms. Repeat with randomized
+* **Concurrency.** At 1 MiB growth the single width-32 ANN pass on Garage
+  reached 167.84 ms versus 277.67 ms at width 16. Azurite went from 68.43
+  to 68.93 ms and fake GCS from 18.96 to 18.74 ms. Repeat with randomized
   width order and hosted workloads before increasing any default.
 
-### Why the dense budget exceeds the bytes spent
+### Dense budget accounting
 
-A separate local call to `coalesce_ranges_budgeted` with the same dense mask
-gave 55 GETs at 1.5 MiB and 49 GETs at 1,597,440 bytes. These intermediate
-points are planner results only. The planner ranks 390 equal 4,096-byte gaps
-by file order before it enforces the 1 MiB span. Every eighth gap crosses
-that span and cannot merge. The unused allocation does not admit a later gap
-outside the original cutoff.
+With evenly spaced, disjoint extents, each successful join removes one GET
+at the same byte cost. Extending a window through its longest feasible prefix
+leaves the fewest extents for the next window. No shorter first window can
+reduce the number of remaining windows. The planner therefore spends the
+budget only on successful joins, without allocating or sorting gap candidates.
+The caller still supplies the growth limit and maximum gap. Each merged
+window must fit the physical span. Nonuniform, overlapping and touching
+inputs retain the existing gap ranking. An absent policy retains the
+identity plan. This change leaves defaults and concurrency unchanged.
 
-To reproduce the count on this fixture, set
-`m = min(390, floor(growth_bytes / 4096))`. The planner issues
-`391 - m + floor(m / 8)` GETs. At 1 MiB it spends only 917,504 bytes.
-Admitting all gaps spends 1,400,832 bytes. A follow-up should try returning
-unused budget to later gaps and compare against this trace with the same
-range order, span, memory bound and byte checks.
+In the periodic exact fixture each gap costs 4,096 bytes. At most eight
+extents fit in a 1 MiB window. For `n` extents and budget `b`, the minimum
+GET count is `max(ceil(n / 8), n - floor(b / 4096))`. This formula assumes
+the fixture's 64 KiB gap ceiling and sizes. It does not apply to arbitrary
+vector shortlists.
+
+| Rows | Zero budget | Earlier 1 MiB | Current 1 MiB | Minimum GETs | First budget at minimum |
+|---|---:|---:|---:|---:|---:|
+| 100,000 | 391 | 167 | 135 | 49 | 1,400,832 B |
+| 1,000,000 | 3,907 | 3,683 | 3,651 | 489 | 14,000,128 B |
+
+The [earlier planner](https://github.com/anvai-labs/proximaDB/blob/a9c457c4b891ee4cca69e4a1a0ae8a7fc2de6158/bench_results/pax_payload_20261212/CLOUD.md)
+admitted gaps in file order on price ties. At 1 MiB it admitted 256 gaps,
+but every eighth hit the span limit. This left 128 KiB unused. Under the
+same cap the new plan accepts 32 more joins. On 100,000 rows, body bytes
+rise from 50,520,064 to 50,651,136. Moving from 167 to 135 requests saves
+19.2%. On 1M rows the relative saving is 0.87%. Each extra join is worth
+doing only if one saved GET justifies another 4 KiB under the workload's
+latency, transfer and memory constraints.
+
+Across the 3,328 local vector observations on both revisions, 768 dense
+cases saved GETs and 896 were unchanged. All 1,664 ANN cases matched on
+requests, bytes and top-ten hit counts. Across the three emulators, pairing
+the [previous capture](https://github.com/anvai-labs/proximaDB/blob/a9c457c4b891ee4cca69e4a1a0ae8a7fc2de6158/bench_results/pax_payload_20261212/cloud_raw.csv.gz)
+by backend, width, trial, limit, route and sequence showed 288 changed dense
+samples and 8,916 unchanged plans. The net difference was 3,024 fewer GETs
+for 12,386,304 additional body bytes. These totals describe this trial mix.
+The two runs were separated in time. Attribute the count differences to
+the planner and treat cross-run timing differences as observational.
+
+Use `cargo test --locked -p proximadb-storage-filesystem-types uniform_gap_tests`
+for the one-byte boundary, input mapping and exhaustive comparison with all
+contiguous partitions on 43,740 small cases. For the vector comparison,
+repeat [the frontier sweep](README.md#reproduce-the-frontier) on both revisions
+and pair rows by corpus, query, route and growth limit. Compare GETs,
+returned bytes and top-ten hits, excluding timings. Each run separately
+checks ranking stability and the exact filtered oracle.
 
 ## What each measurement includes
 
