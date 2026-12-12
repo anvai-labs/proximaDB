@@ -547,6 +547,18 @@ impl CollectionService {
             return;
         }
         let Some(grant) = registry.live_grant_for_collection(&collection.id).await else {
+            let released = registry
+                .latest_released_grant_for_collection(&collection.id)
+                .await;
+            let base = collection.storage_class_status.take().unwrap_or_else(|| {
+                crate::services::collection::storage_class::storage_class_status(config)
+            });
+            collection.storage_class_status = Some(
+                crate::services::collection::storage_class::with_absent_grant(
+                    base,
+                    released.as_ref(),
+                ),
+            );
             return;
         };
         let (resident, covered) = proximadb_cache::process_store()
@@ -8441,6 +8453,132 @@ mod tests {
             .await
             .expect_err("storage path mutation is rejected");
         assert!(error.to_string().contains("cannot be changed"), "{error}");
+
+        Ok(())
+    }
+
+    /// TD-TIER-1 SC4/SC6: after an idle-reclaim sweep or explicit release (or
+    /// when a PERFORMANCE collection holds no grant in an armed registry),
+    /// `overlay_live_residency` reports the actual grant status instead of
+    /// falling back to a stale "not implemented" projection.
+    #[tokio::test]
+    async fn overlay_live_residency_reports_reclaimed_released_and_absent_grants() -> Result<()> {
+        let _guard = crate::services::collection::reservation::residency_test_gate();
+        use crate::proto::proximadb_v1::{StorageClass, storage_class_status::State};
+        use crate::services::collection::reservation::ReservationPoolConfig;
+
+        let temp_dir = tempfile::TempDir::new().context("temp dir")?;
+        let pool_path = temp_dir.path().join("pool");
+        let pool = ReservationPoolConfig {
+            id: "sc4-status-pool".to_string(),
+            path: pool_path.to_string_lossy().into_owned(),
+            allocatable_bytes: 16 * 1024 * 1024,
+            tenant_limit_bytes: Some(16 * 1024 * 1024),
+            overhead_factor: 0.1,
+            default_grant_bytes: 1024 * 1024,
+            is_default: true,
+            idle_reclaim_secs: 60,
+            idle_reclaim_min_lifetime_secs: 30,
+            warm_bandwidth_mib_per_s: 0,
+            dram_budget_bytes: None,
+        };
+        let svc = CollectionService::new(StorageConfig {
+            reservation_pools: vec![pool],
+            ..Default::default()
+        })
+        .await
+        .context("collection service with reservation pool")?;
+        let registry = svc
+            .reservations()
+            .context("armed reservation registry")?
+            .clone();
+
+        let make_collection = |id: &str| Collection {
+            id: id.to_string(),
+            config: Some(CollectionConfig {
+                name: id.to_string(),
+                dimension: 8,
+                storage_engine: Some(StorageEngine::Sst as i32),
+                storage_class: Some(StorageClass::Performance as i32),
+                policy_generation: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let t0 = 1_700_000_000i64;
+        // 1. Idle-reclaimed grant -> names the grant id and idle-timeout reclaim.
+        let reclaimed_grant = registry
+            .reserve_for_performance("tenant-a", "col-reclaimed", t0, &[], None)
+            .await
+            .context("reserve reclaimed grant")?;
+        let reclaimed = registry.reclaim_idle_grants(t0 + 120).await;
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, reclaimed_grant.id);
+
+        let mut col_reclaimed = make_collection("col-reclaimed");
+        svc.overlay_live_residency(&mut col_reclaimed).await;
+        let status = col_reclaimed
+            .storage_class_status
+            .context("reclaimed status")?;
+        assert_eq!(status.state, State::NotActive as i32);
+        assert_eq!(status.reserved_bytes, 0);
+        assert!(
+            status.reason.contains(&reclaimed_grant.id)
+                && status.reason.contains("reclaimed after idle timeout"),
+            "expected idle-reclaim reason, got: {}",
+            status.reason
+        );
+        assert!(
+            !status.reason.contains("not implemented"),
+            "{}",
+            status.reason
+        );
+
+        // 2. Explicitly released grant -> names the grant id and explicit release.
+        let released_grant = registry
+            .reserve_for_performance("tenant-a", "col-released", t0 + 200, &[], None)
+            .await
+            .context("reserve released grant")?;
+        registry
+            .release_for_collection("tenant-a", "col-released", t0 + 210)
+            .await;
+
+        let mut col_released = make_collection("col-released");
+        svc.overlay_live_residency(&mut col_released).await;
+        let status = col_released
+            .storage_class_status
+            .context("released status")?;
+        assert_eq!(status.state, State::NotActive as i32);
+        assert!(
+            status.reason.contains(&released_grant.id) && status.reason.contains("was released"),
+            "expected explicit release reason, got: {}",
+            status.reason
+        );
+        assert!(!status.reason.contains("idle timeout"), "{}", status.reason);
+        assert!(
+            !status.reason.contains("not implemented"),
+            "{}",
+            status.reason
+        );
+
+        // 3. Collection with no live or retained released grant in the armed registry.
+        let mut col_absent = make_collection("col-never-admitted");
+        svc.overlay_live_residency(&mut col_absent).await;
+        let status = col_absent.storage_class_status.context("absent status")?;
+        assert_eq!(status.state, State::NotActive as i32);
+        assert!(
+            status
+                .reason
+                .contains("no active performance reservation grant"),
+            "expected absent-grant reason, got: {}",
+            status.reason
+        );
+        assert!(
+            !status.reason.contains("not implemented"),
+            "{}",
+            status.reason
+        );
 
         Ok(())
     }
