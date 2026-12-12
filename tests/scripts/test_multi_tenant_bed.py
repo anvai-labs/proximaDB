@@ -544,6 +544,70 @@ class TestMultiTenantBedHarness(unittest.TestCase):
         self.assertFalse(bed.contiguous_accrual(records, "a", 5, 30)["contiguous"])
         self.assertIsNone(bed.contiguous_accrual([], "a", 10, 30)["contiguous"])
 
+    def test_live_run_requires_object_storage_before_data_or_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "unused"
+            for option in (
+                [],
+                ["--storage-url", "file:///tmp/invalid"],
+                ["--storage-url", "s3://"],
+                ["--storage-url", "unknown://b"],
+            ):
+                argv = ["bed", "--root", str(root), "--synthetic", *option]
+                with (
+                    self.subTest(option=option),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        bed, "resolve_dataset", side_effect=AssertionError
+                    ),
+                ):
+                    with self.assertRaisesRegex(SystemExit, "object store"):
+                        bed.main()
+            self.assertFalse(root.exists())
+
+    def test_dry_run_documents_placeholder_without_starting_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["bed", "--dry-run", "--root", tmp, "--synthetic"]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("builtins.print") as out,
+            ):
+                self.assertEqual(bed.main(), 0)
+            plan = json.loads(out.call_args_list[0].args[0])
+            self.assertEqual(plan["storage_url"], "s3://dry-run-placeholder")
+            self.assertTrue(plan["storage_placeholder"])
+
+    def test_real_placement_can_verify_mirrored_usage_and_reject_short_tail(self):
+        grant = {
+            "id": "g",
+            "tenant_id": "a",
+            "created_unix_secs": 1,
+            "last_interval_end_unix_secs": 11,
+            "bytes": 40,
+        }
+        with tempfile.TemporaryDirectory(prefix="usage mirror ") as tmp:
+            root = Path(tmp)
+            usage = (
+                root / "data/a/_metering/reservations" / bed.POOL_ID / "usage-1-0.json"
+            )
+            usage.parent.mkdir(parents=True)
+            for end, expected in ((11, True), (10, False)):
+                usage.write_text(
+                    json.dumps(
+                        {
+                            "grant_id": "g",
+                            "tenant_id": "a",
+                            "pool_id": bed.POOL_ID,
+                            "reserved_bytes": 40,
+                            "interval_start_unix_secs": 1,
+                            "interval_end_unix_secs": end,
+                        }
+                    )
+                )
+                receipt = bed.accrual_receipt("s3://bench", grant, root)
+                self.assertIs(receipt["contiguous"], expected)
+                self.assertEqual(receipt["evidence"], "local_mirror")
+
     def test_accrual_receipt_checks_tenant_and_labels_remote(self) -> None:
         grant = {
             "id": "a",

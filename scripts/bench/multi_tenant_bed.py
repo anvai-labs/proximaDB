@@ -35,9 +35,15 @@ figures are quoted anywhere. Latency is reported, never gated — both arms
 miss the 50 ms cold-p50 gate identically (inherited open caveat).
 
 Usage (SIFT): multi_tenant_bed.py --root <bed> --binary <server> \
-    --sift-dir <sift1m>
-Usage (no SIFT, smoke): multi_tenant_bed.py --root <bed> --synthetic
+    --sift-dir <sift1m> --storage-url s3://<bucket>
+Usage (no SIFT, smoke): multi_tenant_bed.py --root <bed> --synthetic --minio-endpoint <url>
 Plan only:             multi_tenant_bed.py --root <bed> --dry-run
+
+A live PERFORMANCE grant requires object storage. Durable coverage is
+unchecked unless --usage-mirror points to a synchronized local copy of
+the storage root, including data/<tenant>/_metering. The harness does
+not fetch or refresh the mirror. Missing or incomplete records fail
+verification when a mirror is requested.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
@@ -1286,7 +1293,7 @@ def wait_settled(
 
 
 def usage_records(storage_root: Path, pool_id: str) -> list[dict]:
-    """Read the durable reservation-usage records (file:// beds). The server
+    """Read the durable reservation-usage records (local copies and fixtures). The server
     writes them PER TENANT via DrPathBuilder —
     ``<storage_root>/data/{tenant_id}/_metering/reservations/{pool}/
     usage-{epoch}-{sequence}.json`` (metering_writer.rs +
@@ -1342,7 +1349,9 @@ def contiguous_accrual(
     }
 
 
-def accrual_receipt(storage_url: str, grant: dict) -> dict:
+def accrual_receipt(
+    storage_url: str, grant: dict, usage_mirror: Path | None = None
+) -> dict:
     """Compare a released grant against durable intervals when locally readable."""
     created = int(grant["created_unix_secs"])
     released = int(grant["last_interval_end_unix_secs"])
@@ -1351,14 +1360,22 @@ def accrual_receipt(storage_url: str, grant: dict) -> dict:
         "tenant_id": grant["tenant_id"],
         "ledger_span": [created, released],
     }
-    if not storage_url.startswith("file://"):
+    if usage_mirror is not None:
+        root = usage_mirror
+        receipt["evidence"] = "local_mirror"
+    elif storage_url.startswith("file://"):
+        # Local fixture only. The server requires remote PERFORMANCE placement.
+        root = Path(
+            urllib.request.url2pathname(urllib.parse.urlsplit(storage_url).path)
+        )
+        receipt["evidence"] = "fixture"
+    else:
         return {
             **receipt,
             "contiguous": None,
             "records": None,
             "unchecked": "remote usage records require separate verification",
         }
-    root = Path(storage_url.removeprefix("file://"))
     records = [
         record
         for record in usage_records(root, POOL_ID)
@@ -1438,7 +1455,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--storage-url",
-        help="durable segment base URL; defaults to file://<root>/objects",
+        help="object store base URL, required for a live run unless --minio-endpoint is set",
+    )
+    parser.add_argument(
+        "--usage-mirror",
+        type=Path,
+        help="verify grant intervals in a synchronized local copy of the storage root",
     )
     parser.add_argument(
         "--minio-endpoint",
@@ -1578,8 +1600,32 @@ def main() -> int:
         storage_url = args.storage_url
     elif args.minio_endpoint:
         storage_url = f"s3://{args.minio_bucket}"
+    elif args.dry_run:
+        storage_url = "s3://dry-run-placeholder"
     else:
-        storage_url = f"file://{root / 'objects'}"
+        raise SystemExit(
+            "PERFORMANCE requires an object store via --storage-url or --minio-endpoint"
+        )
+    # Mirror ObjectStoreScheme::of in the server's placement check.
+    parsed = urllib.parse.urlsplit(storage_url)
+    if not parsed.netloc or parsed.scheme not in {
+        "s3",
+        "gs",
+        "gcs",
+        "az",
+        "azure",
+        "adls",
+        "abfs",
+        "http",
+        "https",
+    }:
+        raise SystemExit("--storage-url must name a supported object store")
+    if (
+        args.usage_mirror is not None
+        and not args.dry_run
+        and not args.usage_mirror.is_dir()
+    ):
+        raise SystemExit("--usage-mirror must be a local directory")
 
     grant_bytes = int(args.pool_grant_gb * (1 << 30))
     allocatable_bytes = int(args.pool_allocatable_gb * (1 << 30))
@@ -1626,6 +1672,7 @@ def main() -> int:
         plan = {
             "protocol": PROTOCOL,
             "dry_run": True,
+            "storage_placeholder": not (args.storage_url or args.minio_endpoint),
             "root": str(root),
             "config_out": str(config_out),
             "data_dir": str(data_dir),
@@ -1717,7 +1764,7 @@ def main() -> int:
             "miss the 50ms cold-p50 gate identically). GETs, bytes and warm "
             "fractions come from search_plan_trace. A sweep without traces, "
             "or with positive Prometheus GETs and zero traced GETs, fails. "
-            "Only file:// beds check durable usage records for the original grants."
+            "Durable usage requires a synchronized --usage-mirror. Otherwise it is unchecked."
         ),
     }
 
@@ -2197,7 +2244,7 @@ def main() -> int:
                     "idle_reclaim: grant auto re-admitted without a storage-class "
                     "update or recreate (must follow the normal admission path)"
                 )
-            accrual = accrual_receipt(storage_url, reclaimed_at)
+            accrual = accrual_receipt(storage_url, reclaimed_at, args.usage_mirror)
             result["ledger"]["idle_phase"]["accrual_records"] = accrual
             if accrual["contiguous"] is False:
                 failures.append(
@@ -2315,7 +2362,7 @@ def main() -> int:
         # Give the writer a full cadence before stopping the owned server.
         if released_a is not None:
             time.sleep(args.metering_interval_secs + POLL_SECONDS)
-            accrual = accrual_receipt(storage_url, released_a)
+            accrual = accrual_receipt(storage_url, released_a, args.usage_mirror)
             result["ledger"]["drop_phase"]["accrual_records"] = accrual
             if accrual["contiguous"] is False:
                 failures.append(
