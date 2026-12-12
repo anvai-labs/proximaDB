@@ -8504,6 +8504,7 @@ dependencies = [
  "proximadb-runtime-common",
  "proximadb-search-types",
  "proximadb-storage-filesystem-types",
+ "rayon",
  "regex",
  "rmp-serde",
  "serde",
