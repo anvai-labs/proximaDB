@@ -95,6 +95,13 @@ Relational data lands in a Parquet-encoded layer so open tools can read it; vect
 multimodal data use the PAX block format built for similarity search. One physical copy of
 each, with additional representations only when their cost is justified (ADR-094).
 
+An application should retrieve ten authorized titles without reading ten document
+bodies. Keep native payload columns independently readable alongside vectors.
+Publish Iceberg/Parquet asynchronously for analytics. For a lakehouse-owned table,
+preserve its ownership and derive a versioned search index only when the source
+read view can be honored. Both directions preserve stable IDs and deletes.
+See link:../12-design/adr/ADR-099-unified-iceberg-projection.adoc[ADR-099].
+
 === Correctness before breadth
 A delete is never resurrected, a committed transaction is all-or-nothing, a read after a write
 sees the write. These invariants are enforced by tests at every read boundary before a new
