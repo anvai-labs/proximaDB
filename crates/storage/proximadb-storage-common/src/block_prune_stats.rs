@@ -221,6 +221,9 @@ impl BlockPruneStatsTable {
 
     /// Serialize (see the module docs for the layout).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.columns.is_empty() && !self.blocks.is_empty() {
+            bail!("prune stats: blocks require at least one column");
+        }
         let mut out = Vec::new();
         out.push(PRUNE_STATS_VERSION);
         let n_columns = u16::try_from(self.columns.len())
@@ -273,11 +276,13 @@ impl BlockPruneStatsTable {
             columns.push(PruneColumn { name, column_id });
         }
         let n_blocks = take_u32(bytes, &mut p)? as usize;
-        // Each column record is at least 14 bytes: bound the allocation.
-        if n_columns > 0 && n_blocks > bytes.len().saturating_sub(p) / (14 * n_columns) {
+        // Each column record needs at least 14 bytes. A table with no
+        // columns can represent only zero blocks, as in the writer.
+        let max_blocks = (bytes.len() - p).checked_div(14 * n_columns).unwrap_or(0);
+        if n_blocks > max_blocks {
             bail!("prune stats: block count exceeds the remaining bytes");
         }
-        let mut blocks = Vec::with_capacity(if n_columns == 0 { 0 } else { n_blocks });
+        let mut blocks = Vec::with_capacity(n_blocks);
         for _ in 0..n_blocks {
             let mut block = Vec::with_capacity(n_columns);
             for _ in 0..n_columns {

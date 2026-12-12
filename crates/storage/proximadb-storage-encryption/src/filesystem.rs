@@ -195,6 +195,11 @@ impl FileSystem for EncryptedFilesystem {
         path: &str,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> FsResult<Vec<Vec<u8>>> {
+        // An empty projection needs no metadata probe or whole-object read.
+        // Test equality explicitly so inverted ranges aren't treated as empty.
+        if ranges.iter().all(|r| r.start == r.end) {
+            return Ok(vec![Vec::new(); ranges.len()]);
+        }
         if let Some(decrypted) = self.read_encrypted(path).await? {
             return Ok(ranges
                 .into_iter()
@@ -535,6 +540,21 @@ mod list_transparency_tests {
             Arc::new(KeyVersionManager::new(key_manager)),
             true,
         )
+    }
+
+    #[tokio::test]
+    async fn empty_waves_do_not_probe_or_decrypt_a_missing_object() {
+        let fs = ListingFs::with(vec![]);
+        let wrapped = wrapper(fs.clone());
+        for ranges in [vec![], vec![10..10, 0..0]] {
+            let count = ranges.len();
+            let got = wrapped
+                .read_ranges("s3://b/absent", ranges)
+                .await
+                .expect("empty wave");
+            assert_eq!(got, vec![Vec::<u8>::new(); count]);
+        }
+        assert!(fs.probes().is_empty());
     }
 
     /// A listing must report the name the caller uses, and that name must reach

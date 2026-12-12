@@ -71,6 +71,14 @@ pub fn read_ranges_prefetch_inflight(path: &str) -> usize {
                 .unwrap_or(0)
         })
     };
+    resolve_prefetch_width(path, configured, parallel)
+}
+
+fn resolve_prefetch_width(
+    path: &str,
+    configured: Option<usize>,
+    parallel: impl FnOnce() -> usize,
+) -> usize {
     match configured {
         Some(n) if n > 0 => n,
         Some(_) => parallel(),
@@ -79,6 +87,65 @@ pub fn read_ranges_prefetch_inflight(path: &str) -> usize {
         }
         None => parallel(),
     }
+}
+
+/// Coalesce once under a shared gap budget, then prefetch the physical requests.
+/// The caller supplies the physical concurrency bound. A zero width is serial.
+pub async fn read_budgeted_ranges<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &str,
+    ranges: &[std::ops::Range<u64>],
+    policy: RangeCoalescePolicy,
+    gap_budget: u64,
+    inflight: usize,
+) -> FsResult<Vec<Vec<u8>>> {
+    let plan = read_ranges_plan::coalesce_ranges_budgeted(ranges, Some(policy), gap_budget)?;
+    execute_plan(fs, path, plan, inflight, false).await
+}
+
+async fn execute_plan<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: &str,
+    plan: read_ranges_plan::RangePlan,
+    inflight: usize,
+    identity: bool,
+) -> FsResult<Vec<Vec<u8>>> {
+    let buffers = if inflight <= 1 {
+        // Sequential: one physical read at a time.
+        let mut buffers = Vec::with_capacity(plan.physical.len());
+        for range in &plan.physical {
+            let length = range.end - range.start;
+            buffers.push(fs.read_range(path, range.start, length).await?);
+        }
+        buffers
+    } else {
+        // Bounded-concurrent with metrics tracking (TD-RDSTRAT-12).
+        let (bufs, metrics) =
+            read_ranges_buffered_with_metrics(plan.physical, inflight, |offset, length| {
+                fs.read_range(path, offset, length)
+            })
+            .await?;
+
+        // Record to global metrics for downstream emission (TD-RDSTRAT-12).
+        // A higher layer (e.g., observability-engine) drains these and forwards to
+        // Prometheus and the per-query io_trace, respecting layer boundaries.
+        record_read_ranges_metrics(metrics);
+
+        bufs
+    };
+
+    if identity {
+        return Ok(buffers);
+    }
+
+    Ok(plan
+        .mapping
+        .iter()
+        .map(|slice| match slice.physical {
+            Some(idx) => read_ranges_plan::slice_from_physical(&buffers[idx], *slice),
+            None => Vec::new(),
+        })
+        .collect())
 }
 
 /// Test-only override state for the inflight cap: 0 = none (env decides),
@@ -898,43 +965,7 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
         let plan = self.plan_read_ranges(&ranges)?;
         let identity = self.range_coalesce_policy().is_none();
 
-        let buffers = if inflight <= 1 {
-            // Sequential: one physical read at a time.
-            let mut buffers = Vec::with_capacity(plan.physical.len());
-            for range in &plan.physical {
-                let length = range.end - range.start;
-                buffers.push(self.read_range(path, range.start, length).await?);
-            }
-            buffers
-        } else {
-            // Bounded-concurrent with metrics tracking (TD-RDSTRAT-12).
-            let (bufs, metrics) = read_ranges_buffered_with_metrics(
-                plan.physical.clone(),
-                inflight,
-                |offset, length| self.read_range(path, offset, length),
-            )
-            .await?;
-
-            // Record to global metrics for downstream emission (TD-RDSTRAT-12).
-            // A higher layer (e.g., observability-engine) drains these and forwards to
-            // Prometheus and the per-query io_trace, respecting layer boundaries.
-            record_read_ranges_metrics(metrics);
-
-            bufs
-        };
-
-        if identity {
-            return Ok(buffers);
-        }
-
-        Ok(plan
-            .mapping
-            .iter()
-            .map(|slice| match slice.physical {
-                Some(idx) => read_ranges_plan::slice_from_physical(&buffers[idx], *slice),
-                None => Vec::new(),
-            })
-            .collect())
+        execute_plan(self, path, plan, inflight, identity).await
     }
 
     /// Write file contents
@@ -1478,9 +1509,9 @@ mod read_ranges_prefetch_tests {
             Ok(Vec::new())
         }
 
-        async fn read_range(&self, _path: &str, _offset: u64, length: u64) -> FsResult<Vec<u8>> {
+        async fn read_range(&self, _path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
             self.read_count.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![b'x'; length as usize])
+            Ok(vec![offset as u8; length as usize])
         }
 
         async fn write(
@@ -1573,13 +1604,14 @@ mod read_ranges_prefetch_tests {
         let fs = MockFs {
             read_count: Arc::new(AtomicUsize::new(0)),
         };
-        let _ = std::env::var("PROXIMADB_READ_RANGES_INFLIGHT")
-            .map(|_v| unsafe { std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT") });
-        let _ = std::env::var("PROXIMADB_FS_READ_RANGES_PARALLEL")
-            .map(|_v| unsafe { std::env::remove_var("PROXIMADB_FS_READ_RANGES_PARALLEL") });
 
-        let result =
-            futures::executor::block_on(fs.read_ranges_prefetch("test.bin", sample_ranges()));
+        let result = futures::executor::block_on(super::execute_plan(
+            &fs,
+            "test.bin",
+            fs.plan_read_ranges(&sample_ranges()).expect("plan"),
+            0,
+            true,
+        ));
         assert!(result.is_ok());
         // Sequential: one read per range (no coalescing in this mock)
         assert_eq!(fs.read_count.load(Ordering::SeqCst), 10);
@@ -1588,44 +1620,36 @@ mod read_ranges_prefetch_tests {
     #[test]
     fn prefetch_uses_parallel_when_inflight_is_zero() {
         // INFLIGHT=0 explicitly → defer to PARALLEL
-        unsafe {
-            std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "0");
-        }
-        unsafe {
-            std::env::set_var("PROXIMADB_FS_READ_RANGES_PARALLEL", "1");
-        }
         let fs = MockFs {
             read_count: Arc::new(AtomicUsize::new(0)),
         };
 
-        let result =
-            futures::executor::block_on(fs.read_ranges_prefetch("test.bin", sample_ranges()));
+        let result = futures::executor::block_on(super::execute_plan(
+            &fs,
+            "test.bin",
+            fs.plan_read_ranges(&sample_ranges()).expect("plan"),
+            1,
+            true,
+        ));
         assert!(result.is_ok());
         // Sequential (PARALLEL=1)
         assert_eq!(fs.read_count.load(Ordering::SeqCst), 10);
-
-        unsafe {
-            std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT");
-        }
-        unsafe {
-            std::env::remove_var("PROXIMADB_FS_READ_RANGES_PARALLEL");
-        }
     }
 
     #[test]
     fn prefetch_uses_inflight_cap_when_set() {
         // INFLIGHT=4, PARALLEL unset → use INFLIGHT=4
-        unsafe {
-            std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "4");
-        }
-        let _ = std::env::var("PROXIMADB_FS_READ_RANGES_PARALLEL")
-            .map(|_v| unsafe { std::env::remove_var("PROXIMADB_FS_READ_RANGES_PARALLEL") });
         let fs = MockFs {
             read_count: Arc::new(AtomicUsize::new(0)),
         };
 
-        let result =
-            futures::executor::block_on(fs.read_ranges_prefetch("test.bin", sample_ranges()));
+        let result = futures::executor::block_on(super::execute_plan(
+            &fs,
+            "test.bin",
+            fs.plan_read_ranges(&sample_ranges()).expect("plan"),
+            4,
+            true,
+        ));
         assert!(result.is_ok());
         // All ranges read (concurrency bound doesn't affect count)
         assert_eq!(fs.read_count.load(Ordering::SeqCst), 10);
@@ -1634,38 +1658,28 @@ mod read_ranges_prefetch_tests {
         // consumes the global metrics, and other tests may have run. The fact that the
         // call succeeded and returned 10 buffers is sufficient proof that the INFLIGHT
         // cap was used (sequential would have the same count but different behavior).
-
-        unsafe {
-            std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT");
-        }
     }
 
     #[test]
     fn prefetch_preserves_order() {
-        unsafe {
-            std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "4");
-        }
         let fs = MockFs {
             read_count: Arc::new(AtomicUsize::new(0)),
         };
 
-        let result =
-            futures::executor::block_on(fs.read_ranges_prefetch("test.bin", sample_ranges()));
+        let result = futures::executor::block_on(
+            fs.read_ranges_prefetch("s3://bucket/test.bin", sample_ranges()),
+        );
         assert!(result.is_ok());
         let bufs = result.unwrap();
         assert_eq!(bufs.len(), 10);
 
-        // Each buffer should have length 5 and contain 'x' bytes
+        // Distinct offsets make a completion-order swap observable.
         for (i, buf) in bufs.iter().enumerate() {
             assert_eq!(buf.len(), 5, "buffer {i} has wrong length");
             assert!(
-                buf.iter().all(|&b| b == b'x'),
+                buf.iter().all(|&b| b == (i * 7) as u8),
                 "buffer {i} has wrong content"
             );
-        }
-
-        unsafe {
-            std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT");
         }
     }
 
@@ -1777,16 +1791,11 @@ mod read_ranges_prefetch_tests {
             }
         }
 
-        unsafe {
-            std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "4");
-        }
         let fs = ErrorFs;
-        let result =
-            futures::executor::block_on(fs.read_ranges_prefetch("test.bin", sample_ranges()));
+        let result = futures::executor::block_on(
+            fs.read_ranges_prefetch("s3://bucket/test.bin", sample_ranges()),
+        );
         assert!(result.is_err(), "expected error, got {result:?}");
-        unsafe {
-            std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT");
-        }
     }
 }
 
@@ -1929,6 +1938,30 @@ pub(crate) mod read_ranges_coalescing_tests {
 
     fn read(fake: &CountingFake, ranges: Vec<Range<u64>>) -> FsResult<Vec<Vec<u8>>> {
         futures::executor::block_on(fake.read_ranges("p", ranges))
+    }
+
+    #[test]
+    fn budgeted_prefetch_matches_unmerged_bytes_including_eof() {
+        let ranges = vec![90..130, 0..8, 16..24, 40..60, 40..60, 70..70];
+        let expected = read(
+            &CountingFake::new(100, EofMode::Clamp, None),
+            ranges.clone(),
+        )
+        .expect("serial");
+        for width in [0, 1, 4, 16] {
+            let fake = CountingFake::new(100, EofMode::Clamp, None);
+            let got = futures::executor::block_on(super::read_budgeted_ranges(
+                &fake,
+                "p",
+                &ranges,
+                policy(64, 128).expect("policy"),
+                8,
+                width,
+            ))
+            .expect("prefetch");
+            assert_eq!(got, expected);
+            assert_eq!(fake.calls().len(), 3);
+        }
     }
 
     /// R1 — the headline. Adjacent and near-adjacent ranges become ONE request.
@@ -2080,26 +2113,21 @@ pub(crate) mod read_ranges_coalescing_tests {
 
 #[cfg(test)]
 mod read_ranges_prefetch_inflight_tests {
-    use super::{OBJECT_STORE_READ_RANGES_INFLIGHT, read_ranges_prefetch_inflight};
+    use super::{OBJECT_STORE_READ_RANGES_INFLIGHT, resolve_prefetch_width};
 
     /// TD-PAXDIR-1 D6: unset, object-store waves run in parallel and local
     /// disk keeps deferring to `PROXIMADB_FS_READ_RANGES_PARALLEL`.
     #[test]
     fn unset_inflight_is_parallel_on_object_stores_only() {
-        // SAFETY: nextest runs each test in its own process.
-        unsafe {
-            std::env::remove_var("PROXIMADB_READ_RANGES_INFLIGHT");
-            std::env::remove_var("PROXIMADB_FS_READ_RANGES_PARALLEL");
-        }
         for remote in ["s3://b/seg.pax", "azure://c/seg.pax", "gs://b/seg.pax"] {
             assert_eq!(
-                read_ranges_prefetch_inflight(remote),
+                resolve_prefetch_width(remote, None, || 0),
                 OBJECT_STORE_READ_RANGES_INFLIGHT,
                 "{remote}"
             );
         }
         for local in ["/data/seg.pax", "file:///data/seg.pax", "minio://b/seg.pax"] {
-            assert_eq!(read_ranges_prefetch_inflight(local), 0, "{local}");
+            assert_eq!(resolve_prefetch_width(local, None, || 0), 0, "{local}");
         }
     }
 
@@ -2107,20 +2135,14 @@ mod read_ranges_prefetch_inflight_tests {
     /// object stores too.
     #[test]
     fn explicit_zero_restores_the_deferral_on_object_stores() {
-        // SAFETY: nextest runs each test in its own process.
-        unsafe {
-            std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "0");
-            std::env::remove_var("PROXIMADB_FS_READ_RANGES_PARALLEL");
-        }
-        assert_eq!(read_ranges_prefetch_inflight("s3://b/seg.pax"), 0);
+        assert_eq!(resolve_prefetch_width("s3://b/seg.pax", Some(0), || 0), 0);
+        assert_eq!(resolve_prefetch_width("s3://b/seg.pax", Some(0), || 3), 3);
     }
 
     #[test]
     fn an_explicit_cap_applies_everywhere() {
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("PROXIMADB_READ_RANGES_INFLIGHT", "4") };
-        assert_eq!(read_ranges_prefetch_inflight("s3://b/seg.pax"), 4);
-        assert_eq!(read_ranges_prefetch_inflight("/data/seg.pax"), 4);
+        assert_eq!(resolve_prefetch_width("s3://b/seg.pax", Some(4), || 0), 4);
+        assert_eq!(resolve_prefetch_width("/data/seg.pax", Some(4), || 0), 4);
     }
 }
 
