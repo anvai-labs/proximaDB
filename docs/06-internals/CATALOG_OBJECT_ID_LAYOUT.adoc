@@ -118,8 +118,13 @@ endpoint exists today).
   catalogs rebuild the durable index once, then dual-write. Verify reads/lists, then
   soak — rollback is free.
 . **Tenant-keyed collection entries (TD-COLLNAME-1 PR-1)**: unconditional — no
-  gate to turn on. Existing catalogs whose entries predate it must run
-  `proximadb-migrate rekey-collections` once; the server refuses to boot until then.
+  gate to turn on. Stop the server and preview the moves with
+  `proximadb-migrate --config <server-config> rekey-collections --dry-run`.
+  Use the server's existing configuration file, storage credentials and backend
+  settings. Run the same command without `--dry-run` to apply the moves. Retry
+  after fixing a failed publication to ensure pending changes reach remote
+  storage. If two catalog entries claim the same collection id, reconcile the
+  duplicate rows before restarting. The server refuses to serve an ambiguous id.
 
 == Status & pointers
 

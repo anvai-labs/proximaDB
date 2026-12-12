@@ -1218,7 +1218,9 @@ impl CollectionService {
         // resolved, never re-resolve the name system-wide — with two tenants
         // holding the name, a system lookup by name refuses and this tenant's
         // own delete would fail.
-        let response = self.delete_collection(&target.id).await?;
+        let response = self
+            .delete_resolved_collection(collection_name, Some(target.clone()))
+            .await?;
         // TD-TIER-1 SC3-2: the inner delete is the authoritative release
         // (keyed by the record it removed). This belt-and-braces release keys
         // the REQUEST tenant against the outer-resolved target — idempotent
@@ -2473,11 +2475,18 @@ impl CollectionService {
         &self,
         collection_identifier: &str,
     ) -> Result<CollectionServiceResponse> {
+        let record = self.get_native_proto(collection_identifier).await?;
+        self.delete_resolved_collection(collection_identifier, record)
+            .await
+    }
+
+    async fn delete_resolved_collection(
+        &self,
+        collection_identifier: &str,
+        collection_record: Option<Collection>,
+    ) -> Result<CollectionServiceResponse> {
         info!("🗑️ Deleting collection: {}", collection_identifier);
         let start_time = std::time::Instant::now();
-        // Get collection record first to retrieve UUID and other details. xCatalog is checked
-        // first; the legacy backend is only a compatibility fallback.
-        let collection_record = self.collection(collection_identifier).await?;
 
         if let Some(record) = collection_record {
             let collection_uuid = record.id.clone();
@@ -2489,11 +2498,29 @@ impl CollectionService {
                 collection_uuid
             );
 
-            // Step 1: Clean up all storage directories and files
+            // Remove exactly the row the request resolved under the same
+            // lock as updates and owner stamps, before deleting any files.
+            // A stale delete must not follow a reused name into new storage.
+            let dropped = {
+                let _rmw = COLLECTION_CONFIG_RMW.lock().await;
+                self.drop_collection_catalog_asset(&record).await
+            };
+            if let Err(e) = dropped {
+                return Ok(CollectionServiceResponse::error(
+                    format!("CATALOG_DELETE_FAILED: {}", e),
+                    start_time.elapsed().as_micros() as i64,
+                ));
+            }
+
+            if let Some(name) = collection_name.as_deref() {
+                Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, name).await;
+            }
+            // The catalog removal above verified this exact record. Storage
+            // cleanup needs its assignment even when the name is taken again.
             let cleanup_results = self
                 .cleanup_storage_directories(
                     collection_name.as_deref().unwrap_or(collection_identifier),
-                    &collection_uuid,
+                    &record,
                 )
                 .await;
             match cleanup_results {
@@ -2510,31 +2537,8 @@ impl CollectionService {
                         collection_name.as_deref().unwrap_or("<unnamed>"),
                         e
                     );
-                    // Continue with metadata deletion even if storage cleanup partially fails
+                    // The catalog has already committed the deletion.
                 }
-            }
-
-            // Step 2: Assignment removal is no longer needed
-            // Storage assignment is now part of collection metadata which gets deleted
-
-            // Step 3: Delete from xCatalog and metadata backend
-            //
-            // The row removal takes the collection read-modify-write lock, the
-            // one the at-rest pass holds while it writes a row: without it, a
-            // pass that read this row just before the drop would put it back
-            // (the catalog's replace creates a missing table), a dropped
-            // collection resurrected under its old name. The storage cleanup
-            // above runs outside the lock, so a slow cleanup of one collection
-            // does not stall the other collections' writers.
-            let dropped = {
-                let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-                self.drop_collection_catalog_asset(&record).await
-            };
-            if let Err(e) = dropped {
-                return Ok(CollectionServiceResponse::error(
-                    format!("CATALOG_DELETE_FAILED: {}", e),
-                    start_time.elapsed().as_micros() as i64,
-                ));
             }
 
             // TD-TIER-1 SC3-2 (review SF3): release the reservation HERE —
@@ -2968,7 +2972,7 @@ impl CollectionService {
 
         // A read-modify-write always starts with the latest durable config,
         // even for an alias without its own cache invalidation stamp.
-        let mut record = match self.get_native_proto(identifier).await? {
+        let record = match self.get_native_proto(identifier).await? {
             Some(record) => record,
             None => {
                 return Ok(CollectionServiceResponse {
@@ -2980,6 +2984,19 @@ impl CollectionService {
                 });
             }
         };
+        self.update_resolved_collection(identifier, record, config_update, start_time)
+            .await
+    }
+
+    /// Both the tenant and system entry points resolve the row while holding
+    /// COLLECTION_CONFIG_RMW, and retain that lock through this update.
+    async fn update_resolved_collection(
+        &self,
+        identifier: &str,
+        mut record: Collection,
+        config_update: Option<CollectionConfig>,
+        start_time: std::time::Instant,
+    ) -> Result<CollectionServiceResponse> {
         let previous_record = record.clone();
 
         // TD-TIER-1 SC3-2b: pending grant side effect of a class change —
@@ -3730,23 +3747,15 @@ impl CollectionService {
     async fn cleanup_storage_directories(
         &self,
         collection_name: &str,
-        collection_uuid: &str,
+        collection: &Collection,
     ) -> Result<usize> {
+        let collection_uuid = collection.id.as_str();
         info!(
             "🧹 Cleaning up storage directories for collection {} (UUID: {})",
             collection_name, collection_uuid
         );
 
         let mut cleaned_components = 0;
-
-        // Get collection from the catalog to find storage assignment
-        let collection = match self.collection(collection_uuid).await? {
-            Some(col) => col,
-            None => {
-                warn!("Collection {} not found in metadata_info", collection_uuid);
-                return Ok(0);
-            }
-        };
 
         if let Some(ref assignment) = collection.storage_assignment {
             let base_location = &assignment.base_location;
@@ -3946,6 +3955,11 @@ impl CollectionService {
         );
         if exists {
             let mut existing = catalog.get_table(source).await?;
+            anyhow::ensure!(
+                previous.is_none()
+                    || existing.properties.get("collection.id") == Some(&collection.id),
+                "source collection changed during update"
+            );
             if let Some(id) = existing.properties.get("collection.id") {
                 anyhow::ensure!(
                     id == &collection.id,
@@ -4145,9 +4159,15 @@ impl CollectionService {
         // TD-CAT-2b (S3a): mirror the write-side scoping so a drop targets the
         // same tenant-prefixed asset the upsert created.
         let identifier = Self::collection_asset_identifier(collection)?;
-        if catalog.table_exists(&identifier).await? {
-            let _ = catalog.drop_table(&identifier, false).await?;
-        }
+        let current = catalog.get_table(&identifier).await?;
+        anyhow::ensure!(
+            current.properties.get("collection.id") == Some(&collection.id),
+            "collection changed before delete"
+        );
+        anyhow::ensure!(
+            catalog.drop_table(&identifier, false).await?,
+            "collection no longer exists"
+        );
         Ok(())
     }
 
@@ -4809,6 +4829,38 @@ mod tests {
                 .collection_for_tenant("via_port", Some("acme"))
                 .await?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_collection_delete_cannot_remove_a_replacement() -> Result<()> {
+        let service = crate::testing::collection_service_in_tempdir().await?;
+        let name = "recreated";
+        let config = collection_config(name);
+        let original = service
+            .create_collection(&config)
+            .await?
+            .collection
+            .context("original")?;
+        assert!(service.delete_collection(name).await?.success);
+        let new = service
+            .create_collection(&config)
+            .await?
+            .collection
+            .context("replacement")?;
+        assert_ne!(original.id, new.id);
+        let stale = service
+            .delete_resolved_collection(name, Some(original))
+            .await?;
+        assert!(!stale.success);
+        assert_eq!(
+            service
+                .get_native_proto(name)
+                .await?
+                .context("replacement still exists")?
+                .id,
+            new.id
         );
         Ok(())
     }
@@ -8769,7 +8821,7 @@ mod tests {
         std::fs::create_dir_all(typed_root.join("data")).context("typed dirs")?;
         std::fs::write(typed_root.join("data/L0_x.pax"), b"segment").context("segment")?;
 
-        svc.cleanup_storage_directories("typed_drop", &record.id)
+        svc.cleanup_storage_directories("typed_drop", &record)
             .await
             .context("cleanup")?;
         assert!(
@@ -9309,11 +9361,15 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         // (review F1): the update must act on the record the tenant scoping
         // resolved (by id) — re-resolving the caller's identifier system-wide
         // would refuse when another tenant holds the same name.
+        let start_time = std::time::Instant::now();
+        let _rmw = COLLECTION_CONFIG_RMW.lock().await;
         let target = self
             .collection_for_tenant(id, tenant_id)
             .await?
             .ok_or(proximadb_search_types::client_argument::CollectionNotFound::new(id))?;
-        let resp = CollectionService::update_collection(self, &target.id, Some(config)).await?;
+        let resp = self
+            .update_resolved_collection(id, target, Some(config), start_time)
+            .await?;
         resp.collection.ok_or_else(|| {
             anyhow::anyhow!(
                 "update_collection returned no collection: error_code={:?}",

@@ -195,12 +195,10 @@ name and are already left unattributed by the storage listing). `DrPathBuilder` 
 `data/{tenant}/{namespace}/{collection_id}/` or the typed `accounts/{…}/{…}/{…}/`; neither
 carries the name.
 
-*Verdict.* Nothing in storage or AXIS joins PR-1's scope; the PR split stands. One read-only
-side finding for PR-2: the route-health diagnostic
-(`network/rest/v2/collections.rs`, `collection_id_for_discovery`) asks AXIS and the pin
-registry with the identifier from the URL path, which is a name when the caller used one, so
-it reports "no index" for a collection whose index is keyed by id. It resolves the
-collection within the caller's tenant first, so it leaks nothing across tenants.
+*Follow-up review.* Route health, pinning, cache affinity and AXIS now use the
+collection id after resolving the URL in the request tenant. The AXIS adapter
+looks up the catalog row by that exact id, even when a table has a numeric name.
+For typed storage it reads the original physical assignment across namespace moves.
 
 === The change
 
@@ -270,11 +268,17 @@ fail-first tests and mutation probes:
   had the identical scoped-check-then-act-on-the-raw-name shape and now act on the resolved
   record. Follow-up review also corrected the AXIS state reads in route-health, recall-tune
   hot swaps and recluster. The record scan for recluster carries the request tenant.
-  Decimal collection ids and legacy UUIDs bypass the name cache, and partial updates
-  read the current catalog row under the write lock. The tenantless surfaces that remain live until PR-2 (listed in the
-  resolver census): Arrow Flight DoPut's post-write compaction, the embedded binding,
-  `get_collection_internal` callers (search, federated execution, semantic analysis, vector
-  ops resolver), and SQL lowering.
+  Arrow Flight file export and post-write compaction retain the request tenant.
+  Decimal collection ids and legacy UUIDs bypass the name cache. Partial updates
+  read the scoped row under the write lock. Deletion verifies the id before dropping
+  the row and cleans only the storage assignment that belonged to it. An interrupted
+  cleanup can leave unreferenced files for the operator to reclaim.
+* **Discovery** New jobs store the collection id. Local and object-store registries
+  quarantine jobs that predate version 2, including numeric targets that could
+  have been names. These records remain in the persisted registry and do not run,
+  deduplicate new work or appear in tenant listings. Resubmit needed work by
+  addressing the collection in its owner's tenant. Snapshot publication checks
+  the table and collection ids again under the catalog writer lock.
 * **F2 (HIGH):** `collection_to_table_identifier` — a hand-built mirror of the catalog key
   (`default.{name}`) in the record-batch path, the embedding drainer and
   `sst::compaction::resolve_precision_hint` — read the DEFAULT tenant's same-named entry
@@ -327,5 +331,5 @@ Costs and records:
 * The **tenantless name resolvers that stay live until PR-2** (fail closed — a two-holder
   name errors rather than picking): `get_collection_internal` and its callers (search
   interface, vector ops resolver, federated execution, semantic analysis, embedded
-  binding), Arrow Flight DoPut's post-write compaction resolve, and SQL lowering through
+  binding) and SQL lowering through
   `resolve_table_scoped` with no tenant. PR-3 keys the syscat hot cache by `(tenant, name)`.

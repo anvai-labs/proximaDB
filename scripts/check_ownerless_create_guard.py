@@ -251,7 +251,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'CollectionService::write_collection_catalog_asset',
         'src/services/collection/manager.rs',
-        'update_collection',
+        'update_resolved_collection',
         'self',
     ): ('stamped', "rewrites an existing collection's row; its recorded owner is carried over, never changed"),
     (
