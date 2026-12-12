@@ -129,11 +129,6 @@ mod tests {
             "discovery projections for a collection the caller already resolved within its \
              tenant, and background discovery",
         ),
-        (
-            "src/storage/persistence/write_ahead_log/mod.rs",
-            1,
-            "internal WAL/recovery collection lookup; no request reaches it",
-        ),
     ];
 
     /// Direct catalog access (`CatalogManager::default_catalog`) bypasses the
@@ -166,7 +161,7 @@ mod tests {
             5,
             "operator-only placement registry (internal)",
         ),
-        ("src/database.rs", 2, "startup wiring"),
+        ("src/database.rs", 1, "startup wiring"),
         (
             "src/network/rest/canonical/primary_pod.rs",
             6,
@@ -174,9 +169,9 @@ mod tests {
         ),
         (
             "src/network/shared_services.rs",
-            3,
+            4,
             "startup wiring, and the TD-COLLNAME-1 boot check that every collection entry is \
-             keyed by its owning tenant (no request reaches it)",
+             keyed by its owning tenant, including the boot refusal test",
         ),
         (
             "src/services/collection/catalog_rekey.rs",
@@ -186,7 +181,7 @@ mod tests {
         ),
         (
             "src/services/collection/manager.rs",
-            22,
+            23,
             "collection writer/reader internals; a request-scoped read goes through \
              resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
              the at-rest pass reads every row to write its byte figure (no request reaches it); \
@@ -207,13 +202,8 @@ mod tests {
         (
             "src/storage/persistence/write_ahead_log/mod.rs",
             3,
-            "three internal catalog reads. (1) resolve_collection_meta_from_catalog: the \
-             write and flush paths resolve the identifier the request used, by table name \
-             through the resolver, else by id or name over every namespace; not scoped by \
-             tenant (TD-COLLNAME-1). (2) The flush-side listing of every collection; no \
-             request reaches it. (3) The by-id resolution on the inline size flush (the id \
-             of the collection just written) and the auto-flush tick: an exact id match, and \
-             ids are global",
+            "WAL recovery lists collections, flush resolves an exact global collection id, \
+             and the tenant collision test seeds the catalog. No bare-name lookup.",
         ),
     ];
 
