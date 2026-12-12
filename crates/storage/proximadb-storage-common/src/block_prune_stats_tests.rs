@@ -123,6 +123,20 @@ fn parse_fails_closed_on_every_truncation_and_on_trailing_bytes() {
 }
 
 #[test]
+fn prune_blocks_require_a_column_but_an_empty_table_round_trips() {
+    let mut table = BlockPruneStatsTable {
+        columns: Vec::new(),
+        blocks: Vec::new(),
+    };
+    let mut bytes = table.to_bytes().unwrap();
+    assert_eq!(BlockPruneStatsTable::parse(&bytes).unwrap(), table);
+    bytes[3..7].copy_from_slice(&1_u32.to_le_bytes());
+    assert!(BlockPruneStatsTable::parse(&bytes).is_err());
+    table.blocks.push(Vec::new());
+    assert!(table.to_bytes().is_err());
+}
+
+#[test]
 fn single_bit_flips_never_parse_into_a_table_that_prunes_a_matching_block() {
     // A bit flip either fails the parse or yields a table; the directory and
     // footer carry checksums for the bytes as a whole, so this only pins that
