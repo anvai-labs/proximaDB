@@ -951,9 +951,18 @@ impl CollectionService {
         tenant: &str,
     ) -> Result<bool> {
         // Serialized with `update_collection` so the read and the write see
-        // the same record (no lost owner, no lost update).
+        // the same record (no lost owner, no lost update). TD-COLLNAME-1
+        // (review F4): an unattributed collection lives at the DEFAULT
+        // tenant's key, so the backfill resolves THERE — a system-wide name
+        // lookup would refuse once another tenant holds the same name.
         let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-        let Some(mut record) = self.collection(identifier).await? else {
+        let Some(mut record) = self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(proximadb_tenant::DEFAULT_TENANT),
+                identifier,
+            )
+            .await?
+        else {
             return Ok(false);
         };
         if proximadb_tenant::collection_owner(&record)
@@ -1085,8 +1094,15 @@ impl CollectionService {
     /// meanwhile gained an owner. Same catalog write and lock as
     /// [`Self::assign_owner_if_unattributed`].
     pub async fn mark_owner_unattributable(&self, identifier: &str, marker: &str) -> Result<()> {
+        // Same default-tenant key rule as `assign_owner_if_unattributed`.
         let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-        let Some(mut record) = self.collection(identifier).await? else {
+        let Some(mut record) = self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(proximadb_tenant::DEFAULT_TENANT),
+                identifier,
+            )
+            .await?
+        else {
             return Ok(());
         };
         if proximadb_tenant::collection_owner(&record)

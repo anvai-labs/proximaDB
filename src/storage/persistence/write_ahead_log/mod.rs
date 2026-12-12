@@ -3988,6 +3988,19 @@ mod td_collname_meta_resolution_tests {
             schema
                 .properties
                 .insert(COLLECTION_NAME_PROPERTY.to_string(), name.to_string());
+            // The reader accepts an entry only when the collection writer
+            // recorded it (provenance marker) or the object id IS the
+            // collection id. The backend allocates its own object id on
+            // create, so the fixture proves itself the FIRST way.
+            schema.properties.insert(
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_PROPERTY.to_string(),
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_VALUE.to_string(),
+            );
+            // The reader also classifies the asset: a collection entry carries
+            // the collection asset kind.
+            schema
+                .properties
+                .insert("asset.kind".to_string(), "collection".to_string());
             if let Some(tags) = tags {
                 schema
                     .properties

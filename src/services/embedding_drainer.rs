@@ -1403,7 +1403,18 @@ mod tests {
         cat.create_namespace(&["default".to_string()], HashMap::new())
             .await
             .unwrap();
-        let table_id = TableIdentifier::new(vec!["default".to_string()], "fp16_docs");
+        // TD-COLLNAME-1: the entry lives at the PAYLOAD tenant's key — the
+        // drainer scopes the collection name by `payload.tenant_id`.
+        cat.create_namespace(
+            &["tenant-fp16".to_string(), "default".to_string()],
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let table_id = TableIdentifier::new(
+            vec!["tenant-fp16".to_string(), "default".to_string()],
+            "fp16_docs",
+        );
         let mut schema = CatalogTableSchema {
             name: "fp16_docs".to_string(),
             ..Default::default()
@@ -1419,7 +1430,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let producer = queue.producer();
         let payload = EmbedIngestPayload {
-            target_collection: "fp16_docs".to_string(), // unqualified → default namespace
+            target_collection: "fp16_docs".to_string(), // scoped by the payload tenant
             tenant_id: "tenant-fp16".to_string(),
             embedding_route_identity: (&route).into(),
             expected_dimension: 3,

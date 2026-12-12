@@ -4600,6 +4600,10 @@ mod td_collname_boot_check_tests {
 
         // A misplaced collection entry refuses, naming the remedy.
         let catalog = manager.default_catalog().await.expect("catalog");
+        catalog
+            .create_namespace(&["default".to_string()], Default::default())
+            .await
+            .expect("default namespace");
         let bare =
             proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "x".to_string());
         let mut schema = proximadb_catalog::CatalogTableSchema::new("x".to_string()).with_column(
