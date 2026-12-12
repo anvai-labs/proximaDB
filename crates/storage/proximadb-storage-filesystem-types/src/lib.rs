@@ -940,6 +940,14 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// Write file contents
     async fn write(&self, path: &str, data: &[u8], options: Option<FileOptions>) -> FsResult<()>;
 
+    /// Publish a new immutable file at a unique destination in an existing
+    /// directory. Listing readers must see the complete file or no file.
+    /// Local writers stage on the same mount before publishing. Object stores
+    /// already publish completed puts atomically.
+    async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        self.write(path, data, None).await
+    }
+
     /// Whether [`FileSystem::write_local_file`] has a bounded-memory
     /// implementation rather than the compatibility whole-file fallback.
     ///

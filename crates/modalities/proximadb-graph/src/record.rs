@@ -80,6 +80,77 @@ impl GraphEdgeKey {
     }
 }
 
+/// Which graph record a canonical oid names: the inverse of
+/// [`GraphNodeKey::canonical_oid`] and [`GraphEdgeKey::canonical_oid`].
+///
+/// `graph_id` is whatever the builder was given: a bare graph id, or the
+/// tenant-scoped `{tenant}/{graph_id}` the graph service composes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalOidKey<'a> {
+    Node { graph_id: &'a str, node_id: &'a str },
+    Edge { graph_id: &'a str, edge_id: &'a str },
+}
+
+impl CanonicalOidKey<'_> {
+    /// The graph id part — bare, or `{tenant}/{graph_id}`.
+    pub fn graph_id(&self) -> &str {
+        match self {
+            CanonicalOidKey::Node { graph_id, .. } | CanonicalOidKey::Edge { graph_id, .. } => {
+                graph_id
+            }
+        }
+    }
+
+    /// The node or edge id. May itself contain `/`; the builders do not escape it.
+    pub fn element_id(&self) -> &str {
+        match self {
+            CanonicalOidKey::Node { node_id, .. } => node_id,
+            CanonicalOidKey::Edge { edge_id, .. } => edge_id,
+        }
+    }
+}
+
+/// Inverse of the canonical oid builders: `graph/{graph_id}/node/{node_id}`
+/// or `graph/{graph_id}/edge/{edge_id}`.
+///
+/// Neither builder escapes a `/`, so the marker is found by position, not by
+/// search: it is the segment after a graph id of one segment (a bare id) or
+/// two (`{tenant}/{graph_id}`, as the graph service's `scoped_graph_id`
+/// composes it). Everything after the marker is the node or edge id. A
+/// graph id deeper than two segments, an empty segment before the marker or
+/// an empty id after it returns `None`.
+pub fn parse_canonical_oid(oid: &str) -> Option<CanonicalOidKey<'_>> {
+    canonical_oid_readings(oid).next()
+}
+
+/// Whether a canonical OID can refer to both a bare and a tenant-scoped graph.
+pub fn canonical_oid_has_ambiguous_scope(oid: &str) -> bool {
+    canonical_oid_readings(oid).nth(1).is_some()
+}
+
+fn canonical_oid_readings(oid: &str) -> impl Iterator<Item = CanonicalOidKey<'_>> {
+    oid.strip_prefix("graph/").into_iter().flat_map(|below| {
+        below
+            .match_indices('/')
+            .take(2)
+            .filter_map(move |(idx, _)| {
+                let graph_id = &below[..idx];
+                if graph_id.split('/').any(str::is_empty) {
+                    return None;
+                }
+                match below[idx + 1..].split_once('/') {
+                    Some(("node", node_id)) if !node_id.is_empty() => {
+                        Some(CanonicalOidKey::Node { graph_id, node_id })
+                    }
+                    Some(("edge", edge_id)) if !edge_id.is_empty() => {
+                        Some(CanonicalOidKey::Edge { graph_id, edge_id })
+                    }
+                    _ => None,
+                }
+            })
+    })
+}
+
 /// Graph node facade shape before it is written as a canonical record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalNode {
@@ -476,6 +547,95 @@ mod tests {
     fn edge_key_builds_stable_canonical_oid() {
         let key = GraphEdgeKey::new("social", "edge-42");
         assert_eq!(key.canonical_oid(), "graph/social/edge/edge-42");
+    }
+
+    // ── Inverse of the canonical oid (TD-METERDIR-1 step 12) ───────────────
+
+    #[test]
+    fn canonical_oid_round_trips_through_its_inverse() {
+        // A bare graph id and a tenant-scoped `{tenant}/{graph_id}`; ids that
+        // differ only in case or punctuation; an element id with a separator.
+        for (graph_id, element_id) in [
+            ("social", "user-1"),
+            ("acme/social", "user-1"),
+            ("ABC", "x"),
+            ("abc", "x"),
+            ("a_b", "a.b"),
+            ("é", "n"),
+            ("g", "a/b"),
+            ("0", "-"),
+        ] {
+            let node = GraphNodeKey::new(graph_id, element_id).canonical_oid();
+            assert_eq!(
+                parse_canonical_oid(&node),
+                Some(CanonicalOidKey::Node {
+                    graph_id,
+                    node_id: element_id
+                }),
+                "{node}"
+            );
+            let edge = GraphEdgeKey::new(graph_id, element_id).canonical_oid();
+            assert_eq!(
+                parse_canonical_oid(&edge),
+                Some(CanonicalOidKey::Edge {
+                    graph_id,
+                    edge_id: element_id
+                }),
+                "{edge}"
+            );
+            let parsed = parse_canonical_oid(&node);
+            assert_eq!(
+                parsed.as_ref().map(CanonicalOidKey::element_id),
+                Some(element_id)
+            );
+        }
+        // A tenant named like the marker still reads by position.
+        assert_eq!(
+            parse_canonical_oid("graph/node/x/node/1"),
+            Some(CanonicalOidKey::Node {
+                graph_id: "node/x",
+                node_id: "1"
+            })
+        );
+    }
+
+    #[test]
+    fn canonical_oid_inverse_refuses_what_no_builder_admits() {
+        for none in [
+            "",
+            "graph",
+            "graph/",
+            "graph/social",
+            "graph/social/node",
+            "graph/social/node/",
+            "graph/a/b/c/node/x",
+            "graph//node/x",
+            "graph/a//node/x",
+            "graph/social/vertex/x",
+            "/graph/social/node/x",
+            "graphs/social/node/x",
+        ] {
+            assert_eq!(parse_canonical_oid(none), None, "{none:?}");
+        }
+    }
+
+    /// FINDING, pinned rather than hidden. The oid builders escape nothing,
+    /// so a graph id that itself contains a `/` does not read back: the key
+    /// it builds is a valid oid of a DIFFERENT graph. Nothing in this crate
+    /// stops that. The graph service does, one layer up: `scoped_graph_id`
+    /// refuses a `/` in a graph id and in a tenant before either reaches
+    /// here. If the builders ever start escaping, this test must change.
+    #[test]
+    fn finding_a_graph_id_with_a_separator_does_not_read_back() {
+        let oid = GraphNodeKey::new("a/node/b", "c").canonical_oid();
+        assert_eq!(oid, "graph/a/node/b/node/c");
+        assert_eq!(
+            parse_canonical_oid(&oid),
+            Some(CanonicalOidKey::Node {
+                graph_id: "a",
+                node_id: "b/node/c"
+            })
+        );
     }
 
     #[test]

@@ -2643,6 +2643,7 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
 /// `point_lookup_batch_relational` (TD-128), which reuse this same index +
 /// `get_by_key` path.
 #[tokio::test]
+#[serial_test::serial]
 async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
@@ -3433,6 +3434,7 @@ async fn materialize_drpath_layout_uses_opaque_namespace_id() {
 /// (`data/{tenant}/{namespace}/{table}`) — not the flat `tables/{name}`
 /// fallback — and yields `None` (legacy fallback) when there is no tenant scope.
 #[tokio::test]
+#[serial_test::serial]
 async fn resolve_warehouse_object_prefix_is_namespace_aware_and_tenant_scoped() {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
@@ -3664,6 +3666,7 @@ fn materialized_table_is_readable_through_datafusion_reader() {
 /// columns only.
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn published_files_carry_a_hidden_oid_column() {
     crate::query::execution::test_runtime::run_with_timeout(30, async {
         use crate::datafusion::create_session_context;
@@ -3857,6 +3860,7 @@ async fn inv_qty_sum(location: String) -> (i64, i64) {
 /// `an_incremental_republication_hides_old_versions_with_deletion_vectors`).
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn an_insert_only_republication_appends_and_an_update_rewrites() {
     let _bloom = EnvGuard::set("PROXIMADB_PARQUET_WRITE_BLOOM_MIN_ROWS", "1");
     let _gate = EnvGuard::set("PROXIMADB_MATERIALIZE_INCREMENTAL_DV", "0");
@@ -4008,15 +4012,23 @@ struct InvFixture {
     dml: DmlService,
     root_url: String,
     bridge: Arc<proximadb_iceberg_engine::IcebergObjectStoreBridge>,
+    /// The table's name (`inv` unless a test needs process-unique state).
+    table: String,
 }
 
 #[cfg(feature = "datafusion-integration")]
 impl InvFixture {
     async fn new(wal: &str, rows: usize) -> Self {
+        Self::named(wal, rows, "inv").await
+    }
+
+    /// The same fixture under table `table`: process-global state keyed by
+    /// the table name (the NDV statistics registry) stays per test.
+    async fn named(wal: &str, rows: usize, table: &str) -> Self {
         let wal_dir = tempfile::tempdir().expect("tempdir");
         let (manager, dml) = dml_over_wal_table(
             wal_dir.path(),
-            "CREATE TABLE inv (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));",
+            &format!("CREATE TABLE {table} (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));"),
             wal,
         )
         .await;
@@ -4032,10 +4044,13 @@ impl InvFixture {
             dml,
             root_url,
             bridge,
+            table: table.to_string(),
         };
         for i in 0..rows {
             fixture
-                .exec(&format!("INSERT INTO inv (id, qty) VALUES ('i{i}', {i});"))
+                .exec(&format!(
+                    "INSERT INTO {table} (id, qty) VALUES ('i{i}', {i});"
+                ))
                 .await;
         }
         fixture
@@ -4054,9 +4069,16 @@ impl InvFixture {
 
     async fn materialize(&self) -> String {
         self.dml
-            .materialize_table_to_parquet(&*self.bridge, &self.root_url, "inv", None)
+            .materialize_table_to_parquet(&*self.bridge, &self.root_url, &self.table, None)
             .await
             .expect("materialize")
+    }
+
+    /// One MATERIALIZE, returning its result rather than expecting success.
+    async fn try_materialize(&self) -> anyhow::Result<String> {
+        self.dml
+            .materialize_table_to_parquet(&*self.bridge, &self.root_url, &self.table, None)
+            .await
     }
 
     /// The published data prefix of a location, and its metadata prefix.
@@ -4099,6 +4121,7 @@ impl InvFixture {
 /// the deletion-vector-applying reader see the right rows throughout.
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn an_incremental_republication_hides_old_versions_with_deletion_vectors() {
     let _bloom = EnvGuard::set("PROXIMADB_PARQUET_WRITE_BLOOM_MIN_ROWS", "1");
     let _gate = EnvGuard::set("PROXIMADB_MATERIALIZE_INCREMENTAL_DV", "1");
@@ -4419,14 +4442,193 @@ fn check_gc_with_retained_metadata_unavailable(unavailable: bool) {
 
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn materialize_gc_skips_when_older_retained_metadata_is_unavailable() {
     check_gc_with_retained_metadata_unavailable(true);
 }
 
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn materialize_gc_collects_with_healthy_retained_metadata() {
     check_gc_with_retained_metadata_unavailable(false);
+}
+
+/// ADR-098 D4.2 / TD-SPINE-3 through the real MATERIALIZE path: after six
+/// publications only the retained window's metadata survives (default 3
+/// generations), the tip's `metadata-log` names exactly the two older
+/// retained versions, and a reader pinned to the OLDEST retained version
+/// still resolves every file. With the kill-switch set (the negative
+/// control) every version stays.
+#[cfg(feature = "datafusion-integration")]
+fn check_materialize_metadata_gc(disabled: bool) {
+    let _retained = EnvGuard::set("PROXIMADB_MATERIALIZE_GC_RETAINED_GENERATIONS", "3");
+    let _gc = EnvGuard::set(
+        "PROXIMADB_ICEBERG_METADATA_GC_DISABLE",
+        if disabled { "1" } else { "0" },
+    );
+    crate::query::execution::test_runtime::run_with_timeout(60, async {
+        let inv = InvFixture::new("metadata-gc.wal", 6).await;
+        let location = inv.materialize().await;
+        let (_, metadata_prefix) = inv.prefixes(&location);
+        for round in 0..5 {
+            inv.exec(&format!(
+                "UPDATE inv SET qty = {} WHERE id = 'i{round}';",
+                100 + round
+            ))
+            .await;
+            inv.materialize().await;
+        }
+        let tip = inv
+            .bridge
+            .latest_metadata_version(&metadata_prefix)
+            .await
+            .expect("metadata log")
+            .expect("a committed snapshot");
+        assert_eq!(tip, 5, "six publications");
+        let names: Vec<String> = inv
+            .bridge
+            .list_objects(&object_store::path::Path::from(metadata_prefix.as_str()))
+            .await
+            .expect("list metadata")
+            .into_iter()
+            .filter_map(|k| k.filename().map(String::from))
+            .collect();
+        let versions: std::collections::BTreeSet<u64> = names
+            .iter()
+            .filter_map(|n| {
+                n.strip_prefix('v')?
+                    .strip_suffix(".metadata.json")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        if disabled {
+            assert_eq!(
+                versions,
+                (0..=5).collect(),
+                "kill-switch keeps every version"
+            );
+            return;
+        }
+        assert_eq!(
+            versions,
+            (3..=5).collect(),
+            "only the window survives: {names:?}"
+        );
+        // Every surviving Avro object belongs to a retained version.
+        for name in names.iter().filter(|n| n.ends_with(".avro")) {
+            let retained = (3..=5u64).any(|v| name.contains(&format!("v{v:020}")));
+            assert!(retained, "{name} is outside the window");
+        }
+        // The tip's log is bounded to the window and every entry resolves.
+        let doc: serde_json::Value = serde_json::from_slice(
+            &inv.bridge
+                .read_table_metadata(&metadata_prefix, tip)
+                .await
+                .expect("tip metadata"),
+        )
+        .expect("json");
+        let log = doc["metadata-log"].as_array().expect("metadata-log");
+        assert_eq!(log.len(), 2, "{log:?}");
+        // A reader pinned to the oldest retained version still reads.
+        let pinned = inv
+            .bridge
+            .read_iceberg_snapshot_files(&metadata_prefix, 3)
+            .await
+            .expect("pinned v3 resolves");
+        assert!(!pinned.data_files.is_empty());
+        for file in pinned
+            .data_files
+            .iter()
+            .chain(pinned.deletion_vectors.iter().map(|d| &d.puffin_file))
+        {
+            inv.bridge
+                .object_size(file)
+                .await
+                .unwrap_or_else(|e| panic!("pinned v3 file {file} must survive GC: {e}"));
+        }
+        assert_eq!(inv_qty_sum(location).await.0, 6, "the current view reads");
+    });
+}
+
+/// TD-SPINE-3 review MED (c): when a stale publisher's below-tip win could
+/// not be cleaned up (its orphan delete failed), `check_commit` must NOT
+/// report it `Landed` — MATERIALIZE would flip the catalog and run GC from a
+/// version below the tip. Simulated by rewriting the NEXT version's parent so
+/// v1 is no longer on the line of history; the untouched state is the
+/// positive control.
+#[cfg(feature = "datafusion-integration")]
+#[test]
+fn check_commit_never_lands_a_version_below_the_tip_that_nothing_builds_on() {
+    crate::query::execution::test_runtime::run_with_timeout(60, async {
+        use super::materialize_stream::{CommitCheck, check_commit};
+        let inv = InvFixture::new("below-tip.wal", 4).await;
+        let location = inv.materialize().await;
+        let (prefix, metadata_prefix) = inv.prefixes(&location);
+        inv.exec("UPDATE inv SET qty = 50 WHERE id = 'i0';").await;
+        inv.materialize().await;
+        let v1_files = published_data_files(&inv.bridge, &prefix).await;
+        for round in 1..3 {
+            inv.exec(&format!(
+                "UPDATE inv SET qty = {} WHERE id = 'i{round}';",
+                60 + round
+            ))
+            .await;
+            inv.materialize().await;
+        }
+        let first = std::slice::from_ref(&v1_files[0]);
+        assert_eq!(
+            check_commit(&*inv.bridge, &metadata_prefix, 1, first, None).await,
+            CommitCheck::Landed(1),
+            "control: v1 is on the line of history (v2 builds on it)"
+        );
+        let mut v2: serde_json::Value = serde_json::from_slice(
+            &inv.bridge
+                .read_table_metadata(&metadata_prefix, 2)
+                .await
+                .expect("v2"),
+        )
+        .expect("json");
+        let current_id = v2["current-snapshot-id"].as_i64().expect("v2 current ID");
+        let current = v2["snapshots"]
+            .as_array_mut()
+            .expect("v2 snapshots")
+            .iter_mut()
+            .find(|snapshot| snapshot["snapshot-id"].as_i64() == Some(current_id))
+            .expect("v2 current snapshot");
+        current["parent-snapshot-id"] = serde_json::json!(999_999);
+        inv.bridge
+            .object_store()
+            .put(
+                &object_store::path::Path::from(format!(
+                    "{metadata_prefix}/v{:020}.metadata.json",
+                    2
+                )),
+                bytes::Bytes::from(v2.to_string()),
+            )
+            .await
+            .expect("rewrite v2");
+        assert_eq!(
+            check_commit(&*inv.bridge, &metadata_prefix, 1, first, None).await,
+            CommitCheck::Unknown,
+            "a below-tip version nothing builds on is never Landed"
+        );
+    });
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[test]
+#[serial_test::serial]
+fn materialize_metadata_gc_keeps_only_the_window() {
+    check_materialize_metadata_gc(false);
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[test]
+#[serial_test::serial]
+fn materialize_metadata_gc_kill_switch_keeps_every_version() {
+    check_materialize_metadata_gc(true);
 }
 
 /// v0.5.0 upgrade (release blocker): v0.4.1 published Iceberg format-version
@@ -4439,6 +4641,7 @@ fn materialize_gc_collects_with_healthy_retained_metadata() {
 /// v0.4.1 bytes); the next UPDATE + MATERIALIZE must succeed and read back.
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn a_table_published_by_v041_without_row_lineage_republishes() {
     let _bloom = EnvGuard::set("PROXIMADB_PARQUET_WRITE_BLOOM_MIN_ROWS", "1");
     // v0.4.1 published v3 from the first MATERIALIZE.
@@ -4516,6 +4719,7 @@ fn a_table_published_by_v041_without_row_lineage_republishes() {
 /// plan falls back to a full rewrite: no deletion vectors, nothing carried.
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn an_incremental_republication_over_the_bound_compacts_instead() {
     let _bloom = EnvGuard::set("PROXIMADB_PARQUET_WRITE_BLOOM_MIN_ROWS", "1");
     let _gate = EnvGuard::set("PROXIMADB_MATERIALIZE_INCREMENTAL_DV", "1");
@@ -4544,6 +4748,7 @@ fn an_incremental_republication_over_the_bound_compacts_instead() {
 /// from the table's own schema, not a re-resolution of its bare name), so the
 /// republication rewrites instead of keeping the stale row as "unchanged".
 #[tokio::test]
+#[serial_test::serial]
 async fn an_update_under_object_id_keying_outside_default_rewrites() {
     // Pins the full-rewrite path (the default publishes an update
     // incrementally; 1 of 3 rows would also trip the 20% compaction bound).
@@ -4614,6 +4819,7 @@ async fn an_update_under_object_id_keying_outside_default_rewrites() {
 /// evidence): unset or empty arms it, and only an explicit off value disarms
 /// it — a typo keeps the default rather than silently reverting to rewrites.
 #[test]
+#[serial_test::serial]
 fn incremental_materialize_is_on_by_default_and_opts_out_explicitly() {
     use super::materialize_append::incremental_dv_enabled;
     const GATE: &str = "PROXIMADB_MATERIALIZE_INCREMENTAL_DV";
@@ -4637,8 +4843,10 @@ fn incremental_materialize_is_on_by_default_and_opts_out_explicitly() {
     }
 }
 
-/// Restores an environment variable when dropped (lib tests run one per process
-/// under nextest; locally they run serialized).
+/// Restores an environment variable when dropped. It does not serialize:
+/// every test that uses it (directly or through a helper) is
+/// `#[serial_test::serial]`, because plain `cargo test` (e.g. the
+/// `feature-matrix-enterprise-catalogs` CI job) runs them in one process.
 struct EnvGuard(&'static str, Option<String>);
 impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
@@ -4711,6 +4919,7 @@ async fn dml_over_wal_table(
 
 #[cfg(feature = "datafusion-integration")]
 #[test]
+#[serial_test::serial]
 fn materialize_publishes_multi_part_generations_and_collects_old_ones() {
     // Full rewrites only: this pins generations and GC, which an insert-only
     // republication would otherwise append to (P2.4 slice 2).
@@ -4886,6 +5095,7 @@ impl crate::services::ddl::PublishFence for RefusingFence {
 /// table in one process both succeed — serialized by the publish lock — instead
 /// of the second losing the metadata CAS.
 #[tokio::test]
+#[serial_test::serial]
 async fn materialize_is_fenced_and_serialized_per_table() {
     // Every run must rewrite so each one exercises the fenced publish.
     let _append = EnvGuard::set("PROXIMADB_MATERIALIZE_APPEND_MAX_ROWS", "0");
@@ -6934,7 +7144,7 @@ async fn explain_analyze_executes_write_and_returns_execution_stats() {
         .expect("parse")
         .expect("dml");
     let explanation = dml
-        .explain_analyze_table_write(stmt)
+        .explain_analyze_table_write(stmt, None)
         .await
         .expect("explain analyze must succeed");
 
@@ -7445,6 +7655,744 @@ async fn insert_marks_statistics_with_last_analyzed_timestamp() {
     assert!(
         stats.is_stale(last_ms + 120_000, 60_000),
         "stats 120s old must be stale under a 60s TTL"
+    );
+}
+
+// ── Catalog cost of one write statement's statistics ────────────────────────
+
+/// A SQL table on the server's default backend, `SystemCatalog`, opened the way
+/// `SharedServices::new` opens it for an object-store metadata URL: local WAL,
+/// snapshot published to the object store on every commit
+/// (`requires_snapshot_on_commit`). The catalog sits behind
+/// [`crate::testing::HookedCatalog`], which counts its statistics reads and
+/// writes; the object store is a [`crate::testing::CountingStore`].
+struct StatementCostFixture {
+    /// Keeps the catalog WAL and the table WAL alive.
+    _temp_dir: tempfile::TempDir,
+    manager: Arc<CatalogManager>,
+    /// The `SystemCatalog` itself, without the counting decorator.
+    inner: Arc<dyn proximadb_catalog::Catalog>,
+    counter: Arc<crate::testing::StatisticsCounter>,
+    ledger: Arc<crate::testing::IoLedger>,
+    dml: Arc<DmlService>,
+    parser: crate::query::sql_frontend::SqlFrontendParser,
+}
+
+/// What one write statement cost the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatementCatalogCost {
+    /// `get_statistics` calls.
+    reads: usize,
+    /// `update_statistics` calls: each is one catalog commit (`UpsertStatistics`).
+    commits: usize,
+    /// Requests to the snapshot store's object store — the snapshot
+    /// publications those commits trigger.
+    object_store_requests: u64,
+}
+
+impl StatementCostFixture {
+    async fn new() -> Self {
+        use crate::services::record_store::DirectWalTableRecordStore;
+        use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+        use crate::storage::trait_components::path_resolver::DrPathBuilder;
+        use crate::testing::{CountingStore, HookedCatalog, IoLedger, StatisticsCounter};
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = temp_dir.path().join("catalog").join("system-catalog.wal");
+        std::fs::create_dir_all(wal_path.parent().expect("parent")).expect("catalog dir");
+        let ledger = Arc::new(IoLedger::default());
+        let snapshot_store = Arc::new(
+            crate::services::catalog_snapshot_store::ObjectStoreSnapshotStore::new(
+                proximadb_object_store::ProximaObjectStore::new(Arc::new(CountingStore {
+                    inner: Arc::new(object_store::memory::InMemory::new()),
+                    ledger: ledger.clone(),
+                })),
+                "memory:///",
+                DrPathBuilder::system_catalog_manifests_subprefix(),
+            ),
+        );
+        let system_catalog =
+            crate::services::system_catalog::SystemCatalog::open_with_snapshot_store(
+                "default",
+                &wal_path,
+                snapshot_store,
+            )
+            .await
+            .expect("open object-store system catalog");
+        let inner: Arc<dyn proximadb_catalog::Catalog> = Arc::new(system_catalog);
+        let counter = Arc::new(StatisticsCounter::default());
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .register(Arc::new(HookedCatalog {
+                inner: inner.clone(),
+                hooks: counter.clone(),
+            }))
+            .await
+            .expect("register default catalog");
+
+        DdlService::new(manager.clone())
+            .execute(DdlStatement::CreateNamespace {
+                namespace: vec!["default".to_string()],
+                if_not_exists: true,
+                properties: HashMap::new(),
+            })
+            .await
+            .expect("create namespace");
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        DdlService::new(manager.clone())
+            .execute(
+                parser
+                    .parse_ddl(
+                        "CREATE TABLE cost_tbl (id TEXT NOT NULL, note TEXT, n INTEGER, \
+                         PRIMARY KEY (id));",
+                    )
+                    .expect("parse ddl")
+                    .expect("ddl"),
+            )
+            .await
+            .expect("create table");
+
+        let dml = Arc::new(DmlService::with_record_store_and_table_write_executor(
+            manager.clone(),
+            Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                Arc::new(
+                    FramedTableWalAppender::open(temp_dir.path().join("cost.wal"))
+                        .await
+                        .expect("open table WAL"),
+                ),
+            )),
+            Arc::new(PlannedOnlyTableWriteExecutor::new()),
+        ));
+        Self {
+            _temp_dir: temp_dir,
+            manager,
+            inner,
+            counter,
+            ledger,
+            dml,
+            parser,
+        }
+    }
+
+    /// Zero the counters, run `statement`, and read them back. `statement`
+    /// owns what it runs against; nothing of this fixture is borrowed by it.
+    async fn cost_of<Fut>(&self, statement: Fut) -> StatementCatalogCost
+    where
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.counter.reset();
+        self.ledger.reset();
+        statement.await;
+        StatementCatalogCost {
+            reads: self.counter.gets(),
+            commits: self.counter.updates(),
+            object_store_requests: self.ledger.requests(),
+        }
+    }
+
+    /// What ONE statistics commit costs the object store: a commit issued
+    /// directly on the catalog (so it passes no counter) with the request
+    /// ledger zeroed. The control the statement costs are compared to.
+    async fn one_commit_requests(&self) -> u64 {
+        let (_, table_id) = self
+            .manager
+            .resolve_table("cost_tbl")
+            .await
+            .expect("resolve");
+        let mut stats = self.statistics().await;
+        stats.row_count += 1;
+        let inner = self.inner.clone();
+        self.cost_of(async move {
+            inner
+                .update_statistics(&table_id, stats)
+                .await
+                .expect("control commit");
+        })
+        .await
+        .object_store_requests
+    }
+
+    /// The catalog cost of one autocommit single-row INSERT.
+    async fn insert_cost(&self, id: &str, note: Option<&str>, n: i64) -> StatementCatalogCost {
+        let dml = self.dml.clone();
+        let statement = self.insert(id, note, n);
+        self.cost_of(async move {
+            dml.execute(statement).await.expect("insert");
+        })
+        .await
+    }
+
+    /// The catalog cost of one transaction running `statements`.
+    async fn transaction_cost(&self, statements: Vec<DmlStatement>) -> StatementCatalogCost {
+        let dml = self.dml.clone();
+        self.cost_of(async move {
+            commit_atomically(&dml, statements).await;
+        })
+        .await
+    }
+
+    fn insert(&self, id: &str, note: Option<&str>, n: i64) -> DmlStatement {
+        let note = note.map_or("NULL".to_string(), |note| format!("'{note}'"));
+        self.parser
+            .parse_dml(&format!(
+                "INSERT INTO cost_tbl (id, note, n) VALUES ('{id}', {note}, {n});"
+            ))
+            .expect("parse insert")
+            .expect("dml")
+    }
+
+    /// The table's statistics, read on the catalog itself — not through the
+    /// counting decorator, so the counters and the read gate stay untouched.
+    async fn statistics(&self) -> CatalogTableStatistics {
+        let (_, table_id) = self
+            .manager
+            .resolve_table("cost_tbl")
+            .await
+            .expect("resolve");
+        self.inner
+            .get_statistics(&table_id)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// Prints what single-row INSERTs cost the catalog on an object-store
+/// deployment: one autocommit INSERT with a NULL and one without, one INSERT
+/// inside a transaction, and three. The pins live in
+/// `one_insert_is_one_catalog_commit`; this is the measurement both the before
+/// and the after tree run.
+#[tokio::test]
+async fn insert_statistics_cost_is_measured() {
+    let fx = StatementCostFixture::new().await;
+
+    // Control: one statistics commit, issued directly on the catalog.
+    let one_commit_requests = fx.one_commit_requests().await;
+
+    let with_null = fx.insert_cost("m1", None, 1).await;
+    let without_null = fx.insert_cost("m2", Some("x"), 2).await;
+    let one_statement_txn = fx.transaction_cost(vec![fx.insert("m3", None, 3)]).await;
+    let three_statement_txn = fx
+        .transaction_cost(vec![
+            fx.insert("m4", None, 4),
+            fx.insert("m5", Some("y"), 5),
+            fx.insert("m6", None, 6),
+        ])
+        .await;
+    eprintln!(
+        "one statistics commit (control): {} object-store requests",
+        one_commit_requests
+    );
+    for (what, cost) in [
+        ("autocommit INSERT, one NULL", with_null),
+        ("autocommit INSERT, no NULL", without_null),
+        ("transaction, one INSERT", one_statement_txn),
+        ("transaction, three INSERTs", three_statement_txn),
+    ] {
+        eprintln!(
+            "{what}: {} catalog commits, {} get_statistics, {} object-store requests",
+            cost.commits, cost.reads, cost.object_store_requests
+        );
+    }
+    assert!(
+        one_commit_requests > 0,
+        "an object-store catalog publishes a snapshot on every commit"
+    );
+}
+
+/// One INSERT statement is ONE catalog commit: one `get_statistics`, one
+/// `update_statistics` — with a NULL or without, in autocommit or as a
+/// transaction's only statement. On an object-store catalog every statistics
+/// commit publishes a snapshot (`requires_snapshot_on_commit`), so the commit
+/// count is also the number of publications; the control is one statistics
+/// commit issued directly. A transaction pays once per statement, not once per
+/// statistics family.
+#[tokio::test]
+async fn one_insert_is_one_catalog_commit() {
+    let fx = StatementCostFixture::new().await;
+    let one_commit = fx.one_commit_requests().await;
+    assert!(
+        one_commit > 0,
+        "an object-store catalog publishes a snapshot on every commit"
+    );
+
+    let with_null = fx.insert_cost("p1", None, 1).await;
+    let without_null = fx.insert_cost("p2", Some("x"), 2).await;
+    let one_statement_txn = fx.transaction_cost(vec![fx.insert("p3", None, 3)]).await;
+    for (what, cost) in [
+        ("autocommit INSERT, one NULL", with_null),
+        ("autocommit INSERT, no NULL", without_null),
+        ("transaction, one INSERT", one_statement_txn),
+    ] {
+        assert_eq!(
+            (cost.reads, cost.commits),
+            (1, 1),
+            "{what}: one statistics read, one catalog commit"
+        );
+        assert_eq!(
+            cost.object_store_requests, one_commit,
+            "{what}: exactly one snapshot publication"
+        );
+    }
+
+    let three_statement_txn = fx
+        .transaction_cost(vec![
+            fx.insert("p4", None, 4),
+            fx.insert("p5", Some("y"), 5),
+            fx.insert("p6", None, 6),
+        ])
+        .await;
+    assert_eq!(
+        (three_statement_txn.reads, three_statement_txn.commits),
+        (3, 3),
+        "a transaction is one commit per statement"
+    );
+    assert_eq!(
+        three_statement_txn.object_store_requests,
+        3 * one_commit,
+        "one snapshot publication per statement"
+    );
+
+    // Every family still moved: the record carries all four.
+    let stats = fx.statistics().await;
+    assert_eq!(stats.row_count, 1 + 6, "the control's row plus six INSERTs");
+    assert_eq!(
+        stats
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(4),
+        "the NULL counts of the INSERTs that wrote one"
+    );
+    let n = stats.column_stats.get("n").expect("n has statistics");
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count
+        ),
+        (sortable(1).as_deref(), sortable(6).as_deref(), Some(6)),
+        "min/max widened and NDV accumulated"
+    );
+}
+
+/// The one-commit fold is the four read-modify-writes it replaced, arithmetic
+/// for arithmetic. `legacy` is those helpers' arithmetic, applied one family at
+/// a time as four separate commits were; any sequence of statements must leave
+/// the same record either way.
+#[test]
+fn statistics_delta_fold_matches_the_four_helpers_it_replaced() {
+    use proximadb_catalog::CatalogColumnStatistics;
+    use std::collections::HashMap;
+
+    fn same_column(left: &CatalogColumnStatistics, right: &CatalogColumnStatistics) -> bool {
+        left.null_count == right.null_count
+            && left.min_value == right.min_value
+            && left.max_value == right.max_value
+            && left.distinct_count == right.distinct_count
+            && left.avg_size_bytes == right.avg_size_bytes
+    }
+
+    fn same_columns(
+        left: &HashMap<String, CatalogColumnStatistics>,
+        right: &HashMap<String, CatalogColumnStatistics>,
+    ) -> bool {
+        left.len() == right.len()
+            && left.iter().all(|(column, stats)| {
+                right
+                    .get(column)
+                    .is_some_and(|other| same_column(stats, other))
+            })
+    }
+
+    fn same_record(left: &CatalogTableStatistics, right: &CatalogTableStatistics) -> bool {
+        left.row_count == right.row_count
+            && left.size_bytes == right.size_bytes
+            && left.file_count == right.file_count
+            && left.last_analyzed_ms == right.last_analyzed_ms
+            && same_columns(&left.column_stats, &right.column_stats)
+    }
+
+    fn legacy(stats: &mut CatalogTableStatistics, delta: &StatisticsDelta, now_ms: i64) {
+        // bump_row_count_stats
+        stats.row_count = if delta.row_delta >= 0 {
+            stats.row_count.saturating_add(delta.row_delta as u64)
+        } else {
+            stats
+                .row_count
+                .saturating_sub(delta.row_delta.unsigned_abs())
+        };
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_null_counts
+        for (column, null_delta) in &delta.null_counts {
+            if *null_delta > 0 {
+                let column_stats = stats.column_stats.entry(column.clone()).or_default();
+                column_stats.null_count = Some(
+                    column_stats
+                        .null_count
+                        .unwrap_or(0)
+                        .saturating_add(*null_delta),
+                );
+            }
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_minmax
+        for (column, (batch_min, batch_max)) in &delta.column_minmax {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            column_stats.min_value = Some(match column_stats.min_value.take() {
+                Some(existing) if existing <= *batch_min => existing,
+                _ => batch_min.clone(),
+            });
+            column_stats.max_value = Some(match column_stats.max_value.take() {
+                Some(existing) if existing >= *batch_max => existing,
+                _ => batch_max.clone(),
+            });
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+        // bump_column_ndv
+        let row_count_cap = stats.row_count.max(1);
+        for (column, batch_ndv) in &delta.column_ndv {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            let new_ndv = column_stats
+                .distinct_count
+                .unwrap_or(0)
+                .saturating_add(*batch_ndv);
+            column_stats.distinct_count = Some(new_ndv.min(row_count_cap));
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+    }
+
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+
+    // An INSERT into an empty table moves every family.
+    let mut stats = CatalogTableStatistics::default();
+    StatisticsDelta {
+        row_delta: 1,
+        null_counts: vec![("note".to_string(), 1), ("n".to_string(), 0)],
+        column_minmax: HashMap::from([(
+            "n".to_string(),
+            (format!("{:+020}", 10i64), format!("{:+020}", 20i64)),
+        )]),
+        column_ndv: HashMap::from([("n".to_string(), 1), ("id".to_string(), 1)]),
+    }
+    .apply_to(&mut stats, 7);
+    assert_eq!(stats.row_count, 1);
+    assert_eq!(stats.last_analyzed_ms, Some(7));
+    let n = stats.column_stats.get("n").expect("n has statistics");
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count,
+            n.null_count
+        ),
+        (
+            sortable(10).as_deref(),
+            sortable(20).as_deref(),
+            Some(1),
+            None
+        ),
+        "bounds from the batch, NDV capped at the one row, no entry for a \
+         column that wrote no NULL"
+    );
+    assert_eq!(
+        stats
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(1)
+    );
+    assert_eq!(
+        stats
+            .column_stats
+            .get("id")
+            .and_then(|column| column.distinct_count),
+        Some(1)
+    );
+
+    // A row-count-only delta (a DELETE) leaves the column statistics alone and
+    // only refreshes the stamp.
+    let before = stats.column_stats.clone();
+    StatisticsDelta::rows(-1).apply_to(&mut stats, 9);
+    assert_eq!(stats.row_count, 0, "a DELETE back to zero");
+    assert_eq!(stats.last_analyzed_ms, Some(9));
+    assert!(same_columns(&stats.column_stats, &before));
+
+    // Saturates: never below zero, never past u64::MAX.
+    StatisticsDelta::rows(-5).apply_to(&mut stats, 10);
+    assert_eq!(
+        stats.row_count, 0,
+        "a DELETE of more rows than the table has"
+    );
+    stats.row_count = u64::MAX;
+    StatisticsDelta::rows(1).apply_to(&mut stats, 11);
+    assert_eq!(stats.row_count, u64::MAX, "the row count cannot overflow");
+
+    // Min/max only widen.
+    let mut stats = CatalogTableStatistics::default();
+    stats.column_stats.insert(
+        "name".to_string(),
+        CatalogColumnStatistics {
+            min_value: Some("alice".to_string()),
+            max_value: Some("charlie".to_string()),
+            ..Default::default()
+        },
+    );
+    StatisticsDelta {
+        column_minmax: HashMap::from([(
+            "name".to_string(),
+            ("bob".to_string(), "dave".to_string()),
+        )]),
+        ..Default::default()
+    }
+    .apply_to(&mut stats, 12);
+    let name = stats.column_stats.get("name").expect("name has statistics");
+    assert_eq!(
+        (name.min_value.as_deref(), name.max_value.as_deref()),
+        (Some("alice"), Some("dave")),
+        "the smaller min stays, the larger max wins"
+    );
+
+    // NDV is additive, capped at the row count the same statement just wrote.
+    let mut stats = CatalogTableStatistics {
+        row_count: 2,
+        column_stats: HashMap::from([(
+            "c".to_string(),
+            CatalogColumnStatistics {
+                distinct_count: Some(2),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    StatisticsDelta {
+        row_delta: 3,
+        column_ndv: HashMap::from([("c".to_string(), 5)]),
+        ..Default::default()
+    }
+    .apply_to(&mut stats, 13);
+    assert_eq!(
+        stats
+            .column_stats
+            .get("c")
+            .and_then(|column| column.distinct_count),
+        Some(5),
+        "2 + 5, capped at the 5 rows"
+    );
+
+    // Any statement sequence: the fold equals the four commits it replaced.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let mut folded = CatalogTableStatistics::default();
+    let mut committed = CatalogTableStatistics::default();
+    let mut rng = Lcg(0x5eed);
+    for _ in 0..500 {
+        let delta = StatisticsDelta {
+            row_delta: (rng.next() % 7) as i64 - 2,
+            null_counts: vec![
+                ("note".to_string(), rng.next() % 3),
+                ("n".to_string(), rng.next() % 2),
+            ],
+            column_minmax: HashMap::from([(
+                "n".to_string(),
+                (
+                    format!("{:+020}", rng.next() % 100),
+                    format!("{:+020}", rng.next() % 100),
+                ),
+            )]),
+            column_ndv: HashMap::from([
+                ("n".to_string(), rng.next() % 5),
+                ("id".to_string(), rng.next() % 2),
+            ]),
+        };
+        let now_ms = 1_700_000_000_000 + (rng.next() % 1_000) as i64;
+        delta.apply_to(&mut folded, now_ms);
+        legacy(&mut committed, &delta, now_ms);
+        assert!(
+            same_record(&folded, &committed),
+            "the fold left a different record than four commits:\n{:?}\n{:?}",
+            folded,
+            committed
+        );
+    }
+    assert!(folded.row_count > 0, "the sequence left rows behind");
+}
+
+/// Run `statements` as one atomic transaction (what a pgwire `COMMIT` runs).
+async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
+    let unit: Vec<_> = statements
+        .into_iter()
+        .map(|statement| crate::services::atomic_txn::AtomicStatement {
+            statement,
+            tenant: None,
+            table: "cost_tbl".to_string(),
+        })
+        .collect();
+    crate::services::atomic_txn::execute_atomically(dml, &unit, None)
+        .await
+        .expect("transaction commits");
+}
+
+/// `WRITES` fast-lane single-row writes (a REST/gRPC/Flight record batch each)
+/// land at once on one table. A fast-lane write takes no table op-lock: its
+/// `bump_row_count_stats` after the WAL append (`record_ops_service.rs`,
+/// `bump_batch_row_count`) is a read-modify-write of the one statistics record
+/// every other writer of the table is reading too.
+///
+/// The read gate makes the overlap certain instead of timing-dependent: each
+/// statistics read waits until all `WRITES` are reading at once, so unlocked
+/// readers all read the same base. Readers that a lock serialises never meet,
+/// so each waits the gate's window instead and the test takes
+/// `WRITES * window`.
+#[tokio::test]
+async fn concurrent_fast_lane_writes_are_all_counted() {
+    const WRITES: u64 = 8;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await.row_count;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: WRITES as usize,
+        window: std::time::Duration::from_millis(120),
+    });
+    let mut writes = Vec::new();
+    for _ in 0..WRITES {
+        writes.push(tokio::spawn({
+            let dml = fx.dml.clone();
+            async move { dml.bump_row_count_stats("cost_tbl", None, 1).await }
+        }));
+    }
+    for write in writes {
+        write.await.expect("fast-lane statistics task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before + WRITES,
+        "every concurrent fast-lane write is counted"
+    );
+}
+
+/// SQL single-row INSERTs and fast-lane single-row writes land at once on one
+/// table. An INSERT holds the table's op-lock, so INSERTs serialise among
+/// themselves — but a fast-lane write takes no op-lock, and both write the
+/// same row count, null counts, min/max and NDV record.
+#[tokio::test]
+async fn concurrent_sql_and_fast_lane_writes_are_all_counted() {
+    const SQL_INSERTS: u64 = 6;
+    const FAST_LANE_WRITES: u64 = 6;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: 2,
+        window: std::time::Duration::from_millis(60),
+    });
+    let mut writes = Vec::new();
+    for _ in 0..FAST_LANE_WRITES {
+        writes.push(tokio::spawn({
+            let dml = fx.dml.clone();
+            async move { dml.bump_row_count_stats("cost_tbl", None, 1).await }
+        }));
+    }
+    for i in 0..SQL_INSERTS {
+        let dml = fx.dml.clone();
+        let statement = fx.insert(&format!("c{i}"), None, i as i64);
+        writes.push(tokio::spawn(async move {
+            dml.execute(statement).await.expect("insert");
+        }));
+    }
+    for write in writes {
+        write.await.expect("statistics task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before.row_count + SQL_INSERTS + FAST_LANE_WRITES,
+        "every concurrent SQL INSERT and fast-lane write is counted"
+    );
+    let nulls_before = before
+        .column_stats
+        .get("note")
+        .and_then(|column| column.null_count)
+        .unwrap_or(0);
+    assert_eq!(
+        after
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(nulls_before + SQL_INSERTS),
+        "each concurrent INSERT's NULL is counted once"
+    );
+    let n = after.column_stats.get("n").expect("n has statistics");
+    let sortable = |value: i64| DmlService::value_to_minmax_string(&ProximaValue::Int64(value));
+    assert_eq!(
+        (
+            n.min_value.as_deref(),
+            n.max_value.as_deref(),
+            n.distinct_count
+        ),
+        (
+            sortable(0).as_deref(),
+            sortable(SQL_INSERTS as i64 - 1).as_deref(),
+            Some(SQL_INSERTS)
+        ),
+        "min/max widened and NDV accumulated across the concurrent INSERTs"
+    );
+}
+
+/// SQL single-row INSERTs alone, landing at once on one table: the positive
+/// control for the two tests above. An INSERT holds the table's op-lock across
+/// its statistics, so SQL writers were serialised among themselves before the
+/// statistics lock existed; the loss those tests reproduce needs a writer that
+/// holds no op-lock.
+#[tokio::test]
+async fn concurrent_sql_inserts_are_all_counted() {
+    const SQL_INSERTS: u64 = 8;
+    let fx = StatementCostFixture::new().await;
+    let before = fx.statistics().await;
+    fx.counter.set_read_gate(crate::testing::ReadGate {
+        rendezvous: 2,
+        window: std::time::Duration::from_millis(60),
+    });
+    let mut writes = Vec::new();
+    for i in 0..SQL_INSERTS {
+        let dml = fx.dml.clone();
+        let statement = fx.insert(&format!("s{i}"), None, i as i64);
+        writes.push(tokio::spawn(async move {
+            dml.execute(statement).await.expect("insert");
+        }));
+    }
+    for write in writes {
+        write.await.expect("insert task");
+    }
+    fx.counter.clear_read_gate();
+    let after = fx.statistics().await;
+    assert_eq!(
+        after.row_count,
+        before.row_count + SQL_INSERTS,
+        "every concurrent SQL INSERT is counted"
+    );
+    let nulls_before = before
+        .column_stats
+        .get("note")
+        .and_then(|column| column.null_count)
+        .unwrap_or(0);
+    assert_eq!(
+        after
+            .column_stats
+            .get("note")
+            .and_then(|column| column.null_count),
+        Some(nulls_before + SQL_INSERTS),
+        "each concurrent INSERT's NULL is counted once"
     );
 }
 
@@ -9692,4 +10640,476 @@ async fn update_does_not_carry_undeclared_props() {
             row.props
         );
     }
+}
+
+/// TD-SPINE-3 review M1: a delegating catalog whose `get_table` fails once the
+/// table's Iceberg tip has moved past `fail_after_version` — i.e. exactly the
+/// flip-time read after MATERIALIZE's commit. Every other method delegates.
+#[cfg(feature = "datafusion-integration")]
+mod flip_fault {
+    use proximadb_catalog::*;
+    use proximadb_storage_common::object_store_bridge::ObjectStoreBridge;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    pub(super) struct FlipReadFaultCatalog {
+        pub(super) inner: Arc<dyn Catalog>,
+        pub(super) bridge: Arc<proximadb_iceberg_engine::IcebergObjectStoreBridge>,
+        pub(super) metadata_prefix: String,
+        /// `u64::MAX` = disarmed.
+        pub(super) fail_after_version: AtomicU64,
+        /// Failures still to inject once armed (`usize::MAX` = persistent).
+        pub(super) budget: AtomicUsize,
+        pub(super) injected: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for FlipReadFaultCatalog {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn catalog_type(&self) -> &str {
+            self.inner.catalog_type()
+        }
+        fn identity_authority(&self) -> Option<&dyn CatalogAuthority> {
+            self.inner.identity_authority()
+        }
+        async fn create_namespace(
+            &self,
+            namespace: &[String],
+            properties: HashMap<String, String>,
+        ) -> anyhow::Result<CatalogNamespace> {
+            self.inner.create_namespace(namespace, properties).await
+        }
+        async fn create_namespace_for_tenant(
+            &self,
+            namespace: &[String],
+            properties: HashMap<String, String>,
+            _tenant: Option<&str>,
+        ) -> anyhow::Result<CatalogNamespace> {
+            self.inner
+                .create_namespace_for_tenant(namespace, properties, _tenant)
+                .await
+        }
+        async fn drop_namespace(
+            &self,
+            namespace: &[String],
+            cascade: bool,
+        ) -> anyhow::Result<bool> {
+            self.inner.drop_namespace(namespace, cascade).await
+        }
+        async fn list_namespaces(
+            &self,
+            parent: Option<&[String]>,
+        ) -> anyhow::Result<Vec<CatalogNamespace>> {
+            self.inner.list_namespaces(parent).await
+        }
+        async fn namespace_exists(&self, namespace: &[String]) -> anyhow::Result<bool> {
+            self.inner.namespace_exists(namespace).await
+        }
+        async fn get_namespace(&self, namespace: &[String]) -> anyhow::Result<CatalogNamespace> {
+            self.inner.get_namespace(namespace).await
+        }
+        async fn account_id_u32(&self, account: &str) -> anyhow::Result<Option<u32>> {
+            self.inner.account_id_u32(account).await
+        }
+        fn account_id_u32_lookup(&self, account: &str) -> Option<u32> {
+            self.inner.account_id_u32_lookup(account)
+        }
+        async fn max_object_id(&self) -> anyhow::Result<Option<u64>> {
+            self.inner.max_object_id().await
+        }
+        async fn allocate_object_id(&self) -> anyhow::Result<Option<u64>> {
+            self.inner.allocate_object_id().await
+        }
+        async fn mint_collection_typed_identity(
+            &self,
+            account: &str,
+            namespace_key: &str,
+        ) -> anyhow::Result<Option<(u32, u16, u32)>> {
+            self.inner
+                .mint_collection_typed_identity(account, namespace_key)
+                .await
+        }
+        async fn update_namespace_properties(
+            &self,
+            namespace: &[String],
+            updates: HashMap<String, String>,
+            removals: Vec<String>,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .update_namespace_properties(namespace, updates, removals)
+                .await
+        }
+        async fn create_table_inner(
+            &self,
+            identifier: &TableIdentifier,
+            schema: CatalogTableSchema,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.create_table_inner(identifier, schema).await
+        }
+        fn require_object_id(
+            &self,
+            verb: &str,
+            identifier: &TableIdentifier,
+            written: &CatalogTableSchema,
+        ) -> anyhow::Result<()> {
+            self.inner.require_object_id(verb, identifier, written)
+        }
+        async fn replace_table_inner(
+            &self,
+            identifier: &TableIdentifier,
+            schema: CatalogTableSchema,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.replace_table_inner(identifier, schema).await
+        }
+        async fn drop_table(
+            &self,
+            identifier: &TableIdentifier,
+            purge: bool,
+        ) -> anyhow::Result<bool> {
+            self.inner.drop_table(identifier, purge).await
+        }
+        async fn list_tables(&self, namespace: &[String]) -> anyhow::Result<Vec<TableIdentifier>> {
+            self.inner.list_tables(namespace).await
+        }
+        async fn table_exists(&self, identifier: &TableIdentifier) -> anyhow::Result<bool> {
+            self.inner.table_exists(identifier).await
+        }
+        async fn get_table(
+            &self,
+            identifier: &TableIdentifier,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            let armed = self.fail_after_version.load(Ordering::SeqCst);
+            if armed != u64::MAX {
+                let latest = self
+                    .bridge
+                    .latest_metadata_version(&self.metadata_prefix)
+                    .await
+                    .ok()
+                    .flatten();
+                let spend = |left: usize| match left {
+                    0 => None,
+                    usize::MAX => Some(usize::MAX),
+                    n => Some(n - 1),
+                };
+                if latest.is_some_and(|v| v > armed)
+                    && self
+                        .budget
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, spend)
+                        .is_ok()
+                {
+                    self.injected.fetch_add(1, Ordering::SeqCst);
+                    return Err(anyhow::anyhow!("injected get_table fault after v{armed}"));
+                }
+            }
+            self.inner.get_table(identifier).await
+        }
+        async fn list_all_tables_in_scope(
+            &self,
+            scope: Option<&[String]>,
+        ) -> anyhow::Result<Vec<TableIdentifier>> {
+            self.inner.list_all_tables_in_scope(scope).await
+        }
+        async fn get_table_by_object_id(
+            &self,
+            object_id: u64,
+        ) -> anyhow::Result<Option<TableIdentifier>> {
+            self.inner.get_table_by_object_id(object_id).await
+        }
+        async fn get_namespace_by_object_id(
+            &self,
+            object_id: u64,
+        ) -> anyhow::Result<Option<Vec<String>>> {
+            self.inner.get_namespace_by_object_id(object_id).await
+        }
+        async fn resolve_embedding_model_binding(
+            &self,
+            binding: &CatalogEmbeddingConfig,
+            policy: &mlops::CatalogModelUsePolicy,
+        ) -> anyhow::Result<mlops::CatalogResolvedEmbeddingModel> {
+            self.inner
+                .resolve_embedding_model_binding(binding, policy)
+                .await
+        }
+        async fn rename_table(
+            &self,
+            from: &TableIdentifier,
+            to: &TableIdentifier,
+        ) -> anyhow::Result<()> {
+            self.inner.rename_table(from, to).await
+        }
+        async fn evolve_schema(
+            &self,
+            identifier: &TableIdentifier,
+            evolution: CatalogSchemaEvolution,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.evolve_schema(identifier, evolution).await
+        }
+        async fn get_schema_version(&self, identifier: &TableIdentifier) -> anyhow::Result<i32> {
+            self.inner.get_schema_version(identifier).await
+        }
+        async fn get_schema_by_version(
+            &self,
+            identifier: &TableIdentifier,
+            version: i32,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.get_schema_by_version(identifier, version).await
+        }
+        async fn create_index(
+            &self,
+            identifier: &TableIdentifier,
+            index: CatalogIndex,
+        ) -> anyhow::Result<CatalogIndex> {
+            self.inner.create_index(identifier, index).await
+        }
+        async fn drop_index(
+            &self,
+            identifier: &TableIdentifier,
+            index_name: &str,
+        ) -> anyhow::Result<bool> {
+            self.inner.drop_index(identifier, index_name).await
+        }
+        async fn list_indexes(
+            &self,
+            identifier: &TableIdentifier,
+        ) -> anyhow::Result<Vec<CatalogIndex>> {
+            self.inner.list_indexes(identifier).await
+        }
+        async fn get_statistics(
+            &self,
+            identifier: &TableIdentifier,
+        ) -> anyhow::Result<CatalogTableStatistics> {
+            self.inner.get_statistics(identifier).await
+        }
+        async fn update_statistics(
+            &self,
+            identifier: &TableIdentifier,
+            stats: CatalogTableStatistics,
+        ) -> anyhow::Result<()> {
+            self.inner.update_statistics(identifier, stats).await
+        }
+        async fn get_partition_spec(
+            &self,
+            identifier: &TableIdentifier,
+        ) -> anyhow::Result<Option<CatalogPartitionSpec>> {
+            self.inner.get_partition_spec(identifier).await
+        }
+        async fn update_partition_spec(
+            &self,
+            identifier: &TableIdentifier,
+            spec: CatalogPartitionSpec,
+        ) -> anyhow::Result<()> {
+            self.inner.update_partition_spec(identifier, spec).await
+        }
+        async fn get_sort_order(
+            &self,
+            identifier: &TableIdentifier,
+        ) -> anyhow::Result<Option<CatalogSortOrder>> {
+            self.inner.get_sort_order(identifier).await
+        }
+        async fn update_sort_order(
+            &self,
+            identifier: &TableIdentifier,
+            order: CatalogSortOrder,
+        ) -> anyhow::Result<()> {
+            self.inner.update_sort_order(identifier, order).await
+        }
+        async fn set_primary_pod(
+            &self,
+            identifier: &TableIdentifier,
+            primary: Option<CatalogPrimaryPod>,
+        ) -> anyhow::Result<()> {
+            self.inner.set_primary_pod(identifier, primary).await
+        }
+        async fn set_storage_layouts(
+            &self,
+            identifier: &TableIdentifier,
+            layouts: Vec<CatalogStorageLayout>,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.set_storage_layouts(identifier, layouts).await
+        }
+        async fn apply_model_registry_mutation(
+            &self,
+            identifier: &TableIdentifier,
+            expected_revision: u64,
+            mutation: mlops::CatalogModelRegistryMutation,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner
+                .apply_model_registry_mutation(identifier, expected_revision, mutation)
+                .await
+        }
+        async fn health_check(&self) -> anyhow::Result<CatalogHealth> {
+            self.inner.health_check().await
+        }
+        async fn close(&self) -> anyhow::Result<()> {
+            self.inner.close().await
+        }
+    }
+}
+
+/// TD-SPINE-3 review rounds 1-3: MATERIALIZE through the real path with a
+/// catalog whose flip-time read (after the commit lands) fails `failures`
+/// times. The read is retried (3 attempts): one transient failure is absorbed
+/// and the flip lands; a persistent one returns an error naming the committed
+/// version, leaves the layout on the previous version, skips this run's NDV
+/// publish and GC (v0's metadata survives), and the next MATERIALIZE that
+/// reads the catalog flips. `failures == 0` is the positive control (flip to
+/// v3, v0 collected). Every MATERIALIZE here is a full rewrite (append and
+/// incremental-DV planning off), so the faulted run is one whose success
+/// WOULD publish NDV; the table name is per test, so the process-global NDV
+/// registry entry is too. Its three callers are `#[serial]` (like every
+/// `EnvGuard` user here): they pin env gates through the unserialized
+/// `EnvGuard`, and the
+/// `feature-matrix-enterprise-catalogs` CI job runs them under plain
+/// `cargo test` (one shared process), not nextest.
+#[cfg(feature = "datafusion-integration")]
+fn check_materialize_flip_under_catalog_fault(failures: usize, table: &str) {
+    let _append = EnvGuard::set("PROXIMADB_MATERIALIZE_APPEND_MAX_ROWS", "0");
+    let _dv = EnvGuard::set("PROXIMADB_MATERIALIZE_INCREMENTAL_DV", "0");
+    let table = table.to_string();
+    crate::query::execution::test_runtime::run_with_timeout(60, async move {
+        use std::sync::atomic::Ordering;
+        let inv = InvFixture::named(&format!("{table}.wal"), 4, &table).await;
+        let location = inv.materialize().await;
+        let (prefix, metadata_prefix) = inv.prefixes(&location);
+        for round in 1..3 {
+            inv.exec(&format!(
+                "UPDATE {table} SET qty = {} WHERE id = 'i{round}';",
+                70 + round
+            ))
+            .await;
+            inv.materialize().await;
+        }
+        let tip = || async {
+            inv.bridge
+                .latest_metadata_version(&metadata_prefix)
+                .await
+                .expect("list")
+                .expect("a version")
+        };
+        assert_eq!(tip().await, 2, "v0..v2 published");
+        let (_, table_id) = inv
+            ._manager
+            .resolve_table_scoped(&table, None)
+            .await
+            .expect("resolve");
+        let inner = inv._manager.get_catalog("native").await.expect("native");
+        let recorded = |inner: Arc<dyn proximadb_catalog::Catalog>| {
+            let table_id = table_id.clone();
+            async move {
+                inner
+                    .get_table(&table_id)
+                    .await
+                    .expect("catalog read")
+                    .storage_layouts
+                    .iter()
+                    .find(|l| l.name == "parquet-snapshot")
+                    .and_then(|l| {
+                        l.properties
+                            .get(super::materialize_stream::METADATA_VERSION_PROPERTY)
+                            .and_then(|v| v.parse::<u64>().ok())
+                    })
+            }
+        };
+        // The NDV summary the last (full) MATERIALIZE published: 4 rows.
+        let ndv_records = || {
+            crate::core::statistics::statistics_registry()
+                .envelope(&crate::core::statistics::table_statistics_key(None, &table))
+                .map(|e| e.record_count)
+        };
+        let ndv_before = ndv_records();
+        assert_eq!(ndv_before, Some(4), "the full MATERIALIZE published NDV");
+        assert_eq!(recorded(inner.clone()).await, Some(2));
+        let files_before = published_data_files(&inv.bridge, &prefix).await;
+        let faulty = Arc::new(flip_fault::FlipReadFaultCatalog {
+            inner: inner.clone(),
+            bridge: inv.bridge.clone(),
+            metadata_prefix: metadata_prefix.clone(),
+            fail_after_version: std::sync::atomic::AtomicU64::new(2),
+            budget: std::sync::atomic::AtomicUsize::new(failures),
+            injected: std::sync::atomic::AtomicUsize::new(0),
+        });
+        // Same name: replaces the native catalog the DML service resolves.
+        inv._manager
+            .register(faulty.clone())
+            .await
+            .expect("register");
+
+        // A fifth row: a publish from this run would record 5, not 4.
+        inv.exec(&format!("INSERT INTO {table} (id, qty) VALUES ('i9', 99);"))
+            .await;
+        let outcome = inv.try_materialize().await;
+        assert_eq!(tip().await, 3, "v3 committed");
+        let files_after = published_data_files(&inv.bridge, &prefix).await;
+        assert!(
+            files_after.iter().all(|f| !files_before.contains(f)),
+            "the faulted run is a full rewrite (no file carried): \
+             {files_before:?} -> {files_after:?}"
+        );
+        let v0_survives = inv
+            .bridge
+            .read_table_metadata(&metadata_prefix, 0)
+            .await
+            .is_ok();
+        let injected = faulty.injected.load(Ordering::SeqCst);
+        if failures == usize::MAX {
+            let err = outcome.expect_err("a skipped flip is not reported as success");
+            let message = err.to_string();
+            assert!(
+                message.contains("committed Iceberg metadata v3")
+                    && message.contains("after 3 attempts")
+                    && message.contains("re-run MATERIALIZE"),
+                "the error names the committed version and the remedy: {message}"
+            );
+            assert_eq!(injected, 3, "every one of the 3 flip-read attempts failed");
+            assert_eq!(
+                recorded(inner.clone()).await,
+                Some(2),
+                "an unreadable catalog leaves the previous layout in place"
+            );
+            assert!(v0_survives, "GC is skipped when the flip is skipped");
+            assert_eq!(ndv_records(), ndv_before, "no NDV publish without the flip");
+            // Liveness: re-running MATERIALIZE once the catalog reads flips it.
+            faulty.fail_after_version.store(u64::MAX, Ordering::SeqCst);
+            assert_eq!(inv.try_materialize().await.expect("re-run"), location);
+            assert_eq!(recorded(inner.clone()).await, Some(4));
+            assert_eq!(ndv_records(), Some(5), "the re-run publishes NDV");
+        } else {
+            assert_eq!(outcome.expect("the flip lands"), location);
+            assert_eq!(
+                injected, failures,
+                "{failures} transient failure(s) injected"
+            );
+            assert_eq!(
+                recorded(inner.clone()).await,
+                Some(3),
+                "the flip lands (a transient failure is retried)"
+            );
+            assert!(!v0_survives, "GC collects v0 below the window");
+            assert_eq!(ndv_records(), Some(5), "the flip publishes NDV");
+        }
+    });
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[test]
+#[serial_test::serial]
+fn materialize_skips_the_flip_and_gc_when_the_catalog_read_fails() {
+    check_materialize_flip_under_catalog_fault(usize::MAX, "flip_fault_persistent");
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[test]
+#[serial_test::serial]
+fn materialize_retries_a_transient_catalog_read_failure_and_flips() {
+    check_materialize_flip_under_catalog_fault(1, "flip_fault_transient");
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[test]
+#[serial_test::serial]
+fn materialize_flips_and_collects_when_the_catalog_reads() {
+    check_materialize_flip_under_catalog_fault(0, "flip_fault_control");
 }

@@ -9,7 +9,7 @@
 | Status | **Partial: items 1–3 shipped (2026-08-29/30; #1772, #1788); open: items 4–6, deliberately not scheduled (see per-item rationale), plus the VIPER byproduct findings (subsumed by TD-VIPER-1 retirement).**
 | Severity | Mixed — see per-item severity
 | Component | `proximadb-catalog` cache, `src/storage/engines/{nova,raptor}/`, `proximadb-embedded`, skiplist memtable, `src/network/grpc/v2/record_service.rs`, `src/index/axis/management/`, `src/storage/flush_materializer.rs`
-| Relates to | link:TD-DSEFF-1-data-structure-efficiency-audit.adoc[TD-DSEFF-1] (the program re-reviewed); link:TD-CAT-5-catalog-cache-eviction-scan.adoc[TD-CAT-5]; link:TD-VIPER-1-staged-retirement.adoc[TD-VIPER-1]
+| Relates to | link:archive/TD-DSEFF-1-data-structure-efficiency-audit.adoc[TD-DSEFF-1] (the program re-reviewed); link:archive/TD-CAT-5-catalog-cache-eviction-scan.adoc[TD-CAT-5]; link:archive/TD-VIPER-1-staged-retirement.adoc[TD-VIPER-1]
 | Pillar | CORRECTNESS / SIMPLIFY
 |===
 

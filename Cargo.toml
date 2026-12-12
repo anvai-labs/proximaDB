@@ -7,10 +7,9 @@ authors = ["Vijaykumar Singh <vijay@anvaiops.com>"]
 description = "ProximaDB - Cloud-native vector database engineered for AI-first applications"
 license = "Apache-2.0"
 repository = "https://github.com/anvai-labs/proximaDB"
-homepage = "https://github.com/anvai-labs/proximaDB"
 keywords = ["vector", "database", "ai", "ml", "proximity", "similarity-search"]
 categories = ["database-implementations", "science"]
-rust-version = "1.95"
+rust-version = "1.99"
 
 [lints]
 workspace = true
@@ -32,7 +31,6 @@ members = [
     "crates/foundation/proximadb-graph-model",
     "crates/foundation/proximadb-graph-engine-traits",
     "crates/foundation/proximadb-distance-types",
-    "crates/foundation/proximadb-encoding-types",
     "crates/foundation/proximadb-filter-expression",
     "crates/foundation/proximadb-hardware",
     "crates/foundation/proximadb-hardware-caps",
@@ -144,7 +142,6 @@ members = [
     "crates/storage/proximadb-sst-engine",
     "crates/storage/proximadb-storage-transaction",
     "crates/query/proximadb-document-query",
-    "crates/query/proximadb-graph-arrow",
     "crates/query/proximadb-graph-query",
     "crates/query/proximadb-graph-subset",
     "crates/query/proximadb-multimodel-query",
@@ -156,7 +153,6 @@ members = [
     "crates/query/proximadb-relational-executor",
     "crates/query/proximadb-relational-frontend",
     "crates/query/proximadb-relational-engine",
-    "crates/contracts/quantization",
     "crates/query/proximadb-observability-query",
     "crates/query/proximadb-query",
     "crates/query/proximadb-query-capability",
@@ -176,11 +172,10 @@ members = [
 [workspace.package]
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.99"
 license = "Apache-2.0"
 authors = ["Vijaykumar Singh <vijay@anvaiops.com>"]
 repository = "https://github.com/anvai-labs/proximaDB"
-homepage = "https://github.com/anvai-labs/proximaDB"
 
 [workspace.lints.rust]
 # Edition-2024 migration for x86_64 SIMD: many `#[target_feature] unsafe fn`s call
@@ -210,20 +205,21 @@ rustls = { version = "0.23" }
 # `sqlparser = { workspace = true }` without first declaring the
 # dep at the workspace level. Same pin as the root `[dependencies]`
 # entry.
-sqlparser = { version = "0.62", features = ["visitor"] }
-arrow = { version = "59", features = ["prettyprint", "ffi"] }
-arrow-array = { version = "59", default-features = false }
+sqlparser = { version = "0.63", features = ["visitor"] }
+arrow = { version = "60.1.0", features = ["prettyprint", "ffi"] }
+arrow-array = { version = "60.1.0", default-features = false }
 # Workspace-level so the root crate and `proximadb-embedded` resolve the SAME
 # datafusion. The embedded Python binding passes `SessionContext`/`DataFrame`
 # across the crate boundary, so two independently-specified versions would be two
 # distinct types and fail to compile in a way that is tedious to diagnose.
-datafusion = { version = "55.0", default-features = false, features = ["sql", "regex_expressions", "unicode_expressions", "datetime_expressions", "math_expressions"] }
+# DataFusion 56 RC2 is the Arrow/Parquet 60 and object_store 0.14 line.
+datafusion = { version = "56.0.0", git = "https://github.com/apache/datafusion.git", rev = "7e7ae72a820e2bf87da1205b96639fba334ed2f7", default-features = false, features = ["sql", "regex_expressions", "unicode_expressions", "datetime_expressions", "math_expressions"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bincode = "1.3"
-arrow-flight = { version = "59", features = ["flight-sql-experimental"] }
-arrow-schema = { version = "59", default-features = false }
-parquet = { version = "59", default-features = false, features = ["arrow", "object_store", "zstd", "lz4", "snap", "brotli", "flate2", "flate2-rust_backened"] }
-object_store = "0.13"
+arrow-flight = { version = "60.1.0", features = ["flight-sql"] }
+arrow-schema = { version = "60.1.0", default-features = false }
+parquet = { version = "60.1.0", default-features = false, features = ["arrow", "object_store", "zstd", "lz4", "snap", "brotli", "flate2", "flate2-rust_backened"] }
+object_store = "0.14.2"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "ws"] }
 chrono = { version = "0.4.31", features = ["serde"] }
@@ -239,7 +235,6 @@ proximadb-hardware = { path = "crates/foundation/proximadb-hardware" }
 proximadb-hardware-caps = { path = "crates/foundation/proximadb-hardware-caps" }
 proximadb-distance-kernel = { path = "crates/foundation/proximadb-distance-kernel" }
 proximadb-clustering-kernel = { path = "crates/foundation/proximadb-clustering-kernel" }
-proximadb-concurrent = { path = "crates/foundation/proximadb-concurrent" }
 proximadb-memory-pool = { path = "crates/foundation/proximadb-memory-pool" }
 proximadb-kernel = { path = "crates/foundation/proximadb-kernel" }
 proximadb-interner = { path = "crates/foundation/proximadb-interner" }
@@ -253,24 +248,20 @@ proximadb-filter-expression = { path = "crates/foundation/proximadb-filter-expre
 proximadb-quantization-types = { path = "crates/foundation/proximadb-quantization-types" }
 proximadb-quantization-model = { path = "crates/foundation/proximadb-quantization-model" }
 proximadb-index-types = { path = "crates/foundation/proximadb-index-types" }
-proximadb-index-storage = { path = "crates/foundation/proximadb-index-storage" }
 proximadb-index-traits = { path = "crates/foundation/proximadb-index-traits" }
 proximadb-records = { path = "crates/foundation/proximadb-records" }
 proximadb-relational-types = { path = "crates/foundation/proximadb-relational-types" }
 proximadb-functions = { path = "crates/foundation/proximadb-functions" }
-proximadb-execution-contracts = { path = "crates/query/proximadb-execution-contracts" }
 proximadb-relational-algebra = { path = "crates/query/proximadb-relational-algebra" }
 proximadb-relational-reader = { path = "crates/query/proximadb-relational-reader" }
 proximadb-relational-planner = { path = "crates/query/proximadb-relational-planner" }
 proximadb-relational-executor = { path = "crates/query/proximadb-relational-executor" }
 proximadb-relational-frontend = { path = "crates/query/proximadb-relational-frontend" }
-proximadb-relational-engine = { path = "crates/query/proximadb-relational-engine" }
 proximadb-abac = { path = "crates/control/proximadb-abac" }
 proximadb-catalog = { path = "crates/control/proximadb-catalog" }
 proximadb-catalog-schema = { path = "crates/foundation/proximadb-catalog-schema" }
 proximadb-multimodel-codec = { path = "crates/horizontal/proximadb-multimodel-codec" }
 proximadb-cdc = { path = "crates/integrations/proximadb-cdc" }
-proximadb-metrics = { path = "crates/control/proximadb-metrics" }
 arc-swap = "1.7"
 dashmap = "6.1.0"
 moka = { version = "0.12", features = ["future"] }
@@ -283,7 +274,10 @@ tracing = "0.1"
 # unification from the root crate rather than on what they actually read. See
 # TD-SPECORD-1 for the mechanism and the measured cost of a flip.
 serde_json = { version = "1.0", features = ["preserve_order"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-native-tls", "json", "chrono", "uuid"] }
+# Match object_store's rustls backend on reqwest 0.13. Keep the TLS
+# selection explicit so the embedding clients retain their reqwest 0.12 features.
+reqwest = { version = "0.13", default-features = false, features = ["charset", "json", "rustls"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-native-tls", "json", "chrono", "uuid"] }
 prost = "0.14"
 prost-types = "0.14"
 futures = "0.3"
@@ -309,27 +303,16 @@ toml = "1.1"
 tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 proximadb-vector = { path = "crates/modalities/proximadb-vector" }
-proximadb-quantization-kernel = { path = "crates/modalities/proximadb-quantization-kernel" }
-proximadb-document = { path = "crates/modalities/proximadb-document" }
 proximadb-orion-engine = { path = "crates/modalities/proximadb-orion-engine" }
-proximadb-observability = { path = "crates/modalities/proximadb-observability" }
-proximadb-observability-engine = { path = "crates/modalities/proximadb-observability-engine" }
-proximadb-embedding = { path = "crates/modalities/proximadb-embedding" }
 proximadb-rank-core = { path = "crates/modalities/proximadb-rank-core" }
 proximadb-rank-features = { path = "crates/modalities/proximadb-rank-features" }
 proximadb-rank-expr = { path = "crates/modalities/proximadb-rank-expr" }
-proximadb-rank-profile = { path = "crates/modalities/proximadb-rank-profile" }
 proximadb-rank-onnx = { path = "crates/modalities/proximadb-rank-onnx" }
-proximadb-api = { path = "crates/platform/proximadb-api" }
-proximadb-admin-ui = { path = "crates/platform/proximadb-admin-ui" }
 proximadb-codec = { path = "crates/horizontal/proximadb-codec" }
 proximadb-runtime-common = { path = "crates/horizontal/proximadb-runtime-common" }
-proximadb-serialization = { path = "crates/horizontal/proximadb-serialization" }
-proximadb-tls = { path = "crates/horizontal/proximadb-tls" }
 proximadb-resilience = { path = "crates/horizontal/proximadb-resilience" }
 proximadb-automl = { path = "crates/horizontal/proximadb-automl" }
 proximadb-audit = { path = "crates/horizontal/proximadb-audit" }
-proximadb-onnx-runtime = { path = "crates/horizontal/proximadb-onnx-runtime" }
 proximadb-cross-modal-fusion = { path = "crates/horizontal/proximadb-cross-modal-fusion" }
 proximadb-utility-scorer = { path = "crates/horizontal/proximadb-utility-scorer" }
 proximadb-document-geo-index = { path = "crates/horizontal/proximadb-document-geo-index" }
@@ -360,20 +343,10 @@ proximadb-kafka-deserializer = { path = "crates/horizontal/proximadb-kafka-deser
 proximadb-network-middleware = { path = "crates/platform/proximadb-network-middleware" }
 proximadb-storage-common = { path = "crates/storage/proximadb-storage-common" }
 proximadb-engine-core = { path = "crates/storage/proximadb-engine-core" }
-proximadb-sst-engine = { path = "crates/storage/proximadb-sst-engine" }
 proximadb-storage-ports = { path = "crates/storage/proximadb-storage-ports" }
-proximadb-storage-traits = { path = "crates/storage/proximadb-storage-traits" }
-proximadb-storage-encryption = { path = "crates/storage/proximadb-storage-encryption" }
 proximadb-block-format = { path = "crates/storage/proximadb-block-format" }
 proximadb-iceberg-engine = { path = "crates/storage/proximadb-iceberg-engine" }
-proximadb-storage-kv = { path = "crates/storage/proximadb-storage-kv" }
-proximadb-storage-operations = { path = "crates/storage/proximadb-storage-operations" }
-proximadb-storage-optimization = { path = "crates/storage/proximadb-storage-optimization" }
 proximadb-storage-filesystem-types = { path = "crates/storage/proximadb-storage-filesystem-types" }
-proximadb-storage-strategy = { path = "crates/storage/proximadb-storage-strategy" }
-proximadb-storage-tenant = { path = "crates/storage/proximadb-storage-tenant" }
-proximadb-storage-transaction = { path = "crates/storage/proximadb-storage-transaction" }
-proximadb-query-capability = { path = "crates/query/proximadb-query-capability" }
 crc32fast = "1.4"
 rmp-serde = "1.1"
 tonic-prost = "0.14"
@@ -424,14 +397,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde_urlencoded.workspace = true
 
-# Sandhi neutral usage parsers (TD-SANDHI-2 / ADR-0047 D10a): single-sourced, fixture-proven
-# (Sandhi TD-0001 W1) usage/cache-split extraction adopted by the generation LLM path — not a
-# hand-rolled 4th extractor. `sandhi-core` is serde-only (no reqwest/tokio); dependency direction
-# one-way (ProximaDB → Sandhi, ADR-060). Consumed API surface: UsageBasis, UsageCompleteness,
-# UsageEvent, Backend, usage::{parse_anthropic_usage, parse_cohere_usage, parse_ollama_usage,
-# parse_openai_usage}. Wire types verified compatible across 0.2→0.14 jump.
-sandhi-core = "0.14"
-
 # OpenAPI spec-from-code (TD-126 Phase 1). The `ToSchema`/`IntoParams`/`path`
 # derives annotate the v2 REST DTOs + handlers so `docs/openapi/proximadb-openapi.yaml`
 # is generated from the handler code (see src/network/rest/openapi.rs) with a CI
@@ -476,7 +441,7 @@ proximadb-quantization-model = { path = "crates/foundation/proximadb-quantizatio
 proximadb-catalog = { path = "crates/control/proximadb-catalog", features = ["fc-metamodel", "openapi"] }
 proximadb-catalog-schema = { workspace = true }
 proximadb-multimodel-codec = { workspace = true }
-proximadb-cdc = { workspace = true }
+proximadb-cdc = { workspace = true, optional = true }
 proximadb-abac = { path = "crates/control/proximadb-abac", optional = true }
 proximadb-metrics = { path = "crates/control/proximadb-metrics" }
 proximadb-api = { path = "crates/platform/proximadb-api" }
@@ -560,7 +525,6 @@ proximadb-rank-profile = { path = "crates/modalities/proximadb-rank-profile" }
 proximadb-rank-onnx = { path = "crates/modalities/proximadb-rank-onnx" }
 proximadb-vector = { path = "crates/modalities/proximadb-vector" }
 proximadb-quantization-kernel = { path = "crates/modalities/proximadb-quantization-kernel" }
-proximadb-graph-arrow = { path = "crates/query/proximadb-graph-arrow" }
 proximadb-graph-query = { path = "crates/query/proximadb-graph-query" }
 proximadb-graph-subset = { path = "crates/query/proximadb-graph-subset" }
 proximadb-multimodel-query = { path = "crates/query/proximadb-multimodel-query" }
@@ -581,7 +545,7 @@ proximadb-vector-query = { path = "crates/query/proximadb-vector-query" }
 proximadb-catalog-introspection = { version = "0.7.0", path = "crates/binding/proximadb-catalog-introspection" }
 
 # SQL Parsing
-sqlparser = { version = "0.62", features = ["visitor"] }
+sqlparser.workspace = true
 
 # Async recursion support
 async-recursion = "1.0"
@@ -612,7 +576,7 @@ http-body-util = "0.1"  # Body utilities for http 1.x (tonic compatibility)
 tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-full", "decompression-full", "timeout"] }
 url = "2.4"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest.workspace = true
 lettre = "0.11"  # Email sending for alert notifications
 
 # OTLP metering push (TD-161 dual-sink, ADR-027). OPTIONAL + default-OFF behind the
@@ -620,7 +584,7 @@ lettre = "0.11"  # Email sending for alert notifications
 # deps); only the external OTLP push pulls these. On the 0.33 line; 0.32 was the
 # first to resolve against the repo's own `tonic 0.14` / `prost 0.14` with NO duplicate
 # gRPC stack (otlp <=0.30 drags in a second tonic 0.12-0.13 + prost 0.13). `grpc-tonic`
-# reuses the existing tonic transport and avoids pulling reqwest 0.12.
+# reuses the existing tonic transport for OTLP.
 opentelemetry = { version = "0.33", optional = true }
 # `rt-tokio` + `experimental_metrics_periodicreader_with_async_runtime` gate
 # `runtime::Tokio` and the async-runtime `PeriodicReader`, which drive export on the
@@ -635,33 +599,32 @@ mime_guess = { version = "2", optional = true }
 
 # Storage & Memory Management
 memmap2 = "0.9"
-rocksdb = { version = "0.21", optional = true }  # Optional for metadata backend
 tokio-postgres = { version = "0.7", optional = true }  # PostgreSQL client for CDC (experimental-cdc-connectors)
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-native-tls", "json", "chrono", "uuid"], optional = true }  # OLTP catalog backends (oltp-catalog)
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-native-tls", "json", "chrono", "uuid"], optional = true }  # OLTP catalog backends (oltp-catalog)
 tempfile = "3.0"
 rayon = "1.10"  # Parallel processing for search optimization
-# Parquet and Arrow dependencies - using v57+ for improved performance and tonic 0.14 compatibility
-parquet = { version = "59", default-features = false, features = ["arrow", "async", "zstd", "lz4", "snap", "brotli", "flate2", "flate2-rust_backened"] }
-# Arrow dependencies matching parquet v57
-arrow = { version = "59", features = ["prettyprint", "ffi"] }
-arrow-array = { version = "59", default-features = false }
-arrow-buffer = { version = "59", default-features = false }
-arrow-schema = { version = "59", default-features = false }
-arrow-data = { version = "59", default-features = false }
-arrow-ipc = { version = "59", default-features = false, features = ["lz4", "zstd"] }
-arrow-select = { version = "59", default-features = false }
-arrow-ord = { version = "59", default-features = false }
-arrow-flight = { version = "59", features = ["flight-sql-experimental"] }
-arrow-cast = { version = "59", default-features = false }
+# Parquet and Arrow versions match the DataFusion release line.
+parquet = { version = "60.1.0", default-features = false, features = ["arrow", "async", "zstd", "lz4", "snap", "brotli", "flate2", "flate2-rust_backened"] }
+arrow = { version = "60.1.0", features = ["prettyprint", "ffi"] }
+arrow-array = { version = "60.1.0", default-features = false }
+arrow-buffer = { version = "60.1.0", default-features = false }
+arrow-schema = { version = "60.1.0", default-features = false }
+arrow-data = { version = "60.1.0", default-features = false }
+arrow-ipc = { version = "60.1.0", default-features = false, features = ["lz4", "zstd"] }
+arrow-select = { version = "60.1.0", default-features = false }
+arrow-ord = { version = "60.1.0", default-features = false }
+arrow-flight = { version = "60.1.0", features = ["flight-sql"] }
+arrow-cast = { version = "60.1.0", default-features = false }
 
-# DataFusion for SQL and compute engine compatibility (Arrow 57 compatible)
-datafusion = { version = "55.0", default-features = false, features = ["sql", "regex_expressions", "unicode_expressions", "datetime_expressions", "math_expressions"], optional = true }
-datafusion-common = { version = "55.0", optional = true }
+# DataFusion for SQL and compute engine compatibility.
+datafusion = { workspace = true, optional = true }
+datafusion-common = { version = "56.0.0", git = "https://github.com/apache/datafusion.git", rev = "7e7ae72a820e2bf87da1205b96639fba334ed2f7", optional = true }
 # ADR-059: DuckDB-Local as a plugin OLAP engine (in-process, behind the
 # `duckdb` feature, default OFF). `bundled` builds libduckdb from source so no
 # system DuckDB is required. Used by the perf-ledger harnesses for an
 # in-process, io-traced DuckDB baseline (ADR-059 D1/D2).
-duckdb = { version = "1.1", features = ["bundled", "parquet"], optional = true }
+# Keep DuckDB on the Arrow 60 line so its result batches use the shared Arrow types.
+duckdb = { version = "=1.20000.1", features = ["bundled", "parquet"], optional = true }
 
 # Advanced compression for recovery-optimized WAL
 lz4_flex = "0.11"        # Faster LZ4 implementation
@@ -676,7 +639,7 @@ xz2 = "0.1"              # XZ/LZMA2 compression
 sysinfo = "0.30"
 
 # Avro serialization with schema evolution
-apache-avro = "0.21"
+apache-avro = "0.23"
 bytes = "1.5"
 
 # Cloud storage: the canonical object_store crate provides true byte-range
@@ -685,6 +648,10 @@ bytes = "1.5"
 # (broken ranged GET) and the heavy aws-sdk-s3 tree. Already transitive (via
 # parquet); promoted to a direct dep. Feature-gated via the aws/azure features.
 object_store = { workspace = true }
+# Percent-decoding of stored key segments for key attribution
+# (src/storage/object_attribution.rs): object_store's `Path::from` encodes
+# every segment on the way to the store. Already transitive via object_store.
+percent-encoding = "2.3"
 # GCS stays on the google-cloud-storage SDK: object_store's GCS backend speaks
 # the XML API, which fake-gcs-server (our test emulator) does not serve, so it
 # is unverifiable locally; this SDK uses the JSON API (fake-gcs-compatible) and
@@ -711,18 +678,17 @@ half = "2.4"  # FP16 (float16) support for centroid quantization (50% storage re
 
 # CPU optimization
 num_cpus = "1.16"
-raw-cpuid = "11.0"  # CPU feature detection for x86_64
 
 # Random number generation
 rand.workspace = true
 stacker.workspace = true
 rand_chacha = "0.3"
-rand_distr = "0.4"  # For generating realistic probability distributions
+rand_distr = "0.6"  # For generating realistic probability distributions
+rand-0-10 = { package = "rand", version = "0.10" } # RNG for rand_distr 0.6
 
 # Cryptographic hashing
 sha2 = "0.11"
 hkdf = "0.13"  # Key derivation function
-aes-gcm = "0.10"  # AEAD encryption for field-level encryption
 
 # TLS/mTLS certificate management
 rcgen = "0.12"                   # Certificate generation
@@ -736,11 +702,9 @@ time = { version = "0.3", features = ["std"] }  # Time handling for certificates
 # Logging & Monitoring
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 prometheus.workspace = true
 
 # Configuration
-config = "0.15"
 clap = { version = "4.0", features = ["derive"] }
 toml = "1.1"
 
@@ -773,27 +737,21 @@ arc-swap = { workspace = true }
 async-trait = "0.1"
 futures = "0.3"
 regex = "1.10"
-nom = "7"
 
 # Multi-model storage (Document + Observability)
 tantivy = "0.27"  # Full-text search for documents
-jsonpath-rust = "0.5"  # JSON path queries for document filtering (actively maintained)
-flume = "0.12"  # High-performance MPSC channels for observability
-
-# PostgreSQL wire protocol compatibility
-pgwire = "0.21"  # PostgreSQL wire protocol for pgvector migration
+jsonpath-rust = "0.7.5"  # JSON path queries for document filtering (actively maintained)
 
 # REST API
 axum = { version = "0.8", features = ["json", "ws"] }
-urlencoding = "2.1.3"
 dashmap = "6.1.0"
 moka = { version = "0.12", features = ["future"] }
 
 # Language bindings (optional, for embedded mode)
 # Python bindings via PyO3
 # Vendored OpenSSL for the embedded wheel build only (see the `python` feature).
-# `openssl-sys` reaches the tree transitively (sqlx tls-native-tls + reqwest 0.11
-# default-tls). The manylinux wheel container has no system openssl, so the
+# `openssl-sys` reaches the tree through native-tls consumers such as lettre.
+# The manylinux wheel container has no system OpenSSL, so the
 # maturin build fails at link time. Declaring openssl here with `vendored` and
 # gating it under `python` makes only the wheel build compile OpenSSL from source
 # (portable, cross-target-safe); the OSS server build never pulls this dep and
@@ -802,30 +760,28 @@ moka = { version = "0.12", features = ["future"] }
 # Provides direct buffer access to numpy arrays without Python .tolist() conversion
 # Java bindings via JNI
 # Node.js bindings via NAPI-RS
-proximadb-raptor-common = { version = "0.7.0", path = "crates/storage/proximadb-raptor-common" }
-proximadb-raptor-engine = { version = "0.7.0", path = "crates/storage/proximadb-raptor-engine" }
+proximadb-raptor-common = { version = "0.7.0", path = "crates/storage/proximadb-raptor-common", optional = true }
+proximadb-raptor-engine = { version = "0.7.0", path = "crates/storage/proximadb-raptor-engine", optional = true }
 proximadb-engine-core = { version = "0.7.0", path = "crates/storage/proximadb-engine-core" }
 proximadb-mongodb-parser = { version = "0.7.0", path = "crates/binding/proximadb-mongodb-parser" }
+
+# Pinned Delta reads (Unix file confinement).
+[target.'cfg(unix)'.dependencies]
+delta_kernel = { version = "=0.30.1", features = ["arrow-60", "default-engine-base", "internal-api"], optional = true }
+delta_kernel_default_engine = { version = "=0.30.1", default-features = false, features = ["arrow-60", "rustls"], optional = true }
+tokio-util = { version = "0.7", optional = true }
 
 # GPU acceleration dependencies (platform-specific)
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 metal = { version = "0.27", optional = true }  # Metal GPU acceleration for Apple Silicon
 
 # Build dependencies
-[build-dependencies]
-tonic-build = "0.14"
-tonic-prost-build = "0.14"  # Required for prost-based protobuf compilation in tonic-build 0.14+
-apache-avro = "0.21"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-tracing = "0.1"
-tracing-subscriber = "0.3"
-
 # Development dependencies
 [dev-dependencies]
 proximadb-records = { path = "crates/foundation/proximadb-records", features = ["test-support"] }
+# ADR-100: the in-process fake provider for the provider-request meter tests.
+proximadb-object-store = { path = "crates/storage/proximadb-object-store", features = ["fake-provider"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
-proptest = "1.0"
 # In-process gather of the default prometheus registry where the per-tenant
 # consumption counters live (tests/documents_convergence_bake.rs measures the
 # metering delta at the registry, not just the /metrics/prometheus endpoint —
@@ -848,14 +804,11 @@ proximadb-sdk = { path = "clients/rust", default-features = false, features = ["
 # gates load docs/openapi/proximadb-openapi.yaml directly.
 httpmock.workspace = true
 serde_yaml = "0.9"
-# Test-only: integration tests use EmbeddedProximaDB from the embedded crate.
-# Dev-deps don't create build cycles (test-mode only).
-proximadb-embedded = { path = "crates/binding/proximadb-embedded" }
 # `cargo test --lib` runs every unit test in ONE process, so tests that mutate
 # process-global state (env gates, global counters, fault injection) must be
 # mutually serialized; nextest isolates them per process but the plain
 # libtest runner does not. `#[serial]` gives those tests one shared lock.
-serial_test = "3"
+serial_test = "4"
 
 [features]
 # Default feature set as of 2026-05-26 (ADR-020 Tier 2.2 / TD-065 default-enable).
@@ -864,7 +817,7 @@ serial_test = "3"
 # (in-memory-map-as-durable-source) path during one minor-release migration
 # window can opt OUT via `default-features = false` + explicit feature selection.
 # Plan: remove the feature flag entirely in v0.4 once the migration window closes.
-default = ["sql_frontend", "graph-first-sks", "unified-facade-routing", "canonical-document-store", "datafusion-integration", "otlp-metering", "axis"]
+default = ["canonical-document-store", "datafusion-integration", "otlp-metering", "axis"]
 # AXIS index engine (HNSW/IVF/RaBitQ ANN) + its recall-advisor / drift / hot-swap surfaces.
 # Default ON = zero behavior change (the canonical ANN path). Gate OFF for PAX exact-scan-only
 # builds (smaller binary, no AXIS boot/index-build cost); search then routes to the exact-scan
@@ -880,7 +833,7 @@ tenant_access = []
 # Experimental storage engines (RAPTOR, SWIFT); disabled by default to prevent
 # server panics from unimplemented code paths. Enable for development/testing only.
 # RAPTOR fundamentally uses AXIS clustering, so this implies `axis`.
-experimental-engines = ["proximadb-raptor-engine/experimental-engines", "axis"]
+experimental-engines = ["dep:proximadb-raptor-common", "dep:proximadb-raptor-engine", "proximadb-raptor-engine/experimental-engines", "axis"]
 # Experimental transactional Ledger modality (ADR-071 / TD-LEDGER-1): the durable atomic-CAS
 # KV + TTL-lease OLTP surface. Off by default; enables the durable backend + its gRPC service.
 experimental-ledger = ["dep:proximadb-ledger", "proximadb-ledger/durable"]
@@ -892,7 +845,7 @@ oltp-integrity = ["dep:proximadb-cks-local"]
 # read primitives run unchanged; on, the compile bridge + admits_with_security
 # filter rows by the subject's policy. The abac crate itself stays un-gated
 # (a security substrate that never compiles is never tested).
-abac-policy = ["dep:proximadb-abac", "proximadb-embedded/abac-policy"]
+abac-policy = ["dep:proximadb-abac"]
 # F3v (TD-DELVEC-1 / ADR-072 D14): enable cold-tier deletion vectors. Off by
 # default → the default flush path is byte-for-byte unchanged; on, PAX segment
 # writes capture the OID→position resolver (footer region, WI-2c) so a
@@ -930,7 +883,6 @@ standalone = []
 # the `MultiServerConfig::cluster_config` field (both `#[cfg(feature = "cluster")]`
 # in bootstrap_config.rs) actually compile when this feature is on.
 cluster = ["proximadb-runtime/cluster"]
-rocksdb = ["dep:rocksdb"]  # RocksDB metadata backend support
 # Real ONNX-runtime embedding. Off by default (the `ort` runtime + model files
 # are heavyweight and not needed for the default build). Forwards to
 # proximadb-embedding/onnx so the in-process BGE embedder produces real vectors;
@@ -975,7 +927,7 @@ network-rest = ["proximadb-tls/network-rest"]
 
 # CDC Kafka integration (change data capture to Kafka)
 # Note: rdkafka dependency would be added when enabling this feature
-cdc-kafka = []
+cdc-kafka = ["dep:proximadb-cdc"]
 
 # LLM-driven semantic join modes (TD-049, arXiv:2510.08489 block-batched joins).
 # When enabled, JoinType::Semantic { mode: LlmBlockBatch { ... } } is dispatched
@@ -987,73 +939,16 @@ llm-joins = []
 # Protobuf compilation (for distributed gRPC service generation)
 compile_protobuf = []
 
-# ============================================================================
-# TEST CATEGORIZATION (Strategic CI/CD Gating)
-# ============================================================================
-# These feature flags categorize tests for efficient CI pipeline execution.
-# Usage in CI:
-#   - Fast CI: cargo test --lib (unit tests only, ~2-5s)
-#   - Standard CI: cargo test (unit + integration, ~30-60s)
-#   - Full CI: cargo test --features test-full (all tests, ~5-10min)
-#
-# Test Categories:
-#   - test-unit: Unit tests in src/ (always run, fastest)
-#   - test-integration: Integration tests in tests/ (run on PRs)
-#   - test-graph: Graph database tests (test_graph_*, graph_*)
-#   - test-storage: Storage engine tests (sst, helix, viper, nova, swift, raptor)
-#   - test-query: Query engine tests (sql, unified_query, federated)
-#   - test-perf: Performance benchmarks (slow, CI-gated)
-#   - test-security: Security/penetration tests
-#   - test-cloud: Cloud backend tests (requires credentials)
-#
-# Example CI usage:
-#   cargo test --lib                           # Fast: unit tests only
-#   cargo test --features test-integration     # Standard: integration tests
-#   cargo test --features test-graph           # Graph-specific tests
-#   cargo test --features test-full            # All tests
-
-# Default test runs (lean - unit tests only in CI by default)
-perf_tests = []           # Legacy flag for performance tests
-
-# Strategic test categories for CI/CD
-test-unit = []        # Unit tests (always fast, always run)
-test-integration = [] # Integration tests (tests/*_test.rs)
-test-graph = []       # Graph database tests
-test-storage = []     # Storage engine tests
-test-query = []       # Query engine tests (SQL, unified, federated)
-test-perf = []        # Performance/benchmark tests
-test-security = []    # Security and penetration tests
-test-cloud = ["aws", "azure", "gcp"]  # Cloud backend tests
-
-# Composite test categories
-test-quick = ["test-unit"]  # Fast CI (<1min)
-test-standard = ["test-unit", "test-integration"]  # Standard CI (<5min)
-test-full = ["test-unit", "test-integration", "test-graph", "test-storage", "test-query"]  # Full CI
-
 # Cloud storage features (optional to avoid linking issues during testing)
 cloud-full = ["aws", "azure", "gcp"]
-
-# SQL frontend feature flag (default on). When disabled, the server uses legacy sql_engine path.
-sql_frontend = []
-
-# Unified facade routing feature flag.
-# When enabled, routes all queries through UnifiedQueryFacade for consistent execution.
-# When disabled, uses legacy direct handler paths for backward compatibility.
-unified-facade-routing = []
 
 # Canonical document CRUD path. When enabled and a RecordStore is injected,
 # DocumentService writes/reads durable document state through ProximaRecord while
 # keeping legacy v1 document API shapes at the service edge.
 canonical-document-store = []
 
-# SKS Graph-First Architecture (default on for production)
-# When enabled, uses OrionBackedEntityStore for 3-6x better performance
-# When disabled, falls back to legacy split storage
-graph-first-sks = []
-
-# DataFusion integration for compute engine compatibility
-# DataFusion 51.x uses Arrow 57.x — versions are aligned as of 2026-04
-datafusion-integration = ["dep:datafusion", "dep:datafusion-common"]
+# DataFusion SQL and compute plus pinned external readers.
+datafusion-integration = ["dep:datafusion", "dep:datafusion-common", "dep:delta_kernel", "dep:delta_kernel_default_engine", "dep:tokio-util"]
 # ADR-059: in-process DuckDB OLAP engine (default OFF — adds the libduckdb C++
 # build). Enables the perf-ledger harnesses to run DuckDB in-process (io-traced,
 # same parquet/SQL) instead of the CLI subprocess. Needs the DataFusion
@@ -1063,9 +958,6 @@ duckdb = ["dep:duckdb", "datafusion-integration"]
 # Hardware acceleration features
 gpu = ["metal", "proximadb-codec/gpu", "proximadb-hardware-caps/gpu", "proximadb-distance-kernel/gpu"]  # GPU acceleration support (CUDA, ROCm, MPS, OpenCL)
 metal = ["dep:metal", "proximadb-codec/metal"]  # Enable Metal/MPS GPU support on macOS ARM64
-# SIMD optimizations - ARM64 has NEON, not AVX
-simd = []  # Placeholder - would need ARM NEON implementation
-debug-filters = []  # Enable debug filtering for search operations
 
 # ============================================================================
 # CDC (CHANGE DATA CAPTURE) FEATURES
@@ -1108,9 +1000,6 @@ oltp-catalog-postgres = ["oltp-catalog", "sqlx/postgres", "proximadb-catalog/olt
 oltp-catalog-mysql    = ["oltp-catalog", "sqlx/mysql", "proximadb-catalog/oltp-catalog-mysql"]
 oltp-catalog-sqlite   = ["oltp-catalog", "sqlx/sqlite", "proximadb-catalog/oltp-catalog-sqlite"]
 oltp-catalog-full     = ["oltp-catalog-postgres", "oltp-catalog-mysql", "oltp-catalog-sqlite"]
-
-# TLS/mTLS support (enabled by default)
-tls = []  # Enable TLS/mTLS certificate management and secure connections
 
 # External libraries
 # faiss-cpu = ["faiss"]  # Unused - no FAISS integration
@@ -1259,11 +1148,6 @@ name = "bench_08_quantization_sst"
 harness = false
 path = "benches/bench_08_quantization_sst.rs"
 
-[[bench]]
-name = "bench_09_columnar_viper"
-harness = false
-path = "benches/bench_09_columnar_viper.rs"
-
 # 3. SEARCH & QUERY BENCHMARKS (10)
 [[bench]]
 name = "bench_10_query_progressive"
@@ -1337,11 +1221,6 @@ harness = false
 path = "benches/bench_18_fp16_centroid_performance.rs"
 
 [[bench]]
-name = "bench_19_comprehensive_optimization"
-harness = false
-path = "benches/bench_19_comprehensive_optimization.rs"
-
-[[bench]]
 name = "bench_20_facade_routing"
 harness = false
 path = "benches/bench_20_facade_routing.rs"
@@ -1409,20 +1288,6 @@ path = "benches/bench_vector_object_economy_e2e.rs"
 name = "bench_23_recall_at_k"
 harness = false
 path = "benches/bench_23_recall_at_k.rs"
-
-# Real engine Recall@k (index-vs-ground-truth) — builds a real ANN index via the
-# embedded engine and measures actual recall against a brute-force oracle, unlike
-# bench_23 which times the recall computation over simulated results.
-[[bench]]
-name = "bench_24_recall_at_k_engine"
-harness = false
-path = "benches/bench_24_recall_at_k_engine.rs"
-
-# TD-096 S2 / S1.5: per-search GET-count (SST vs HELIX) on the filesystem seam.
-[[bench]]
-name = "bench_25_search_get_count"
-harness = false
-path = "benches/bench_25_search_get_count.rs"
 
 # Value codec: one-pass visitor vs old Value-first DOM path (indicative).
 [[bench]]

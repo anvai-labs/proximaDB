@@ -56,10 +56,12 @@ use tokio::sync::RwLock;
 
 use proximadb_iceberg_engine::manifest::{CommitOutcome, ManifestCommitter};
 use proximadb_object_store::ProximaObjectStore;
+use proximadb_storage_common::storage_path::strip_segment_prefix;
 
 use crate::cluster::primary_pod_registry::{
     AssignmentReason, PrimaryPodRegistry, WriteRoutingDecision, consult_for_write,
 };
+use crate::storage::trait_components::path_resolver::{DrPathBuilder, take_segments};
 
 ////////////////////////////////////////////////////////////////////////////////
 // Unified Resource Key (Type-Agnostic Core)
@@ -1873,6 +1875,60 @@ pub enum LeaseOutcome {
     },
 }
 
+// ---- TD-MANIFEST-1: lease manifest retention knobs ----
+// Shared by post-commit `PMHEAD` pruning in `PartitionLeaseStore` and the
+// periodic `PartitionLeaseManager::spawn_prune_loop` in `shared_services.rs`.
+
+/// Whether lease manifest pruning is enabled (default ON). Set
+/// `PROXIMADB_LEASE_MANIFEST_RETENTION=0` (or `false`/`off`/`no`) to disable.
+pub(crate) fn lease_manifest_retention_enabled() -> bool {
+    std::env::var("PROXIMADB_LEASE_MANIFEST_RETENTION")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
+}
+
+fn parse_trimmed_usize(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_trimmed_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_positive_u64(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+/// Number of newest manifests to keep per lease log (the committer clamps this to ≥2).
+pub(crate) fn lease_manifest_keep_k() -> usize {
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_KEEP").ok();
+    parse_trimmed_usize(raw.as_deref(), 32)
+}
+
+/// Minimum age (seconds) a superseded manifest must reach before it is eligible to
+/// prune — a grace window that protects the recent burst and release tombstones.
+pub(crate) fn lease_manifest_min_age_secs() -> u64 {
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_MIN_AGE_SECS").ok();
+    parse_trimmed_u64(raw.as_deref(), 900)
+}
+
+/// How often the prune loop sweeps each held lease log (seconds). Rejects `0`
+/// (falls back to default 300s) so `tokio::time::interval` never panics at boot.
+pub(crate) fn lease_manifest_prune_interval_secs() -> u64 {
+    let raw = std::env::var("PROXIMADB_LEASE_MANIFEST_PRUNE_INTERVAL_SECS").ok();
+    parse_positive_u64(raw.as_deref(), 300)
+}
+
 /// Object-store home for generation-fenced partition leases. One fenced manifest
 /// log per `(tenant, collection)` under `{prefix}/{tenant}/{collection}/_manifests/`.
 ///
@@ -1882,6 +1938,23 @@ pub enum LeaseOutcome {
 pub struct PartitionLeaseStore {
     store: ProximaObjectStore,
     prefix: String,
+    /// Whether `PMHEAD` conditional-update versioned head is enabled for new
+    /// writes and mixed-read upgrades (when the backing store supports
+    /// conditional replace). Default: `manifest_versioned_head_enabled()`.
+    versioned_head: bool,
+    /// Optional post-commit retention override `(keep_k, min_age)`. When
+    /// `None`, uses `PROXIMADB_LEASE_MANIFEST_*` when retention is enabled.
+    retention_override: Option<(usize, Duration)>,
+}
+
+/// What a lease-log key names: the inverse of
+/// [`PartitionLeaseStore::log_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseLogKey<'a> {
+    pub tenant_id: &'a str,
+    pub collection_id: &'a str,
+    /// Everything below the log prefix; empty for the bare prefix.
+    pub rest: &'a str,
 }
 
 impl PartitionLeaseStore {
@@ -1891,7 +1964,13 @@ impl PartitionLeaseStore {
         while prefix.ends_with('/') {
             prefix.pop();
         }
-        Self { store, prefix }
+        let versioned_head = proximadb_iceberg_engine::manifest::manifest_versioned_head_enabled();
+        Self {
+            store,
+            prefix,
+            versioned_head,
+            retention_override: None,
+        }
     }
 
     /// Build from an object-store base URL (e.g. `s3://bucket`, `memory:///`).
@@ -1901,15 +1980,132 @@ impl PartitionLeaseStore {
         Ok(Self::new(store, prefix))
     }
 
+    /// Enable or disable automatic `PMHEAD` versioned-head provisioning and
+    /// mixed-read upgrades for this lease store (when the backing object store
+    /// supports conditional replace).
+    pub fn with_versioned_head(mut self, enabled: bool) -> Self {
+        self.versioned_head = enabled;
+        self
+    }
+
+    /// Override post-commit retention pruning parameters `(keep_k, min_age)`
+    /// for this lease store instance.
+    pub fn with_retention(mut self, keep_k: usize, min_age: Duration) -> Self {
+        self.retention_override = Some((keep_k, min_age));
+        self
+    }
+
+    fn retention_params(&self) -> Option<(usize, Duration)> {
+        if let Some(params) = self.retention_override {
+            return Some(params);
+        }
+        if lease_manifest_retention_enabled() {
+            Some((
+                lease_manifest_keep_k(),
+                Duration::from_secs(lease_manifest_min_age_secs()),
+            ))
+        } else {
+            None
+        }
+    }
+
+    async fn best_effort_prune(
+        &self,
+        committer: &ManifestCommitter,
+        committed_version: u64,
+        key_desc: &str,
+    ) {
+        let Some((keep_k, min_age)) = self.retention_params() else {
+            return;
+        };
+        let stride = keep_k.max(2) as u64;
+        if !committer.is_versioned_head()
+            || committed_version < stride
+            || !committed_version.is_multiple_of(stride)
+        {
+            return;
+        }
+        if let Err(e) = committer.prune_retention(keep_k, min_age).await {
+            tracing::warn!(
+                resource = %key_desc,
+                error = %e,
+                "partition-lease post-commit prune failed (best-effort); commit unaffected"
+            );
+        }
+    }
+
+    async fn read_with_committer(
+        committer: &ManifestCommitter,
+        key_desc: &str,
+    ) -> Result<Option<(u64, PartitionLease)>> {
+        match committer
+            .read_latest_fenced()
+            .await
+            .with_context(|| format!("reading lease log {key_desc}"))?
+        {
+            Some((version, _generation, bytes)) => {
+                let lease: PartitionLease = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("decoding lease {key_desc}@{version}"))?;
+                Ok(Some((version, lease)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The operator subpath the lease store is rooted at.
+    pub const OPERATOR_SUBPATH: &'static str = "leases";
+
+    /// The operator-rooted prefix production opens the store with:
+    /// `_operator/leases/`. Composed from [`DrPathBuilder::OPERATOR_ROOT`]
+    /// over [`Self::OPERATOR_SUBPATH`], the same two pieces
+    /// [`DrPathBuilder::operator_subprefix`] joins, so the boot wiring and
+    /// the attribution engine read one spelling.
+    pub fn operator_rooted_prefix() -> String {
+        format!(
+            "{}{}/",
+            DrPathBuilder::OPERATOR_ROOT,
+            Self::OPERATOR_SUBPATH
+        )
+    }
+
+    /// The prefix of one partition's lease log: `{prefix}/{tenant}/{collection}/_manifests`.
+    /// The one composer of that prefix; the manifest committer appends
+    /// `/v{version:020}.manifest` below it.
+    pub fn log_prefix(prefix: &str, tenant_id: &str, collection_id: &str) -> String {
+        format!("{prefix}/{tenant_id}/{collection_id}/_manifests")
+    }
+
+    /// Inverse of [`Self::log_prefix`] for a key taken relative to the same
+    /// base as `prefix`: the `(tenant, collection)` whose lease log the key
+    /// is in, and what follows the log prefix. `None` off `prefix`, for a
+    /// bare tenant or collection segment, for a key that stops before
+    /// `_manifests`, and on an empty segment.
+    ///
+    /// The key NAMES a tenant, but the lease registry is control-plane
+    /// metadata and the object is the server's own: an attribution that
+    /// reads a tenant here must still not bill it to one (TD-METERDIR-1
+    /// step 12).
+    pub fn parse_log_key<'a>(prefix: &str, key: &'a str) -> Option<LeaseLogKey<'a>> {
+        let below = strip_segment_prefix(key, prefix)?;
+        let ([tenant_id, collection_id], rest) = take_segments(below)?;
+        let rest = strip_segment_prefix(rest, "_manifests")?;
+        Some(LeaseLogKey {
+            tenant_id,
+            collection_id,
+            rest,
+        })
+    }
+
     /// The fenced manifest committer for one partition's lease log.
     fn committer(&self, tenant_id: &str, collection_id: &str) -> ManifestCommitter {
         ManifestCommitter::new(
             self.store.clone(),
-            format!("{}/{tenant_id}/{collection_id}/_manifests", self.prefix),
+            Self::log_prefix(&self.prefix, tenant_id, collection_id),
         )
         .with_legacy_encoding(
             proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
         )
+        .with_auto_versioned_head(self.versioned_head)
     }
 
     /// Read the current lease for a partition with its pointer version + fencing
@@ -1920,22 +2116,8 @@ impl PartitionLeaseStore {
         collection_id: &str,
     ) -> Result<Option<(u64, PartitionLease)>> {
         let committer = self.committer(tenant_id, collection_id);
-        match committer
-            .latest_version()
-            .await
-            .with_context(|| format!("reading lease log {tenant_id}/{collection_id}"))?
-        {
-            Some(version) => {
-                let (_generation, bytes) =
-                    committer.read_fenced(version).await.with_context(|| {
-                        format!("reading lease {tenant_id}/{collection_id}@{version}")
-                    })?;
-                let lease: PartitionLease = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("decoding lease {tenant_id}/{collection_id}"))?;
-                Ok(Some((version, lease)))
-            }
-            None => Ok(None),
-        }
+        let desc = format!("{tenant_id}/{collection_id}");
+        Self::read_with_committer(&committer, &desc).await
     }
 
     /// Acquire — or renew, or take over an expired — the lease on
@@ -2001,11 +2183,11 @@ impl PartitionLeaseStore {
         }
 
         let path = format!("{}/{}", self.prefix, key.to_path());
-        Ok(
-            ManifestCommitter::new(self.store.clone(), path).with_legacy_encoding(
+        Ok(ManifestCommitter::new(self.store.clone(), path)
+            .with_legacy_encoding(
                 proximadb_iceberg_engine::manifest::LegacyEncoding::GenerationPrefixed,
-            ),
-        )
+            )
+            .with_auto_versioned_head(self.versioned_head))
     }
 
     /// Read the current lease for a resource by its ResourceKey.
@@ -2013,22 +2195,7 @@ impl PartitionLeaseStore {
     pub async fn read_key(&self, key: &ResourceKey) -> Result<Option<(u64, PartitionLease)>> {
         let committer = self.committer_for_key(key)?;
         let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
-        match committer
-            .latest_version()
-            .await
-            .with_context(|| format!("reading lease log {key_desc}"))?
-        {
-            Some(version) => {
-                let (_generation, bytes) = committer
-                    .read_fenced(version)
-                    .await
-                    .with_context(|| format!("reading lease {key_desc}@{version}"))?;
-                let lease: PartitionLease = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("decoding lease {key_desc}"))?;
-                Ok(Some((version, lease)))
-            }
-            None => Ok(None),
-        }
+        Self::read_with_committer(&committer, &key_desc).await
     }
 
     /// Acquire — or renew, or take over an expired — the lease on a resource
@@ -2090,41 +2257,42 @@ impl PartitionLeaseStore {
 
         for attempt in 0..=1 {
             // Decide the parent version + generation from the durable state.
-            let (parent, generation) = match self.read_key(key).await? {
-                // Fresh resource — generation 1 (manifest versions start at 0).
-                None => (None, 1),
-                Some((version, lease)) => {
-                    // A released tombstone (F7) means the prior holder
-                    // explicitly relinquished: the resource is free. Claim a
-                    // strictly-higher generation so the monotonic fence stays
-                    // intact (the tombstone occupies `lease.generation`; an
-                    // object-store delete would reset it to 1 and collapse
-                    // the fence). `saturating_add` honors the no-panic policy.
-                    if lease.released {
-                        (Some(version), lease.generation.saturating_add(1))
-                    } else if mode == ClaimMode::RenewOrTakeover
-                        && lease.holder_pod.as_str() == holder_pod
-                        && !lease.is_expired(now_ms)
-                    {
-                        // Live self-lease → renew at the SAME generation. An
-                        // EXPIRED self-lease must NOT renew (a same-generation
-                        // re-commit self-conflicts and would adopt a dead
-                        // lease); it falls through to the takeover bump below
-                        // exactly like a foreign dead owner.
-                        (Some(version), lease.generation)
-                    } else if lease.is_expired(now_ms) {
-                        // Dead owner (self or foreign) → takeover bump.
-                        (Some(version), lease.generation.saturating_add(1))
-                    } else if lease.holder_pod.as_str() != holder_pod {
-                        // A live lease belongs to someone else — not the owner.
-                        return Ok(LeaseOutcome::Held { by: lease });
-                    } else {
-                        // AlwaysBump on a live self-lease (process-incarnation
-                        // semantics: the epoch advances even for this pod).
-                        (Some(version), lease.generation.saturating_add(1))
+            let (parent, generation) =
+                match Self::read_with_committer(&committer, &key_desc).await? {
+                    // Fresh resource — generation 1 (manifest versions start at 0).
+                    None => (None, 1),
+                    Some((version, lease)) => {
+                        // A released tombstone (F7) means the prior holder
+                        // explicitly relinquished: the resource is free. Claim a
+                        // strictly-higher generation so the monotonic fence stays
+                        // intact (the tombstone occupies `lease.generation`; an
+                        // object-store delete would reset it to 1 and collapse
+                        // the fence). `saturating_add` honors the no-panic policy.
+                        if lease.released {
+                            (Some(version), lease.generation.saturating_add(1))
+                        } else if mode == ClaimMode::RenewOrTakeover
+                            && lease.holder_pod.as_str() == holder_pod
+                            && !lease.is_expired(now_ms)
+                        {
+                            // Live self-lease → renew at the SAME generation. An
+                            // EXPIRED self-lease must NOT renew (a same-generation
+                            // re-commit self-conflicts and would adopt a dead
+                            // lease); it falls through to the takeover bump below
+                            // exactly like a foreign dead owner.
+                            (Some(version), lease.generation)
+                        } else if lease.is_expired(now_ms) {
+                            // Dead owner (self or foreign) → takeover bump.
+                            (Some(version), lease.generation.saturating_add(1))
+                        } else if lease.holder_pod.as_str() != holder_pod {
+                            // A live lease belongs to someone else — not the owner.
+                            return Ok(LeaseOutcome::Held { by: lease });
+                        } else {
+                            // AlwaysBump on a live self-lease (process-incarnation
+                            // semantics: the epoch advances even for this pod).
+                            (Some(version), lease.generation.saturating_add(1))
+                        }
                     }
-                }
-            };
+                };
 
             let lease = PartitionLease::with_key(
                 key.clone(),
@@ -2140,9 +2308,14 @@ impl PartitionLeaseStore {
                 .await
                 .with_context(|| format!("committing lease {key_desc}"))?
             {
-                CommitOutcome::Committed(_) => return Ok(LeaseOutcome::Acquired(lease)),
+                CommitOutcome::Committed(version) => {
+                    self.best_effort_prune(&committer, version, &key_desc).await;
+                    return Ok(LeaseOutcome::Acquired(lease));
+                }
                 CommitOutcome::Conflict { .. } => {
-                    let latest = self.read_key(key).await?.map(|(_, latest)| latest);
+                    let latest = Self::read_with_committer(&committer, &key_desc)
+                        .await?
+                        .map(|(_, latest)| latest);
                     match resolve_incarnation_conflict(latest.clone(), holder_pod, now_ms, lease) {
                         ConflictResolution::Adopted(latest) => {
                             crate::metrics::record_lease_conflict_resolution("own_adopted");
@@ -2220,10 +2393,11 @@ impl PartitionLeaseStore {
         now_ms: i64,
     ) -> Result<()> {
         let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
+        let committer = self.committer_for_key(key)?;
 
         // Read the current durable state. A read failure is fail-open: leave
         // the lease to expire at TTL rather than surfacing a transient error.
-        let Some((version, lease)) = (match self.read_key(key).await {
+        let Some((version, lease)) = (match Self::read_with_committer(&committer, &key_desc).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
@@ -2258,14 +2432,18 @@ impl PartitionLeaseStore {
         };
         let payload = serde_json::to_vec(&tombstone).context("encoding release tombstone")?;
 
-        match self
-            .committer_for_key(key)?
+        match committer
             .commit_fenced(Some(version), new_generation, bytes::Bytes::from(payload))
             .await
         {
             // Tombstone published, or we lost the CAS to a concurrent takeover —
             // either way there is nothing left for us to release.
-            Ok(_) => Ok(()),
+            Ok(CommitOutcome::Committed(committed_version)) => {
+                self.best_effort_prune(&committer, committed_version, &key_desc)
+                    .await;
+                Ok(())
+            }
+            Ok(CommitOutcome::Conflict { .. }) => Ok(()),
             Err(e) => {
                 tracing::warn!(
                     target: "partition_lease_release",
@@ -5198,6 +5376,449 @@ mod tests {
         // Experiment without namespace: {tenant}/{type}/{name}
         assert_eq!(exp_key.to_path(), "tenant1/experiment/exp1");
 
+        Ok(())
+    }
+}
+
+/// TD-METERDIR-1 step 12: the lease-log prefix reads back through its
+/// inverse, and the production prefix is the one the operator root yields.
+#[cfg(test)]
+mod lease_key_tests {
+    use super::*;
+
+    #[test]
+    fn operator_rooted_prefix_is_the_operator_subpath_the_builder_yields() {
+        assert_eq!(PartitionLeaseStore::OPERATOR_SUBPATH, "leases");
+        assert_eq!(
+            PartitionLeaseStore::operator_rooted_prefix(),
+            DrPathBuilder::operator_subprefix("leases").unwrap()
+        );
+        assert_eq!(
+            PartitionLeaseStore::operator_rooted_prefix(),
+            "_operator/leases/"
+        );
+        // `new` trims the trailing slash; the store's own prefix is the same.
+        let store = PartitionLeaseStore::new(
+            ProximaObjectStore::from_url("memory://").unwrap(),
+            PartitionLeaseStore::operator_rooted_prefix(),
+        );
+        assert_eq!(store.prefix, "_operator/leases");
+    }
+
+    #[test]
+    fn lease_log_key_round_trips_and_refuses_near_misses() {
+        for (tenant, collection) in [
+            ("acme", "77"),
+            ("a_b", "orders"),
+            ("ABC", "c"),
+            ("abc", "c"),
+        ] {
+            let prefix = PartitionLeaseStore::log_prefix("_operator/leases", tenant, collection);
+            assert_eq!(
+                prefix,
+                format!("_operator/leases/{tenant}/{collection}/_manifests")
+            );
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", &prefix),
+                Some(LeaseLogKey {
+                    tenant_id: tenant,
+                    collection_id: collection,
+                    rest: ""
+                })
+            );
+            let slot = format!("{prefix}/v00000000000000000000.manifest");
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", &slot),
+                Some(LeaseLogKey {
+                    tenant_id: tenant,
+                    collection_id: collection,
+                    rest: "v00000000000000000000.manifest"
+                }),
+                "{slot}"
+            );
+        }
+        for none in [
+            "",
+            "_operator/leases",
+            "_operator/leases/",
+            "_operator/leases/acme",
+            "_operator/leases/acme/77",
+            "_operator/leases/acme/77/_manifestsx/v00000000000000000000.manifest",
+            "_operator/leases/acme/77/other/v00000000000000000000.manifest",
+            "_operator/leases//77/_manifests/x",
+            "_operator/leases/acme//_manifests/x",
+            "_operator/leasesx/acme/77/_manifests/x",
+            "_operator/catalog/acme/77/_manifests/x",
+            "leases/acme/77/_manifests/x",
+        ] {
+            assert_eq!(
+                PartitionLeaseStore::parse_log_key("_operator/leases", none),
+                None,
+                "{none:?}"
+            );
+        }
+    }
+
+    /// FINDING, pinned rather than hidden. `log_prefix` writes a tenant id
+    /// and a collection id verbatim, as `StoragePath` does, so two pairs
+    /// that each carry a `/` build the same prefix and the inverse cannot
+    /// tell them apart. The inverse refuses such a key rather than guess:
+    /// what follows the second segment is not `_manifests`. Nothing in this
+    /// module stops the builder from writing it; the ingress guard does
+    /// (`validate_request_tenant` refuses `/` in a tenant, and a collection
+    /// id is a decimal `object_id`). If the builder ever starts escaping
+    /// ids, this test must change with it.
+    #[test]
+    fn finding_lease_log_prefix_is_not_injective_for_ids_with_a_separator() {
+        assert_eq!(
+            PartitionLeaseStore::log_prefix("_operator/leases", "a/b", "c"),
+            PartitionLeaseStore::log_prefix("_operator/leases", "a", "b/c")
+        );
+        // The inverse refuses such a key rather than guess.
+        assert_eq!(
+            PartitionLeaseStore::parse_log_key(
+                "_operator/leases",
+                "_operator/leases/a/b/c/_manifests/x"
+            ),
+            None
+        );
+        // The honest shape still reads back.
+        assert_eq!(
+            PartitionLeaseStore::parse_log_key(
+                "_operator/leases",
+                "_operator/leases/a/b/_manifests/x"
+            )
+            .map(|k| (k.tenant_id, k.collection_id)),
+            Some(("a", "b"))
+        );
+    }
+
+    const PREFIX: &str = "_operator/leases";
+
+    #[derive(Debug)]
+    struct LeaseCountingStore {
+        inner: Arc<object_store::memory::InMemory>,
+        gets: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LeaseCountingStore {
+        fn new(inner: Arc<object_store::memory::InMemory>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn reset(&self) {
+            self.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+            self.lists.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for LeaseCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LeaseCountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for LeaseCountingStore {
+        async fn put_opts(
+            &self,
+            path: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(path, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            path: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Wave 1.1 mixed-read upgrade: seed legacy `v{N}.manifest` leases → open
+    /// with `PMHEAD`-enabled `PartitionLeaseStore` → verify read sees latest
+    /// legacy generation → renew upgrades to `PMHEAD` → steady-state reads do
+    /// O(1) GET and ZERO `LIST` calls.
+    #[tokio::test]
+    async fn pmhead_mixed_read_upgrade_and_o1_steady_state_reads() -> Result<()> {
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        let legacy = PartitionLeaseStore::new(ProximaObjectStore::new(inner.clone()), PREFIX)
+            .with_versioned_head(false);
+
+        // Seed v0 (acquire) and v1 (renew) in legacy v{N}.manifest format.
+        assert!(matches!(
+            legacy.acquire("t1", "c1", "pod-a", 0, 10_000).await?,
+            LeaseOutcome::Acquired(_)
+        ));
+        assert!(matches!(
+            legacy.acquire("t1", "c1", "pod-a", 5_000, 10_000).await?,
+            LeaseOutcome::Acquired(_)
+        ));
+
+        // Open with PMHEAD-enabled store over counting wrapper.
+        let counted = LeaseCountingStore::new(inner.clone());
+        let pmhead = PartitionLeaseStore::new(
+            ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
+            PREFIX,
+        )
+        .with_versioned_head(true);
+
+        let (v_before, lease_before) = pmhead.read("t1", "c1").await?.expect("legacy lease");
+        assert_eq!(v_before, 1);
+        assert_eq!(lease_before.holder_pod, "pod-a");
+        assert_eq!(lease_before.generation, 1);
+
+        // Next renewal transparently upgrades to PMHEAD (v2).
+        let LeaseOutcome::Acquired(upgraded) =
+            pmhead.acquire("t1", "c1", "pod-a", 8_000, 10_000).await?
+        else {
+            panic!("renewal must succeed during PMHEAD upgrade");
+        };
+        assert_eq!(upgraded.generation, 1);
+        assert_eq!(upgraded.expires_at_ms, 18_000);
+
+        // Steady-state read does ZERO LIST calls (O(1) GET only).
+        counted.reset();
+        let (v_after, lease_after) = pmhead.read("t1", "c1").await?.expect("pmhead lease");
+        assert_eq!(v_after, 2);
+        assert_eq!(lease_after.holder_pod, "pod-a");
+        assert_eq!(lease_after.expires_at_ms, 18_000);
+        assert_eq!(
+            counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "steady-state PMHEAD lease read must not issue LIST"
+        );
+        assert!(
+            counted.gets.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+            "steady-state PMHEAD lease read must issue O(1) GETs"
+        );
+        Ok(())
+    }
+
+    /// Wave 1.1 bounded-object retention: 30 consecutive lease renewals through
+    /// `PartitionLeaseManager` stay strictly bounded (`<= 2 * keep_k + 1`
+    /// objects with stride-throttled pruning), and non-prune renewals issue
+    /// ZERO `LIST` calls.
+    #[tokio::test]
+    async fn pmhead_bounded_retention_across_30_lease_renewals() -> Result<()> {
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        let counted = LeaseCountingStore::new(inner.clone());
+        let backing = ProximaObjectStore::new(inner);
+        let keep_k = 4usize;
+        let max_bounded_objects = 2 * keep_k + 1;
+        let lease_store = Arc::new(
+            PartitionLeaseStore::new(
+                ProximaObjectStore::new(counted.clone()).with_conditional_replace(true),
+                PREFIX,
+            )
+            .with_versioned_head(true)
+            .with_retention(keep_k, Duration::ZERO),
+        );
+        let registry = Arc::new(PrimaryPodRegistry::new());
+        let mgr = PartitionLeaseManager::new(lease_store, registry, "pod-a", 60_000);
+
+        assert!(mgr.acquire("t1", "col-renew", 1_000).await?);
+        for tick in 1..=30i64 {
+            counted.reset();
+            let now_ms = 1_000 + tick * 20_000;
+            let owned = mgr.renew_held(now_ms).await?;
+            assert_eq!(owned, 1, "renewal tick {tick} must keep ownership");
+            let version = tick as u64;
+            if !version.is_multiple_of(keep_k as u64) {
+                assert_eq!(
+                    counted.lists.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "non-prune renewal v{version} must not issue LIST"
+                );
+            }
+        }
+
+        let log_prefix = object_store::path::Path::from(PartitionLeaseStore::log_prefix(
+            PREFIX,
+            "t1",
+            "col-renew",
+        ));
+        let objects = backing.list(Some(&log_prefix)).await?;
+        assert!(
+            objects.len() <= max_bounded_objects,
+            "lease log prefix must stay bounded (<= {max_bounded_objects} objects), found {}: {:?}",
+            objects.len(),
+            objects
+                .iter()
+                .map(|m| m.location.to_string())
+                .collect::<Vec<_>>()
+        );
+        let (version, holder) = mgr
+            .current_holder("t1", "col-renew")
+            .await?
+            .expect("current holder");
+        assert_eq!(version, 30);
+        assert_eq!(holder.holder_pod, "pod-a");
+        assert_eq!(holder.expires_at_ms, 1_000 + 30 * 20_000 + 60_000);
+        Ok(())
+    }
+
+    #[test]
+    fn lease_manifest_env_parsers_reject_zero_interval_and_trim_whitespace() {
+        assert_eq!(parse_positive_u64(Some("0"), 300), 300);
+        assert_eq!(parse_positive_u64(Some(" 0 "), 300), 300);
+        assert_eq!(parse_positive_u64(Some(" 12 "), 300), 12);
+        assert_eq!(parse_positive_u64(Some("bad"), 300), 300);
+        assert_eq!(parse_positive_u64(None, 300), 300);
+        assert_eq!(parse_trimmed_usize(Some(" 12 "), 32), 12);
+        assert_eq!(parse_trimmed_u64(Some(" 45 "), 900), 45);
+    }
+
+    /// Wave 1.1 concurrent CAS conflict: two `PMHEAD` pods racing on a fresh
+    /// partition AND on an expired-lease takeover converge to exactly one winner.
+    #[tokio::test]
+    async fn pmhead_concurrent_acquire_and_takeover_exactly_one_winner() -> Result<()> {
+        let backing: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let pod_a = PartitionLeaseStore::new(ProximaObjectStore::new(backing.clone()), PREFIX)
+            .with_versioned_head(true);
+        let pod_b = PartitionLeaseStore::new(ProximaObjectStore::new(backing), PREFIX)
+            .with_versioned_head(true);
+
+        // Fresh partition race.
+        let (ra, rb) = tokio::join!(
+            pod_a.acquire("t1", "race-col", "pod-a", 1_000, 10_000),
+            pod_b.acquire("t1", "race-col", "pod-b", 1_000, 10_000),
+        );
+        let (ra, rb) = (ra?, rb?);
+        let first_winner = match (&ra, &rb) {
+            (
+                LeaseOutcome::Acquired(l),
+                LeaseOutcome::Fenced { .. } | LeaseOutcome::Held { .. },
+            )
+            | (
+                LeaseOutcome::Fenced { .. } | LeaseOutcome::Held { .. },
+                LeaseOutcome::Acquired(l),
+            ) => l.clone(),
+            other => panic!("expected exactly one winner on fresh race, got {other:?}"),
+        };
+        assert_eq!(first_winner.generation, 1);
+
+        // Expired-lease takeover race (now_ms = 20_000 > expires_at_ms = 11_000).
+        let (ta, tb) = tokio::join!(
+            pod_a.acquire("t1", "race-col", "pod-a", 20_000, 10_000),
+            pod_b.acquire("t1", "race-col", "pod-b", 20_000, 10_000),
+        );
+        let (ta, tb) = (ta?, tb?);
+        let takeover_winner = match (&ta, &tb) {
+            (
+                LeaseOutcome::Acquired(l),
+                LeaseOutcome::Fenced { .. } | LeaseOutcome::Held { .. },
+            )
+            | (
+                LeaseOutcome::Fenced { .. } | LeaseOutcome::Held { .. },
+                LeaseOutcome::Acquired(l),
+            ) => l.clone(),
+            other => panic!("expected exactly one takeover winner, got {other:?}"),
+        };
+        assert_eq!(takeover_winner.generation, 2);
+        let (_, durable) = pod_a.read("t1", "race-col").await?.expect("durable lease");
+        assert_eq!(durable.holder_pod, takeover_winner.holder_pod);
+        assert_eq!(durable.generation, 2);
+        Ok(())
+    }
+
+    /// Wave 1.1 fallback: on a filesystem where `supports_conditional_replace`
+    /// is false (`file://`), a `PMHEAD`-enabled `PartitionLeaseStore` cleanly
+    /// falls back to legacy `v{N}.manifest` without crashing or corrupting state.
+    #[tokio::test]
+    async fn pmhead_falls_back_cleanly_on_local_fs_without_conditional_replace() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("file://{}", dir.path().display());
+        let lease_store = PartitionLeaseStore::from_url(&url, PREFIX)?.with_versioned_head(true);
+
+        let LeaseOutcome::Acquired(first) = lease_store
+            .acquire("t1", "local-col", "pod-a", 0, 10_000)
+            .await?
+        else {
+            panic!("pod-a must acquire on local fallback");
+        };
+        assert_eq!(first.generation, 1);
+
+        let LeaseOutcome::Acquired(renewed) = lease_store
+            .acquire("t1", "local-col", "pod-a", 5_000, 10_000)
+            .await?
+        else {
+            panic!("pod-a must renew on local fallback");
+        };
+        assert_eq!(renewed.generation, 1);
+
+        let key = ResourceKey::legacy_collection("t1", "local-col");
+        lease_store.release_with_key(&key, "pod-a", 6_000).await?;
+
+        let LeaseOutcome::Acquired(taken) = lease_store
+            .acquire("t1", "local-col", "pod-b", 7_000, 10_000)
+            .await?
+        else {
+            panic!("pod-b must acquire released lease on local fallback");
+        };
+        assert_eq!(taken.holder_pod, "pod-b");
+        assert_eq!(taken.generation, 3);
+
+        let log_dir = dir
+            .path()
+            .join(PartitionLeaseStore::log_prefix(PREFIX, "t1", "local-col"));
+        assert!(!log_dir.join("_publication.format").exists());
+        assert!(!log_dir.join("_publication.head").exists());
         Ok(())
     }
 }

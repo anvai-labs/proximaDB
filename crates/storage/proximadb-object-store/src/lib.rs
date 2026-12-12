@@ -28,7 +28,21 @@ use object_store::{
 };
 use proximadb_kernel::error::StorageError;
 use proximadb_storage_filesystem_types::ObjectAccessTier;
-use url::Url;
+
+#[cfg(any(test, feature = "fake-provider"))]
+pub mod fake_provider;
+pub mod meter_owner_store;
+pub mod provider_meter;
+#[cfg(test)]
+mod provider_meter_tests;
+pub mod provider_store;
+
+pub use meter_owner_store::MeterOwnerStore;
+pub use provider_meter::{
+    CapturedOwner, MeterAttribution, MeterOperatorReason, MeteredProvider, ProviderMeterSink,
+    ProviderRequestEntry, ProviderRequestKind, ProviderStatusClass, install_provider_meter_sink,
+};
+pub use provider_store::{ProviderStoreOptions, provider_store};
 
 /// Which cloud backend an [`ObjectStore`] handle is, detected from its `Display`
 /// type name (stable `object_store` store names: `MicrosoftAzure`, `AmazonS3`,
@@ -87,12 +101,6 @@ fn os_err(context: &str, e: object_store::Error) -> StorageError {
     }
 }
 
-fn url_err(url: &str, e: impl std::fmt::Display) -> StorageError {
-    StorageError::DiskIO(std::io::Error::other(format!(
-        "object-store url `{url}`: {e}"
-    )))
-}
-
 /// Build an object store backend + base `Path` from a URL.
 ///
 /// `file://` and `memory://` always work. `s3://`/`gs://`/`az://` (incl. `adls://`/`abfs://`)
@@ -121,11 +129,8 @@ pub fn store_for_url(url: &str) -> Result<(Arc<dyn ObjectStore>, Path), StorageE
     } else {
         url.to_string()
     };
-    let parsed = Url::parse(&url).map_err(|e| url_err(&url, e))?;
-    let env_opts = std::env::vars().map(|(k, v)| (k.to_ascii_lowercase(), v));
-    let (store, path) = object_store::parse_url_opts(&parsed, env_opts)
-        .map_err(|e| os_err(&format!("parse_url({url})"), e))?;
-    Ok((Arc::from(store), path))
+    // ADR-100 D1: every cloud store is built by the one metered factory.
+    provider_store::provider_store(&url, provider_store::ProviderStoreOptions::from_env())
 }
 
 /// A store handle bundled with a base prefix; all helper paths are taken relative to it.
@@ -137,6 +142,75 @@ pub struct ProximaObjectStore {
     /// map a canonical tier to the provider-native class without re-inspecting the
     /// store per write.
     backend: ObjectBackendKind,
+    /// Whether the underlying store supports conditional replacement
+    /// (`PutMode::Update`). Upstream `LocalFileSystem` returns `NotImplemented`
+    /// for `PutMode::Update`; `InMemory` and cloud backends support it.
+    conditional_replace: bool,
+}
+
+fn strip_transparent_wrappers(mut display: &str) -> &str {
+    loop {
+        let trimmed = display.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("LimitStore(")
+            .or_else(|| trimmed.strip_prefix("ThrottledStore("))
+            // ADR-100 D3: the ownership decorator is transparent to detection.
+            .or_else(|| trimmed.strip_prefix(meter_owner_store::METER_OWNER_STORE_PREFIX))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            display = inner;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+/// Check whether `aws_conditional_put` or `conditional_put` (matching
+/// `store_for_url`'s lower-cased env forwarding to `object_store::parse_url_opts`)
+/// is explicitly set to `"disabled"`.
+fn env_s3_conditional_put_disabled<I, K, V>(vars: I) -> bool
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    vars.into_iter().any(|(k, v)| {
+        let key = k.as_ref();
+        (key.eq_ignore_ascii_case("aws_conditional_put")
+            || key.eq_ignore_ascii_case("conditional_put"))
+            && v.as_ref().trim().eq_ignore_ascii_case("disabled")
+    })
+}
+
+/// Anchored allowlist for `PutMode::Update` conditional-replacement capability
+/// matching upstream `object_store 0.14.2`:
+/// - `InMemory`, `MicrosoftAzure(...)` / `MicrosoftAzure { ... }`,
+///   `GoogleCloudStorage(...)` => supported.
+/// - `AmazonS3(...)` => supported unless `aws_conditional_put` or
+///   `conditional_put` is `"disabled"`.
+/// - Everything else (`LocalFileSystem(...)`, `PrefixObjectStore(...)`,
+///   `HttpStore`, `ConfinedFileStore`, unknown wrappers) => `false`
+///   (fail-safe to legacy create-only commits).
+fn detect_conditional_replace_with(display_name: &str, s3_conditional_put_disabled: bool) -> bool {
+    let name = strip_transparent_wrappers(display_name);
+    if name == "InMemory"
+        || name.starts_with("MicrosoftAzure(")
+        || name.starts_with("MicrosoftAzure {")
+        || name.starts_with("GoogleCloudStorage(")
+    {
+        return true;
+    }
+    if name.starts_with("AmazonS3(") {
+        return !s3_conditional_put_disabled;
+    }
+    false
+}
+
+fn detect_conditional_replace(store: &dyn ObjectStore) -> bool {
+    detect_conditional_replace_with(
+        &store.to_string(),
+        env_s3_conditional_put_disabled(std::env::vars()),
+    )
 }
 
 /// Process-global observer for reads issued through [`ProximaObjectStore`].
@@ -185,10 +259,12 @@ impl ProximaObjectStore {
     pub fn from_url(url: &str) -> Result<Self, StorageError> {
         let (store, base) = store_for_url(url)?;
         let backend = ObjectBackendKind::detect(store.as_ref());
+        let conditional_replace = detect_conditional_replace(store.as_ref());
         Ok(Self {
             store,
             base,
             backend,
+            conditional_replace,
         })
     }
 
@@ -196,16 +272,34 @@ impl ProximaObjectStore {
     /// elsewhere (e.g. a shared `Arc<dyn ObjectStore>` from the bridge).
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
         let backend = ObjectBackendKind::detect(store.as_ref());
+        let conditional_replace = detect_conditional_replace(store.as_ref());
         Self {
             store,
             base: Path::default(),
             backend,
+            conditional_replace,
         }
     }
 
     /// The detected cloud backend kind (drives [`Self::put_with_tier`]).
     pub fn backend(&self) -> ObjectBackendKind {
         self.backend
+    }
+
+    /// Whether the underlying object store supports conditional replacement
+    /// (`PutMode::Update` with ETag/version preconditions).
+    ///
+    /// Returns `false` for `LocalFileSystem` (which returns `NotImplemented`
+    /// for `PutMode::Update`) and `true` for `InMemory` and cloud stores.
+    pub fn supports_conditional_replace(&self) -> bool {
+        self.conditional_replace
+    }
+
+    /// Override conditional-replacement capability detection (useful in tests
+    /// or when targeting an S3-compatible endpoint without `If-Match` support).
+    pub fn with_conditional_replace(mut self, supported: bool) -> Self {
+        self.conditional_replace = supported;
+        self
     }
 
     /// The underlying object store (for `ObjectStoreBridge::inner_store()` and direct use).
@@ -486,6 +580,221 @@ impl ProximaObjectStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parquet-object detection (external-table open path)
+// ---------------------------------------------------------------------------
+//
+// Dual-duty classification used wherever a location string or listed object
+// must be recognized as "a parquet object" before an open:
+//
+// 1. The FREE extension check — the single source of truth for the
+//    `.parquet` suffix test (dispatch sites previously each hand-rolled
+//    `ends_with(".parquet")`).
+// 2. OPTIONAL content verification — a 4-byte ranged GET confirming the
+//    parquet magic. A parquet file carries `PAR1` at BOTH ends (leading
+//    header magic at offset 0, trailing footer magic as the last 4 bytes);
+//    the trailing probe is preferred whenever the object size is already
+//    known (an open path that does a `head` anyway pays nothing extra),
+//    the leading probe serving size-less callers. Verification is OPT-IN
+//    (one probe per object per open; a table-open cache hit re-pays it,
+//    since the store is re-created per query for io-trace attribution):
+//    the default is extension-only, flipped with
+//    `PROXIMADB_PARQUET_MAGIC_VERIFY=1` for fail-closed behavior — a
+//    mis-suffixed or wrong-content object is rejected at open with a clear
+//    message instead of surfacing as a parquet decode error later.
+
+/// How strictly an open path should classify a candidate parquet object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetDetect {
+    /// Extension evidence only — zero extra I/O (the default).
+    #[default]
+    Extension,
+    /// Extension AND the parquet magic (one extra 4-byte ranged GET per
+    /// object; fail-closed on mismatch).
+    ExtensionAndMagicBytes,
+}
+
+impl ParquetDetect {
+    /// Process-wide default, from `PROXIMADB_PARQUET_MAGIC_VERIFY`
+    /// (`1`/`true` ⇒ [`ParquetDetect::ExtensionAndMagicBytes`]; anything
+    /// else, including unset, ⇒ extension-only).
+    pub fn from_env() -> Self {
+        match std::env::var("PROXIMADB_PARQUET_MAGIC_VERIFY") {
+            Ok(v) if matches!(v.trim(), "1" | "true" | "True" | "TRUE") => {
+                Self::ExtensionAndMagicBytes
+            }
+            _ => Self::Extension,
+        }
+    }
+
+    /// Whether this mode performs the (extra-GET) magic-byte probe.
+    pub fn verifies_magic_bytes(self) -> bool {
+        matches!(self, Self::ExtensionAndMagicBytes)
+    }
+}
+
+/// Single source of truth for the `.parquet` extension test on a URI or
+/// object-path string. Case-insensitive; a query/fragment suffix (`?…`/`#…`)
+/// is ignored. Anything without the extension (e.g. a directory location)
+/// classifies as false.
+pub fn has_parquet_extension(path_or_uri: &str) -> bool {
+    let bare = path_or_uri.split(['?', '#']).next().unwrap_or(path_or_uri);
+    bare.trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with(".parquet")
+}
+
+/// Verify an object LEADS with the parquet magic (`PAR1`). One 4-byte ranged
+/// GET. Prefer [`verify_parquet_footer_magic_bytes`] when the object size is
+/// already known — the parquet file ends with the same 4-byte magic, so the
+/// trailing probe is equally definitive and, on an open path that performs a
+/// `head`/footer read anyway, costs no extra GET.
+pub async fn verify_parquet_magic_bytes(
+    store: &dyn ObjectStore,
+    path: &Path,
+) -> Result<bool, StorageError> {
+    let bytes = store
+        .get_range(path, 0..4)
+        .await
+        .map_err(|e| os_err("parquet magic probe", e))?;
+    Ok(bytes.as_ref() == b"PAR1")
+}
+
+/// Verify an object ENDS with the parquet footer magic (`PAR1`). One 4-byte
+/// ranged GET at `size - 4` — free when the caller already has the size
+/// (e.g. from the `head` every open path performs) or is about to fetch the
+/// footer itself.
+pub async fn verify_parquet_footer_magic_bytes(
+    store: &dyn ObjectStore,
+    path: &Path,
+    size: u64,
+) -> Result<bool, StorageError> {
+    if size < 8 {
+        // Smaller than header magic (4) + footer len (4): not a parquet file.
+        return Ok(false);
+    }
+    let start = size - 4;
+    let bytes = store
+        .get_range(path, start..size)
+        .await
+        .map_err(|e| os_err("parquet footer magic probe", e))?;
+    Ok(bytes.as_ref() == b"PAR1")
+}
+
+/// Dual-duty classification of a candidate object: the free extension test
+/// always runs, plus (when `mode` asks) the magic-byte probe. `Ok(false)`
+/// means the object is not acceptable under `mode`.
+pub async fn detect_parquet_object(
+    store: &dyn ObjectStore,
+    path: &Path,
+    mode: ParquetDetect,
+) -> Result<bool, StorageError> {
+    if !has_parquet_extension(path.as_ref()) {
+        return Ok(false);
+    }
+    if !mode.verifies_magic_bytes() {
+        return Ok(true);
+    }
+    verify_parquet_magic_bytes(store, path).await
+}
+
+#[cfg(test)]
+mod parquet_detect_tests {
+    use super::*;
+    use object_store::PutPayload;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn extension_check_is_case_insensitive_and_ignores_query() {
+        assert!(has_parquet_extension("s3://bucket/data/part-0.parquet"));
+        assert!(has_parquet_extension("file:///x/y/Data_0.PARQUET"));
+        assert!(has_parquet_extension("s3://bucket/x.parquet?versionId=abc"));
+        assert!(has_parquet_extension("file:///x/y/z.parquet/"));
+        assert!(!has_parquet_extension("s3://bucket/data"));
+        assert!(!has_parquet_extension("s3://bucket/data/"));
+        assert!(!has_parquet_extension("s3://bucket/x.parquet.bak"));
+        // Extension look-alikes in the QUERY string must not classify.
+        assert!(!has_parquet_extension("s3://bucket/dir?file=a.parquet"));
+    }
+
+    #[tokio::test]
+    async fn magic_probe_accepts_parquet_and_rejects_other_content() {
+        let store = InMemory::new();
+        let good = Path::from("data/real.parquet");
+        let bad = Path::from("data/fake.parquet");
+        // A real parquet layout: PAR1 header … footer … footer-len … PAR1.
+        let mut good_bytes = b"PAR1rowgroups...".to_vec();
+        good_bytes.extend_from_slice(b"\x08\x00\x00\x00PAR1");
+        store
+            .put(&good, PutPayload::from(good_bytes))
+            .await
+            .unwrap();
+        store
+            .put(&bad, PutPayload::from_static(b"NOPE...."))
+            .await
+            .unwrap();
+
+        let mode = ParquetDetect::ExtensionAndMagicBytes;
+        assert!(detect_parquet_object(&store, &good, mode).await.unwrap());
+        assert!(!detect_parquet_object(&store, &bad, mode).await.unwrap());
+        // Extension-only mode accepts both with no content probe.
+        let cheap = ParquetDetect::Extension;
+        assert!(detect_parquet_object(&store, &bad, cheap).await.unwrap());
+
+        // Trailing (footer) probe: same verdicts, using the size a `head`
+        // would have returned.
+        assert!(
+            verify_parquet_footer_magic_bytes(&store, &good, 24)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_parquet_footer_magic_bytes(&store, &bad, 8)
+                .await
+                .unwrap()
+        );
+        // Smaller than header + footer-len: never a parquet file.
+        assert!(
+            !verify_parquet_footer_magic_bytes(&store, &bad, 4)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn magic_probe_surfaces_store_errors() {
+        let store = InMemory::new();
+        let missing = Path::from("data/absent.parquet");
+        let err = verify_parquet_magic_bytes(&store, &missing)
+            .await
+            .expect_err("missing object must error, not classify");
+        assert!(
+            err.to_string()
+                .to_lowercase()
+                .contains("parquet magic probe")
+        );
+    }
+
+    #[test]
+    fn from_env_defaults_to_extension_only() {
+        // SAFETY: single-threaded test (this binary's tests do not read
+        // PROXIMADB_PARQUET_MAGIC_VERIFY concurrently); edition-2024 unsafe
+        // env mutation, same pattern as the pgwire e2e harnesses.
+        unsafe {
+            std::env::remove_var("PROXIMADB_PARQUET_MAGIC_VERIFY");
+            assert_eq!(ParquetDetect::from_env(), ParquetDetect::Extension);
+            std::env::set_var("PROXIMADB_PARQUET_MAGIC_VERIFY", "off");
+            assert_eq!(ParquetDetect::from_env(), ParquetDetect::Extension);
+            std::env::set_var("PROXIMADB_PARQUET_MAGIC_VERIFY", "1");
+            assert_eq!(
+                ParquetDetect::from_env(),
+                ParquetDetect::ExtensionAndMagicBytes
+            );
+            std::env::remove_var("PROXIMADB_PARQUET_MAGIC_VERIFY");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// TD-OBJSTORE-1 (#960): the documented `adls://`/`gcs://` aliases must
@@ -679,12 +988,17 @@ mod tests {
     }
 
     #[test]
-    fn cloud_scheme_without_feature_errors_not_panics() {
-        // s3:// needs the `aws` feature; the default build must error gracefully.
-        let result = store_for_url("s3://bucket/key");
-        #[cfg(not(feature = "aws"))]
-        assert!(result.is_err());
-        let _ = result;
+    fn cloud_scheme_is_built_by_the_metered_factory() {
+        // ADR-100 D1: the cloud builders are always compiled, and a cloud URL
+        // goes through the one factory, which wraps the ownership decorator.
+        let (store, path) = store_for_url("s3://bucket/key").expect("s3 store");
+        assert_eq!(path.as_ref(), "key");
+        assert!(
+            store.to_string().starts_with("MeterOwnerStore(AmazonS3("),
+            "{store}"
+        );
+        let (local, _) = store_for_url("memory://").expect("memory store");
+        assert_eq!(local.to_string(), "InMemory", "no provider, no meter");
     }
 
     // ── Cloud-emulator integration: put_with_tier against real Azure/S3/GCS APIs ──
@@ -937,5 +1251,110 @@ mod io_recorder_tests {
             spy.bytes.load(Ordering::Relaxed) > 0,
             "bytes must be recorded"
         );
+    }
+
+    #[test]
+    fn supports_conditional_replace_uses_strict_allowlist_and_overrides() {
+        use crate::{detect_conditional_replace_with, env_s3_conditional_put_disabled};
+
+        let mem = ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new()));
+        assert!(mem.supports_conditional_replace());
+        assert!(
+            !mem.clone()
+                .with_conditional_replace(false)
+                .supports_conditional_replace()
+        );
+        assert!(
+            mem.with_conditional_replace(false)
+                .with_conditional_replace(true)
+                .supports_conditional_replace()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = ProximaObjectStore::from_url(&format!("file://{}", dir.path().display()))
+            .expect("local store");
+        assert!(!local.supports_conditional_replace());
+
+        // Anchored allowlist: exact store prefixes + transparent LimitStore/ThrottledStore.
+        assert!(detect_conditional_replace_with("InMemory", false));
+        assert!(detect_conditional_replace_with(
+            "LimitStore(InMemory)",
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "ThrottledStore(MicrosoftAzure(acct))",
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "MicrosoftAzure(acct)",
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "MicrosoftAzure { container: \"c\" }",
+            false
+        ));
+        assert!(detect_conditional_replace_with(
+            "GoogleCloudStorage(bkt)",
+            false
+        ));
+        assert!(detect_conditional_replace_with("AmazonS3(bkt)", false));
+        assert!(!detect_conditional_replace_with("AmazonS3(bkt)", true));
+
+        // Regression pins: unanchored substrings in paths/bucket names/wrappers must NOT match.
+        assert!(!detect_conditional_replace_with(
+            "LocalFileSystem(/tmp/InMemory)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with(
+            "LocalFileSystem(/data/AmazonS3/test)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with(
+            "PrefixObjectStore(InMemory)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with(
+            "AmazonS3(my-InMemory-bucket)",
+            true
+        ));
+        assert!(!detect_conditional_replace_with(
+            "LocalFileSystem(/tmp/x)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with(
+            "HttpStore(https://x)",
+            false
+        ));
+        assert!(!detect_conditional_replace_with("ConfinedFileStore", false));
+        assert!(!detect_conditional_replace_with(
+            "CustomUnknownWrapper",
+            false
+        ));
+
+        // Env checks matching `store_for_url` (`aws_conditional_put` and `conditional_put`).
+        assert!(!env_s3_conditional_put_disabled([(
+            "AWS_REGION",
+            "us-east-1"
+        )]));
+        assert!(!env_s3_conditional_put_disabled([(
+            "AWS_CONDITIONAL_PUT",
+            "etag",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "aws_conditional_put",
+            "disabled",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "AWS_CONDITIONAL_PUT",
+            " DISABLED ",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "conditional_put",
+            "disabled",
+        )]));
+        assert!(env_s3_conditional_put_disabled([(
+            "CONDITIONAL_PUT",
+            "Disabled",
+        )]));
     }
 }

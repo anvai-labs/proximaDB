@@ -25,6 +25,70 @@ use std::collections::{HashMap, VecDeque};
 /// vectorized execution engine.
 pub struct DataFusionLocalEngine;
 
+#[cfg(feature = "datafusion-integration")]
+fn pinned_table_uses_exact_identifier(name: &str) -> bool {
+    name != normalize_table_key(name)
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(feature = "datafusion-integration")]
+pub(crate) async fn describe_pinned_projection(
+    sql: &str,
+    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
+) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+    use datafusion::{catalog::empty::EmptyTable, datasource::TableProvider};
+    use std::sync::Arc;
+
+    // Describe uses the same planner as Execute. Register catalog schemas
+    // only, so describing a prepared statement cannot open external data.
+    let pinned_external_tables = tables
+        .into_iter()
+        .map(|(name, table)| {
+            let schema = arrow_schema::Schema::new(
+                table
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        arrow_schema::Field::new(
+                            &column.name,
+                            crate::datafusion::schema_inference::proxima_to_arrow_type(
+                                &column.data_type,
+                            ),
+                            column.nullable,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let provider: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::new(schema)));
+            (name, provider)
+        })
+        .collect();
+    let context = QueryExecutionContext {
+        pinned_external_tables,
+        allow_engine_sql_fallback: true,
+        controls: crate::query::execution::engine::ExecutionControls {
+            prepared_statement: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (_, frame) = DataFusionLocalEngine
+        .prepare_dataframe(sql, &context)
+        .await?;
+    Ok(frame
+        .schema()
+        .as_arrow()
+        .fields()
+        .iter()
+        .map(|field| {
+            (
+                field.name().clone(),
+                arrow_type_to_proxima(field.data_type()),
+            )
+        })
+        .collect())
+}
+
 #[async_trait]
 impl ExecutionEngine for DataFusionLocalEngine {
     async fn execute_sql(
@@ -87,11 +151,19 @@ impl DataFusionLocalEngine {
         // TD-OLAP-4: time the SessionContext build + UDF/UDAF re-registration —
         // paid per query today, a candidate for a reusable session template.
         let session_start = std::time::Instant::now();
-        let ctx = crate::datafusion::create_session_context_with_ports(
-            context.vector_ops.clone(),
-            context.graph_ops.clone(),
-            context.identity.clone(),
-        )
+        // Defense-in-depth: when ABAC enforcement is active, omit ungoverned
+        // cross-modal UDTFs (`documents`, `timeseries_range`, `graph_traverse`,
+        // `vector_search`) from the DataFusion session so no expression subquery
+        // can reach an ungoverned source.
+        let ctx = if context.parquet_abac_required {
+            crate::datafusion::create_session_context_governed(context.identity.clone())
+        } else {
+            crate::datafusion::create_session_context_with_ports(
+                context.vector_ops.clone(),
+                context.graph_ops.clone(),
+                context.identity.clone(),
+            )
+        }
         .map_err(|e| ExecutionError::Context(format!("session: {e}")))?;
         crate::observability::io_trace::record_session_ms(
             session_start.elapsed().as_millis() as u64
@@ -100,7 +172,23 @@ impl DataFusionLocalEngine {
         // TD-OLAP-4: time the table-OPEN floor (LIST + HEAD + footer discovery),
         // which happens before execution and is invisible to `record_compute_ms`.
         let open_start = std::time::Instant::now();
+        for (name, table) in &context.pinned_external_tables {
+            ctx.register_table(
+                datafusion::common::TableReference::bare(name.as_str()),
+                table.clone(),
+            )
+            .map_err(|e| {
+                ExecutionError::Context(format!("register pinned external table {name}: {e}"))
+            })?;
+        }
         for (name, location) in &context.parquet_tables {
+            let table_key = normalize_table_key(name);
+            let abac_policy = context.parquet_table_abac.get(&table_key);
+            if context.parquet_abac_required && abac_policy.is_none() {
+                return Err(ExecutionError::Context(format!(
+                    "ABAC policy missing for governed Parquet table {name}"
+                )));
+            }
             // ADR-025 (relational cold path): a materialized table reads its cold
             // Parquet base reconciled with the authoritative post-snapshot WAL
             // delta (deletes/updates/inserts after the `MATERIALIZE` snapshot),
@@ -110,7 +198,7 @@ impl DataFusionLocalEngine {
             // read-mostly OLAP ratchet tables are untouched. Kill-switched or
             // ineligible tables fall through to the bare Parquet read below.
             if let Some(cfg) = &context.olap_delta
-                && let Some(tbl) = cfg.tables.get(&normalize_table_key(name))
+                && let Some(tbl) = cfg.tables.get(&table_key)
             {
                 register_merged_olap_table(
                     &ctx,
@@ -119,6 +207,7 @@ impl DataFusionLocalEngine {
                     tbl,
                     cfg.source.as_ref(),
                     context.identity.tenant_id.as_deref(),
+                    abac_policy,
                 )
                 .await?;
                 continue;
@@ -131,8 +220,7 @@ impl DataFusionLocalEngine {
                 .get(name)
                 .copied()
                 .unwrap_or(proximadb_data_model::StatsTrust::Trusted);
-            let table = crate::datafusion::register_object_store_parquet_location(
-                &ctx,
+            let table = crate::datafusion::open_object_store_parquet_location(
                 name,
                 location,
                 context.identity.tenant_id.as_deref(),
@@ -140,17 +228,29 @@ impl DataFusionLocalEngine {
             )
             .await
             .map_err(|e| {
-                ExecutionError::Context(format!("register object-store parquet table {name}: {e}"))
+                ExecutionError::Context(format!("open object-store parquet table {name}: {e}"))
             })?;
             // Warm the route-time shape cache for free — the footer is already
             // read, so the next route decision can classify this location's
             // fan-out / cardinality without a cold read (co-design: zero extra
-            // I/O on the route path).
-            crate::query::route_cost_model::record_table_shape_stat(
-                location,
-                table.split_count() as u32,
-                table.estimated_rows(),
-            );
+            // I/O on the route path). A lazily-opened manifest table
+            // (TD-SPINE-4) knows only its first footer here; its scan records
+            // the stat once every footer is resolved.
+            if table.footers_complete() {
+                crate::query::route_cost_model::record_table_shape_stat(
+                    location,
+                    table.split_count() as u32,
+                    table.estimated_rows(),
+                );
+            }
+            let provider: std::sync::Arc<dyn datafusion::datasource::TableProvider> =
+                match abac_policy {
+                    Some(policy) => wrap_parquet_provider_with_abac(name, table, policy)?,
+                    None => table,
+                };
+            ctx.register_table(name, provider).map_err(|e| {
+                ExecutionError::Context(format!("register object-store parquet table {name}: {e}"))
+            })?;
         }
 
         // TD-USUB-2: register native (non-Parquet) relational tables so the full ANSI
@@ -251,10 +351,31 @@ impl DataFusionLocalEngine {
         // TD-OLAP-4: time lowering + logical/physical planning (the other half of
         // the per-query floor, separate from execution).
         let plan_start = std::time::Instant::now();
+        let pinned_uses_engine_sql = !context.pinned_external_tables.is_empty()
+            && (context.controls.prepared_statement
+                || context
+                    .pinned_external_tables
+                    .iter()
+                    .any(|(name, _)| pinned_table_uses_exact_identifier(name)));
         let mut schemas: HashMap<String, std::sync::Arc<RelationalSchema>> = HashMap::new();
-        for (name, _) in &context.parquet_tables {
+        for (name, reference) in context
+            .parquet_tables
+            .iter()
+            .map(|(name, _)| {
+                (
+                    name,
+                    datafusion::common::TableReference::from(name.as_str()),
+                )
+            })
+            .chain(context.pinned_external_tables.iter().map(|(name, _)| {
+                (
+                    name,
+                    datafusion::common::TableReference::bare(name.as_str()),
+                )
+            }))
+        {
             let provider = ctx
-                .table_provider(name.as_str())
+                .table_provider(reference)
                 .await
                 .map_err(|e| ExecutionError::Context(format!("table_provider({name}): {e}")))?;
 
@@ -279,8 +400,12 @@ impl DataFusionLocalEngine {
         let catalog = ParquetSchemaCatalog { schemas };
 
         // P4 lowering
-        let lowered_plan = match lower_sql(sql, &catalog) {
-            Ok(node) => {
+        // The shared frontend folds table keys. Use DataFusion SQL for exact
+        // pinned identifiers and to keep one planner before and after Bind
+        // substitutes parameters.
+        let lowered_plan = match (!pinned_uses_engine_sql).then(|| lower_sql(sql, &catalog)) {
+            None => None,
+            Some(Ok(node)) => {
                 match crate::datafusion::logical_lowering::lower_logical_node(&ctx, &node).await {
                     Ok(plan) => Some(plan),
                     // The shared frontend accepted the SQL but the DataFusion
@@ -300,7 +425,7 @@ impl DataFusionLocalEngine {
                     }
                 }
             }
-            Err(e) if context.allow_engine_sql_fallback => {
+            Some(Err(e)) if context.allow_engine_sql_fallback => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
                     error = %e,
@@ -308,7 +433,7 @@ impl DataFusionLocalEngine {
                 );
                 None
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 return Err(ExecutionError::Planning(format!(
                     "shared relational frontend declined SQL: {e}"
                 )));
@@ -316,6 +441,10 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
+            None if pinned_uses_engine_sql => ctx
+                .sql(sql)
+                .await
+                .map_err(|e| ExecutionError::Execution(format!("sql: {e}")))?,
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -839,6 +968,189 @@ mod tests {
             ));
         });
     }
+
+    fn write_abac_employees_parquet() -> (tempfile::TempDir, String) {
+        use parquet::arrow::ArrowWriter;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("emp.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("dept", DataType::Utf8, true),
+            Field::new("salary", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("eng"),
+                    Some("hr"),
+                    Some("eng"),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![100_i64, 200, 300, 400])),
+            ],
+        )
+        .unwrap();
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        (tmp, format!("file://{}", path.display()))
+    }
+
+    #[tokio::test]
+    async fn datafusion_engine_enforces_abac_over_real_parquet_file() {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+
+        let (_tmp, location) = write_abac_employees_parquet();
+        let engine = DataFusionLocalEngine;
+        let policy = ParquetTableAbacPolicy::Restricted(FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: serde_json::json!("eng"),
+        });
+
+        let make_ctx = || QueryExecutionContext {
+            parquet_tables: vec![("emp".to_string(), location.clone())],
+            parquet_abac_required: true,
+            parquet_table_abac: HashMap::from([("emp".to_string(), policy.clone())]),
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+
+        // Positive: sees only eng rows.
+        let res = engine
+            .execute_sql("SELECT id, dept FROM emp ORDER BY id", make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][0], ProximaValue::Int64(1));
+        assert_eq!(res.rows[1][0], ProximaValue::Int64(3));
+
+        // Negative: OR 1=1 bypass attempt cannot expose unauthorized rows.
+        let bypass = engine
+            .execute_sql(
+                "SELECT id FROM emp WHERE dept = 'hr' OR 1 = 1 ORDER BY id",
+                make_ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bypass.rows.len(), 2);
+        assert_eq!(bypass.rows[0][0], ProximaValue::Int64(1));
+        assert_eq!(bypass.rows[1][0], ProximaValue::Int64(3));
+
+        // Omitted ABAC column + LIMIT + aggregates (footer stats must NOT leak 4 rows).
+        let agg = engine
+            .execute_sql("SELECT COUNT(*), SUM(salary) FROM emp", make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(agg.rows[0][0], ProximaValue::Int64(2));
+        assert_eq!(agg.rows[0][1], ProximaValue::Int64(400));
+
+        let lim = engine
+            .execute_sql("SELECT id FROM emp ORDER BY id LIMIT 2", make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(lim.rows.len(), 2);
+        assert_eq!(lim.rows[0][0], ProximaValue::Int64(1));
+        assert_eq!(lim.rows[1][0], ProximaValue::Int64(3));
+    }
+
+    #[tokio::test]
+    async fn datafusion_engine_abac_missing_policy_and_unlowerable_fail_closed() {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+
+        let (_tmp, location) = write_abac_employees_parquet();
+        let engine = DataFusionLocalEngine;
+
+        // Missing policy when `parquet_abac_required` is true must fail closed.
+        let missing = engine
+            .execute_sql(
+                "SELECT id FROM emp",
+                QueryExecutionContext {
+                    parquet_tables: vec![("emp".to_string(), location.clone())],
+                    parquet_abac_required: true,
+                    parquet_table_abac: HashMap::new(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("missing ABAC policy must fail closed");
+        assert!(matches!(missing, ExecutionError::Context(_)));
+
+        // Un-lowerable Regex ABAC predicate must decline with the canonical marker.
+        let regex_policy = ParquetTableAbacPolicy::Restricted(FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Regex,
+            value: serde_json::json!("^eng"),
+        });
+        let unlowerable = engine
+            .execute_sql(
+                "SELECT id FROM emp",
+                QueryExecutionContext {
+                    parquet_tables: vec![("emp".to_string(), location)],
+                    parquet_abac_required: true,
+                    parquet_table_abac: HashMap::from([("emp".to_string(), regex_policy)]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("un-lowerable ABAC predicate must fail closed");
+        assert!(matches!(unlowerable, ExecutionError::Planning(_)));
+        assert!(
+            unlowerable
+                .to_string()
+                .contains(crate::datafusion::engine_adapters::ABAC_PARQUET_DECLINE_MARKER),
+            "unexpected error: {unlowerable}"
+        );
+    }
+
+    #[tokio::test]
+    async fn datafusion_engine_governed_session_omits_cross_modal_udtfs() {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+
+        let (_tmp, location) = write_abac_employees_parquet();
+        let engine = DataFusionLocalEngine;
+
+        let governed_ctx = || QueryExecutionContext {
+            parquet_tables: vec![("emp".to_string(), location.clone())],
+            parquet_abac_required: true,
+            parquet_table_abac: HashMap::from([(
+                "emp".to_string(),
+                ParquetTableAbacPolicy::Unrestricted,
+            )]),
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+
+        // None of the cross-modal UDTFs may be callable on a governed DataFusion session,
+        // neither directly nor inside an expression subquery.
+        for sql in [
+            "SELECT * FROM documents('secret_docs')",
+            "SELECT * FROM timeseries_range('m', 0, 10)",
+            "SELECT * FROM graph_traverse('g', 'root', 'edge', 2)",
+            "SELECT * FROM vector_search('c', '[1.0]', 5)",
+            "SELECT COUNT(*), MAX((SELECT id FROM documents('secret_docs') LIMIT 1)) FROM emp",
+        ] {
+            let err = engine
+                .execute_sql(sql, governed_ctx())
+                .await
+                .expect_err("governed DataFusion session must NOT expose cross-modal UDTFs");
+            assert!(
+                matches!(
+                    err,
+                    ExecutionError::Execution(_) | ExecutionError::Planning(_)
+                ),
+                "sql='{sql}': unexpected error variant: {err:?}"
+            );
+        }
+    }
 }
 
 // Helpers copied from relational_pipeline.rs or shared utilities
@@ -1012,6 +1324,22 @@ fn ordered_dv_base_enabled() -> bool {
 }
 
 #[cfg(feature = "datafusion-integration")]
+fn wrap_parquet_provider_with_abac(
+    name: &str,
+    provider: std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+    policy: &crate::query::execution::engine::ParquetTableAbacPolicy,
+) -> Result<std::sync::Arc<dyn datafusion::datasource::TableProvider>, ExecutionError> {
+    crate::datafusion::engine_adapters::AbacTableProvider::wrap(provider, policy).map_err(|e| {
+        let msg = format!("abac wrap parquet table {name}: {e}");
+        if msg.contains(crate::datafusion::engine_adapters::ABAC_PARQUET_DECLINE_MARKER) {
+            ExecutionError::Planning(msg)
+        } else {
+            ExecutionError::Context(msg)
+        }
+    })
+}
+
+#[cfg(feature = "datafusion-integration")]
 async fn register_merged_olap_table(
     ctx: &datafusion::prelude::SessionContext,
     name: &str,
@@ -1019,11 +1347,31 @@ async fn register_merged_olap_table(
     table: &crate::query::execution::olap_delta_merge::OlapDeltaTable,
     source: &dyn crate::query::execution::olap_delta_merge::OlapDeltaSource,
     tenant: Option<&str>,
+    abac_policy: Option<&crate::query::execution::engine::ParquetTableAbacPolicy>,
 ) -> Result<(), ExecutionError> {
+    use crate::query::execution::engine::ParquetTableAbacPolicy;
     use datafusion::arrow::record_batch::RecordBatch;
     use proximadb_storage_common::proxima_arrow::proxima_records_to_record_batch;
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    // 0. Denied subject: never read WAL delta or row groups; expose only schema
+    //    wrapped in a zero-row EmptyExec provider.
+    if let Some(policy @ ParquetTableAbacPolicy::Denied) = abac_policy {
+        let base = crate::datafusion::open_object_store_parquet_location(
+            name,
+            location,
+            tenant,
+            proximadb_data_model::StatsTrust::Trusted,
+        )
+        .await
+        .map_err(|e| ExecutionError::Context(format!("olap-merge denied base open {name}: {e}")))?;
+        let provider = wrap_parquet_provider_with_abac(name, base, policy)?;
+        ctx.register_table(name, provider).map_err(|e| {
+            ExecutionError::Context(format!("olap-merge denied register {name}: {e}"))
+        })?;
+        return Ok(());
+    }
 
     // 1. Suppress-set = oids changed since the snapshot (tenant-scoped WAL feed).
     //    Computed first and cheaply: if NOTHING changed since the snapshot, the
@@ -1035,15 +1383,21 @@ async fn register_merged_olap_table(
         .await
         .map_err(|e| ExecutionError::Context(format!("olap-merge delta {name}: {e}")))?;
     if changed.is_empty() {
-        crate::datafusion::register_object_store_parquet_location(
-            ctx,
+        let base = crate::datafusion::open_object_store_parquet_location(
             name,
             location,
             tenant,
             proximadb_data_model::StatsTrust::Trusted,
         )
         .await
-        .map_err(|e| ExecutionError::Context(format!("olap-merge bare register {name}: {e}")))?;
+        .map_err(|e| ExecutionError::Context(format!("olap-merge bare open {name}: {e}")))?;
+        let provider: Arc<dyn datafusion::datasource::TableProvider> = match abac_policy {
+            Some(policy) => wrap_parquet_provider_with_abac(name, base, policy)?,
+            None => base,
+        };
+        ctx.register_table(name, provider).map_err(|e| {
+            ExecutionError::Context(format!("olap-merge bare register {name}: {e}"))
+        })?;
         return Ok(());
     }
 
@@ -1097,6 +1451,8 @@ async fn register_merged_olap_table(
 
     // 4. Register the merge: the base streams, minus every changed oid's stale
     //    copy, beside the changed rows (ADR-097 P3.1 PR 9 — no base MemTable).
+    //    Wrap outside the merge with ABAC when active so BOTH base and WAL
+    //    appends are filtered by the mandatory row policy.
     let merged = crate::query::execution::layer_a::olap_merge::OlapMergeTable::try_new(
         base,
         table.pk_column.as_str(),
@@ -1109,13 +1465,19 @@ async fn register_merged_olap_table(
             table.pk_column
         ))
     })?;
-    ctx.register_table(name, Arc::new(merged))
+    let provider: Arc<dyn datafusion::datasource::TableProvider> = match abac_policy {
+        Some(policy) => wrap_parquet_provider_with_abac(name, Arc::new(merged), policy)?,
+        None => Arc::new(merged),
+    };
+    ctx.register_table(name, provider)
         .map_err(|e| ExecutionError::Context(format!("olap-merge register {name}: {e}")))?;
     Ok(())
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn arrow_type_to_proxima(dt: &arrow_schema::DataType) -> proximadb_data_model::ProximaType {
+pub(crate) fn arrow_type_to_proxima(
+    dt: &arrow_schema::DataType,
+) -> proximadb_data_model::ProximaType {
     use arrow_schema::DataType as D;
     use proximadb_data_model::ProximaType;
     match dt {
@@ -1130,6 +1492,10 @@ fn arrow_type_to_proxima(dt: &arrow_schema::DataType) -> proximadb_data_model::P
         D::UInt64 => ProximaType::UInt64,
         D::Float16 | D::Float32 => ProximaType::Float32,
         D::Float64 => ProximaType::Float64,
+        D::Decimal128(precision, scale) if *scale >= 0 => ProximaType::Decimal {
+            precision: *precision,
+            scale: *scale as u8,
+        },
         D::Utf8 | D::LargeUtf8 => ProximaType::String,
         D::Binary | D::LargeBinary => ProximaType::Binary,
         D::Date32 => ProximaType::Date,
@@ -1213,6 +1579,10 @@ fn arrow_cell_to_proxima(
         D::UInt64 => v!(UInt64Array, ProximaValue::UInt64),
         D::Float32 => v!(Float32Array, ProximaValue::Float32),
         D::Float64 => v!(Float64Array, ProximaValue::Float64),
+        D::Decimal128(_, scale) if *scale >= 0 => array
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .map(|a| ProximaValue::Decimal(a.value_as_string(row))),
         D::Utf8 => array
             .as_any()
             .downcast_ref::<StringArray>()

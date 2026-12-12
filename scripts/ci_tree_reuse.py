@@ -120,8 +120,6 @@ class Group:
         return name in self.exact or any(name.startswith(p) for p in self.prefix)
 
 
-_LANES = ("storage", "query", "graph", "cluster", "api", "burndown")
-
 GROUPS: tuple[Group, ...] = (
     Group("rust-test", prefix=("Rust Tests (",)),
     Group(
@@ -134,10 +132,23 @@ GROUPS: tuple[Group, ...] = (
         exact=("Feature Matrix (enterprise-catalogs)",),
     ),
     Group("rust-compile-benches", exact=("Rust Compile (benches)",)),
+    # The dev/release matrix legs are separate ci.yml jobs now (the light-tier
+    # no-op release leg was split out), so each gets its own EXACT group — the
+    # old prefix ("Rust Build (") would funnel both legs into one group and
+    # reuse decisions could not tell them apart. The integration lanes no
+    # longer `needs:` rust-build (artifact-free edge removed), so it has no
+    # declared dependents; both stay not_at_full_tier because
+    # `integration-test` requires their real (non-skipped) results at the
+    # FULL tier — it downloads the release binary and a dev-build proof does
+    # not substitute for it.
     Group(
         "rust-build",
-        prefix=("Rust Build (",),
-        dependents=tuple(f"rust-integration-test-{lane}" for lane in _LANES),
+        exact=("Rust Build (dev)",),
+        not_at_full_tier=True,
+    ),
+    Group(
+        "rust-build-release",
+        exact=("Rust Build (release)",),
         not_at_full_tier=True,
     ),
     Group("rust-integration-test-storage", exact=("Rust Integration Tests (storage)",)),
@@ -148,16 +159,22 @@ GROUPS: tuple[Group, ...] = (
         exact=("Rust Integration Tests (pgwire accuracy)",),
     ),
     Group("rust-integration-test-graph", exact=("Rust Integration Tests (graph)",)),
-    Group("rust-integration-test-cluster", exact=("Rust Integration Tests (cluster)",)),
-    Group("rust-integration-test-api", exact=("Rust Integration Tests (api surface)",)),
+    Group("rust-integration-test-cluster-api", exact=("Rust Integration Tests (cluster and API)",)),
     Group("rust-integration-test-burndown", exact=("Rust Integration Tests (burn-down)",)),
     Group("object-store-emulator-tests", exact=("Object-store Cool tier (emulators)",)),
     Group(
         "object-store-restart-recovery",
-        exact=("Object-store restart recovery (Azurite)",),
+        exact=(
+            "Object-store restart recovery (Azurite)",
+            "Object-store library contracts (Azurite)",
+        ),
     ),
     Group("mlflow-conformance", exact=("MLflow conformance (real client)",)),
     Group("sift-recall-ratchet", exact=("SIFT PAX recall ratchet (N=10k)",)),
+    Group(
+        "sift-object-store-request-counts",
+        exact=("SIFT object-store request counts (Azurite)",),
+    ),
     Group("python-test", prefix=("Python SDK Tests (",)),
     Group("python-sdk-round-trip", exact=("Python SDK round-trip (ADR-068 D5)",)),
     Group("openapi-spec-drift", exact=("OpenAPI Spec From Code (TD-126)",)),
@@ -401,6 +418,8 @@ def group_verdicts(jobs: Sequence[dict]) -> tuple[set[str], set[str], set[str]]:
         ]
         if any(c in _RED for c in conclusions):
             red.add(group.key)
+        elif not set(group.exact).issubset(j["name"] for j in mine):
+            other.add(group.key)
         elif all(c == "success" for c in conclusions):
             green.add(group.key)
         elif any(c not in ("success", "skipped") for c in conclusions):

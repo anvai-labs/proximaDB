@@ -169,6 +169,26 @@ pub fn scoped_graph_id(tenant: &str, graph_id: &str) -> anyhow::Result<String> {
     Ok(format!("{tenant}/{graph_id}"))
 }
 
+/// Inverse of [`scoped_graph_id`]: the tenant a scoped graph id names, and
+/// the graph id. The tenant is `None` for the default tenant, whose graph id
+/// stays bare and so names no tenant.
+///
+/// Reads by segment count, which is what the composition fixes: a bare id is
+/// one segment and a scoped id exactly two, because both validators in
+/// [`scoped_graph_id`] refuse a `/` in a graph id. `None` for an empty id,
+/// an empty tenant or graph segment, or three or more segments.
+pub fn unscoped_graph_id(scoped: &str) -> Option<(Option<&str>, &str)> {
+    match scoped.split_once('/') {
+        None if !scoped.is_empty() => Some((None, scoped)),
+        Some((tenant, graph_id))
+            if !tenant.is_empty() && !graph_id.is_empty() && !graph_id.contains('/') =>
+        {
+            Some((Some(tenant), graph_id))
+        }
+        _ => None,
+    }
+}
+
 /// A tenant-scoped view over [`GraphOperationsService`].
 ///
 /// The network layer obtains one per request via [`GraphOperationsService::for_tenant`],
@@ -432,5 +452,54 @@ mod tests {
             value: Some(Value::BoolValue(true)),
         };
         assert_eq!(property_value_to_string(&bool_val), "true");
+    }
+
+    // ── Inverse of scoped_graph_id (TD-METERDIR-1 step 12) ────────────────
+
+    #[test]
+    fn scoped_graph_id_round_trips_through_its_inverse() {
+        for tenant in ["tenantA", "acme", "ABC", "abc", "a_b", "default-team", "é"] {
+            for graph_id in ["kg", "ABC", "a_b", "é", "0"] {
+                let scoped = scoped_graph_id(tenant, graph_id).unwrap();
+                assert_eq!(
+                    unscoped_graph_id(&scoped),
+                    Some((Some(tenant), graph_id)),
+                    "{scoped}"
+                );
+            }
+        }
+        // The default tenant stays bare, and a bare id names no tenant.
+        let bare = scoped_graph_id(proximadb_tenant::DEFAULT_TENANT, "kg").unwrap();
+        assert_eq!(bare, "kg");
+        assert_eq!(unscoped_graph_id(&bare), Some((None, "kg")));
+        // Case is preserved: two tenants never read back as one.
+        assert_ne!(
+            scoped_graph_id("ABC", "kg").unwrap(),
+            scoped_graph_id("abc", "kg").unwrap()
+        );
+    }
+
+    #[test]
+    fn scoped_graph_id_inverse_refuses_malformed_scopes_and_the_builder_refuses_hostile_ids() {
+        for none in ["", "/", "a/", "/a", "a/b/c", "a//b"] {
+            assert_eq!(unscoped_graph_id(none), None, "{none:?}");
+        }
+        // What would make the layout ambiguous is refused before it is a key.
+        for (tenant, graph_id) in [
+            ("a/b", "g"),
+            ("tenantA", "a/b"),
+            ("", "g"),
+            ("t", ""),
+            ("t", "a\\b"),
+            ("_x", "g"),
+            ("a..b", "g"),
+            ("a b", "g"),
+            ("t", "a\u{0}b"),
+        ] {
+            assert!(
+                scoped_graph_id(tenant, graph_id).is_err(),
+                "{tenant:?} {graph_id:?}"
+            );
+        }
     }
 }

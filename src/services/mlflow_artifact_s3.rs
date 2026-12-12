@@ -13,6 +13,216 @@
 //! prefix listing so the port's GET-on-directory-LISTS contract holds,
 //! and DELETE is naturally idempotent (S3 semantics).
 
+/// Root segment of every MLflow artifact key under the artifacts URL.
+pub const ARTIFACT_ROOT: &str = "mlflow_artifacts_v2";
+
+/// Longest tenant id the artifact key layout accepts, in UTF-8 bytes.
+pub const MAX_ARTIFACT_TENANT_ID_BYTES: usize = 64;
+
+/// Why a tenant id cannot become an artifact key prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactTenantError {
+    /// The tenant id is empty.
+    Empty,
+    /// The tenant id is longer than [`MAX_ARTIFACT_TENANT_ID_BYTES`].
+    TooLong { bytes: usize },
+}
+
+impl std::fmt::Display for ArtifactTenantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArtifactTenantError::Empty | ArtifactTenantError::TooLong { .. } => write!(
+                f,
+                "artifact tenant id must be 1..={MAX_ARTIFACT_TENANT_ID_BYTES} UTF-8 bytes"
+            ),
+        }
+    }
+}
+
+/// The per-tenant artifact prefix, relative to the artifacts URL's base:
+/// `mlflow_artifacts_v2/{byte length}/{lowercase hex of the UTF-8 bytes}`.
+///
+/// Injective by construction: the byte length separates roots, so no
+/// tenant's prefix is an ancestor of another's, and the hex carries every
+/// byte. The same encoding as the local artifact layout. This is the one
+/// composer of the prefix; the backend below and the attribution engine's
+/// inverse ([`parse_artifact_tenant_prefix`]) both go through it.
+pub fn artifact_tenant_prefix(tenant_id: &str) -> Result<String, ArtifactTenantError> {
+    if tenant_id.is_empty() {
+        return Err(ArtifactTenantError::Empty);
+    }
+    let bytes = tenant_id.len();
+    if bytes > MAX_ARTIFACT_TENANT_ID_BYTES {
+        return Err(ArtifactTenantError::TooLong { bytes });
+    }
+    Ok(format!(
+        "{ARTIFACT_ROOT}/{bytes}/{}",
+        hex::encode(tenant_id.as_bytes())
+    ))
+}
+
+/// Inverse of [`artifact_tenant_prefix`]: the tenant an artifact key names
+/// (owned: it is recovered from the hex, not copied from the key), and what
+/// follows its prefix.
+///
+/// `mlflow_artifacts_v2/{length}/{hex}[/{rest}]`, where `length` is the
+/// byte length of the decoded hex written as plain decimal and `hex` is the
+/// lowercase form [`artifact_tenant_prefix`] emits. `None` otherwise: a
+/// different root, a missing or non-canonical length, a length that does
+/// not match the hex, uppercase hex, an odd or non-hex body, bytes that are
+/// not UTF-8, or an empty segment. The key names the tenant in its first
+/// three segments and nowhere else (TD-METERDIR-1 step 12).
+pub fn parse_artifact_tenant_prefix(key: &str) -> Option<(String, &str)> {
+    let below = key.strip_prefix(ARTIFACT_ROOT)?;
+    let below = below.strip_prefix('/')?;
+    if below.is_empty() || below.starts_with('/') || below.ends_with('/') {
+        return None;
+    }
+    let (length, rest) = below.split_once('/')?;
+    let (body, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if rest.starts_with('/') {
+        return None;
+    }
+    let canonical_length = !length.is_empty()
+        && length.bytes().all(|b| b.is_ascii_digit())
+        && (length.len() == 1 || !length.starts_with('0'));
+    if !canonical_length {
+        return None;
+    }
+    let tenant = decode_lower_hex(body)?;
+    (tenant.len() == length.parse::<usize>().ok()?).then_some((tenant, rest))
+}
+
+/// Decode lowercase hex to the bytes it names, as UTF-8 text — the one form
+/// `hex::encode` emits. Uppercase digits, like any other byte outside
+/// `0-9a-f`, are refused, as is an odd length or a non-UTF-8 result.
+fn decode_lower_hex(text: &str) -> Option<String> {
+    fn digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, _odd_rest) = bytes.as_chunks::<2>();
+    let decoded = pairs
+        .iter()
+        .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(decoded).ok()
+}
+
+#[cfg(test)]
+mod tenant_prefix_tests {
+    use super::*;
+
+    /// Every admissible tenant id reads back exactly, and two never encode
+    /// to one prefix — including ids that differ only in case or in a
+    /// separator, and one that already looks like the encoded form.
+    #[test]
+    fn artifact_tenant_prefix_round_trips_hostile_ids() {
+        let ids = [
+            "acme",
+            "a/b",
+            "a_b",
+            "a b",
+            ".",
+            "..",
+            "ABC",
+            "abc",
+            "é",
+            "中",
+            "_",
+            "4/61636d65",
+            "mlflow_artifacts_v2/4/61636d65",
+            "-",
+            "0",
+            "a..b",
+        ];
+        let mut prefixes = std::collections::HashSet::new();
+        for id in ids {
+            let prefix = artifact_tenant_prefix(id).unwrap();
+            assert_eq!(
+                parse_artifact_tenant_prefix(&prefix),
+                Some((id.to_string(), "")),
+                "{id:?} -> {prefix:?}"
+            );
+            assert_eq!(
+                parse_artifact_tenant_prefix(&format!("{prefix}/exp/run-1/metrics/mlflow.log")),
+                Some((id.to_string(), "exp/run-1/metrics/mlflow.log"))
+            );
+            assert!(prefixes.insert(prefix), "two tenants encode to one prefix");
+        }
+        assert_eq!(
+            artifact_tenant_prefix("acme").unwrap(),
+            "mlflow_artifacts_v2/4/61636d65"
+        );
+        assert_ne!(
+            artifact_tenant_prefix("ABC").unwrap(),
+            artifact_tenant_prefix("abc").unwrap()
+        );
+        // A tenant whose hex is a strict prefix of another's does not own an
+        // ancestor of it: the length segment keeps them apart.
+        let short = artifact_tenant_prefix("a").unwrap();
+        let long = artifact_tenant_prefix("ab").unwrap();
+        assert!(!long.starts_with(&format!("{short}/")));
+        assert_eq!(
+            parse_artifact_tenant_prefix(&short),
+            Some(("a".to_string(), ""))
+        );
+    }
+
+    #[test]
+    fn artifact_tenant_prefix_refuses_the_empty_and_the_too_long_id() {
+        assert_eq!(artifact_tenant_prefix(""), Err(ArtifactTenantError::Empty));
+        let fits = "é".repeat(MAX_ARTIFACT_TENANT_ID_BYTES / 2);
+        assert_eq!(fits.len(), MAX_ARTIFACT_TENANT_ID_BYTES);
+        assert!(artifact_tenant_prefix(&fits).is_ok());
+        assert_eq!(
+            artifact_tenant_prefix(&format!("{fits}x")),
+            Err(ArtifactTenantError::TooLong {
+                bytes: MAX_ARTIFACT_TENANT_ID_BYTES + 1
+            })
+        );
+    }
+
+    #[test]
+    fn artifact_tenant_prefix_inverse_refuses_what_the_encoder_does_not_write() {
+        for none in [
+            "",
+            "mlflow_artifacts_v2",
+            "mlflow_artifacts_v2/",
+            "mlflow_artifacts_v2/4",
+            "mlflow_artifacts_v2/4/",
+            "mlflow_artifacts_v2/4/61636d65/",
+            "mlflow_artifacts_v2/4/61636d656", // one hex digit too many
+            "mlflow_artifacts_v2/4/61636d",    // one byte too few
+            "mlflow_artifacts_v2/04/61636d65", // leading zero
+            "mlflow_artifacts_v2/4/61636D65",  // uppercase hex
+            "mlflow_artifacts_v2/4/61636g65",  // not hex
+            "mlflow_artifacts_v2/4/61636d6",   // odd length
+            "mlflow_artifacts_v2/4//x",        // empty body
+            "mlflow_artifacts_v2//61636d65",   // empty length
+            "mlflow_artifacts_v2/x/61636d65",  // not decimal
+            "mlflow_artifacts_v2/+4/61636d65",
+            "mlflow_artifacts_v2/2/c3", // not UTF-8
+            "mlflow_artifacts_v2/99999999999999999999/61636d65", // length overflows usize on some targets
+            "mlflow_artifacts_v3/4/61636d65",
+            "mlflow_artifacts_v2x/4/61636d65",
+            "data/mlflow_artifacts_v2/4/61636d65",
+        ] {
+            assert_eq!(parse_artifact_tenant_prefix(none), None, "{none:?}");
+        }
+        // `length.parse::<usize>()` is the only thing that decides the
+        // overflowing case, so it must refuse rather than wrap.
+        assert!("99999999999999999999".parse::<usize>().is_err());
+    }
+}
+
 #[cfg(feature = "aws")]
 mod imp {
     use bytes::Bytes;
@@ -22,8 +232,6 @@ mod imp {
     };
     use proximadb_kernel::error::StorageError;
     use proximadb_object_store::ProximaObjectStore;
-
-    const MAX_ARTIFACT_TENANT_ID_BYTES: usize = 64;
 
     fn err(error: StorageError) -> ArtifactBackendError {
         ArtifactBackendError::Internal(error.to_string())
@@ -50,16 +258,8 @@ mod imp {
         /// layout — byte length separates roots so no tenant's prefix is
         /// an ancestor of another's).
         fn tenant_prefix(tenant_id: &str) -> Result<String, ArtifactBackendError> {
-            if tenant_id.is_empty() || tenant_id.len() > MAX_ARTIFACT_TENANT_ID_BYTES {
-                return Err(ArtifactBackendError::Invalid(format!(
-                    "artifact tenant id must be 1..={MAX_ARTIFACT_TENANT_ID_BYTES} UTF-8 bytes"
-                )));
-            }
-            Ok(format!(
-                "mlflow_artifacts_v2/{}/{}",
-                tenant_id.len(),
-                hex::encode(tenant_id.as_bytes())
-            ))
+            super::artifact_tenant_prefix(tenant_id)
+                .map_err(|e| ArtifactBackendError::Invalid(e.to_string()))
         }
     }
 
@@ -283,6 +483,6 @@ mod tests {
             return;
         };
         let factory = S3ArtifactBackendFactory::new(url);
-        artifact_backend_conformance(&factory).await;
+        artifact_backend_conformance(&factory).await.unwrap();
     }
 }

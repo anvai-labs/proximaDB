@@ -355,7 +355,6 @@ impl PyDataFusionSession {
     /// Register all ProximaDB collections as tables in the DataFusion session
     fn refresh_tables(&self, _py: Python<'_>) -> PyResult<()> {
         use proximadb::datafusion::CollectionInfo;
-        use proximadb::datafusion::ProximaDataFusionTable;
         use std::sync::Arc;
 
         let collections = self
@@ -377,8 +376,8 @@ impl PyDataFusionSession {
                 table_name.clone(),
                 info.dimension as usize,
                 match info.engine.as_str() {
-                    "viper" => proximadb::datafusion::EngineType::Viper,
                     "helix" => proximadb::datafusion::EngineType::Helix,
+                    "nova" => proximadb::datafusion::EngineType::Nova,
                     _ => proximadb::datafusion::EngineType::Sst,
                 },
             );
@@ -403,13 +402,6 @@ impl PyDataFusionSession {
                         filesystem_factory.clone(),
                     ),
                 ),
-                proximadb::datafusion::EngineType::Viper => Arc::new(
-                    proximadb::datafusion::engine_adapters::ViperTableProvider::new(
-                        df_info.clone(),
-                        base_path.clone(),
-                        filesystem_factory.clone(),
-                    ),
-                ),
                 proximadb::datafusion::EngineType::Helix => Arc::new(
                     proximadb::datafusion::engine_adapters::HelixTableProvider::new(
                         df_info.clone(),
@@ -417,20 +409,13 @@ impl PyDataFusionSession {
                         filesystem_factory.clone(),
                     ),
                 ),
-                _ => {
-                    let reader = Arc::new(
-                        proximadb::datafusion::proxima_scan_exec::NullSplitReader::new(
-                            schema.clone(),
-                            df_info.engine_type.clone(),
-                        ),
-                    );
-                    Arc::new(ProximaDataFusionTable::new(
+                engine_type => Arc::new(
+                    proximadb::datafusion::engine_adapters::UnsupportedEngineTableProvider::new(
                         table_name.clone(),
-                        df_info,
+                        engine_type,
                         schema,
-                        reader,
-                    ))
-                }
+                    ),
+                ),
             };
 
             // 4. Create and register table. Refreshing is expected to be safe

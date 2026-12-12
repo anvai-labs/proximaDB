@@ -171,6 +171,10 @@ struct MockRecordRoute {
     /// Per-collection promote keys captured from `ensure_collection` (P-Shred follow-up):
     /// lets a test assert the document facade forwarded the declared index fields.
     promoted: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// Per-collection request tenant captured from `ensure_collection`, rendered
+    /// with `Debug` (TD-METERDIR-1 step 14): lets a test assert which tenant a
+    /// document collection was created for.
+    provision_tenants: std::sync::Mutex<HashMap<String, String>>,
 }
 
 #[async_trait::async_trait]
@@ -246,12 +250,16 @@ impl proximadb_runtime::RecordRoutePort for MockRecordRoute {
         &self,
         collection_id: &str,
         _dimension: u32,
-        _tenant: Option<&str>,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
         promote_keys: &[String],
     ) -> anyhow::Result<()> {
         // Provisioning makes a (possibly previously non-canonical) collection canonical —
         // idempotent (removing an absent entry is a no-op). Record the seeded promote keys so
         // tests can assert the document facade forwarded the declared index fields.
+        self.provision_tenants
+            .lock()
+            .expect("mock route lock")
+            .insert(collection_id.to_string(), format!("{request_tenant:?}"));
         self.non_canonical
             .lock()
             .expect("mock route lock")
@@ -547,14 +555,50 @@ async fn ensure_collection_is_idempotent() {
         .expect("lock")
         .insert("c".to_string());
     route
-        .ensure_collection("c", 0, None, &[])
+        .ensure_collection("c", 0, proximadb_tenant::RequestTenant::Default, &[])
         .await
         .expect("first ensure");
     route
-        .ensure_collection("c", 0, None, &[])
+        .ensure_collection("c", 0, proximadb_tenant::RequestTenant::Default, &[])
         .await
         .expect("second ensure is idempotent");
     assert!(route.collection_exists("c", None).await);
+}
+
+/// TD-METERDIR-1 step 14: the canonical collection a document collection
+/// provisions is created for the tenant of its scoped key. A named tenant is
+/// handed over as named, so it is recorded as the owner; a bare key is the
+/// default tenant's and is handed over as that, never as a tenant nothing
+/// learned (which a multi-tenant server refuses).
+#[tokio::test]
+async fn create_collection_provisions_for_the_scoped_keys_tenant() {
+    let svc = create_test_service();
+    let route = Arc::new(MockRecordRoute::default());
+    svc.set_record_route(route.clone());
+
+    for scoped in ["acme/ledgers", "notes"] {
+        svc.create_collection(
+            scoped,
+            DocumentCollectionConfig {
+                name: scoped.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create document collection");
+    }
+
+    let provisioned = route.provision_tenants.lock().expect("lock");
+    assert_eq!(
+        provisioned.get("ledgers").map(String::as_str),
+        Some("Named(\"acme\")"),
+        "a named tenant's collection is provisioned for that tenant"
+    );
+    assert_eq!(
+        provisioned.get("notes").map(String::as_str),
+        Some("Default"),
+        "a bare key is the default tenant's collection"
+    );
 }
 
 #[tokio::test]
@@ -1641,5 +1685,331 @@ async fn scoped_document_collections_isolate_by_tenant_with_auto_provision() {
         tree_get(&a.props, "owner"),
         tree_get(&g.props, "owner"),
         "same clean collection + doc id isolate by tenant"
+    );
+}
+
+/// An acknowledged document write survives a restart with no explicit flush.
+///
+/// The server builds this service with `new_with_wal` (the legacy
+/// `document_wal`), and a collection created through the document surface
+/// stays on that path. Its writer buffered every append in memory until a
+/// segment rolled, and nothing flushed it at shutdown, so a restart found a
+/// zero-byte log and lost the collection and its documents. The restart here
+/// drops the service without calling `flush_wal`, as a crash would.
+#[tokio::test]
+#[allow(deprecated)] // the server's own constructor, until TD-DOC-RETIRE-1 P2
+async fn an_acknowledged_document_write_survives_a_restart_without_a_flush() {
+    let temp_dir = tempfile::tempdir().expect("temp wal dir");
+    let wal_base_path = temp_dir.path().to_str().expect("utf-8 temp path");
+    let engine = || -> Arc<dyn UnifiedStorageFormat> { Arc::new(MockStorageEngine) };
+
+    let first = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("document service");
+    first
+        .create_collection(
+            "smoke_docs",
+            DocumentCollectionConfig {
+                name: "smoke_docs".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create collection");
+    for (id, title) in [("d1", "first"), ("d2", "second")] {
+        first
+            .insert_document(
+                "smoke_docs",
+                Some(id),
+                make_document(vec![("title", sql_string(title))]),
+            )
+            .await
+            .expect("insert");
+    }
+    assert!(
+        first
+            .delete_document("smoke_docs", "d2")
+            .await
+            .expect("delete"),
+        "d2 is deleted before the restart"
+    );
+    drop(first);
+
+    let restarted = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("restart from wal");
+    assert!(
+        restarted
+            .get_collection("smoke_docs")
+            .await
+            .expect("get collection")
+            .is_some(),
+        "the collection created before the restart is lost"
+    );
+    let d1 = restarted
+        .get_document("smoke_docs", "d1", None)
+        .await
+        .expect("get d1");
+    assert_eq!(
+        d1.map(|record| record.id),
+        Some("d1".to_string()),
+        "the document inserted before the restart is lost"
+    );
+    assert!(
+        restarted
+            .get_document("smoke_docs", "d2", None)
+            .await
+            .expect("get d2")
+            .is_none(),
+        "the document deleted before the restart came back"
+    );
+}
+
+/// A filesystem factory whose `s3` scheme is an in-memory object store.
+async fn object_store_factory() -> (
+    Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    Arc<crate::storage::persistence::filesystem::test_object_store::TestObjectStore>,
+) {
+    let store = crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new();
+    let mut factory = crate::storage::persistence::filesystem::FilesystemFactory::create(
+        crate::storage::persistence::filesystem::FilesystemConfig::default(),
+    )
+    .await
+    .expect("filesystem factory");
+    factory.register_test_backend("s3", store.clone());
+    (Arc::new(factory), store)
+}
+
+fn sized_collection_op(name: &str, bytes: usize) -> UnifiedWALOperation {
+    UnifiedWALOperation::DocumentOp(DocumentOperation::CreateCollection {
+        collection_id: name.to_string(),
+        config_json: "x".repeat(bytes),
+    })
+}
+
+/// The stored WAL segments under `wal_path`, with their sizes.
+fn stored_segments(
+    store: &crate::storage::persistence::filesystem::test_object_store::TestObjectStore,
+    wal_path: &str,
+) -> Vec<(String, usize)> {
+    let mut paths: Vec<String> = store
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("wal_"))
+        .map(|request| request.path)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter_map(|path| store.object(&path).map(|bytes| (path, bytes.len())))
+        .filter(|(path, _)| path.contains(wal_path.trim_start_matches("s3://")))
+        .collect()
+}
+
+/// On an object store every durable document write uploads the whole current
+/// segment, so the document WAL there rolls at
+/// `DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES`, not the 64 MiB graph default.
+#[tokio::test]
+async fn the_object_store_document_wal_rolls_at_its_small_segment_size() {
+    let (factory, store) = object_store_factory().await;
+    let wal_path = "s3://bucket/metadata/document_wal";
+    let mut writer = open_document_wal_writer(wal_path, Some(factory.clone()))
+        .await
+        .expect("writer");
+    let cap = DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES;
+    assert_eq!(writer.max_segment_size(), cap);
+
+    let frames = 40;
+    for index in 0..frames {
+        writer
+            .append_durable(sized_collection_op(&format!("c{index}"), 64 * 1024))
+            .await
+            .expect("durable append");
+    }
+    let segments = stored_segments(&store, wal_path);
+    assert!(
+        segments.len() >= 3,
+        "40 frames of 64 KiB span several 1 MiB segments; got {segments:?}"
+    );
+    for (path, size) in &segments {
+        assert!(
+            *size <= cap,
+            "segment {path} holds {size} bytes, over the {cap}-byte cap"
+        );
+    }
+    let uploaded: u64 = store
+        .requests()
+        .iter()
+        .filter(|request| request.path.contains("wal_"))
+        .map(|request| request.bytes)
+        .sum();
+    eprintln!(
+        "{frames} durable 64 KiB writes: {} segments, {uploaded} bytes uploaded",
+        segments.len()
+    );
+
+    let recovered = crate::storage::persistence::write_ahead_log::wal_operations::UnifiedWALReader::new_with_filesystem(
+        wal_path.to_string(),
+        factory,
+    )
+    .read_all()
+    .await
+    .expect("read back");
+    assert_eq!(
+        recovered.len(),
+        frames,
+        "every frame recovers across the segments"
+    );
+}
+
+/// A durable write whose upload fails is not persisted by a later one: the
+/// caller was told it failed. (The frame used to stay in the segment image,
+/// and the next successful upload stored it.)
+#[tokio::test]
+async fn a_failed_object_store_document_write_is_not_persisted_later() {
+    let (factory, store) = object_store_factory().await;
+    let wal_path = "s3://bucket/metadata/document_wal";
+    let mut writer = open_document_wal_writer(wal_path, Some(factory.clone()))
+        .await
+        .expect("writer");
+    writer
+        .append_durable(sized_collection_op("kept_before", 16))
+        .await
+        .expect("first write");
+    store.fail_next_write();
+    assert!(
+        writer
+            .append_durable(sized_collection_op("failed", 16))
+            .await
+            .is_err(),
+        "the injected upload failure is reported"
+    );
+    writer
+        .append_durable(sized_collection_op("kept_after", 16))
+        .await
+        .expect("a later write");
+
+    let recovered = crate::storage::persistence::write_ahead_log::wal_operations::UnifiedWALReader::new_with_filesystem(
+        wal_path.to_string(),
+        factory,
+    )
+    .read_all()
+    .await
+    .expect("read back");
+    let names: Vec<String> = recovered
+        .into_iter()
+        .filter_map(|entry| match entry.operation {
+            UnifiedWALOperation::DocumentOp(DocumentOperation::CreateCollection {
+                collection_id,
+                ..
+            }) => Some(collection_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["kept_before".to_string(), "kept_after".to_string()]
+    );
+}
+
+/// The same on a local log: a document write whose append fails is not
+/// persisted by the next write, and the next write is not appended after a
+/// possibly torn frame (it starts a new segment).
+#[cfg(unix)]
+#[tokio::test]
+#[allow(deprecated)] // the server's own constructor, until TD-DOC-RETIRE-1 P2
+async fn a_failed_local_document_write_is_not_persisted_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp_dir = tempfile::tempdir().expect("temp wal dir");
+    let wal_base_path = temp_dir.path().to_str().expect("utf-8 temp path");
+    let engine = || -> Arc<dyn UnifiedStorageFormat> { Arc::new(MockStorageEngine) };
+    let wal_dir = temp_dir.path().join("document_wal");
+    let segments = || -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(&wal_dir)
+            .expect("wal dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.to_string_lossy().ends_with(".log"))
+            .collect();
+        paths.sort();
+        paths
+    };
+
+    let first = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("document service");
+    first
+        .create_collection(
+            "docs",
+            DocumentCollectionConfig {
+                name: "docs".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create collection");
+    first
+        .insert_document(
+            "docs",
+            Some("d1"),
+            make_document(vec![("t", sql_string("a"))]),
+        )
+        .await
+        .expect("insert d1");
+
+    let segment = segments().pop().expect("a segment");
+    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o444))
+        .expect("make the segment read-only");
+    let failed = first
+        .insert_document(
+            "docs",
+            Some("lost"),
+            make_document(vec![("t", sql_string("x"))]),
+        )
+        .await;
+    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o644))
+        .expect("make the segment writable again");
+    assert!(failed.is_err(), "the failed append is reported");
+    // A failed append can leave part of its frame behind (here: a size header
+    // promising 16 bytes, then 3). Nothing may be appended after it.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .expect("open the segment");
+        file.write_all(&[16, 0, 0, 0, 1, 2, 3])
+            .expect("leave a torn frame");
+    }
+    first
+        .insert_document(
+            "docs",
+            Some("d2"),
+            make_document(vec![("t", sql_string("b"))]),
+        )
+        .await
+        .expect("insert d2");
+    drop(first);
+
+    let restarted = DocumentService::new_with_wal(engine(), wal_base_path)
+        .await
+        .expect("restart from wal");
+    for id in ["d1", "d2"] {
+        assert!(
+            restarted
+                .get_document("docs", id, None)
+                .await
+                .expect("get")
+                .is_some(),
+            "{id} was acknowledged and must survive"
+        );
+    }
+    assert!(
+        restarted
+            .get_document("docs", "lost", None)
+            .await
+            .expect("get")
+            .is_none(),
+        "a write reported as failed came back after the restart"
     );
 }

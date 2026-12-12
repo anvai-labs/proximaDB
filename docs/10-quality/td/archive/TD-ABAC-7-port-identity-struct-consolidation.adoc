@@ -1,0 +1,23 @@
+= TD-ABAC-7: Consolidate per-call identity params into one identity struct at the port seams
+:status: Resolved
+:dim: D5
+:pillar: SEC
+
+[cols="1,3"]
+|===
+| Status | **Done (2026-08-01).** The loose `tenant_id`/`subject`/`tenant_stable_id` triple on the cross-crate port traits became one `PortIdentity<'_>` carrier and the `_abac` twin methods were retired (#1390).
+| Component | `crates/platform/proximadb-runtime` (`service_ports.rs`, `port.rs`); `src/services/operations/vectors/legacy.rs`
+| Relates to | link:TD-ABAC-8-foundation-identity-carrier.adoc[TD-ABAC-8], link:../TD-ABAC-5-sql-port-subject-threading.adoc[TD-ABAC-5]
+|===
+
+== History
+
+One small `Copy`-cheap `PortIdentity` (with `PortIdentity::anonymous()` for internal/test callers)
+replaced the per-method triple, so new enforcement surfaces build the struct instead of re-rippling
+every port impl, and the triple can no longer drift apart (a `subject` without `tenant_stable_id`
+silently disabled policy resolution).
+
+Decision that still applies: **do not collapse identity to `tenant_stable_id` alone.** The tenant
+string is the sole authoritative component (catalog + `DrPathBuilder` are string-keyed, ADR-0083
+composite); the u64 is a derived policy key. Collapsing to it would reintroduce the reverse-lookup
+drift seam ADR-0083 retired.

@@ -77,6 +77,25 @@ pub enum AbacScanResult {
     Denied(DenyReason),
 }
 
+/// Expression-level ABAC resolution for columnar/DataFusion relational scans.
+///
+/// Unlike [`AbacScanResult`] (which compiles a row-by-row closure), this retains
+/// the compiled [`FilterExpression`] so vectorized engines can lower it into a
+/// physical filter AND explicitly surfaces column-masking policies so engines
+/// without column masking fail closed.
+#[cfg(feature = "abac-policy")]
+#[derive(Debug, Clone)]
+pub enum RelationalAbacDecision {
+    /// Subject is admitted with no row predicate and no column masks.
+    Unrestricted,
+    /// Subject is admitted with a compiled strict 3-valued row predicate and no column masks.
+    Restricted(FilterExpression),
+    /// Subject is denied entirely — return zero rows.
+    Denied(DenyReason),
+    /// Subject has one or more non-visible column masks/forbids on this table.
+    ColumnMasked,
+}
+
 /// The service-facing ABAC enforcement API. Holds the three substrate stores
 /// and provides one method a scan call site calls: resolve the subject's
 /// authorization, compile it, and return a scan predicate (or a deny).
@@ -377,6 +396,35 @@ impl AbacEnforcer {
         ctx: &AuthorizedReadContext,
     ) -> Option<FilterExpression> {
         compile_security_filter(ctx.row_predicate_refs(), self.store.as_ref(), ctx.subject())
+    }
+
+    /// Resolve `subject`'s authorization for `target` as a structured
+    /// [`RelationalAbacDecision`] suitable for columnar/DataFusion lowering.
+    ///
+    /// Checks grants/posture via [`Self::resolve_read_context`], surfaces any
+    /// column-level mask/forbid as [`RelationalAbacDecision::ColumnMasked`] so
+    /// row-filter-only engines fail closed, and compiles row predicates via
+    /// [`Self::security_filter_for_context`].
+    pub fn relational_decision_for(
+        &self,
+        subject: &SubjectId,
+        tenant: u64,
+        target: Target,
+    ) -> RelationalAbacDecision {
+        let ctx = match self.resolve_read_context(subject, tenant, target) {
+            Ok(ctx) => ctx,
+            Err(reason) => return RelationalAbacDecision::Denied(reason),
+        };
+        if ctx
+            .masked_columns()
+            .any(|(_, decision)| decision != proximadb_abac::ColumnDecision::Visible)
+        {
+            return RelationalAbacDecision::ColumnMasked;
+        }
+        match self.security_filter_for_context(&ctx) {
+            Some(expr) => RelationalAbacDecision::Restricted(expr),
+            None => RelationalAbacDecision::Unrestricted,
+        }
     }
 
     /// Resolve `subject`'s authorization and **post-filter** vector search

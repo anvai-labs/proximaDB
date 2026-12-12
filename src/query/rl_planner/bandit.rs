@@ -30,9 +30,9 @@ impl BetaDistribution {
 
     /// Sample from the posterior distribution
     pub fn sample(&self) -> f64 {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand_0_10::rng();
         match Beta::new(self.alpha, self.beta).or_else(|_| Beta::new(1.0, 1.0)) {
-            Ok(beta) => beta.sample(&mut rng),
+            Ok(beta) => rand_distr::Distribution::sample(&beta, &mut rng),
             Err(error) => {
                 // TD-007: Safe fallback to neutral reward (0.5) when Beta distribution
                 // construction fails. This is acceptable because:
@@ -176,7 +176,7 @@ impl ContextualBanditPlanner {
         // retired/experimental-off; a query routed to an engine without a space
         // falls back to `default_action_space` (SST) via the `unwrap_or` in
         // select/exploit, which is safe.
-        for engine in &["SST", "HELIX", "VIPER", "NOVA"] {
+        for engine in &["SST", "HELIX", "NOVA"] {
             engine_action_spaces.insert(engine.to_string(), ActionSpace::for_engine(engine));
         }
 

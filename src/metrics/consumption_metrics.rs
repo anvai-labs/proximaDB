@@ -84,6 +84,24 @@ lazy_static! {
         "Per-tenant physical object-store LIST requests (TD-FPRUNE-1 PR-A)",
         &["tenant_id"]
     );
+    /// ADR-100: one count per physical provider request the metered HTTP
+    /// connector saw (LIST pages, coalesced GETs, multipart parts, retries,
+    /// credential refreshes). `tenant_id` is never empty: an entry with no
+    /// owner is `_operator` with a `reason` (`unscoped`, `auth`); a late entry
+    /// keeps its owner with reason `late`. Shadow family in ADR-100 PR-1: no
+    /// bill reads it yet (PR-4/PR-5 switch reads and writes onto it).
+    pub static ref OBJECT_STORE_PROVIDER_REQUESTS_TOTAL: CounterVec = registered_counter_vec(
+        "proximadb_object_store_provider_requests_total",
+        "Physical object-store provider requests per owner (ADR-100)",
+        &["tenant_id", "reason", "provider", "kind", "status"]
+    );
+    /// ADR-100: provider bytes per owner; `direction` is `in`/`out`, `tier`
+    /// is the canonical access tier of a PUT/copy (empty otherwise).
+    pub static ref OBJECT_STORE_PROVIDER_BYTES_TOTAL: CounterVec = registered_counter_vec(
+        "proximadb_object_store_provider_bytes_total",
+        "Physical object-store provider bytes per owner (ADR-100)",
+        &["tenant_id", "reason", "provider", "direction", "tier"]
+    );
     pub static ref IVF_CELLS_TOTAL: CounterVec = registered_counter_vec(
         "proximadb_ivf_cells_total",
         "Persisted-IVF cells considered by vector queries (TD-RDSTRAT-8)",
@@ -672,6 +690,55 @@ pub fn record_object_store_op(tenant_id: Option<&str>, operation: &str) {
         .inc();
 }
 
+/// ADR-100: the `(tenant_id, reason)` labels of the provider family. A
+/// missing or empty tenant is the operator line with `fallback_reason`; the
+/// family never carries an empty tenant and never `"default"`.
+pub fn provider_owner_labels<'a>(
+    tenant_id: Option<&'a str>,
+    reason: &'a str,
+    fallback_reason: &'a str,
+) -> (&'a str, &'a str) {
+    match tenant_id.filter(|t| !t.is_empty()) {
+        Some(t) => (t, reason),
+        None => (
+            proximadb_object_store::provider_meter::OPERATOR_TENANT,
+            fallback_reason,
+        ),
+    }
+}
+
+/// ADR-100: add one provider ledger cell to the request family.
+pub fn record_provider_requests(
+    labels: (&str, &str),
+    provider: &str,
+    kind: &str,
+    status: &str,
+    requests: u64,
+) {
+    if requests == 0 {
+        return;
+    }
+    OBJECT_STORE_PROVIDER_REQUESTS_TOTAL
+        .with_label_values(&[labels.0, labels.1, provider, kind, status])
+        .inc_by(requests as f64);
+}
+
+/// ADR-100: add one provider ledger cell to the bytes family.
+pub fn record_provider_bytes(
+    labels: (&str, &str),
+    provider: &str,
+    direction: &str,
+    tier: &str,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return;
+    }
+    OBJECT_STORE_PROVIDER_BYTES_TOTAL
+        .with_label_values(&[labels.0, labels.1, provider, direction, tier])
+        .inc_by(bytes as f64);
+}
+
 /// Helper to update storage capacity usage gauge.
 pub fn record_storage_bytes(tenant_id: Option<&str>, storage_type: &str, bytes: f64) {
     let t_id = tenant_id.unwrap_or("default");
@@ -844,6 +911,28 @@ pub fn install_billing_observer() {
         // this catch-all emits them here. Mutually exclusive per metric
         // instance by `take()` semantics.
         drain_and_emit_read_ranges_metrics(t_id);
+        // ADR-100 D2: drain the trace's provider ledger into the provider
+        // family. An instrumented scope without a tenant is the operator line
+        // (`unscoped`), never `"default"`.
+        let labels = provider_owner_labels(tenant_id, "", "unscoped");
+        for cell in &snap.provider_requests {
+            record_provider_requests(
+                labels,
+                &cell.provider,
+                &cell.kind,
+                &cell.status,
+                cell.requests,
+            );
+        }
+        for cell in &snap.provider_bytes {
+            record_provider_bytes(
+                labels,
+                &cell.provider,
+                &cell.direction,
+                &cell.tier,
+                cell.bytes,
+            );
+        }
     })));
 }
 

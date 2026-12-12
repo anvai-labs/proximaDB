@@ -79,6 +79,11 @@ env:
 #   restores the shape: the dependencies are shared, and it never writes.
 # * Job-level CARGO_*/RUST* env is hashed into the key, so such env lives on
 #   build steps, never on a job that reads a shared shape.
+# * TD-CI-8 step-block fold: most jobs restore their shape via the
+#   ./.github/actions/rust-setup composite (constants — prefix-key v2-rust,
+#   step-level RUSTUP_MAX_RETRIES — live in .github/actions/rust-setup/action.yml
+#   and are pinned by check_rust_setup_action in
+#   scripts/check_deterministic_commit_contract.py).
 # * `cache-workspace-crates` is deliberately NOT set: cargo decides freshness of
 #   workspace (path) crates by source mtime, and a fresh checkout makes every
 #   source newer than any restored artifact, so cached workspace-crate
@@ -143,9 +148,11 @@ jobs:
       #     suites (TPC-H/TPC-DS over pgwire, ANN recall ratchets incl. the
       #     SIFT PAX N=10k ratchet in this file), and the specialised suites
       #     above run UNCONDITIONALLY (`medium_tier` bypasses their path filter).
-      #   * qa -> main = FULL (`extensive`): MEDIUM + docker-build, coverage,
+      #   * qa -> main = FULL (`extensive`): MEDIUM + docker-build,
       #     python multi-version, cross integration-test, benchmarks, CodeQL.
-      #     The heaviest, pre-promotion gate.
+      #     The heaviest, pre-promotion gate. (Rust coverage moved to qa-gate's
+      #     llvm-cov ratchet — TD-CI-8 #1: one metric, one instrumented build;
+      #     Tarpaulin retired.)
       # `test_tier` is true for base develop, qa, or main (and pushes to qa/main);
       # `extensive` is true only for base main (and pushes to main).
       # `medium_tier` is true for base qa or main (and pushes to qa/main) — i.e.
@@ -166,6 +173,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       docs_site: ${{ steps.filter.outputs.docs_site }}
       td_citations: ${{ steps.filter.outputs.td_citations }}
+      doc_guards: ${{ steps.filter.outputs.doc_guards }}
       proto: ${{ steps.filter.outputs.proto }}
       panic_policy: ${{ steps.filter.outputs.panic_policy }}
       capability_facade: ${{ steps.filter.outputs.capability_facade }}
@@ -176,6 +184,7 @@ jobs:
       # empty). Same failure class capability_facade guards against: the PR
       # that weakens the gate is the one PR the gate never sees.
       dup_ratchet: ${{ steps.filter.outputs.dup_ratchet }}
+      coverage_gate: ${{ steps.filter.outputs.coverage_gate }}
       type_name_ratchet: ${{ steps.filter.outputs.type_name_ratchet }}
       v1_proto_usage: ${{ steps.filter.outputs.v1_proto_usage }}
       # Granular Rust component detection for targeted testing. query_changes
@@ -214,7 +223,7 @@ jobs:
       # LIGHT/fast; this catches drift/flakes the instant a merge lands them on the
       # branch, so they can't accumulate invisibly and block the next triggering PR.
       # The drift jobs (rust-format, rust-clippy, proto-compat, openapi-spec-drift,
-      # python-lint, the 4 sdk-codegen-drifts, go/nodejs/rust-sdk-lint) OR this `sweep`
+      # python-lint, the 3 sdk-codegen-drifts, go/nodejs/rust-sdk-lint) OR this `sweep`
       # into their `if:`.
       sweep: ${{ github.event_name == 'push' }}
       # CI redesign PR1: the develop-push CACHE WRITER. rust-cache saves ONLY on
@@ -281,10 +290,21 @@ jobs:
               - 'build.rs'
               - 'tests/**'
               - 'benches/**'
+              # TD-METERDIR-1 step 13: the server's end-to-end tests load these
+              # two presets as shipped, so a change to either must reach them.
+              - 'config/cloud-object-store*.toml'
               # Toolchain pin + cargo config (rustflags) change lint/test outcomes
               # workspace-wide, so a bump must re-run the Rust suite.
               - 'rust-toolchain*'
               - '.cargo/**'
+              # TD-CITIER-1: nextest profiles/groups (retries, serial/resource
+              # groups, slow timeouts) change test OUTCOMES — a config-only PR
+              # must re-run the Rust lanes, not slip through as skipped-pass.
+              - '.config/nextest.toml'
+              # The rust-setup composite carries the toolchain pin, apt deps and
+              # rust-cache constants every Rust job leans on — an edit to it is
+              # an edit to every lane's setup.
+              - '.github/actions/**'
               # This file DEFINES the Rust jobs (clippy args, feature matrix
               # combos, test shapes), so a change to it changes their outcome —
               # but it was not listed, which meant **CI could not validate a
@@ -316,6 +336,8 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain*'
               - '.cargo/**'
+              - '.config/nextest.toml'
+              - '.github/actions/**'
               - 'proto/**'
             python:
               - 'clients/python/**'
@@ -364,6 +386,7 @@ jobs:
               - 'deploy/packaging/**'
               - '.github/workflows/release.yml'
               - '.github/workflows/release-smoke.yml'
+              - '.github/workflows/qa-gate.yml'
               # A gate must see a change to itself (TD-CITIER-1): editing the
               # lane's own severity, ignore-lists, or tools must re-run it.
               # Cheap (~1-2 min), unlike the heavy suites that deliberately
@@ -394,6 +417,16 @@ jobs:
               - 'crates/**'
               - 'apps/**'
               - 'tests/**'
+            # A guard edited without any doc change must still run itself
+            # (else a broken guard lands green and fires on the next docs PR).
+            doc_guards:
+              - 'scripts/check_doc_references.py'
+              - 'scripts/check_td_adr_unique.py'
+              - 'scripts/check_design_status_index.py'
+              - 'scripts/__init__.py'
+              - 'tests/scripts/test_check_doc_references.py'
+              - 'tests/scripts/test_check_td_adr_unique.py'
+              - 'docs/_internal/roadmap/DOC_REFERENCES_BASELINE.json'
             proto:
               - 'proto/**'
             panic_policy:
@@ -423,6 +456,16 @@ jobs:
               - 'docs/**'
               - '*.md'
               - '*.adoc'
+            # The coverage ratchet must run when ITS OWN inputs change — the
+            # gate script, the committed baseline, or this gate's tests. The
+            # `python:` filter deliberately stays narrow (it gates several
+            # unrelated Python jobs); this one exists for the same reason
+            # `type_name_ratchet` does: the PR that weakens the gate is the
+            # one PR the gate must not miss.
+            coverage_gate:
+              - 'scripts/coverage_ratchet.py'
+              - 'docs/_internal/roadmap/COVERAGE_BASELINE.json'
+              - 'tests/scripts/test_coverage_ratchet.py'
             v1_proto_usage:
               - 'src/**'
               - 'crates/**'
@@ -465,6 +508,7 @@ jobs:
               # this filter tracks what can break it, not who owns the code.
               - 'src/services/**'
             storage_changes:
+              - 'crates/binding/proximadb-embedded/**'
               - 'src/storage/**'
               - 'tests/*storage*'
               - 'tests/*sst*'
@@ -490,17 +534,35 @@ jobs:
               # this lane; the writer, the REST catalog and the gate itself feed it.
               - 'crates/storage/proximadb-iceberg-engine/**'
               - 'crates/control/proximadb-catalog/src/iceberg_rest_service.rs'
+              # Keep the wire test scheduled when only the router or mount changes.
+              - 'src/network/rest/canonical/iceberg_rest_catalog.rs'
+              - 'src/network/rest/canonical/handlers.rs'
               # Materialization and its format gates feed the same external
               # Iceberg/retention contract; F8 escaped this lane without them.
               - 'src/services/dml/**'
               - 'src/services/storage_format.rs'
               - 'tests/iceberg_interop_e2e.rs'
+              - 'tests/external_table_pgwire_e2e.rs'
+              - 'tests/pinned_iceberg_*_e2e.rs'
+              - 'src/services/ddl/**'
+              - 'src/network/postgres/protocol.rs'
+              - 'src/network/postgres/relational_pipeline.rs'
+              - 'src/core/utils/mod.rs'
+              - 'src/datafusion/logical_lowering.rs'
+              - 'src/datafusion/engine_adapters/*iceberg*.rs'
+              - 'src/datafusion/engine_adapters/pinned_*.rs'
+              - 'src/datafusion/engine_adapters/confined_delta_engine.rs'
+              - 'src/datafusion/engine_adapters/confined_file_store.rs'
+              - 'src/query/execution/pinned_source.rs'
+              - 'scripts/bench/build_delta_checkpoint_fixture.py'
+              - 'crates/query/proximadb-relational-frontend/**'
               - 'scripts/iceberg_readback.py'
               # Release-review F2: the ordered-DV-base OLAP merge and the
               # DV-applying DataFusion Parquet reader are what the soak's
               # OLAP view and the external read-back assert — a PR confined
               # to them previously skipped this lane until develop->qa.
               - 'src/query/execution/datafusion_engine.rs'
+              - 'src/query/execution/engine.rs'
               - 'src/datafusion/**'
               - 'tests/v2_post_flush_search_e2e.rs'
             # Cloud object-store Cool-tier validation (TD-168). The tier-mapping code
@@ -592,6 +654,7 @@ jobs:
               - 'scripts/run_cloud_emulator_tests.sh'
               - 'rust-toolchain*'
               - '.cargo/**'
+              - '.config/nextest.toml'
             # MLflow real-client conformance (mlflow-conformance). Path-scoped on
             # feat->develop, unconditional at develop->qa (TD-CITIER-1). Derived
             # from what the job builds and drives: the MLflow REST surface + the
@@ -677,6 +740,7 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
             graph_changes:
+              - 'crates/binding/proximadb-embedded/tests/embedded_code_graph_parity_e2e.rs'
               - 'src/graph/**'
               - 'tests/*graph*'
             core_changes:
@@ -694,6 +758,15 @@ jobs:
             # the #1430 lesson, where a recall lane skipped on the very PR that
             # broke recall because the changed path matched no filter.
             authz_changes:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'tests/common/integration_test_helpers.rs'
+              - 'src/index/**'
+              - 'src/storage/engines/**'
+              - 'crates/storage/proximadb-sst-engine/**'
+              - 'crates/binding/proximadb-embedded/Cargo.toml'
+              - 'crates/binding/proximadb-embedded/src/**'
+              - 'crates/binding/proximadb-embedded/tests/engine_ttl_conformance_test.rs'
               - 'src/database.rs'
               - 'src/network/**'
               - 'crates/foundation/proximadb-config/**'
@@ -701,12 +774,35 @@ jobs:
               - 'tests/auth_failclosed_e2e.rs'
               - 'src/security/**'
               - 'src/services/operations/vectors/**'
+              # TD-SPINE-6 round 5: the relational ABAC row filter and the
+              # TD-DML-3 ON CONFLICT read-policy check live in the DML service,
+              # and the SQL authority stamps the caller in the facade adapter.
+              # (`src/query/**` is deliberately NOT listed whole — it is hot and
+              # mostly authz-neutral; the facade is the authz-bearing seam.)
+              - 'src/services/dml/**'
+              - 'src/query/facade/**'
+              - 'src/query/unified_query_port_impl.rs'
+              - 'src/query/request_scope.rs'
+              - 'src/query/federated/**'
+              - 'crates/platform/proximadb-api/src/rest/canonical/multimodal_query.rs'
               - 'crates/control/proximadb-abac/**'
               - 'crates/control/proximadb-catalog/**'
               - 'src/network/rest/canonical/abac_admin.rs'
               - 'src/network/rest/canonical/handlers.rs'
               - 'src/network/shared_services.rs'
               - 'tests/abac_*.rs'
+              # TD-METERDIR-1 step 14: the multi-tenant creation suite runs in
+              # this lane, and the refusal it proves lives in the tenant crate.
+              - 'tests/multi_tenant_ownerless_create_e2e.rs'
+              - 'crates/foundation/proximadb-tenant/**'
+              # ...and the code that suite exercises: the collection service,
+              # the DDL service, the external collection, the bulk write and
+              # the document service.
+              - 'src/services/collection/**'
+              - 'src/services/ddl/**'
+              - 'src/services/external_collection/**'
+              - 'src/services/operations/catalog_bulk_write.rs'
+              - 'src/storage/document/**'
               - '.github/workflows/ci.yml'
             # Multi-modal pgwire value-accuracy e2e suite (TD-182 P0). The suite
             # exercises the SQL/pgwire + relational + DML + cold-path-merge code,
@@ -729,11 +825,13 @@ jobs:
             # SDK filters
             go_sdk:
               - 'clients/go/**'
+              - 'tools/codegen/openapi_31_to_30.py'
               - 'clients/go-embedded/**'
             nodejs_sdk:
               - 'clients/nodejs-embedded/**'
             rust_sdk:
               - 'clients/rust/**'
+              - 'tools/codegen/openapi_31_to_30.py'
             java_sdk:
               - 'clients/java-embedded/**'
             openapi_spec:
@@ -864,6 +962,16 @@ jobs:
       # docs-validation job would not see them.
       - name: Check env gates are registered
         run: python3 scripts/check_env_gates.py
+      # TD-METERDIR-1 step 14: every call site that creates a collection or a
+      # catalog row is classified in scripts/check_ownerless_create_guard.py.
+      # Runs here for the same reason as the env-gate check above: CI never
+      # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
+      - name: Check creation paths are classified
+        run: python3 scripts/check_ownerless_create_guard.py
+      # ADR-100 D1: no cloud object-store client is built outside the metered
+      # factory (crates/storage/proximadb-object-store/src/provider_store.rs).
+      - name: Check cloud stores are built by the metered factory
+        run: python3 scripts/check_provider_store_factory.py
       # Duplication ratchet (redundancy pass 3): the jscpd census percentage
       # may not rise above the committed baseline + tolerance. Refresh the
       # baseline via `make dup-ratchet-baseline` only with justification.
@@ -895,6 +1003,8 @@ jobs:
         run: python3 scripts/check_deterministic_commit_contract.py
       - name: Test deterministic guard negative controls
         run: python3 -m unittest discover -s tests/scripts -p 'test_deterministic_commit_contract.py'
+      - name: Test provider-store factory guard negative controls
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_provider_store_factory.py'
       - name: Test type-name collision ratchet
         run: python3 -m unittest discover -s tests/scripts -p 'test_type_name_collisions.py'
       - name: Test cloud-emulator image contract
@@ -927,6 +1037,8 @@ jobs:
         run: python3 scripts/check_release_smoke.py
       - name: Test release-evidence negative controls + script verdicts
         run: python3 -m unittest discover -s tests/scripts -p 'test_release_smoke.py'
+      - name: Test SC6 multi-tenant soak harness contracts
+        run: python3 -m unittest discover -s tests/scripts -p 'test_multi_tenant_bed.py'
 
   repository-identity:
     name: Canonical Repository Identity
@@ -983,18 +1095,11 @@ jobs:
     if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.compile == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
+      - uses: ./.github/actions/rust-setup
         with:
+          shared-key: ''  # cache-less toolchain-only setup
           components: rustfmt
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config
+          apt-packages: 'libssl-dev pkg-config'
       - run: cargo fmt --all -- --check
 
   capability-matrix:
@@ -1051,7 +1156,7 @@ jobs:
     if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -1117,22 +1222,12 @@ jobs:
     if: (needs.changes.outputs.sweep == 'true' || needs.changes.outputs.medium_tier == 'true' || needs.changes.outputs.openapi_code_changes == 'true' || needs.changes.outputs.openapi_spec == 'true') && !contains(needs.changes.outputs.reused, ',openapi-spec-drift,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Regenerate OpenAPI spec from handlers (drift gate)
         run: cargo test -p proximadb --test openapi_spec_gen -- --nocapture
       - name: Fail on uncommitted drift in generated OpenAPI spec
@@ -1156,7 +1251,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          go-version-file: clients/go/codegen/go.mod
+          cache-dependency-path: clients/go/codegen/go.sum
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -1215,7 +1311,7 @@ jobs:
     if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.rust_sdk == 'true' || needs.changes.outputs.openapi_spec == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -1266,33 +1362,6 @@ jobs:
   # if the committed copy has drifted from the spec — the same generated-artifact
   # pattern as go-sdk-codegen-drift / ts-sdk-codegen-drift / rust-sdk-codegen-drift
   # / openapi-spec-drift. Regenerate locally with: make gen-python-sdk
-  python-sdk-codegen-drift:
-    name: Python SDK Codegen Drift (TD-126)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    # max 7 min over 14 runs, 2026-10-09..11 (run 37870748694)
-    needs: changes
-    if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.openapi_spec == 'true'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-      # The SDK's own black + isort run the deterministic formatting pass inside
-      # gen.sh, so install them (the generator itself runs in its own pinned
-      # venv that gen.sh provisions from codegen/requirements.txt).
-      - name: Install the SDK's formatters (black + isort)
-        working-directory: clients/python
-        run: pip install -e ".[dev]"
-      - name: Regenerate the Python REST transport from the OpenAPI spec
-        env:
-          PYTHON: python
-        run: make gen-python-sdk
-      - name: Fail on uncommitted drift in the generated Python client
-        run: |
-          git diff --exit-code -- clients/python/src/proximadb_sdk/_generated/ \
-            || (echo "::error::clients/python/src/proximadb_sdk/_generated has drifted from the OpenAPI spec. Run 'make gen-python-sdk' and commit the result." && exit 1)
-
   # ADR-068 D5 — the BLOCKING behavioral SDK gate: drive the shipped Python
   # facade through the real REST transport against a live server (create→insert→
   # search→get→delete). The codegen-drift gates cannot see facade bugs (S2a/S2b
@@ -1308,22 +1377,12 @@ jobs:
     if: (needs.changes.outputs.sweep == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.openapi_spec == 'true' || needs.changes.outputs.sdk_docs == 'true') && !contains(needs.changes.outputs.reused, ',python-sdk-round-trip,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config curl
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "release"
-          add-job-id-key: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+          add-job-id-key: false
+          apt-packages: 'curl libssl-dev pkg-config'
       - name: Build server binary
         run: cargo build --release --package proximadb-server --bin proximadb-server
       - uses: actions/setup-python@v7
@@ -1479,31 +1538,13 @@ jobs:
     if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
+      - uses: ./.github/actions/rust-setup
         with:
           components: clippy
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v2-rust"
           shared-key: "check"
-          add-job-id-key: false
           save-if: false
-      # Clippy is authoritative. TD-079 retired the accumulated root-crate
-      # lint debt (2026-05-28); any new warning fails CI. If a new lint
-      # surfaces from a dependency or toolchain update, prefer fixing it
-      # over re-adding `-A warnings`. Targeted `#[allow(...)]` with an
-      # inline rationale is acceptable for genuinely infallible / large
-      # blast-radius edge cases.
-      # Only lint lib+bins to stay within CI memory limits (--all-targets OOMs).
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run clippy (-D warnings)
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
@@ -1551,7 +1592,9 @@ jobs:
           - { label: "cloud-full",          pkg: proximadb-server, args: "--features cloud-full" }
           - { label: "cloud-full+onnx",     pkg: proximadb-server, args: "--features cloud-full,onnx" }
           # Other gated surfaces invisible to default CI:
-          - { label: "cluster",             pkg: proximadb,        args: "--features cluster" }
+          # Use the existing staged root build after the hosted cluster
+          # runner disconnected without producing a compiler result.
+          - { label: "cluster",             pkg: proximadb,        staged_root: true, args: "--features cluster" }
           # enterprise-catalogs moved to its own path-scoped job
           # (feature-matrix-enterprise-catalogs, same check name) — TD-CITIER-1.
           # Ledger modality durable backend (S2, ADR-071) — the WAL-backed impl is behind the
@@ -1559,7 +1602,9 @@ jobs:
           - { label: "ledger-durable",      pkg: proximadb-ledger, args: "--features durable" }
           # Ledger modality gRPC service (S3, ADR-071) — the ProximaLedgerService + its port wiring
           # are behind the non-default `experimental-ledger` feature on the root crate.
-          - { label: "experimental-ledger", pkg: proximadb,        args: "--features experimental-ledger" }
+          # Stage this check because a local runner-sized cgroup reproduced the
+          # overlapping root library and unit-test compiler OOM.
+          - { label: "experimental-ledger", pkg: proximadb,        staged_root: true, args: "--features experimental-ledger" }
           # rank-onnx BERT tokenizer surface (bert_pair_tokenizing_extractor):
           # the feature is non-default, so two of its tests rotted silently for
           # months (still asserting the pre-#1741 pad-to-max_seq_len contract;
@@ -1570,33 +1615,36 @@ jobs:
           # F2 (ADR-072 D3/D5): the fenced ConditionalKeyStore in the relational insert
           # path is behind the non-default `oltp-integrity` feature; check it compiles so
           # cfg drift in that path is caught (the feature-gated test executes locally).
-          - { label: "oltp-integrity",       pkg: proximadb,        args: "--features oltp-integrity" }
+          - { label: "oltp-integrity",       pkg: proximadb,        staged_root: true, args: "--features oltp-integrity" }
           # Refactor/move coverage: these configurations catch cfg drift hidden
           # by the default build. Keep them in the same mandatory matrix rather
           # than relying on a PR being correctly labelled as mechanical.
-          - { label: "no-default-features",  pkg: proximadb,        args: "--no-default-features" }
+          # Check the supported minimal library shape. Default-dependent
+          # integration targets (for example AXIS) compile in the workspace lane.
+          - { label: "no-default-features", pkg: proximadb, targets: "--lib", args: "--no-default-features" }
           # AXIS cfg feature (TD-AXIS-4 Superseded): default ON; this variant turns
           # it OFF while keeping the other defaults on — the PAX-exact-scan build that
           # excludes the AXIS index engine + its recall/advisor/drift surfaces. Catches
           # cfg drift where axis code leaks out of the `#[cfg(feature = "axis")]` gates.
-          - { label: "no-axis", pkg: proximadb-server, args: "--no-default-features --features sql_frontend,graph-first-sks,unified-facade-routing,canonical-document-store,datafusion-integration,otlp-metering" }
-          - { label: "experimental-engines", pkg: proximadb,        args: "--features experimental-engines" }
+          - { label: "no-axis", pkg: proximadb-server, args: "--no-default-features --features canonical-document-store,datafusion-integration,otlp-metering" }
+          - { label: "experimental-engines", pkg: "proximadb proximadb-embedded",        staged_root: true, args: "--features experimental-engines" }
           # F3v (TD-DELVEC-1): cold-tier deletion vectors — feature-gated PAX flush-path
           # resolver capture. Check it compiles so cfg drift in that path is caught.
-          - { label: "cold-deletion-vectors", pkg: proximadb,      args: "--features cold-deletion-vectors" }
+          - { label: "cold-deletion-vectors", pkg: proximadb,      staged_root: true, args: "--features cold-deletion-vectors" }
           # TD-TQFEAT-1: TurboQuant (ADR-021) is non-default, so no leg compiled it and
           # tests/turboquant_e2e_propagation_test.rs rotted unnoticed against three
           # TraceBuilderInputs changes (egress_bytes, then #863 flattening `plan`, then
           # #1091's object-store meters). The root crate is checked with its tests, and
           # so is each sub-crate that declares the feature: `-p proximadb --tests` builds
           # dependencies as libs only, so their gated #[cfg(test)] code needs its own -p.
-          - { label: "experimental-turboquant", pkg: "proximadb proximadb-quantization-types proximadb-quantization-model proximadb-distance-kernel proximadb-vector proximadb-quantization-kernel", args: "--features experimental-turboquant" }
+          - { label: "experimental-turboquant", pkg: "proximadb proximadb-quantization-types proximadb-quantization-model proximadb-distance-kernel proximadb-vector proximadb-quantization-kernel", staged_root: true, args: "--features experimental-turboquant" }
           # TD-TQFEAT-1 class: three more non-default root features whose gated code
-          # (incl. the onnx-gated service_tests module and cdc-kafka's three
+          # (incl. the ONNX-gated Arrow IPC service test and cdc-kafka's three
           # required-features [[test]] targets) no leg compiled. The server's own
           # `onnx` feature forwards only to proximadb-embedding, so root onnx code
-          # needs this -p proximadb leg.
-          - { label: "onnx-cdc-duckdb",     pkg: proximadb,        args: "--features onnx,cdc-kafka,duckdb" }
+          # needs this -p proximadb leg. A local cgroup reproduced the
+          # overlapping root compiler OOM during this check as well.
+          - { label: "onnx-cdc-duckdb",     pkg: proximadb,        staged_root: true, args: "--features onnx,cdc-kafka,duckdb" }
           # Embedded crate (default, no language bindings) — validates the extracted
           # crate compiles against root at every tier. The full wheel build stays in
           # release-python.yml (heavy pyo3/numpy deps).
@@ -1618,31 +1666,67 @@ jobs:
           - { label: "small-crates",         pkg: "proximadb-mongodb-parser proximadb-catalog-introspection", args: "" }
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install System Dependencies
-        # g++ provides libstdc++ for the onnxruntime (ort) build script.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler g++
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "check"
-          add-job-id-key: false
           save-if: false
-      - name: cargo check -p ${{ matrix.pkg }} --tests ${{ matrix.args }}
+          add-job-id-key: false
+          apt-packages: 'g++ libssl-dev pkg-config protobuf-compiler'
+      - name: Verify release object-store HTTPS features
+        if: matrix.label == 'cloud-full'
+        run: |
+          release_tree=$(cargo tree --locked -p proximadb-server -p proximadb-bench -p proximadb-migrate \
+            --features cloud-full,vendored-openssl --edges normal --prefix none --format '{p} {f}' \
+            -i reqwest@0.13)
+          if ! grep -q '^object_store v' <<< "$release_tree"; then
+            echo "::error::The release object_store no longer uses reqwest 0.13. Update this check for the new transport."
+            exit 1
+          fi
+          features=$(awk '/^reqwest v0\.13\./ && !found {print $3; found=1}' <<< "$release_tree")
+          for required in http2 rustls; do
+            if [[ ",$features," != *",$required,"* ]]; then
+              echo "::error::The object_store reqwest build is missing $required"
+              exit 1
+            fi
+          done
+          if [[ ",$features," == *,__native-tls,* ]]; then
+            echo "::error::The object_store reqwest build selects native TLS instead of rustls"
+            exit 1
+          fi
+      - name: Add swap headroom for the staged root checks
+        if: matrix.staged_root == true
+        run: |
+          sudo fallocate -l 10G /mnt/swapfile-ci
+          sudo chmod 600 /mnt/swapfile-ci
+          sudo mkswap /mnt/swapfile-ci
+          sudo swapon /mnt/swapfile-ci
+      - name: Check the root library before its test harness
+        if: matrix.staged_root == true
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: |
+          echo "Available processors: $(nproc)"
+          free -h
+          # A plain --lib check resolves a different graph. This small
+          # integration target activates the same dev dependencies as --tests
+          # and gives Cargo a reusable normal-library artifact before it
+          # schedules the root unit-test harness.
+          cargo check --jobs 4 -p proximadb --lib --test embedded_service_profile ${{ matrix.args }}
+      - name: cargo check -p ${{ matrix.pkg }} ${{ matrix.targets || '--tests' }} ${{ matrix.args }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          STAGED_ROOT_CHECK: ${{ matrix.staged_root || false }}
+        run: |
           # Batched small-crates entry: check each package sequentially on one runner.
           for pkg in ${{ matrix.pkg }}; do
-            echo "::group::cargo check -p $pkg --tests ${{ matrix.args }}"
-            cargo check -p "$pkg" --tests ${{ matrix.args }}
+            build_jobs=()
+            if [[ "$pkg" == proximadb && "$STAGED_ROOT_CHECK" == true ]]; then
+              # The normal root library is warm. Keep the test harness from
+              # overlapping more than one integration check on this runner.
+              build_jobs=(--jobs 2)
+            fi
+            echo "::group::cargo check ${build_jobs[*]} -p $pkg ${{ matrix.targets || '--tests' }} ${{ matrix.args }}"
+            cargo check "${build_jobs[@]}" -p "$pkg" ${{ matrix.targets || '--tests' }} ${{ matrix.args }}
             echo "::endgroup::"
           done
       # Same compile-is-not-verification rule as the enterprise-catalogs job
@@ -1657,6 +1741,11 @@ jobs:
           else
             cargo test -p proximadb-rank-onnx --features bert-tokenizer
           fi
+      - name: Verify persisted TurboQuant rotation seed compatibility
+        if: matrix.label == 'experimental-turboquant'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: cargo test --locked -p proximadb-vector --features experimental-turboquant --lib rotation_matches_persisted_seed_fixture
       # TD-ORT-1's regression gate: two ONNX sessions through the one shared
       # process environment (a per-crate environment fails the second build for
       # the life of the process). Runs on the leg whose feature set pulls ort.
@@ -1697,32 +1786,13 @@ jobs:
       !contains(needs.changes.outputs.reused, ',feature-matrix-enterprise-catalogs,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler g++
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
+          components: clippy
           shared-key: "check"
-          add-job-id-key: false
           save-if: false
-      # OOM insurance, same as the unit matrix row's "Add swap headroom", and
-      # for the same peak. The "serve enterprise-catalog tests" step builds the
-      # root crate's lib-test binary (`--lib`), whose single-rustc codegen+link
-      # sits near the 16GB hosted-runner ceiling. The runner was OOM-killed
-      # there ("shutdown signal", exit 143) on all three v0.4.1 promotion
-      # attempts (#2052 x2, #2053); `cargo check` had already passed in ~15 min.
-      # The kill is marginal, not deterministic: the same tree passed this job
-      # on #2050, and a cold-cache run has passed without swap. Swap turns
-      # the peak into a slowdown instead of a dead runner. It must stay ahead
-      # of the serve step.
+          add-job-id-key: false
+          apt-packages: 'g++ libssl-dev pkg-config protobuf-compiler'
       - name: Add swap headroom
         run: |
           sudo fallocate -l 12G /mnt/swapfile-ci
@@ -1734,6 +1804,38 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: cargo check -p proximadb --tests --features enterprise-catalogs
+      # Keep the linked harness in this job's target/ for the following test
+      # step. The check cache supplies metadata. Hosted runners have lost
+      # contact during this build; measure pressure with the unit lane's cap.
+      - name: Build enterprise catalog test binary
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          # Sample during the build. A lost runner can never run its EXIT trap.
+          # Report crate names and RSS only. Linker argument lists can be huge.
+          cgroup=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+          report_memory() {
+            date -u
+            awk '/^(MemAvailable|SwapFree):/' /proc/meminfo
+            awk '/^(pswpin|pswpout) /' /proc/vmstat
+            for metric in memory.current memory.peak memory.swap.current memory.swap.peak memory.events memory.pressure; do
+              file="/sys/fs/cgroup${cgroup}/${metric}"
+              if [[ -n "$cgroup" && -r "$file" ]]; then
+                echo "$metric"
+                cat "$file"
+              fi
+            done
+            ps -eww -o rss=,comm=,args= | awk '
+              $2 ~ /^(rustc|rust-lld|ld\.lld|ld|cc1plus)$/ {
+                crate = "-"
+                for (i=3; i<NF; i++) if ($i=="--crate-name") { crate=$(i+1); break }
+                print $1, $2, crate
+              }' | sort -nr | awk 'NR<=4 {print "compiler_rss_KiB", $0}'
+          }
+          (while true; do report_memory; sleep 60; done) &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true; report_memory' EXIT
+          /usr/bin/time -v cargo test -p proximadb --lib --features enterprise-catalogs --no-run --timings
       # TD-V1SUNSET-1 census finding 4: this lane COMPILES enterprise-catalogs
       # but never SERVED it — the /api/v1 path collision survived a green lane.
       # Run the (small, filtered) feature-gated catalog tests so the surface's
@@ -1742,6 +1844,7 @@ jobs:
       - name: serve enterprise-catalog tests (compile is not verification)
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_BUILD_JOBS: "1"
         run: |
           if cargo nextest --version >/dev/null 2>&1; then
             cargo nextest run -p proximadb --lib --features enterprise-catalogs -E 'test(catalog)'
@@ -1757,21 +1860,27 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: cargo clippy -p proximadb --lib --features enterprise-catalogs -- -D warnings
+      - name: Save enterprise test build timings
+        continue-on-error: true  # Diagnostic storage availability is independent of correctness.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: enterprise-catalog-build-timings-${{ github.run_attempt }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 3
 
   rust-security:
     name: Security Audit
     runs-on: ubuntu-24.04
     timeout-minutes: 15  # max 4 min over 14 runs, 2026-10-09..11
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.rust_sdk == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: ''  # cache-less toolchain-only setup
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       # TD-AUDITGATE-1: this job used to be doubly unfailable (`|| echo` under
@@ -1781,7 +1890,9 @@ jobs:
       # (or a yank, which the gate does not track as a class — see the file
       # header) turns this red and blocks the PR.
       - name: Run security audit
-        run: cargo audit -D warnings --no-yanked
+        run: |
+          cargo audit -D warnings --no-yanked
+          cargo audit -D warnings --no-yanked --file clients/rust/codegen/Cargo.lock
 
   python-lint:
     name: Python Lint
@@ -1789,7 +1900,13 @@ jobs:
     timeout-minutes: 25
     # was 15 against a 12.8-min green span (SDK dependency install)
     needs: changes
-    if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true'
+    # TD-CI-8 job census: absorbs python-sdk-codegen-drift (deleted). Same
+    # checkout + setup-python + `pip install -e ".[dev]"` the drift job paid
+    # for separately, and black/isort it needs are installed here anyway.
+    # Gate widened with `openapi_spec`: the drift check's INPUT is the spec,
+    # so a spec-only PR must still re-run it (mandate #15: spec change ⇒
+    # regenerate every SDK in the same PR).
+    if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.openapi_spec == 'true'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -1821,6 +1938,19 @@ jobs:
             src/proximadb_sdk/proto_conversion.py \
             src/proximadb_sdk/integrations/ \
             || echo "::warning::mypy type checking found issues"
+
+      # TD-CI-8 job census: the former python-sdk-codegen-drift job, folded in.
+      # The SDK's own black + isort run the deterministic formatting pass inside
+      # gen.sh, so install them (the generator itself runs in its own pinned
+      # venv that gen.sh provisions from codegen/requirements.txt).
+      - name: Regenerate the Python REST transport from the OpenAPI spec (TD-126 drift)
+        env:
+          PYTHON: python
+        run: make gen-python-sdk
+      - name: Fail on uncommitted drift in the generated Python client
+        run: |
+          git diff --exit-code -- clients/python/src/proximadb_sdk/_generated/ \
+            || (echo "::error::clients/python/src/proximadb_sdk/_generated has drifted from the OpenAPI spec. Run 'make gen-python-sdk' and commit the result." && exit 1)
 
   # ShellCheck + actionlint on the packaging gate scripts and the release
   # workflows, wired into ci-success.needs so a red lane BLOCKS (review F1:
@@ -1869,7 +1999,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          go-version-file: clients/go/go.mod
+          cache-dependency-path: clients/go/go.sum
       - name: Run go vet
         working-directory: clients/go
         run: go vet ./...
@@ -1930,13 +2061,9 @@ jobs:
     if: needs.changes.outputs.sweep == 'true' || needs.changes.outputs.rust_sdk == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
+      - uses: ./.github/actions/rust-setup
         with:
+          shared-key: ''  # cache-less toolchain-only setup
           components: rustfmt, clippy
       - name: Check formatting
         working-directory: clients/rust
@@ -1990,7 +2117,7 @@ jobs:
 
       # Toolchain setup — one branch per matrix cell
       - if: matrix.setup == 'rust'
-        uses: dtolnay/rust-toolchain@1.99.0
+        uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key (#2502 review). rustup's default is 3.
         env:
@@ -2006,7 +2133,8 @@ jobs:
       - if: matrix.setup == 'go'
         uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          go-version-file: clients/go/go.mod
+          cache-dependency-path: clients/go/go.sum
 
       - if: matrix.setup == 'node'
         uses: actions/setup-node@v7
@@ -2068,23 +2196,12 @@ jobs:
         kind: [rest, flight]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install System Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: REST contract gate
         if: matrix.kind == 'rest'
         run: |
@@ -2126,7 +2243,7 @@ jobs:
     if: needs.changes.outputs.spark_jni == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -2241,7 +2358,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15  # max 1 min over 14 runs, 2026-10-09..11
     needs: changes
-    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.td_citations == 'true' || needs.changes.outputs.docs_site == 'true'
+    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.td_citations == 'true' || needs.changes.outputs.docs_site == 'true' || needs.changes.outputs.doc_guards == 'true'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -2279,14 +2396,25 @@ jobs:
       # costs no toolchain here. TD-DOCSITE-1.
       - name: Check no user-facing page is silently unpublished
         run: python3 scripts/check_docs_site_coverage.py
-      - name: Check documentation links
-        run: |
-          echo "Checking for broken links in documentation..."
-          find docs -name "*.md" -o -name "*.adoc" | head -20 || true
-          echo "Documentation validation complete"
+      # Replaces a step that only ran `find docs | head -20` and could never
+      # fail. Per-file bidirectional ratchet over dead link:/xref:/include::
+      # targets and TD/ADR ids that resolve to no live or archived entry
+      # (ADR-098 reconciliation, 2026-11-19). Stdlib only.
+      - name: Check documentation references (dead links, orphan TD/ADR ids)
+        run: python3 scripts/check_doc_references.py
+      - name: Doc-reference guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_doc_references.py'
+      - name: TD/ADR uniqueness guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_td_adr_unique.py'
+      # Advisory: status-of-record docs whose status-as-of tag is older than the
+      # window. Time-driven, so it must never redden develop by itself; it
+      # surfaces drift on every PR instead of only on a local make run.
+      - name: Status-as-of staleness report (advisory)
+        continue-on-error: true
+        run: python3 scripts/check_status_as_of.py
 
   # ============================================================================
-  # COMPILE GATE - lib + test shapes, both REQUIRED, in parallel
+  # COMPILE GATE - workspace lib+bins+tests, REQUIRED
   # ============================================================================
   # Gated ONLY by the comprehensive `compile` path filter (a deliberate SUPERSET
   # of everything `cargo check --workspace` reads: src/**, crates/**, apps/**,
@@ -2309,49 +2437,32 @@ jobs:
   # benches are disabled in Cargo.toml; the rest compile). Examples are still
   # excluded (separate rot).
   rust-compile:
-    name: Rust Compile (${{ matrix.shape }})
+    name: Rust Compile (test)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # max 32 min over 14 runs, 2026-10-09..11 (run 37926571641, `Rust Compile
-    # (test)`), 2 legs (lib/test). An earlier comment said 28 min / 4 legs: 28
-    # understated the window, and the 4 counted the SEPARATE rust-compile-benches
-    # job, whose literal name `Rust Compile (benches)` the prefix also matches.
+    # (test)`). Was a lib/test matrix; the lib leg was REMOVED (TD-CI-8 job
+    # census, strictly-subsumed): `--workspace --lib --bins --tests` compiles
+    # a strict SUPERSET of `--workspace --lib --bins` with the same toolchain,
+    # sccache and cache shape, so the smaller leg bought a faster-grained
+    # failure signal, never extra gate coverage (~12 runner-min per PR back).
+    # Keep the `(test)` display suffix: test fixtures key on the job name.
     needs: changes
     if: needs.changes.outputs.compile == 'true'
     # CARGO_BUILD_JOBS=1: serial compilation keeps peak memory bounded. The
-    # `test` shape compiles every crate's test targets at once and OOM-killed the
-    # runner (exit 143) under default parallelism; serial is the repo's standard
-    # fix for the root-crate test compile (mirrors the rust-test job).
+    # test-target compile OOM-killed the runner (exit 143) under default
+    # parallelism; serial is the repo's standard fix for the root-crate test
+    # compile (mirrors the rust-test job).
     # Job-level CARGO_*/RUST* env is folded into the rust-cache key, so it lives
     # on the build steps instead: a job-level value would give this job a
     # different key from the shape's writer and it would never restore.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shape: lib
-            args: "--workspace --lib --bins"
-          - shape: test
-            args: "--workspace --lib --bins --tests"
     steps:
       - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "check"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
           add-job-id-key: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && matrix.shape == 'test' }}
-
-      # sccache complements rust-cache: caches individual rustc invocations
-      # (content-addressed), so it hits even when the target/ artifact cache misses.
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: actions/cache@v6
         with:
@@ -2364,12 +2475,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
 
-      - name: cargo check ${{ matrix.args }}
+      - name: cargo check --workspace --lib --bins --tests
         env:
           CARGO_BUILD_JOBS: 1
           RUSTC_WRAPPER: sccache
           SCCACHE_DIR: /home/runner/.cache/sccache
-        run: cargo check ${{ matrix.args }}
+        run: cargo check --workspace --lib --bins --tests
 
       - name: sccache stats
         env:
@@ -2391,23 +2502,11 @@ jobs:
     # different key from the shape's writer and it would never restore.
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "check"
-          add-job-id-key: false
           save-if: false
-      # sccache MUST be installed: the check step sets RUSTC_WRAPPER=sccache, so without
-      # the action cargo dies instantly ("could not execute process `sccache`").
-      # The step was missing while the env + stats step were present — the job is
-      # gated on medium_tier, so it only runs on develop→qa promotions and the gap
-      # went unexercised until it hard-failed #1378 across every rerun.
+          add-job-id-key: false
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: actions/cache@v6
         with:
@@ -2437,23 +2536,24 @@ jobs:
   # ============================================================================
   # BUILD - Compile Rust binaries
   # ============================================================================
+  # The dev/release matrix legs are SPLIT into two jobs: on a feat->develop PR
+  # the release leg ran only its setup steps (disk reclaim + checkout + cache
+  # restore + apt install — minutes of runner time, every sampled run) because
+  # its build step was gated off at that tier, and the dev-only consumer steps
+  # sat behind it. The release job now exists only where its artifact has a
+  # consumer (integration-test at the FULL tier), which keeps the required
+  # merge edge there while removing the light-tier no-op entirely.
   rust-build:
-    name: Rust Build (${{ matrix.profile }})
+    name: Rust Build (dev)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     # max 37 min over 14 runs, 2026-10-09..11, 2 legs (dev/release)
     needs: [changes]
     if: (needs.changes.outputs.rust == 'true' && !inputs.skip_tests) && !contains(needs.changes.outputs.reused, ',rust-build,')
-    strategy:
-      matrix:
-        include:
-          - profile: dev
-            args: ""
-            cache: dev-test
-          - profile: release
-            args: "--release"
-            cache: release
     steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
       - name: Reclaim disk space
         # ubuntu-latest ships ~25 GB of preinstalled toolchains this build never
         # uses (Android SDK, .NET, GHC/Haskell, boost). Removing them frees the
@@ -2471,44 +2571,24 @@ jobs:
           echo "Disk after reclaim:"; df -h /
 
       - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
-          shared-key: ${{ matrix.cache }}
-          add-job-id-key: false
+          shared-key: "dev-test"
           save-if: false
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Build All Binaries
-        # feat->develop (medium_tier=false): skip the release leg's ~30m compile —
-        # the dev build + clippy + test-compile already cover correctness, and the
-        # release binary artifact is only consumed at qa->main (integration-test,
-        # extensive). dev always runs; release runs at develop->qa+ (medium_tier).
-        if: matrix.profile == 'dev' || needs.changes.outputs.medium_tier == 'true'
         # TD-079 retired the root-crate lint debt 2026-05-28 — no
         # `-A warnings` override needed. Cargo build doesn't fail on
         # warnings by default; the rust-clippy job is the authoritative
         # lint gate.
         run: |
-          cargo build ${{ matrix.args }} \
+          cargo build \
             -p proximadb-server \
             -p proximadb-bench \
             -p proximadb-migrate
 
       - name: Verify critical drainer lifecycle (real server)
-        if: matrix.profile == 'dev'
         env:
           RUST_MIN_STACK: "8388608"
         # Subprocess isolation is owned by this suite. Reuse the dev server
@@ -2516,20 +2596,102 @@ jobs:
         run: cargo test -p proximadb-server --test drainer_lifecycle_integration_test -- --test-threads=1
 
       - name: Verify cold backup/restore round trip (real server)
-        if: matrix.profile == 'dev'
         env:
           RUST_MIN_STACK: "8388608"
         # Backup refuses under a live server (ownership lease), then a stopped
         # server's roots round-trip byte-identical through wipe + restore.
         run: cargo test -p proximadb-server --test cold_backup_restore -- --test-threads=1
 
+      - name: Verify the WAL-mode volume check (real server)
+        env:
+          RUST_MIN_STACK: "8388608"
+        # TD-METERDIR-1 step 13: with collection data on an object store and a
+        # declared local_volume WAL mode, the server refuses to start without a
+        # volume that holds the WAL root; the named override boots with a
+        # warning.
+        run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
+
+      - name: Verify acknowledged PerBatch writes survive server SIGKILL
+        env:
+          RUST_MIN_STACK: "8388608"
+        # ADR-069 D5 / TD-WAL-1 S5: N PerBatch-fsynced batches, SIGKILL the
+        # server mid-stream, restart on the same volume, every acknowledged record
+        # is readable (RPO 0). The SIGKILL test is #[ignore]d (it spawns the
+        # server subprocess), so --include-ignored; it ran in no lane before
+        # 2026-12-02. Green 3/3 locally (~13 s of test time).
+        run: cargo test -p proximadb-server --test wal_fsync_crash_recovery -- --include-ignored --test-threads=1
+
+      - name: Server binary unit tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        # The server binary's own unit tests (apps/proximadb-server/src): the
+        # WAL-mode decision and its override, the durable-locations record and
+        # the writer epoch. No step ran them before 2026-11-30.
+        run: cargo test -p proximadb-server --bin proximadb-server
+
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  rust-build-release:
+    name: Rust Build (release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    needs: [changes]
+    # TD-CI-8 #5: FULL-tier only — the artifact's sole consumer is
+    # `integration-test` (extensive), so at develop->qa this job built three
+    # release binaries nobody downloaded (30-60 runner-min per promotion).
+    # The qa-tier release-compile proof is intentionally dropped: type-level
+    # correctness is covered by check/clippy/tests/feature-matrix; the
+    # release link/codegen proof runs at qa->main, before the release cut.
+    if: (needs.changes.outputs.rust == 'true' && needs.changes.outputs.extensive == 'true' && !inputs.skip_tests) && !contains(needs.changes.outputs.reused, ',rust-build-release,')
+    steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - name: Reclaim disk space
+        run: |
+          echo "Disk before reclaim:"; df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "Disk after reclaim:"; df -h /
+
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "release"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Build Release Binaries
+        run: |
+          cargo build --release \
+            -p proximadb-server \
+            -p proximadb-bench \
+            -p proximadb-migrate
+
       - name: Upload Server Binary
-        if: matrix.profile == 'release' && needs.changes.outputs.medium_tier == 'true'
+        # Consumed by `integration-test` (FULL tier, SDK/server integration).
         uses: actions/upload-artifact@v7
         with:
           name: proximadb-server-linux-x64
           path: target/release/proximadb-server
           retention-days: 1
+
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   rust-test:
     name: Rust Tests (${{ matrix.test-type }})
@@ -2574,6 +2736,9 @@ jobs:
       # instead of disarming to green.
       REQUIRE_PROTOC: "1"
     steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
       - name: Reclaim disk space
         # ubuntu-latest ships ~25 GB of preinstalled toolchains this build never
         # uses (Android SDK, .NET, GHC/Haskell, boost). Removing them frees the
@@ -2591,31 +2756,12 @@ jobs:
           echo "Disk after reclaim:"; df -h /
 
       - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && matrix.test-type == 'unit' }}
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-
-      # Unit tests run under nextest for process-per-test isolation: the suite
-      # has tests that touch process-global statics (WAL registry, metadata
-      # provider, request-id counter) and race under libtest's shared-process
-      # parallelism. nextest gives each test its own process. Doc tests stay on
-      # `cargo test` (nextest does not run doc tests).
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Install nextest
         if: matrix.test-type == 'unit'
         uses: taiki-e/install-action@nextest
@@ -2647,6 +2793,13 @@ jobs:
             CARGO_BUILD_JOBS=1 cargo nextest run --lib --profile unit --test-threads=2
           else
             cargo test --doc -- --test-threads=4
+          fi
+
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # ============================================================================
@@ -2702,32 +2855,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Full history so affected_crates.py's `git diff origin/develop...HEAD`
-          # (three-dot, merge-base) resolves across a large develop→main gap.
           fetch-depth: 0
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
-
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
       - name: Affected-only fast unit check
         run: |
           set -euo pipefail
@@ -2781,38 +2916,12 @@ jobs:
       !contains(needs.changes.outputs.reused, ',object-store-emulator-tests,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
-          # Restores dev-test read-only (same dev profile; the object-store
-          # crate's cloud features rebuild only what they change). This job
-          # never runs on a develop push, so a key of its own would never be
-          # written.
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      # Authenticated pulls. The emulator images (Azurite, LocalStack, fake-gcs)
-      # come from Docker Hub, and an ANONYMOUS pull is rate-limited per IP across
-      # every job on the runner fleet -- so these jobs fail with
-      # "toomanyrequests: You have reached your unauthenticated pull rate limit"
-      # and exit 125 within ~90 seconds, before any compilation, for reasons
-      # entirely unrelated to the change under test. `publish-image.yml` already
-      # authenticates with these same secrets; these jobs simply never did.
-      # TD-CI-6 records the merge-blocking shape of this class: these jobs are in
-      # `ci-success`'s needs, so a rate-limited pull blocks the required check.
-      #
-      # continue-on-error so a fork PR, which cannot read secrets, still falls
-      # back to an anonymous pull rather than failing on the login itself.
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Log in to Docker Hub (raises the pull rate limit)
         continue-on-error: true
         uses: docker/login-action@v4
@@ -2834,33 +2943,44 @@ jobs:
   # CARGO_BUILD_JOBS=1 (in the script) for the 16GB-runner OOM cliff. Path-gated
   # (skipped otherwise) and in ci-success.needs so it gates when it runs.
   object-store-restart-recovery:
-    name: Object-store restart recovery (Azurite)
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    # The `--restart` scope (scripts/run_cloud_emulator_tests.sh) builds 3 test
-    # targets across distinct cloud feature sets (azure; aws,azure,gcp) at
-    # CARGO_BUILD_JOBS=1 (OOM-safe on the 16GB runner). No other CI job builds
-    # these feature sets, so they are always a COLD compile. Measured step span
-    # 129.8 min, not the ~85-90 an earlier note claimed, which is why 150 was
-    # only 1.16x. Bumped again to 200 for
-    # headroom. (Efficiency follow-up: warm these feature sets in a shared
-    # earlier job, or split the contract test out of --restart.)
-    timeout-minutes: 200
-    # was 150 against a measured 129-min step span (1.16x) -- a TIGHTER ratio
-    # than the 45-vs-43 docker-build case this PR exists to fix.
+    # TD-CI-8: the server integration target and root lib-test both build with
+    # Azure, but the lib-test compiles the root again with cfg(test). Separate
+    # them onto fresh runners. Each runner also reports independent compile,
+    # fixture setup, and test execution steps.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: server
+            name: Object-store restart recovery (Azurite)
+          - suite: library
+            name: Object-store library contracts (Azurite)
+    timeout-minutes: 100
     needs: [changes]
-    # TD-CITIER-1: path-scoped on feat->develop (widened filter), and
-    # UNCONDITIONAL at develop->qa / qa->main (`medium_tier`) so no promotion
-    # can skip the process-boundary restart proof.
+    # TD-CITIER-1: path-scoped on feat->develop (widened filter).
+    # TD-CI-8 #2 (2026-11-21): the promotion arm is GONE — at develop->qa and
+    # qa->main the process-boundary restart proof (server restarts on Azure
+    # AND S3, strictly more than this job's Azure-only arm, PLUS the four
+    # TD-CACHE-7 lib contracts moved intact) runs in qa-gate's
+    # `objstore-restart-qa-tier`, which is REQUIRED via the `QA Gate Success`
+    # aggregate (branch protection flipped 2026-11-21). Running both compiled
+    # the azure/cloud-full server graphs twice per promotion. This job now
+    # exists for the feat->develop early proof only, gated on the restart
+    # path filter.
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
-      (needs.changes.outputs.medium_tier == 'true' ||
-       needs.changes.outputs.object_store_restart_changes == 'true') &&
+      needs.changes.outputs.object_store_restart_changes == 'true' &&
       !contains(needs.changes.outputs.reused, ',object-store-restart-recovery,')
     # Job-level CARGO_*/RUST* env is folded into the rust-cache key, so it lives
     # on the build steps instead: a job-level value would give this job a
     # different key from the shape's writer and it would never restore.
     steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
       - name: Reclaim disk space
         run: |
           echo "Disk before reclaim:"; df -h /
@@ -2871,17 +2991,8 @@ jobs:
             /usr/local/.ghcup \
             /usr/local/share/boost || true
           echo "Disk after reclaim:"; df -h /
-      # The `--restart` scope compiles the full root `proximadb` crate as
-      # `proximadb-server` under a single rustc invocation (CARGO_BUILD_JOBS=1).
-      # Its peak (type-check + monomorphization + codegen of the 940-file crate
-      # with the azure object_store generics) exceeds the runner's 16GB RAM, and
-      # ubuntu-latest ships with NO swap — so the peak OOM-kills mid-compile
-      # (observed: dies ~64 min in, still compiling dev-deps, test never runs).
-      # Root cause is the monolithic root crate (tracked for decomposition); the
-      # immediate mitigation mirrors the unit-matrix job (the "Add swap headroom"
-      # step below this): 12G of swap on the big ephemeral /mnt disk turns the
-      # residual spike into a slowdown instead of a dead runner. jobs stays 1
-      # (the established OOM-safe setting; jobs=2 would re-risk the kill).
+      # The full root crate's peak memory can exceed the runner's 16 GiB.
+      # Retain the serial compile and 12 GiB of swap on the ephemeral disk.
       - name: Add swap headroom
         run: |
           sudo fallocate -l 12G /mnt/swapfile-ci
@@ -2890,60 +3001,67 @@ jobs:
           sudo swapon /mnt/swapfile-ci
           free -h
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: actions/cache@v6
         with:
           path: /home/runner/.cache/sccache
-          key: sccache-restart-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-restart-${{ runner.os }}-
-      # Authenticated pulls. The emulator images (Azurite, LocalStack, fake-gcs)
-      # come from Docker Hub, and an ANONYMOUS pull is rate-limited per IP across
-      # every job on the runner fleet -- so these jobs fail with
-      # "toomanyrequests: You have reached your unauthenticated pull rate limit"
-      # and exit 125 within ~90 seconds, before any compilation, for reasons
-      # entirely unrelated to the change under test. `publish-image.yml` already
-      # authenticates with these same secrets; these jobs simply never did.
-      # TD-CI-6 records the merge-blocking shape of this class: these jobs are in
-      # `ci-success`'s needs, so a rate-limited pull blocks the required check.
-      #
-      # continue-on-error so a fork PR, which cannot read secrets, still falls
-      # back to an anonymous pull rather than failing on the login itself.
-      - name: Log in to Docker Hub (raises the pull rate limit)
-        continue-on-error: true
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Prove full-server restart recovery over Azurite (adls://)
-        # docker + aws/az CLIs preinstalled on ubuntu-latest; the script starts
-        # Azurite and runs catalog_wal_and_sst_survive_fresh_local_disks.
+          key: sccache-restart-${{ matrix.suite }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            sccache-restart-${{ matrix.suite }}-${{ runner.os }}-
+            sccache-restart-${{ runner.os }}-
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      # Run 44742091797, attempt 3, spent about 16 min on the server build and
+      # 19 min on the library build. Allow headroom for cold-cache runners.
+      - name: Build the Azure ${{ matrix.suite }} tests
+        timeout-minutes: 60
         env:
+          AZURITE_SUITE: ${{ matrix.suite }}
           RUSTC_WRAPPER: sccache
           SCCACHE_DIR: /home/runner/.cache/sccache
-        run: bash scripts/run_cloud_emulator_tests.sh --restart
+        run: /usr/bin/time -v bash scripts/run_cloud_emulator_tests.sh --restart "build-$AZURITE_SUITE" "$RUNNER_TEMP/proximadb-restart"
+      - name: Start Azurite and create the test container
+        timeout-minutes: 5
+        run: bash scripts/run_cloud_emulator_tests.sh --restart setup "$RUNNER_TEMP/proximadb-restart"
+      - name: Run the ${{ matrix.suite }} tests over Azurite (adls://)
+        timeout-minutes: 15
+        env:
+          AZURITE_SUITE: ${{ matrix.suite }}
+        run: bash scripts/run_cloud_emulator_tests.sh --restart "test-$AZURITE_SUITE" "$RUNNER_TEMP/proximadb-restart"
+      - name: Stop Azurite
+        if: always()
+        timeout-minutes: 2
+        run: bash scripts/run_cloud_emulator_tests.sh --restart cleanup "$RUNNER_TEMP/proximadb-restart"
+
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Targeted integration tests based on changed components
   rust-integration-test-storage:
     name: Rust Integration Tests (storage)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: [changes, rust-build]
+    # 60, like the other integration lanes. At 45 this job was cancelled in
+    # all three attempts of one pull request's run (46790144283), at 45.2,
+    # 45.2 and 45.3 minutes. The storage tests passed each time, after 30.9,
+    # 32.5 and 31.4 minutes, and the next step was cut off 13.6, 11.7 and
+    # 13.1 minutes in. A rerun cannot fix a limit that is reached every time.
+    timeout-minutes: 60
+    # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
+    # nothing here downloads its artifact; the lane compiles its own tests
+    # from the shared dev-test rust-cache shape. The edge only serialized
+    # this lane (the run's last-to-finish job) behind Rust Build (dev) for
+    # no artifact; start it as soon as change detection finishes.
+    needs: [changes]
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
@@ -2953,25 +3071,12 @@ jobs:
       !contains(needs.changes.outputs.reused, ',rust-integration-test-storage,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      # ADR-097 D3 / TD-SEAM-1: external Iceberg read-back gate. Pinned readers
-      # that are NOT ProximaDB read a pgwire-materialized table back value-for-
-      # value (tests/iceberg_interop_e2e.rs -> scripts/iceberg_readback.py).
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Set up Python (Iceberg read-back readers)
         uses: actions/setup-python@v7
         with:
@@ -2998,7 +3103,7 @@ jobs:
           # (TD-RDSTRAT-14 / #2419: create refuses unpersisted properties, the
           # PATCH route is gone). It was in NO lane, so those assertions never
           # gated — a re-added route or a relaxed guard would have shipped.
-          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/embedded_tenant_context.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/mlflow_run_store_test.rs tests/iceberg_interop_e2e.rs; do
+          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/mlflow_run_store_test.rs tests/iceberg_interop_e2e.rs; do
             if [ -f "$test_file" ]; then
               test_name=$(basename "$test_file" .rs)
               echo "Running $test_name..."
@@ -3016,6 +3121,24 @@ jobs:
               fi
             fi
           done
+      - name: Verify embedded tenant isolation
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test -p proximadb-embedded --test embedded_tenant_context -- --test-threads=1
+      - name: Verify external file tables on 2 MiB worker stacks
+        env:
+          RUST_MIN_STACK: "2097152"
+        run: |
+          cargo test --test external_table_pgwire_e2e --test pinned_iceberg_pgwire_e2e --test pinned_iceberg_datafusion_e2e -- --test-threads=1
+      - name: Verify retained Delta checkpoint replay over pgwire
+        env:
+          RUST_MIN_STACK: "2097152"
+        run: |
+          python -m pip install "deltalake==1.6.6" "pyarrow==26.0.1"
+          fixture=$(mktemp -d "$RUNNER_TEMP/delta-checkpoint.XXXXXXXX")
+          python scripts/bench/build_delta_checkpoint_fixture.py "$fixture"
+          TPC_DELTA_CHECKPOINT_FIXTURE="$fixture" PROXIMADB_EXTERNAL_TABLE_ROOTS="file://$fixture" \
+            cargo test --test pinned_iceberg_pgwire_e2e -- pinned_delta_checkpoint_replay --ignored --exact
 
   # TD-MLOPS-1 slice 2: real-client MLflow conformance ratchet. Builds the
   # server, spawns it with PROXIMADB_MLFLOW_COMPAT_ENABLE=1, and drives the
@@ -3041,20 +3164,12 @@ jobs:
       PROXIMADB_MLFLOW_COMPAT_ENABLE: "1"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Build server binary (with MLflow UI feature)
         run: cargo build -p proximadb-server --features mlflow-ui
       - name: Set up Python
@@ -3169,22 +3284,14 @@ jobs:
       !contains(needs.changes.outputs.reused, ',rust-integration-test-authz,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Check embedded against the ABAC-enabled root
+        run: cargo check -p proximadb-embedded --tests --features abac-policy
       - name: Run Authorization E2E (live transports)
         env:
           RUST_MIN_STACK: "8388608"
@@ -3195,9 +3302,9 @@ jobs:
           # is swallowed and the job reports red with no diagnostic — which is
           # exactly what happened on the first run of this lane.
           status=0
-          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test auth_failclosed_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
+          output=$(cargo test --features abac-policy --test abac_relational_transport_e2e --test abac_rest_record_search_integration_test --test abac_vector_pushdown_integration_test --test auth_failclosed_e2e --test multi_tenant_ownerless_create_e2e -- --test-threads=1 --nocapture 2>&1) || status=$?
           echo "$output"
-          if echo "$output" | grep -qE "running 0 tests"; then
+          if grep -qE "running 0 tests" <<< "$output"; then
             echo "::error::the authz e2e suite compiled to ZERO tests - the abac-policy feature is not enabled, so this job verified nothing."
             exit 1
           fi
@@ -3210,7 +3317,12 @@ jobs:
     # was 45; green spans reach 30-34 min across the integration legs, plus a
     # few minutes of per-run link for the merged `integration` target (its
     # test binary is never in the rust-cache; watch first runs for OOM)
-    needs: [changes, rust-build]
+    # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
+    # nothing here downloads its artifact; the lane compiles its own tests
+    # from the shared dev-test rust-cache shape. The edge only serialized
+    # this lane (the run's last-to-finish job) behind Rust Build (dev) for
+    # no artifact; start it as soon as change detection finishes.
+    needs: [changes]
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
@@ -3220,22 +3332,12 @@ jobs:
       !contains(needs.changes.outputs.reused, ',rust-integration-test-query,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run Query Integration Tests
         env:
           # Match the QA recall lane and the hardened server runtime: the
@@ -3244,8 +3346,12 @@ jobs:
           # step, not the job: job-level RUST* env changes the rust-cache key.
           RUST_MIN_STACK: "8388608"
         run: |
+          # Overlapping globs selected query_cache_test three times. Preserve
+          # first-match order and run each target once with the same stack.
+          declare -A ran_query_target=()
           for test_file in tests/*query*.rs tests/*federated*.rs tests/*cache*.rs tests/filtered_ann_recall_bands.rs tests/query_cache_test.rs tests/vector_ann_recall_e2e.rs tests/retrieval_quality_gates.rs tests/nl_translate_eval.rs; do
-            if [ -f "$test_file" ]; then
+            if [[ -f "$test_file" && -z "${ran_query_target[$test_file]:-}" ]]; then
+              ran_query_target["$test_file"]=1
               test_name=$(basename "$test_file" .rs)
               echo "Running $test_name..."
               cargo test --test "$test_name" -- --test-threads=1
@@ -3285,37 +3391,16 @@ jobs:
     # RUST* env changes the rust-cache key (see the rust-compile job).
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      # TD-182 P0: the multi-modal pgwire VALUE-ACCURACY suite — these e2e tests
-      # assert exact result values (and the merged cold-path aggregates), not just
-      # clean execution, so they catch silent wrong-answer regressions the
-      # conformance ratchets miss. Run with --test-threads=1: they toggle the
-      # PROXIMADB_OLAP_DELTA_MERGE process env between awaited queries, so they
-      # must not run concurrently within one process.
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run pgwire accuracy e2e
         env:
-          # TD-STACK-1 mitigation: the document/JSON pgwire path carries a latent
-          # ~2 MB-deep recursion that overflows tokio's default worker stacks
-          # (document_json_pgwire_e2e + events_tsbs_pgwire_e2e SIGABRT; bisect
-          # landed on a pure-function commit — a code-layout straw, not the
-          # cause). tokio workers are std threads and honor RUST_MIN_STACK when
-          # no explicit stack size is set; 16 MiB is empirically green. Remove
-          # once the recursion itself is fixed (see TD-STACK-1).
+          # TD-STACK-1: keep the 16 MiB budget for targets whose stack
+          # requirements have yet to be measured individually.
           RUST_MIN_STACK: "16777216"
         run: |
           # native_tpch_q18_q20_e2e joined this list when TD-CONV-1 closed: the
@@ -3345,8 +3430,10 @@ jobs:
             pgwire_insert_props_e2e \
             pgwire_psql_introspection_e2e \
             pgwire_cancel_e2e \
+            pgwire_sqlstate_e2e \
             pgwire_relational_native_read_after_write_e2e \
             pgwire_td064_write_tenant_isolation_e2e \
+            pgwire_single_tenant_legacy_using_is_unchanged_e2e \
             native_route_pgwire_e2e \
             native_join_pgwire_e2e \
             rel_agg_arith_projection_e2e \
@@ -3373,6 +3460,12 @@ jobs:
             if [ "$test_name" = "pgwire_fk_referential_actions_e2e" ]; then
               cargo test --test "$test_name" -- --test-threads=1 --skip pgwire_cascade_recurses
             else
+              case "$test_name" in
+                document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e|pgwire_crossmodal_join_e2e)
+                  RUST_MIN_STACK=2097152 cargo test --test "$test_name" -- --test-threads=1
+                  continue
+                  ;;
+              esac
               cargo test --test "$test_name" -- --test-threads=1
             fi
           done
@@ -3382,7 +3475,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # was 45; green spans reach 30-34 min across the integration legs
-    needs: [changes, rust-build]
+    # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
+    # nothing here downloads its artifact; the lane compiles its own tests
+    # from the shared dev-test rust-cache shape. The edge only serialized
+    # this lane (the run's last-to-finish job) behind Rust Build (dev) for
+    # no artifact; start it as soon as change detection finishes.
+    needs: [changes]
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
@@ -3392,22 +3490,12 @@ jobs:
       !contains(needs.changes.outputs.reused, ',rust-integration-test-graph,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run Graph Integration Tests
         run: |
           for test_file in tests/*graph*.rs; do
@@ -3417,38 +3505,34 @@ jobs:
               cargo test --test "$test_name" -- --test-threads=1
             fi
           done
+      - name: Verify embedded code graph parity
+        run: cargo test -p proximadb-embedded --test embedded_code_graph_parity_e2e -- --test-threads=1
 
-  rust-integration-test-cluster:
-    name: Rust Integration Tests (cluster)
+  # Both suites use identical change selectors, runner image, features,
+  # cache, stack and serial execution. Keep one target/ on the runner so
+  # the second suite links its own tests against the compiled dependencies.
+  # A reusable success on this job proves both suites ran together.
+  rust-integration-test-cluster-api:
+    name: Rust Integration Tests (cluster and API)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    # was 45; green spans reach 30-34 min across the integration legs
-    needs: [changes, rust-build]
+    timeout-minutes: 75
+    needs: [changes]
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
       needs.changes.outputs.rust == 'true' &&
       (needs.changes.outputs.network_changes == 'true' ||
        needs.changes.outputs.core_changes == 'true') &&
-      !contains(needs.changes.outputs.reused, ',rust-integration-test-cluster,')
+      !contains(needs.changes.outputs.reused, ',rust-integration-test-cluster-api,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
+        id: setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run Cluster Integration Tests
         run: |
           for test_file in tests/*cluster*.rs tests/*distributed*.rs; do
@@ -3458,58 +3542,17 @@ jobs:
               cargo test --test "$test_name" -- --test-threads=1
             fi
           done
-
-  # Functional regression for the REST API surfaces documented in the OpenAPI
-  # spec (time-series TD-TS-1, external collections Phase 8 F5). These exercise
-  # the REAL store (full round-trips) — the router-level drift gate only checks
-  # route existence, and `build_test_app_state`'s embedded profile cannot do
-  # write→read round-trips. The former tdd.yml ran the broader REST suite only
-  # at qa→main, and only advisorily (continue-on-error; deleted in CI redesign
-  # PR1), so without this job these surfaces had NO functional coverage. Runs on network/core
-  # changes; skipped⇒pass in ci-success, so it gates only when it runs.
-  # (CDC REST `/changes` is route-covered by the drift gate; its functional
-  # round-trip needs the full server + is exercised by the cdc-kafka-gated
-  # `cdc_*` tests — a deliberate, narrower scope.)
-  rust-integration-test-api:
-    name: Rust Integration Tests (api surface)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: [changes, rust-build]
-    if: |
-      !inputs.skip_tests &&
-      needs.changes.outputs.test_tier == 'true' &&
-      needs.changes.outputs.rust == 'true' &&
-      (needs.changes.outputs.network_changes == 'true' ||
-       needs.changes.outputs.core_changes == 'true') &&
-      !contains(needs.changes.outputs.reused, ',rust-integration-test-api,')
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v2-rust"
-          shared-key: "dev-test"
-          add-job-id-key: false
-          save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
       - name: Run API Surface Integration Tests
+        # Each suite previously ran independently. Collect both results when
+        # the cluster suite fails, provided setup succeeded and CI is active.
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           # Explicitly named only — verify each passes before adding (these were
           # not previously in any CI glob). Add the cdc_* / external_collection_bm25
           # tests as follow-ups once verified (cdc_* require the cdc-kafka feature).
           for test_name in tst_integration_test external_collection_index_in_place_test; do
-            if [ -f "tests/${test_name}.rs" ]; then
-              echo "Running $test_name..."
-              cargo test --test "$test_name" -- --test-threads=1
-            fi
+            echo "Running $test_name..."
+            cargo test --test "$test_name" -- --test-threads=1
           done
 
   # Lane-coverage burn-down (ranked cleanup item 7). These integration
@@ -3520,11 +3563,23 @@ jobs:
   # build, in its own job so it runs alongside the other lanes rather than
   # lengthening them. Do not add a target without running it green first;
   # the failing and vacuous never-run targets are tracked in TD-LANECOV-1.
+  # Added 2026-12-02, each run green locally first (2-3 runs): the tenant-
+  # isolation targets grpc_td121/grpc_td135/search_collection_tenant_scope/
+  # v2_metadata_filter_enforcement (12 tests, ~55 s), documents_convergence_e2e
+  # (its metering test rewritten), and tpc_perf_ledger_e2e's non-ignored tests
+  # (~8 s; includes the TD-SPINE-4 G6 evidence test
+  # manifest_levers_cut_footer_gets_over_pgwire — the advisory perf job runs
+  # only the file's --ignored harnesses).
   rust-integration-test-burndown:
     name: Rust Integration Tests (burn-down)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    needs: [changes, rust-build]
+    # TD-CITIER-1 precedent (rust-test, authz): NO `rust-build` in needs —
+    # nothing here downloads its artifact; the lane compiles its own tests
+    # from the shared dev-test rust-cache shape. The edge only serialized
+    # this lane (the run's last-to-finish job) behind Rust Build (dev) for
+    # no artifact; start it as soon as change detection finishes.
+    needs: [changes]
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
@@ -3534,6 +3589,9 @@ jobs:
       # This is the first lane that builds many root-crate test binaries in
       # ONE cargo invocation (64; ~6 GB of binaries locally). Same disk and
       # memory mitigations as the other large-build jobs (#2502 review).
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
       - name: Reclaim disk space
         run: |
           echo "Disk before reclaim:"; df -h /
@@ -3553,24 +3611,13 @@ jobs:
           sudo swapon /mnt/swapfile-ci
           free -h
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
       - name: Run burn-down integration targets
         env:
           # Several targets boot a full server in a dev-profile build; same
@@ -3593,7 +3640,7 @@ jobs:
           # pristine develop) is the likely family. The binary's other tests
           # (all-engine search matrix) keep gating. Rabitq -E precedent: the
           # unit lane's slow synthetic recall ratchet.
-          cargo nextest run -p proximadb --profile integration --retries 0 \
+          cargo nextest run -p proximadb -p proximadb-embedded --profile integration --retries 0 \
               -E 'not test(test_multiple_flush_cycles_all_engines)' \
               --test agent_memory_ingest_e2e \
               --test arrow_native_format_integration_test \
@@ -3611,16 +3658,20 @@ jobs:
               --test discovery_drift_watcher_e2e \
               --test discovery_job_republish_test \
               --test distance_metric_consistency_test \
+              --test documents_convergence_e2e \
               --test dual_mode_integration_test \
               --test embedded_engine_parity_test \
               --test embedded_service_profile \
               --test engine_safety_test \
+              --test engine_ttl_conformance_test \
               --test eventlog_integration_test \
               --test example_using_new_utilities \
               --test external_collection_bm25_e2e_test \
               --test filesystem_compat \
               --test fp16_centroid_test \
               --test grpc_methods_test \
+              --test grpc_td121_relational_tenant_isolation_e2e \
+              --test grpc_td135_relational_write_tenant_isolation_e2e \
               --test helix_integration_test \
               --test hmgi_integration_test \
               --test ivf_ingest_asymptotic_test \
@@ -3649,134 +3700,69 @@ jobs:
               --test route_cost_offline_eval \
               --test route_cost_override_pgwire_eval \
               --test route_geometry_calibration_e2e \
+              --test search_collection_tenant_scope_e2e \
               --test sks_fixtures_test \
               --test sks_integration_test \
               --test small_batch_brute_force_test \
+              --test spine6_one_planner_parity_e2e \
               --test td134_keu_rbac_e2e \
               --test tdd_infrastructure_test \
               --test test_zero_copy_verification \
               --test text_column_integration_test \
               --test tier_transition_invalidation_test \
+              --test tpc_perf_ledger_e2e \
               --test trace_lifecycle_integration_test \
               --test trace_pipeline_integration_test \
               --test transaction_integration_test \
               --test typed_memory_test \
-              --test v2_evaluation_chain_integration_test
+              --test v2_evaluation_chain_integration_test \
+              --test v2_metadata_filter_enforcement_test
 
-  rust-coverage:
-    name: Code Coverage
-    runs-on: ubuntu-24.04
-    # FULL tier only (qa -> main). rust-test runs at the MEDIUM tier (qa), but
-    # coverage is expensive, so gate it to the main-promotion gate explicitly.
-    needs: [changes, rust-test]
-    # TD-CITIER-2: a `rust-test` SKIPPED because the reuse step proved it green
-    # on this exact tree must not silently skip coverage (a main-only extra)
-    # via the implicit success() of `needs`. Any other skip keeps the old
-    # behavior (skip with it).
-    if: >-
-      !cancelled() && needs.changes.result == 'success' &&
-      needs.changes.outputs.extensive == 'true' &&
-      (needs.rust-test.result == 'success' ||
-       (needs.rust-test.result == 'skipped' && contains(needs.changes.outputs.reused, ',rust-test,')))
-    continue-on-error: true
-    # 83 minutes then evicted mid-`Generate Coverage` with no logs uploaded on the
-    # v0.4.0 qa->main promotion -- the runner-OOM signature, not a coverage result.
-    # `cargo tarpaulin --lib` builds the `proximadb` lib-test target: cfg(test)
-    # over ~779k LOC and ~7,100 inline tests, which #1971 identified as the
-    # largest codegen unit in the workspace and fixed for three other jobs with
-    # exactly these three settings. ubuntu-24.04 (this job's runner) ships only
-    # ~2 GiB of swap (measured: 14 GiB total after this step adds 12), so a peak
-    # above ~18GB kills the runner instead of slowing down; debug info is the other
-    # dominant term in rustc peak memory, and nothing here reads a backtrace
-    # symbol. An earlier revision of this change instead removed the job from
-    # `ci-success.needs`, which was wrong twice over: the tiering comment at the
-    # top of this file names coverage as part of the FULL qa->main gate, and
-    # whether `continue-on-error` even lets the aggregator see a `failure` is
-    # unsettled -- so de-gating may have fixed nothing while quietly ensuring the
-    # job can never gate again. Fix the eviction, keep the gate.
-    timeout-minutes: 150
-    # was 120 against a measured 86-min step span (1.4x)
-    # RUSTC_WRAPPER/SCCACHE_DIR live on the cargo steps: job-level CARGO*/RUST*
-    # env is hashed into the rust-cache key (see the policy header). The
-    # CARGO_PROFILE_*_DEBUG=0 this job also set is the workflow-level default.
-    steps:
-      # ubuntu-24.04 ships only ~2 GiB of swap, so a residual peak above ~18GB kills the
-      # runner rather than slowing down. 12G on the big ephemeral /mnt disk,
-      # mirroring the three jobs #1971 fixed and the two that already had it.
-      - name: Add swap headroom
-        run: |
-          sudo fallocate -l 12G /mnt/swapfile-ci
-          sudo chmod 600 /mnt/swapfile-ci
-          sudo mkswap /mnt/swapfile-ci
-          sudo swapon /mnt/swapfile-ci
-          free -h
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
+      - name: Run proximadb-catalog crate tests
         env:
-          RUSTUP_MAX_RETRIES: "10"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "v2-rust"
-          # Restores dev-test read-only: tarpaulin's instrumented build cannot
-          # reuse dev-test's compiled artifacts, but it gets the registry and
-          # build-script outputs, and nothing on a develop push builds an
-          # instrumented shape to write a key of its own.
-          shared-key: "dev-test"
-          add-job-id-key: false
-          save-if: false
-      # sccache complements rust-cache: caches individual rustc invocations
-      # (content-addressed), so it hits even when the target/ artifact cache misses.
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/cache@v6
-        with:
-          path: /home/runner/.cache/sccache
-          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-${{ runner.os }}-
-      - name: Install Dependencies
+          CARGO_BUILD_JOBS: "2"
+        # The catalog crate's own unit and integration tests
+        # (crates/control/proximadb-catalog: 520 tests, ~7 s of test time)
+        # ran in no lane before 2026-12-02: the unit lane runs the root crate
+        # only, and the advisory affected-leaf lane is not gating. Green
+        # locally 2/2 before being added.
+        run: cargo nextest run -p proximadb-catalog --retries 0
+
+      - name: Run proximadb-runtime crate tests
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_DIR: /home/runner/.cache/sccache
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-          cargo install cargo-tarpaulin
-      - name: Generate Coverage
+          CARGO_BUILD_JOBS: "2"
+        # The runtime crate's unit tests hold the tenant-boundary guards: every
+        # unscoped table resolution and every direct default-catalog read must
+        # be listed with a reason (anonymous_identity_guard.rs). No gating lane
+        # ran them for a change outside this crate before 2026-12-05: the unit
+        # lane runs the root crate only, and the advisory affected-leaf lane is
+        # not gating. A red guard therefore stayed unseen on develop after
+        # #2614. Green locally before being added.
+        run: cargo nextest run -p proximadb-runtime --retries 0
+
+      - name: Run proximadb-object-store crate tests
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_DIR: /home/runner/.cache/sccache
-          CARGO_PROFILE_DEV_DEBUG: 0
-          # Serialize crate compilation: the root crate's instrumented test
-          # binary OOM-kills the 16GB runner (exit 143) during the build phase,
-          # before the `|| echo continuing` fallback can run. Same peak-rustc
-          # -memory issue mitigated in the unit-test job.
-          CARGO_BUILD_JOBS: 1
-        run: |
-          # Use --lib only and limit parallelism to avoid OOM on CI runners
-          cargo tarpaulin --lib --timeout 600 \
-            --out xml --out html \
-            --output-dir coverage \
-            --skip-clean \
-            --jobs 2 \
-            --fail-under 60 || echo "Coverage generation failed (may be OOM), continuing"
-      - name: Upload Coverage Report
+          CARGO_BUILD_JOBS: "2"
+        # ADR-100 PR-1: the provider-request meter's fake-provider suite
+        # (per-kind entries, credential-by-exclusion, ownership decorator) lives
+        # in this crate, which the root-only unit lane does not run.
+        run: cargo nextest run -p proximadb-object-store --retries 0
+
+      - name: Run proximadb-object-store crate tests (strict unscoped meter)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          # ADR-100 D3 test-only gate: an unscoped provider request is an
+          # error. strict_unscoped_env_gate_decides_whether_an_unscoped_request_fails
+          # asserts the refusal in this run and the recording in the one above.
+          PROXIMADB_METER_STRICT_UNSCOPED: "1"
+        run: cargo nextest run -p proximadb-object-store --retries 0
+
+      - name: Job timing (report)
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-report
-          path: coverage/
-          retention-days: 30
-      - uses: codecov/codecov-action@v7
-        if: always()
-        with:
-          files: coverage/cobertura.xml
-          fail_ci_if_error: false
-      - name: sccache stats
-        env:
-          SCCACHE_DIR: /home/runner/.cache/sccache
-        run: sccache --show-stats || true
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # ============================================================================
   # PYTHON SDK TESTS
@@ -3910,7 +3896,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     needs: changes
-    if: ${{ !inputs.skip_tests && needs.changes.outputs.python == 'true' }}
+    # `coverage_gate` covers this gate's own inputs (ratchet script, committed
+    # baseline, its tests) so a gate-only PR still runs the gate it edits.
+    if: ${{ !inputs.skip_tests && (needs.changes.outputs.python == 'true' || needs.changes.outputs.coverage_gate == 'true') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -3932,18 +3920,37 @@ jobs:
           # _cov sys.modules-leak failures (the ratchet measures coverage, not
           # pass/fail). OFFLINE unit tests only: filter out `integration` (needs
           # a running server) and `live` (needs an external dependency / network).
+          #
+          # `|| true` no longer buys a free pass: the Ratchet check step below
+          # rejects a MISSING report, and normalize (script-side) rejects a
+          # zero-denominator one. This step additionally rejects a run that
+          # collected/ran NO tests — a coverage JSON from an empty suite is
+          # not evidence of coverage (the empty-report false-green the
+          # 2026-11-20 CI review reproduced).
+          set +e
           pytest tests/unit/ -q -p no:cacheprovider --timeout=120 \
             --cov=proximadb_sdk --cov-report=json:/tmp/sdk-cov.json \
             -m "not integration and not live" \
             --ignore=tests/unit/test_chunking_code_cov.py \
-            --continue-on-collection-errors || true
-          test -f /tmp/sdk-cov.json
+            --continue-on-collection-errors 2>&1 | tee /tmp/sdk-pytest.log
+          pytest_status=${PIPESTATUS[0]}
+          set -e
+          test -f /tmp/sdk-cov.json || { echo "::error::SDK coverage report missing — pytest produced no report"; exit 1; }
+          if grep -qE "no tests ran|collected 0 items" /tmp/sdk-pytest.log; then
+            echo "::error::SDK coverage run selected ZERO tests — this is not coverage evidence"
+            exit 1
+          fi
+          echo "pytest exit $pytest_status (coverage measured, pass/fail owned by python-test)"
       - name: Ratchet check
         run: |
+          # normalize exits 2 on a malformed/zero-denominator report; check
+          # fails if the sdk component is absent (--require-components), so a
+          # Rust-only or empty report can never pass the Python gate.
           python3 scripts/coverage_ratchet.py normalize --sdk /tmp/sdk-cov.json -o /tmp/sdk-current.json
           python3 scripts/coverage_ratchet.py check \
             --baseline docs/_internal/roadmap/COVERAGE_BASELINE.json \
-            --current /tmp/sdk-current.json
+            --current /tmp/sdk-current.json \
+            --require-components sdk:proximadb-python
 
   # TD-CHUNK-1 / ADR-091: the chunking conformance ratchet.
   #
@@ -4005,14 +4012,16 @@ jobs:
     name: Integration Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [changes, rust-build, python-test]
+    needs: [changes, rust-build, rust-build-release, python-test]
     # TD-CITIER-2: `python-test` may be SKIPPED because it was proven green on
-    # this exact tree; that must not skip this main-only extra. `rust-build` is
-    # never reused at the FULL tier (this job downloads its release binary),
-    # so it must still have succeeded.
+    # this exact tree; that must not skip this main-only extra. `rust-build` /
+    # `rust-build-release` are never reused at the FULL tier (this job
+    # downloads the release binary), so they must still have succeeded.
     if: >-
       ${{ !cancelled() && !inputs.skip_tests && needs.changes.result == 'success' &&
-      needs.changes.outputs.extensive == 'true' && needs.rust-build.result == 'success' &&
+      needs.changes.outputs.extensive == 'true' &&
+      needs.rust-build.result == 'success' &&
+      needs.rust-build-release.result == 'success' &&
       (needs.python-test.result == 'success' ||
        (needs.python-test.result == 'skipped' && contains(needs.changes.outputs.reused, ',python-test,'))) }}
     steps:
@@ -4213,32 +4222,26 @@ jobs:
     name: Benchmarks
     runs-on: ubuntu-24.04
     timeout-minutes: 120  # extensive-only (main); not in the develop/qa sample
-    needs: [rust-build]
+    # NO `rust-build` in needs: nothing here downloads its artifact — `cargo
+    # bench` compiles its own binaries from the restored cache shape. The edge
+    # only delayed these scheduled/dispatch jobs behind the dev build. The
+    # push arm DOES keep the old path gate (`rust == 'true'`, which the old
+    # needs edge provided transitively): a docs-only push must not burn a
+    # ~2-hour runner compiling benches. Dispatch stays unconditional.
+    needs: [changes]
     if: |
       inputs.run_benchmarks ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      (github.event_name == 'push' &&
+       github.ref == 'refs/heads/main' &&
+       needs.changes.outputs.rust == 'true')
     steps:
       - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "release"
-          add-job-id-key: false
           save-if: false
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run Benchmarks
         run: |
           cargo bench --bench bench_21_query_cache -- --noplot 2>&1 | tee bench-results.txt
@@ -4260,42 +4263,35 @@ jobs:
   tpc-perf-ledger:
     name: TPC Perf Evidence Ledger (advisory)
     runs-on: ubuntu-24.04
-    needs: [rust-build]
+    # NO `rust-build` in needs: nothing here downloads its artifact — `cargo
+    # bench` compiles its own binaries from the restored cache shape. The edge
+    # only delayed these scheduled/dispatch jobs behind the dev build. The
+    # push arm keeps the old path gate (`rust == 'true'`, provided
+    # transitively by the old needs edge): a docs-only develop push must not
+    # burn a ~60-min advisory runner. Dispatch stays unconditional.
+    needs: [changes]
     continue-on-error: true
     timeout-minutes: 60
     if: |
       inputs.run_benchmarks ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+      (github.event_name == 'push' &&
+       github.ref == 'refs/heads/develop' &&
+       needs.changes.outputs.rust == 'true')
     steps:
       - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "dev-test"
-          add-job-id-key: false
           save-if: false
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Run TPC perf ledger harness (small scale, advisory)
         env:
           TPC_PERF_SCALE: "0.001"
           TPC_PERF_LEDGER_OUT: target/tpc-perf-ledger/ledger.json
-          # Debug-build planning of join+subquery-heavy TPC shapes runs deep;
-          # 16 MiB thread stacks guard against environment-dependent overflow.
-          RUST_MIN_STACK: "16777216"
+          RUST_MIN_STACK: "2097152"
         run: |
+          set -o pipefail
           cargo test --test tpc_perf_ledger_e2e -- --ignored --nocapture 2>&1 | tail -40
 
       - name: Upload ledger artifact
@@ -4377,28 +4373,23 @@ jobs:
     # matched core_changes but not storage_changes and ran no ratchet) cannot
     # recur: every promotion is measured regardless of which paths moved. workflow_dispatch still runs it on
     # demand for a branch that wants the early signal.
+    # TD-CI-8 #3: promotion measurement deduplicated — qa-gate's
+    # `sift-pax-recall` (N=100k, 1000 queries, default floor 0.90 per the test
+    # harness) is a STRICTLY stronger ratchet than this job's 0.85@10k, so
+    # running both at develop->qa compiled the same release-shape binary twice
+    # for a weaker assertion. Dispatch-only now; the promotion ratchet lives
+    # in qa-gate.
     if: >
-      (github.event_name == 'workflow_dispatch' ||
-      needs.changes.outputs.medium_tier == 'true') &&
+      github.event_name == 'workflow_dispatch' &&
       !contains(needs.changes.outputs.reused, ',sift-recall-ratchet,')
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
-        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
-        # env var into its cache key, so a workflow-level var would cold-start
-        # every cache (#2502 review). rustup's default is 3 retries.
-        env:
-          RUSTUP_MAX_RETRIES: "10"
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          prefix-key: "v2-rust"
           shared-key: "release"
-          add-job-id-key: false
           save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
       - name: Cache SIFT corpus
         uses: actions/cache@v6
         with:
@@ -4428,6 +4419,141 @@ jobs:
           PROXIMADB_SIFT_RECALL_FLOOR: "0.85"
           PROXIMADB_RECALL_DATASET_REQUIRED: "1"
         run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test -- --nocapture
+
+  # ============================================================================
+  # SIFT OBJECT-STORE REQUEST COUNTS over Azurite (develop→qa tier, TD-PAXMETA-1)
+  # Deterministic per-query GET / range-GET / LIST / HEAD counts for SIFT
+  # N=10k (100 queries) through the SST engine on adls:// (Azurite), with the
+  # flush-time segment-directory publish (PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH)
+  # OFF vs ON, at two flush batches (1000 → 10 segments, 500 → 20) so the
+  # per-segment slope is visible. Cold phases run in fresh processes. COUNTS
+  # ONLY: emulator latency is not evidence and is not reported. Asserted in
+  # every mode: the recall floor and the at-rest shape (one .pax per flush;
+  # OFF leaves no directory, ON at least one). OFF hard-asserts the cold
+  # collection-level question reads footers (>= 1 GET per segment); ON
+  # hard-asserts 0 cold collection-level metadata GETs, exactly one directory
+  # (non-ranged) GET per cold first query, and — via a probe pair with the
+  # directory facts disabled — that the Adaptive arm still asks the question.
+  # PROXIMADB_SIFT_MAX_COLD_METADATA_GETS remains an optional extra ceiling
+  # (ON mode). The directory publish at flush is default ON since the
+  # TD-PAXMETA-1 flip; the harness pins AT_FLUSH=0/1 explicitly per mode, so
+  # the OFF baseline never silently measures ON. Trigger: dispatch + medium
+  # tier, never on feat→develop (sift-recall-ratchet is dispatch-only since
+  # TD-CI-8 #3; this job keeps the medium tier).
+  # ============================================================================
+  sift-object-store-request-counts:
+    name: SIFT object-store request counts (Azurite)
+    needs: changes
+    runs-on: ubuntu-24.04
+    # Cold release compile of the root crate with azure+io-trace at
+    # CARGO_BUILD_JOBS=1 (no other job builds this feature set) plus four
+    # small N=10k runs.
+    timeout-minutes: 150
+    if: >
+      (github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.medium_tier == 'true') &&
+      !contains(needs.changes.outputs.reused, ',sift-object-store-request-counts,')
+    steps:
+      - name: Reclaim disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /usr/local/share/boost || true
+          df -h /
+      # 16 GB runners and no default swap: the root-crate rustc peak is close
+      # to the ceiling (same mitigation as object-store-restart-recovery).
+      - name: Add swap headroom
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-ci
+          sudo chmod 600 /mnt/swapfile-ci
+          sudo mkswap /mnt/swapfile-ci
+          sudo swapon /mnt/swapfile-ci
+          free -h
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+        # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
+        # env var into its cache key.
+        env:
+          RUSTUP_MAX_RETRIES: "10"
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-rust"
+          shared-key: "release"
+          add-job-id-key: false
+          save-if: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: actions/cache@v6
+        with:
+          path: /home/runner/.cache/sccache
+          key: sccache-sift-counts-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: sccache-sift-counts-${{ runner.os }}-
+      - name: Cache SIFT corpus
+        uses: actions/cache@v6
+        with:
+          path: ~/sift1m
+          key: sift1m-texmem-fvecs-v1
+      - name: Download SIFT corpus (first-time only, cached after)
+        run: |
+          mkdir -p "$HOME/sift1m"
+          cd "$HOME/sift1m"
+          base=https://huggingface.co/datasets/qbo-odp/sift1m/resolve/main
+          for f in sift_base.fvecs sift_query.fvecs sift_groundtruth.ivecs; do
+            if [ ! -s "$f" ]; then
+              curl -L --fail --retry 3 -o "$f" "$base/$f"
+            fi
+          done
+      # Azurite comes from mcr.microsoft.com (no Docker Hub rate limit), so no
+      # registry login is needed for this Azurite-only scope.
+      - name: Measure SIFT request counts over Azurite (adls://)
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: /home/runner/.cache/sccache
+          CARGO_BUILD_JOBS: "1"
+          PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
+          PROXIMADB_SIFT_N: "10000"
+          PROXIMADB_SIFT_QUERIES: "100"
+          PROXIMADB_SIFT_RECALL_FLOOR: "0.85"
+          SIFT_GET_COUNTS_OUT: ${{ github.workspace }}/target/sift-get-counts.jsonl
+        run: bash scripts/run_cloud_emulator_tests.sh --sift-get-counts
+      - name: Job summary
+        if: always()
+        run: |
+          out="${{ github.workspace }}/target/sift-get-counts.jsonl"
+          {
+            echo "## SIFT object-store request counts (Azurite, counts only — latency not measured)"
+            echo ""
+            if [ -s "$out" ]; then
+              python3 - "$out" <<'PY'
+          import json, sys
+          print("| mode | batch | segments | recall@10 | cold metadata GETs | cold first query (approx) GET/range/LIST/HEAD | steady per-query GET/range/LIST/HEAD/waves |")
+          print("|---|---|---|---|---|---|---|")
+          for line in open(sys.argv[1]):
+              r = json.loads(line)
+              a = r["cold_first_query_approx"]
+              s = r["steady"]["per_query"]
+              print(f"| {r['mode']} | {r['flush_batch']} | {r['segments']} | {r['recall_at_10']:.4f} "
+                    f"| {r['cold_metadata']['get_ops']} "
+                    f"| {a['get_ops']}/{a['range_gets']}/{a['list_ops']}/{a['head_ops']} "
+                    f"| {s['get_ops']:.2f}/{s['range_gets']:.2f}/{s['list_ops']:.2f}/{s['head_ops']:.2f}/{s['waves']:.2f} |")
+          PY
+              echo ""
+              echo '```json'
+              cat "$out"
+              echo '```'
+            else
+              echo "No summary lines were produced."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload request-count summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sift-object-store-request-counts
+          path: target/sift-get-counts.jsonl
+          if-no-files-found: warn
 
   # ============================================================================
   # SUMMARY - Final status check
@@ -4470,15 +4596,14 @@ jobs:
       - feature-matrix
       - rust-security
       - rust-build
+      - rust-build-release
       - rust-test
-      - rust-coverage
       - rust-integration-test-storage
       - rust-integration-test-authz
       - rust-integration-test-query
       - rust-integration-test-pgwire-accuracy
       - rust-integration-test-graph
-      - rust-integration-test-cluster
-      - rust-integration-test-api
+      - rust-integration-test-cluster-api
       - rust-integration-test-burndown
       - object-store-emulator-tests
       - object-store-restart-recovery
@@ -4497,7 +4622,6 @@ jobs:
       - nodejs-lint
       - ui-build
       - ts-sdk-codegen-drift
-      - python-sdk-codegen-drift
       - python-sdk-round-trip
       - rust-sdk-lint
       - sdk-security-scan
@@ -4518,6 +4642,8 @@ jobs:
       - risk-coverage
       # SIFT PAX cascade recall ratchet (develop->qa+ only — TD-CITIER-1)
       - sift-recall-ratchet
+      # SIFT object-store request counts over Azurite (develop->qa+ only, TD-PAXMETA-1)
+      - sift-object-store-request-counts
       # promotion correctness — a promotion PR must not be a stale snapshot
       - promotion-freshness
     if: always()
@@ -4532,7 +4658,7 @@ jobs:
           echo "::error::Promotion PR is stale — refresh from the source branch before merging (else commits are dropped). See the 'Promotion Freshness' job for the missing commits."
           exit 1
 
-      # HARD GATE — Rust lib + test compile (the `rust-compile` matrix) must pass
+      # HARD GATE — workspace lib+bins+tests compile (rust-compile) must pass
       # whenever it runs. `rust-compile` is gated on the comprehensive `compile`
       # path filter (a SUPERSET of all code paths), so it is `skipped` ONLY for a
       # docs/non-code-only diff — safe to let through (nothing to compile).
@@ -4544,14 +4670,14 @@ jobs:
       # array with unescaped `"` into `results="..."`, which broke bash quoting so
       # it NEVER matched — `CI Success` silently passed through every failure (it
       # let the non-compiling develop of #226 merge). Do NOT restore that grep.
-      - name: Require Rust compile (lib + test)
+      - name: Require Rust compile
         if: ${{ needs.rust-compile.result == 'failure' || needs.rust-compile.result == 'cancelled' }}
         run: |
-          echo "::error::Rust Compile (lib and/or test shape) did not pass — blocking merge."
+          echo "::error::Rust Compile (workspace lib + bins + tests) did not pass — blocking merge."
           {
             echo "## CI Results Summary"
             echo ""
-            echo "❌ Rust Compile (lib + test) is a required merge gate and did not pass."
+            echo "❌ Rust Compile is a required merge gate and did not pass."
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
@@ -4578,5 +4704,5 @@ jobs:
           {
             echo "## CI Results Summary"
             echo ""
-            echo "✅ Rust Compile (lib + test) passed."
+            echo "✅ Rust Compile passed."
           } >> "$GITHUB_STEP_SUMMARY"

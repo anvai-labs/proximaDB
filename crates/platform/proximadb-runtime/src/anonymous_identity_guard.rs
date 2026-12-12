@@ -45,6 +45,11 @@ mod tests {
             "internal execution outside a request scope (requests carry request_scope)",
         ),
         (
+            "src/query/unified_query_port_impl.rs",
+            2,
+            "negative and tenant-scope fallback controls inside the port's unit tests",
+        ),
+        (
             "src/services/dml/mod.rs",
             1,
             "scan is scoped by the TenantContext argument; identity carries no subject",
@@ -114,11 +119,15 @@ mod tests {
              ownership rule on its result",
         ),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
-        ("src/services/dml/tests.rs", 24, "unit tests"),
+        (
+            "src/services/dml/tests.rs",
+            26,
+            "unit tests; two resolve the statistics-cost table without a tenant",
+        ),
         (
             "src/services/external_collection/service.rs",
-            1,
-            "unit test",
+            2,
+            "unit tests (TD-METERDIR-1 step 14: the refused registration asserts no row exists)",
         ),
         (
             "src/services/snapshot/coordinator.rs",
@@ -139,7 +148,7 @@ mod tests {
     const ALLOWED_DEFAULT_CATALOG: &[(&str, usize, &str)] = &[
         (
             "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
-            14,
+            13,
             "Iceberg REST: every method maps the namespace into the request tenant's \
              (scoped_namespace) and checks visibility (visible_entry) before use",
         ),
@@ -153,7 +162,11 @@ mod tests {
             1,
             "model registry service owns tenant scoping of its own documents",
         ),
-        ("src/catalog/mod.rs", 7, "unit tests"),
+        (
+            "src/catalog/mod.rs",
+            9,
+            "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
+        ),
         (
             "src/cluster/primary_pod_registry.rs",
             5,
@@ -168,20 +181,33 @@ mod tests {
         ("src/network/shared_services.rs", 2, "startup wiring"),
         (
             "src/services/collection/manager.rs",
-            16,
-            "collection writer/reader internals; request paths apply the ownership rule",
+            21,
+            "collection writer/reader internals; request paths apply the ownership rule; the \
+             at-rest pass reads every row to write its byte figure (no request reaches it); the \
+             rest are unit tests",
         ),
         (
             "src/services/ddl/mod.rs",
-            4,
+            7,
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
+        ),
+        (
+            "src/services/operations/catalog_bulk_write.rs",
+            2,
+            "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
         ),
         ("src/services/discovery/executor.rs", 1, "unit test"),
         ("src/services/snapshot/coordinator.rs", 1, "unit test"),
         (
             "src/storage/persistence/write_ahead_log/mod.rs",
-            2,
-            "internal WAL/recovery catalog walk",
+            3,
+            "three internal catalog reads. (1) resolve_collection_meta_from_catalog: the \
+             write and flush paths resolve the identifier the request used, by table name \
+             through the resolver, else by id or name over every namespace; not scoped by \
+             tenant (TD-COLLNAME-1). (2) The flush-side listing of every collection; no \
+             request reaches it. (3) The by-id resolution on the inline size flush (the id \
+             of the collection just written) and the auto-flush tick: an exact id match, and \
+             ids are global",
         ),
     ];
 
@@ -1105,6 +1131,36 @@ mod tests {
             "test router (inside a test module)",
         ),
         (
+            "src/network/middleware/metrics.rs",
+            "/api/v2/items",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/collections",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/echo",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/experiments/list",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/health",
+            "test router (inside a test module)",
+        ),
+        (
+            "src/network/rest/server.rs",
+            "/ping",
+            "test router (inside a test module)",
+        ),
+        (
             "src/index/axis/eventlog/service_interface.rs",
             "/health",
             "not mounted (no caller of create_router)",
@@ -1616,19 +1672,83 @@ mod tests {
             .iter()
             .map(|(file, count, _)| (file.to_string(), *count))
             .collect();
+        let problems = list_problems(&found, &allowed);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Where the uses found and the list disagree. The list is exact, in both
+    /// directions: a count above the listed one is a use nobody justified, and
+    /// a count below it leaves room for exactly that, since one more use could
+    /// be added without the guard noticing. An entry whose file has none of the
+    /// uses is stale.
+    fn list_problems(
+        found: &BTreeMap<String, usize>,
+        allowed: &BTreeMap<String, usize>,
+    ) -> Vec<String> {
         let mut problems = Vec::new();
-        for (file, count) in &found {
+        for (file, count) in found {
             match allowed.get(file) {
-                Some(limit) if count <= limit => {}
-                Some(limit) => problems.push(format!(
-                    "{file}: {count} uses, {limit} allowed — pass the request tenant instead"
+                Some(listed) if count == listed => {}
+                Some(listed) if count < listed => problems.push(format!(
+                    "{file}: {count} uses, {listed} listed: lower the count, so an added use \
+                     cannot hide"
+                )),
+                Some(listed) => problems.push(format!(
+                    "{file}: {count} uses, {listed} listed: pass the request tenant instead, or \
+                     list it with a reason"
                 )),
                 None => problems.push(format!(
-                    "{file}: {count} unlisted use(s) — pass the request tenant, or list it with a reason"
+                    "{file}: {count} unlisted use(s): pass the request tenant, or list it with a \
+                     reason"
                 )),
             }
         }
-        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        for (file, listed) in allowed {
+            if !found.contains_key(file) {
+                problems.push(format!(
+                    "{file}: {listed} use(s) listed, none found: remove the entry or correct the \
+                     path"
+                ));
+            }
+        }
+        problems
+    }
+
+    fn uses(entries: &[(&str, usize)]) -> BTreeMap<String, usize> {
+        entries
+            .iter()
+            .map(|(file, count)| (file.to_string(), *count))
+            .collect()
+    }
+
+    /// The list is held exact: a use above the listed count, a listed count
+    /// that leaves room for one, and a stale entry are each reported, and an
+    /// exact match is not.
+    #[test]
+    fn the_allow_lists_are_held_exact() {
+        assert!(list_problems(&uses(&[("a", 3)]), &uses(&[("a", 3)])).is_empty());
+
+        let above = list_problems(&uses(&[("a", 4)]), &uses(&[("a", 3)]));
+        assert_eq!(above.len(), 1, "{above:#?}");
+        assert!(above[0].contains("pass the request tenant"), "{above:#?}");
+
+        let below = list_problems(&uses(&[("a", 2)]), &uses(&[("a", 3)]));
+        assert_eq!(below.len(), 1, "{below:#?}");
+        assert!(below[0].contains("lower the count"), "{below:#?}");
+
+        let stale = list_problems(&uses(&[("a", 3)]), &uses(&[("a", 3), ("gone", 1)]));
+        assert_eq!(stale.len(), 1, "{stale:#?}");
+        assert!(stale[0].contains("none found"), "{stale:#?}");
+
+        let unlisted = list_problems(&uses(&[("a", 3), ("b", 1)]), &uses(&[("a", 3)]));
+        assert_eq!(unlisted.len(), 1, "{unlisted:#?}");
+        assert!(unlisted[0].contains("unlisted"), "{unlisted:#?}");
+
+        // Uses moved to a new file: both discrepancies are reported.
+        let moved = list_problems(&uses(&[("b", 3)]), &uses(&[("a", 3)]));
+        assert_eq!(moved.len(), 2, "{moved:#?}");
+        assert!(moved.iter().any(|p| p.contains("unlisted")), "{moved:#?}");
+        assert!(moved.iter().any(|p| p.contains("none found")), "{moved:#?}");
     }
 
     #[test]

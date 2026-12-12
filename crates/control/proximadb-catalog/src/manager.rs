@@ -152,10 +152,20 @@ pub struct CatalogManager {
     /// to serialize referential-action critical sections within a single pod.
     /// See [`TableOpLockRegistry`].
     op_locks: TableOpLockRegistry,
+    /// Per-table locks for the read-modify-write of a table's statistics
+    /// ([`Self::modify_statistics`]). Every writer that derives new statistics
+    /// from the ones it reads takes the table's lock here; see the method.
+    /// Like `op_locks`, the registry never releases an entry (TD-LOCKREG-1).
+    statistics_locks: TableOpLockRegistry,
     /// Object-store catalog filesystem resolver (injected by the root
     /// composition root; `None` for local-only setups). Dissolves the
     /// catalog->storage up-edge -- see [`CatalogFilesystemResolver`].
     fs_resolver: RwLock<Option<Arc<dyn CatalogFilesystemResolver>>>,
+    /// TD-METERDIR-1 step 14: the server's request-tenant mode, published here
+    /// once at boot because every path that creates a catalog row already holds
+    /// this manager. Unset means single-tenant, so a manager built by a test, a
+    /// tool or the embedded binding refuses nothing.
+    tenant_deployment_mode: std::sync::OnceLock<proximadb_tenant::TenantDeploymentMode>,
 }
 
 impl CatalogManager {
@@ -166,7 +176,9 @@ impl CatalogManager {
             default_catalog: RwLock::new(None),
             cache: Arc::new(CatalogCache::new(10000, 300)), // 10K entries, 5min TTL
             op_locks: TableOpLockRegistry::new(),
+            statistics_locks: TableOpLockRegistry::new(),
             fs_resolver: RwLock::new(None),
+            tenant_deployment_mode: std::sync::OnceLock::new(),
         }
     }
 
@@ -177,8 +189,42 @@ impl CatalogManager {
             default_catalog: RwLock::new(None),
             cache: Arc::new(CatalogCache::new(max_entries, ttl_seconds)),
             op_locks: TableOpLockRegistry::new(),
+            statistics_locks: TableOpLockRegistry::new(),
             fs_resolver: RwLock::new(None),
+            tenant_deployment_mode: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The server's request-tenant mode (TD-METERDIR-1 step 14). Single-tenant
+    /// until the server publishes its resolved mode with
+    /// [`set_tenant_deployment_mode`](Self::set_tenant_deployment_mode), which
+    /// is what a manager built outside a server boot reports.
+    pub fn tenant_deployment_mode(&self) -> proximadb_tenant::TenantDeploymentMode {
+        self.tenant_deployment_mode
+            .get()
+            .cloned()
+            .unwrap_or_else(proximadb_tenant::TenantDeploymentMode::single_tenant_default)
+    }
+
+    /// Publish the server's resolved request-tenant mode. Called once, at boot,
+    /// before the manager is shared. Returns `false` and changes nothing when a
+    /// mode was already published: the mode is resolved once per server, and a
+    /// second, different answer would leave the creation paths disagreeing.
+    pub fn set_tenant_deployment_mode(&self, mode: proximadb_tenant::TenantDeploymentMode) -> bool {
+        self.tenant_deployment_mode.set(mode).is_ok()
+    }
+
+    /// Refuse to create `what` (for the error: `"table 'orders'"`) for a
+    /// request that learned no tenant, on a multi-tenant server. A single-tenant
+    /// server never refuses. A blank tenant is one nothing resolved:
+    /// `resolve_table_scoped` reads it as unscoped.
+    pub fn require_resolved_tenant(
+        &self,
+        tenant: Option<&str>,
+        what: &str,
+    ) -> Result<(), proximadb_tenant::OwnerlessCreateRefused> {
+        proximadb_tenant::RequestTenant::resolved(tenant.filter(|tenant| !tenant.trim().is_empty()))
+            .require_resolved(&self.tenant_deployment_mode(), what)
     }
 
     /// Inject the object-store filesystem resolver (root composition root
@@ -228,6 +274,46 @@ impl CatalogManager {
     /// concurrent connections actually contend.
     pub fn op_locks(&self) -> &TableOpLockRegistry {
         &self.op_locks
+    }
+
+    /// Read-modify-write one table's statistics, serialised per table.
+    ///
+    /// `update_statistics` replaces the whole record, so every writer that
+    /// derives new statistics from the ones it reads — a DML statement adding
+    /// its rows, a transaction's commit applying what its statements queued —
+    /// must come through here. Two such writers that read outside this lock
+    /// read the same record, and whichever writes last silently drops the
+    /// other's change. A writer that replaces the record without reading it
+    /// (a bulk load) takes no delta from it and does not take this lock.
+    ///
+    /// The lock belongs to this table alone (other tables never wait on it) and
+    /// is held for the read-modify-write only: a caller computes what its data
+    /// write changed *before* calling, so the lock is never held across that
+    /// write. It is a leaf: nothing here takes a table op-lock or a DML lease,
+    /// so a caller may hold either (a DML statement holds both).
+    ///
+    /// A failed read is returned and leaves the record as it was: a read that
+    /// fails never turns into a write of default values. A failed write is
+    /// returned too, and is not what it seems on every catalog: the system
+    /// catalog applies the commit in memory and to its local WAL before it
+    /// publishes, so a failed publication leaves the record changed there,
+    /// ahead of the published snapshot.
+    ///
+    /// In this process only. A writer in another pod is not excluded by this
+    /// lock; the catalog's own publication fence governs that.
+    pub async fn modify_statistics<F>(
+        &self,
+        catalog: &Arc<dyn Catalog>,
+        table_id: &TableIdentifier,
+        modify: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut crate::CatalogTableStatistics),
+    {
+        let _permit = self.statistics_locks.acquire(table_id).await?;
+        let mut statistics = catalog.get_statistics(table_id).await?;
+        modify(&mut statistics);
+        catalog.update_statistics(table_id, statistics).await
     }
 
     /// Register a pre-created catalog
@@ -796,6 +882,26 @@ impl CatalogManager {
         fqn: &str,
         tenant: Option<&str>,
     ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
+        self.resolve_table_scoped_with_case_fold(fqn, tenant, ident_case_fold_env_enabled())
+            .await
+    }
+
+    /// Resolve an already canonicalized SQL identifier without a case-fold fallback.
+    pub async fn resolve_table_scoped_exact(
+        &self,
+        fqn: &str,
+        tenant: Option<&str>,
+    ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
+        self.resolve_table_scoped_with_case_fold(fqn, tenant, false)
+            .await
+    }
+
+    async fn resolve_table_scoped_with_case_fold(
+        &self,
+        fqn: &str,
+        tenant: Option<&str>,
+        case_fold_on_miss: bool,
+    ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
         // Structural system-catalog isolation (validate input first): the tenant
         // id becomes `namespace[0]`, so a tenant must never shadow a reserved
         // control-plane / per-tenant system subtree. Those are the
@@ -834,7 +940,7 @@ impl CatalogManager {
         // TD-OLAP-18 fold-on-miss (see doc comment). `table_exists` is a
         // CatalogCache hit on every path that would succeed exactly, so the
         // common case pays one cached lookup, not a listing.
-        if ident_case_fold_env_enabled() && !catalog.table_exists(&id).await.unwrap_or(false) {
+        if case_fold_on_miss && !catalog.table_exists(&id).await.unwrap_or(false) {
             let candidates: Vec<TableIdentifier> = catalog
                 .list_tables(&id.namespace)
                 .await
@@ -962,7 +1068,10 @@ proximadb_config::env_kill_switch! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CatalogColumn, CatalogTableSchema};
+    use crate::{
+        CatalogColumn, CatalogIndex, CatalogNamespace, CatalogSchemaEvolution, CatalogTableSchema,
+        CatalogTableStatistics,
+    };
     use proximadb_data_model::ProximaType;
 
     /// `table_schemas` finds tables in nested namespaces exactly once, and
@@ -1007,5 +1116,292 @@ mod tests {
             "a deselected catalog is not walked"
         );
         Ok(())
+    }
+
+    /// A catalog holding the one statistics record these tests read and write.
+    /// Both statistics calls yield to the runtime on their way in and out, as a
+    /// backend with I/O does: a read-modify-write that is not serialised
+    /// interleaves with every concurrent one.
+    #[derive(Default)]
+    struct StatisticsStub {
+        record: parking_lot::Mutex<CatalogTableStatistics>,
+        /// `get_statistics` calls that failed before reading.
+        fail_reads: std::sync::atomic::AtomicBool,
+    }
+
+    fn unused<T>(what: &str) -> Result<T> {
+        Err(anyhow!(
+            "StatisticsStub::{what} is not exercised by these tests"
+        ))
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for StatisticsStub {
+        fn name(&self) -> &str {
+            "statistics-stub"
+        }
+        fn catalog_type(&self) -> &str {
+            "stub"
+        }
+        async fn create_table_inner(
+            &self,
+            _identifier: &TableIdentifier,
+            schema: CatalogTableSchema,
+        ) -> Result<CatalogTableSchema> {
+            Ok(schema)
+        }
+        async fn create_namespace(
+            &self,
+            _namespace: &[String],
+            _properties: HashMap<String, String>,
+        ) -> Result<CatalogNamespace> {
+            unused("create_namespace")
+        }
+        async fn drop_namespace(&self, _namespace: &[String], _cascade: bool) -> Result<bool> {
+            unused("drop_namespace")
+        }
+        async fn list_namespaces(
+            &self,
+            _parent: Option<&[String]>,
+        ) -> Result<Vec<CatalogNamespace>> {
+            unused("list_namespaces")
+        }
+        async fn namespace_exists(&self, _namespace: &[String]) -> Result<bool> {
+            unused("namespace_exists")
+        }
+        async fn get_namespace(&self, _namespace: &[String]) -> Result<CatalogNamespace> {
+            unused("get_namespace")
+        }
+        async fn update_namespace_properties(
+            &self,
+            _namespace: &[String],
+            _updates: HashMap<String, String>,
+            _removals: Vec<String>,
+        ) -> Result<()> {
+            unused("update_namespace_properties")
+        }
+        async fn drop_table(&self, _identifier: &TableIdentifier, _purge: bool) -> Result<bool> {
+            unused("drop_table")
+        }
+        async fn list_tables(&self, _namespace: &[String]) -> Result<Vec<TableIdentifier>> {
+            unused("list_tables")
+        }
+        async fn table_exists(&self, _identifier: &TableIdentifier) -> Result<bool> {
+            Ok(true)
+        }
+        async fn get_table(&self, _identifier: &TableIdentifier) -> Result<CatalogTableSchema> {
+            unused("get_table")
+        }
+        async fn rename_table(&self, _from: &TableIdentifier, _to: &TableIdentifier) -> Result<()> {
+            unused("rename_table")
+        }
+        async fn evolve_schema(
+            &self,
+            _identifier: &TableIdentifier,
+            _evolution: CatalogSchemaEvolution,
+        ) -> Result<CatalogTableSchema> {
+            unused("evolve_schema")
+        }
+        async fn get_schema_version(&self, _identifier: &TableIdentifier) -> Result<i32> {
+            unused("get_schema_version")
+        }
+        async fn get_schema_by_version(
+            &self,
+            _identifier: &TableIdentifier,
+            _version: i32,
+        ) -> Result<CatalogTableSchema> {
+            unused("get_schema_by_version")
+        }
+        async fn create_index(
+            &self,
+            _identifier: &TableIdentifier,
+            _index: CatalogIndex,
+        ) -> Result<CatalogIndex> {
+            unused("create_index")
+        }
+        async fn drop_index(
+            &self,
+            _identifier: &TableIdentifier,
+            _index_name: &str,
+        ) -> Result<bool> {
+            unused("drop_index")
+        }
+        async fn list_indexes(&self, _identifier: &TableIdentifier) -> Result<Vec<CatalogIndex>> {
+            unused("list_indexes")
+        }
+        async fn get_statistics(
+            &self,
+            _identifier: &TableIdentifier,
+        ) -> Result<CatalogTableStatistics> {
+            tokio::task::yield_now().await;
+            if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow!("injected statistics read failure"));
+            }
+            let record = self.record.lock().clone();
+            tokio::task::yield_now().await;
+            Ok(record)
+        }
+        async fn update_statistics(
+            &self,
+            _identifier: &TableIdentifier,
+            statistics: CatalogTableStatistics,
+        ) -> Result<()> {
+            tokio::task::yield_now().await;
+            *self.record.lock() = statistics;
+            Ok(())
+        }
+    }
+
+    /// `WRITERS` concurrent read-modify-writes of one table's statistics, each
+    /// adding a row: all of them land. Without the per-table lock every writer
+    /// reads the same record before any of them writes (the stub yields inside
+    /// its read), and the row count ends at 1.
+    #[tokio::test]
+    async fn concurrent_statistics_modifications_of_one_table_all_land() -> Result<()> {
+        const WRITERS: u64 = 16;
+        let catalog: Arc<dyn Catalog> = Arc::new(StatisticsStub::default());
+        let manager = CatalogManager::new();
+        let table = TableIdentifier::new(vec!["ns".to_string()], "t");
+
+        let writes = (0..WRITERS).map(|_| {
+            manager.modify_statistics(&catalog, &table, |statistics| {
+                statistics.row_count += 1;
+            })
+        });
+        for write in futures::future::join_all(writes).await {
+            write?;
+        }
+        assert_eq!(
+            catalog.get_statistics(&table).await?.row_count,
+            WRITERS,
+            "every concurrent read-modify-write is counted"
+        );
+        Ok(())
+    }
+
+    /// The lock is the table's alone. With `t`'s lock held, a write to another
+    /// table completes and a write to `t` waits for it — and lands once it is
+    /// released.
+    #[tokio::test]
+    async fn the_statistics_lock_holds_its_own_table_and_no_other() -> Result<()> {
+        let catalog: Arc<dyn Catalog> = Arc::new(StatisticsStub::default());
+        let manager = CatalogManager::new();
+        let held = TableIdentifier::new(vec!["ns".to_string()], "held");
+        let free = TableIdentifier::new(vec!["ns".to_string()], "free");
+
+        let permit = manager.statistics_locks.acquire(&held).await?;
+        manager
+            .modify_statistics(&catalog, &free, |statistics| statistics.row_count = 7)
+            .await?;
+        assert_eq!(
+            catalog.get_statistics(&free).await?.row_count,
+            7,
+            "another table's write is not held behind `held`'s lock"
+        );
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            manager.modify_statistics(&catalog, &held, |statistics| statistics.row_count = 1),
+        )
+        .await;
+        assert!(blocked.is_err(), "a write to `held` waits for its lock");
+        drop(permit);
+        manager
+            .modify_statistics(&catalog, &held, |statistics| statistics.row_count = 1)
+            .await?;
+        assert_eq!(catalog.get_statistics(&held).await?.row_count, 1);
+        Ok(())
+    }
+
+    /// A writer whose table cannot be read writes nothing: a failed read never
+    /// turns into a write of default values over the stored record.
+    #[tokio::test]
+    async fn a_failed_statistics_read_writes_nothing() -> Result<()> {
+        let stub = Arc::new(StatisticsStub::default());
+        let catalog: Arc<dyn Catalog> = stub.clone();
+        let manager = CatalogManager::new();
+        let table = TableIdentifier::new(vec!["ns".to_string()], "t");
+        manager
+            .modify_statistics(&catalog, &table, |statistics| statistics.row_count = 9)
+            .await?;
+        assert_eq!(catalog.get_statistics(&table).await?.row_count, 9);
+
+        stub.fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = manager
+            .modify_statistics(&catalog, &table, |statistics| statistics.row_count = 0)
+            .await
+            .expect_err("the read failure is returned");
+        assert!(
+            error
+                .to_string()
+                .contains("injected statistics read failure"),
+            "the caller sees the read failure: {error}"
+        );
+        // Read straight from the stub: its own read is failing by design.
+        assert_eq!(
+            stub.record.lock().row_count,
+            9,
+            "the stored record is as the successful write left it"
+        );
+        Ok(())
+    }
+
+    // TD-METERDIR-1 step 14: the server's tenant mode reaches every path that
+    // creates a catalog row through the manager it already holds.
+    #[test]
+    fn a_manager_outside_a_server_boot_is_single_tenant() {
+        let manager = super::CatalogManager::new();
+        assert_eq!(
+            manager.tenant_deployment_mode(),
+            proximadb_tenant::TenantDeploymentMode::single_tenant_default()
+        );
+        // Nothing to resolve, and nothing refused: every request is the default tenant's.
+        manager
+            .require_resolved_tenant(None, "table 'orders'")
+            .expect("a single-tenant server refuses nothing");
+        manager
+            .require_resolved_tenant(Some("acme"), "table 'orders'")
+            .expect("a named tenant is never refused");
+    }
+
+    #[test]
+    fn a_multi_tenant_manager_refuses_a_request_that_learned_no_tenant() {
+        let manager = super::CatalogManager::new();
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        assert!(manager.tenant_deployment_mode().is_multi_tenant());
+
+        let refused = manager
+            .require_resolved_tenant(None, "table 'orders'")
+            .expect_err("no tenant resolved on a multi-tenant server");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create table 'orders'"),
+            "{refused}"
+        );
+        // A blank tenant is unscoped for `resolve_table_scoped`, so nothing resolved.
+        assert!(
+            manager
+                .require_resolved_tenant(Some("  "), "table 't'")
+                .is_err()
+        );
+        manager
+            .require_resolved_tenant(Some("acme"), "table 'orders'")
+            .expect("a named tenant is never refused");
+    }
+
+    #[test]
+    fn the_tenant_mode_is_published_once() {
+        let manager = super::CatalogManager::new();
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        // A second, different answer is dropped: the first one stands.
+        assert!(!manager.set_tenant_deployment_mode(
+            proximadb_tenant::TenantDeploymentMode::single_tenant_default()
+        ));
+        assert!(manager.tenant_deployment_mode().is_multi_tenant());
     }
 }

@@ -38,8 +38,8 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
 
 | `documents_convergence_e2e`
 | Consumption metric family not live on `/metrics/prometheus` after a metered write
-| stale (likely)
-| Not an export bug: `/metrics/prometheus` does append `prometheus::gather()` (`src/network/metrics_service.rs`). The asserted substring `proximadb_storage_bytes` matches the current family `proximadb_storage_bytes_seconds`, but that is a labelled `GaugeVec` set by the **periodic** storage snapshot (`src/database.rs:355`), and a vec with no observed label set exports nothing. Per-write billing is `proximadb_object_store_write_bytes_by_tier_total`, recorded **at flush** (#718); the test's `CreateDocument` lands in the memtable without flushing, so no consumption sample exists yet. The test asserts a family the write cannot produce. Confirm the intended "metered path" with the metering owner, then assert the right family (after a flush) or the snapshot. 4 of 5 tests pass.
+| **fixed** (stale)
+| See Progress. Original triage: not an export bug: `/metrics/prometheus` does append `prometheus::gather()` (`src/network/metrics_service.rs`). The asserted substring `proximadb_storage_bytes` matches the current family `proximadb_storage_bytes_seconds`, but that is a labelled `GaugeVec` set by the **periodic** storage snapshot (`src/database.rs:355`), and a vec with no observed label set exports nothing. Per-write billing is `proximadb_object_store_write_bytes_by_tier_total`, recorded **at flush** (#718); the test's `CreateDocument` lands in the memtable without flushing, so no consumption sample exists yet. The test asserts a family the write cannot produce. Confirm the intended "metered path" with the metering owner, then assert the right family (after a flush) or the snapshot. 4 of 5 tests pass.
 
 | `route_cost_offline_eval`
 | Controller should cut >= 75% of the static heuristic's regret; got ctrl=198,900 vs static=200,000
@@ -70,12 +70,12 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
 == Also not wired (not failures)
 
 * **Vacuous (pass, but assert nothing):** `gap_implementation_tests` puts every
-  real test under `#[cfg(feature = "gap-tests")]`, a feature that does not exist
-  in `Cargo.toml`, and its 4 remaining tests have comment-only bodies;
+  real test in an always-disabled module, and its 4 remaining tests have
+  comment-only bodies;
   `test_record_store_route` is one empty placeholder. Wiring them would let the
   ratchet certify coverage that checks nothing, so they stay on the baseline.
   Owner decision: implement, or delete with sign-off.
-* `abac_vector_pushdown_integration_test`, `abac_rest_record_search_integration_test`: their tests compile out without `abac-policy`; they belong in the feature-matrix lane.
+* `abac_vector_pushdown_integration_test` compiles out without `abac-policy`. Wired 2026-12-02 into the authorization lane's `--features abac-policy` run (four feature-gated tests); that lane runs when `authz_changes` matches.
 * `cdc_rest_changefeed_e2e`: requires `cdc-kafka`.
 * 43 targets that need external services, are cfg-gated or `#[ignore]`d.
 
@@ -90,6 +90,9 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
 
 ** `discovery_drift_watcher_e2e` (**real product bug** + stale test): since `076592ba1` (2026-10-17) the tenant-scoped `list_collections(None)` returns empty without a tenant, and `DriftWatcher::tick` (a background system caller) was never moved to the `list_collections_internal()` added for that case. Its name-to-id map therefore held only name-as-id, while the WAL manifest is keyed by internal object id, so `writes_since` was always 0: **the drift watcher never fired, for any collection, in any deployment**. Fixed in `drift.rs` (`sweep_targets()` uses the internal listing; listing errors logged, not dropped). Separately the test was stale: since #1384 the watcher is spawned only with the AXIS runtime on (`enable_axis_indexes`, default off per ADR-070); the test now enables it. Unit tests: name-to-internal-id pairing with a tenant-scoping mock (fails if the old call is restored) and re-arm after a completed recluster (with a coalescing negative control).
 ** `route_cost_offline_eval` (stale, high impact): the offline gate for flipping `PROXIMADB_ROUTE_COST_OVERRIDE` fed its simulated cost through `range_gets`, but since #1709 (`5d772a895`) the model scores the physical `get_ops`. Both arms scored 0 GETs, so the controller could never see an advantage and the eval measured nothing. The router itself is unaffected (real traces fill `get_ops`); the fixture now sets it.
+
+** `documents_convergence_e2e` (stale; fixed 2026-12-02): the metering test asserted a substring of a family that exports nothing before a storage snapshot, and even green it asserted no per-tenant metering. Rewritten as `canonical_document_write_is_metered_to_its_tenant`: a REST v2 document ingest for a named tenant (the `handle_record_batch_for_tenant` path), the tenant's figure is 0 before a flush (negative control), and after a flush the metering tick makes the catalog stats read over REST and the `proximadb_storage_bytes_seconds{tenant_id}` gauge equal the `.pax` bytes the flush wrote. 5/5 tests pass, 3 runs of 3. Wired into the burn-down lane. Two behaviours found while rewriting it, not changed here (no product code in this PR): (1) a gRPC `CreateDocument` carries no vector, and a forced flush of a collection holding only such a document publishes no `.pax` segment (the WAL file stays), so a vectorless document never reaches the at-rest figure; (2) the canonical-document gate's allowlist names a collection, not a tenant-scoped key: with the gate set to `acme/<collection>`, a document ingested over REST v2 for tenant `acme` was not found by a gRPC `GetDocument` for the same tenant (NotFound); with the gate in its default form the same cross-surface read succeeds, and `canonical_document_write_is_metered_to_its_tenant` performs it (`tests/documents_convergence_e2e.rs`, the gRPC read after the REST ingest). So this is a gate-allowlist naming issue, not a tenant read defect. Both need an owner's look before a test pins either.
+* **Also wired 2026-12-02** (passed 2/2 locally, 12 tests): `grpc_td121_relational_tenant_isolation_e2e`, `grpc_td135_relational_write_tenant_isolation_e2e`, `search_collection_tenant_scope_e2e`, `v2_metadata_filter_enforcement_test` into the burn-down lane.
 
 == Exit criteria
 
@@ -131,3 +134,43 @@ test(test_multiple_flush_cycles_all_engines)'` (the unit lane's rabitq
 precedent) — the binary's all-engine search matrix keeps gating. Exit
 criterion unchanged: root-cause the HELIX post-flush hang (with TD-HELIX-2's
 fix), then remove the `-E` and re-wire the test in the same PR.
+
+== Server-crate targets in no lane (2026-12-10)
+
+The rows above cover the root crate's baseline (`-p proximadb`). The server crate's
+integration targets (`apps/proximadb-server/tests/`) are not on that baseline; each runs only
+if a `ci.yml` step names it. Census of develop `3024c6acb` (`grep -n` of each target name in
+`.github/workflows/*.yml`, `Makefile` and `scripts/`):
+
+[cols="2,2,4", options="header"]
+|===
+| Target | Wired? | Notes
+
+| `oltp_reattach_e2e`
+| **No lane.** Named in no workflow; `scripts/smoke_oltp_reattach_minio.sh` is a manual smoke.
+| Three `#[test]`s, not ignored: `commit_crash_matrix_is_all_or_nothing_e2e`,
+  `reattached_volume_fences_the_previous_owner_e2e`,
+  `boot_refuses_off_volume_roots_and_implicit_control_e2e`. TD-PGOLTP-1/TD-PGOLTP-2 cite it as
+  their crash-matrix evidence, which is local-run evidence only.
+
+| `wal_same_key_orphan_recovery`
+| **No lane.**
+| One test, `same_key_orphan_recovery_keeps_latest_mutation`, `#[ignore]` (spawns the server
+  binary), so it also needs `--include-ignored`.
+
+| `wal_fsync_crash_recovery`
+| Wired (`ci.yml:2606-2614`, since 2026-12-02)
+| Listed here because the request that produced this note named it as unwired; that premise is
+  false on develop. TD-SPINE-5's Evidence bullet is corrected in the same PR.
+
+| `object_store_restart_recovery`
+| Wired through its own job (`ci.yml:2937`, `object-store-restart-recovery`, path-gated) and
+  `scripts/run_cloud_emulator_tests.sh`
+| Path-gated: it runs only when its paths change.
+|===
+
+Exit for these two rows: a PR adds a step beside `wal_fsync_crash_recovery` in the same job
+(`cargo test -p proximadb-server --test <name> -- --include-ignored --test-threads=1`), first
+proving each passes 3/3 locally, and cites the CI run id in which both ran. A guard that lists
+`apps/*/tests/*.rs` and fails when a target is named by no workflow step (the server-crate
+analogue of `scripts/ci_lane_baseline.txt`) would stop the next one.

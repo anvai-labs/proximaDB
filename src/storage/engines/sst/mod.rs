@@ -109,7 +109,7 @@
 //!
 //! ## 🔍 **SST vs Other Engines**
 //!
-//! | Feature | SST (Real-time) | VIPER (Production) | NOVA (Analytics) |
+//! | Feature | SST (Real-time) | NOVA (Analytics) |
 //! |---------|-----------------|-------------------|------------------|
 //! | **Focus** | Low-latency OLTP | High-throughput batch | Advanced analytics |
 //! | **Architecture** | LSM-tree row-based | Parquet columnar | Enhanced columnar |
@@ -120,9 +120,9 @@
 //!
 //! ## ❌ **NOT OPTIMAL FOR:**
 //!
-//! - **Large Analytical Queries**: VIPER or NOVA better for complex analytics
+//! - **Large Analytical Queries**: NOVA better for complex analytics
 //! - **Hierarchical Data**: SWIFT better for organized hierarchical storage
-//! - **Batch-Heavy Workloads**: VIPER more efficient for large batch processing
+//! - **Batch-Heavy Workloads**: NOVA more efficient for large batch processing
 //! - **Memory-Constrained Systems**: Row-based format uses more memory than columnar
 //!
 //! ## 📊 PERFORMANCE CHARACTERISTICS
@@ -294,14 +294,17 @@ mod cold_compaction_dv_test;
 #[cfg(test)]
 #[path = "tests/centroid_directory_search_test.rs"]
 mod centroid_directory_search_test;
+#[cfg(test)]
+#[path = "tests/directory_block_prune_test.rs"]
+mod directory_block_prune_test;
 pub mod flush;
-pub mod manifest;
 #[cfg(feature = "cold-deletion-vectors")]
 pub mod oid_resolve; // TD-DELVEC-1 WI-3c-1c: resolve_oid_positions + read_resolver lazy-load
 #[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_storage_common::oid_resolver_cache;
 pub mod cache_policy;
 pub mod pca_manager; // PCA caching for Z-Order spatial encoding
+mod query_body;
 pub mod search;
 pub mod segment_format; // P3 Phase A: mixed-format (ProximaBlocks/PAX) read primitives
 pub mod segment_io; // TD-TIER-1 SC4-4: whole-segment residency read seam

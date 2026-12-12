@@ -35,7 +35,7 @@ claim = "On the DataFusion PAX lane (PaxSplitReader::load_ranged), index acquisi
 metric = "dependent index-acquisition round trips per cold read (range_gets cold vs warm)"
 status = "measured"
 asserted_in = [
-  "docs/10-quality/td/TD-USUB-8-catalog-resident-serving-metadata-collapses-cold-read-depth.adoc",
+  "docs/10-quality/td/archive/TD-USUB-8-catalog-resident-serving-metadata-collapses-cold-read-depth.adoc",
 ]
 bench_source = "src/datafusion/engine_adapters/pax_adapter.rs"
 bench_command = "cargo test -p proximadb --lib warm_read_skips_the_index_fetch -- --nocapture"
@@ -151,8 +151,8 @@ metric = "L0 segment count + recall@10 + cold c1/c8/c16 QPS + hot QPS + invarian
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-FLUSH-3-segment-size-emergent-from-backend-latency.adoc",
-  "docs/10-quality/td/TD-CACHE-4-warm-tier-caches-never-armed.adoc",
-  "docs/10-quality/td/TD-CACHE-2-evict-priority-enum-unwired.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-4-warm-tier-caches-never-armed.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-2-evict-priority-enum-unwired.adoc",
   "docs/10-quality/td/TD-COMPACT-1-slow-recluster-compaction.adoc",
 ]
 bench_source = "scripts/bench/sift_rest_warmtier_sweep.py"
@@ -171,7 +171,7 @@ status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-1-restart-cache-warming-cold-herd.adoc",
   "docs/10-quality/td/TD-CACHE-3-hot-tier-per-tenant-enforcement.adoc",
-  "docs/10-quality/td/TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc",
+  "docs/10-quality/td/archive/TD-LIFECYCLE-1-shutdown-leaked-background-senders.adoc",
 ]
 bench_source = "scripts/bench/restart_under_load_verify.py"
 bench_command = "python3 scripts/bench/restart_under_load_verify.py target/release/proximadb-server /tmp/restart-bed.toml /tmp/pdb-restart-bed 5678  # PROXIMADB_PAX_COALESCED_RABITQ=1 PROXIMADB_PAX_VECTOR_QUANT=rabitq set by harness"
@@ -201,13 +201,13 @@ claim = "TD-COMPACT-5 + TD-FLUSH-4 fixes, SIFT-1M REST e2e cold ladder (novel qu
 metric = "cold GETs/query + bytes/query + latency across training states; recall@10; probe telemetry"
 status = "measured"
 asserted_in = [
-  "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc",
   "docs/10-quality/td/TD-FLUSH-4-ingest-flush-triggers-dead-timer-only.adoc",
   "docs/10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc",
 ]
 bench_source = "scripts/bench/recall_adjudicate.py"
 bench_command = "flush_e2e_verify + trained_band probes (session scratchpad, promoted protocol in scripts/bench/recall_adjudicate.py); PROXIMADB_L0_COMPACTION_ENABLED=1 PROXIMADB_PAX_WRITE_A0_TRAIN=1 [PROXIMADB_PAX_READ_COARSE_PROBE=1]"
-artifact = "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc"
+artifact = "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc"
 hardware = "Local macOS arm64 (10-core Apple Silicon, 64GB), release build, serialized runs"
 date = "2026-07-25"
 version = "feat/flush-triggers -> develop (#1207)"
@@ -220,7 +220,7 @@ metric = "GETs/query + bytes/query + latency + recall@10 across nprobe; flip evi
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc",
-  "docs/10-quality/td/TD-COMPACT-5-training-compaction-trigger.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-5-training-compaction-trigger.adoc",
 ]
 bench_source = "scripts/bench/nprobe_sweep.py"
 bench_command = "python3 scripts/bench/nprobe_sweep.py <bin> <cfg> <bed> 5879 1 4,8,12,16,24,32,48  # PROXIMADB_PAX_WRITE_A0_TRAIN=1 PROXIMADB_L0_COMPACTION_ENABLED=1 set by harness"
@@ -255,7 +255,7 @@ asserted_in = [
 ]
 bench_source = "src/observability/io_trace_sink.rs"
 bench_command = "cargo nextest run --lib observer_closure_hot_path_is_bounded --run-ignored only --nocapture"
-artifact = "docs/12-design/runtime-evidence/IO_TRACE_SINK_HOT_PATH_P50_P95_2026_07_22.md"
+artifact = "docs/history/evidence/runtime-evidence/IO_TRACE_SINK_HOT_PATH_P50_P95_2026_07_22.md"
 hardware = "Local macOS arm64 (Apple Silicon), serialized run, no competing workload"
 date = "2026-07-22"
 version = "feat/adr066-hotpath-evidence off develop @ f5246f5d2"
@@ -413,8 +413,8 @@ claim = "SST ~4.4-5.3 ms avg / ~7.3 ms p99 search latency at 97% recall@10 (10K 
 metric = "search_latency_ms"
 status = "measured"
 asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:16"]
-bench_source = "tests/all_engines_50k_benchmark.rs"
-bench_command = "cargo test --release --test all_engines_50k_benchmark -- --nocapture --test-threads=1 --ignored"
+bench_source = "crates/binding/proximadb-embedded/tests/all_engines_50k_benchmark.rs"
+bench_command = "cargo test -p proximadb-embedded --release --test all_engines_50k_benchmark -- --nocapture --test-threads=1 --ignored"
 artifact = "docs/_internal/status/BENCH_RUN_2026_09_15.adoc"
 hardware = "AMD Ryzen 9 7950X, 16 cores, 125 GB RAM (shared dev machine — indicative, not an SLA)"
 date = "2026-09-15"
@@ -427,8 +427,8 @@ claim = "187K-334K vectors/sec single-batch insert across default engines (SST/N
 metric = "ingest_vectors_per_sec"
 status = "measured"
 asserted_in = ["docs/10-quality/benchmarks/BENCHMARKS.adoc:17"]
-bench_source = "tests/all_engines_50k_benchmark.rs"
-bench_command = "cargo test --release --test all_engines_50k_benchmark -- --nocapture --test-threads=1 --ignored"
+bench_source = "crates/binding/proximadb-embedded/tests/all_engines_50k_benchmark.rs"
+bench_command = "cargo test -p proximadb-embedded --release --test all_engines_50k_benchmark -- --nocapture --test-threads=1 --ignored"
 artifact = "docs/_internal/status/BENCH_RUN_2026_09_15.adoc"
 hardware = "AMD Ryzen 9 7950X, 16 cores, 125 GB RAM (shared dev machine — indicative, not an SLA)"
 date = "2026-09-15"
@@ -446,8 +446,8 @@ claim = "~97% Recall@10 (HNSW, M=32)"
 metric = "recall_at_10_pct"
 status = "measured"
 asserted_in = ["README.adoc:264", "docs/10-quality/benchmarks/BENCHMARKS.adoc:18"]
-bench_source = "benches/bench_24_recall_at_k_engine.rs"
-bench_command = "PROXIMADB_BENCH_ENGINE=sst PROXIMADB_BENCH_VECTOR_COUNT=100000 cargo bench --bench bench_24_recall_at_k_engine"
+bench_source = "crates/binding/proximadb-embedded/benches/bench_24_recall_at_k_engine.rs"
+bench_command = "PROXIMADB_BENCH_ENGINE=sst PROXIMADB_BENCH_VECTOR_COUNT=100000 cargo bench -p proximadb-embedded --bench bench_24_recall_at_k_engine"
 artifact = "docs/_internal/status/TD_096_S1_RECALL_RECONCILIATION_2026_06_28.adoc"
 hardware = "Local macOS arm64 (Apple Silicon), no other workload"
 date = "2026-06-28"
@@ -461,7 +461,7 @@ metric = "recall_at_10_pct"
 status = "measured"
 asserted_in = [
     "docs/_internal/status/SIFT1M_VOE_COMPACTED_RECALL_PARETO_2026_07_15.adoc",
-    "docs/10-quality/td/TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc",
+    "docs/10-quality/td/archive/TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc",
     "docs/10-quality/td/TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc",
 ]
 bench_source = "tests/sift_pax_recall_ratchet_test.rs"
@@ -669,7 +669,7 @@ artifact = ""
 hardware = ""
 date = ""
 version = ""
-notes = "Co-design T3.2. The bench measures the raw object-store round-trip floor in isolation (full GET, last-4KiB ranged GET, prefix LIST) at 4KiB/64KiB/1MiB sizes, p50/p95/p99/mean. It ALWAYS runs (defaults to in-process memory://) so CI proves the harness compiles, but memory:// latencies carry NO network RTT and are a smoke check only. Real cloud-latency evidence requires an operator run against s3:// (with --features aws; creds via the standard chain) or a minio endpoint — promote to `measured` with that dated artifact. This is the floor the route cost model and footer/ranged-read decisions must beat."
+notes = "Co-design T3.2. This is the CLOUD floor other docs cite, so it stays `unverified` until a real s3:// / Azure run lands (deferred pending credentials, owner, 2026-11-24). The 2026-11-24 ADR-098 M5 campaign measured the same bench against a localhost MinIO S3 EMULATOR (direct + toxiproxy-injected RTT); those emulator p50s live ONLY in ledger entry m5_object_store_latency_floor_minio and must not be cited as a cloud floor (plan re-review G16, 2026-11-25). The bench measures the raw object-store round-trip floor in isolation (full GET, last-4KiB ranged GET, prefix LIST) at 4KiB/64KiB/1MiB sizes, p50/p95/p99/mean; the M5 change routes it through the production store_for_url so it can target an emulator endpoint. It ALWAYS runs (defaults to in-process memory://) so CI proves the harness compiles, but memory:// latencies carry NO network RTT and are a smoke check only. Promote to `measured` only with a dated real-cloud artifact. This is the floor the route cost model and footer/ranged-read decisions must beat."
 
 [[claims]]
 id = "tpc_perf_ledger_dual_route"
@@ -786,7 +786,7 @@ metric = "GETs/query + survivor hit% across a diverse (unique) query stream"
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-8-hot-tier-value-diverse-queries.adoc",
-  "docs/10-quality/td/TD-METRICS-3-duplicate-ivf-metric-registration-panic.adoc",
+  "docs/10-quality/td/archive/TD-METRICS-3-duplicate-ivf-metric-registration-panic.adoc",
 ]
 bench_source = "scripts/bench/diverse_query_bed.py"
 bench_command = "python3 scripts/bench/diverse_query_bed.py <bin> <cfg> <bed> 5879  # probe+train env set by harness"
@@ -802,11 +802,11 @@ metric = "pinned vs entitled bytes through churn; per-tenant hit/miss; p95 ratio
 status = "measured"
 asserted_in = [
   "docs/10-quality/td/TD-CACHE-3-hot-tier-per-tenant-enforcement.adoc",
-  "docs/10-quality/td/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc",
+  "docs/10-quality/td/archive/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc",
 ]
 bench_source = "scripts/bench/two_tenant_bed.py"
 bench_command = "python3 scripts/bench/two_tenant_bed.py <bin --features azure> /tmp/tt-server.toml <bed> 5891  # azurite on 11000; env in harness"
-artifact = "docs/10-quality/td/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc"
+artifact = "docs/10-quality/td/archive/TD-CACHE-6-survivor-cache-bypassed-on-probe-path.adoc"
 hardware = "Local macOS arm64, Azurite 3.36 blob emulator on localhost:11000"
 date = "2026-07-26"
 version = "feat/tt-bed-evidence -> develop"
@@ -818,8 +818,8 @@ metric = "ingest throughput + recall@10 + compaction completions + L0 segment co
 status = "measured"
 asserted_in = [
   "docs/12-design/adr/ADR-076-async-compaction-admission-control.adoc",
-  "docs/10-quality/td/TD-COMPACT-6-async-compaction.adoc",
-  "docs/10-quality/td/TD-COMPACT-7-l0-admission-control-watermarks.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-6-async-compaction.adoc",
+  "docs/10-quality/td/archive/TD-COMPACT-7-l0-admission-control-watermarks.adoc",
 ]
 bench_source = "scripts/bench/async_compaction_1m_verify.py"
 bench_command = "python3 scripts/bench/async_compaction_1m_verify.py  # server on :5678, flush_interval=12s, PROXIMADB_L0_COMPACTION_ENABLED=1"
@@ -1290,7 +1290,7 @@ metric = "object-cold recall@100, GETs/query, bytes/query on file:// SIFT-1M wit
 status = "measured"
 asserted_in = [
   "docs/_internal/status/IOBUDGET2_CAMPAIGN_2026_09_03.adoc",
-  "docs/10-quality/td/TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc",
+  "docs/10-quality/td/archive/TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc",
 ]
 bench_source = "scripts/bench/sift1m_get_reduction.py"
 bench_command = "Two arms on one release-server binary (develop 3a3960aa6, sha256 87684c3777a0aedd...): a30 with --ivf-k 30 (old CLOUD-derived geometry) vs a122 with no override (destination-derived, LOCAL 1 MiB); --rows 1000000 --queries 100 --top-k 100 --explicit-flush-every-rows 250000 --settle-timeout-secs 3600 --post-write-max-gets 5000 --max-p50-ms 60000; file:// beds under ~/proximadb-bench-data/iobudget2/geom_<arm>/"
@@ -1492,7 +1492,7 @@ asserted_in = [
 ]
 bench_source = "scripts/bench_e2e_ingest.sh"
 bench_command = "./scripts/bench_e2e_ingest.sh 10000"
-artifact = "bench_results_20261108_085751/summary_before.json"
+artifact = "docs/history/evidence/value_codec_20261108/summary_before.json"
 hardware = "Apple Silicon 10-core, 64GB RAM (aarch64-apple-darwin)"
 date = "2026-11-08"
 version = "develop (post Phase 1+2 merge)"
@@ -1529,3 +1529,159 @@ hardware = "Apple Silicon 10-core, 64GB RAM (aarch64-apple-darwin)"
 date = "2026-11-08"
 version = "develop (post Phase A+B merge)"
 notes = "E2E throughput measured: gate OFF = 1726 docs/sec, gate ON = 1683 docs/sec. Delta is within noise (-2.5%), confirming Phase 0 profile that doc-shape handling is <5% of wall time. Throughput is NOT the claim carrier for binary-JSON — the project proceeds on exactness merits (u64/i64/f64 preserved exactly in MessagePack) and the architectural foundation for future late-materialization optimizations."
+
+[[claims]]
+id = "paxmeta1_directory_at_flush_request_counts_azurite"
+claim = "Publishing the PXCD segment directory at flush (PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH=1) removes the per-segment metadata GETs of the cold collection-level question: on Azurite (adls://), SIFT N=10000 ingested in fixed flush batches, the cold metadata cost is 20 GETs at 10 segments and 40 at 20 segments with the gate OFF (2 per segment) versus 0 with it ON (one directory GET paid by the cold first query instead); cold first Adaptive query 65 -> 46 GETs (10 segments) and 128 -> 89 (20 segments); steady 5.25 / 6.71 GETs per query and recall@10 0.987 / 0.992 are identical in both modes. Cost of the gate: about 4 GETs and 1 LIST per flush to refresh the directory. Request counts only; latency not measured."
+metric = "object-store requests per phase (cold metadata, cold first query, steady per query, ingest), gate ON vs OFF"
+status = "measured"
+asserted_in = [
+  "tests/sift_pax_recall_ratchet_test.rs",
+]
+bench_source = "tests/sift_pax_recall_ratchet_test.rs"
+bench_command = "scripts/run_cloud_emulator_tests.sh --sift-get-counts (CI job sift-object-store-request-counts)"
+artifact = "docs/_internal/status/PAXMETA1_SIFT_AZURITE_REQUEST_COUNTS_2026_11_20.jsonl"
+hardware = "GitHub-hosted ubuntu runner, Azurite emulator (counts are hardware-independent)"
+date = "2026-11-20"
+version = "ci/sift-azurite-get-counts (PR #2545)"
+notes = "CI run https://github.com/anvai-labs/proximaDB/actions/runs/44788449721 (job 136469877008); artifact = the four SIFT_GET_COUNTS lines from its log. Store = Azurite emulator. Counts are deterministic (GET/range-GET/LIST/HEAD identical across repeat runs; waves are scheduling-derived and reported only). Query-side counts match file:// exactly. PUTs are not traced. Latency is deliberately not measured (emulator latency is not evidence); real-cloud latency is a later follow-up. Scenario uses compaction:off, so the directory exists only via the flush-time publish. The ON mode hard-asserts 0 marginal cold metadata GETs and exactly one non-ranged directory GET per cold first query (a disabled directory read path fails the run). DELETEs of old directory generations (newest two kept) are untraced like PUTs. Not measured: steady cost under concurrent ingest — with AT_FLUSH=1 each new generation makes the next query of a refreshed pod re-GET the whole directory (~330 B per segment entry on Azurite: 3.35 KB at 10 segments, 6.66 KB at 20, from the cold first-query byte delta), versus 2 small ranged footer GETs per new segment with AT_FLUSH=0 (TD-PAXMETA-1 follow-up F-ingest). Figures recorded from harness commit 740ba7d92; the review commit added assertions only, no measured value changed. Azurite determinism = one run whose query-side counts equal the twice-repeated file:// runs."
+
+[[claims]]
+id = "adr042_directory_block_prune_request_counts"
+claim = "ADR-042 per-block prune statistics in the PXCD segment directory (TD-PAXMETA-1, 2026-11-21): a FILTERED vector query (metadata predicate on a filterable column) on a directory-covered PAX collection prunes segments and then blocks from the directory alone — no segment header or footer read — and fetches only the surviving block extents. On file://, 4 segments x 600 rows with 4 declared filterable columns, one filtered query (bucket==2 AND band IN (1,4)): with pruning active the query pays 8 GETs total (1 directory GET + the surviving segment's surviving blocks), touches exactly 1 of 4 segments, 0 segment footer reads, 0 pruned-block fetches; with the kill switch (PROXIMADB_PAX_READ_BLOCK_PRUNE_STATS_DISABLE=1) the same query pays 21 GETs with 5 segment footer reads across 4 segments (untrained collection: 7 vs 18 GETs). Counts identical across repeated runs. Answers identical on/off across 24 randomized filters (equality/IN/range/null/string incl. long strings whose upper bound is not stored/conjunctions/disjunctions/negation), every hit satisfies the filter, and a 600-block randomized soundness property (kernel tests) never prunes a block holding a match; mutation probes (float-equality slack removed; truncated string upper bound stored) both fail their pinned tests. Flush path: 3 flushed segments publish v3 keys; a filtered query records pax_directory_segments_planned=3, segments_pruned=2 in the io_trace. Filtered SIFT recall ratchet (N=10k, floor 0.90) 0.9960, unchanged."
+metric = "per-query physical request counts (backend-recorded reads, below the factory decorators) and io_trace directory-plan counters, pruning on vs kill switch"
+status = "measured"
+asserted_in = [
+  "src/storage/engines/sst/tests/directory_block_prune_test.rs",
+  "crates/storage/proximadb-storage-common/src/block_prune_stats_tests.rs",
+]
+bench_source = "src/storage/engines/sst/tests/directory_block_prune_test.rs"
+bench_command = "cargo nextest run -p proximadb --lib directory_block_prune"
+artifact = "docs/_internal/status/ADR042_DIRECTORY_BLOCK_PRUNE_COUNTS_2026_11_21.jsonl"
+hardware = "Apple Silicon local (file://; request counts are deterministic and hardware-independent)"
+date = "2026-11-21"
+version = "feat/adr042-directory-block-stats (this PR)"
+notes = "Counts only; latency not measured (local latency is not evidence; real-cloud latency remains the TD-PAXMETA-1 follow-up). GETs include the one whole-directory GET; the kill-switch arm pays 2 ranged metadata GETs per segment plus its block fetches. Recall carried by the existing sift_pax_filtered_cascade_recall_ratchet_shipped_defaults leg (the new pruning is answer-preserving by the identical-answer arms; the SIFT ratchet collection declares no filterable columns, so it exercises the unchanged Stage-F fallback path)."
+
+[[claims]]
+id = "spine4_manifest_levers_footer_gets_pgwire"
+claim = "TD-SPINE-4 (manifest plan cache + manifest-bound file pruning + lazy footer discovery), measured over pgwire on a MATERIALIZEd 4-file table (local file:// store, not cloud). A filter whose manifest bounds keep 1 of 4 files reads 1 discovery footer instead of 4, with data-plane GETs 13 -> 7 (first run, manifest-cache miss) / 4 (repeat, cache hit) and 3 files pruned; a filter keeping only the last file reads 2 footers (the first file is the planning-schema source) with GETs 13 -> 6; the negative control (every file matches) reads 4 footers in both modes and prunes 0. Answers identical in every mode. Request/footer counts only; no latency claim. get_ops counts both the table's data-plane store and the Iceberg bridge's full-object GETs (recorded by the server's IoRecorder); a per-path instrumented run attributes the manifest cache's saving to exactly three GETs per query (metadata.json, manifest list, manifest), e.g. 7 -> 4 get_ops miss -> hit with range_gets unchanged, and the control's 19 -> 16. Only the latest-version LIST is unrecorded (list_ops 0)."
+metric = "per-query io_trace: parquet_footer_reads, get_ops, manifest_files_pruned, manifest cache hits — kill-switches set vs defaults"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-SPINE-4-manifest-stats-pruning-and-cache.adoc",
+]
+bench_source = "tests/tpc_perf_ledger_e2e.rs"
+bench_command = "RUST_MIN_STACK=8388608 cargo nextest run --test tpc_perf_ledger_e2e manifest_levers_cut_footer_gets_over_pgwire --no-capture"
+artifact = "docs/_internal/status/SPINE4_MANIFEST_LEVERS_IO_TRACE_2026_11_20.adoc"
+hardware = "Apple M1 Max (aarch64-apple-darwin). Request counts are deterministic for this fixture; hardware-independent."
+date = "2026-11-20"
+version = "proximadb 0.7.0 @ feat/spine-iceberg-read-path-followups (PR #2539, rebased onto develop 647eadef0; GET counts measured on base 4cd469982, and the test — which asserts footer reads, files pruned and answers — passes on 647eadef0)"
+
+[[claims]]
+id = "sift1m_uncompacted_file_exact_ann"
+claim = "TD-SIFTCOMPACT-1 local SIFT1M baseline with 50 uncompacted segments: unfiltered and filtered ANN each measured 0.9820 recall@10 over 100 queries. Three paired unfiltered queries averaged 50.00 GETs and 752,311,900 bytes for exact vs 319.67 GETs and 196,007,668 bytes for ANN."
+metric = "recall@10, traced GETs and payload bytes per query, paired debug latency"
+status = "measured"
+asserted_in = ["docs/10-quality/td/TD-SIFTCOMPACT-1-sift-ratchets-measured-an-uncompacted-layout.adoc"]
+bench_source = "tests/sift_pax_recall_ratchet_test.rs"
+bench_command = "Set the corpus, cache, and layout controls in TD-SIFTCOMPACT-1, then run the sift_pax_cascade_recall_at_10_ratchet_rg_layout and sift_pax_filtered_cascade_recall_ratchet_shipped_defaults test cases separately with cargo test --locked --test sift_pax_recall_ratchet_test <case> -- --exact --nocapture."
+artifact = "docs/10-quality/td/TD-SIFTCOMPACT-1-sift-ratchets-measured-an-uncompacted-layout.adoc"
+hardware = "Local file storage; runner hardware was not recorded in the baseline summary."
+date = "2026-11-22"
+version = "e97d74f6bca7d72d500d303d674dfe29bbe0437a (develop base f0c3b52bd)"
+notes = "Debug build without io-trace and with paired caches disabled. The three paired samples had median times of 5.91 s exact and 0.578 s ANN. OS page-cache state was uncontrolled. These timings only describe this run."
+
+[[claims]]
+id = "sift1m_uncompacted_file_directory_at_flush"
+claim = "TD-SIFTCOMPACT-1 local SIFT1M directory-at-flush comparison with 50 uncompacted segments: cold metadata GETs moved from 100 to 0 and first Adaptive GETs from 408 to 309. Steady Adaptive held at 154.63 ranged GETs and 114,154,443.6 bytes per query. Both modes measured 0.9820 recall@10."
+metric = "traced GETs, payload bytes, estimated request waves, ingest GET/LIST/HEAD, and recall@10"
+status = "measured"
+asserted_in = ["docs/10-quality/td/TD-SIFTCOMPACT-1-sift-ratchets-measured-an-uncompacted-layout.adoc"]
+bench_source = "tests/sift_pax_recall_ratchet_test.rs"
+bench_command = "Set the corpus, cache, and layout controls in TD-SIFTCOMPACT-1. Use PROXIMADB_SIFT_FLUSH_BATCH=20000 and run both sift_get_counts_directory_at_flush_on and sift_get_counts_directory_at_flush_off separately with cargo test --locked --test sift_pax_recall_ratchet_test <case> -- --ignored --exact --nocapture --test-threads=1."
+artifact = "docs/10-quality/td/TD-SIFTCOMPACT-1-sift-ratchets-measured-an-uncompacted-layout.adoc"
+hardware = "Local file storage; runner hardware was not recorded in the baseline summary."
+date = "2026-11-22"
+version = "e97d74f6bca7d72d500d303d674dfe29bbe0437a (develop base f0c3b52bd)"
+notes = "The artifact records ingest costs for both arms. The directory-decode negative control showed a 100-GET cold metadata delta on the same directory-backed layout."
+
+[[claims]]
+id = "m5_sift1m_minio_request_counts_at_flush"
+claim = "ADR-098 M5 emulator leg (TD-PAXMETA-1): SIFT1M full bench on a MinIO S3 EMULATOR with the shipped defaults (flush-time directory publish ON, post-#2549), settled 2-segment bed (L1 189,515,531 B + L2 568,273,967 B, 27 coarse cells, ncomp 10, layout v1, directory generations 8/9 at rest; ingest 163 s, 4 explicit flushes): recall@100 0.9907 / 0.9897 / 0.9881 (post-write / local-disk-warm / object-cold), GET/q 9.33 / 9.67 / 18.64, requests/q 9.35 / 9.69 / 18.69, waves p50 1 / 1 / 2, bytes/q 18.9 / 19.9 / 51.2 MB. All phases clear the 0.975 recall floor; exit 0, result.json status pass — recorded with the bench's latency/GET gates deliberately loosened for the emulator (GET ceilings 5000/5000/500, --max-p50-ms 60000), so pass = recall floor + completion, not the production latency gates."
+metric = "GET/query, requests/query, waves p50, bytes/query, recall@100 per phase"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-PAXMETA-1-collection-level-segment-facts.adoc",
+]
+bench_source = "scripts/bench/sift1m_get_reduction.py"
+bench_command = "AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… python3 scripts/bench/sift1m_get_reduction.py --root /tmp/m5-bench/sift1m-minio-on --binary target/release-server/proximadb-server --rows 1000000 --top-k 100 --queries 100 --post-write-max-gets 5000 --local-warm-max-gets 5000 --object-cold-max-gets 500 --max-p50-ms 60000 --settle-timeout-secs 3600 --max-segments 2 --explicit-flush-every-rows 250000 --s3-endpoint http://127.0.0.1:9000 --storage-url s3://proximadb-m5/sift1m-on; server built --profile release-server --features proximadb/io-trace,proximadb/aws"
+artifact = "docs/_internal/status/M5_EMULATOR_TRACE_EVIDENCE_2026_11_24.adoc"
+hardware = "Local macOS arm64 (Apple Silicon, 64GB); MinIO S3 EMULATOR (docker minio/minio:latest, container m5-minio) on 127.0.0.1:9000 via Docker Desktop localhost forwarding (~4-7 ms/op steady-state)"
+date = "2026-11-24"
+version = "worktree bench/m5-emulator-trace @ 51a20902f (develop base ea77dea50); binary sha256 f327599a7152… (built inside the seam-edit window — the harness's guard only verifies a CLEAN TREE at run time, not binary provenance; the seam is env-gated unset = inert and no SIFT leg touches the warehouse path)"
+notes = "STORE = MinIO S3 EMULATOR (localhost docker): request counts are the evidence; latency is emulator-local and NOT claimed (latency gates were permissive, --max-p50-ms 60000, per the rdstrat12/13 MinIO-campaign precedent). real-cloud confirmation deferred pending credentials (owner, 2026-11-24)."
+
+[[claims]]
+id = "m5_sift_get_counts_minio_at_flush"
+claim = "ADR-098 M5 emulator leg (TD-PAXMETA-1): the CI request-count pair on an S3-shaped store — SIFT N=10 000, batch 1000 -> 10 segments, compaction off, MinIO S3 EMULATOR via PROXIMADB_OBJECT_STORE_URL + PROXIMADB_S3_ENDPOINT: cold collection-level metadata GETs 20 (2/segment) with AT_FLUSH=0 vs 0 with AT_FLUSH=1; cold first Adaptive query 31 -> 12 requests; steady 5.25 GET/query and recall@10 0.987 IDENTICAL in both modes; ingest 10/20 -> 39/30 GET/LIST; directory generations at rest 0 -> 2; the facts-off non-vacuity probe keeps the +2/segment signature (approx 11 vs adaptive 31). The OFF->ON contrast reproduces the Azurite CI evidence (paxmeta1_directory_at_flush_request_counts_azurite) exactly in shape."
+metric = "cold metadata GETs, cold first-query requests (Approximate + Adaptive), steady GET/query, ingest GET/LIST/HEAD, recall@10, directory objects at rest"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-PAXMETA-1-collection-level-segment-facts.adoc",
+]
+bench_source = "tests/sift_pax_recall_ratchet_test.rs"
+bench_command = "PROXIMADB_SIFT_DATASET_DIR=~/sift1m PROXIMADB_SIFT_N=10000 PROXIMADB_SIFT_FLUSH_BATCH=1000 PROXIMADB_RECALL_DATASET_REQUIRED=1 PROXIMADB_OBJECT_STORE_URL=s3://proximadb-m5/sift-get-counts-<mode> PROXIMADB_S3_ENDPOINT=http://127.0.0.1:9000 PROXIMADB_S3_FORCE_PATH_STYLE=1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1 RUST_MIN_STACK=8388608 <test-binary> sift_get_counts_directory_at_flush_<off|on> -- --ignored --exact --nocapture --test-threads=1 (built --release --features io-trace,aws; direct test-binary invocation, exit 0 both arms)"
+artifact = "docs/_internal/status/M5_EMULATOR_TRACE_EVIDENCE_2026_11_24.adoc"
+hardware = "Local macOS arm64 (Apple Silicon, 64GB); MinIO S3 EMULATOR (docker, container m5-minio) on 127.0.0.1:9000"
+date = "2026-11-24"
+version = "worktree bench/m5-emulator-trace @ 51a20902f (develop base ea77dea50); ratchet test binary built cargo test --release -p proximadb --features io-trace,aws --test sift_pax_recall_ratchet_test --no-run"
+notes = "STORE = MinIO S3 EMULATOR; latency deliberately not measured (the harness prints 'emulator latency is not evidence'). The ABSOLUTE first-query probe baseline is lower than the recorded 2026-11-20 Azurite CI row (10-11 GETs vs 45-46) — ASSERTED to later develop read-path changes, not proven: no same-revision control was run; what IS measured is that both campaigns' OFF->ON contrasts are internally consistent and identical in shape (+2/segment cold metadata, 0 marginal GETs ON). Raw SIFT_GET_COUNTS JSON lines quoted verbatim in the artifact. Ingest bytes_read is ~400x the file:// figures (7,485,110 B over 10 flushes vs 18,500 B on file://, same N/batch) — cause not investigated (S3 read sizing vs local reads; noted, not explained). real-cloud confirmation deferred pending credentials (owner, 2026-11-24)."
+
+[[claims]]
+id = "m5_spine4_manifest_levers_pgwire_s3_emulator"
+claim = "ADR-098 M5 emulator leg (TD-SPINE-4): the pgwire manifest-lever evidence with the MATERIALIZEd table's Parquet parts on a MinIO S3 EMULATOR warehouse (PROXIMADB_WAREHOUSE_ROOT_URL seam; 13 objects at the root, asserted in-test so a file://-defaulted run fails): count shape IDENTICAL to the file:// leg — before(kill-switches) get_ops 13/13/19 with 4 footer reads and 0 pruned; after(levers on) 7 (first, cache miss) / 4 (repeat, cache hit) / 6 / 16 with footers 1/2/4 and 3/3/0 files pruned; manifest cache 0/1 then 1/0; answers identical in every mode (asserted). The manifest cache + bounds pruning + lazy footers cut the same requests on an S3-shaped backend as on file://."
+metric = "per-query io_trace: get_ops, range_gets, bytes_read, parquet_footer_reads, manifest_files_pruned, manifest cache hit/miss"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-SPINE-4-manifest-stats-pruning-and-cache.adoc",
+]
+bench_source = "tests/tpc_perf_ledger_e2e.rs"
+bench_command = "PROXIMADB_WAREHOUSE_ROOT_URL=s3://proximadb-m5/pgwire-mlev-r3 AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… RUST_MIN_STACK=8388608 <test-binary> manifest_levers_cut_footer_gets_over_pgwire_object_store -- --ignored --exact --nocapture --test-threads=1 (built cargo test --release -p proximadb --features io-trace,aws --test tpc_perf_ledger_e2e --no-run; HARDENED test, fresh prefix, exit 0, 2.0 s)"
+artifact = "docs/_internal/status/M5_EMULATOR_TRACE_EVIDENCE_2026_11_24.adoc"
+hardware = "Local macOS arm64 (Apple Silicon, 64GB); MinIO S3 EMULATOR (docker, container m5-minio) on 127.0.0.1:9000"
+date = "2026-11-24"
+version = "HARDENED test re-run 2026-11-25 (review round 3 MED-1, fresh prefix pgwire-mlev-r3, exit 0, 2.0 s; counts identical to the 2026-11-24 pre-hardening run at 51a20902f that this entry originally recorded); requires the PROXIMADB_WAREHOUSE_ROOT_URL seam introduced in the same PR"
+notes = "STORE = MinIO S3 EMULATOR; counts only — emulator latency is not evidence. Re-measured with the HARDENED test (per-run table name + list-before/list-after diff + ASSERTED get_ops; output line: holds 13 objects (13 fresh this run), raw log committed as docs/_internal/status/m5_raw_pgwire_hardened.txt). get_ops counts the data-plane store + the Iceberg bridge GETs via the server IoRecorder; only the latest-version LIST is unrecorded (list_ops 0), same limitation as the file:// leg. real-cloud confirmation deferred pending credentials (owner, 2026-11-24)."
+
+[[claims]]
+id = "m5_object_store_latency_floor_minio"
+claim = "ADR-098 M5 emulator leg: per-operation p50 round-trip latency of GET / ranged-GET / LIST at 4KiB/64KiB/1MiB against a MinIO S3 EMULATOR endpoint, measured directly and through toxiproxy-injected symmetric RTT. EMULATOR p50s ONLY — no cloud claim; the cloud floor object_store_latency_floor stays unverified. Failed operations COUNT AS SAMPLES (the bench records a failing op's observed latency; no error counts are emitted), and each (op x size) cell had a 10-op warmup plus 50 timed iterations (200 direct). p50 ms, [direct | +50 ms | +100 ms | +150 ms]: GET 4KiB 5.0 | 60.2 | 130.4 | 153.5; GET range 4KiB 12.9 | 55.3 | 128.2 | 153.6; GET 64KiB 12.7 | 65.5 | 149.7 | 154.1; GET range 64KiB 1.1 | 80.8 | 131.9 | 153.9; GET 1MiB 65.6 | 253.2 | 285.0 | 162.7; GET range 1MiB 17.5 | 81.4 | 129.3 | 154.3; LIST 8.6 | 79.4 | 104.9 | 153.9. At +150 ms the small ops sit at RTT + 3.5-4.3 ms and the whole 1 MiB GET at RTT + 12.7 ms; at +50/+100 ms the small-op overhead above RTT is larger (+5.3 to +31.4 ms at +50; +4.9 to +49.7 ms at +100, the whole-GET 64 KiB row) and NOT attributed (no per-op breakdown was measured)."
+metric = "object_store_rtt_ms (p50 only, per op x size x RTT level)"
+status = "measured"
+asserted_in = [
+  "docs/12-design/CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc",
+]
+bench_source = "benches/bench_object_store_latency.rs"
+bench_command = "BENCH_OBJECT_STORE_URL=s3://proximadb-m5/rtt-floor AWS_ENDPOINT=http://127.0.0.1:{9000|9100} AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1 [BENCH_OS_ITERATIONS=50] cargo bench --bench bench_object_store_latency --features aws (9100 = toxiproxy with L/2+L/2 symmetric latency toxics at 50/100/150 ms; direct leg 200 iterations; all legs exit 0)"
+artifact = "docs/_internal/status/M5_EMULATOR_TRACE_EVIDENCE_2026_11_24.adoc"
+hardware = "Local macOS arm64 (Apple Silicon, 64GB); MinIO S3 EMULATOR (docker m5-minio) 127.0.0.1:9000; toxiproxy 2.12.0 (docker m5-toxiproxy) 127.0.0.1:9100 -> host.docker.internal:9000"
+date = "2026-11-24"
+version = "worktree bench/m5-emulator-trace @ 51a20902f (develop base ea77dea50); the bench opens the store through the production store_for_url (same PR) — bare object_store::parse_url cannot target an emulator endpoint"
+notes = "STORE = MinIO S3 EMULATOR on localhost: the direct leg is emulator-local evidence (Docker NAT adds ~4-7 ms/op; NOT real-cloud latency), and the RTT legs are toxiproxy-INJECTED shapes. Emulator-only: object_store_latency_floor (the CLOUD floor) stays `unverified` and points here; a real-cloud run remains the follow-up — deferred pending credentials (owner, 2026-11-24)."
+
+[[claims]]
+id = "m5_sift1m_minio_rtt_ladder"
+claim = "ADR-098 M5 emulator leg: SIFT1M skip-ingest arms on the SAME MinIO bed (byte-identical objects; --skip-ingest --collection-id 1) through toxiproxy-injected symmetric RTT, 25-query cohorts. THE MEASURED CLAIM IS THE RTT-INVARIANCE OF THE COUNTS: object-cold GET/q 18.12-18.64 and recall@100 0.9881-0.9932 at EVERY level (direct + 50/100/150 ms), and waves p50 likewise unchanged — the billed-request shape of the default (post-#2549) read path does not change with latency. All p50s are REPORTED-ONLY (see notes), not part of the measured claim."
+metric = "object-cold GET/q + requests/q + waves p50 + recall@100 per RTT level (counts only)"
+status = "measured"
+asserted_in = [
+  "docs/10-quality/td/TD-PAXMETA-1-collection-level-segment-facts.adoc",
+]
+bench_source = "scripts/bench/sift1m_get_reduction.py"
+bench_command = "Same as m5_sift1m_minio_request_counts_at_flush plus --skip-ingest --collection-id 1 --queries 25 --s3-endpoint http://127.0.0.1:9100 (toxiproxy L/2+L/2 at 50/100/150 ms, fresh daemon per arm)"
+artifact = "docs/_internal/status/M5_EMULATOR_TRACE_EVIDENCE_2026_11_24.adoc"
+hardware = "Local macOS arm64 (Apple Silicon, 64GB); MinIO S3 EMULATOR (docker m5-minio); toxiproxy 2.12.0 (docker m5-toxiproxy)"
+date = "2026-11-24"
+version = "worktree bench/m5-emulator-trace @ 51a20902f (develop base ea77dea50)"
+notes = "toxiproxy-injected RTT over an EMULATOR (localhost transfer). REPORTED-ONLY p50s, ALL upper bounds — every arm except the clean 50 ms re-run overlapped background release compiles (only the RTT50 pair separates in qps — 0.23-0.31 contended vs 1.07-1.34 clean; the other arms' qps, RTT100 0.89-1.15, RTT150 0.44-0.74, direct object_cold 1.05, do not separate cleanly, so their contention marker rests on the build calendar, not a measured signal; the artifact's Incidents 'Compile contention' bullet is the ONE authoritative contended-arm list and is NOT re-enumerated here), and the direct 833 ms rung is additionally a 100-query cohort vs the 25-query ladder arms — cohort and contention both differ, so no rung-to-rung latency comparison is sound. Reported for the record: cold p50 833 ms direct, 770 ms @50 ms (clean), 882 ms @100 ms, 1,033 ms @150 ms (last two contended). The first 100-query 50 ms attempt was killed mid-phase on a misread hang — round 3 verified from the complete server log that it was SLOW under compile contention and never stuck (server lifetime 7 min 26 s; 46 searches, 45 completed, last completion 6.3 s before SIGTERM; one 30 s default-timeout + successful retry; the previously filed S3-stall TD was WITHDRAWN, the harness-observability gap filed as TD-BENCH-3) and is excluded. Raw inputs (log excerpt, derived timeline, every arm's phase lines incl. qps): docs/_internal/status/m5_raw_rtt_ladder_inputs.txt. real-cloud latency deferred pending credentials (owner, 2026-11-24)."

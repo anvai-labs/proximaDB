@@ -1,0 +1,459 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SPINE-2: one global catalog snapshot is rewritten on every object-store DDL
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial (updated 2026-11-26).** #2566 (97f46b34f, merged 2026-11-24 UTC) delivered envelope-framed root and shard logs, the per-account namespace floor and changed-shard reload; see Evidence. R1 (shards under the tenant prefix) and R4 (expected-parent root CAS) are done in the 2026-11-26 PR; see "Evidence (2026-11-26)". Still open: R2 (fleet-scale bytes-per-DDL measurement), R3 (generation-only legacy probe), R5 (root/shard log pruning) and R6 (shard under the tenant's data root and two-tier account root; filed 2026-11-26). See Remaining scope (2026-11-25). (Was: "Implemented (2026-11-22) — PR pending". Before that it was Open, blocked on TD-SPINE-1; both landed together in #2566.)
+| Priority | **HIGH** for multi-tenant SaaS scale. Cost and recovery time grow with the whole fleet's catalog, and one tenant's DDL rewrites every tenant's metadata.
+| Component | `src/services/system_catalog_state.rs` (root/shard records, `to_root_bytes` / `to_shard_bytes` / `from_root_and_shards` / `load_shard_bytes`, per-account ns high-water); `src/services/system_catalog.rs` (`checkpoint_sharded_locked`, `reload_sharded_locked`, sharded `open_inner` boot + migration, per-account `NamespaceIdAllocator`); `src/services/catalog_snapshot_store.rs` (sharded trait surface + `ObjectStoreSnapshotStore` root/shard manifest logs); `src/storage/trait_components/path_resolver.rs` (root/shard prefixes).
+| Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D1.3–D1.4
+| Supersedes | link:archive/TD-SC-3-object_id-keyed-metadata-layout.adoc[TD-SC-3] (oid-keyed layout, conflicts with ADR-0083), link:archive/TD-SC-5-multi-pod-shared-corpus-version-store.adoc[TD-SC-5] (shard generation becomes the shared version) — see each entry
+| Relates to | TD-NS-1 S4 (fences the separate `CatalogIdService::mint_namespace_id` path; this TD owns SystemCatalog's floor), TD-CAT-7 item 4, TD-CAT-11, ADR-035 D2/D4 (cache re-keyed on shard), ADR-073 D3
+|===
+
+== Implementation notes (2026-11-22)
+
+* **Object layout.** The whole-image manifest log (`_operator/catalog/
+  _manifests/`, unchanged, still the kill-switch publish target and the
+  legacy read source) gains two DrPathBuilder-derived siblings: the ROOT log
+  `_operator/catalog/_root/` (global registries, fleet id high-water,
+  `account → shard log version` index) and one SHARD log per account
+  `_operator/catalog/_shards/{hex(account)}/`. The account segment is
+  hex-encoded (`DrPathBuilder::encode_system_catalog_shard_segment`), so any
+  account string — non-ASCII, separator-bearing — maps to exactly one
+  path-safe segment; canonical/derived equivalence is pinned by test. All
+  three logs commit through the same generation-fenced `ManifestCommitter`
+  CAS; the envelope (TD-SPINE-1) rides inside every root/shard body.
+  *Location correction (2026-11-25):* all three logs sit under the
+  operator-scoped `_operator/catalog/` prefix. None is under a tenant's
+  `DrPathBuilder` `data/{tenant_id}/…` prefix, so Fix 1's placement is not
+  met (R1 below). The hex encoding gives each account its own key prefix, but
+  that is a naming convention inside a shared operator prefix, not
+  structural isolation.
+  *R1 (2026-11-26):* shards now live under the tenant prefix. See
+  "R1/R4 implementation (2026-11-26)" below; the root and the legacy
+  whole-image log stay under `_operator/catalog/`.
+* **Publish protocol.** A commit records the touched accounts (shard key =
+  namespace tenant, `_default` when none; DropNamespace resolves pre-fold).
+  `checkpoint_sharded_locked` commits those shards, then the root naming the
+  merged index, then the identity-high-water sidecar, then compacts the WAL —
+  the same crash-consistency ordering as the whole-image branch. Publish
+  order shard→root makes a mid-publish crash an invisible orphan (the root
+  still names the predecessors); the next publish heals idempotently.
+* **Read protocol.** The ROOT's existence IS the mode: boot assembles root +
+  every indexed shard (O(fleet) decode once at boot, as before); reload
+  probes only the root version and adopts ONLY shards whose index version
+  changed (never a whole-image swap). No root yet ⇒ legacy whole-image log
+  (mixed-read). Migration: an owner booting on a legacy image with sharding
+  on re-publishes it as root + shards before serving.
+* **Fencing.** Shards and root each fence on the pod generation; a fenced
+  shard or root triggers the same step-down-and-reload as the whole-image
+  branch.
+* **Per-account namespace floor.** `NamespaceIdAllocator` (ids + per-account
+  floors under one lock) replaces the global counter; two accounts each mint
+  id 1, existing ids are never renumbered, and each account's floor sits
+  above its own high-water (dropped ids stay reserved per account, carried in
+  the shard body). The GLOBAL `ids_high_water.namespace_id` record survives
+  in the root/snapshot for whole-image readers and never bounds per-account
+  allocation. TD-NS-1 S4 (the separate `CatalogIdService` mint) is NOT
+  changed here.
+* **Kill switch.** `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE` (registry
+  row added; default unset = sharded). OFF ⇒ publish + tail revert to the
+  legacy whole-image log; a pod booting OFF on a previously-sharded store
+  still ASSEMBLES root+shards once (no data loss) and an owner re-seeds the
+  legacy log. **Flip-flop safety (review HIGH-1, fixed 2026-11-22):** after
+  an OFF window the legacy log is the NEWER authority (its commits carry a
+  higher fencing generation than the stale root's); a boot in EITHER mode
+  reconciles the two logs by fencing generation and ADOPTS the newer image
+  (the ON owner then re-publishes it as root + shards, superseding the
+  stale root) — a DDL dropped/created during the escape window is never
+  resurrected or lost. **Breaking change (accepted pre-GA, 2026-11-22):** a
+  mixed ON/OFF fleet diverges by design — the escape is fleet-wide. Round-trip
+  per DDL is 2 extra HEAD/LIST probes (shard + root logs) vs 1 on the legacy
+  path; shard payload bytes per DDL scale with the changed account — the trade ADR-098
+  D1.3 chooses.
+* **Version spaces (review HIGH-2, fixed 2026-11-22):** the root and legacy
+  logs number their snapshots independently (each from 0). Reload
+  comparisons are space-aware (`reload_needed`): a pod whose loaded version
+  comes from the OTHER log reloads exactly once on the crossover, so a
+  follower that booted under the legacy log adopts the freshly migrated
+  root at version 0 instead of freezing until the root counter passes the
+  legacy count.
+* **Dropped-id memory across recovery (review MED-1, fixed 2026-11-22):**
+  the whole-image snapshot AND the root carry the per-account namespace-id
+  high-water (`account_ns_high_water`, additive `#[serde(default)]`), so a
+  migration or escape-reseed boot preserves each account's dropped-id
+  reservation. A LEGACY image (no per-account field) recovers it
+  conservatively from the pre-SPINE-2 GLOBAL high-water at decode time —
+  every account that could have minted is bounded by the global max, so a
+  dropped id minted under the global counter is never re-minted; accounts
+  with a genuine per-account record keep their own (lower) floor, and
+  brand-new accounts still start at 1.
+* **Review round 5 fixes (2026-11-23, MED×2):** the coverage check is now
+  sentinel- and space-aware (`NO_VERSION` counts as unseen; a legacy-space
+  counter is never compared against a root tip — `seen` requires
+  `loaded_is_root && !version_is_newer`), so a fresh-store dual boot is
+  refused too (`fresh_store_dual_boot_cannot_drop_the_other_owners_account`,
+  mutation-proven); and the coverage diff guards shard VERSIONS, not just
+  membership — a disjoint-account publish cannot pin the shared account at
+  the older shard version the pod booted with
+  (`disjoint_account_publish_cannot_regress_a_shared_shard_version`,
+  mutation-proven). The generation exemption is now pinned
+  (`escape_heal_may_retire_an_account_the_stale_root_still_names`): without
+  it, an escape-window heal could never retire an account the stale root
+  still names. The check probes the tip's VERSION first and fetches the
+  payload only when unseen (the per-DDL steady state pays no extra payload
+  GET); the refusal error says "restart the pod and retry the DDL" (the
+  pre-reload allocator may hold ids the reloaded state assigned — the
+  dual-boot id hazard; same-pod retry is not actionable); the post-refusal
+  reload no longer masks the conflict error.
+* **Review round 4 fix (2026-11-23, MED):** the commit-time **index-coverage
+  check** — `checkpoint_sharded_locked` reads the fresh root tip before
+  publishing and REFUSES the commit when the tip is genuinely unseen (its
+  version above the pod's adopted one, and the pod's image does not outrank
+  it by fencing generation — the escape/heal window keeps its authority) and
+  the candidate index drops accounts the tip names. The refusal adopts the
+  tip and surfaces a "concurrent owner advanced the root" error; the retried
+  DDL then covers. This closes the equal-generation dual-owner regression
+  that the retirement rule would have turned into live-row deletion on
+  followers (`concurrent_owner_cannot_regress_the_shard_index`). (LOW-3) the
+  conservative sidecar smear's negative side is pinned
+  (`legacy_sidecar_does_not_smear_a_populated_map`).
+* **Operational notes (review round 4, LOW-1/LOW-2 — fail-closed by design,
+  no operator escape short of object surgery):** a root-referenced shard that
+  is missing or undecodable fails boot and every reload (followers serve
+  their last adopted image with errors; an owner crash-loops until the object
+  is restored or the root advances past referencing it), and an undecodable
+  identity sidecar wedges every checkpoint (the WAL never compacts again)
+  and bricks a writable legacy image's boot — replacing either blindly could
+  lower a durable floor (TD-PATH-2), so both require restoring the object or
+  removing it deliberately.
+* **Review round 2 fixes (2026-11-22):** (HIGH) `reload_sharded_locked` now
+  skips a root tip whose fencing generation is BELOW the loaded image's — in
+  the un-healed flip-flop window (a follower crossed to the newer legacy log
+  during the OFF window; the ON owner has not yet healed the root) the reload
+  stays put instead of adopting the stale root, closing reader-visible
+  resurrection of dropped tables (`zz_probe_reload_crossover_skips_the_stale_root_in_the_unhealed_window`).
+  (MED) the identity sidecar now preserves the per-account namespace floor.
+  A legacy snapshot that lacks this map conservatively reserves an
+  unattributed sidecar floor for known historical accounts, even when live
+  rows rebuilt a partial map. Modern sidecars carry attributed floors.
+  An owner recovering a fieldless snapshot fails startup when the sidecar
+  cannot be read or decoded. The owner retries without allocating IDs.
+  The root and sidecar still carry fleet-wide account metadata, and identity
+  writes read existing sidecar metadata before replacing it. The account-sized
+  result describes shard payloads and excludes both of these global records.
+  Shard reads use the exact version published by the root, and an aborted
+  checkpoint retains its pending accounts for retry.
+  (LOW-c) the
+  reseed path's per-account carry is pinned by a two-account precision test
+  (`per_account_high_water_carries_per_account_values_not_the_global_recovery`).
+* **Cost note (review rounds 2-3):** an ON boot GETs the full legacy whole-image
+  payload once to learn its fencing generation — O(fleet) metered bytes per
+  boot; during an un-healed flip window each follower reload tick additionally
+  pays a root GET + WARN until an owner heals (bounded by the window). A
+  boot, forever (the legacy log is only keep-k-pruned, never removed). A
+  generation-only probe would avoid it; follow-up (R3, 2026-11-25).
+* **Review LOW dispositions (2026-11-22):** LOW-1 fixed (a fenced sharded
+  checkpoint restores the drained pending-shard set before stepping down, so
+  a pod that later reacquires write authority republishes those accounts);
+  LOW-2 FILED as a follow-up — root/shard manifest logs are never pruned
+  (one immutable object per DDL per touched account + the root, forever;
+  at-rest cost grows in GB-months exactly the dimension ADR-098 D1.3
+  trades against — fold into TD-SPINE-3's metadata-GC window; *moved back
+  here as R5 on 2026-11-25*);
+  LOW-3 noted — the two env-mutating tests are `#[serial]`, and the
+  non-serial tests that READ the gate do so per call; under nextest's
+  process-per-test isolation the gate is never observed mid-flip (under
+  `cargo test`'s shared process the serial guard alone would not protect
+  parallel readers — run with nextest). A missing root-referenced shard
+  now fails load before in-memory adoption. WAL replay preserves pending
+  account shards across restart after an interrupted root write.
+* **System-scope read paths (Fix item 4 inventory).** The in-RAM authority
+  stays one unified image (sharding is a persistence concern), so
+  `list_namespaces(None)` and `get_namespace_by_object_id` remain
+  **system-scope by design**: they answer over the assembled image at zero
+  extra I/O, which is the desired behavior for introspection/admin surfaces.
+  No caller was scoped down; none needed it.
+
+== Evidence (2026-11-22)
+
+* **O(account):** `ddl_publishes_only_its_accounts_shard_bytes_scale_with_
+  account` — accounts `big-tenant` (40 tables, shard image >8 KB) and
+  `small-tenant` (1 table); a DDL in the small account PUTs 0 objects under
+  the big account's shard prefix, republishes the small shard + a
+  registry-sized root (< 1/4 of the big shard), writes NOTHING to the
+  legacy `_manifests/` prefix, and its total PUT bytes stay below the big
+  account's shard image alone. Measured on a real (in-memory) object store
+  via a PUT/GET-counting backend. *Scope (2026-11-25):* two accounts. The test
+  bounds the shard bytes and checks that the root stays registry-sized, but
+  it does not measure how root and sidecar bytes grow with account count.
+  It asserts the shape; it is not a fleet-scale measurement (R2).
+* **Only-changed-shards reload:** `follower_reload_adopts_only_the_changed_
+  shard` — after the owner DDLs in the small account, the follower's reload
+  GETs root + the small shard exactly once and the big account's shard zero
+  times, while the big account's rows stay intact in RAM.
+* **Migration + mixed-read:** `legacy_whole_image_snapshot_migrates_to_
+  root_and_shards` — a whole-image snapshot written with the kill switch OFF
+  boots under the new code, is re-published as root + shards, a follower
+  assembles it, and the legacy chain stays readable.
+* **Crash idempotence:** `crash_between_shard_and_root_publish_is_idempotent`
+  — an orphan shard commit (root not advanced) never triggers a follower
+  reload; the owner's next publish heals it; convergence without a torn view.
+* **Per-account floor:** `per_account_namespace_floor_two_accounts_each_
+  mint_id_one` (both mint 1; continuation per-account across restart) and
+  `pre_existing_global_namespace_ids_are_never_renumbered`.
+* **Kill switch negative control (mutation-proven):**
+  `kill_switch_reverts_publish_to_the_legacy_whole_image_log` — OFF ⇒
+  whole-image publish lands on the legacy log and NO root/shard objects
+  exist. Mutation check: inverting the gate default in
+  `sharded_catalog_snapshots_enabled` flips this test red (the sharded branch
+  fires and a root object appears) — observed, then restored.
+* **Cross-pod suite:** the pre-existing suite
+  (`follower_tails_owner_and_rejects_writes`,
+  `owner_read_your_writes_survives_poll`, `superseded_owner_steps_down_via_
+  poll`, `fenced_checkpoint_steps_down_and_reloads`,
+  `coherence_is_inert_for_local_and_injected`) now runs the sharded path by
+  default and stays green; the embedded follower tests
+  (`crates/binding/proximadb-embedded/src/catalog_follower.rs`) are untouched
+  and green (injected stores report `supports_sharded_publish() = false`).
+
+== Problem
+
+* `CatalogSnapshot` holds every account, namespace, table and statistics row. In object-store mode
+  `requires_snapshot_on_commit()` is true, so **every DDL publishes the full image**; in local mode it
+  is rewritten every 1,000 mutations.
+* Followers and superseded owners adopt a newer snapshot by swapping the whole image.
+* Illustration (a model, not a measurement): 2,000 tenants × 50 tables × ~4 KB per table is
+  ~400 MB per snapshot, written and redistributed for a single `CREATE TABLE`, and decoded in full
+  at boot.
+* The namespace stable-id floor is one global counter although the schema documents
+  `stable_namespace_id` as per-account, so the 65,536-namespace bound is fleet-wide.
+
+== Fix
+
+. Snapshot = a small **root** (account registry, id high-waters, `account → shard generation`) plus
+  one **shard per account**, each committed through `ManifestCommitter` (fenced, retention per
+  TD-MANIFEST-1). Shard objects live **under the account's tenant prefix via `DrPathBuilder`**, so
+  catalog isolation is structural (CLAUDE.md co-design mandate 3); this carries TD-CAT-2's goal.
+  *Correction (2026-11-25):* as built in #2566 the shards are at
+  `_operator/catalog/_shards/{hex(account)}/`
+  (`DrPathBuilder::system_catalog_shard_manifests_subprefix`,
+  `src/storage/trait_components/path_resolver.rs`), not under the tenant prefix. The placement in
+  this item is still required; it is R1. Shard logs also have no retention prune yet (R5).
+. A DDL publishes its account's shard, then the root. Followers compare shard generations and fetch
+  only changed shards.
+. The namespace floor becomes per-account **for new allocations only**; existing ids are never
+  renumbered.
+. Migration: on first boot with the new code, an unsharded snapshot is read as legacy and re-published
+  as root + shards (mixed-read-safe; the legacy chain stays readable).
+. Read paths that iterate every account (`list_namespaces(None)` callers, `get_namespace_by_object_id`
+  linear scan) are inventoried in the PR and either scoped to an account or explicitly marked as
+  system-scope.
+
+== Acceptance
+
+* Bytes written per DDL scale with the account's catalog, not the fleet's (test with N accounts).
+* All cross-pod catalog tests in `src/services/system_catalog.rs` and the embedded follower tests
+  (`crates/binding/proximadb-embedded/src/catalog_follower.rs`) pass.
+* Legacy unsharded snapshot → sharded migration round-trips and survives a crash between shard and
+  root publish (idempotent).
+* Per-account namespace floor: two accounts can each allocate namespace id 1; existing ids unchanged.
+
+== Remaining scope (2026-11-25)
+
+Each item below needs evidence (a test name, CI run or ledger id) before this TD may read
+Implemented. Owner mapping: ADR-098 "Completion ledger (2026-11-25)" G7 and G8.
+
+* **R1. Relocate shards under the tenant prefix (G8; required). DONE 2026-11-26**, see
+  "R1/R4 implementation (2026-11-26)" and "Evidence (2026-11-26)". Build each account's shard log
+  key with `DrPathBuilder` under that tenant's `data/{tenant_id}/…` prefix. The exact sub-path is
+  chosen in the PR. The root, which holds global registries, id high-waters and the shard index,
+  stays operator-scoped under `_operator/catalog/_root/`, and the PR records where the `_default`
+  (untenanted) shard lives. *Breaking change (accepted pre-GA, 2026-11-25):* there is no
+  compatibility gate and no dual-read window. The relocated reader does not look under
+  `_operator/catalog/_shards/`, so a root that names a shard version missing from the new
+  location fails boot and reload closed, as a missing root-referenced shard does today. Version
+  bytes stay, and an unknown envelope version or codec fails closed. The PR states the operator
+  step for a store written by #2566: re-seed from the legacy whole-image log, which the kill-switch
+  path still writes, or restore. *Acceptance:* a counting-backend test runs a DDL in account A and
+  shows that every object it PUTs for A's shard is under A's tenant prefix and none is under
+  `_operator/catalog/_shards/`. A second account's DDL writes nothing under A's prefix.
+  `scripts/check_tenant_path_guard.py` passes. The cross-pod suite named in Evidence stays green.
+* **R2. Measure bytes per DDL against account count (G7).** Add a ledger entry
+  (`BENCHMARK_EVIDENCE.toml`, status `measured`) with the bytes PUT per DDL and the bytes read per
+  follower reload and per boot, at 1, 10, 100 and 1,000 accounts. Report shard, root and identity
+  sidecar bytes separately, so the fleet-wide root and sidecar residue is quantified rather than
+  excluded. *Acceptance:* the entry exists. Shard bytes per DDL are flat in account count, and the
+  root and sidecar growth per added account is stated as a number.
+* **R3. Generation-only legacy probe.** Today an ON boot GETs the whole legacy whole-image payload
+  once to learn its fencing generation: O(fleet) bytes per boot, forever, because the legacy log is
+  only keep-k pruned (see "Cost note" above). Read only the generation prefix instead (the fenced
+  payload starts with the 8-byte generation). *Acceptance:* a counting-backend test shows that an
+  ON boot with a legacy log present reads at most the generation prefix of the legacy tip, unless
+  that image outranks the root and must be adopted.
+* **R4. Expected-parent CAS (closes the check-then-commit TOCTOU). DONE 2026-11-26**, see
+  "Evidence (2026-11-26)". Found as a LOW in the #2566
+  review. `checkpoint_sharded_locked` reads the root tip for the index-coverage check and then
+  commits against a parent it reads again (`commit_root` calls `latest_version()`), so a root
+  commit that lands between the check and the commit is not covered by the check. Commit the root
+  with the checked version as the expected parent. *Acceptance:* a test injects another owner's
+  root commit between the coverage read and the CAS. The commit then publishes no root (a
+  conflict, surfaced as the refusal error or a step-down) and the other owner's accounts
+  survive. Reverting to the fresh-parent read turns the test red.
+* **R5. Prune the catalog root and shard manifest logs.** Moved here from TD-SPINE-3 on
+  2026-11-25, so one TD owns the catalog logs. Root and shard commits (`commit_root`,
+  `commit_shards` in `src/services/catalog_snapshot_store.rs`) never call `prune_retention`, so
+  each DDL leaves one immutable object per touched account plus one root object, forever. The
+  legacy whole-image log already prunes on write. Use the same rank-based keep-k (k ≥ 2, never
+  the tip, best-effort deletes, a failed delete never fails the DDL). *Acceptance:* after N DDLs
+  on one account, the root log and that account's shard log each hold at most k objects. A
+  follower one version behind still reloads. A failing delete leaves the DDL successful.
+
+* **R6. Shard inside the tenant's data root, including the two-tier form (filed 2026-11-26,
+  round-1 MED-2 of the R1 PR; owner TD-SPINE-2).** R1 places the shard at
+  `${storage.metadata_url}/data/{tenant_id}/_syscat/shard/`. That gives per-tenant write
+  isolation, but it is a tree parallel to the tenant's data root, and it ignores the account
+  tier (`accounts/{account}/{tenant}/`). Tenant-scoped IAM, lifecycle and export rules on the
+  data root therefore do not cover it. Fix: resolve the shard's base from the tenant's
+  `DrTenantSystemPath` (account-aware) on the data store, carrying the account in the shard key
+  or the root index. *Acceptance:* a two-tier tenant's shard lands under
+  `accounts/{account}/{tenant}/`, and a prefix-scoped rule on the tenant's data root covers it.
+
+== R1/R4 implementation (2026-11-26)
+
+* **Layout.** A tenant's shard log is
+  `${storage.metadata_url}/data/{tenant_id}/_syscat/shard/`: the key is relative to the catalog
+  snapshot store's base, which is `storage.metadata_url` (`src/network/shared_services.rs`), not
+  the tenant's data root. It is built by
+  `DrPathBuilder::system_catalog_tenant_shard_manifests_subprefix`, which is
+  `build_tenant_system(None, tenant)` + `DrTenantSystemPath::system_catalog_shard_subprefix`
+  (`src/storage/trait_components/path_resolver.rs`); the store resolves it in
+  `catalog_shard_manifests_prefix` (`src/services/catalog_snapshot_store.rs`). Example: account
+  `acme` writes `data/acme/_syscat/shard/v00000000000000000000.manifest`. `_syscat` is the
+  existing reserved per-tenant system-catalog segment (`validate_id` refuses it as a user id);
+  the `shard/` leaf is disjoint from the NativeCatalog `_syscat/` names. The root stays at
+  `_operator/catalog/_root/`, the legacy whole-image log at `_operator/catalog/_manifests/`
+  and the identity sidecar at `_operator/catalog/identity_high_water`.
+* **What the placement does and does not give (round-1 MED-2).** Inter-tenant *write*
+  isolation holds: a DDL in one account PUTs only under that account's
+  `data/{tenant_id}/_syscat/shard/` key prefix (plus the operator root and sidecar), never
+  under another tenant's prefix. But the shard tree is parallel to the tenant's data root
+  (`collections/…`, `_metering/`, `_cache/` hang off the data root), not inside it. So
+  tenant-scoped IAM, lifecycle, export or delete rules written against the data root do **not**
+  cover the catalog shard. Also, `build_tenant_system(None, …)` always renders the flat
+  `data/{tenant}/` form, so a two-tier tenant (`accounts/{account}/{tenant}/`) gets its shard
+  outside its account root. Both are R6.
+* **Case folding (round-1 MED-1).** `validate_id` accepts upper-case letters, and real callers
+  use mixed-case tenant ids (for example `x-tenant-id: tenantA` in the test suites), so case is
+  kept. `Acme` and `acme` would map to `data/Acme/…` and `data/acme/…`, which are one directory
+  on a case-insensitive store (macOS APFS default and Windows `file://`, the OSS/dev default).
+  `SystemCatalog::check_namespace_tenant_placement` therefore refuses a namespace whose tenant id
+  equals a different account up to ASCII case, on every backend. The check runs under the write
+  lock, before the WAL append. *Round 2 (LOW-1):* "existing" means every account the catalog has
+  ever placed. That is the live namespaces' accounts, the adopted root index (which never drops
+  an account), the per-account namespace high-water accounts (kept across drops) and the pending
+  publish set. So dropping `Acme`'s last namespace does not make `acme` legal, and the placement
+  stays injective across drops. The cost: an account id that once existed blocks its case
+  variants for the life of the catalog. Lower-casing every tenant id was rejected because it
+  would refuse ids that real callers send.
+* **`_default` (untenanted) shard.** `_operator/catalog/_untenanted_shard/`. Namespaces created
+  with no tenant have no tenant prefix to live under. They are the deployment's own objects (the
+  single-tenant / OSS default), so they stay operator-scoped beside the root. Putting them under
+  `data/default/` would alias a real tenant called `default`.
+* **Injective mapping, no escaping.** The previous hex encoding is retired. A tenant id that is
+  a valid `DrPathBuilder` segment maps to itself, and `_default` is the only key mapped outside
+  `data/`. `SystemCatalog::create_namespace_inner` now refuses a tenant id that fails
+  `DrPathBuilder::validate_id` (separators, whitespace, non-ASCII, `..`, reserved segments),
+  the tenant id `_default` in any letter case (round-2 MED-1: it would alias the untenanted
+  shard key, and `_DEFAULT` would otherwise read as a case-fold collision with it on every later
+  checkpoint) and case-fold collisions (see above). The refusal happens under the write lock,
+  before the WAL append. A key is never re-encoded into a prefix another tenant could own. The
+  untenanted `_default` key is placed under `_operator/`, so the checkpoint's case-fold count
+  leaves it out. *Breaking change (accepted pre-GA):* tenant ids that are not path-safe were
+  accepted before and are refused now.
+* **Unplaceable account already in the image (round-1 LOW-1).** A namespace recorded before
+  this check, replayed from the WAL or migrated from a legacy image, may carry an id that cannot
+  be placed. Every sharded checkpoint first validates all accounts in the image
+  (`catalog_shard_placement_violations`). If any fails, the checkpoint publishes no shard and no
+  root, and the error lists every offending id. Skipping only the offender is not safe:
+  publishing a root without it retires its rows on followers and lets WAL compaction drop them.
+  The validated set is the image's accounts plus the publish's pending accounts (round-2 LOW-2:
+  a dropped account stays pending until its now-empty shard is published). This wedges **all**
+  accounts' DDL until the offender is gone. DROP NAMESPACE cannot clear it while sharding is on,
+  for an invalid-segment id or for a case-fold pair already in a legacy image. The drop's own
+  checkpoint must still publish the dropped account's shard, so the account stays in the
+  validated pending set and the checkpoint keeps failing. Escape: restart the owner with
+  `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE=1` (legacy whole-image publish, no placement),
+  drop or recreate the namespaces under valid ids, then unset the switch.
+* **Fail closed on a missing shard.** `read_shard_version` reads only the relocated prefix. A
+  root that names a shard version missing there fails boot and every follower reload with an
+  error that names the account, the version, the expected prefix and the operator step. It never
+  falls back to `_operator/catalog/_shards/`, and the follower keeps serving its last adopted
+  image.
+* **Operator step for a store written by #2566 (not tested here; it needs the old binary).**
+  Stop all pods first. (1) On the owner pod, boot the #2566-era binary once with `PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE=1`. That
+  re-seeds the legacy whole-image log with the full image. (2) Delete the `_operator/catalog/_root/`
+  and `_operator/catalog/_shards/` prefixes. (3) Boot the new binary; it migrates the legacy image
+  to root + relocated shards. The alternative is restoring the object store.
+* **R4.** `CatalogSnapshotStore::commit_root` now takes `expected_parent`. `checkpoint_sharded_locked`
+  passes the root version its coverage check covered: the probed tip, or the tip whose payload
+  it decoded. `ObjectStoreSnapshotStore::commit_root` passes that parent straight to
+  `ManifestCommitter::commit_fenced`, which returns `Conflict` when `parent != latest`. There is
+  no re-read, so a root another owner commits between the check and the CAS refuses the commit.
+  The pod reloads the winner's root. If the winner has a higher generation, the pod steps down to
+  read-only, as before. At an equal generation (the dual-boot model), the DDL fails with the same
+  "concurrent owner advanced the root … restart it and retry the DDL" error as the coverage-check
+  refusal, and the pending shards stay queued for the retry. *Known, pre-existing shape
+  (round-1 LOW-2):* in that refusal the DDL's local WAL entry is already durable although the
+  client saw an error, so a restart on the same disk can replay and publish it. The
+  coverage-check refusal has the same shape. Neither changes here. A fix (report the outcome
+  the WAL recorded, or undo the entry) is an unfiled follow-up, in the spirit of TD-DMLLOCK-1's
+  error-path cleanup.
+* **Metering / `TenantContext`.** Not plumbed. Catalog shard I/O goes through the snapshot
+  store's untenanted `ProximaObjectStore` handle; `CatalogSnapshotStore` carries no
+  `TenantContext`, so shard bytes are not attributed to the tenant's meters yet. The placement is
+  structural; the per-tenant billing of catalog bytes is a separate gap.
+
+== Evidence (2026-11-26)
+
+* **R1, counting backend:** `ddl_shard_puts_land_under_the_accounts_tenant_prefix`
+  (`src/services/system_catalog.rs`). A DDL in `small-tenant` PUTs its shard under
+  `data/small-tenant/`; every other PUT is the operator root or the identity sidecar; no PUT is
+  under `_operator/catalog/_shards/`. A following DDL in `big-tenant` PUTs nothing under
+  `data/small-tenant/`. Mutation: building shard prefixes from the retired
+  `_operator/catalog/_shards/{hex}/` layout turns it red.
+* **R1, layout:** `shard_objects_land_under_their_tenant_prefix_root_stays_operator_scoped`
+  (`src/services/catalog_snapshot_store.rs`) lists every key written for two tenants plus
+  `_default` and a root; `system_catalog_tenant_shard_prefix_is_under_the_tenant_root`
+  (`path_resolver.rs`) pins disjoint per-tenant prefixes and refuses hostile ids;
+  `shard_commit_refuses_an_account_that_is_not_a_tenant_segment` and
+  `namespace_tenant_must_be_a_valid_tenant_segment` pin the refusals.
+* **Round 1:** `case_fold_tenant_collision_is_refused_before_the_wal_append` (MED-1);
+  `unplaceable_account_in_the_image_fails_the_checkpoint_closed_listing_it` (LOW-1, checkpoint
+  validates every account before any PUT and lists the offenders);
+  `placement_violations_list_invalid_and_case_colliding_ids`;
+  round 2: `default_shard_key_in_any_case_is_refused_before_the_wal_append` (MED-1),
+  `placement_violations_ignore_the_untenanted_key_for_case_folding` (MED-1),
+  `case_fold_check_survives_dropping_the_other_account` (LOW-1) and
+  `dropped_unplaceable_account_still_fails_closed_with_the_escape` (LOW-2); and
+  `shard_commit_refuses_an_account_that_is_not_a_tenant_segment`, which now puts a valid account
+  first and proves nothing is written.
+* **R1, fail closed:** `root_naming_a_shard_missing_at_the_tenant_prefix_fails_closed`
+  (`system_catalog.rs`). The shard objects are moved to the retired layout. The follower reload
+  fails and keeps serving its old image; a fresh boot fails with the actionable error.
+  `missing_relocated_shard_fails_closed_and_ignores_the_retired_layout` (store level) pins that
+  no dual read happens. Mutation: a `NotFound` fallback to the retired layout turns both red.
+* **R1, cross-pod reload adopts relocated shards:** `follower_reload_adopts_only_the_changed_shard`
+  now matches the relocated prefix: the follower GETs `data/small-tenant/_syscat/shard/` and
+  never `data/big-tenant/_syscat/shard/`. The cross-pod suite named in "Evidence (2026-11-22)"
+  runs on the relocated layout and stays green.
+* **R4:** `root_commit_after_the_coverage_check_cannot_drop_the_other_owners_account`
+  (`system_catalog.rs`). A store double runs owner B's DDL (same fencing generation) at the start
+  of owner A's `commit_root`, after A's coverage check. A's DDL fails with the conflict error,
+  A publishes no root and adopts B's root, and the root tip and a fresh boot both still hold B's
+  account. Mutation: making
+  `commit_root` re-read `latest_version()` as the parent turns it red (A's root lands without B's
+  account). Store level: `root_commit_refuses_a_stale_expected_parent`.

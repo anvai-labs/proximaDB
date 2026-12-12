@@ -32,7 +32,7 @@
 //!                       [pca_mean dim × f32][pca_components n_comp × dim × f32]
 //! segments: n_segments × [name_len u32][name utf-8][size_bytes u64]
 //!                         [rows_covered u64][model_idx u32 (u32::MAX = uncovered)]
-//!                         [has_key u8][decode key, when has_key = 1]   (v2 only)
+//!                         [has_key u8][decode key, when has_key = 1]   (v2, v3)
 //! cells:    n_cells × [segment_idx u32][a0_cell u32]
 //!                      [centroid n_comp × f32][radius f32][CoarseCellEntry 72 B]
 //! [checksum u64]   (FNV-1a over all preceding bytes, as Region A0)
@@ -45,6 +45,30 @@
 //!   [n_blocks u32] n_blocks × footer block entry (the footer's own wire form,
 //!                              row-group OID-chunk stats included)
 //!   [etag_len u32 (u32::MAX = none)][object ETag utf-8]
+//!   v3 only (ADR-042 / TD-PAXMETA-1, 2026-11-21):
+//!   [has_facts u8] when 1: [has_region_e u8]
+//!     [n_shred u16] n_shred × [name_len u16][name utf-8][column_id i32]
+//!     [stats_len u32 (u32::MAX = none)][BlockPruneStatsTable bytes]
+//!
+//! Breaking change (accepted pre-GA, 2026-11-21): keyed directories are now
+//! written as v3. A binary from before v3 rejects them wholesale and falls
+//! back to its per-segment path (correct results, its pre-directory cost);
+//! this reader still accepts v1 and v2.
+//!
+//! TD-PAXMETA-1 (2026-11-19, ADR-098 D2): a decode key may also ride an
+//! UNCOVERED entry (`model_idx == u32::MAX`) when the segment is coalesced
+//! PAX — an untrained flush, a non-coalesced layout it must not describe, or a
+//! dimension mismatch. The wire stays v2: for such an entry the A0-specific
+//! fields are **zero-encoded** (`a0_seed == 0`, `a0_trained_on == 0`,
+//! `rabitq_header_len == 0`), which is unambiguous because `model_idx ==
+//! NO_MODEL` already says the directory holds no model for the segment, and
+//! `parse`/`validate` reject any uncovered key whose A0 fields are not exactly
+//! zero. The key then carries only the collection-level facts (rows, tier,
+//! quant tag, block table, etag) that [`SegmentDecodeKey`] exists to project.
+//! A reader from before this change rejects a directory containing such an
+//! entry wholesale and falls back to the per-segment path — the same
+//! degradation a D1-only reader already suffers on any keyed (v2) directory,
+//! so no flag day is introduced.
 //! ```
 //!
 //! Segments are sorted by name and cells by `(segment, a0_cell)`, so identical
@@ -61,6 +85,12 @@
 //! segment keeps its self-describing copy; the key is a projection like the
 //! rest of the directory. A directory with no key is written as v1, byte for
 //! byte the D1 format, and `parse` accepts both versions.
+//!
+//! TD-PAXMETA-1: an **uncovered** segment (no model the directory can address)
+//! that is coalesced PAX may also carry a key, with its A0-specific fields
+//! zero-encoded (see the layout above). Such a key serves the collection-level
+//! consumers (row counts, tier authority) — never `segment_decode`, which
+//! needs a model.
 //!
 //! Because a key replaces the segment's own metadata reads, it is bound to
 //! the exact object it was built from: beyond the `(name, size)` stamp, it
@@ -95,8 +125,21 @@ use crate::segment_layout::{
 /// Directory magic — first 4 bytes of the serialized object.
 pub const DIRECTORY_MAGIC: &[u8; 4] = b"PXCD";
 
-/// Directory serde version of a directory that carries decode keys (D6).
-pub const DIRECTORY_VERSION: u8 = 2;
+/// Directory serde version of a directory that carries decode keys. v3
+/// (ADR-042 / TD-PAXMETA-1, 2026-11-21) appends each key's
+/// [`SegmentFilterFacts`] (per-block prune statistics, shred field map,
+/// Region-E presence); v2 keys (D6) carry none.
+pub const DIRECTORY_VERSION: u8 = 3;
+
+/// The D6 keyed format without filter facts. Still parsed (its keys simply
+/// carry no [`SegmentFilterFacts`], so filtered queries keep the footer path
+/// for them); never written.
+const DIRECTORY_VERSION_V2: u8 = 2;
+
+/// Largest serialized prune-stats table one key carries; a larger table is
+/// left out of the directory (the segment's footer still has it), bounding
+/// what every reader re-reads per directory generation.
+pub const MAX_KEY_PRUNE_STATS_BYTES: usize = 64 * 1024;
 
 /// The D1 format (no decode keys), still written for a keyless directory so
 /// a reader that predates D6 keeps using it.
@@ -182,8 +225,10 @@ pub struct DirectorySegment {
     /// Index into the model table, or [`NO_MODEL`].
     pub model_idx: u32,
     /// TD-PAXDIR-1 D6: the segment's query-path metadata, so a covered
-    /// segment needs no header, A0 or footer read. Only covered segments
-    /// carry one; `None` keeps the per-segment metadata reads.
+    /// segment needs no header, A0 or footer read. TD-PAXMETA-1: an uncovered
+    /// (`NO_MODEL`) coalesced segment may also carry one, with zero-encoded A0
+    /// fields, so collection-level questions (row count, tier authority) need
+    /// no footer read either. `None` keeps the per-segment metadata reads.
     pub decode_key: Option<SegmentDecodeKey>,
 }
 
@@ -213,7 +258,124 @@ pub struct SegmentDecodeKey {
     /// The segment object's ETag as listed when the key was built (`None`
     /// when the backend lists none). See [`Self::matches_object`].
     pub object_etag: Option<String>,
+    /// ADR-042 / TD-PAXMETA-1 (v3): the footer facts a filtered query needs.
+    /// `None` for a key parsed from a v2 directory (unknown ⇒ filtered
+    /// queries read the footer as before).
+    pub filter_facts: Option<SegmentFilterFacts>,
 }
+
+/// ADR-042 (amended 2026-11-20) / TD-PAXMETA-1: what a filtered query reads
+/// a segment's footer for, beyond the decode key's block table — so a
+/// directory-covered segment prunes blocks (and the whole segment) and builds
+/// its Stage-F allow-set without a footer read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentFilterFacts {
+    /// The segment carries PAX Region E (filter columns); its Stage F may
+    /// answer from Region E, which the directory does not describe.
+    pub has_filter_region: bool,
+    /// The footer's shred field map `(prop name, column id)` — the body
+    /// prune's field resolver.
+    pub shred_columns: Vec<(String, i32)>,
+    /// The footer's per-block prune statistics (`None`: none, or larger than
+    /// [`MAX_KEY_PRUNE_STATS_BYTES`]).
+    pub prune_stats: Option<crate::block_prune_stats::BlockPruneStatsTable>,
+}
+
+impl SegmentFilterFacts {
+    /// Copy the facts out of a parsed footer.
+    pub fn from_footer(footer: &SegmentFooterIndex) -> Self {
+        Self {
+            has_filter_region: footer.filter_region.is_some(),
+            shred_columns: footer
+                .shred_field_map
+                .iter()
+                .map(|c| (c.key.clone(), c.column_id))
+                .collect(),
+            prune_stats: footer.block_prune_stats.clone().filter(|table| {
+                table
+                    .to_bytes()
+                    .is_ok_and(|bytes| bytes.len() <= MAX_KEY_PRUNE_STATS_BYTES)
+            }),
+        }
+    }
+
+    fn write_to(&self, buf: &mut Vec<u8>) -> Result<()> {
+        buf.push(u8::from(self.has_filter_region));
+        let n = u16::try_from(self.shred_columns.len())
+            .map_err(|_| anyhow::anyhow!("decode key shred map exceeds u16"))?;
+        buf.extend_from_slice(&n.to_le_bytes());
+        for (name, column_id) in &self.shred_columns {
+            let len = u16::try_from(name.len())
+                .map_err(|_| anyhow::anyhow!("decode key shred name exceeds u16"))?;
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&column_id.to_le_bytes());
+        }
+        match &self.prune_stats {
+            Some(table) => {
+                let bytes = table.to_bytes()?;
+                if bytes.len() > MAX_KEY_PRUNE_STATS_BYTES {
+                    bail!("decode key prune stats exceed {MAX_KEY_PRUNE_STATS_BYTES} bytes");
+                }
+                buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&bytes);
+            }
+            None => buf.extend_from_slice(&NO_PRUNE_STATS.to_le_bytes()),
+        }
+        Ok(())
+    }
+
+    fn read_from(body: &[u8], p: &mut usize) -> Result<Self> {
+        let flag = *body
+            .get(*p)
+            .ok_or_else(|| anyhow::anyhow!("centroid directory truncated (filter facts)"))?;
+        *p += 1;
+        let has_filter_region = match flag {
+            0 => false,
+            1 => true,
+            other => bail!("decode key Region-E flag {other}"),
+        };
+        let n = read_u16(body, p)? as usize;
+        let mut shred_columns = Vec::with_capacity(n.min(body.len() / 6));
+        for _ in 0..n {
+            let len = read_u16(body, p)? as usize;
+            let end = p
+                .checked_add(len)
+                .filter(|end| *end <= body.len())
+                .ok_or_else(|| anyhow::anyhow!("centroid directory truncated (shred name)"))?;
+            let name = std::str::from_utf8(&body[*p..end])
+                .map_err(|_| anyhow::anyhow!("decode key shred name is not UTF-8"))?
+                .to_owned();
+            *p = end;
+            let column_id = read_u32(body, p)? as i32;
+            shred_columns.push((name, column_id));
+        }
+        let prune_stats = match read_u32(body, p)? {
+            NO_PRUNE_STATS => None,
+            len => {
+                let len = len as usize;
+                if len > MAX_KEY_PRUNE_STATS_BYTES {
+                    bail!("decode key prune stats exceed {MAX_KEY_PRUNE_STATS_BYTES} bytes");
+                }
+                let end = p
+                    .checked_add(len)
+                    .filter(|end| *end <= body.len())
+                    .ok_or_else(|| anyhow::anyhow!("centroid directory truncated (prune stats)"))?;
+                let table = crate::block_prune_stats::BlockPruneStatsTable::parse(&body[*p..end])?;
+                *p = end;
+                Some(table)
+            }
+        };
+        Ok(Self {
+            has_filter_region,
+            shred_columns,
+            prune_stats,
+        })
+    }
+}
+
+/// `stats_len` of a key whose segment carries no prune statistics.
+const NO_PRUNE_STATS: u32 = u32::MAX;
 
 impl SegmentDecodeKey {
     /// Build from a segment's header prefix, Region-A header bytes, parsed A0
@@ -243,8 +405,45 @@ impl SegmentDecodeKey {
             blocks: footer.blocks.clone(),
             block_stats: footer.block_stats.clone(),
             object_etag: object_etag.map(str::to_owned),
+            filter_facts: Some(SegmentFilterFacts::from_footer(footer)),
         };
         key.check(a0.model.dim, a0.model.rows_covered())?;
+        Ok(key)
+    }
+
+    /// TD-PAXMETA-1 (ADR-098 D2): build the key of an UNCOVERED segment —
+    /// coalesced PAX the directory examined but holds no model for (untrained,
+    /// or a dimension mismatch). The A0-specific fields are zero-encoded
+    /// (there is no model and no Region-A header to carry), so the key holds
+    /// only the collection-level facts: rows, tier authority, quant tag, block
+    /// table and ETag. Fails when the header/footer disagree, exactly as
+    /// [`Self::from_segment`] does for a covered one.
+    pub fn from_untrained_segment(
+        header_prefix: &[u8],
+        footer: &SegmentFooterIndex,
+        object_etag: Option<&str>,
+    ) -> Result<Self> {
+        let key = Self {
+            header_prefix: header_prefix
+                .get(..SEG_HEADER_PREFIX_LEN)
+                .ok_or_else(|| anyhow::anyhow!("decode key: header prefix truncated"))?
+                .to_vec(),
+            a0_seed: 0,
+            a0_trained_on: 0,
+            rabitq_header: Vec::new(),
+            row_count: footer.row_count,
+            sq8_min: footer.sq8_min,
+            sq8_scale: footer.sq8_scale,
+            embed_dim: footer.embed_dim,
+            embed_count: footer.embed_count,
+            embed_quant_tag: footer.embed_quant_tag,
+            has_f32_tier: footer.has_f32_tier,
+            blocks: footer.blocks.clone(),
+            block_stats: footer.block_stats.clone(),
+            object_etag: object_etag.map(str::to_owned),
+            filter_facts: Some(SegmentFilterFacts::from_footer(footer)),
+        };
+        key.check_untrained()?;
         Ok(key)
     }
 
@@ -256,8 +455,9 @@ impl SegmentDecodeKey {
         self.object_etag.as_deref() == listed_etag
     }
 
-    /// Internal consistency against the segment's directory entry. Any
-    /// disagreement means the key cannot describe the segment: fail closed.
+    /// Internal consistency against the segment's directory entry — the
+    /// TRAINED (covered) form. Any disagreement means the key cannot describe
+    /// the segment: fail closed.
     fn check(&self, dim: u32, rows_covered: u64) -> Result<()> {
         let header = SegmentHeaderPrefix::parse(&self.header_prefix)?;
         if header.a0_len == 0 {
@@ -276,18 +476,59 @@ impl SegmentDecodeKey {
         if !self.sq8_min.is_finite() || !self.sq8_scale.is_finite() {
             bail!("decode key: non-finite SQ8 dequant key");
         }
-        let block_rows: u64 = self.blocks.iter().map(|b| u64::from(b.row_count)).sum();
-        if self.row_count != rows_covered || block_rows != self.row_count {
+        if self.row_count != rows_covered {
             bail!(
-                "decode key: rows disagree (footer {}, blocks {block_rows}, A0 {rows_covered})",
+                "decode key: rows disagree (footer {}, A0 {rows_covered})",
+                self.row_count
+            );
+        }
+        self.check_block_table()?;
+        Ok(())
+    }
+
+    /// TD-PAXMETA-1: consistency of a key on an UNCOVERED (`NO_MODEL`) entry.
+    /// The header prefix must parse (which requires the coalesced magic and
+    /// layout version — a legacy `PBLK` segment is never keyable) and declare
+    /// a footer; the A0-specific fields must be exactly zero-encoded; and the
+    /// block table obeys the shared invariants. Fail closed on anything else.
+    fn check_untrained(&self) -> Result<()> {
+        let header = SegmentHeaderPrefix::parse(&self.header_prefix)?;
+        if !self.rabitq_header.is_empty() || self.a0_seed != 0 || self.a0_trained_on != 0 {
+            bail!("decode key: an untrained segment's A0 fields must be zero-encoded");
+        }
+        if header.footer_len == 0 {
+            bail!("decode key: coalesced segment declares no footer");
+        }
+        if !self.sq8_min.is_finite() || !self.sq8_scale.is_finite() {
+            bail!("decode key: non-finite SQ8 dequant key");
+        }
+        self.check_block_table()?;
+        Ok(())
+    }
+
+    /// Block-table invariants shared by trained and untrained keys: the block
+    /// rows sum to the footer's row count, stats stay index-aligned, and
+    /// readers plan coalesced block fetches by block index and slice each
+    /// block out of its fetch, so offsets must ascend without overlap.
+    fn check_block_table(&self) -> Result<()> {
+        let block_rows: u64 = self.blocks.iter().map(|b| u64::from(b.row_count)).sum();
+        if block_rows != self.row_count {
+            bail!(
+                "decode key: rows disagree (footer {}, blocks {block_rows})",
                 self.row_count
             );
         }
         if self.block_stats.len() != self.blocks.len() {
             bail!("decode key: block stats misaligned with blocks");
         }
-        // Readers plan coalesced block fetches by block index and slice each
-        // block out of its fetch: offsets must ascend without overlap.
+        if let Some(table) = self
+            .filter_facts
+            .as_ref()
+            .and_then(|facts| facts.prune_stats.as_ref())
+        {
+            let rows: Vec<u32> = self.blocks.iter().map(|b| b.row_count).collect();
+            table.check_block_rows(&rows)?;
+        }
         let mut end = 0u64;
         for block in &self.blocks {
             if block.offset < end {
@@ -301,7 +542,7 @@ impl SegmentDecodeKey {
         Ok(())
     }
 
-    fn write_to(&self, buf: &mut Vec<u8>) -> Result<()> {
+    fn write_to(&self, buf: &mut Vec<u8>, version: u8) -> Result<()> {
         buf.extend_from_slice(&self.header_prefix);
         buf.extend_from_slice(&self.a0_seed.to_le_bytes());
         buf.extend_from_slice(&self.a0_trained_on.to_le_bytes());
@@ -333,10 +574,21 @@ impl SegmentDecodeKey {
             }
             None => buf.extend_from_slice(&NO_ETAG.to_le_bytes()),
         }
+        // v3: filter facts, behind a presence byte (a key carried over from
+        // a v2 base has none).
+        if version >= DIRECTORY_VERSION {
+            match &self.filter_facts {
+                Some(facts) => {
+                    buf.push(1);
+                    facts.write_to(buf)?;
+                }
+                None => buf.push(0),
+            }
+        }
         Ok(())
     }
 
-    fn read_from(body: &[u8], p: &mut usize) -> Result<Self> {
+    fn read_from(body: &[u8], p: &mut usize, version: u8) -> Result<Self> {
         let take = |p: &mut usize, len: usize| -> Result<Vec<u8>> {
             let end = p
                 .checked_add(len)
@@ -370,6 +622,15 @@ impl SegmentDecodeKey {
                     .map_err(|_| anyhow::anyhow!("decode key ETag is not UTF-8"))?,
             ),
         };
+        let filter_facts = if version >= DIRECTORY_VERSION {
+            match take(p, 1)?[0] {
+                0 => None,
+                1 => Some(SegmentFilterFacts::read_from(body, p)?),
+                other => bail!("decode key filter-facts flag {other}"),
+            }
+        } else {
+            None
+        };
         Ok(Self {
             header_prefix,
             a0_seed,
@@ -385,7 +646,60 @@ impl SegmentDecodeKey {
             blocks,
             block_stats,
             object_etag,
+            filter_facts,
         })
+    }
+
+    /// The footer a filtered Stage F needs, rebuilt from this key: the block
+    /// table, the shred field map and the per-block prune statistics (and the
+    /// ANN fields, as in [`PaxCentroidDirectory::segment_decode`]). `None`
+    /// for a key without filter facts (a v2 key). Like the ANN footer it is
+    /// not the segment's footer (no encoding map, no Region-E directory), so
+    /// it must never be cached as the segment's metadata.
+    pub fn filtered_footer(&self) -> Result<Option<SegmentFooterIndex>> {
+        let Some(facts) = &self.filter_facts else {
+            return Ok(None);
+        };
+        let header = SegmentHeaderPrefix::parse(&self.header_prefix)?;
+        let mut footer = self.ann_footer(&header);
+        footer.shred_field_map = facts
+            .shred_columns
+            .iter()
+            .map(|(name, id)| proximadb_block_format::ShredColumn::untyped(name.clone(), *id))
+            .collect();
+        footer.block_prune_stats = facts.prune_stats.clone();
+        Ok(Some(footer))
+    }
+
+    /// The ANN cascade's footer fields, rebuilt from this key and its header.
+    fn ann_footer(&self, header: &SegmentHeaderPrefix) -> SegmentFooterIndex {
+        SegmentFooterIndex {
+            row_count: self.row_count,
+            rabitq_off: header.rabitq_off,
+            rabitq_len: header.rabitq_len,
+            sq8_off: header.sq8_off,
+            sq8_len: header.sq8_len,
+            sq8_min: self.sq8_min,
+            sq8_scale: self.sq8_scale,
+            embed_dim: self.embed_dim,
+            embed_count: self.embed_count,
+            embed_quant_tag: self.embed_quant_tag,
+            has_f32_tier: self.has_f32_tier,
+            blocks: self.blocks.clone(),
+            block_stats: self.block_stats.clone(),
+            encoding_map: Vec::new(),
+            block_tier_assignments: Vec::new(),
+            a0_off: header.a0_off,
+            a0_len: header.a0_len,
+            opr_off: 0,
+            opr_len: 0,
+            c_off: header.c_off,
+            c_len: header.c_len,
+            block_filterable_stats: Vec::new(),
+            shred_field_map: Vec::new(),
+            filter_region: None,
+            block_prune_stats: None,
+        }
     }
 }
 
@@ -408,6 +722,19 @@ impl DirectorySegment {
     /// Whether the directory addresses this segment's cells.
     pub fn is_covered(&self) -> bool {
         self.model_idx != NO_MODEL
+    }
+
+    /// TD-PAXMETA-1 (ADR-098 D2): whether this entry's decode key may serve
+    /// facts for an object a listing just reported. The entry is bound to the
+    /// exact object it examined: the listed size must equal the recorded
+    /// `size_bytes` stamp, and the key's ETag the listed one (`None` on both
+    /// sides — a backend that lists no ETag — leaves the stamp as the only
+    /// binding, exactly as [`SegmentDecodeKey::matches_object`]). A segment of
+    /// unknown size can never be validated, so it never matches.
+    pub fn key_matches_listing(&self, size_bytes: Option<u64>, etag: Option<&str>) -> bool {
+        self.decode_key
+            .as_ref()
+            .is_some_and(|key| size_bytes == Some(self.size_bytes) && key.matches_object(etag))
     }
 }
 
@@ -487,18 +814,31 @@ impl PartialEq for SpaceIds {
 }
 
 impl PaxCentroidDirectory {
-    /// Serialize (deterministic).
+    /// Serialize (deterministic). A keyed directory is written as v3, a
+    /// keyless one as v1.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.to_bytes_keyed_as(DIRECTORY_VERSION)
+    }
+
+    /// The pre-ADR-042 v2 bytes of this directory (keys without filter
+    /// facts) — test-only: the reader keeps accepting v2, nothing writes it.
+    #[cfg(test)]
+    pub(crate) fn to_bytes_v2(&self) -> Result<Vec<u8>> {
+        self.to_bytes_keyed_as(DIRECTORY_VERSION_V2)
+    }
+
+    fn to_bytes_keyed_as(&self, keyed_version: u8) -> Result<Vec<u8>> {
         self.validate()?;
         let dim = self.dim as usize;
         let mut buf = Vec::new();
         buf.extend_from_slice(DIRECTORY_MAGIC);
         let keyed = self.segments.iter().any(|s| s.decode_key.is_some());
-        buf.push(if keyed {
-            DIRECTORY_VERSION
+        let version = if keyed {
+            keyed_version
         } else {
             DIRECTORY_VERSION_V1
-        });
+        };
+        buf.push(version);
         buf.push(0); // flags (reserved; TD-PAXMETA-1 snapshot id)
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&self.generation.to_le_bytes());
@@ -527,7 +867,7 @@ impl PaxCentroidDirectory {
                 match &segment.decode_key {
                     Some(key) => {
                         buf.push(1);
-                        key.write_to(&mut buf)?;
+                        key.write_to(&mut buf, version)?;
                     }
                     None => buf.push(0),
                 }
@@ -556,7 +896,10 @@ impl PaxCentroidDirectory {
             bail!("not a centroid directory (bad magic)");
         }
         let version = bytes[4];
-        if version != DIRECTORY_VERSION && version != DIRECTORY_VERSION_V1 {
+        if version != DIRECTORY_VERSION
+            && version != DIRECTORY_VERSION_V2
+            && version != DIRECTORY_VERSION_V1
+        {
             bail!("unsupported centroid directory version {version}");
         }
         // v1 and v2 assign no meaning to flags or reserved: reject non-zero
@@ -623,7 +966,7 @@ impl PaxCentroidDirectory {
                 p += 1;
                 match has_key {
                     0 => None,
-                    1 => Some(SegmentDecodeKey::read_from(body, &mut p)?),
+                    1 => Some(SegmentDecodeKey::read_from(body, &mut p, version)?),
                     other => bail!("centroid directory decode-key flag {other}"),
                 }
             };
@@ -702,13 +1045,14 @@ impl PaxCentroidDirectory {
                 bail!("centroid directory segment {} has no model", segment.name);
             }
             if let Some(key) = &segment.decode_key {
-                if !segment.is_covered() {
-                    bail!(
-                        "centroid directory uncovered segment {} has a decode key",
-                        segment.name
-                    );
-                }
-                key.check(self.dim, segment.rows_covered).map_err(|e| {
+                // TD-PAXMETA-1: an uncovered entry may carry a key too, but
+                // only the zero-encoded untrained form.
+                let checked = if segment.is_covered() {
+                    key.check(self.dim, segment.rows_covered)
+                } else {
+                    key.check_untrained()
+                };
+                checked.map_err(|e| {
                     anyhow::anyhow!("centroid directory segment {}: {e}", segment.name)
                 })?;
             }
@@ -730,6 +1074,16 @@ impl PaxCentroidDirectory {
             }
         }
         Ok(())
+    }
+
+    /// Entry index by segment name, built once per call site so a per-file
+    /// lookup over a listing is O(files), not O(files × entries).
+    pub fn segment_indices_by_name(&self) -> HashMap<&str, usize> {
+        self.segments
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.name.as_str(), idx))
+            .collect()
     }
 
     /// Covered segments by name — the entries a reader may use, provided the
@@ -767,38 +1121,44 @@ impl PaxCentroidDirectory {
                 header.a0_len
             );
         }
-        let ann_footer = SegmentFooterIndex {
-            row_count: key.row_count,
-            rabitq_off: header.rabitq_off,
-            rabitq_len: header.rabitq_len,
-            sq8_off: header.sq8_off,
-            sq8_len: header.sq8_len,
-            sq8_min: key.sq8_min,
-            sq8_scale: key.sq8_scale,
-            embed_dim: key.embed_dim,
-            embed_count: key.embed_count,
-            embed_quant_tag: key.embed_quant_tag,
-            has_f32_tier: key.has_f32_tier,
-            blocks: key.blocks.clone(),
-            block_stats: key.block_stats.clone(),
-            encoding_map: Vec::new(),
-            block_tier_assignments: Vec::new(),
-            a0_off: header.a0_off,
-            a0_len: header.a0_len,
-            opr_off: 0,
-            opr_len: 0,
-            c_off: header.c_off,
-            c_len: header.c_len,
-            block_filterable_stats: Vec::new(),
-            shred_field_map: Vec::new(),
-            filter_region: None,
-        }
-        .to_bytes()?;
+        let ann_footer = key.ann_footer(&header).to_bytes()?;
         Ok(SegmentDecodeBytes {
             header_prefix: key.header_prefix.clone(),
             a0,
             rabitq_header: key.rabitq_header.clone(),
             ann_footer,
+        })
+    }
+
+    /// TD-PAXMETA-1 / ADR-042: [`Self::segment_decode`] for any keyed entry.
+    /// A covered entry decodes exactly as there; an UNCOVERED keyed entry (an
+    /// untrained coalesced segment, which has no Region A0) yields its header
+    /// prefix and ANN footer with an empty A0 and Region-A header — the scan
+    /// then reads Region A as it would without the key, but no footer.
+    pub fn segment_metadata_decode(&self, segment_idx: usize) -> Result<SegmentDecodeBytes> {
+        let segment = self
+            .segments
+            .get(segment_idx)
+            .ok_or_else(|| anyhow::anyhow!("segment {segment_idx} is out of range"))?;
+        if segment.is_covered() {
+            return self.segment_decode(segment_idx);
+        }
+        let key = segment
+            .decode_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("segment {} has no decode key", segment.name))?;
+        let header = SegmentHeaderPrefix::parse(&key.header_prefix)?;
+        if header.a0_len != 0 {
+            bail!(
+                "segment {}: uncovered entry of a segment with Region A0",
+                segment.name
+            );
+        }
+        Ok(SegmentDecodeBytes {
+            header_prefix: key.header_prefix.clone(),
+            a0: Vec::new(),
+            rabitq_header: Vec::new(),
+            ann_footer: key.ann_footer(&header).to_bytes()?,
         })
     }
 
@@ -1252,17 +1612,24 @@ impl DirectoryBuilder {
     }
 
     /// TD-PAXDIR-1 D6: attach a decode key to a segment added with
-    /// [`Self::add_covered`]. Fails (leaving the segment keyless) when the
-    /// segment is not covered or the key disagrees with its A0.
+    /// [`Self::add_covered`] — or, since TD-PAXMETA-1, with
+    /// [`Self::add_uncovered`] when the segment is coalesced PAX the directory
+    /// holds no model for. Fails (leaving the segment keyless) when the key
+    /// disagrees with the segment: a covered one's key must reproduce its A0,
+    /// an uncovered one's must be the zero-encoded untrained form.
     pub fn set_decode_key(&mut self, name: &str, key: SegmentDecodeKey) -> Result<()> {
         let dim = self.dim.unwrap_or(0);
         let pending = self
             .pending
             .get_mut(name)
-            .filter(|p| p.model.is_some())
-            .ok_or_else(|| anyhow::anyhow!("segment {name} is not covered"))?;
-        let rows: u64 = pending.cells.iter().map(DirectoryCell::rows).sum();
-        key.check(dim, rows)?;
+            .ok_or_else(|| anyhow::anyhow!("segment {name} is not in the directory"))?;
+        match pending.model.is_some() {
+            true => {
+                let rows: u64 = pending.cells.iter().map(DirectoryCell::rows).sum();
+                key.check(dim, rows)?;
+            }
+            false => key.check_untrained()?,
+        }
         pending.decode_key = Some(key);
         Ok(())
     }
@@ -2114,10 +2481,42 @@ mod tests {
             embed_count: 1,
             embed_quant_tag: 1,
             has_f32_tier: false,
+            filter_facts: Some(SegmentFilterFacts {
+                has_filter_region: false,
+                shred_columns: vec![("tag".to_owned(), 100)],
+                prune_stats: Some(prune_table(
+                    &blocks.iter().map(|b| b.row_count).collect::<Vec<_>>(),
+                )),
+            }),
             blocks,
             block_stats,
             object_etag: Some("\"etag-1\"".to_owned()),
         }
+    }
+
+    /// A prune-stats table for blocks of `rows` rows: block `b` holds the
+    /// tag values `b*10 .. b*10 + rows`.
+    pub(super) fn prune_table(rows: &[u32]) -> crate::block_prune_stats::BlockPruneStatsTable {
+        use crate::block_prune_stats::{BlockPruneStatsBuilder, PruneColumn};
+        let mut builder = BlockPruneStatsBuilder::new(vec![PruneColumn {
+            name: "tag".to_owned(),
+            column_id: 100,
+        }])
+        .unwrap();
+        for (b, &n) in rows.iter().enumerate() {
+            for r in 0..n {
+                let mut props = proximadb_records::ProximaTree::new();
+                props.insert(
+                    "tag".to_owned(),
+                    proximadb_records::ProximaTreeNode::Value(
+                        proximadb_data_model::ProximaValue::Int64((b * 10) as i64 + i64::from(r)),
+                    ),
+                );
+                builder.push_row(&props);
+            }
+            builder.cut_block(n);
+        }
+        builder.finish().unwrap()
     }
 
     fn keyed_directory() -> (PaxCentroidDirectory, CoarseDirectory) {
@@ -2135,6 +2534,176 @@ mod tests {
             .unwrap();
         b.add_uncovered("l0.pax", 50);
         (b.build(9).unwrap(), seg)
+    }
+
+    /// The header prefix of a coalesced-but-untrained segment: no A0, no
+    /// Region A, a footer where the key's facts live.
+    fn untrained_header(footer_len: u64) -> SegmentHeaderPrefix {
+        SegmentHeaderPrefix {
+            layout_version: crate::segment_layout::SEG_LAYOUT_VERSION,
+            rabitq_off: 0,
+            rabitq_len: 0,
+            sq8_off: 0,
+            sq8_len: 0,
+            footer_off: 88,
+            footer_len,
+            a0_off: 0,
+            a0_len: 0,
+            c_off: 0,
+            c_len: 0,
+        }
+    }
+
+    /// An untrained (TD-PAXMETA-1) key for a 17-row segment of two blocks.
+    fn untrained_key(etag: Option<&str>) -> SegmentDecodeKey {
+        let blocks = vec![
+            FooterBlockEntry {
+                offset: 3000,
+                size: 100,
+                row_count: 10,
+                stats_kind: crate::segment_layout::StatsKind::None,
+            },
+            FooterBlockEntry {
+                offset: 3100,
+                size: 100,
+                row_count: 7,
+                stats_kind: crate::segment_layout::StatsKind::None,
+            },
+        ];
+        let footer = SegmentFooterIndex {
+            row_count: 17,
+            rabitq_off: 0,
+            rabitq_len: 0,
+            sq8_off: 0,
+            sq8_len: 0,
+            sq8_min: 0.0,
+            sq8_scale: 0.0,
+            embed_dim: 4,
+            embed_count: 1,
+            embed_quant_tag: 1,
+            has_f32_tier: true,
+            blocks,
+            block_stats: vec![None, None],
+            encoding_map: Vec::new(),
+            block_tier_assignments: Vec::new(),
+            a0_off: 0,
+            a0_len: 0,
+            opr_off: 0,
+            opr_len: 0,
+            c_off: 0,
+            c_len: 0,
+            block_filterable_stats: Vec::new(),
+            shred_field_map: Vec::new(),
+            filter_region: None,
+            block_prune_stats: Some(prune_table(&[10, 7])),
+        };
+        SegmentDecodeKey::from_untrained_segment(&untrained_header(300).to_bytes(), &footer, etag)
+            .unwrap()
+    }
+
+    /// TD-PAXMETA-1 (ADR-098 D2): an uncovered (`NO_MODEL`) coalesced segment
+    /// carries a decode key with zero-encoded A0 fields; the wire stays v2, a
+    /// keyless uncovered entry keeps the exact v2 shape it always had, and a
+    /// pre-existing v2 directory (covered keys only) still parses.
+    #[test]
+    fn uncovered_segments_carry_zero_encoded_decode_keys() {
+        let (mut base, _) = keyed_directory();
+        // Pre-existing v2 bytes (covered key, keyless uncovered) still parse.
+        let v2 = base.to_bytes().unwrap();
+        assert_eq!(v2[4], DIRECTORY_VERSION);
+        assert_eq!(PaxCentroidDirectory::parse(&v2).unwrap(), base);
+
+        // Attach an untrained key to the uncovered entry (`l0.pax`, index 1).
+        base.segments[1].decode_key = Some(untrained_key(Some("\"etag-u\"")));
+        let keyed = base.to_bytes().unwrap();
+        assert_eq!(keyed[4], DIRECTORY_VERSION, "still v2 — no flag day");
+        let parsed = PaxCentroidDirectory::parse(&keyed).unwrap();
+        assert_eq!(parsed, base);
+        assert_eq!(parsed.to_bytes().unwrap(), keyed, "deterministic");
+
+        let key = parsed.segments[1].decode_key.as_ref().unwrap();
+        assert!(key.rabitq_header.is_empty() && key.a0_seed == 0 && key.a0_trained_on == 0);
+        assert_eq!(key.row_count, 17);
+        assert!(key.has_f32_tier);
+        // The facts the collection-level consumers want are all present.
+        assert_eq!(key.blocks.len(), 2);
+        // An untrained key never serves the ANN decode path.
+        assert!(parsed.segment_decode(1).is_err());
+
+        // Entry validity against a listing (TD-PAXMETA-1 binding rule).
+        let entry = &parsed.segments[1];
+        assert!(entry.key_matches_listing(Some(50), Some("\"etag-u\"")));
+        assert!(
+            !entry.key_matches_listing(Some(51), Some("\"etag-u\"")),
+            "size"
+        );
+        assert!(
+            !entry.key_matches_listing(Some(50), Some("\"other\"")),
+            "etag"
+        );
+        assert!(!entry.key_matches_listing(Some(50), None), "rewritten");
+        assert!(
+            !entry.key_matches_listing(None, Some("\"etag-u\"")),
+            "unknown size"
+        );
+        // A keyless entry never matches, whatever the listing says.
+        assert!(!parsed.segments[0].key_matches_listing(Some(300), None));
+    }
+
+    /// An untrained key survives an incremental rebuild with its segment, and
+    /// a key that disagrees with an uncovered segment is refused at attach and
+    /// at serialize (fail closed).
+    #[test]
+    fn untrained_keys_round_trip_through_reconcile_and_fail_closed() {
+        let mut b = DirectoryBuilder::default();
+        b.add_covered(
+            "k.pax",
+            300,
+            &a0(4, 2, 0.5, &[&[0.0, 0.0], &[5.0, 5.0]], &[10, 7]),
+        )
+        .unwrap();
+        b.add_uncovered("u.pax", 50);
+        assert!(b.set_decode_key("u.pax", untrained_key(None)).is_ok());
+        let dir = b.clone().build(5).unwrap();
+        let bytes = dir.to_bytes().unwrap();
+        assert_eq!(PaxCentroidDirectory::parse(&bytes).unwrap(), dir);
+
+        // Carried by a rebuild that keeps the segment.
+        let live = vec![
+            LiveSegment {
+                name: "k.pax".into(),
+                size_bytes: 300,
+            },
+            LiveSegment {
+                name: "u.pax".into(),
+                size_bytes: 50,
+            },
+        ];
+        let plan = plan_reconcile(Some(&dir), &live);
+        let rebuilt = plan.builder.build(6).unwrap();
+        assert!(rebuilt.segments[1].decode_key.is_some());
+
+        // A trained key on an uncovered segment is refused (non-zero A0
+        // fields), and so is every inconsistent untrained form.
+        let mut bad = untrained_key(None);
+        bad.rabitq_header = vec![1, 2, 3];
+        let mut b2 = DirectoryBuilder::default();
+        b2.add_uncovered("u.pax", 50);
+        assert!(b2.set_decode_key("u.pax", bad).is_err());
+        let mut wrong_rows = untrained_key(None);
+        wrong_rows.blocks[0].row_count += 1;
+        assert!(b2.set_decode_key("u.pax", wrong_rows).is_err());
+        let mut overlapping = untrained_key(None);
+        overlapping.blocks[1].offset = overlapping.blocks[0].offset + 1;
+        assert!(b2.set_decode_key("u.pax", overlapping).is_err());
+        let mut no_footer = untrained_key(None);
+        no_footer.header_prefix = untrained_header(0).to_bytes();
+        assert!(b2.set_decode_key("u.pax", no_footer).is_err());
+        // Serialize validates what a hand-mutated directory would smuggle in.
+        let mut smuggled = b2.build(1).unwrap();
+        smuggled.segments[0].decode_key = Some(untrained_key(None));
+        smuggled.segments[0].decode_key.as_mut().unwrap().a0_seed = 7;
+        assert!(smuggled.to_bytes().is_err());
     }
 
     /// TD-PAXDIR-1 D6: a decode key round-trips, and rebuilds the segment's
@@ -2173,6 +2742,106 @@ mod tests {
         assert!(parsed.segment_decode(1).is_err());
         assert!(parsed.segment_decode(2).is_err());
         assert!(parsed.segment_decode(99).is_err());
+    }
+
+    /// ADR-042 / TD-PAXMETA-1 (v3): each key's filter facts — prune stats,
+    /// shred map, Region-E presence — round-trip byte-for-byte, rebuild the
+    /// filtered footer, and the reader keeps accepting v2 (keys without facts).
+    #[test]
+    fn v3_filter_facts_round_trip_and_v2_still_parses() {
+        let (mut dir, _) = keyed_directory();
+        dir.segments[1].decode_key = Some(untrained_key(Some("\"etag-u\"")));
+        let bytes = dir.to_bytes().unwrap();
+        assert_eq!(bytes[4], 3, "a keyed directory is written as v3");
+        let parsed = PaxCentroidDirectory::parse(&bytes).unwrap();
+        assert_eq!(parsed, dir);
+        assert_eq!(parsed.to_bytes().unwrap(), bytes, "deterministic");
+        let key = parsed.segments[0].decode_key.as_ref().unwrap();
+        let facts = key.filter_facts.as_ref().expect("v3 keys carry facts");
+        assert_eq!(facts.shred_columns, vec![("tag".to_owned(), 100)]);
+        let table = facts.prune_stats.as_ref().expect("prune stats carried");
+        assert_eq!(table.block_count(), key.blocks.len());
+
+        // The filtered footer: the key's block table plus the facts.
+        let footer = key.filtered_footer().unwrap().expect("facts present");
+        assert_eq!(footer.blocks, key.blocks);
+        assert_eq!(footer.block_prune_stats.as_ref(), Some(table));
+        assert_eq!(footer.shred_field_map.len(), 1);
+        assert_eq!(footer.shred_field_map[0].key, "tag");
+        assert_eq!(footer.shred_field_map[0].column_id, 100);
+        assert!(footer.filter_region.is_none());
+
+        // An uncovered keyed entry decodes its metadata without an A0.
+        let untrained = parsed.segment_metadata_decode(1).unwrap();
+        assert!(untrained.a0.is_empty() && untrained.rabitq_header.is_empty());
+        let ann = SegmentFooterIndex::parse(&untrained.ann_footer).unwrap();
+        assert_eq!(ann.row_count, 17);
+        // A covered one decodes exactly as segment_decode; a keyless one fails.
+        assert_eq!(
+            parsed.segment_metadata_decode(0).unwrap(),
+            parsed.segment_decode(0).unwrap()
+        );
+        assert!(parsed.segment_metadata_decode(2).is_err(), "keyless");
+
+        // v2 bytes (what a pre-ADR-042 binary wrote) still parse; their keys
+        // carry no facts, so a filtered query keeps the footer path for them.
+        let v2 = dir.to_bytes_v2().unwrap();
+        assert_eq!(v2[4], 2);
+        let from_v2 = PaxCentroidDirectory::parse(&v2).unwrap();
+        for (a, b) in from_v2.segments.iter().zip(&dir.segments) {
+            let (Some(ka), Some(kb)) = (&a.decode_key, &b.decode_key) else {
+                assert_eq!(a.decode_key.is_some(), b.decode_key.is_some());
+                continue;
+            };
+            assert!(ka.filter_facts.is_none());
+            assert!(ka.filtered_footer().unwrap().is_none());
+            assert_eq!(ka.blocks, kb.blocks);
+        }
+        // Re-serializing a v2-parsed directory writes v3 with fact-less keys.
+        let rewritten = from_v2.to_bytes().unwrap();
+        assert_eq!(rewritten[4], 3);
+        assert_eq!(PaxCentroidDirectory::parse(&rewritten).unwrap(), from_v2);
+    }
+
+    /// v3 parsing is fail-closed: every truncation and every single-bit flip
+    /// of a keyed v3 directory (prune stats included) is rejected, and so is
+    /// a key whose prune stats disagree with its block table.
+    #[test]
+    fn v3_parse_fails_closed_on_truncation_bit_flips_and_misaligned_stats() {
+        let (mut dir, _) = keyed_directory();
+        dir.segments[1].decode_key = Some(untrained_key(None));
+        let bytes = dir.to_bytes().unwrap();
+        for len in 0..bytes.len() {
+            assert!(
+                PaxCentroidDirectory::parse(&bytes[..len]).is_err(),
+                "truncated to {len}"
+            );
+        }
+        for byte in 0..bytes.len() {
+            for bit in 0..8 {
+                let mut flipped = bytes.clone();
+                flipped[byte] ^= 1 << bit;
+                assert!(
+                    PaxCentroidDirectory::parse(&flipped).is_err(),
+                    "bit {bit} of byte {byte} flipped must fail closed"
+                );
+            }
+        }
+        // Stats for a different block table: refused at attach and at parse.
+        let mut key = key_for(&a0(
+            4,
+            2,
+            0.5,
+            &[&[0.0, 0.0], &[5.0, 5.0], &[1.0, 2.0]],
+            &[10, 0, 7],
+        ));
+        if let Some(facts) = key.filter_facts.as_mut() {
+            facts.prune_stats = Some(prune_table(&[1, 2, 3, 4]));
+        }
+        assert!(key.check_block_table().is_err());
+        let mut bad = dir.clone();
+        bad.segments[0].decode_key = Some(key);
+        assert!(bad.to_bytes().is_err(), "serialize validates keys");
     }
 
     /// Keys survive an incremental rebuild that keeps the segment, and

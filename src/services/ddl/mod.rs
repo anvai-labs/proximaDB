@@ -7,6 +7,11 @@
 //! - CREATE INDEX / DROP INDEX
 //! - CREATE NAMESPACE / DROP NAMESPACE
 
+pub(crate) mod pinned_delta;
+pub(crate) mod pinned_external;
+pub(crate) mod pinned_iceberg;
+pub(crate) mod pinned_ndjson;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +26,7 @@ use proximadb_catalog::{
 use proximadb_data_model::ProximaType;
 use tracing::{error, info};
 
+use self::pinned_external::PinnedExternalFormat;
 use crate::catalog::CatalogManager;
 
 /// Count of `DROP TABLE`s whose record-tier purge failed, leaving durable objects
@@ -140,7 +146,7 @@ pub enum DdlStatement {
         collection_name: String,
         /// Vector dimensionality for this collection.
         dimension: u32,
-        /// Optional storage engine override (e.g., "HELIX", "VIPER").
+        /// Optional storage engine override (e.g., "HELIX", "NOVA").
         engine: Option<String>,
         /// When `true`, silently succeeds if the collection already exists.
         if_not_exists: bool,
@@ -427,6 +433,8 @@ pub struct DdlResult {
     pub message: String,
     /// Warnings (if any)
     pub warnings: Vec<String>,
+    /// Whether pgwire should provision a collection for the resolved table.
+    pub(crate) provision_backing_collection: bool,
 }
 
 impl DdlResult {
@@ -437,6 +445,7 @@ impl DdlResult {
             affected_count: 1,
             message: message.into(),
             warnings: Vec::new(),
+            provision_backing_collection: false,
         }
     }
 
@@ -447,6 +456,7 @@ impl DdlResult {
             affected_count: 0,
             message: format!("{} '{}' already exists", object_type, name),
             warnings: Vec::new(),
+            provision_backing_collection: false,
         }
     }
 
@@ -457,6 +467,7 @@ impl DdlResult {
             affected_count: 0,
             message: format!("{} '{}' does not exist", object_type, name),
             warnings: Vec::new(),
+            provision_backing_collection: false,
         }
     }
 
@@ -1118,6 +1129,11 @@ impl DdlService {
         properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: on a multi-tenant server a table is created
+        // only for a request that learned its tenant. The tenant is the row's
+        // namespace (`resolve_table_scoped`); no owner is written.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("table '{table_name}'"))?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
@@ -1137,7 +1153,10 @@ impl DdlService {
         // Check if table exists
         if catalog.table_exists(&table_id).await? {
             if if_not_exists {
-                return Ok(DdlResult::already_exists("Table", table_name));
+                let schema = catalog.get_table(&table_id).await?;
+                let mut result = DdlResult::already_exists("Table", table_name);
+                result.provision_backing_collection = !is_catalog_only_external_table(&schema);
+                return Ok(result);
             } else {
                 return Err(anyhow!("Table '{}' already exists", table_name));
             }
@@ -1145,6 +1164,7 @@ impl DdlService {
 
         // Build catalog schema
         let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
+        let provision_backing_collection = !is_catalog_only_external_table(&schema);
 
         // PostgreSQL clients routinely create unqualified tables without
         // explicitly creating a schema first. Keep the native catalog path
@@ -1162,10 +1182,9 @@ impl DdlService {
         catalog.create_table(&table_id, schema).await?;
 
         info!(table = %table_name, "Created table");
-        Ok(DdlResult::success(format!(
-            "Created table '{}'",
-            table_name
-        )))
+        let mut result = DdlResult::success(format!("Created table '{}'", table_name));
+        result.provision_backing_collection = provision_backing_collection;
+        Ok(result)
     }
 
     /// Drop a table from the catalog, optionally purging its data.
@@ -1338,6 +1357,13 @@ impl DdlService {
         if !catalog.table_exists(&table_id).await? {
             return Err(anyhow!("Table '{}' does not exist", table_name));
         }
+        let schema = catalog.get_table(&table_id).await?;
+        if schema.storage_layouts.iter().any(is_pinned_external_layout) {
+            return Err(anyhow!(
+                "Pinned external table '{}' is read-only",
+                table_name
+            ));
+        }
 
         // TD-DML-3: a dropped column's values must never come back. Rows keep
         // a column's value as a prop keyed by its name, so (a) before a column
@@ -1363,7 +1389,6 @@ impl DdlService {
             })
             .collect();
         if !added.is_empty() {
-            let schema = catalog.get_table(&table_id).await?;
             let stale: Vec<String> = added
                 .into_iter()
                 .filter(|name| !schema.columns.iter().any(|column| &column.name == name))
@@ -1584,6 +1609,10 @@ impl DdlService {
         properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: a namespace is created only for a request that
+        // learned its tenant on a multi-tenant server.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("namespace '{}'", namespace.join(".")))?;
         let catalog = self.catalog_manager.default_catalog().await?;
         let namespace = Self::tenant_scoped_namespace(namespace, tenant)?;
         let ns_name = namespace.join(".");
@@ -1664,6 +1693,10 @@ impl DdlService {
         mut properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        // TD-METERDIR-1 step 14: on a multi-tenant server a collection is
+        // created only for a request that learned its tenant.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("collection '{collection_name}'"))?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(collection_name, tenant)
@@ -2513,6 +2546,28 @@ fn apply_projection_freshness_options(schema: &mut CatalogTableSchema) {
     }
 }
 
+/// External Parquet and pinned Iceberg scans resolve their files through the
+/// relational catalog. A collection would allocate an unused native engine.
+pub(crate) fn is_catalog_only_external_table(schema: &CatalogTableSchema) -> bool {
+    schema
+        .storage_layouts
+        .iter()
+        .any(is_catalog_only_external_layout)
+}
+
+pub(crate) fn is_pinned_external_layout(layout: &CatalogStorageLayout) -> bool {
+    PinnedExternalFormat::for_layout(layout).is_some()
+}
+
+fn is_catalog_only_external_layout(layout: &CatalogStorageLayout) -> bool {
+    is_pinned_external_layout(layout)
+        || (layout.physical_format == CatalogPhysicalFormat::Parquet
+            && matches!(
+                layout.authority,
+                CatalogAuthorityMode::ExternalAuthoritative | CatalogAuthorityMode::FederatedRead
+            ))
+}
+
 fn add_open_table_layouts(schema: &mut CatalogTableSchema) -> Result<()> {
     let Some(format) = schema
         .properties
@@ -2605,6 +2660,11 @@ fn add_open_table_layouts(schema: &mut CatalogTableSchema) -> Result<()> {
         }
     };
 
+    let pinned = PinnedExternalFormat::for_layout(&layout);
+    if let Some(format) = pinned {
+        format.copy_options_and_validate(&mut layout, schema)?;
+    }
+
     if let Some(snapshot) = schema
         .properties
         .get("snapshot_semantics")
@@ -2623,6 +2683,13 @@ fn add_open_table_layouts(schema: &mut CatalogTableSchema) -> Result<()> {
         layout
             .properties
             .insert("schema_mode".into(), schema_mode.clone());
+    }
+    if is_catalog_only_external_layout(&layout) {
+        layout.write_mode = proximadb_catalog::CatalogWriteMode::ReadOnly;
+    }
+    if let Some(format) = pinned {
+        layout.snapshot_semantics = Some(format.snapshot_semantics().into());
+        layout.policy_enforced_in_proxima = false;
     }
 
     schema.storage_layouts.push(layout);
@@ -2645,24 +2712,28 @@ fn add_open_table_layouts(schema: &mut CatalogTableSchema) -> Result<()> {
 /// path boundary — a root `file:///data/ext` matches `file:///data/ext/a.parquet`
 /// but NOT `file:///data/ext-evil/…`.
 pub(crate) fn external_location_allowed(location: &str) -> bool {
+    external_location_root(location).is_some()
+}
+
+pub(crate) fn external_location_root(location: &str) -> Option<String> {
     let loc = location.trim();
     if loc.is_empty() || loc.contains("..") {
-        return false;
+        return None;
     }
-    let Ok(roots) = std::env::var("PROXIMADB_EXTERNAL_TABLE_ROOTS") else {
-        return false;
-    };
+    let roots = std::env::var("PROXIMADB_EXTERNAL_TABLE_ROOTS").ok()?;
     roots
         .split(',')
         .map(str::trim)
         .filter(|root| !root.is_empty())
-        .any(|root| {
+        .filter_map(|root| {
             // Normalize the root's trailing slash so `file:///x/` and `file:///x`
             // both denote the same directory: a location is allowed when it IS
             // the root or sits strictly beneath it (path boundary).
             let root_norm = root.trim_end_matches('/');
-            loc == root_norm || loc.starts_with(&format!("{root_norm}/"))
+            (loc == root_norm || loc.starts_with(&format!("{root_norm}/"))).then_some(root_norm)
         })
+        .max_by_key(|root| root.len())
+        .map(str::to_owned)
 }
 
 fn parse_physical_format(value: &str) -> Option<CatalogPhysicalFormat> {
@@ -3229,6 +3300,191 @@ mod tests {
             indexes
                 .iter()
                 .any(|index| index.index_type == CatalogIndexType::Hnsw)
+        );
+    }
+
+    /// TD-METERDIR-1 step 14: on a multi-tenant server the DDL creates nothing
+    /// for a request that learned no tenant, and nothing becomes the default
+    /// tenant's by silence. A named tenant's row sits in the tenant's
+    /// namespace, which is its isolation; no owner is written.
+    #[tokio::test]
+    async fn ownerless_ddl_is_refused_on_a_multi_tenant_server() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        let ddl = DdlService::new(manager.clone());
+        let create_table = || {
+            crate::query::sql_frontend::SqlFrontendParser::new()
+                .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
+                .expect("parse")
+                .expect("a DDL statement")
+        };
+
+        for (statement, what) in [
+            (create_table(), "table 'orders'"),
+            (
+                DdlStatement::CreateNamespace {
+                    namespace: vec!["analytics".to_string()],
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                "namespace 'analytics'",
+            ),
+            (
+                DdlStatement::CreateCollection {
+                    collection_name: "vectors".to_string(),
+                    dimension: 8,
+                    engine: None,
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                "collection 'vectors'",
+            ),
+        ] {
+            // No tenant, or a blank one: `resolve_table_scoped` reads both as unscoped.
+            for unresolved in [None, Some(""), Some("  ")] {
+                let error = ddl
+                    .execute_scoped(statement.clone(), unresolved)
+                    .await
+                    .expect_err("a request that learned no tenant is refused");
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains(&format!("TENANT_REQUIRED: cannot create {what}")),
+                    "{message}"
+                );
+            }
+        }
+        let catalog = manager.default_catalog().await.expect("default catalog");
+        for absent in [
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "orders"),
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "vectors"),
+        ] {
+            assert!(!catalog.table_exists(&absent).await.expect("table_exists"));
+        }
+        assert!(
+            !catalog
+                .namespace_exists(&["analytics".to_string()])
+                .await
+                .expect("namespace_exists")
+        );
+
+        // A named tenant's row is in the tenant's namespace and records no owner.
+        ddl.execute_scoped(create_table(), Some("acmecorp"))
+            .await
+            .expect("a named tenant creates its table");
+        let (catalog, id) = manager
+            .resolve_table_scoped("orders", Some("acmecorp"))
+            .await
+            .expect("resolve in the tenant's scope");
+        assert_eq!(id.namespace, vec!["acmecorp", "default"]);
+        let row = catalog.get_table(&id).await.expect("row");
+        assert!(!row.properties.contains_key("owner"));
+    }
+
+    /// Without a multi-tenant mode nothing changes: a request that learned no
+    /// tenant creates under the default namespace, as it always did.
+    #[tokio::test]
+    async fn ownerless_ddl_is_unchanged_without_a_multi_tenant_mode() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        let ddl = DdlService::new(manager.clone());
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
+            .expect("parse")
+            .expect("a DDL statement");
+        ddl.execute_scoped(statement, None)
+            .await
+            .expect("unscoped create");
+        ddl.execute_scoped(
+            DdlStatement::CreateNamespace {
+                namespace: vec!["analytics".to_string()],
+                if_not_exists: false,
+                properties: HashMap::new(),
+            },
+            None,
+        )
+        .await
+        .expect("unscoped namespace");
+
+        let catalog = manager.default_catalog().await.expect("default catalog");
+        assert!(
+            catalog
+                .table_exists(&proximadb_catalog::TableIdentifier::new(
+                    vec!["default".to_string()],
+                    "orders"
+                ))
+                .await
+                .expect("table_exists")
+        );
+        assert!(
+            catalog
+                .namespace_exists(&["analytics".to_string()])
+                .await
+                .expect("namespace_exists")
+        );
+    }
+
+    /// TD-METERDIR-1 step 14: `created_by` names the operator a row was
+    /// created for, and a `tenant:` tag is ownership. A tenant that could set
+    /// either through SQL would move its own bytes to another line in the
+    /// storage listing, so the SQL door refuses them like `owner`.
+    #[tokio::test]
+    async fn created_by_and_ownership_are_refused_on_the_sql_door() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        let ddl = DdlService::new(manager.clone());
+        let statement = DdlStatement::CreateTable {
+            table_name: "claimed".to_string(),
+            columns: vec![DdlColumnDefinition {
+                name: "id".to_string(),
+                data_type: SqlDataType::BigInt,
+                nullable: false,
+                default_value: None,
+                comment: None,
+                primary_key: true,
+            }],
+            constraints: Vec::new(),
+            if_not_exists: false,
+            properties: HashMap::from([
+                ("created_by".to_string(), "operator".to_string()),
+                ("owner".to_string(), "acme".to_string()),
+                ("tags".to_string(), "tenant:acme".to_string()),
+            ]),
+        };
+        let refused = ddl
+            .execute_scoped(statement, Some("acme"))
+            .await
+            .expect_err("reserved properties are refused");
+        let message = format!("{refused:#}");
+        for key in ["created_by", "owner", "tags"] {
+            assert!(message.contains(key), "{key} must be named: {message}");
+        }
+        assert!(
+            !manager
+                .default_catalog()
+                .await
+                .expect("catalog")
+                .table_exists(&proximadb_catalog::TableIdentifier::new(
+                    vec!["acme".to_string(), "default".to_string()],
+                    "claimed",
+                ))
+                .await
+                .expect("table_exists"),
+            "a refused create writes nothing"
         );
     }
 

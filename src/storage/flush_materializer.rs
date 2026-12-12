@@ -65,7 +65,7 @@ pub struct CollectionFlushPlan {
     pub collection_identity: Option<crate::core::stable_id::CollectionIdentity>,
     /// Proto `StorageEngine` discriminant for the collection's configured engine.
     pub engine_type: i32,
-    /// Vector dimension (required by VIPER/NOVA flush).
+    /// Vector dimension (required by NOVA flush).
     pub dimension: u32,
     /// Owning tenant, when known — the A6 fence input. `None` ⇒ fence fails open.
     pub tenant_id: Option<String>,
@@ -201,6 +201,31 @@ pub struct CollectionFlushOutcome {
     /// count used for flush summaries.
     pub entries_flushed: u64,
     pub bytes: u64,
+}
+
+// Test seam, the same shape as the compaction path's publication checkpoint.
+// A test can fail the WAL claim completion once. That is the one fallible
+// step after a segment is published, and no write-buffer operation fails it
+// without also removing the batches.
+#[cfg(test)]
+tokio::task_local! {
+    static FAIL_CLAIM_COMPLETION_ONCE: std::sync::atomic::AtomicBool;
+}
+
+/// Retire the source claim of a published flush. Fails when the retirement
+/// fails, or once when a test armed [`FAIL_CLAIM_COMPLETION_ONCE`].
+async fn retire_flush_claim(
+    write_buffer: &WALBehaviorWrapper,
+    claim: &mut crate::storage::memtable::specialized::wal_behavior::WALFlushBatchClaim,
+) -> Result<()> {
+    #[cfg(test)]
+    if let Ok(fail) = FAIL_CLAIM_COMPLETION_ONCE
+        .try_with(|fail| fail.swap(false, std::sync::atomic::Ordering::SeqCst))
+        && fail
+    {
+        anyhow::bail!("injected: the WAL claim completion failed");
+    }
+    write_buffer.complete_flush_claim(claim).await.map(|_| ())
 }
 
 /// Process-wide owner of flush engines, per-collection serialization, and
@@ -723,7 +748,7 @@ async fn materialize_collection_with_coordinator_mode(
     // Per-tenant object-store WRITE metering (co-design KIU/KSU write side). This is the single
     // tenant-aware flush funnel through which every engine's memtable→object-store segment write
     // passes, so metering here — rather than at each per-engine PAX/segment write call site —
-    // keeps the emission DRY and engine-neutral (SST/HELIX/NOVA/VIPER all funnel through
+    // keeps the emission DRY and engine-neutral (SST/HELIX/NOVA all funnel through
     // `engine.flush()` above). It mirrors the read side's `record_object_store_op(.., "fetch_pax")`.
     //
     // OSS boundary: this emits NEUTRAL usage telemetry only (byte + op counts attributed by
@@ -743,11 +768,34 @@ async fn materialize_collection_with_coordinator_mode(
         );
     }
 
+    // Bytes at rest: the segment is published, so the collection's durable
+    // bytes grew by exactly what the engine wrote. Reported here, as soon as
+    // the engine acknowledges the publication, and not after the WAL claim is
+    // retired below. Retiring the claim can fail after the publication. When
+    // it does, the claim is released and the same batches are flushed again.
+    // On the staged path that retry publishes a second segment, with a name of
+    // its own, so the bytes are on disk twice until compaction retires one. The
+    // retry reports again, and the ledger matches the disk. A flush that keeps
+    // the WAL (`free_wal` false) reports for the same reason.
+    //
+    // A design in which a retry overwrites the same key must report after the
+    // retirement instead, or one segment is counted twice. #2589 was such a
+    // design. #2592 withdrew it and restored staging.
+    //
+    // Every server flush trigger (auto, inline, shutdown, operator) passes
+    // this funnel for every engine, so this is the one place a WAL-driven
+    // flush reports them. No-op with no sink registered (the embedded
+    // binding keeps its own `update_stats` call).
+    crate::storage::at_rest::record_collection_bytes(
+        plan.collection_object_id,
+        i64::try_from(bytes).unwrap_or(i64::MAX),
+    );
+
     // WAL cleanup after successful publication retires only the exact claim.
     // Batches appended while the segment encoded remain unflushed.
     if free_wal {
         let batch_id_strings = claim.batch_ids().to_vec();
-        if let Err(error) = write_buffer.complete_flush_claim(&mut claim).await {
+        if let Err(error) = retire_flush_claim(write_buffer, &mut claim).await {
             return Err(error).with_context(|| {
                 format!(
                     "flush segment published but exact WAL retirement failed for '{}'",
@@ -756,6 +804,7 @@ async fn materialize_collection_with_coordinator_mode(
             });
         }
         claim_ticket.complete();
+
         if !batch_id_strings.is_empty()
             && let Err(e) = crate::storage::persistence::write_ahead_log::manifest::mark_flushed_and_delete_files(
                 &batch_id_strings,
@@ -1574,6 +1623,221 @@ mod tests {
             root,
             engine,
         }
+    }
+
+    #[tokio::test]
+    async fn staged_pax_final_fault_retains_wal_and_retry_publishes_once() {
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
+
+        let store = TestObjectStore::new();
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", store.clone());
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(1);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4242;
+        let collection = collection_object_id.to_string();
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://materializer-tests".to_string();
+        flush_plan.collection_identity = None;
+        let directory = format!("s3://materializer-tests/{collection}/data");
+
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+
+        let run_flush = || {
+            materialize_collection_with_coordinator(
+                &coordinator,
+                &write_buffer,
+                &flush_plan,
+                None,
+                None,
+                true,
+                None,
+            )
+        };
+        let published_segments = || {
+            store
+                .keys_under(&directory)
+                .into_iter()
+                .filter(|path| path.ends_with(".pax") && !path.contains("/__flush/"))
+                .collect::<Vec<_>>()
+        };
+
+        // First upload stages. The final upload then fails before publishing.
+        store.fail_upload_number(2);
+        run_flush().await.expect_err("final upload failed");
+        assert!(published_segments().is_empty());
+        assert_eq!(write_buffer.unflushed_batch_count(&collection).await, 1);
+        assert_eq!(
+            write_buffer
+                .claimed_flush_batch_count(&collection)
+                .expect("claim count"),
+            0
+        );
+        assert!(
+            engine
+                .atomic_coordinator()
+                .list_active_operations()
+                .await
+                .is_empty()
+        );
+
+        let failed_requests = store.requests();
+        let staged = failed_requests
+            .iter()
+            .find(|request| request.kind == RequestKind::Put && request.path.contains("/__flush/"))
+            .expect("staging precedes final upload");
+        assert!(failed_requests.iter().any(|request| {
+            request.kind == RequestKind::FailedUpload && !request.path.contains("/__flush/")
+        }));
+
+        run_flush()
+            .await
+            .expect("retry succeeds")
+            .expect("a batch was published");
+        assert_eq!(write_buffer.unflushed_batch_count(&collection).await, 0);
+        let [final_key]: [String; 1] = published_segments()
+            .try_into()
+            .expect("exactly one published segment");
+        let requests = store.requests();
+        let second_stage = requests
+            .iter()
+            .find(|request| {
+                request.kind == RequestKind::Put
+                    && request.path.contains("/__flush/")
+                    && request.path != staged.path
+            })
+            .expect("retry stages at a new isolated key");
+        assert_eq!(
+            store.object(&final_key).expect("published bytes").len() as u64,
+            second_stage.bytes
+        );
+        assert!(requests.iter().all(|request| {
+            request.kind != RequestKind::Get || !request.path.contains("/__flush/")
+        }));
+    }
+
+    /// The object-store requests one SST flush costs, pinned per kind:
+    /// 3 PUT (staging, final, centroid directory), 2 ranged GET (directory
+    /// build), 3 LIST, 1 DELETE (the staged object's own key), 0 HEAD.
+    ///
+    /// Four requests that bought nothing are gone (before: 3/0/2/2/4/2): a
+    /// HEAD of the staged segment for a size the upload had just reported
+    /// (and an `entries * 1024` guess, metered and billed, when that HEAD
+    /// failed); a DELETE of the staging prefix, which owns no object on
+    /// S3/Azure/GCS and so could only 404; a LIST of the final prefix whose
+    /// only consumer was a debug line; and the training arm's HEAD of each L0
+    /// segment, whose size the listing it walks already carries. The reported
+    /// bytes are the published object's exact length.
+    #[tokio::test]
+    async fn one_object_store_flush_issues_no_head_prefix_delete_or_debug_list() {
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
+
+        let store = TestObjectStore::new();
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", store.clone());
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(1);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4343;
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://flush-requests".to_string();
+        flush_plan.collection_identity = None;
+        let directory = format!("s3://flush-requests/{collection_object_id}/data");
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush succeeds")
+        .expect("a batch was published");
+
+        let requests = store.requests();
+        let count = |kind: RequestKind| requests.iter().filter(|r| r.kind == kind).count();
+        let ledger: Vec<String> = requests
+            .iter()
+            .map(|r| format!("{:?} {} {}", r.kind, r.path, r.bytes))
+            .collect();
+        eprintln!("flush request ledger:\n{}", ledger.join("\n"));
+
+        let [final_key]: [String; 1] = store
+            .keys_under(&directory)
+            .into_iter()
+            .filter(|path| path.ends_with(".pax") && !path.contains("/__flush/"))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("exactly one published segment");
+        assert_eq!(
+            outcome.bytes,
+            store.object(&final_key).expect("published bytes").len() as u64,
+            "the flush reports the published segment's exact size"
+        );
+
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.kind == RequestKind::Head && r.path.contains("/__flush/")),
+            "no HEAD of the staged segment: {ledger:#?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.kind == RequestKind::Delete
+                && r.path.contains("/__flush/")
+                && !r.path.ends_with(".pax")),
+            "no DELETE of the staging prefix: {ledger:#?}"
+        );
+        assert_eq!(
+            (
+                count(RequestKind::Put),
+                count(RequestKind::Get),
+                count(RequestKind::RangeGet),
+                count(RequestKind::Head),
+                count(RequestKind::List),
+                count(RequestKind::Delete),
+            ),
+            (3, 0, 2, 0, 3, 1),
+            "requests per kind (PUT, GET, ranged GET, HEAD, LIST, DELETE): {ledger:#?}"
+        );
     }
 
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and
@@ -2882,5 +3146,395 @@ mod tests {
 
         assert_eq!(canonical.flush_calls.load(Ordering::SeqCst), 2);
         assert_eq!(discarded.flush_calls.load(Ordering::SeqCst), 0);
+    }
+
+    use crate::storage::at_rest::test_support::AtRestSinkGuard;
+
+    /// Bytes at rest: a flush through the funnel reports exactly the bytes the
+    /// engine published, keyed by the catalog collection id. The funnel calls
+    /// `engine.flush()`; `FlushCoordinator` is not on this path.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_the_bytes_a_successful_flush_published() {
+        let sink = AtRestSinkGuard::install();
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(
+            &write_buffer,
+            121,
+            vec![record("a"), record("b"), record("c")],
+        )
+        .await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(121),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("vector batch must publish")
+        .expect("one vector batch must produce a segment");
+
+        assert_eq!(
+            engine.flush_calls.load(Ordering::SeqCst),
+            1,
+            "the bytes must come from the engine's own flush result"
+        );
+        assert_eq!(outcome.bytes, 3 * 32);
+        assert_eq!(
+            sink.take_deltas(&[121]),
+            vec![(121, 96)],
+            "the collection's bytes at rest grew by what the engine wrote"
+        );
+    }
+
+    /// Bytes at rest: a flush that fails, whether the engine errors or returns
+    /// an unsuccessful result, published nothing and reports nothing.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_nothing_for_a_failed_flush() {
+        let sink = AtRestSinkGuard::install();
+
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_batch(&write_buffer, 122, "engine-error").await;
+        add_batch(&write_buffer, 123, "unsuccessful-result").await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        engine.fail_flush.store(true, Ordering::SeqCst);
+        let error = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(122),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("an engine error fails the flush");
+        assert!(error.to_string().contains("test flush failure"));
+
+        engine.fail_flush.store(false, Ordering::SeqCst);
+        engine.successful_result.store(false, Ordering::SeqCst);
+        let error = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(123),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect_err("an unsuccessful result fails the flush");
+        assert!(
+            error
+                .to_string()
+                .contains("unsuccessful publication result")
+        );
+
+        // Both batches are still in the WAL: nothing was published.
+        for collection_object_id in [122, 123] {
+            assert_eq!(
+                write_buffer
+                    .get_unflushed_batches(&collection_object_id.to_string())
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        assert!(
+            sink.take_deltas(&[122, 123]).is_empty(),
+            "a failed flush changes no bytes at rest"
+        );
+
+        // Positive control: the same funnel and sink do report a flush that
+        // succeeds, so the empty result above is not a sink that heard nothing.
+        engine.successful_result.store(true, Ordering::SeqCst);
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(123),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("the retried flush publishes");
+        assert_eq!(sink.take_deltas(&[122, 123]), vec![(123, 32)]);
+    }
+
+    /// Bytes at rest: a flush that publishes its segment and then fails to
+    /// retire its WAL claim still reports the bytes. The publication is
+    /// acknowledged, so the segment is on disk whatever the claim does. The
+    /// failure releases the claim, and the retry publishes a second segment,
+    /// with a name of its own: the bytes are on disk twice until compaction
+    /// retires one, and the retry reports again. The ledger matches the disk.
+    ///
+    /// The completion failure is injected at the retirement call (the test seam
+    /// above): no write-buffer operation fails a claim completion without also
+    /// removing the batches.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_each_publication_however_the_claim_retirement_goes() {
+        let sink = AtRestSinkGuard::install();
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(&write_buffer, 124, vec![record("a"), record("b")]).await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        // The segment is published; retiring its claim fails once.
+        let error = FAIL_CLAIM_COMPLETION_ONCE
+            .scope(
+                AtomicBool::new(true),
+                materialize_collection_with_coordinator(
+                    &coordinator,
+                    &write_buffer,
+                    &plan(124),
+                    None,
+                    None,
+                    true,
+                    None,
+                ),
+            )
+            .await
+            .expect_err("a failed claim completion fails the flush");
+        assert!(
+            error.to_string().contains("WAL retirement failed"),
+            "{error:#}"
+        );
+        assert_eq!(
+            engine.flush_calls.load(Ordering::SeqCst),
+            1,
+            "the segment was published all the same"
+        );
+        assert_eq!(
+            sink.take_deltas(&[124]),
+            vec![(124, 64)],
+            "a published segment is reported, whatever its claim did"
+        );
+        assert_eq!(
+            write_buffer.unflushed_batch_count("124").await,
+            1,
+            "the failure released the claim: the same batches are flushed again"
+        );
+
+        // The retry publishes a second segment and reports again.
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(124),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("the retried flush publishes")
+        .expect("one vector batch must produce a segment");
+        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sink.take_deltas(&[124]),
+            vec![(124, 64)],
+            "two segments on disk, two reports, until compaction retires one"
+        );
+        assert_eq!(write_buffer.unflushed_batch_count("124").await, 0);
+    }
+
+    /// Bytes at rest: with `free_wal` false the funnel returns without
+    /// retiring the claim, the claim is released, and the same batches are
+    /// flushed again by the next trigger. Each of those flushes publishes a
+    /// segment, so each reports.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_funnel_reports_each_publication_when_the_wal_is_kept() {
+        let sink = AtRestSinkGuard::install();
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(&write_buffer, 125, vec![record("a"), record("b")]).await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+
+        // Keeps the WAL: published, reported, and flushable again.
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(125),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("the flush publishes")
+        .expect("one vector batch must produce a segment");
+        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sink.take_deltas(&[125]),
+            vec![(125, 64)],
+            "a published segment is reported"
+        );
+        assert_eq!(
+            write_buffer.unflushed_batch_count("125").await,
+            1,
+            "the claim was released: the same batches can be flushed again"
+        );
+
+        // Again with the WAL kept: a second publication, a second report.
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(125),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("the second flush publishes")
+        .expect("one vector batch must produce a segment");
+        assert_eq!(sink.take_deltas(&[125]), vec![(125, 64)]);
+
+        // Then once retiring the claim.
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(125),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("the third flush publishes")
+        .expect("one vector batch must produce a segment");
+        assert_eq!(engine.flush_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(sink.take_deltas(&[125]), vec![(125, 64)]);
+        assert_eq!(write_buffer.unflushed_batch_count("125").await, 0);
+    }
+
+    /// The embedded binding's flush path is unchanged. It registers no sink,
+    /// so a flush through the funnel reports nothing, and the `update_stats`
+    /// call the binding makes after `materialize_collection`
+    /// (`proximadb-embedded/src/lib.rs`) stays the only writer of its
+    /// collection's figure: the bytes are counted once, there.
+    ///
+    /// The figure is read from the catalog listing, not through
+    /// `collection()`: on a single-tenant server that read is served from the
+    /// hot cache, and `update_stats` bumps no corpus version, so a name-keyed
+    /// read after it returns the value cached before it until the entry
+    /// expires. That is how `update_stats` has always behaved.
+    #[tokio::test]
+    #[serial(at_rest_sink)]
+    async fn at_rest_embedded_flush_path_keeps_update_stats_as_the_only_writer() -> Result<()> {
+        // No sink registered: the registry state in the embedded binding.
+        crate::storage::at_rest::clear_global_collection_bytes_sink_for_tests();
+        let service = crate::testing::collection_service_in_tempdir().await?;
+        let name = "atrest_embedded";
+        assert!(
+            service
+                .create_collection(&crate::proto::proximadb_v1::CollectionConfig {
+                    name: name.to_string(),
+                    dimension: 2,
+                    distance_metric: Some(1),
+                    storage_engine: Some(2),
+                    primary_index: Some("default".to_string()),
+                    auto_index_selection: Some(false),
+                    ..Default::default()
+                })
+                .await?
+                .success
+        );
+        async fn catalog_figure(
+            service: &crate::services::CollectionService,
+            name: &str,
+        ) -> Result<Option<(i64, i64)>> {
+            Ok(service
+                .list_collections()
+                .await?
+                .into_iter()
+                .find(|collection| {
+                    collection
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| config.name == name)
+                })
+                .and_then(|collection| collection.stats)
+                .map(|stats| (stats.vector_count, stats.data_size_bytes)))
+        }
+        let collection_object_id: u64 = service
+            .collection(name)
+            .await?
+            .expect("listed")
+            .id
+            .parse()?;
+        assert_eq!(catalog_figure(&service, name).await?, Some((0, 0)));
+
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        add_records_batch(
+            &write_buffer,
+            collection_object_id,
+            vec![record("a"), record("b")],
+        )
+        .await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        let mut embedded_plan = plan(collection_object_id);
+        embedded_plan.collection_name = name.to_string();
+        let outcome = materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &embedded_plan,
+            None,
+            Some(engine),
+            true,
+            None,
+        )
+        .await?
+        .expect("one vector batch must produce a segment");
+
+        // The flush alone moves nothing: its report went to no sink.
+        assert_eq!(
+            catalog_figure(&service, name).await?,
+            Some((0, 0)),
+            "with no sink registered the funnel writes nothing"
+        );
+
+        // What the binding does next, in shape: its own `update_stats` call.
+        service
+            .update_stats(
+                &embedded_plan.collection_name,
+                outcome.vectors_submitted as i64,
+                outcome.bytes as i64,
+            )
+            .await?;
+        assert_eq!(
+            catalog_figure(&service, name).await?,
+            Some((2, 64)),
+            "the embedded path's result is unchanged: its bytes are counted once"
+        );
+        Ok(())
     }
 }

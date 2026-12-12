@@ -13,12 +13,12 @@
 link:adr/ADR-078-flush-compact-to-axis-single-mechanism.adoc[ADR-078]
 |Existing trackers
 |link:../10-quality/td/TD-COMPACT-4-memory-aware-compaction-admission-control.adoc[TD-COMPACT-4],
-link:../10-quality/td/TD-COMPACT-7-l0-admission-control-watermarks.adoc[TD-COMPACT-7],
-link:../10-quality/td/TD-COMPACT-8-training-arm-debounce.adoc[TD-COMPACT-8],
+link:../10-quality/td/archive/TD-COMPACT-7-l0-admission-control-watermarks.adoc[TD-COMPACT-7],
+link:../10-quality/td/archive/TD-COMPACT-8-training-arm-debounce.adoc[TD-COMPACT-8],
 link:../10-quality/td/TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5],
 link:../10-quality/td/TD-IVF-2-insert-path-axis-training-ignores-empty-index-specs.adoc[TD-IVF-2],
 link:../10-quality/td/TD-RDSTRAT-9-collection-read-cost-envelope.adoc[TD-RDSTRAT-9],
-link:../10-quality/td/TD-RDSTRAT-11-probe-locality-cell-placement.adoc[TD-RDSTRAT-11]
+link:../10-quality/td/archive/TD-RDSTRAT-11-probe-locality-cell-placement.adoc[TD-RDSTRAT-11]
 |===
 
 == Executive decision

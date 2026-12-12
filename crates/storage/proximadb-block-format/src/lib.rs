@@ -63,7 +63,7 @@
 //! **Architectural Mandate (2026-06-04):**
 //! This crate implements the custom PAX (Partition Attributes Across) block format.
 //! It is retained strictly as the specialized, high-performance spatial co-location layout
-//! for **Vector Search and ANN workloads** (utilized by engines like SST, HELIX, NOVA, VIPER).
+//! for **Vector Search and ANN workloads** (utilized by engines like SST, HELIX, NOVA, NOVA).
 //!
 //! For **Data Warehouse and Relational workloads**, this custom format is deprecated.
 //! All relational DML and MPP analytics must utilize standard **Parquet** encodings
@@ -104,7 +104,9 @@ pub use header::{
 };
 pub use prune::{BlockZoneSource, FieldToColumn, PruneResult, evaluate_block, evaluate_row_groups};
 pub use ranged::{BlockLayout, MetadataRanges, footer_tail_range, metadata_ranges};
-pub use reader::{PaxBlockReader, RankMetric, decode_str_chunk, decode_str_chunk_checked};
+pub use reader::{
+    PaxBlockReader, RankMetric, bloom_may_contain_hash, decode_str_chunk, decode_str_chunk_checked,
+};
 pub use record::{
     ColumnDescriptor, FlatRow, canonical_columns, col_id, encode_f32_vec_col, encode_i64_col,
     encode_str_col, update_i64_bounds,
@@ -119,4 +121,5 @@ pub use vparam::{
 pub use writer::residual_tail_enabled;
 pub use writer::{
     BLOCK_FOOTER_SIZE, BlockFooter, PaxBlockWriter, ShredColumn, ShredDirectoryEntry, VectorQuant,
+    bloom_insert_hash,
 };

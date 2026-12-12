@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -48,7 +48,26 @@ use proximadb_data_model::ProximaType;
 pub struct IcebergConfigResponse {
     pub defaults: HashMap<String, String>,
     pub overrides: HashMap<String, String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
 }
+
+// This is the advertised protocol surface of create_iceberg_rest_router.
+// Include working routes only. Some paths remain mounted to return a useful
+// refusal, and the protocol's `{prefix}` is independent of our mount path.
+const SUPPORTED_CATALOG_ENDPOINTS: &[&str] = &[
+    "GET /v1/{prefix}/namespaces",
+    "POST /v1/{prefix}/namespaces",
+    "GET /v1/{prefix}/namespaces/{namespace}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}",
+    "POST /v1/{prefix}/namespaces/{namespace}/properties",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+];
 
 /// Response for listing namespaces (GET /v1/namespaces)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +345,8 @@ pub struct IcebergLoadTableResponse {
 pub struct IcebergCreateTableRequest {
     pub name: String,
     pub schema: IcebergSchema,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(rename = "partition-spec", skip_serializing_if = "Option::is_none")]
     pub partition_spec: Option<IcebergPartitionSpec>,
     #[serde(rename = "write-order", skip_serializing_if = "Option::is_none")]
@@ -424,7 +445,8 @@ pub enum IcebergTableRequirement {
 /// Request to commit table changes (POST /v1/namespaces/{ns}/tables/{table})
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcebergCommitTableRequest {
-    pub identifier: IcebergTableIdentifier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<IcebergTableIdentifier>,
     #[serde(default)]
     pub requirements: Vec<IcebergTableRequirement>,
     pub updates: Vec<IcebergTableUpdate>,
@@ -582,6 +604,10 @@ impl IcebergRestService {
         IcebergConfigResponse {
             defaults,
             overrides,
+            endpoints: SUPPORTED_CATALOG_ENDPOINTS
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 
@@ -664,14 +690,46 @@ impl IcebergRestService {
     pub async fn list_namespaces(
         &self,
         tenant: &str,
-        _parent: Option<&str>,
+        parent: Option<&str>,
     ) -> Result<IcebergListNamespacesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        let namespaces = catalog.list_namespaces(None).await?;
-        let mut visible: Vec<Vec<String>> = namespaces
-            .into_iter()
-            .filter_map(|ns| Self::client_namespace(tenant, &ns.levels))
-            .collect();
+        let requested_parent = parent.filter(|value| !value.is_empty());
+        let parent = if let Some(parent) = requested_parent {
+            let separator = if parent.contains('\x1f') { '\x1f' } else { '.' };
+            let levels: Vec<_> = parent.split(separator).map(str::to_owned).collect();
+            anyhow::ensure!(
+                levels.iter().all(|part| !part.is_empty()),
+                "Bad request: invalid namespace parent"
+            );
+            Self::scoped_namespace(tenant, &levels)
+        } else {
+            vec![tenant.to_owned()]
+        };
+        let mut parent_exists = parent.len() == 1;
+        let mut visible = Vec::new();
+        // Stored multipart namespaces can outlive an explicit parent record.
+        // Expose their intermediate levels when navigating the hierarchy.
+        for namespace in catalog.list_namespaces(None).await? {
+            if let Some(rest) = namespace.levels.strip_prefix(parent.as_slice()) {
+                parent_exists = true;
+                let child_len = if rest.is_empty() {
+                    // Preserve the stored tenant-root alias at top-level discovery.
+                    if requested_parent.is_some() {
+                        continue;
+                    }
+                    parent.len()
+                } else {
+                    parent.len() + 1
+                };
+                if let Some(child) = Self::client_namespace(tenant, &namespace.levels[..child_len])
+                {
+                    visible.push(child);
+                }
+            }
+        }
+        if !parent_exists {
+            return Err(Self::missing_namespace(&parent[1..]));
+        }
         visible.sort();
         visible.dedup();
         Ok(IcebergListNamespacesResponse {
@@ -684,6 +742,12 @@ impl IcebergRestService {
         tenant: &str,
         req: IcebergCreateNamespaceRequest,
     ) -> Result<IcebergNamespaceResponse> {
+        // TD-METERDIR-1 step 14: a row is never created for a request that
+        // learned no tenant on a multi-tenant server.
+        self.catalog_manager.require_resolved_tenant(
+            Some(tenant),
+            &format!("namespace '{}'", req.namespace.join(".")),
+        )?;
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &req.namespace);
         catalog
@@ -703,21 +767,38 @@ impl IcebergRestService {
     ) -> Result<IcebergNamespaceResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
-        if !catalog.namespace_exists(&scoped).await? {
-            return Err(Self::missing_namespace(&namespace));
-        }
-        let ns = catalog.get_namespace(&scoped).await?;
+        let properties = Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .ok_or_else(|| Self::missing_namespace(&namespace))?;
         Ok(IcebergNamespaceResponse {
             namespace,
-            properties: ns.properties,
+            properties,
         })
+    }
+
+    async fn read_namespace_properties(
+        catalog: &dyn crate::Catalog,
+        scoped: &[String],
+    ) -> Result<Option<HashMap<String, String>>> {
+        if catalog.namespace_exists(scoped).await? {
+            return Ok(Some(catalog.get_namespace(scoped).await?.properties));
+        }
+        // An inferred parent is visible for navigation without installing a
+        // catalog record or granting any namespace DDL authority.
+        let implied = catalog
+            .list_namespaces(None)
+            .await?
+            .iter()
+            .any(|entry| entry.levels.len() > scoped.len() && entry.levels.starts_with(scoped));
+        Ok(implied.then(HashMap::new))
     }
 
     pub async fn namespace_exists(&self, tenant: &str, namespace: Vec<String>) -> Result<bool> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        catalog
-            .namespace_exists(&Self::scoped_namespace(tenant, &namespace))
-            .await
+        let scoped = Self::scoped_namespace(tenant, &namespace);
+        Ok(Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .is_some())
     }
 
     pub async fn drop_namespace(&self, tenant: &str, namespace: Vec<String>) -> Result<bool> {
@@ -777,7 +858,10 @@ impl IcebergRestService {
     ) -> Result<IcebergListTablesResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let scoped = Self::scoped_namespace(tenant, &namespace);
-        if !catalog.namespace_exists(&scoped).await? {
+        if Self::read_namespace_properties(catalog.as_ref(), &scoped)
+            .await?
+            .is_none()
+        {
             return Err(Self::missing_namespace(&namespace));
         }
         let mut identifiers = Vec::new();
@@ -801,6 +885,33 @@ impl IcebergRestService {
         namespace: Vec<String>,
         req: IcebergCreateTableRequest,
     ) -> Result<IcebergLoadTableResponse> {
+        // TD-METERDIR-1 step 14: a row is never created for a request that
+        // learned no tenant on a multi-tenant server.
+        self.catalog_manager.require_resolved_tenant(
+            Some(tenant),
+            &format!("table '{}.{}'", namespace.join("."), req.name),
+        )?;
+        // Staged create requires a later atomic commit to make the name visible.
+        // The native create below registers the table immediately.
+        if req.stage_create {
+            anyhow::bail!(
+                "Bad request: staged Iceberg table creation is unsupported. Create and publish through pgwire."
+            );
+        }
+        // Some Iceberg clients always serialize the canonical defaults.
+        // Accept those markers without admitting a custom physical layout.
+        let default_partition = req
+            .partition_spec
+            .as_ref()
+            .is_none_or(|spec| spec.spec_id == 0 && spec.fields.is_empty());
+        let default_order = req
+            .write_order
+            .as_ref()
+            .is_none_or(|order| order.order_id == 0 && order.fields.is_empty());
+        anyhow::ensure!(
+            req.location.is_none() && default_partition && default_order,
+            "Bad request: explicit Iceberg create location, partition spec and write order are unsupported. Create through pgwire."
+        );
         let catalog = self.catalog_manager.default_catalog().await?;
 
         let identifier =
@@ -871,11 +982,8 @@ impl IcebergRestService {
     /// Materialize a real, versioned `metadata.json` for `schema` and return it with a
     /// resolvable `metadata-location` (TD-119).
     ///
-    /// When a warehouse bridge is configured AND the table has an object-store location,
-    /// reads the data manifest log to build a parent-chained snapshot history, then
-    /// idempotently persists `metadata.json` (only re-committing when the manifest log has
-    /// advanced). Otherwise falls back to inline-synthesized (still spec-shaped) metadata.
-    /// Persistence is fail-soft: a write error logs and still serves the in-memory metadata.
+    /// URL-addressed publications are read from the engine's committed metadata.
+    /// Legacy tables can build and persist metadata from their data manifest log.
     pub async fn ensure_table_metadata(
         &self,
         identifier: &TableIdentifier,
@@ -883,8 +991,16 @@ impl IcebergRestService {
     ) -> Result<(IcebergTableMetadata, String)> {
         // ADR-097 D3: a table published by the Iceberg engine (MATERIALIZE) is served
         // from the engine's own `metadata.json`, verbatim — one writer, one tree.
-        if let Some(published) = engine_published_metadata(schema).await {
-            return Ok(published);
+        if let Some((layout, location)) = published_layout(schema) {
+            let floor = layout
+                .properties
+                .get(crate::ICEBERG_METADATA_VERSION_PROPERTY)
+                .map(|value| value.parse::<u64>())
+                .transpose()
+                .context("invalid published Iceberg metadata generation in the catalog layout")?;
+            if let Some(published) = engine_published_metadata(location, floor).await? {
+                return Ok(published);
+            }
         }
         // The DataFusion bulk-append executor commits to the same engine metadata
         // log with a BRIDGE-RELATIVE key (its fallback prefixes carry no URL), so
@@ -1092,7 +1208,6 @@ impl IcebergRestService {
         tenant: &str,
         namespace: Vec<String>,
         table: String,
-        req: IcebergCommitTableRequest,
     ) -> Result<IcebergCommitTableResponse> {
         let catalog = self.catalog_manager.default_catalog().await?;
         let identifier =
@@ -1104,153 +1219,24 @@ impl IcebergRestService {
             return Err(Self::refuse_collection(&table));
         }
 
-        // Table properties are NOT writable through Iceberg commits, and a
-        // commit containing such a write is refused ATOMICALLY, BEFORE the
-        // update loop: this arm used to `let _ = updates` + success
-        // (Spark/Flink set table properties exactly this way — silently
-        // discarded). Round 19 tried collecting the refusal and bailing
-        // after the loop "so data updates apply first", but the loop's
-        // AddSnapshot arm is itself a debug-log no-op — nothing was applied,
-        // and once snapshot handling IS implemented that ordering would
-        // half-apply a commit and then 400 (client retries → duplicate
-        // append). Refuse the whole commit up front; it contains a write
-        // this surface cannot honour (#2419 review round 20).
-        //
-        // Refuse exactly the POLICY namespaces (`cache.` / `compaction.` /
-        // `probe.`) — the properties this server cannot honour through an
-        // Iceberg commit — and let every other key through.
-        //
-        // Round 22 got this wrong in a way round 23 caught: it stripped
-        // `is_reserved_table_property` keys and refused whatever remained,
-        // on the stated assumption that `write.*` was among them. It is NOT
-        // (`RESERVED_TABLE_PROPERTY_PREFIXES` is asset./collection./vector./
-        // stats. plus exact owner/tags), so `write.parquet.compression-codec`
-        // — which Spark adds unconditionally when rebuilding create
-        // properties — survived the strip and 400'd the commit, discarding
-        // the AddSchema/AddSnapshot updates bundled with it. That is the
-        // staged-create/CTAS regression round 22 set out to fix, reintroduced
-        // by the same patch.
-        //
-        // Scoping to the policy namespaces is also the honest rule: the
-        // Iceberg engine owns `write.*`, `format-version` and `commit.*`, and
-        // this door has no business judging them.
-        for update in &req.updates {
-            // BOTH directions. An unset that silently succeeded while the
-            // property stayed set is the same accepted-but-inert class this
-            // PR exists to close (#2419 review round 23, finding 2).
-            let (keys, verb): (Vec<&String>, &str) = match update {
-                IcebergTableUpdate::SetProperties { updates } => (updates.keys().collect(), "set"),
-                IcebergTableUpdate::RemoveProperties { removals } => {
-                    (removals.iter().collect(), "unset")
-                }
-                _ => continue,
-            };
-            // Sorted, and ALL of them: `HashMap` iteration order is seeded
-            // per process, so naming one arbitrary key made the 400 differ
-            // between attempts on the same request (round 23, finding 5).
-            let mut refused: Vec<&str> = keys
-                .into_iter()
-                .filter(|key| proximadb_storage_common::is_policy_property(key))
-                .map(String::as_str)
-                .collect();
-            if !refused.is_empty() {
-                refused.sort_unstable();
-                refused.dedup();
-                // The advice must lead somewhere that accepts the key: the
-                // pgwire SET door validates cache.*/compaction.* but refuses
-                // probe.* (the knob is server-level until the collection
-                // carrier lands), so a probe.* refusal would dead-end there
-                // (#2419 review round 24).
-                let probe_refused = refused
-                    .iter()
-                    .any(|key| key.trim().to_ascii_lowercase().starts_with("probe."));
-                let where_to = if probe_refused {
-                    "set it on the server ([storage.sst_config.coarse_probe] or PROXIMADB_PAX_READ_PROBE_*)"
-                } else {
-                    "use ALTER TABLE ... SET (...) over pgwire"
-                };
-                anyhow::bail!(
-                    "Bad request: policy table propert{} [{}] cannot be {verb} through an Iceberg commit; {}",
-                    if refused.len() == 1 { "y" } else { "ies" },
-                    refused.join(", "),
-                    where_to
-                );
-            }
-        }
-        // Apply updates: handle SetProperties and AddSchema
-        for update in &req.updates {
-            match update {
-                // No POLICY key can reach here (refused before the loop).
-                // Reserved system-written keys are dropped exactly as
-                // `create_table` drops them; Iceberg engine-owned keys
-                // (`write.*`, `format-version`, `commit.*`) are the engine's
-                // own and pass through.
-                IcebergTableUpdate::SetProperties { updates: _ } => {}
-                IcebergTableUpdate::AddSnapshot { snapshot } => {
-                    debug!(
-                        "Commit: AddSnapshot {} on {}.{}",
-                        snapshot.snapshot_id,
-                        namespace.join("."),
-                        table
-                    );
-                }
-                _ => {
-                    debug!(
-                        "Commit: unhandled update action on {}.{}",
-                        namespace.join("."),
-                        table
-                    );
-                }
-            }
-        }
-
-        let metadata = self.catalog_schema_to_iceberg_metadata(&identifier, &schema);
-
-        let metadata_location = format!(
-            "{}/namespaces/{}/tables/{}/metadata/v2.metadata.json",
-            self.server_base_url,
-            identifier.namespace.join("\x1f"),
-            table
-        );
-
-        Ok(IcebergCommitTableResponse {
-            metadata_location,
-            metadata,
-        })
+        // A success response is an Iceberg commit receipt. This route lacks
+        // requirement checks and an atomic metadata/head update. Keep the
+        // entire operation disabled until it can guarantee both, including
+        // requests that contain only requirements or mix update types.
+        anyhow::bail!(
+            "Bad request: Iceberg REST table commits are unsupported. Publish through pgwire."
+        )
     }
 
     pub async fn register_table(
         &self,
-        tenant: &str,
-        namespace: Vec<String>,
-        req: IcebergRegisterTableRequest,
+        _tenant: &str,
+        _namespace: Vec<String>,
+        _req: IcebergRegisterTableRequest,
     ) -> Result<IcebergLoadTableResponse> {
-        // For ProximaDB-native tables, registration creates a catalog entry pointing to the
-        // external metadata location. We create a minimal schema from the name.
-        let catalog = self.catalog_manager.default_catalog().await?;
-        let identifier =
-            TableIdentifier::new(Self::scoped_namespace(tenant, &namespace), req.name.clone());
-        if catalog.table_exists(&identifier).await? {
-            return Err(anyhow::anyhow!("Table '{}' already exists", req.name));
-        }
-
-        let mut properties = HashMap::new();
-        properties.insert(
-            "metadata-location".to_string(),
-            req.metadata_location.clone(),
-        );
-        properties.insert("registered".to_string(), "true".to_string());
-
-        let mut schema = CatalogTableSchema::new(req.name.clone());
-        schema.properties = properties;
-        let created = catalog.create_table(&identifier, schema).await?;
-        let metadata = self.catalog_schema_to_iceberg_metadata(&identifier, &created);
-
-        Ok(IcebergLoadTableResponse {
-            metadata_location: req.metadata_location,
-            metadata,
-            config: None,
-        })
+        // Registration must verify the metadata's table identity and storage
+        // root against the enrolled authority before reserving a name.
+        anyhow::bail!("Bad request: Iceberg REST table registration is unsupported")
     }
 
     // ---- Translation helpers ----
@@ -1410,15 +1396,20 @@ impl IcebergRestService {
             extra: HashMap::new(),
         };
 
-        // Default partition spec: partition by tenant_id (field id=2)
-        let partition_spec = IcebergPartitionSpec {
-            spec_id: 0,
-            fields: vec![IcebergPartitionField {
-                field_id: 1000,
-                source_id: 2, // tenant_id
-                name: "tenant_id".to_string(),
-                transform: "identity".to_string(),
-            }],
+        // Collections retain their tenant partition. Ordinary tables use
+        // the unpartitioned layout of the standard immediate-create request.
+        let (partition_fields, last_partition_id) = if Self::records_collection(schema) {
+            (
+                vec![IcebergPartitionField {
+                    field_id: 1000,
+                    source_id: 2,
+                    name: "tenant_id".to_string(),
+                    transform: "identity".to_string(),
+                }],
+                1000,
+            )
+        } else {
+            (Vec::new(), 999)
         };
 
         // Unsorted by default
@@ -1447,8 +1438,11 @@ impl IcebergRestService {
             current_schema_id: iceberg_schema.schema_id,
             schemas: vec![iceberg_schema],
             default_spec_id: 0,
-            partition_specs: vec![partition_spec],
-            last_partition_id: 1000,
+            partition_specs: vec![IcebergPartitionSpec {
+                spec_id: 0,
+                fields: partition_fields,
+            }],
+            last_partition_id,
             default_sort_order_id: 0,
             sort_orders: vec![sort_order],
             properties,
@@ -1584,28 +1578,74 @@ fn uuid_from_name(name: &str) -> String {
     )
 }
 
-/// Iceberg metadata written by the engine's single writer
-/// (`IcebergObjectStoreBridge::publish_iceberg_snapshot`) for a table with a
-/// published Parquet layout: `(metadata, metadata-location)` of the latest
-/// `{table root}/metadata/v*.metadata.json`, or `None` when the table has no
-/// URL-addressed published layout or nothing has been published there yet.
-///
-/// The layout `location` is the directory of the parquet files
-/// (`{table root}/data`); the engine writes metadata to its sibling.
+/// The most recent MATERIALIZE layout, when its location is an absolute URI.
+fn published_layout(schema: &CatalogTableSchema) -> Option<(&crate::CatalogStorageLayout, &str)> {
+    schema
+        .storage_layouts
+        .iter()
+        .rev()
+        .filter(|layout| {
+            layout.name == "parquet-snapshot"
+                && layout.authority == crate::CatalogAuthorityMode::ProjectionPublication
+                && layout.physical_format == crate::CatalogPhysicalFormat::Parquet
+        })
+        .find_map(|layout| Some((layout, layout.location.as_deref()?)))
+        .filter(|(_, location)| location.contains("://"))
+}
+
+/// Read the engine head, which can advance independently of the catalog layout.
+/// Legacy MATERIALIZE could persist the layout before a best-effort Iceberg publish.
+/// Only an empty listing for one of those unacknowledged layouts permits fallback.
 async fn engine_published_metadata(
-    schema: &CatalogTableSchema,
-) -> Option<(IcebergTableMetadata, String)> {
-    let location = schema.storage_layouts.iter().rev().find_map(|l| {
-        (l.authority == crate::CatalogAuthorityMode::ProjectionPublication
-            && l.physical_format == crate::CatalogPhysicalFormat::Parquet)
-            .then_some(l.location.as_deref())
-            .flatten()
-    })?;
-    if !location.contains("://") {
-        return None;
+    location: &str,
+    floor: Option<u64>,
+) -> Result<Option<(IcebergTableMetadata, String)>> {
+    const METADATA_DIR: &str = "metadata";
+    let table_root = location
+        .trim_end_matches('/')
+        .strip_suffix("/data")
+        .context("published Iceberg layout must identify its data directory")?;
+    let bridge = proximadb_iceberg_engine::IcebergObjectStoreBridge::from_url(table_root)
+        .context("opening the published Iceberg metadata store")?;
+    let Some(version) = bridge
+        .latest_metadata_version(METADATA_DIR)
+        .await
+        .context("resolving the published Iceberg metadata version")?
+    else {
+        anyhow::ensure!(
+            floor.is_none(),
+            "the acknowledged Iceberg layout has no committed metadata"
+        );
+        return Ok(None);
+    };
+    if let Some(floor) = floor {
+        anyhow::ensure!(
+            version >= floor,
+            "published Iceberg metadata is below the acknowledged generation: listed {version}, acknowledged {floor}"
+        );
     }
-    let table_root = location.trim_end_matches('/').strip_suffix("/data")?;
-    engine_metadata_at_root(table_root).await
+    let bytes = bridge
+        .read_table_metadata(METADATA_DIR, version)
+        .await
+        .with_context(|| format!("reading published Iceberg metadata version {version}"))?;
+    let metadata: IcebergTableMetadata = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding published Iceberg metadata version {version}"))?;
+    let current_id = metadata
+        .current_snapshot_id
+        .context("published Iceberg metadata has no current snapshot ID")?;
+    anyhow::ensure!(
+        metadata
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.snapshot_id == current_id)
+            .count()
+            == 1,
+        "published Iceberg metadata must have exactly one descriptor for snapshot {current_id}"
+    );
+    Ok(Some((
+        metadata,
+        bridge.metadata_file_uri(METADATA_DIR, version),
+    )))
 }
 
 /// Engine-written Iceberg metadata for a table the bulk-append executor
@@ -1666,24 +1706,6 @@ async fn engine_metadata_via_configured_bridge(
         )),
         Err(err) => {
             debug!("iceberg: engine metadata under {metadata_prefix} is unreadable: {err}");
-            None
-        }
-    }
-}
-
-/// Read the latest engine-committed `v*.metadata.json` under `{table_root}/metadata`.
-async fn engine_metadata_at_root(table_root: &str) -> Option<(IcebergTableMetadata, String)> {
-    const METADATA_DIR: &str = "metadata";
-    let bridge = proximadb_iceberg_engine::IcebergObjectStoreBridge::from_url(table_root).ok()?;
-    let version = bridge.latest_metadata_version(METADATA_DIR).await.ok()??;
-    let bytes = bridge
-        .read_table_metadata(METADATA_DIR, version)
-        .await
-        .ok()?;
-    match serde_json::from_slice::<IcebergTableMetadata>(&bytes) {
-        Ok(md) => Some((md, bridge.metadata_file_uri(METADATA_DIR, version))),
-        Err(err) => {
-            debug!("iceberg: engine metadata under {table_root} is unreadable: {err}");
             None
         }
     }
@@ -1937,6 +1959,101 @@ mod tests {
                 .is_none(),
             "URL bases are skipped by the bridge probe"
         );
+    }
+
+    /// A valid `createTable` request for a one-column table.
+    fn ownerless_create_table_request(name: &str) -> IcebergCreateTableRequest {
+        let schema = r#"{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"string"}]}"#;
+        let json = format!(r#"{{"name":"{name}","schema":{schema}}}"#);
+        serde_json::from_str(&json).expect("a valid createTable request")
+    }
+
+    /// TD-METERDIR-1 step 14: nothing is created for a request that learned no
+    /// tenant on a multi-tenant server. All three of this surface's creations
+    /// refuse it, the namespace, the table and the registration, and each
+    /// refusal names what was being created.
+    #[tokio::test]
+    async fn an_ownerless_iceberg_create_is_refused_on_a_multi_tenant_server() {
+        let manager = Arc::new(CatalogManager::new());
+        assert!(
+            manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
+        );
+        let svc = IcebergRestService::new(
+            manager,
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        );
+        let namespace = || IcebergCreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: HashMap::new(),
+        };
+        // The refusal comes before anything else: this manager has no default
+        // catalog, so a request that passed the tenant check would fail here
+        // for that reason instead.
+        let refused = svc
+            .create_namespace("  ", namespace())
+            .await
+            .expect_err("namespace: refused");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create namespace 'analytics'"),
+            "namespace: {refused:#}"
+        );
+        let refused = svc
+            .create_table(
+                "  ",
+                vec!["analytics".to_string()],
+                ownerless_create_table_request("events"),
+            )
+            .await
+            .expect_err("createTable: refused");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("TENANT_REQUIRED: cannot create table 'analytics.events'"),
+            "createTable: {refused:#}"
+        );
+
+        // Registration is not among them: it creates nothing and is refused
+        // outright, whatever the tenant.
+        // Without the mode the same two requests are the default tenant's, as
+        // before: each proceeds past the tenant check and fails for the
+        // missing default catalog, never for its tenant.
+        let single = IcebergRestService::new(
+            Arc::new(CatalogManager::new()),
+            "wh",
+            "grpc://localhost:5680",
+            "http://localhost:5678/iceberg/v1",
+        );
+        for (what, outcome) in [
+            (
+                "namespace",
+                single.create_namespace("  ", namespace()).await.map(|_| ()),
+            ),
+            (
+                "createTable",
+                single
+                    .create_table(
+                        "  ",
+                        vec!["analytics".to_string()],
+                        ownerless_create_table_request("events"),
+                    )
+                    .await
+                    .map(|_| ()),
+            ),
+        ] {
+            match outcome {
+                Err(error) => assert!(
+                    !error.to_string().contains("TENANT_REQUIRED"),
+                    "{what}: not refused for its tenant: {error:#}"
+                ),
+                Ok(_) => {
+                    panic!("{what}: this manager has no default catalog: the create cannot succeed")
+                }
+            }
+        }
     }
 
     #[test]

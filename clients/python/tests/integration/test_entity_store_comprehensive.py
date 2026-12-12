@@ -15,7 +15,7 @@ Test Coverage Areas:
 - Error handling and edge cases
 
 Prerequisites:
-- ProximaDB server running with graph-first-sks feature
+- ProximaDB server running (the graph-first entity store is always built in)
 - Server URL: PROXIMADB_URL environment variable or http://localhost:5678
 """
 

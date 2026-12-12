@@ -209,6 +209,17 @@ impl FileSystem for EncryptedFilesystem {
         self.write_encrypted(path, data, options).await
     }
 
+    async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        let actual_path = self.actual_path(path);
+        let encrypted = self
+            .encryption
+            .encrypt_file(path, data)
+            .map_err(|e| Self::crypto_error("encryption", path, e))?;
+        self.underlying
+            .publish_immutable_file(&actual_path, &encrypted)
+            .await
+    }
+
     async fn write_if_absent(
         &self,
         path: &str,

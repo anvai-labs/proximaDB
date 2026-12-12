@@ -110,7 +110,8 @@ fn collection_op_error(op: &str, collection_id: &str, e: anyhow::Error) -> ApiEr
 /// Map a collection-create error: a name collision reads as 409
 /// AlreadyExists, anything else a 500 with context.
 fn collection_create_error(collection_name: &str, e: impl std::fmt::Display) -> ApiError {
-    if e.to_string().contains("already exists") {
+    let message = e.to_string();
+    if message.contains("already exists") || message.contains("COLLECTION_EXISTS") {
         ApiError::AlreadyExists(format!("Collection '{collection_name}' already exists"))
     } else {
         ApiError::Internal(format!("Failed to create collection: {e}"))
@@ -776,14 +777,14 @@ async fn create_collection_v2_checked(
 
     // Validate engine if specified
     let engine = request.engine.as_deref().unwrap_or("auto");
-    // "viper" deliberately excluded (TD-VIPER-1 S2 / ADR-093): it's no
-    // longer selectable for new collections. Reject it here with a proper
+    // "viper" deliberately excluded (TD-VIPER-1 / ADR-093): the engine was
+    // removed at S3 and is no longer selectable. Reject it here with a proper
     // 400 rather than letting it fall through to CollectionService's
     // generic 500 (ApiError::Internal) three layers down.
     let valid_engines = ["auto", "sst", "helix", "swift", "nova", "raptor", "tst"];
     if !valid_engines.contains(&engine) {
         let hint = if engine == "viper" {
-            " (VIPER is deprecated, ADR-093 — use sst/nova/helix instead)"
+            " (VIPER was removed, ADR-093 — use sst/nova/helix instead)"
         } else {
             ""
         };
@@ -3953,6 +3954,24 @@ mod tests {
         }
     }
 
+    /// The error the collection port returns for a taken name (the path a
+    /// REST create takes) is a 409.
+    #[test]
+    fn create_collection_port_error_for_a_taken_name_is_a_conflict() {
+        // Only the code: the mapper must recognise it without the wording.
+        let port_error = anyhow::anyhow!(
+            "create_collection returned no collection: error_code=Some(\"COLLECTION_EXISTS\")"
+        );
+        match collection_create_error("symbols", port_error) {
+            ApiError::AlreadyExists(message) => assert!(message.contains("symbols")),
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        match collection_create_error("symbols", "catalog write failed") {
+            ApiError::Internal(_) => {}
+            other => panic!("expected Internal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn create_collection_failure_maps_other_errors_to_internal() {
         match collection_create_failure_error("symbols", Some("catalog write failed")) {
@@ -4240,7 +4259,7 @@ mod tests {
     fn route_health_object_economy_is_retired_for_every_engine() {
         // TD-OEDIRWM-1: no engine produces or reads the directory, so the
         // route is not applicable anywhere — including SST.
-        for engine in ["sst", "viper"] {
+        for engine in ["sst", "nova"] {
             let h = build_route_health(
                 "c".to_string(),
                 engine.to_string(),
@@ -5313,7 +5332,7 @@ mod tests {
         for (engine, distance) in [
             ("sst", "cosine"),
             ("helix", "euclidean"),
-            ("viper", "dot_product"),
+            ("nova", "dot_product"),
             ("auto", "cosine"),
         ] {
             let h = build_route_health(

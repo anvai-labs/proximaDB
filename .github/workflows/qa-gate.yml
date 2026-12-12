@@ -133,7 +133,7 @@ jobs:
       SCCACHE_DIR: /home/runner/.cache/sccache
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -160,7 +160,7 @@ jobs:
         run: |
           cargo test --test tpch_pgwire_e2e --test tpcds_pgwire_e2e --no-run
           cargo test -p proximadb-block-format --lib --no-run
-          cargo test --test embedded_flush_recovery --no-run
+          cargo test -p proximadb-embedded --test embedded_flush_recovery --no-run
           # TD-182 P0b: previously-orphaned vector recall ratchets (gate them here).
           cargo test --test vector_ann_recall_e2e --test nova_cold_search_recall_test \
             --test td112_postflush_recall_e2e \
@@ -171,11 +171,11 @@ jobs:
           cargo test --features experimental-engines --test raptor_recall_test --no-run
       - name: Run TPC-H over pgwire
         env:
-          # 8MB worker stack: correlated subqueries (Q2/Q20-Q22) produce
-          # deep-but-finite async call chains that overflow the default ~2MB.
-          RUST_MIN_STACK: "8388608"
+          RUST_MIN_STACK: "2097152"
         run: cargo test --test tpch_pgwire_e2e -- --nocapture
       - name: Run TPC-DS over pgwire
+        env:
+          RUST_MIN_STACK: "2097152"
         run: cargo test --test tpcds_pgwire_e2e -- --nocapture
       - name: Run PAX recall ratchets
         run: cargo test -p proximadb-block-format --lib recall -- --nocapture
@@ -185,7 +185,7 @@ jobs:
         # cold-read ranking regression the vec_0-only assertion in
         # sst_block_serialization_roundtrip missed (why TD-165 was marked Resolved
         # prematurely). Well-separated seeded vectors → recall@10 = 1.0 on both paths.
-        run: cargo test --test embedded_flush_recovery recall -- --nocapture
+        run: cargo test -p proximadb-embedded --test embedded_flush_recovery recall -- --nocapture
       - name: Run deletion-vector ratchet (TD-DELVEC-1 F3v)
         # F3v cold-tier deletion vectors — gates the develop→qa→main promotion.
         # Currently runs the OID→position resolver substrate (ORP1+CRC32 format,
@@ -241,7 +241,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -374,7 +374,7 @@ jobs:
           sudo swapon /mnt/swapfile-ci
           free -h
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -459,7 +459,7 @@ jobs:
           sudo swapon /mnt/swapfile-ci
           free -h
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -524,7 +524,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -582,17 +582,17 @@ jobs:
     name: Rust Coverage Ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 130  # 80.2-min green step span => 1.6x; 90 was 1.12x and 120 only 1.50x
-    # FIRST CUT: cargo-llvm-cov over the full workspace is heavy. 60m was too
-    # tight — it timed out mid-lib-test-run (deep into the graph/index tests),
-    # so the seed artifact was never produced. 90m lets it complete + emit the
-    # seed (rust-coverage-seed.json), the prerequisite to baseline rust:* in
-    # COVERAGE_BASELINE.json. Still non-blocking (continue-on-error); flip to
-    # required (remove continue-on-error) only AFTER a clean run seeds the
-    # baseline AND it stays green.
-    continue-on-error: true
+    # TD-CI-8 Pilot 3 COMPLETE (2026-11-21): a clean dispatch
+    # (run 44876346830, 95 min, all jobs green) seeded rust:proximadb = 65.7
+    # into COVERAGE_BASELINE.json, and this run stayed green — both
+    # prerequisites of the original flip rule. continue-on-error removed:
+    # the ratchet is REQUIRED via the 'QA Gate Success' aggregate. 65.7 is
+    # below the 80% target, which the ratchet treats as a WARNING for an
+    # existing component (only regressions past the 0.5 tolerance and new
+    # below-target components fail) — the floor ratchets up over time.
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.0
         # Step-level, NOT workflow env: rust-cache hashes every CARGO*/RUST*
         # env var into its cache key, so a workflow-level var would cold-start
         # every cache (#2502 review). rustup's default is 3 retries.
@@ -629,7 +629,8 @@ jobs:
           if python3 -c "import json,sys; d=json.load(open('docs/_internal/roadmap/COVERAGE_BASELINE.json')); sys.exit(0 if any(k.startswith('rust:') for k in d) else 1)"; then
             python3 scripts/coverage_ratchet.py check \
               --baseline docs/_internal/roadmap/COVERAGE_BASELINE.json \
-              --current /tmp/rust-current.json
+              --current /tmp/rust-current.json \
+              --require-components rust:proximadb
           else
             echo "::warning::no rust baseline yet — emitting current as artifact to seed it"
             cp /tmp/rust-current.json rust-coverage-seed.json
@@ -642,3 +643,66 @@ jobs:
             /tmp/llvm-cov.json
             rust-coverage-seed.json
           if-no-files-found: ignore
+
+  # ============================================================================
+  # ONE REQUIRED SUMMARY FOR THE PROMOTION TIER (TD-CI-8 Pilot 4 slice 1).
+  # Branch protection on qa/main requires only "CI Success" — qa-gate's jobs
+  # were never individually required (verified 2026-11-21 via the branches
+  # API), so a red conformance/restart/recall job could not block a promotion.
+  # This aggregate is the single context "QA Gate Success" that branch
+  # protection now requires alongside CI Success.
+  # Semantics (mirrors ci-success):
+  #   * every REQUIRED job: failure or cancelled -> RED; skipped (event-gated,
+  #     e.g. push-to-qa skips the pull_request-only guards) -> pass;
+  #   * rust-coverage-ratchet is REQUIRED since Pilot 3 seeded the baseline
+  #     (2026-11-21, rust:proximadb = 65.7).
+  qa-gate-summary:
+    name: QA Gate Success
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs:
+      - promotion-source-guard
+      - promotion-ancestry-guard
+      - pgwire-recall-tests
+      - sift-pax-recall
+      - objstore-restart-qa-tier
+      - mlflow-s3-artifact-seam
+      - cloud-emulator-object-store
+      - rust-coverage-ratchet
+    if: always()
+    steps:
+      - name: Require qa-gate jobs green (coverage advisory)
+        if: |-
+          needs.promotion-source-guard.result == 'failure' ||
+          needs.promotion-source-guard.result == 'cancelled' ||
+          needs.promotion-ancestry-guard.result == 'failure' ||
+          needs.promotion-ancestry-guard.result == 'cancelled' ||
+          needs.pgwire-recall-tests.result == 'failure' ||
+          needs.pgwire-recall-tests.result == 'cancelled' ||
+          needs.sift-pax-recall.result == 'failure' ||
+          needs.sift-pax-recall.result == 'cancelled' ||
+          needs.objstore-restart-qa-tier.result == 'failure' ||
+          needs.objstore-restart-qa-tier.result == 'cancelled' ||
+          needs.mlflow-s3-artifact-seam.result == 'failure' ||
+          needs.mlflow-s3-artifact-seam.result == 'cancelled' ||
+          needs.cloud-emulator-object-store.result == 'failure' ||
+          needs.cloud-emulator-object-store.result == 'cancelled' ||
+          needs.rust-coverage-ratchet.result == 'failure' ||
+          needs.rust-coverage-ratchet.result == 'cancelled'
+        run: |
+          echo "::error::A required QA Gate job failed or was cancelled — blocking promotion."
+          {
+            echo "## QA Gate Summary"
+            echo ""
+            echo "❌ A required QA Gate job failed or was cancelled (incl. the coverage ratchet — required since the rust baseline was seeded, TD-CI-8 Pilot 3)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: QA gate passed
+        run: |
+          {
+            echo "## QA Gate Summary"
+            echo ""
+            echo "✅ All required QA Gate jobs green."
+            echo "coverage-ratchet: ${{ needs.rust-coverage-ratchet.result }} (required — rust:proximadb seeded at 65.7% in COVERAGE_BASELINE.json; TD-CI-8 Pilot 3)"
+          } >> "$GITHUB_STEP_SUMMARY"

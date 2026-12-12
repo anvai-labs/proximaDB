@@ -8,7 +8,7 @@
 | Status | **Partial: all three defects closed (2026-09-22, #1924) — the lying route arm removed, the dead 1507-line Iceberg connector deleted, Iceberg publish failure made alertable — and `ParquetIcebergStorage` renamed `RelationalStorage`; open: the evidence-gate item "an external reader sees either a valid manifest or an explicit error", deferred to the Iceberg interop test lane.**
 | Priority | HIGH for the stamp half (it silently corrupts the cost model every routing decision reads); MEDIUM for the hygiene half.
 | Component | `src/query/compute_scheduler.rs`, `src/datafusion/engine_adapters/pax_adapter.rs`, `src/query/route_cost_model.rs`, `src/services/dml/mod.rs`, `src/services/record_store.rs`
-| Relates to | ADR-094 (spec §5, §6), ADR-058, ADR-052, link:TD-USUB-4-storage-layouts-clobber-so-multi-representation-is-inexpressible.adoc[TD-USUB-4], link:TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5]
+| Relates to | ADR-094 (spec §5, §6), ADR-058, ADR-052, link:TD-USUB-4-storage-layouts-clobber-so-multi-representation-is-inexpressible.adoc[TD-USUB-4], link:archive/TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5]
 |===
 
 == History (shipped)

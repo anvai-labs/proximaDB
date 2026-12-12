@@ -1203,7 +1203,7 @@ impl proximadb_runtime::RecordRoutePort for RecordOpsService {
         &self,
         collection_id: &str,
         dimension: u32,
-        tenant: Option<&str>,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
         promote_keys: &[String],
     ) -> Result<()> {
         // Idempotent create-if-not-exists so a document collection becomes a resolvable canonical
@@ -1211,13 +1211,15 @@ impl proximadb_runtime::RecordRoutePort for RecordOpsService {
         // the v1 `CollectionConfig` construction) — this keeps `record_ops_service` v1-proto-free
         // (TD-123 ratchet). `dimension == 0` ⇒ a vectorless (pure-document) collection.
         // `promote_keys` seed props-auto-promotion so declared hot fields shred (P-Shred follow-up).
-        let tenant_context = self.collection_service.load_tenant_context(tenant)?;
+        let tenant_context = self
+            .collection_service
+            .load_tenant_context(request_tenant.named())?;
         self.collection_service
             .get_or_create_by_name(
                 collection_id,
                 dimension,
                 tenant_context.as_ref(),
-                tenant,
+                request_tenant,
                 promote_keys,
             )
             .await

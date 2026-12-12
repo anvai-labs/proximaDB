@@ -20,7 +20,7 @@
 //! │                                      ▼                                       │
 //! │  ┌───────────────────────────────────────────────────────────────────────┐  │
 //! │  │                      ENGINE IMPLEMENTATIONS                            │  │
-//! │  │  SST │ HELIX │ SWIFT │ NOVA │ VIPER │ RAPTOR                          │  │
+//! │  │  SST │ HELIX │ SWIFT │ NOVA │ RAPTOR                                 │  │
 //! │  └───────────────────────────────────────────────────────────────────────┘  │
 //! └─────────────────────────────────────────────────────────────────────────────┘
 //! ```
@@ -64,30 +64,41 @@ pub enum EngineType {
     Helix,
     /// SWIFT: Ultra-low latency with hierarchical superblocks
     Swift,
-    /// NOVA: Progressive columnar with zone maps
+    /// NOVA: Progressive columnar with zone maps (the columnar-Parquet label;
+    /// VIPER was removed by ADR-093)
     Nova,
-    /// VIPER: Columnar Parquet for analytics
-    Viper,
     /// RAPTOR: Adaptive row-group with dynamic tiering
     Raptor,
 }
 
-impl From<StorageFormatStrategy> for EngineType {
-    fn from(strategy: StorageFormatStrategy) -> Self {
-        match strategy {
+/// Fallible: the VIPER wire tombstone (ADR-093) has no reader and must fail
+/// closed rather than be silently read by another engine's reader.
+impl TryFrom<StorageFormatStrategy> for EngineType {
+    type Error = datafusion::error::DataFusionError;
+
+    fn try_from(strategy: StorageFormatStrategy) -> Result<Self, Self::Error> {
+        Ok(match strategy {
             StorageFormatStrategy::Sst => EngineType::Sst,
             StorageFormatStrategy::Helix => EngineType::Helix,
             StorageFormatStrategy::Swift => EngineType::Swift,
             StorageFormatStrategy::Nova => EngineType::Nova,
-            StorageFormatStrategy::Viper => EngineType::Viper,
             StorageFormatStrategy::Raptor => EngineType::Raptor,
-            StorageFormatStrategy::Hybrid => EngineType::Viper, // Default to VIPER for hybrid
+            StorageFormatStrategy::Hybrid => EngineType::Nova, // columnar default for hybrid
             // Specialized engines have no dedicated DataFusion reader yet; route them to
             // the columnar/time-series readers that best match their on-disk layout.
             StorageFormatStrategy::TimeSeries => EngineType::Helix, // HELIX is time-series
             StorageFormatStrategy::Chrono => EngineType::Helix,     // temporal -> time-series
-            StorageFormatStrategy::Cedar => EngineType::Viper,      // multimodal -> columnar
-        }
+            StorageFormatStrategy::Cedar => EngineType::Nova,       // multimodal -> columnar
+            // VIPER removed (ADR-093): the wire tombstone value is kept but
+            // has no reader, so it fails closed instead of aliasing NOVA.
+            StorageFormatStrategy::Viper => {
+                return Err(datafusion::error::DataFusionError::NotImplemented(
+                    "storage engine VIPER was removed (ADR-093); \
+                     no DataFusion reader exists for VIPER collections"
+                        .to_string(),
+                ));
+            }
+        })
     }
 }
 
@@ -98,7 +109,6 @@ impl From<EngineType> for StorageFormatStrategy {
             EngineType::Helix => StorageFormatStrategy::Helix,
             EngineType::Swift => StorageFormatStrategy::Swift,
             EngineType::Nova => StorageFormatStrategy::Nova,
-            EngineType::Viper => StorageFormatStrategy::Viper,
             EngineType::Raptor => StorageFormatStrategy::Raptor,
         }
     }
@@ -111,7 +121,6 @@ impl std::fmt::Display for EngineType {
             EngineType::Helix => write!(f, "HELIX"),
             EngineType::Swift => write!(f, "SWIFT"),
             EngineType::Nova => write!(f, "NOVA"),
-            EngineType::Viper => write!(f, "VIPER"),
             EngineType::Raptor => write!(f, "RAPTOR"),
         }
     }
@@ -428,7 +437,7 @@ impl TableProvider for NullProximaTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        _projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -487,13 +496,18 @@ mod tests {
 
     #[test]
     fn test_engine_type_conversion() {
-        assert_eq!(
-            EngineType::from(StorageFormatStrategy::Sst),
-            EngineType::Sst
-        );
-        assert_eq!(
-            EngineType::from(StorageFormatStrategy::Viper),
-            EngineType::Viper
+        assert!(matches!(
+            EngineType::try_from(StorageFormatStrategy::Sst),
+            Ok(EngineType::Sst)
+        ));
+        // VIPER tombstone fails closed (ADR-093) instead of aliasing a reader.
+        let err = EngineType::try_from(StorageFormatStrategy::Viper)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("ADR-093"),
+            "VIPER must fail closed, got: {err:?}"
         );
         assert_eq!(
             StorageFormatStrategy::from(EngineType::Nova),
@@ -505,7 +519,7 @@ mod tests {
     fn test_engine_type_display() {
         assert_eq!(format!("{}", EngineType::Sst), "SST");
         assert_eq!(format!("{}", EngineType::Helix), "HELIX");
-        assert_eq!(format!("{}", EngineType::Viper), "VIPER");
+        assert_eq!(format!("{}", EngineType::Nova), "NOVA");
     }
 
     #[test]
@@ -528,7 +542,7 @@ mod tests {
 
     #[test]
     fn test_collection_info_vector_size() {
-        let info = DataFusionCollectionInfo::new("test".to_string(), 768, EngineType::Viper);
+        let info = DataFusionCollectionInfo::new("test".to_string(), 768, EngineType::Nova);
         assert_eq!(info.avg_vector_size_bytes(), 768 * 4);
     }
 

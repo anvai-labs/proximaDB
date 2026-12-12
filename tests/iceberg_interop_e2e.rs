@@ -136,6 +136,7 @@ async fn external_leg_kv(
         &["k", "v"],
         &expected,
         &scratch,
+        None,
     )
 }
 
@@ -231,6 +232,84 @@ async fn materialize_emits_readable_iceberg_table() {
         snapshots[0]["manifest-list"].is_string(),
         "snapshot points at a manifest list"
     );
+    let head = rest_metadata_location(server.rest_port, "region").await;
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+    let catalog_url = format!("http://127.0.0.1:{}/iceberg/v1", server.rest_port);
+    let namespace_url = format!("{catalog_url}/namespaces/{NAMESPACE}");
+    let url = format!("{namespace_url}/tables/region");
+    let config: serde_json::Value = http
+        .get(format!("{catalog_url}/config"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("catalog config")
+        .error_for_status()
+        .expect("catalog config status")
+        .json()
+        .await
+        .expect("catalog config JSON");
+    let endpoints = config["endpoints"]
+        .as_array()
+        .expect("advertised endpoints");
+    assert!(
+        endpoints
+            .iter()
+            .any(|route| route == "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}")
+    );
+    assert!(
+        !endpoints
+            .iter()
+            .any(|route| route == "POST /v1/{prefix}/namespaces/{namespace}/register")
+    );
+
+    // Commit is disabled for the whole operation, including valid update
+    // actions that are outside the old request enum.
+    for updates in [
+        serde_json::json!([]),
+        serde_json::json!([{"action": "remove-snapshots", "snapshot-ids": [41]}]),
+    ] {
+        let response = http
+            .post(&url)
+            .header("X-Tenant-ID", TENANT)
+            .json(&serde_json::json!({"requirements": [], "updates": updates}))
+            .send()
+            .await
+            .expect("commit refusal");
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+        assert_eq!(body["error"]["type"], "BadRequestException");
+    }
+    let response = http
+        .delete(&url)
+        .query(&[("purgeRequested", true)])
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("purge refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let alias = "region_external_alias";
+    let response = http
+        .post(format!("{namespace_url}/register"))
+        .header("X-Tenant-ID", TENANT)
+        .json(&serde_json::json!({"name": alias, "metadata-location": head["metadata-location"]}))
+        .send()
+        .await
+        .expect("registration refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+    assert_eq!(body["error"]["type"], "BadRequestException");
+    let response = http
+        .head(format!("{namespace_url}/tables/{alias}"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("table existence check");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        rest_metadata_location(server.rest_port, "region").await,
+        head
+    );
     eprintln!("✓ materialize emitted a readable Iceberg table");
 }
 
@@ -290,6 +369,7 @@ fn external_readback(
     cols: &[&str],
     rows: &[Vec<Option<String>>],
     scratch: &FsPath,
+    snapshot_id: Option<i64>,
 ) -> bool {
     let required = std::env::var("PROXIMADB_ICEBERG_READBACK_REQUIRE").unwrap_or_default();
     let python = std::env::var("PROXIMADB_PYTHON").unwrap_or_else(|_| "python3".to_string());
@@ -308,8 +388,12 @@ fn external_readback(
     )
     .expect("write expected rows");
     let script = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iceberg_readback.py");
-    let out = std::process::Command::new(&python)
-        .arg(script)
+    let mut command = std::process::Command::new(&python);
+    command.arg(script);
+    if let Some(id) = snapshot_id {
+        command.args(["--snapshot-id", &id.to_string()]);
+    }
+    let out = command
         .args([
             "--rest-uri",
             &format!("http://127.0.0.1:{rest_port}/iceberg"),
@@ -766,6 +850,7 @@ async fn check_deletion_vector_readers() {
         &cols,
         &expected_rows,
         scratch.path(),
+        None,
     ) {
         return;
     }
@@ -814,6 +899,7 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
 
     let scratch = TempDir::new().expect("scratch");
     let mut snapshots = Vec::new();
+    let mut first_rows = Vec::new();
     for round in 0..2 {
         if round == 1 {
             client
@@ -860,7 +946,8 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             "DECIMAL keeps its declared precision/scale through to Iceberg"
         );
         assert_eq!(md["last-sequence-number"], (round + 1) as i64);
-        let snapshot = &md["snapshots"][0];
+        let published = md["snapshots"].as_array().expect("snapshots array");
+        let snapshot = published.last().expect("current snapshot");
         assert!(
             snapshot["manifest-list"]
                 .as_str()
@@ -875,6 +962,14 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             assert_eq!(snapshot["summary"]["operation"], "overwrite");
         }
         snapshots.push(md["current-snapshot-id"].clone());
+        assert_eq!(
+            published
+                .iter()
+                .map(|entry| &entry["snapshot-id"])
+                .collect::<Vec<_>>(),
+            snapshots.iter().collect::<Vec<_>>(),
+            "current metadata advertises both retained pins after the head advances"
+        );
 
         if !external_readback(
             server.rest_port,
@@ -883,11 +978,26 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             &cols,
             &rows,
             scratch.path(),
+            None,
         ) {
             return;
         }
+        if round == 0 {
+            first_rows = rows;
+        } else {
+            let first_pin = snapshots[0].as_i64().expect("numeric first pin");
+            assert!(external_readback(
+                server.rest_port,
+                table,
+                &metadata_location,
+                &cols,
+                &first_rows,
+                scratch.path(),
+                Some(first_pin),
+            ));
+        }
     }
-    eprintln!("✓ external Iceberg engines read back both snapshots value-for-value");
+    eprintln!("✓ external Iceberg engines read both snapshots and rediscover the retained pin");
 }
 
 /// TD-USUB-10 3c rung 2 — a **plain v3 table through the rung-1 knob**: the

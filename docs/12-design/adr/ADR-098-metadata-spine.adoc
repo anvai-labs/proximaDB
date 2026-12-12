@@ -1,0 +1,444 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= ADR-098: Metadata spine — catalog-rooted L0, LIST-validated L1 directory, declared durability mode, one planner
+:toc: left
+:toclevels: 2
+:last-updated: 2026-12-08
+
+[cols="1,3"]
+|===
+| Status | **Accepted (owner decision 2026-11-19).** Implementation partial; tracked by TD-SPINE-1 … TD-SPINE-6 and TD-PAXMETA-1. Per-goal status against develop is the <<_completion_ledger_2026_11_25,Completion ledger (2026-11-25)>>.
+| Date | 2026-11-19
+| Deciders | Vijaykumar Singh
+| Amends | link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] D0 (adds seam **S10 Catalog**; specifies S2/S4/S6/S7 metadata obligations); link:ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] D3 and the WAL-object parts of D4 (scoped to one declared mode; D4's LIST-discovery rule stays mode-independent); link:ADR-069-wal-local-disk-tiered-flush.adoc[ADR-069] D1 (scoped to the other); link:ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] D4 (Layer B carrier); link:ADR-010-pax-block-format.adoc[ADR-010] (truncation wording); link:ADR-032-durable-tenant-prefixed-object-store-catalog.adoc[ADR-032]; link:ADR-037-statistics-substrate-and-reference-mcp.adoc[ADR-037]; link:ADR-042-canonical-segment-statistics-contract.adoc[ADR-042]; link:ADR-045-pax-durable-core-vs-serving-metadata.adoc[ADR-045]; link:ADR-050-statistics-fed-datafusion-route-selection.adoc[ADR-050]; link:ADR-053-cross-modal-query-fabric.adoc[ADR-053]; link:ADR-064-query-engine-pipeline-decision-dispatch-lowering-trace.adoc[ADR-064]; link:ADR-073-disk-cache-tier-and-backend-aware-coalescing.adoc[ADR-073]; link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]; link:ADR-007-iceberg-rest-catalog-server.adoc[ADR-007]
+| Supersedes (in part) | link:ADR-035-per-tenant-system-catalog-cache.adoc[ADR-035] D1 + D3 write branch; link:ADR-048-unified-system-catalog-native-authority.adoc[ADR-048] D6 / P4; TD-USUB-8 slice 3; TD-SC-3; TD-SC-5 — see <<_d6_supersessions>>
+| Relates to | ADR-033 (cost spine DEPTH ≫ WIDTH ≫ BYTES ≫ CPU), ADR-062 (self-describing footer), ADR-095 (local-volume OLTP contract), ADR-096 (product direction), TD-PAXDIR-1 / TD-SEAM-10 (centroid directory), TD-SEAM-1 / TD-SEAM-4 (Iceberg publication), TD-SEAM-14 (spill durability boundary), TD-MANIFEST-1, TD-LEASE-INFRA-1, TD-CAT-7, TD-NS-1, TD-WAL-6
+| Tracked under | TD-SPINE-1 … TD-SPINE-6, TD-PAXMETA-1
+|===
+
+== Context
+
+A pre-GA checkpoint (2026-11-19) compared ProximaDB's metadata against PostgreSQL
+(`pg_class` / `pg_attribute`), Iceberg v2 (`metadata.json` → manifest list → Avro manifests),
+Delta (JSON log + Parquet checkpoints) and catalog-rooted designs (Snowflake/FoundationDB,
+DuckLake). Every one of them answers four questions before reading data, and they form the
+layers this ADR names:
+
+[cols="1,2,3", options="header"]
+|===
+| Layer | Question | ProximaDB today (develop @ `23bced026`)
+| **L0** | What is this table/collection; what is its schema? | `SystemCatalog` — the `pg_class` equivalent. Field-named MessagePack deltas, snapshot and identity sidecar with **no magic or version byte** (`src/services/system_catalog_state.rs:112,527,620`). **One global snapshot**; in object-store mode **every DDL publishes the full image** (`src/services/catalog_snapshot_store.rs:372`); cross-pod reload swaps the whole image (`src/services/system_catalog.rs:791`); the namespace stable-id floor is global although documented per-account (`system_catalog.rs:304`).
+| **L1** | Which files/segments make up the current state, and what is in them? | Warehouse: hand-rolled Iceberg v2 (Avro manifests). PAX: **nothing** — segments are LISTed and per-segment facts live only in each footer, so collection-level questions cost 2 GETs per segment (TD-PAXMETA-1; 20–80 GET/q cold at 1M). The TD-PAXDIR-1 centroid directory (`centroids-<gen>.pxcd`) already carries per-segment decode keys, but only after compaction and only for trained segments.
+| **L2** | Where inside the file are my rows? | PAX footer + footer-index (custom LE binary, versioned); Parquet footer. Sound.
+| **Data** | — | PAX (vector), Parquet (warehouse). Sound (ADR-033 / ADR-094 D1).
+|===
+
+The checkpoint's conclusion is that **no storage-format pivot is warranted**: the leaf formats are
+right and encoding CPU is second-order (a 10k-file manifest decodes in roughly one object-store RTT
+and is immutable, so it is paid once). The cost and robustness problems are in the *layers between*
+the leaves and the catalog, and in a set of ADRs that contradict each other about them:
+
+* Three ADRs claim catalog authority (ADR-032, ADR-048, ADR-063); ADR-035 D1 specifies a
+  u64-oid-keyed layout that ADR-0083 retired and the default catalog never used.
+* ADR-094 D4 and ADR-048 D6 put collection serving metadata *into* the catalog; ADR-063 D4 says LIST
+  is the discovery authority and manifests are caches.
+* ADR-063 D3 says an ack means "durable **and LISTable on the object store**"; ADR-069 D1 says the
+  WAL is "never on object storage". Both are live code paths (`object_store_restart_recovery.rs`
+  depends on the former; `wal_local_dir` implements the latter), selected implicitly by a legacy
+  default, with a boot guard that only warns (`src/network/shared_services.rs:3523`).
+* Two query front doors share no tenant or freshness contract: `ComputeScheduler` (pgwire,
+  `api_handlers.execute_sql`) and `UnifiedQueryPort` (canonical REST `/sql`, REST v2 query, MCP),
+  which refuses plain SQL and has no freshness handling.
+* Iceberg metadata (`metadata.json`, manifests, manifest lists) is never garbage-collected and
+  `metadata-log` grows by one entry per commit (`crates/storage/proximadb-iceberg-engine/src/iceberg.rs:824-833`);
+  manifests are re-read on every query, and per-file `column_stats` are written but unused for
+  file pruning (`src/datafusion/engine_adapters/object_store_parquet_reader.rs:929,2162`).
+
+ADR-097 D0 defines the contracts every modality plugs into (S1–S9) but has **no catalog seam**.
+This ADR adds it and settles the metadata obligations of the seams that touch metadata.
+
+== Decision
+
+=== D0 — Seam S10 Catalog, and the metadata obligations of S2/S4/S6/S7
+
+ADR-097's seam table gains:
+
+[cols="1,5", options="header"]
+|===
+| Seam | Contract
+| **S10 Catalog** | One catalog authority (ADR-063 D1, unchanged). Every persisted catalog record is framed by a versioned envelope (D1). The catalog holds identity, schema, layouts, statistics summaries and pointers — **never per-file or per-segment lists**; it grows with tables, not with data.
+|===
+
+and the existing seams are specified as follows: S2 Durable resolves exactly one declared
+durability mode (D3); S4 Publish includes metadata retention and a bounded metadata log (D4.2);
+S6 Plan has one decision path for every surface (D5); S7 Index includes the L1 collection segment
+directory (D2).
+
+=== D1 — L0 catalog records: an envelope now, per-account shards next
+
+Implementation status (2026-11-22): D1.1–D1.2 (envelope; body codec stays
+MessagePack) and D1.3–D1.4 (per-account shards + per-account namespace floor)
+are **implemented** (partial — see Completion ledger G7/G8/G11) — TD-SPINE-1 and TD-SPINE-2 carry the evidence and the
+one deviation from this section's text: per the pre-GA owner decision of
+2026-11-20 there is **no opt-in envelope write gate** (the writer emits the
+envelope unconditionally; readers sniff unconditionally, so mixed-read holds
+by construction). The sharded publish/read path ships behind the
+`PROXIMADB_CATALOG_SHARDED_SNAPSHOT_DISABLE` kill switch (default ON =
+sharded).
+
+. **Envelope.** Every persisted SystemCatalog record — WAL delta payload, snapshot, identity
+  sidecar — is written as `{magic, format_version, body_codec, body}`. The pattern reuses the
+  existing binary framings (PMHEAD `b"PMHEAD\0\x01"` in `manifest/head.rs`; ADR-063 D4 r3.1's
+  plaintext authenticated envelope), not ADR-066's JSONL header. **Absent magic ⇒ legacy
+  field-named MessagePack**, readable forever (mixed-read-safe per CLAUDE.md #8). Readers sniff
+  unconditionally; the envelope **writer** ships behind an opt-in write gate (default OFF until
+  baked, with an `ENV_GATE_REGISTRY.adoc` row).
+. **Body codec stays MessagePack for now.** Choosing protobuf (field numbers) for the 41-field
+  `CatalogTableSchema` is a separate, later decision; the envelope makes it a non-flag-day change.
+  The existing `catalog.proto` messages are a smaller wire API and are not the persisted schema.
+. **Per-account shards.** The single global snapshot is replaced by a small root
+  (global registries, id high-waters, `account → shard generation`) plus one shard per account,
+  each committed through `ManifestCommitter` and stored **under the account's tenant prefix via
+  `DrPathBuilder`** (structural isolation, carrying TD-CAT-2). A DDL publishes its account's shard and the root;
+  followers adopt only changed shards. Bytes written per DDL become O(account), not O(fleet).
++
+*Status 2026-11-26:* the root/shard split, changed-shard reload and the per-account floor are
+built (TD-SPINE-2, #2566), and since TD-SPINE-2 R1 each account's shard is **under its tenant
+prefix**: `${storage.metadata_url}/data/{tenant_id}/_syscat/shard/`
+(`DrPathBuilder::system_catalog_tenant_shard_manifests_subprefix`,
+`src/storage/trait_components/path_resolver.rs`). This gives inter-tenant write isolation. The
+shard tree is parallel to the tenant's data root and always uses the flat `data/{tenant}/` form,
+so tenant-scoped IAM, lifecycle and export rules on the data root, and the two-tier
+`accounts/{account}/{tenant}/` root, do not cover it (TD-SPINE-2 R6). Tenant ids that differ
+only in letter case are refused, so placement stays injective on case-insensitive stores. The untenanted (`_default`) shard has no tenant
+and is operator-scoped at `_operator/catalog/_untenanted_shard/`. The root stays at
+`_operator/catalog/_root/`. The relocation is a pre-GA clean break: a root that names a shard
+missing at the new location fails boot and reload closed, and the retired
+`_operator/catalog/_shards/` layout is not read. The root commit is an expected-parent CAS
+against the version the coverage check read (R4). Shard I/O does not yet carry `TenantContext`,
+so catalog bytes are placed per tenant but not metered per tenant. O(account) bytes per DDL is
+shown by a two-account unit test, not measured at fleet scale (TD-SPINE-2 R2), and the root and
+identity sidecar still carry fleet-wide account metadata.
+. **Per-account namespace floor** for new allocations; existing stable ids are never renumbered
+  (TD-SPINE-2; TD-NS-1 S4 separately fences the `CatalogIdService` minting path).
+
+=== D2 — L1: the collection segment directory is the single collection-level fact cache
+
+. The PXCD centroid directory (`crates/storage/proximadb-storage-common/src/centroid_directory.rs`)
+  is generalized into the **collection segment directory**. PXCD already lists every live segment
+  (uncovered ones as `model_idx = u32::MAX` with no facts) and v2 already carries decode keys for
+  trained ones (`PROXIMADB_PAX_WRITE_DIRECTORY_DECODE_KEYS`); generalization means **every** entry
+  carries the decode key (header-prefix extents, footer offset/length, rows, quant tag,
+  `has_f32_tier`, block stats, etag) and the per-segment statistics of ADR-042.
+. It is **published at flush and at compaction**, create-only at generation g+1 (the existing
+  `publish_centroid_directory` protocol), behind a write gate (`PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`)
+  that shipped default-OFF until baked and was flipped default ON on 2026-11-20 (now a kill switch;
+  evidence: TD-PAXMETA-1 "Measured on Azurite", ledger `paxmeta1_directory_at_flush_request_counts_azurite`).
+. It is **never authoritative.** LIST remains the discovery authority (ADR-063 D4); an entry is
+  used only when its etag matches the LISTed object, otherwise the reader falls back to the footer.
+  The object itself stays self-describing and wins on divergence (ADR-062, TD-USUB-8 rules).
+. The catalog **does not grow** with segment count: no per-segment rows in xCatalog. This replaces
+  the "catalog-resident Layer B" direction of ADR-094 D4, ADR-048 D6 and TD-USUB-8 slice 3. Their
+  goals (cold start, cross-node sharing, planner pruning) are met by the directory object for
+  **both** PAX read lanes: the SST search route and the DataFusion PAX lane
+  (`PaxSplitReader::load_ranged`), which takes footer and SegmentIndex extents from the entry's
+  decode key instead of probing the tail. Blooms, deletion vectors and stripe data stay in the
+  object and are fetched by reference. _(2026-11-25)_ The planned priming of `SegmentIndexCache`
+  and the footer caches from the directory shipped instead as a direct decode-key read
+  (`directory_index` in `src/datafusion/engine_adapters/pax_adapter.rs`); the key-derived index
+  is deliberately not admitted to `SegmentIndexCache`, and no cache-priming path exists.
+. Target: a cold vector query costs LIST + directory + one data wave; collection-level questions
+  (vector counts, exact-authority checks, coarse probing) read no segment bodies or footers.
+. A new metadata format is **not** introduced for this (an Arrow-IPC manifest was considered and
+  rejected in favour of reusing PXCD; see Alternatives).
+
+=== D3 — S2: exactly one declared durability mode
+
+[cols="1,3,3", options="header"]
+|===
+| Mode | Ack means | Contract
+| `local_volume` | The WAL frame is fsync'd on a local, reattachable volume | ADR-069 D1, ADR-095 D1; object store is the coalesced durable tier for flushed data
+| `object_store_serverless` | The WAL object is durable and LISTable on the object store | ADR-063 D3 + the WAL-object parts of D4 (pre-PUT ordering token, put-if-absent WAL objects, LIST replay under `{collection}/wal/`)
+|===
+
+* The server resolves the mode at boot: a declared `durability_mode` wins; when unset it is
+  **inferred at boot from one deterministic input**: the global `wal_local_dir` if set
+  (⇒ `local_volume`), otherwise the scheme of the server's primary WAL location
+  (`write_buffer_directory`, else `data_directories[0]`): a local path ⇒ `local_volume`, with the
+  WAL root defaulting to `{data_dir}/wal` for every collection; an object URL ⇒
+  `object_store_serverless`, with per-collection WAL under the catalog-derived base location.
+  The resolved mode and the reason are **logged at INFO** and recorded in `durable_locations`. There is no silent legacy path and no boot break for existing configs.
+* Each mode carries a ratchet test that the resolved WAL root has that mode's scheme.
+* The object-store spill placement durability/ownership boundary is TD-SEAM-14's and is not
+  restated here; it must resolve to one of these two modes.
+
+Implemented 2026-11-24 (TD-SPINE-5; partial — see Completion ledger G10): the declared key is
+`[storage.wal_config].durability_mode` (env mirror `PROXIMADB_WAL_DURABILITY_MODE`,
+registry tier config-mirror; unset ⇒ infer — not a kill-switch); the resolution ladder,
+the `{data_dir}/wal` default-root move, the legacy-root recovery scan, and the
+`durable_locations` recording are specified and evidenced in
+link:../../10-quality/td/TD-SPINE-5-declared-durability-mode.adoc[TD-SPINE-5].
+
+=== D4 — Encodings by layer, and S4 metadata hygiene
+
+. **Encodings.**
++
+[cols="1,2,3", options="header"]
+|===
+| Layer | Encoding | Why
+| L0 catalog records | Envelope (D1) + MessagePack body | Format agility without a flag day
+| L1 segment directory | PXCD (custom, versioned) | Reuse; hot path; already in the search route
+| L2 file internals | PAX footer / Parquet footer | Unchanged
+| Iceberg export seam | Avro manifests + JSON `metadata.json` | Spec-mandated; **only here**
+| REST / external | JSON, Arrow (Flight), protobuf (gRPC) | Existing transports; no new RPC protocol
+|===
++
+The WAL's `proto`/`avro` serialization slots are a bincode facade (TD-WAL-6); they collapse to one
+real encoding. Avro appears nowhere outside the Iceberg seam.
+. **Iceberg metadata hygiene (S4).** Metadata retention **follows the data-generation window**
+  that TD-GCRETAIN-1 already decided (`PROXIMADB_MATERIALIZE_GC_RETAINED_GENERATIONS`, default 3,
+  floor 2): the retained `metadata.json` versions, their manifest lists and manifests are exactly
+  those of the retained generations, and `metadata-log` is bounded to the same window (a log entry
+  older than the data window would point at a snapshot whose files are already deleted). The rule
+  is **clock-free** — TD-GCRETAIN-1 declined time-based grace and this ADR adopts that decision; it
+  does not use TD-MANIFEST-1's min-age. Unreachable metadata is deleted best-effort beside the
+  existing data-file GC at MATERIALIZE; no new job framework.
+. **Manifests are planning data.** Per-file `column_stats` already written to manifests prune
+  files before splits are generated (the bounds TD-OLAPFMT-2 writes under Iceberg's `truncate(16)`
+  metrics mode: a string longer than 16 characters keeps a truncated lower bound and **no** upper
+  bound, so a missing bound always means unbounded), and parsed manifests are cached by their immutable path in
+  `TenantCache` (the latest-version LIST still runs per query, so freshness is unchanged).
+
+=== D5 — S6: one decision path for every surface
+
+The single-logical-IR rule is ADR-097 D1, with decision/dispatch separation in ADR-064 D1 and the
+cross-modal fabric in ADR-053 D2 (ADR-096 D4's "one planning frame" is the roadmap, not the
+planner). `UnifiedQueryPort` therefore delegates plain SQL to the `ComputeScheduler` decision path
+(`QueryFacadeAdapter::execute_sql`, `src/query/facade/adapter.rs`, which already reaches
+`relational_pipeline::try_run_select` and the `ComputeScheduler`), carries `PortIdentity` explicitly rather than through a
+task-local, and honours freshness. The transport-parity suite extends to canonical `/sql` and
+pgwire. Owner-versus-reader *placement* (writes and Strong reads on the partition-lease holder;
+scans on cache-affine stateless readers) is the follow-on direction and is not decided here.
+
+*Implemented (TD-SPINE-6, 2026-11-24; hardened after the round-1 adversarial
+review):* the shared SQL-authority body is `QueryFacadeAdapter::
+execute_sql_via_authority` (pgwire-equivalent write/EXPLAIN-DML/SELECT body,
+used by `/api/v2/sql` and gRPC); every port SQL entry sends RAW user text
+through its READ-ONLY entry `execute_sql_read_only_via_authority` (round 2 —
+the shared read tail only: `try_run_select` + the facade fallback; only
+port-synthesized UQL/multi-model lowering takes the federated branch
+directly), multi-model extensions keep their federated lowering (no
+relational table resolves for them, so the scheduler decision has nothing to
+decide), `UnifiedQueryPortContext` carries `PortIdentity` +
+`VectorFreshnessMode` (Strong bypasses the OLAP result-cache lookup, mandate
+#16c), and the parity suites cover pgwire, REST v2 `/sql`+`/api/v2/query`,
+canonical `/sql`, gRPC and MCP with a mutation probe on a real leg (live
+parity: pgwire + `/api/v2/sql` + `/api/v2/query`; canonical `/sql` is
+unrouted and, with MCP, has in-process parity only; route-decision parity is
+structural, not asserted — see TD-SPINE-6 *Acceptance as delivered*). One
+carve-out: the port's `explain` remains the adapter's heuristic sketch (not
+the scheduler's decision trace). Round 2 (2026-11-25): `execute_distributed_query`
+no longer force-routes plain SQL to the distributed coordinator (it returned
+silent-empty rows); it runs through the same read-only seam. Owner/reader
+placement is filed as TD-PLACE-1.
+
+*Decision (2026-11-25):* plain SQL on UnifiedQueryPort surfaces (MCP search,
+/api/v2/query, /api/v2/unified/*, prepared, canonical /sql) is read-only;
+writes are served by /api/v2/sql. Rationale: those surfaces lacked
+/api/v2/sql's single-statement, size and deadline guards and ABAC/permission
+mapping. Read-vs-write is decided on the statement AST (a single pure query
+— no data-modifying set-expression bodies or CTEs, no `SELECT … INTO`, no
+`EXPLAIN`), and accepted reads execute through the authority's read-only
+entry `execute_sql_read_only_via_authority`, which structurally cannot reach
+the EXPLAIN-DML explainer or the write dispatch.
+
+[[_d6_supersessions]]
+=== D6 — Supersessions and amendments
+
+[cols="1,3", options="header"]
+|===
+| Section | Disposition
+| ADR-035 D1, D3 write branch, WRITE/INVALIDATION decision-tree rows | Superseded by D1 (that layout is the NativeCatalog fallback's). D2/D4 stay, keyed on account shard + generation.
+| ADR-048 D6 / P4 (segments and leases as cataloged entries) | Superseded by D2.
+| ADR-094 D4 ("Layer B into xCatalog") | Amended by D2: the carrier is the L1 directory.
+| ADR-045 Layer B carrier; ADR-050 D2 stats source; ADR-042 D3 aggregation source | Amended by D2.
+| ADR-063 D3 + WAL-object parts of D4 | Scoped to `object_store_serverless` (D3). D4's "LIST is the discovery authority; manifests are caches" stays **mode-independent** and is what D2 relies on. D1 remains the single authority statement.
+| ADR-069 D1 | Scoped to `local_volume` (D3).
+| ADR-032 D1/D2/D4 | D1 realized by SystemCatalog; D4 marker replaced by the D1 envelope.
+| ADR-010 truncation amendment ("catalog-referenced segment") | Read as LIST-discoverable under the catalog-derived prefix.
+| ADR-053 D2, ADR-064 scope | Two cores exist today; convergence is D5.
+| ADR-073 D3 | Refresh per account shard.
+| ADR-007 synthetic snapshot section | Superseded by ADR-097 D3; residual in TD-SEAM-1.
+| TD-USUB-8 slice 3; TD-SC-3; TD-SC-5; TD-CAT-1; TD-OLAPFMT-3 | Superseded or closed (see each entry).
+| TD-CAT-2 (tenant-prefixed catalog paths) | Re-scoped into TD-SPINE-2: the default catalog is one `_operator/` image, so the isolation goal is still open.
+| TD-MANIFEST-1 "no mutable tip pointer" | Reworded: no *unconditional or payload-less* tip pointer; the etag-CAS head is legitimate.
+|===
+
+== Alternatives considered
+
+=== Iceberg everywhere (file-tree spine for every modality)
+Five to six dependent round trips before data (LIST version → `metadata.json` → manifest list →
+manifests → footers), commits serialized on a metadata CAS, and a snapshot per commit that needs
+maintenance which does not exist here. Kept as the **interop projection** for warehouse tables, not
+as the spine.
+
+=== Delta-style JSON log + checkpoints
+Fewer waves than Iceberg but log replay, the same small-file problem, and no existing code
+(`src/storage/formats/open/delta.rs` compaction is a placeholder). Rejected.
+
+=== Pure catalog-resident metadata (per-file lists in the catalog, DuckLake/Snowflake style)
+Fastest planning, but the catalog's RAM and snapshot size grow with data volume across all tenants
+— the opposite of D1's sharding goal — and ADR-063 D1 forbids a side RDBMS. Rejected; the catalog
+holds pointers and summaries only.
+
+=== A new Arrow-IPC collection manifest
+Columnar and vectorizable, but a second collection-level format beside PXCD, which already sits in
+the search route with zero-GET resident queries. Rejected under reuse-first (CLAUDE.md #12/#19).
+Revisit only if directory size makes row-wise decode measurable on a per-query trace.
+
+=== Protobuf body for catalog records now
+Gives field-number evolution, but requires new persisted messages for a 41-field struct and a
+hand-maintained v1 proto mirror. Deferred behind the envelope (D1.2).
+
+=== Fail-closed boot when the durability mode is undeclared
+Safest, but a breaking config change for every existing deployment. Inference plus a loud boot log
+gives the same observability without a flag day (owner decision).
+
+== Consequences
+
+* One coherent spine: each metadata fact has one layer, one format, one owner document.
+* Cold-path round trips become an explicit, ratcheted target per layer (D2, D4.3) measured on
+  per-query traces, not kernel benchmarks.
+* Catalog cost scales with tenants' own activity, not the fleet (D1.3).
+* Interop stays standard (Iceberg REST, Parquet, Avro only at the seam) while the internals stay
+  vertical (CODESIGN mandate 4).
+* Risks: the directory and its LIST validation add a publish step to flush (gated; flipped default
+  ON 2026-11-20, with `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH` kept as a kill switch); metadata GC deletes files (retention follows the clock-free generation window (TD-GCRETAIN-1) + reachability check + interop read-back gate);
+  shard migration touches the catalog's recovery root (mixed-read-safe envelope first, then shards).
+
+== Sequencing and gates
+
+[cols="1,3,3", options="header"]
+|===
+| Item | Work | Gate
+| TD-PAXMETA-1 | D2 directory generalization + flush publish + consumers + delete `SstManifest` | Counting-filesystem pins (0 per-segment GETs with a valid directory; stale-etag negative control); mixed-version round trip; SIFT recall ratchet unchanged; MinIO SIFT1M cold requests/waves on vs off in `BENCHMARK_EVIDENCE.toml`
+| TD-SPINE-3 | D4.2 metadata GC + bounded log | Generation-window retention tests (clock-free, per TD-GCRETAIN-1); `iceberg_interop_e2e` read-back green after GC
+| TD-SPINE-4 | D4.3 manifest-stats file pruning + manifest cache | Pruning negative controls (boundaries, nulls, strings); TPC-H/DS ratchets unchanged; io-trace GETs/query before/after
+| TD-SPINE-1 | D1.1 envelope | Legacy-read and round-trip tests
+| TD-SPINE-2 | D1.3–D1.4 shards + per-account floor | Bytes/DDL O(account); all cross-pod catalog tests green
+| TD-SPINE-5 | D3 durability mode | Per-mode WAL-root ratchet; crash-recovery and object-store restart suites green
+| TD-SPINE-6 | D5 one decision path | Transport parity extended to canonical `/sql` and pgwire
+| Runbook | Real S3/Azure traces | `cloud_latency` / `object_store_latency_floor` move from unverified to measured. *Emulator-complete 2026-11-24* (M5, pending real credentials): MinIO S3-emulator legs in `BENCHMARK_EVIDENCE.toml` (`m5_sift1m_minio_request_counts_at_flush`, `m5_sift_get_counts_minio_at_flush`, `m5_spine4_manifest_levers_pgwire_s3_emulator`, `m5_sift1m_minio_rtt_ladder`, `m5_object_store_latency_floor_minio` — the emulator latency-floor figures live ONLY in that `m5_*` entry); `cloud_latency` and the cloud floor `object_store_latency_floor` both stay unverified until a real-cloud run (plan re-review G16, 2026-11-25). Real-cloud confirmation deferred pending credentials (owner, 2026-11-24).
+|===
+
+[[_completion_ledger_2026_11_25]]
+== Completion ledger (2026-11-25)
+
+This ledger supersedes the "Gate" column of <<_sequencing_and_gates>> wherever the two differ. It
+lists the program's long-term goals (G1–G16, from the 2026-11-19 checkpoint's thought experiments)
+with the gate each one needs. The status column describes develop @ `8c6790165` (re-baselined 2026-12-02 from `ea77dea50`, with
+G9 refreshed 2026-12-08 against `708c1de80` for `#2594–#2614`: #2575 merged 2026-11-26 as
+`2f53f0e3a`, so the rows that cited it as an open PR now cite its ledger entries). A result that
+exists only in an open PR is marked as such and does not count as met on develop. Ledger ids
+refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
+
+[cols="1,3,3,5,3", options="header"]
+|===
+| # | Goal | Gate | Status @ `8c6790165` | Owner / correction
+
+| G1
+| Cold vector query in 1–2 dependent waves (the turbopuffer bar)
+| Object-cold p50 waves ≤ 2 at SIFT1M
+| Not met on develop. The D8 run measured p50 = 3 waves (`paxdir_d8_defaults_on_sift1m`, MinIO + Toxiproxy, 2026-10-25). #2575 (merged 2026-11-26, `2f53f0e3a`) measured 2 waves object-cold (post-write / local-warm / object-cold = 1 / 1 / 2) on a settled 2-segment MinIO SIFT1M bed, recall@100 ≥ 0.9881 (`m5_sift1m_minio_request_counts_at_flush`); the wave count is unchanged by injected RTT up to 150 ms (`m5_sift1m_minio_rtt_ladder`). Emulator only, so the gate stays not met until real cloud confirms it.
+| TD-PAXMETA-1. Real-cloud confirmation: Runbook (M5).
+
+| G2
+| Collection-level questions read no footers (L1)
+| Cold metadata GETs = 0 with a valid directory
+| **Met.** Azurite 20 → 0 GETs (10 segments) and 40 → 0 (20 segments), `paxmeta1_directory_at_flush_request_counts_azurite`. Local SIFT1M, 50 uncompacted segments: 100 → 0, `sift1m_uncompacted_file_directory_at_flush`. Its CI test runs only in the medium-tier job `sift-object-store-request-counts` (develop→qa promotions and dispatch, never feat→develop). The last run found (`gh run list`, 2026-12-02) is the job's only run so far: run 44788449721, a dispatch on 2026-11-20 (success); no develop→qa promotion has run since the job was added.
+| TD-PAXMETA-1
+
+| G3
+| Cold request count low enough for request-priced egress
+| The checkpoint's "~82 → ≤ 6 GETs/q" was a model that conflated waves with requests
+| Not met at ≤ 6. Compacted SIFT1M object-cold: 19.55 req/q (`paxdir_d8_defaults_on_sift1m`); 18.69 req/q (18.64 GET/q) on the 2-segment MinIO bed (`m5_sift1m_minio_request_counts_at_flush`, #2575, merged). Uncompacted 50-segment steady state: 154.63 ranged GETs/q (`sift1m_uncompacted_file_directory_at_flush`, TD-SIFTCOMPACT-1).
+| **Re-scoped.** ≤ 6 is dropped as a GA gate (it is a waves target in disguise). New gate: compacted object-cold ≤ 20 req/q, ratcheted (already the D8 harness ceiling, `--object-cold-max-requests 20`), plus a cost-per-query ledger entry (TD-PAXMETA-1; recorded in its link:../../10-quality/td/TD-PAXMETA-1-collection-level-segment-facts.adoc#acceptance-rescope-2026-11-25[Acceptance re-scope (2026-11-25)]). Going below 20 is owned by link:../../10-quality/td/TD-COLDREQ-1-cold-probe-request-coalescing.adoc[TD-COLDREQ-1]. The best measured arm so far is 13.169 req/q from widening the range-coalescing cap alone (4 → 16 MiB, `tier1_e1_fixed_object_cap_sweep`; waves p50 3, recall ≥ 0.9822). Cap widening and per-cell probe coalescing are candidate levers, not prerequisites.
+
+| G4
+| The footer joins the data wave (L1 extents)
+| A cold read skips the SegmentIndex fetch
+| **Met by a different mechanism.** The SegmentIndex is rebuilt from the directory entry's decode key (D2.4); the planned `SegmentIndexCache` / footer-cache priming was not built. Evidence: `directory_key_cold_read_skips_the_index_fetch` (`src/datafusion/engine_adapters/pax_adapter.rs`) pins `cold - warm == 0` for a directory-covered cold read, with a stale-ETag negative control.
+| Recorded in D2 (2026-11-25). TD-PAXMETA-1.
+
+| G5
+| Metadata debris stays bounded
+| Iceberg metadata objects bounded under a 1-hour sustained-ingest run
+| Not measured. Metadata GC and the bounded `metadata-log` ship with unit and MATERIALIZE-level tests only (#2536).
+| link:../../10-quality/td/TD-SPINE-3-iceberg-metadata-gc.adoc[TD-SPINE-3] (Partial), R1.
+
+| G6
+| Manifests are planning data
+| File pruning from manifest stats; manifest cache; plan-time stats from manifests
+| Pruning and lazy footer counts are **met** (`spine4_manifest_levers_footer_gets_pgwire`). The same pgwire fixture records manifest-cache counters for diagnosis. Its test, `manifest_levers_cut_footer_gets_over_pgwire` (`tests/tpc_perf_ledger_e2e.rs`), ran in no CI lane until 2026-12-02 (the only CI call of that file ran `--ignored` tests only); it now runs in the gating burn-down lane, beside the unit test `lazy_footers_skip_files_the_manifest_prunes` (`src/datafusion/engine_adapters/object_store_parquet_reader.rs`, unit lane). Plan-time stats are **not met**: with lazy footers, `ObjectStoreParquetTable::statistics()` returns `None` until every footer is resolved (`src/datafusion/engine_adapters/object_store_parquet_reader.rs`).
+| link:../../10-quality/td/TD-PLANSTATS-1-plan-time-table-statistics-from-manifests.adoc[TD-PLANSTATS-1] (new) owns whole-table plan-time statistics, for Parquet/Iceberg from manifest `ColumnFileStats` and for PAX from directory entries. TD-SPINE-4 F1 (route shape from manifest counts) is related. ADR-050 D2, ADR-042 and ADR-037 wording corrected 2026-11-25.
+
+| G7
+| Catalog cost is O(account), not O(fleet)
+| Bytes per DDL vs account count, measured
+| Asserted only, by the two-account unit test `ddl_publishes_only_its_accounts_shard_bytes_scale_with_account`. The root and the identity sidecar still carry fleet-wide account metadata.
+| link:../../10-quality/td/TD-SPINE-2-per-account-catalog-shards.adoc[TD-SPINE-2] R2.
+
+| G8
+| Tenant isolation is structural (`DrPathBuilder` `data/{tenant}/…`)
+| Per-account catalog shards live under the tenant's prefix
+| **Partially met (2026-11-26).** Inter-tenant write isolation is met: each account's shard lives at `${storage.metadata_url}/data/{tenant_id}/_syscat/shard/` (`DrPathBuilder::system_catalog_tenant_shard_manifests_subprefix`); evidence `ddl_shard_puts_land_under_the_accounts_tenant_prefix` and `root_naming_a_shard_missing_at_the_tenant_prefix_fails_closed` (`src/services/system_catalog.rs`). The root, the identity sidecar and the untenanted `_default` shard stay operator-scoped under `_operator/catalog/`. Catalog shard I/O does not carry `TenantContext` (not metered per tenant; G9 scope). **Not met:** the shard is outside the tenant's data root and ignores the two-tier account root, so data-root IAM/lifecycle/export rules do not cover it.
+| TD-SPINE-2 R1 (done; pre-GA clean break, version bytes stay) and R6 (data-root / two-tier placement, open). TD-CAT-2's isolation goal points here.
+
+| G9
+| Every I/O boundary is metered per tenant (co-design #5)
+| Every flush and compaction I/O (segment write and directory publish) carries `TenantContext`
+| **Partially met (2026-12-08, `#2594–#2614`).** Landed on develop: live per-tenant bytes-at-rest gauge from SST flush and compaction (`#2594`), catalog publication confirmation before projection settlement (`#2597`), declared WAL mode in server presets (`#2598`), refusal of ownerless collection creates on multi-tenant servers (`#2600`), object-store key-to-owner attribution with operator fallback (`#2601`, `#2612`), and 13 → 9 object-store requests per flush with real flushed-size billing (`#2614`). **Still open:** HELIX compaction bytes-at-rest reporting, plain SQL table Parquet/Iceberg at-rest accounting, safe DROP object cleanup, multi-range GET / GCS page-LIST read-meter parity, and remaining untenanted flush/directory publish `get_filesystem` sites.
+| link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] (P1, active).
+
+| G10
+| One durability contract (D3)
+| Per-mode ratchet; crash-recovery and object-store restart suites green; TD-WAL-1 soak
+| The per-mode ratchet is **met** (`spine5_local_scheme_infers_local_volume_with_default_root`, `spine5_object_scheme_infers_serverless_without_local_root`, `spine5_declared_mode_wins_over_inference` in `src/storage/persistence/write_ahead_log/config.rs`; upgrade ratchet `spine5_legacy_root_wal_replays_after_the_default_root_move`). The Azurite object-store restart suite and `cold_backup_restore` passed in CI run 45465402994 (#2573 head `9c1b51e4c`). `wal_fsync_crash_recovery` ran in no CI lane until 2026-12-02; it now runs in the gating `rust-build` job with `--include-ignored` (green 3/3 locally, ~13 s). Its process kill and restart exercise replay in the same OS. Sync-before-acknowledgment after loss of the OS page cache requires separate evidence. #2575 (merged 2026-11-26, `2f53f0e3a`) fixed the two macOS cold-backup restore-path failures. The TD-WAL-1 soak has not run.
+| link:../../10-quality/td/TD-SPINE-5-declared-durability-mode.adoc[TD-SPINE-5] (Partial). Soak: TD-WAL-1.
+
+| G11
+| Format agility
+| An envelope on every L0 record; legacy records readable forever
+| **Met for the envelope** (#2566). The mixed legacy/enveloped chain is proven in one process only (`mixed_legacy_and_enveloped_wal_chain_replays`); a cross-pod mixed chain is untested. The protobuf body is a deferred decision (D1.2), triggered by the first incompatible schema evolution; it has no TD.
+| link:../../10-quality/td/TD-SPINE-1-catalog-record-envelope.adoc[TD-SPINE-1] (Partial), R1.
+
+| G12
+| One planner
+| Same rows and the same route decision on every surface; owner/reader placement; cache-affine readers
+| **Partial (scoped)** — landed with #2574: read-row parity across pgwire, `/api/v2/sql` and `/api/v2/query` (live server) and canonical `/sql`, gRPC and MCP (in-process; canonical `/sql` is unrouted since TD-V1SUNSET-1). Route-decision parity is structural only (not asserted). Plain SQL on port surfaces is read-only (D5 decision, 2026-11-25). Owner/reader placement and cache-affine readers: not started.
+| link:../../10-quality/td/TD-SPINE-6-one-planner-unified-query-port.adoc[TD-SPINE-6] (Implemented, scoped — see its dated acceptance note). Placement owner: link:../../10-quality/td/TD-PLACE-1-owner-reader-placement-cache-affine-routing.adoc[TD-PLACE-1] (Open).
+
+| G13
+| Iceberg as an async projection of L1
+| Spark/Trino read-back matches pgwire
+| Decision only (ADR-099).
+| TD-ICEPROJ-1 (Open).
+
+| G14
+| Retire the ad-hoc manifest formats
+| At most two metadata formats besides the Iceberg export
+| The SST JSON manifest is deleted (TD-PAXMETA-1 PR-A). The WAL `manifest_{min}_{max}.jsonl` log, the SST `warm_cache.json` warm-set manifest and the opt-in PMHEAD manifest head (bincode body) remain, with no owner before 2026-11-25.
+| link:../../10-quality/td/TD-MANIFEST-2-metadata-format-consolidation.adoc[TD-MANIFEST-2] (new, P3).
+
+| G15
+| The leaf-format choice is evidence-based (PAX vs Lance)
+| A Lance baseline on the same cold-read trace
+| Not filed before 2026-11-25.
+| link:../../10-quality/td/TD-LANCE-1-lance-cold-read-baseline.adoc[TD-LANCE-1] (new, P3).
+
+| G16
+| Real-cloud latency (Runbook)
+| `cloud_latency`, `object_store_latency_floor` and Iceberg planning GETs measured on real S3/Azure
+| Both ledger entries are `unverified`. `object_store_latency_floor` is the CLOUD floor and stays `unverified`; #2575's (merged) MinIO emulator latency-floor figures live only in `m5_object_store_latency_floor_minio`, which cannot be cited as a cloud floor.
+| Owner (not a TD): the Runbook (M5) row of <<_sequencing_and_gates>>. Real-cloud confirmation needs credentials.
+|===

@@ -2,6 +2,8 @@
 //!
 //! Handles collection lifecycle, metadata, and configuration
 
+#[cfg(test)]
+mod collection_id_restart_tests;
 pub mod engine_selector;
 pub mod manager;
 pub mod owner_backfill;

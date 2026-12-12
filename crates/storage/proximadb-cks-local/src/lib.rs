@@ -26,6 +26,7 @@
 //! payload = `op u8 | generation u64-le | key_len u32-le | key | oid_len u32-le | oid`.
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use proximadb_storage_ports::{
     AtomicScope, ConditionalKeyStore, Generation, Identity, Oid, PutOutcome,
 };
@@ -33,7 +34,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// WAL fsync policy (mirrors the ledger's lever).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +106,7 @@ impl LocalWalKeyStore {
 
     /// Flush buffered appends to stable storage (a no-op under [`SyncPolicy::PerOp`]).
     pub fn flush(&self) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.log.flush()?;
         g.log.get_ref().sync_all()?;
         Ok(())
@@ -114,14 +114,14 @@ impl LocalWalKeyStore {
 
     /// The current snapshot generation (the latest committed generation).
     pub fn snapshot(&self) -> Generation {
-        Generation(self.inner.lock().unwrap().clock)
+        Generation(self.inner.lock().clock)
     }
 
     /// Begin a read at the current snapshot; the returned guard pins the GC
     /// watermark until dropped, so [`Self::compact`] cannot reclaim versions this
     /// reader can still observe.
     pub fn begin_read(&self) -> ReadGuard<'_> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let snap = g.clock;
         *g.readers.entry(snap).or_insert(0) += 1;
         ReadGuard {
@@ -134,7 +134,7 @@ impl LocalWalKeyStore {
     /// `<= snapshot`, mapped to its holder (`None` if that version is a tombstone
     /// or the key did not exist yet).
     pub fn get_at(&self, key: &Identity, snapshot: Generation) -> Option<Oid> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         resolve_at(g.map.get(key)?, snapshot).cloned()
     }
 
@@ -143,7 +143,7 @@ impl LocalWalKeyStore {
     /// latest version at-or-below it that a watermark read must resolve), then
     /// rewrite the log. Bounds WAL growth without losing visible state.
     pub fn compact(&self) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let watermark = g.oldest_active();
 
         let mut kept: HashMap<Identity, Vec<Version>> = HashMap::new();
@@ -222,7 +222,7 @@ impl ReadGuard<'_> {
 
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
-        let mut g = self.store.inner.lock().unwrap();
+        let mut g = self.store.inner.lock();
         if let Some(n) = g.readers.get_mut(&self.snapshot.0) {
             *n -= 1;
             if *n == 0 {
@@ -306,8 +306,14 @@ fn replay(path: &Path) -> Result<(HashMap<Identity, Vec<Version>>, u64)> {
 
     let mut pos = 0usize;
     while pos + 8 <= buf.len() {
-        let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+        let (Some(len_bytes), Some(crc_bytes)) = (
+            buf.get(pos..pos + 4).and_then(|s| s.try_into().ok()),
+            buf.get(pos + 4..pos + 8).and_then(|s| s.try_into().ok()),
+        ) else {
+            break;
+        };
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let crc = u32::from_le_bytes(crc_bytes);
         let start = pos + 8;
         if start + len > buf.len() || crc32(&buf[start..start + len]) != crc {
             break; // torn tail or corrupt frame
@@ -371,8 +377,8 @@ impl ConditionalKeyStore for LocalWalKeyStore {
         oid: &Oid,
         fence: Generation,
     ) -> Result<PutOutcome> {
-        // Blocking WAL I/O under a std mutex; no `.await` is held across the lock.
-        let mut g = self.inner.lock().unwrap();
+        // Blocking WAL I/O under a parking_lot mutex; no `.await` is held across the lock.
+        let mut g = self.inner.lock();
         if let Some(v) = g.map.get(key).and_then(|vs| latest(vs))
             && let Some(holder) = &v.oid
         {
@@ -391,7 +397,7 @@ impl ConditionalKeyStore for LocalWalKeyStore {
     }
 
     async fn get(&self, key: &Identity) -> Result<Option<Oid>> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         Ok(g.map
             .get(key)
             .and_then(|vs| latest(vs))
@@ -399,10 +405,7 @@ impl ConditionalKeyStore for LocalWalKeyStore {
     }
 
     async fn live_claims(&self) -> Result<Option<Vec<(Identity, Oid)>>> {
-        let g = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("conditional key store lock poisoned"))?;
+        let g = self.inner.lock();
         Ok(Some(
             g.map
                 .iter()
@@ -416,7 +419,7 @@ impl ConditionalKeyStore for LocalWalKeyStore {
     }
 
     async fn tombstone(&self, key: &Identity, fence: Generation) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let live = g
             .map
             .get(key)

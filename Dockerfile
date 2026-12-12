@@ -2,7 +2,7 @@
 # Single container with ProximaDB server
 
 # Stage 1: Build ProximaDB server
-FROM rust:1.95-slim AS builder
+FROM rust:1.100.0-slim AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -53,7 +53,7 @@ RUN useradd -m -u 1001 -s /bin/bash proximadb
 
 # Create directory structure for both ProximaDB and demo UI
 RUN mkdir -p /opt/proximadb/{bin,config,logs} && \
-    mkdir -p /data/{wal,metadata,collections,logs,viper_data} && \
+    mkdir -p /data/{wal,metadata,collections,logs} && \
     mkdir -p /app/{static,utils,results,embedding_cache} && \
     chown -R proximadb:proximadb /opt/proximadb /data /app
 

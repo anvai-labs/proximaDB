@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-METRICS-4: the REST metrics middleware has no tenant, and `/metrics/json` serves placeholder numbers
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Priority | MEDIUM. Per-tenant REST traffic and egress cannot be billed or attributed from the edge; operators reading `/metrics/json` see invented values.
+| Component | `src/network/middleware/metrics.rs` (`proximadb_http_requests_total` / `_duration_seconds` labelled by route, method, status only, :12–:22; result egress recorded with tenant `None` at :74); `crates/control/proximadb-metrics/src/collectors/storage.rs` (hard-coded `total_vectors = 100000`, `storage_size_bytes = 100 MB`, `cache_hit_rate = 0.85`, `wal_size_bytes = 50 MB` at :33–:37); `crates/control/proximadb-metrics/src/collectors/system.rs` (macOS memory "Assume 8GB", 45 % at :224–:226)
+| Relates to | TD-METRICS-1 (its open item "wiring or retiring the `/metrics/json` struct fields" covers the placeholders), TD-METERDIR-1 (metering), the co-design mandate item 5 (meter every dimension per tenant)
+| Found | 2026-12-04, non-functional audit of develop `c675efc1c` (batch 4); verified by reading the code, not by scraping
+|===
+
+== Observation
+
+* The REST middleware counts requests and latency without a tenant label, and records
+  result egress (KOU) with `tenant = None`, although the tenant is resolved by the tenant
+  middleware on the same request.
+* `StorageCollector` returns constants ("placeholder values to enable testing"), and the macOS
+  `SystemCollector` assumes 8 GB at 45 % use; `/metrics/json` serves them as live values.
+
+== Acceptance criteria
+
+1. REST egress is recorded against the request's `TenantContext`; request/read/write counts
+   are attributable per tenant (a tenant label with bounded cardinality, or the consumption
+   meters keyed by tenant).
+2. The placeholder collectors are either wired to real sources or removed from
+   `/metrics/json` (TD-METRICS-1); no constant is served as a measurement.
+3. A test issues REST requests as two tenants and asserts each tenant's meter moved by its own
+   traffic only.

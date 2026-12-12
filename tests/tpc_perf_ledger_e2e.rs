@@ -49,8 +49,9 @@
 //! (`tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`) — the repo's
 //! integration tests are self-contained by convention; keep them in sync.
 
+use std::process::Command;
 #[cfg(not(feature = "duckdb"))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -221,8 +222,8 @@ fn validate_perf_run(
     cgroup_limit_mib: Option<u64>,
     host_total_mib: Option<u64>,
     required_headroom_mib: u64,
+    cgroup_high_mib: Option<u64>,
 ) -> Result<PerfRunPreflight, String> {
-    let cgroup_high_mib = current_cgroup_memory_high_mib();
     if !scale.is_finite() || scale <= 0.0 {
         return Err("TPC_PERF_SCALE must be a finite number greater than zero".to_string());
     }
@@ -234,6 +235,16 @@ fn validate_perf_run(
         cgroup_high_mib,
         host_total_mib,
     };
+    let effective_budget = cgroup_limit_mib.into_iter().chain(cgroup_high_mib).min();
+    if let Some(budget) = effective_budget
+        && estimated_peak_mib > budget
+    {
+        return Err(format!(
+            "estimated peak {estimated_peak_mib} MiB exceeds cgroup budget {budget} MiB \
+             (memory.high={cgroup_high_mib:?}, memory.max={cgroup_limit_mib:?}); \
+             lower TPC_PERF_SCALE or use a larger isolated envelope"
+        ));
+    }
     if estimated_peak_mib <= SAFE_ESTIMATED_PEAK_MIB {
         return Ok(preflight);
     }
@@ -1380,6 +1391,9 @@ struct TableTiming {
     /// statements run one at a time, so this is the table's share of the wall
     /// time; above 1 they overlap and the sum exceeds the wall time.
     ms: u128,
+    /// Rows acknowledged in INSERT command tags and SQL bytes sent during load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insert: Option<InsertVolume>,
     /// MATERIALIZE outcome; a failed INSERT panics, so load entries are `true`.
     ok: bool,
 }
@@ -1391,14 +1405,40 @@ fn insert_target(sql: &str) -> &str {
         .unwrap_or("?")
 }
 
-/// Per-table `(statements, time)` accumulated across load connections.
-type LoadTally = std::sync::Arc<Mutex<std::collections::HashMap<String, (usize, Duration)>>>;
+#[derive(Debug, Default, serde::Serialize)]
+struct InsertVolume {
+    acknowledged_rows: u64,
+    sql_bytes: usize,
+}
 
-fn tally_statement(tally: &LoadTally, sql: &str, elapsed: Duration) {
+#[derive(Default)]
+struct InsertTally {
+    statements: usize,
+    elapsed: Duration,
+    volume: InsertVolume,
+}
+
+/// Per-table INSERT metrics accumulated across load connections.
+type LoadTally = std::sync::Arc<Mutex<std::collections::HashMap<String, InsertTally>>>;
+
+fn tally_statement(
+    tally: &LoadTally,
+    sql: &str,
+    elapsed: Duration,
+    messages: &[SimpleQueryMessage],
+) {
     let mut tally = tally.lock().expect("load tally lock");
     let entry = tally.entry(insert_target(sql).to_string()).or_default();
-    entry.0 += 1;
-    entry.1 += elapsed;
+    entry.statements += 1;
+    entry.elapsed += elapsed;
+    entry.volume.sql_bytes += sql.len();
+    entry.volume.acknowledged_rows += messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::CommandComplete(rows) => Some(*rows),
+            _ => None,
+        })
+        .sum::<u64>();
 }
 
 /// Peak memory of one harness phase. `peak_rss_mib` is this process's VmHWM,
@@ -1706,22 +1746,55 @@ fn ledger_out_path() -> String {
         .unwrap_or_else(|_| "target/tpc-perf-ledger/ledger.json".to_string())
 }
 
-/// Append one record to `<out>.partial.jsonl`. Best-effort by design: the
-/// sidecar is diagnostics, so an append failure must never fail the harness.
+fn ledger_directory(out_path: &str) -> &std::path::Path {
+    std::path::Path::new(out_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn prepare_ledger_output(out_path: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(out_path);
+    if path.file_name().is_none() || out_path.ends_with(std::path::is_separator) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ledger path must name a file",
+        ));
+    }
+    let dir = ledger_directory(out_path);
+    std::fs::create_dir_all(dir)?;
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "ledger path points to a directory",
+        ));
+    }
+    // Exercise the same directory permissions the final atomic write needs.
+    tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::File::create(format!("{out_path}.partial.jsonl"))?;
+    Ok(())
+}
+
+fn write_ledger<T: serde::Serialize>(out_path: &str, ledger: &T) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(ledger_directory(out_path))?;
+    serde_json::to_writer_pretty(&mut file, ledger)?;
+    file.as_file().sync_all()?;
+    file.persist(out_path)?;
+    Ok(())
+}
+
+/// Append one measurement to the sidecar without discarding the in-memory record
+/// when the diagnostic path becomes unavailable.
 fn append_partial_record<T: serde::Serialize>(out_path: &str, rec: &T) {
     use std::io::Write as _;
     let path = format!("{out_path}.partial.jsonl");
-    if let Some(dir) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let (Ok(line), Ok(mut f)) = (
-        serde_json::to_string(rec),
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path),
-    ) {
-        let _ = writeln!(f, "{line}");
+    let append = || -> std::io::Result<()> {
+        let line = serde_json::to_string(rec)?;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        writeln!(file, "{line}")
+    };
+    if let Err(error) = append() {
+        eprintln!("TPC ledger could not append {path}: {error}");
     }
 }
 
@@ -1937,6 +2010,20 @@ fn run_duckdb_baseline(
     }
 }
 
+fn record_completed_insert_batch(
+    batches: &std::sync::atomic::AtomicUsize,
+    benchmark: &str,
+    started: Instant,
+) {
+    let done = batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if done == 1 || done.is_multiple_of(128) {
+        eprintln!(
+            "[{benchmark}] load progress: {done} insert batches in {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
 async fn seed(
     client: &Client,
     conn_str: &str,
@@ -1967,18 +2054,19 @@ async fn seed(
         .filter(|&n| n >= 1)
         .unwrap_or(1);
     let t0 = Instant::now();
+    eprintln!("[{benchmark}] waiting for generated insert batches (parallelism {parallelism})");
     let batches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let tally = LoadTally::default();
     if parallelism == 1 {
         let mut inserts = inserts;
         while let Some(sql) = inserts.recv().await {
             let t = Instant::now();
-            client
+            let messages = client
                 .simple_query(&sql)
                 .await
                 .unwrap_or_else(|e| panic!("INSERT: {}", pg_server::db_err(&e)));
-            tally_statement(&tally, &sql, t.elapsed());
-            batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tally_statement(&tally, &sql, t.elapsed(), &messages);
+            record_completed_insert_batch(&batches, benchmark, t0);
         }
     } else {
         let inserts = std::sync::Arc::new(tokio::sync::Mutex::new(inserts));
@@ -1988,6 +2076,7 @@ async fn seed(
             let inserts = inserts.clone();
             let batches = batches.clone();
             let tally = tally.clone();
+            let benchmark = benchmark.to_owned();
             set.spawn(async move {
                 let (c, conn) = tokio_postgres::connect(&cs, tokio_postgres::NoTls)
                     .await
@@ -2000,12 +2089,12 @@ async fn seed(
                         return Ok(());
                     };
                     let t = Instant::now();
-                    c.simple_query(&sql).await.map_err(|e| {
+                    let messages = c.simple_query(&sql).await.map_err(|e| {
                         let head = &sql[..sql.len().min(120)];
                         format!("INSERT: {} :: {}", pg_server::db_err(&e), head)
                     })?;
-                    tally_statement(&tally, &sql, t.elapsed());
-                    batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tally_statement(&tally, &sql, t.elapsed(), &messages);
+                    record_completed_insert_batch(&batches, &benchmark, t0);
                 }
             });
         }
@@ -2030,13 +2119,16 @@ async fn seed(
     let load_tables = schema
         .iter()
         .map(|(name, _)| {
-            let (statements, elapsed) = tally.remove(*name).unwrap_or_default();
-            TableTiming {
+            let insert = tally.remove(*name).unwrap_or_default();
+            let timing = TableTiming {
                 table: name.to_string(),
-                statements,
-                ms: elapsed.as_millis(),
+                statements: insert.statements,
+                ms: insert.elapsed.as_millis(),
+                insert: Some(insert.volume),
                 ok: true,
-            }
+            };
+            eprintln!("[{benchmark}] · load {timing:?}");
+            timing
         })
         .collect();
     // Every statement targets a schema table; anything left is a parse miss.
@@ -2124,6 +2216,7 @@ async fn run_benchmark(
             table: name.to_string(),
             statements: 1,
             ms: t.elapsed().as_millis(),
+            insert: None,
             ok,
         };
         eprintln!("[{benchmark}] · {timing:?}");
@@ -2223,20 +2316,9 @@ async fn connect(server: &TestPgServer) -> Client {
     client
 }
 
-/// 8 MB stack — same fix as tpch_pgwire_e2e.rs (planner recursion on deep plans).
-#[test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "perf evidence-ledger harness (TD-OLAP-4) — advisory; run with --ignored --nocapture"]
-fn tpc_perf_ledger() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    rt.block_on(tpc_perf_ledger_inner());
-}
-
-async fn tpc_perf_ledger_inner() {
+async fn tpc_perf_ledger() {
     let scale_raw = std::env::var("TPC_PERF_SCALE").unwrap_or_else(|_| "0.001".to_string());
     let scale: f64 = scale_raw
         .parse()
@@ -2252,6 +2334,7 @@ async fn tpc_perf_ledger_inner() {
         current_cgroup_memory_limit_mib(),
         host_total_memory_mib(),
         required_host_headroom_mib(),
+        current_cgroup_memory_high_mib(),
     )
     .unwrap_or_else(|message| panic!("TPC performance preflight rejected the run: {message}"));
     let query_filter: Option<Vec<String>> = std::env::var("TPC_PERF_QUERIES")
@@ -2272,15 +2355,17 @@ async fn tpc_perf_ledger_inner() {
         "=== tpc-perf-ledger harness (TPC_PERF_SCALE={scale}, estimated_peak={} MiB, cgroup_limit={:?} MiB) ===",
         preflight.estimated_peak_mib, preflight.cgroup_limit_mib
     );
-    // Fresh partial sidecar per run — stale lines from a prior run must not
-    // mix into this run's crash-safe trail.
-    let _ = std::fs::remove_file(format!("{}.partial.jsonl", ledger_out_path()));
+    let out_path = ledger_out_path();
+    prepare_ledger_output(&out_path)
+        .unwrap_or_else(|error| panic!("prepare ledger output {out_path}: {error}"));
+    eprintln!("TPC ledger output: {out_path}");
 
     let mut records = Vec::new();
     let mut load_stats: Vec<LoadStats> = Vec::new();
 
     // Fresh server per benchmark: TPC-H and TPC-DS both define `customer`.
     if benchmark_filter.as_deref().is_none_or(|b| b == "tpch") {
+        eprintln!("[tpch] starting server");
         let server = TestPgServer::start().await.expect("server start (tpch)");
         // Override the process billing observer (installed by db.start()) with
         // a collector that captures each query's snapshot for this harness.
@@ -2319,6 +2404,7 @@ async fn tpc_perf_ledger_inner() {
         }
     }
     if benchmark_filter.as_deref().is_none_or(|b| b == "tpcds") {
+        eprintln!("[tpcds] starting server");
         let server = TestPgServer::start().await.expect("server start (tpcds)");
         // Override the process billing observer (installed by db.start()) with
         // a collector that captures each query's snapshot for this harness.
@@ -2395,15 +2481,8 @@ async fn tpc_perf_ledger_inner() {
         load_stats,
     };
 
-    let out_path = ledger_out_path();
-    if let Some(dir) = std::path::Path::new(&out_path).parent() {
-        std::fs::create_dir_all(dir).expect("create ledger dir");
-    }
-    std::fs::write(
-        &out_path,
-        serde_json::to_vec_pretty(&ledger).expect("serialize ledger"),
-    )
-    .expect("write ledger");
+    write_ledger(&out_path, &ledger)
+        .unwrap_or_else(|error| panic!("write ledger {out_path}: {error}"));
     eprintln!("ledger written: {out_path}");
 
     // Advisory skeleton: assert only harness integrity, never perf numbers.
@@ -2509,34 +2588,37 @@ fn perf_preflight_accepts_default_scale_without_cgroup() {
         None,
         Some(128 * 1024),
         REQUIRED_HOST_HEADROOM_MIB,
+        None,
     )
     .expect("the default diagnostic scale must remain easy to run");
     assert!(result.estimated_peak_mib < SAFE_ESTIMATED_PEAK_MIB);
 }
 
 #[test]
-fn perf_preflight_rejects_sf1_without_explicit_acknowledgement() {
+fn perf_preflight_rejects_large_run_without_explicit_acknowledgement() {
     let error = validate_perf_run(
-        1.0,
+        0.1,
         Some("tpch"),
         None,
         Some(64 * 1024),
         Some(128 * 1024),
         REQUIRED_HOST_HEADROOM_MIB,
+        None,
     )
-    .expect_err("SF1 must fail closed without the exact acknowledgement");
+    .expect_err("large runs must require exact acknowledgement");
     assert!(error.contains("TPC_PERF_ALLOW_LARGE_SCALE"));
 }
 
 #[test]
 fn perf_preflight_rejects_large_run_in_unbounded_cgroup() {
     let error = validate_perf_run(
-        1.0,
+        0.1,
         Some("tpch"),
         Some(LARGE_SCALE_ACK),
         None,
         Some(128 * 1024),
         REQUIRED_HOST_HEADROOM_MIB,
+        None,
     )
     .expect_err("an acknowledgement alone must never bypass resource isolation");
     assert!(error.contains("finite cgroup memory.max"));
@@ -2545,12 +2627,13 @@ fn perf_preflight_rejects_large_run_in_unbounded_cgroup() {
 #[test]
 fn perf_preflight_rejects_limit_that_starves_host() {
     let error = validate_perf_run(
-        1.0,
+        0.1,
         Some("tpch"),
         Some(LARGE_SCALE_ACK),
         Some(120 * 1024),
         Some(128 * 1024),
         REQUIRED_HOST_HEADROOM_MIB,
+        None,
     )
     .expect_err("the benchmark cgroup must reserve memory for CI and the host");
     assert!(error.contains("host headroom"));
@@ -2559,14 +2642,15 @@ fn perf_preflight_rejects_limit_that_starves_host() {
 #[test]
 fn perf_preflight_accepts_isolated_large_run_with_headroom() {
     let result = validate_perf_run(
-        1.0,
+        0.1,
         Some("tpch"),
         Some(LARGE_SCALE_ACK),
         Some(64 * 1024),
         Some(128 * 1024),
         REQUIRED_HOST_HEADROOM_MIB,
+        None,
     )
-    .expect("a bounded SF1 run with substantial host headroom is allowed");
+    .expect("a bounded scale-0.1 run with substantial host headroom is allowed");
     assert!(result.estimated_peak_mib > SAFE_ESTIMATED_PEAK_MIB);
 }
 
@@ -2574,9 +2658,89 @@ fn perf_preflight_accepts_isolated_large_run_with_headroom() {
 fn perf_preflight_rejects_non_finite_or_non_positive_scale() {
     for scale in [0.0, -0.1, f64::INFINITY, f64::NAN] {
         assert!(
-            validate_perf_run(scale, None, None, None, None, REQUIRED_HOST_HEADROOM_MIB).is_err()
+            validate_perf_run(
+                scale,
+                None,
+                None,
+                None,
+                None,
+                REQUIRED_HOST_HEADROOM_MIB,
+                None
+            )
+            .is_err()
         );
     }
+}
+
+#[test]
+fn perf_preflight_rejects_a_run_over_the_cgroup_budget() {
+    for (scale, limit, high) in [
+        (1.0, 64 * 1024, None),
+        (0.1, 64 * 1024, Some(8 * 1024)),
+        (0.001, 64, None),
+    ] {
+        let error = validate_perf_run(
+            scale,
+            Some("tpch"),
+            Some(LARGE_SCALE_ACK),
+            Some(limit),
+            Some(128 * 1024),
+            REQUIRED_HOST_HEADROOM_MIB,
+            high,
+        )
+        .expect_err("the estimated peak must fit the cgroup budget at any scale");
+        assert!(error.contains("exceeds cgroup budget"), "{error}");
+    }
+}
+
+#[test]
+fn ledger_output_is_prepared_before_measurements() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("new-directory/ledger.json");
+    let path = out.to_str().unwrap();
+    prepare_ledger_output(path).unwrap();
+    append_partial_record(path, &serde_json::json!({"rows": 3}));
+    let sidecar = format!("{path}.partial.jsonl");
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "{\"rows\":3}\n");
+    write_ledger(path, &serde_json::json!({"rows": 3})).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(actual, serde_json::json!({"rows": 3}));
+    prepare_ledger_output(path).unwrap();
+    assert_eq!(std::fs::metadata(&sidecar).unwrap().len(), 0);
+    assert!(prepare_ledger_output(out.parent().unwrap().to_str().unwrap()).is_err());
+    assert!(prepare_ledger_output("").is_err());
+    assert!(prepare_ledger_output(&format!("{path}/")).is_err());
+}
+
+/// Re-execute the current fixture with fixed process settings.
+fn run_ledger_fixture(test: &str, mode: &str, vars: &[(&str, Option<&str>)]) {
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env("TPC_LEDGER_TEST_FIXTURE", mode);
+    for (name, value) in vars {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    let output = command.output().expect("start isolated ledger fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    assert!(
+        output.status.success()
+            && stdout.lines().any(|line| {
+                line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            }),
+        "{test} fixture {mode} did not execute successfully: {}",
+        output.status,
+    );
 }
 
 /// TD-OLAP-6 regression: MATERIALIZE must publish CLUSTERED row groups.
@@ -2589,9 +2753,15 @@ fn perf_preflight_rejects_non_finite_or_non_positive_scale() {
 async fn materialize_publishes_clustered_row_groups() {
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
-    // Force multiple row groups at this small scale (writer default 65,536).
-    // Safe under nextest's process-per-test isolation.
-    unsafe { std::env::set_var("PROXIMADB_MATERIALIZE_ROW_GROUP_ROWS", "4096") };
+    const FIXTURE: &str = "materialize_publishes_clustered_row_groups";
+    if std::env::var("TPC_LEDGER_TEST_FIXTURE").as_deref() != Ok(FIXTURE) {
+        run_ledger_fixture(
+            FIXTURE,
+            FIXTURE,
+            &[("PROXIMADB_MATERIALIZE_ROW_GROUP_ROWS", Some("4096"))],
+        );
+        return;
+    }
 
     let server = TestPgServer::start().await.expect("server start");
     // Override the process billing observer (installed by db.start()) with
@@ -2691,4 +2861,431 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// TD-SPINE-4 evidence + ratchet: a MATERIALIZEd table of four appended
+/// parts with disjoint `id` ranges, queried over pgwire (the DataFusion route)
+/// with the manifest cache, manifest-bound pruning and lazy footers ON vs all
+/// three kill-switches set (the pre-TD-SPINE-4 read path). Per-query io_trace:
+/// GETs, LISTs, discovery footer reads, files pruned. Results must be
+/// identical; with the levers on, a filter that keeps `S` of the four files
+/// reads `|S ∪ {first file}|` footers (the first file is the planning-schema
+/// source), never four. Storage regime: local file:// (not cloud).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_levers_cut_footer_gets_over_pgwire() {
+    const KILL_SWITCHES: [&str; 3] = [
+        "PROXIMADB_OLAP_MANIFEST_CACHE_DISABLE",
+        "PROXIMADB_OLAP_MANIFEST_PRUNE_DISABLE",
+        "PROXIMADB_OLAP_LAZY_FOOTER_DISABLE",
+    ];
+    const FIXTURE: &str = "manifest_levers_cut_footer_gets_over_pgwire";
+    let kill = match std::env::var("TPC_LEDGER_TEST_FIXTURE").as_deref() {
+        Ok("manifest_eager") => true,
+        Ok("manifest_lazy") => false,
+        _ => {
+            run_ledger_fixture(
+                FIXTURE,
+                "manifest_eager",
+                &KILL_SWITCHES.map(|key| (key, Some("1"))),
+            );
+            run_ledger_fixture(
+                FIXTURE,
+                "manifest_lazy",
+                &KILL_SWITCHES.map(|key| (key, None)),
+            );
+            return;
+        }
+    };
+    let server = TestPgServer::start().await.expect("server start");
+    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
+        CAPTURE.lock().expect("capture lock").push(snap.clone());
+    })));
+    let client = connect(&server).await;
+    let _ = client.simple_query("DROP TABLE IF EXISTS mlev").await;
+    client
+        .simple_query("CREATE TABLE mlev (id INT, v INT)")
+        .await
+        .expect("create");
+    // Four MATERIALIZEs of 250 new rows each: insert-only republications
+    // append one part each, so the snapshot holds four files whose manifest
+    // `id` bounds are [1,250], [251,500], [501,750], [751,1000].
+    for part in 0..4 {
+        let rows: Vec<String> = (1..=250)
+            .map(|i| {
+                let id = part * 250 + i;
+                format!("({id}, {})", id % 7)
+            })
+            .collect();
+        for sql in chunked_inserts("mlev", "id, v", rows, 250) {
+            client.simple_query(&sql).await.expect("insert");
+        }
+        client
+            .simple_query("ALTER TABLE mlev MATERIALIZE")
+            .await
+            .unwrap_or_else(|e| panic!("materialize: {}", pg_server::db_err(&e)));
+    }
+    let queries = [
+        // (name, sql, footers read with the levers on, files pruned)
+        (
+            "first_file",
+            "SELECT SUM(v), COUNT(*) FROM mlev WHERE id <= 250",
+            1_u64,
+            3_u64,
+        ),
+        (
+            "last_file",
+            "SELECT SUM(v), COUNT(*) FROM mlev WHERE id > 750",
+            2,
+            3,
+        ),
+        // Negative control: every file matches, nothing is pruned.
+        (
+            "all_files",
+            "SELECT SUM(v), COUNT(*) FROM mlev WHERE id > 0",
+            4,
+            0,
+        ),
+    ];
+    let answer = |msgs: &[SimpleQueryMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(r) => Some(
+                    (0..r.len())
+                        .map(|i| r.get(i).unwrap_or("NULL").to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut results = std::collections::HashMap::new();
+    let mode = if kill {
+        "before(kill-switches)"
+    } else {
+        "after(levers on)"
+    };
+    for (name, sql, lazy_footers, pruned) in queries {
+        for temperature in ["first", "repeat"] {
+            CAPTURE.lock().expect("lock").clear();
+            let msgs = client
+                .simple_query(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {}", pg_server::db_err(&e)));
+            let mut snap = IoTraceSnapshot::default();
+            for _ in 0..200 {
+                if let Some(s) = CAPTURE.lock().expect("lock").pop() {
+                    snap = s;
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            eprintln!(
+                "TD-SPINE-4 evidence {mode} {name} {temperature}: get_ops={} list_ops={} \
+                 range_gets={} bytes_read={} footer_reads={} files_pruned={} \
+                 manifest_cache hit/miss={}/{}",
+                snap.get_ops,
+                snap.list_ops,
+                snap.range_gets,
+                snap.bytes_read,
+                snap.parquet_footer_reads,
+                snap.manifest_files_pruned,
+                snap.manifest_cache_hits,
+                snap.manifest_cache_misses,
+            );
+            let rows = answer(&msgs);
+            let previous = results.entry(name).or_insert_with(|| rows.clone());
+            assert_eq!(previous, &rows, "{name}: repeat changed the answer");
+            if kill {
+                assert_eq!(snap.parquet_footer_reads, 4, "{name}: eager reads all four");
+                assert_eq!(snap.manifest_files_pruned, 0, "{name}: pruning off");
+            } else {
+                assert_eq!(
+                    snap.parquet_footer_reads, lazy_footers,
+                    "{name}: lazy footers read only the kept files + the schema source"
+                );
+                assert_eq!(
+                    snap.manifest_files_pruned, pruned,
+                    "{name}: files pruned by manifest bounds"
+                );
+            }
+        }
+    }
+    // Absolute answers for every query (SUM(v), COUNT(*)), v = id % 7.
+    let expect = |ids: std::ops::RangeInclusive<i64>| {
+        let count = ids.clone().count();
+        let sum: i64 = ids.map(|id| id % 7).sum();
+        vec![format!("{sum},{count}")]
+    };
+    assert_eq!(results["first_file"], expect(1..=250));
+    assert_eq!(results["last_file"], expect(751..=1000));
+    assert_eq!(results["all_files"], expect(1..=1000));
+}
+
+/// ADR-098 M5 emulator leg (TD-SPINE-4): the SAME manifest-lever evidence as
+/// [`manifest_levers_cut_footer_gets_over_pgwire`], but the MATERIALIZEd
+/// table's Parquet parts live on an OBJECT STORE pointed at by
+/// `PROXIMADB_WAREHOUSE_ROOT_URL` (e.g. `s3://bucket/prefix` on a MinIO or
+/// LocalStack emulator) instead of the `file://{data_dir}/warehouse` default.
+/// Counts only — emulator latency is not evidence (same posture as the
+/// TD-PAXMETA-1 SIFT request-count harness).
+///
+/// `#[ignore]`d + env-gated like the other emulator proofs. When the env is
+/// unset the test prints a loud `SKIP (not run)` line and RETURNS — which
+/// libtest (and therefore CI's advisory `--ignored` lane) reports as `ok`;
+/// that is the documented repo convention for `#[ignore]`d emulator tests
+/// (see `put_with_tier_accepted_by_s3_emulator`) and is accepted because no
+/// merge lane runs the `--ignored` lane without the emulator env contract.
+/// Run with the S3 env contract the object_store builder reads (the qa
+/// scope's s3:// restart set):
+///
+/// ```text
+/// PROXIMADB_WAREHOUSE_ROOT_URL=s3://bucket/m5-pgwire \
+/// AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true \
+/// AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false AWS_REGION=us-east-1 \
+/// AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
+/// cargo test -p proximadb --features io-trace,aws --test tpc_perf_ledger_e2e \
+///   manifest_levers_cut_footer_gets_over_pgwire_object_store -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs an object-store warehouse — set PROXIMADB_WAREHOUSE_ROOT_URL + the S3 emulator env"]
+async fn manifest_levers_cut_footer_gets_over_pgwire_object_store() {
+    const KILL_SWITCHES: [&str; 3] = [
+        "PROXIMADB_OLAP_MANIFEST_CACHE_DISABLE",
+        "PROXIMADB_OLAP_MANIFEST_PRUNE_DISABLE",
+        "PROXIMADB_OLAP_LAZY_FOOTER_DISABLE",
+    ];
+    // MED-5 (review round 1): an unset env must SKIP, and libtest reports a
+    // returned test as `ok` — accepted per the repo's `#[ignore]`d
+    // emulator-test convention (see `put_with_tier_accepted_by_s3_emulator`)
+    // because the `--ignored` lane is advisory: no merge lane runs it, and
+    // the emulator scopes that do always set the env. The loud SKIP line is
+    // the first thing a hand-run without an emulator prints.
+    let Ok(warehouse_root) = std::env::var("PROXIMADB_WAREHOUSE_ROOT_URL") else {
+        eprintln!(
+            "SKIP (not run): manifest_levers_cut_footer_gets_over_pgwire_object_store needs \
+             PROXIMADB_WAREHOUSE_ROOT_URL (e.g. s3://bucket/prefix) plus the S3 emulator env \
+             contract (AWS_ENDPOINT, AWS_ALLOW_HTTP=true, \
+             AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false, keys)"
+        );
+        return;
+    };
+    if !warehouse_root.contains("://") {
+        panic!("PROXIMADB_WAREHOUSE_ROOT_URL must be a URL with a scheme, got {warehouse_root}");
+    }
+    // MED-5: stale-proof fixture — a per-run table name (pid + millis) AND a
+    // list-before/list-after diff, so leftovers from an earlier run under
+    // the same prefix can never satisfy the parts-on-object-store guard.
+    let table = format!(
+        "mlevos_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let parts_probe = proximadb_object_store::ProximaObjectStore::from_url(&warehouse_root)
+        .expect("open the warehouse root object store");
+    let before_parts: Vec<String> = parts_probe
+        .list(None)
+        .await
+        .expect("list the warehouse root (before)")
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect();
+    let server = TestPgServer::start().await.expect("server start");
+    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
+        CAPTURE.lock().expect("capture lock").push(snap.clone());
+    })));
+    let client = connect(&server).await;
+    let _ = client
+        .simple_query(&format!("DROP TABLE IF EXISTS {table}"))
+        .await;
+    client
+        .simple_query(&format!("CREATE TABLE {table} (id INT, v INT)"))
+        .await
+        .expect("create");
+    for part in 0..4 {
+        let rows: Vec<String> = (1..=250)
+            .map(|i| {
+                let id = part * 250 + i;
+                format!("({id}, {})", id % 7)
+            })
+            .collect();
+        for sql in chunked_inserts(&table, "id, v", rows, 250) {
+            client.simple_query(&sql).await.expect("insert");
+        }
+        client
+            .simple_query(&format!("ALTER TABLE {table} MATERIALIZE"))
+            .await
+            .unwrap_or_else(|e| panic!("materialize: {}", pg_server::db_err(&e)));
+    }
+    // The parts MUST be on the object store, or this silently measures the
+    // file:// default again (the vacuity class TD-CI-7 exists to prevent) —
+    // and they must be NEW objects this run published (the before/after
+    // diff), not stale leftovers under the same prefix.
+    {
+        let after_parts: Vec<String> = parts_probe
+            .list(None)
+            .await
+            .expect("list the warehouse root (after)")
+            .into_iter()
+            .map(|meta| meta.location.to_string())
+            .collect();
+        let fresh: Vec<&String> = after_parts
+            .iter()
+            .filter(|key| !before_parts.contains(key))
+            .collect();
+        assert!(
+            fresh.iter().any(|key| key.contains(&table)),
+            "no fresh {table} objects under {warehouse_root}: MATERIALIZE did not publish \
+             to the overridden warehouse root (is PROXIMADB_WAREHOUSE_ROOT_URL honored?)"
+        );
+        eprintln!(
+            "TD-SPINE-4 M5 emulator: warehouse root {warehouse_root} holds {} objects \
+             ({} fresh this run; {table} parts + metadata)",
+            after_parts.len(),
+            fresh.len()
+        );
+    }
+    // (name, sql, footers with the levers on, files pruned, get_ops with the
+    // levers on [first, repeat]) — get_ops is now ASSERTED (MED-5), pinned to
+    // the same counts the file:// twin measured.
+    let queries: Vec<(&str, String, u64, u64, [u64; 2])> = vec![
+        (
+            "first_file",
+            format!("SELECT SUM(v), COUNT(*) FROM {table} WHERE id <= 250"),
+            1,
+            3,
+            [7, 4],
+        ),
+        (
+            "last_file",
+            format!("SELECT SUM(v), COUNT(*) FROM {table} WHERE id > 750"),
+            2,
+            3,
+            [6, 6],
+        ),
+        (
+            "all_files",
+            format!("SELECT SUM(v), COUNT(*) FROM {table} WHERE id > 0"),
+            4,
+            0,
+            [16, 16],
+        ),
+    ];
+    let set_switches = |on: bool| {
+        // SAFETY: nextest runs this test in its own process; the switches are
+        // read per table open, between queries.
+        unsafe {
+            for k in KILL_SWITCHES {
+                if on {
+                    std::env::set_var(k, "1");
+                } else {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+    };
+    let answer = |msgs: &[SimpleQueryMessage]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(r) => Some(
+                    (0..r.len())
+                        .map(|i| r.get(i).unwrap_or("NULL").to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut results: std::collections::HashMap<(&str, bool), Vec<String>> =
+        std::collections::HashMap::new();
+    for kill in [true, false] {
+        set_switches(kill);
+        let mode = if kill {
+            "before(kill-switches)"
+        } else {
+            "after(levers on)"
+        };
+        for (name, sql, lazy_footers, pruned, lever_get_ops) in &queries {
+            for (round, temperature) in ["first", "repeat"].into_iter().enumerate() {
+                CAPTURE.lock().expect("lock").clear();
+                let msgs = client
+                    .simple_query(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {}", pg_server::db_err(&e)));
+                let mut snap = IoTraceSnapshot::default();
+                for _ in 0..200 {
+                    if let Some(s) = CAPTURE.lock().expect("lock").pop() {
+                        snap = s;
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+                // MED-5: get_ops is ASSERTED, not just printed — a snapshot
+                // that was never captured (all-zero default) fails here
+                // instead of vacuously passing.
+                assert!(
+                    snap.get_ops > 0,
+                    "{name} {temperature}: no io_trace snapshot captured (get_ops=0)"
+                );
+                eprintln!(
+                    "TD-SPINE-4 M5 emulator {mode} {name} {temperature}: get_ops={} list_ops={} \
+                     range_gets={} bytes_read={} footer_reads={} files_pruned={} \
+                     manifest_cache hit/miss={}/{}",
+                    snap.get_ops,
+                    snap.list_ops,
+                    snap.range_gets,
+                    snap.bytes_read,
+                    snap.parquet_footer_reads,
+                    snap.manifest_files_pruned,
+                    snap.manifest_cache_hits,
+                    snap.manifest_cache_misses,
+                );
+                let rows = answer(&msgs);
+                let previous = results.entry((*name, kill)).or_insert_with(|| rows.clone());
+                assert_eq!(previous, &rows, "{name}: repeat changed the answer");
+                if kill {
+                    assert_eq!(snap.parquet_footer_reads, 4, "{name}: eager reads all four");
+                    assert_eq!(snap.manifest_files_pruned, 0, "{name}: pruning off");
+                    let eager = if *name == "all_files" { 19 } else { 13 };
+                    assert_eq!(
+                        snap.get_ops, eager,
+                        "{name} {temperature}: kill-switch GET count"
+                    );
+                } else {
+                    assert_eq!(
+                        snap.parquet_footer_reads, *lazy_footers,
+                        "{name}: lazy footers read only the kept files + the schema source"
+                    );
+                    assert_eq!(
+                        snap.manifest_files_pruned, *pruned,
+                        "{name}: files pruned by manifest bounds"
+                    );
+                    assert_eq!(
+                        snap.get_ops, lever_get_ops[round],
+                        "{name} {temperature}: lever-on GET count"
+                    );
+                }
+            }
+        }
+    }
+    set_switches(false);
+    for (name, _, _, _, _) in &queries {
+        assert_eq!(
+            results[&(*name, true)],
+            results[&(*name, false)],
+            "{name}: the levers must not change the answer"
+        );
+    }
+    let expect = |ids: std::ops::RangeInclusive<i64>| {
+        let count = ids.clone().count();
+        let sum: i64 = ids.map(|id| id % 7).sum();
+        vec![format!("{sum},{count}")]
+    };
+    assert_eq!(results[&("first_file", false)], expect(1..=250));
+    assert_eq!(results[&("last_file", false)], expect(751..=1000));
+    assert_eq!(results[&("all_files", false)], expect(1..=1000));
 }

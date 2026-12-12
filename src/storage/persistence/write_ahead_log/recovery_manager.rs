@@ -3,7 +3,7 @@
 //! This module handles WAL recovery with proper separation of concerns:
 //! - Disk manager for reading WAL files
 //! - Serialization adapters for deserializing data
-//! - Storage engines (LSM/VIPER) as primary recovery destination
+//! - Storage engines (LSM) as primary recovery destination
 //! - Flush coordinator for coordinating recovery and flush operations
 //!
 //! Key Design Decision: Recovery goes directly to storage engines, not memtable.
@@ -34,7 +34,7 @@ pub enum RecoveryMode {
 pub struct RecoveryManager {
     /// Disk manager for reading WAL files
     disk_manager: Arc<WriteAheadLogDiskManager>,
-    /// Storage engines by collection (LSM or VIPER)
+    /// Storage engines by collection (LSM)
     storage_engines: Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
     /// Flush coordinator for managing recovery coordination
     flush_coordinator: Arc<WALFlushCoordinator>,
@@ -102,6 +102,28 @@ impl RecoveryManager {
             "🎯 Creating RecoveryManager with direct-to-storage recovery (catalog-backed config resolution)"
         );
         let local_wal_dir = crate::storage::persistence::write_ahead_log::local_wal_dir(&config);
+        // TD-SPINE-5 (ADR-098 D3): name the durability contract this recovery
+        // serves, and the roots it scans. `wal_candidate_bases` unions the
+        // resolved WAL root (which may be the local_volume `{data_dir}/wal`
+        // DEFAULT — the TD-SPINE-5 root move) with the LEGACY co-located
+        // roots (the catalog-assigned base and the configured primary base),
+        // so an upgrade across the default-root move never strands unflushed
+        // WAL objects written at the legacy location.
+        match config.durability_mode {
+            Some(mode) => info!(
+                durability_mode = %mode,
+                resolved_wal_root = ?local_wal_dir,
+                legacy_roots_scanned = true,
+                "WAL recovery serving ADR-098 D3 durability mode; replay lists the resolved \
+                 WAL root AND the legacy co-located roots"
+            ),
+            None => info!(
+                resolved_wal_root = ?local_wal_dir,
+                legacy_roots_scanned = true,
+                "WAL recovery with no resolved durability mode (programmatic config); replay \
+                 lists every candidate base"
+            ),
+        }
 
         // Create disk manager
         let disk_manager = Arc::new(WriteAheadLogDiskManager::new(
@@ -145,7 +167,7 @@ impl RecoveryManager {
         engines.insert(collection_id.to_string(), engine.clone());
 
         // Also register with flush coordinator by engine type
-        // The flush coordinator needs engines registered by type (VIPER, LSM), not collection
+        // The flush coordinator needs engines registered by type (LSM), not collection
         let engine_type = engine.format_name(); // Get the engine name
         self.flush_coordinator
             .register_storage_engine(engine_type, engine)
@@ -776,11 +798,16 @@ impl RecoveryManager {
 
     /// Issue #1125: assemble the ordered, deduplicated list of WAL base URLs a
     /// collection's files may live under. Priority: the resolved local WAL
-    /// root (ADR-069 S1 / TD-WAL-5), then the catalog-assigned
-    /// base_location (what the write path uses), then every distinct manifest
-    /// storage_url (where files were actually recorded), then the configured
-    /// primary base (this recovery manager's disk_manager root). Trailing
-    /// slashes are normalized so `file:///x/` and `file:///x` dedupe.
+    /// root (ADR-069 S1 / TD-WAL-5 — under TD-SPINE-5 this may be the
+    /// local_volume `{data_dir}/wal` DEFAULT applied by the boot resolution),
+    /// then the catalog-assigned base_location (what the write path uses),
+    /// then every distinct manifest storage_url (where files were actually
+    /// recorded), then the configured primary base (this recovery manager's
+    /// disk_manager root). TD-SPINE-5: the catalog base and the primary base
+    /// ARE the legacy co-located WAL roots — every base is LISTed and unioned,
+    /// so a WAL written at the legacy location before the default-root move
+    /// still replays after the upgrade. Trailing slashes are normalized so
+    /// `file:///x/` and `file:///x` dedupe.
     fn wal_candidate_bases(
         local_wal_dir: Option<&str>,
         catalog_base: Option<&str>,
@@ -964,7 +991,9 @@ impl RecoveryManager {
             WriteAheadLogDiskManager::list_prefix_entries(&*filesystem, &data_url).await?;
         Ok(entries.iter().any(|entry| {
             let name = entry.name.to_ascii_lowercase();
-            name.ends_with(".pax") || name.ends_with(".sst") || name.ends_with(".arrow")
+            (name.ends_with(".pax") || name.ends_with(".sst") || name.ends_with(".arrow"))
+                && crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(&data_url, entry)
         }))
     }
 
@@ -1011,7 +1040,35 @@ impl RecoveryManager {
             trigger_compaction: false,
             ..Default::default()
         };
-        engine.do_flush(&params).await
+        let result = engine.do_flush(&params).await?;
+        Self::record_recovered_bytes(collection_id, &result);
+        Ok(result)
+    }
+
+    /// Report a recovery flush's published bytes to the collection's at-rest
+    /// counter. Recovery materializes straight through `do_flush`, outside the
+    /// WAL flush funnel that reports every other flush, so nothing else would.
+    /// A replay whose deterministic segment already exists changed nothing on
+    /// storage (`already_materialized`), so it reports nothing.
+    fn record_recovered_bytes(collection_id: &str, result: &crate::storage::traits::FlushResult) {
+        if !result.success
+            || result
+                .engine_metrics
+                .get("already_materialized")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            return;
+        }
+        let (Ok(collection_object_id), Some(bytes)) =
+            (collection_id.parse::<u64>(), result.bytes_written)
+        else {
+            return;
+        };
+        crate::storage::at_rest::record_collection_bytes(
+            collection_object_id,
+            i64::try_from(bytes).unwrap_or(i64::MAX),
+        );
     }
 
     /// Flush recovered vectors to storage engine
@@ -1077,6 +1134,7 @@ impl RecoveryManager {
 
         // Execute flush using the storage engine's do_flush method
         let result = engine.do_flush(&flush_params).await?;
+        Self::record_recovered_bytes(&file_info.collection_id, &result);
 
         Ok(result)
     }
@@ -1336,6 +1394,42 @@ mod tests {
     use crate::storage::persistence::write_ahead_log::{BatchId, SerializationFormat};
     use proximadb_records::{EmbeddingCell, ProximaRecord};
     use tempfile::TempDir;
+
+    /// Bytes at rest: a recovery flush publishes outside the WAL flush funnel,
+    /// so it reports its own bytes. A replay whose deterministic segment already
+    /// exists changed nothing on storage, a failed flush published nothing, and
+    /// an id that is not a catalog object id has no collection to report for.
+    #[test]
+    #[serial_test::serial(at_rest_sink)]
+    fn recovery_flush_reports_its_bytes_unless_the_segment_already_existed() {
+        use crate::storage::traits::FlushResult;
+
+        let sink = crate::storage::at_rest::test_support::AtRestSinkGuard::install();
+        let flush = |success, bytes, already_materialized| FlushResult {
+            success,
+            bytes_written: bytes,
+            engine_metrics: if already_materialized {
+                std::collections::HashMap::from([(
+                    "already_materialized".to_string(),
+                    serde_json::Value::Bool(true),
+                )])
+            } else {
+                std::collections::HashMap::new()
+            },
+            ..Default::default()
+        };
+
+        RecoveryManager::record_recovered_bytes("42", &flush(true, Some(123), false));
+        RecoveryManager::record_recovered_bytes("42", &flush(true, Some(50), true));
+        RecoveryManager::record_recovered_bytes("42", &flush(false, Some(9), false));
+        RecoveryManager::record_recovered_bytes("legacy-uuid", &flush(true, Some(9), false));
+
+        assert_eq!(
+            sink.take_deltas(&[42]),
+            vec![(42, 123)],
+            "only the bytes the recovery flush newly published are reported"
+        );
+    }
 
     async fn create_test_managers() -> (
         Arc<WriteAheadLogDiskManager>,
@@ -1650,6 +1744,111 @@ mod tests {
         drop(primary_dir);
     }
 
+    /// TD-SPINE-5 (ADR-098 D3) upgrade ratchet: after the local_volume
+    /// default-root move (`{data_dir}/wal`), a WAL written at the LEGACY
+    /// co-located root (the configured primary base, where the write path
+    /// rooted it pre-upgrade) must still REPLAY — the candidate bases scan
+    /// the configured WAL root AND the legacy root, so an upgrade never
+    /// strands unflushed WAL objects.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spine5_legacy_root_wal_replays_after_the_default_root_move() {
+        if std::env::var("PROXIMADB_WAL_LOCAL_DIR").is_ok() {
+            return; // env override would win; this test pins the config path
+        }
+        let legacy_dir = TempDir::new().expect("legacy co-located root");
+        let new_root_dir = TempDir::new().expect("TD-SPINE-5 default root");
+        let legacy_base = legacy_dir.path().to_str().unwrap().to_string();
+        let new_root = format!("file://{}/wal", new_root_dir.path().display());
+        let collection_id = "spine5_upgrade_coll";
+
+        let filesystem = Arc::new(
+            FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .expect("filesystem factory"),
+        );
+
+        // Re-arm the process-global manifest on THIS test's runtime (see
+        // test_recovery_manager_direct_to_storage), rooted at the legacy dir.
+        {
+            let mut wal_config =
+                crate::storage::persistence::write_ahead_log::config::WALConfig::default();
+            wal_config.multi_disk.data_directories = vec![legacy_base.clone()];
+            let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
+            crate::storage::persistence::write_ahead_log::manifest::init(&wal_config)
+                .await
+                .expect("re-init global manifest on this test's runtime");
+        }
+
+        // Pre-upgrade write: the WAL lands at the LEGACY co-located root.
+        let write_disk_manager = Arc::new(WriteAheadLogDiskManager::new(
+            filesystem.clone(),
+            legacy_base.clone(),
+        ));
+        use crate::storage::persistence::write_ahead_log::serialization::{
+            ProtocolBuffersSerializer, VectorBatchSerializer,
+        };
+        let serializer = ProtocolBuffersSerializer::new();
+        let vector = create_test_vector("spine5-r0");
+        let data = serializer
+            .serialize_batch(std::slice::from_ref(&vector))
+            .expect("serialize");
+        write_disk_manager
+            .write_batch(
+                collection_id,
+                &BatchId::new(),
+                &data,
+                SerializationFormat::ProtocolBuffers,
+                1,
+            )
+            .await
+            .expect("write pre-upgrade WAL at the legacy root");
+        assert!(
+            !new_root_dir.path().join(collection_id).join("wal").exists(),
+            "sanity: nothing was written under the new default root"
+        );
+
+        // Post-upgrade config shape: the mode is local_volume (inferred from
+        // a local primary scheme at boot, root defaulted to {data_dir}/wal —
+        // materialized here as wal_local_dir), and the primary base stays the
+        // legacy co-located root.
+        let mut config = crate::storage::persistence::write_ahead_log::config::WALConfig::default();
+        config.multi_disk.data_directories = vec![legacy_base.clone()];
+        config.wal_local_dir = Some(new_root.clone());
+        config.durability_mode =
+            Some(crate::storage::persistence::write_ahead_log::config::DurabilityMode::LocalVolume);
+        let wal_behavior = Arc::new(
+            crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
+                crate::storage::memtable::MemtableConfig::default(),
+            ),
+        );
+        let recovery_manager = RecoveryManager::new(config, wal_behavior, filesystem.clone());
+        assert_eq!(
+            recovery_manager.local_wal_dir.as_deref(),
+            Some(new_root.as_str()),
+            "the resolved (defaulted) WAL root is the replay's first candidate"
+        );
+
+        let (storage_engine, _flush_hints) = create_mock_storage_engine();
+        recovery_manager
+            .register_storage_engine(collection_id, storage_engine)
+            .await
+            .expect("register mock engine");
+
+        // The upgrade ratchet: the legacy-root WAL replays.
+        let recovered = recovery_manager
+            .recover_collection(collection_id)
+            .await
+            .expect("recover after the default-root move");
+        assert_eq!(
+            recovered.total_vectors_recovered, 1,
+            "the WAL planted at the legacy co-located root must replay after the upgrade"
+        );
+        assert_eq!(recovered.total_files_recovered, 1);
+
+        let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
+    }
+
     // Mock storage engine for testing. Returns the engine and a capture of
     // every `FlushParameters::hints` map it received, so tests can pin the
     // recovery-flush contract (e.g. the TD-TIER-1 SC5 suppression hint).
@@ -1657,7 +1856,6 @@ mod tests {
         Arc<dyn UnifiedStorageFormat>,
         Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
     ) {
-        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
         use crate::storage::traits::{
             CompactionParameters, CompactionResult, FlushParameters, FlushResult,
             StorageFormatStrategy, UnifiedStorageFormat,
@@ -1668,7 +1866,6 @@ mod tests {
         struct MockStorageEngine {
             vectors_received: Arc<tokio::sync::Mutex<Vec<proximadb_records::ProximaRecord>>>,
             flush_hints_received: Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
-            filesystem_factory: FilesystemFactory,
         }
 
         #[async_trait]
@@ -1746,20 +1943,12 @@ mod tests {
             }
         }
 
-        // Create a filesystem factory for the mock
-        let filesystem_factory = futures::executor::block_on(async {
-            FilesystemFactory::create(FilesystemConfig::default())
-                .await
-                .expect("Failed to create filesystem factory")
-        });
-
         let hints = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let engine = Arc::new(MockStorageEngine {
             vectors_received: Arc::new(tokio::sync::Mutex::new(Vec::<
                 proximadb_records::ProximaRecord,
             >::new())),
             flush_hints_received: Arc::clone(&hints),
-            filesystem_factory,
         });
         (engine, hints)
     }

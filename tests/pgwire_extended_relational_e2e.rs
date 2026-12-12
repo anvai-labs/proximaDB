@@ -808,3 +808,172 @@ async fn describe_portal_matches_data_rows_e2e() {
     assert_eq!(described, Some(2), "Describe(portal) reports both columns");
     assert_eq!(data_widths, vec![2], "one 2-column DataRow for name = 'a'");
 }
+
+/// `ORDER BY` sorts by value. The legacy single-table reader compared the
+/// text of each cell, so `ORDER BY id` answered -10, -20, -3, 1, 10, 2, 20, 3,
+/// 30 and a `LIMIT` or budgeted portal `Execute(max_rows)` kept the wrong rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn order_by_sorts_by_value_on_the_single_table_reader_e2e() {
+    use tokio::io::AsyncWriteExt;
+
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for sql in [
+        "CREATE TABLE order_probe (id INT PRIMARY KEY, score NUMERIC, weight DOUBLE PRECISION, ok BOOLEAN, note TEXT)",
+        "INSERT INTO order_probe VALUES \
+            (-20, -20.5, -20.5, false, 'm20'), (-10, -10.5, -10.5, true, 'm10'), \
+            (-3, -3.5, -3.5, false, 'm3'), (1, 1.5, 1.5, true, 'b'), \
+            (2, 10, 10.0, false, 'a'), (3, 2.25, 2.25, true, 'c'), \
+            (10, -1, -1.0, false, NULL), (20, NULL, NULL, true, '10'), \
+            (30, 0, 0.0, false, '2')",
+    ] {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("seed `{sql}`: {}", explain_err(&e)));
+    }
+
+    for (sql, want) in [
+        (
+            "SELECT id FROM order_probe ORDER BY id",
+            vec!["-20", "-10", "-3", "1", "2", "3", "10", "20", "30"],
+        ),
+        (
+            "SELECT id FROM order_probe ORDER BY id DESC",
+            vec!["30", "20", "10", "3", "2", "1", "-3", "-10", "-20"],
+        ),
+        // Decimals and floats by value, with NULL last as PostgreSQL has it.
+        (
+            "SELECT id, score FROM order_probe ORDER BY score",
+            vec!["-20", "-10", "-3", "10", "30", "1", "3", "2", "20"],
+        ),
+        (
+            "SELECT id, weight FROM order_probe ORDER BY weight",
+            vec!["-20", "-10", "-3", "10", "30", "1", "3", "2", "20"],
+        ),
+        (
+            "SELECT id, score FROM order_probe ORDER BY score DESC NULLS FIRST",
+            vec!["20", "2", "3", "1", "30", "10", "-3", "-10", "-20"],
+        ),
+        // A second key breaks ties by its value.
+        (
+            "SELECT id, ok FROM order_probe ORDER BY ok, id",
+            vec!["-20", "-3", "2", "10", "30", "-10", "1", "3", "20"],
+        ),
+        // Text keeps the text's order (DESC defaults to NULLS FIRST).
+        (
+            "SELECT id, note FROM order_probe ORDER BY note DESC",
+            vec!["10", "-3", "-20", "-10", "3", "1", "2", "30", "20"],
+        ),
+        // A LIMIT after the sort keeps the first rows of the sorted order
+        // (DESC defaults to NULLS FIRST in PostgreSQL; NULLS LAST skips row 20).
+        (
+            "SELECT id, score FROM order_probe ORDER BY score DESC LIMIT 2",
+            vec!["20", "2"],
+        ),
+        (
+            "SELECT id, score FROM order_probe ORDER BY score DESC NULLS LAST LIMIT 2",
+            vec!["2", "3"],
+        ),
+    ] {
+        // The simple protocol.
+        let messages = client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", explain_err(&e)));
+        let cells: Vec<Option<String>> = messages
+            .iter()
+            .filter_map(|message| match message {
+                tokio_postgres::SimpleQueryMessage::Row(row) => {
+                    Some(row.get(0).map(ToString::to_string))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            want.iter()
+                .map(|cell| Some(cell.to_string()))
+                .collect::<Vec<_>>(),
+            "simple: {sql}"
+        );
+        // The extended protocol. The first column is `id` in every statement.
+        let rows = client
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql} (extended): {}", explain_err(&e)));
+        let cells: Vec<Option<String>> = rows
+            .iter()
+            .map(|row| Some(row.get::<_, i32>(0).to_string()))
+            .collect();
+        assert_eq!(
+            cells,
+            want.iter()
+                .map(|cell| Some(cell.to_string()))
+                .collect::<Vec<_>>(),
+            "extended: {sql}"
+        );
+    }
+
+    // Budgeted portal paging (Execute with max_rows > 0) uses the same value order.
+    let mut stream = raw_connect(&server).await;
+    let sql = b"SELECT id FROM order_probe ORDER BY id\0";
+    let mut parse = vec![0u8];
+    parse.extend_from_slice(sql);
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut bind = vec![0u8, 0u8];
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    let mut exec_first = vec![0u8];
+    exec_first.extend_from_slice(&2i32.to_be_bytes());
+    let mut out = Vec::new();
+    out.extend(message(b'P', &parse));
+    out.extend(message(b'B', &bind));
+    out.extend(message(b'D', b"P\0"));
+    out.extend(message(b'E', &exec_first));
+    out.extend(message(b'S', &[]));
+    stream.write_all(&out).await.expect("first page batch");
+
+    let decode_first_col = |body: &[u8]| -> String {
+        let len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]) as usize;
+        String::from_utf8(body[6..6 + len].to_vec()).expect("utf8 cell")
+    };
+    let mut page1 = Vec::new();
+    let mut suspended = false;
+    loop {
+        let (tag, body) = read_message(&mut stream).await;
+        match tag {
+            b'D' => page1.push(decode_first_col(&body)),
+            b's' => suspended = true,
+            b'E' => panic!("portal page 1 error: {}", String::from_utf8_lossy(&body)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(suspended, "Execute(max_rows=2) must suspend the portal");
+    assert_eq!(page1, vec!["-20", "-10"], "portal page 1 in value order");
+
+    let mut drain = Vec::new();
+    drain.extend(message(b'E', &[0, 0, 0, 0, 0]));
+    drain.extend(message(b'S', &[]));
+    stream.write_all(&drain).await.expect("drain batch");
+    let mut page2 = Vec::new();
+    let mut completed = false;
+    loop {
+        let (tag, body) = read_message(&mut stream).await;
+        match tag {
+            b'D' => page2.push(decode_first_col(&body)),
+            b'C' => completed = true,
+            b'E' => panic!("portal drain error: {}", String::from_utf8_lossy(&body)),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(completed, "Execute(0) must drain to CommandComplete");
+    assert_eq!(
+        page2,
+        vec!["-3", "1", "2", "3", "10", "20", "30"],
+        "portal drain in value order"
+    );
+}

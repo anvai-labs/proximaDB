@@ -35,7 +35,7 @@ own an allocator, so every identity invariant was made optional until it constra
 * Forced-open defects: `SystemCatalog::get_namespace_by_object_id` did not exist (fourth instance of the
   omission, found by the compiler); `shared_services.rs` collapsed *no authority* / *nothing minted* /
   *authority failed* into one value, silently disabling the ADR-031 floor raise; the default backend minted
-  no namespace `object_id` (filed and since closed as link:TD-CAT-9-system-catalog-namespace-object-ids.adoc[TD-CAT-9]).
+  no namespace `object_id` (filed and since closed as link:archive/TD-CAT-9-system-catalog-namespace-object-ids.adoc[TD-CAT-9]).
 
 Evidence: `authority_seal_tests.rs`, each test proven by neutering only its mechanism; 
 `federated_catalog_without_object_id_is_accepted` guards the reverse direction.
@@ -48,6 +48,8 @@ System / Oltp / Delta differ only in where bytes land) and retiring
 done. It is a persistence-strategy refactor with a different risk profile from
 the trait contract, and bundling it here would have put a storage change in an
 identity PR, which is the mistake this TD's sequencing note exists to prevent.
+
+*Amended 2026-11-19 (link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098]):* item 4 (retire `NativeCatalog` as an authority path and the `PROXIMADB_DISABLE_SYSTEM_CATALOG` kill switch) is **spine-blocking** for ADR-098: until it lands, ADR-032/ADR-035 text written against `NativeCatalog` still describes a live fallback. The `NativeCatalog` residual of TD-CAT-1 / TD-CAT-2 retires with item 4, but TD-CAT-2's tenant-isolation goal does not: it continues as link:TD-SPINE-2-per-account-catalog-shards.adoc[TD-SPINE-2] (per-account shards under the tenant prefix via `DrPathBuilder`).
 
 The `unwrap_or_default()` rendering at
 `crates/binding/proximadb-catalog-introspection/src/lib.rs:424` also remains: it

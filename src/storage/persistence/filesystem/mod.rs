@@ -189,6 +189,10 @@ pub mod gcs_store;
 #[cfg(test)]
 pub(crate) mod latency;
 pub mod scheme_validation;
+/// Test-only in-memory object store for exercising a remote (`s3://`) target
+/// without a cloud backend.
+#[cfg(test)]
+pub(crate) mod test_object_store;
 pub mod write_strategy;
 // zero_copy_filesystem removed - functionality integrated into UnifiedCachingFilesystem
 
@@ -510,6 +514,39 @@ impl FilesystemFactory {
         }
     }
 
+    /// Test-only: replace the `scheme` backend with `wrap(backend)` (e.g. a
+    /// range-recording decorator), below every decorator `get_filesystem`
+    /// stacks on top. Must be called before any I/O.
+    #[cfg(test)]
+    pub fn wrap_test_backend(
+        &mut self,
+        scheme: &str,
+        wrap: impl FnOnce(Arc<dyn FileSystem>) -> Arc<dyn FileSystem>,
+    ) {
+        if let Some(inner) = self.filesystems.remove(scheme) {
+            self.filesystems.insert(scheme.to_string(), wrap(inner));
+        }
+        if let Ok(mut memo) = self.wrapper_memo.lock() {
+            memo.clear();
+        }
+    }
+
+    /// Test-only: register `backend` for `scheme` (for example the in-memory
+    /// [`test_object_store::TestObjectStore`] under `s3`), so a test can
+    /// exercise a remote target without a cloud endpoint. The default build
+    /// registers only `file`. Must be called before any I/O.
+    #[cfg(test)]
+    pub(crate) fn register_test_backend(
+        &mut self,
+        scheme: &str,
+        backend: std::sync::Arc<dyn FileSystem>,
+    ) {
+        self.filesystems.insert(scheme.to_string(), backend);
+        if let Ok(mut memo) = self.wrapper_memo.lock() {
+            memo.clear();
+        }
+    }
+
     /// Initialize all configured filesystem backends
     async fn initialize_filesystems(&mut self) -> FsResult<()> {
         // Initialize local filesystem with root directory resolution
@@ -648,6 +685,16 @@ impl FilesystemFactory {
                 .or_else(|_| std::env::var("GOOGLE_CLOUD_PROJECT"))
                 .ok(),
         }
+    }
+
+    /// Resolve a local location using the configured backend's root rules.
+    pub(crate) fn local_path_identity(&self, location: &str) -> Option<String> {
+        let root = self
+            .config
+            .local
+            .as_ref()
+            .and_then(|config| config.root_dir.as_deref());
+        local::local_path_identity(location, root).ok()
     }
 
     /// Resolve discovery identity through the selected backend. Unknown local
@@ -793,7 +840,6 @@ impl FilesystemFactory {
         let metadata_serializer: Arc<dyn crate::storage::persistence::filesystem::metadata_traits::EngineMetadataSerializer> =
             match engine_type.as_str() {
                 "sst" => Arc::new(crate::storage::engines::core::sst_format_serializer::SstUnifiedMetadataSerializer::new()),
-                "viper" => Arc::new(crate::storage::engines::core::parquet_format_serializer::ViperMetadataSerializer::new()),
                 "raptor" => Arc::new(crate::storage::engines::core::matrix_trinity_serializer::RaptorUnifiedMetadataSerializer::new()),
                 "nova" => Arc::new(crate::storage::engines::core::columnar_format_serializer::NovaUnifiedMetadataSerializer::new()),
                 "swift" => Arc::new(crate::storage::engines::core::proximablocks_compact_serializer::SwiftUnifiedMetadataSerializer::new()),
@@ -2348,6 +2394,7 @@ mod access_tier_publish_tests {
     struct RecordingCloudFs {
         inner: Arc<dyn FileSystem>,
         calls: std::sync::Mutex<Vec<String>>,
+        fail_delete: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingCloudFs {
@@ -2360,6 +2407,7 @@ mod access_tier_publish_tests {
             Arc::new(Self {
                 inner,
                 calls: std::sync::Mutex::new(Vec::new()),
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
             })
         }
         fn record(&self, call: String) {
@@ -2399,8 +2447,24 @@ mod access_tier_publish_tests {
                 self.record(format!("write {path} tier={tier:?}"));
                 Ok(())
             }
+            fn supports_bounded_local_file_write(&self) -> bool {
+                true
+            }
+            async fn write_local_file(
+                &self,
+                path: &str,
+                local: &std::path::Path,
+                _options: Option<FileOptions>,
+            ) -> FsResult<u64> {
+                let size = tokio::fs::metadata(local).await.map_err(FilesystemError::Io)?.len();
+                self.record(format!("upload-local {path} {size}"));
+                Ok(size)
+            }
             async fn delete(&self, path: &str) -> FsResult<()> {
                 self.record(format!("delete {path}"));
+                if self.fail_delete.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(FilesystemError::Io(std::io::Error::other("injected staging deletion failure")));
+                }
                 Ok(())
             }
             async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
@@ -2416,7 +2480,10 @@ mod access_tier_publish_tests {
                 if !path.contains("/__") {
                     return Ok(Vec::new());
                 }
-                let url = format!("{}/L1.pax", path.trim_end_matches('/'));
+                if path.contains('%') {
+                    self.record(format!("stage-list {path}"));
+                }
+                let url = format!("{}/L1.pax", path.trim_end_matches('/').replace('%', "%25"));
                 Ok(vec![DirEntry {
                     name: "L1.pax".to_string(),
                     metadata: FsFileMetadata {
@@ -2450,6 +2517,52 @@ mod access_tier_publish_tests {
             #[cfg(test)]
             test_get_counters: None,
         }
+    }
+
+    #[tokio::test]
+    async fn staged_pax_uploads_bounded_and_tolerates_cleanup_failure() -> anyhow::Result<()> {
+        use crate::storage::transaction_coordinator::{
+            StagingConfig, TransactionStageType, UnifiedTransactionCoordinator,
+        };
+
+        let fs = RecordingCloudFs::new().await;
+        let factory = Arc::new(factory_with(fs.clone()));
+        let coordinator = UnifiedTransactionCoordinator::new(factory, None).await?;
+        let operation = coordinator
+            .begin_atomic_operation(&StagingConfig {
+                base_url: "s3://bucket/tenant%/data".into(),
+                operation_type: TransactionStageType::Flush,
+                ..Default::default()
+            })
+            .await?;
+        let segment = "L0_test.pax";
+        let scratch = tempfile::NamedTempFile::new()?;
+        tokio::fs::write(scratch.path(), b"segment").await?;
+        fs.fail_delete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        coordinator
+            .finalize_staged_pax(&operation.operation_id, segment, Some(scratch.path()))
+            .await?;
+        let calls = fs.calls();
+        let expected_upload = format!("upload-local {}/{segment} 7", operation.final_url);
+        let expected_cleanup = format!("delete {}/{segment}", operation.staging_url);
+        assert!(calls.contains(&expected_upload), "{calls:?}");
+        assert!(calls.contains(&expected_cleanup), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| {
+                call.starts_with("stage-list ")
+                    || call.starts_with("read ")
+                    || call.starts_with("copy ")
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            coordinator
+                .get_operation_status(&operation.operation_id)
+                .await
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

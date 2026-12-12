@@ -627,6 +627,23 @@ pub enum DmlStatement {
 }
 
 impl DmlStatement {
+    /// Stamp the protocol caller onto the statement's `ON CONFLICT` clause
+    /// (TD-DML-3): under `abac-policy` a `DO UPDATE` may only rewrite a
+    /// conflicting row the caller can SEE, and a clause with no caller is
+    /// treated as an internal statement. Every surface that executes a parsed
+    /// upsert for a caller — pgwire DML, pgwire `EXPLAIN ANALYZE`, the SQL
+    /// authority's write dispatch and its `EXPLAIN ANALYZE` — calls this ONE
+    /// helper (TD-SPINE-6 round 4: the EXPLAIN ANALYZE paths skipped it).
+    /// A non-upsert statement is unchanged.
+    pub fn stamp_on_conflict_caller(
+        &mut self,
+        caller: Option<proximadb_runtime::OwnedPortIdentity>,
+    ) {
+        if let Self::Upsert { on_conflict, .. } = self {
+            on_conflict.caller_identity = caller;
+        }
+    }
+
     /// Return the logical target table for all DML variants.
     pub fn target_table_name(&self) -> &str {
         match self {
@@ -996,35 +1013,100 @@ pub struct DmlService {
     retained_dml_guards: Option<Arc<parking_lot::Mutex<Vec<DmlLockGuard>>>>,
 }
 
-/// A catalog-statistics update captured during a staged transaction, applied
-/// by [`DmlService::apply_deferred_stats`] only once the commit is durable.
+/// One write statement's effect on its table's catalog statistics: every
+/// family the write path maintains, carried together, so a statement is ONE
+/// read-modify-write of the statistics record — one `get_statistics`, one
+/// `update_statistics`, hence one catalog commit.
+///
+/// The families fold in the order they were committed one at a time before
+/// (row count, NULL counts, min/max, NDV) with the same arithmetic; the NDV cap
+/// reads the row count the first step just wrote, which is what the separate
+/// NDV commit used to read back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StatisticsDelta {
+    /// Signed change to the table's row count: inserted rows, minus deleted rows.
+    pub row_delta: i64,
+    /// `(column, NULL values this statement wrote for it)` — INSERT only; a
+    /// table's NULL counts only grow.
+    pub null_counts: Vec<(String, u64)>,
+    /// `column → (minimum, maximum)` of the statement's values, as the sortable
+    /// strings of [`DmlService::value_to_minmax_string`]; merged into the
+    /// table's widening bounds.
+    pub column_minmax: HashMap<String, (String, String)>,
+    /// `column → distinct values in this statement`: an additive estimate into
+    /// the table's `distinct_count`.
+    pub column_ndv: HashMap<String, u64>,
+}
+
+impl StatisticsDelta {
+    /// A row-count change alone: a DELETE, an UPSERT's inserted rows, the
+    /// rows of a fast-lane record batch.
+    fn rows(row_delta: i64) -> Self {
+        Self {
+            row_delta,
+            ..Default::default()
+        }
+    }
+
+    /// Fold this statement into the table's statistics record, stamping it
+    /// `now_ms`. Pure: the read and the write around it belong to the caller.
+    fn apply_to(&self, stats: &mut CatalogTableStatistics, now_ms: i64) {
+        // 1. Row count, saturating at both ends.
+        stats.row_count = if self.row_delta >= 0 {
+            stats.row_count.saturating_add(self.row_delta as u64)
+        } else {
+            stats
+                .row_count
+                .saturating_sub(self.row_delta.unsigned_abs())
+        };
+        // 2. NULL counts. A column without a NULL in this statement gets no entry.
+        for (column, null_delta) in &self.null_counts {
+            if *null_delta > 0 {
+                let column_stats = stats.column_stats.entry(column.clone()).or_default();
+                column_stats.null_count = Some(
+                    column_stats
+                        .null_count
+                        .unwrap_or(0)
+                        .saturating_add(*null_delta),
+                );
+            }
+        }
+        // 3. Min/max: the table's bounds only widen.
+        for (column, (batch_min, batch_max)) in &self.column_minmax {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            column_stats.min_value = Some(match column_stats.min_value.take() {
+                Some(existing) if existing <= *batch_min => existing,
+                _ => batch_min.clone(),
+            });
+            column_stats.max_value = Some(match column_stats.max_value.take() {
+                Some(existing) if existing >= *batch_max => existing,
+                _ => batch_max.clone(),
+            });
+        }
+        // 4. NDV: the batch's distinct count added to the table's estimate,
+        //    capped at the row count as just updated (never below one).
+        let row_count_cap = stats.row_count.max(1);
+        for (column, batch_ndv) in &self.column_ndv {
+            let column_stats = stats.column_stats.entry(column.clone()).or_default();
+            let new_ndv = column_stats
+                .distinct_count
+                .unwrap_or(0)
+                .saturating_add(*batch_ndv);
+            column_stats.distinct_count = Some(new_ndv.min(row_count_cap));
+        }
+        stats.last_analyzed_ms = Some(now_ms);
+    }
+}
+
+/// A statement's [`StatisticsDelta`] captured during a staged transaction,
+/// applied by [`DmlService::apply_deferred_stats`] only once the commit is
+/// durable.
 #[derive(Debug, Clone)]
-pub enum DeferredStatBump {
-    RowCount {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        delta: i64,
-    },
-    NullCounts {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        columns: Vec<String>,
-        null_counts: Vec<u64>,
-    },
-    MinMax {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        column_minmax: HashMap<String, (String, String)>,
-    },
-    Ndv {
-        table: String,
-        /// The tenant the write acted as; the table resolves within it.
-        tenant: Option<String>,
-        ndv_per_column: HashMap<String, u64>,
-    },
+pub struct DeferredStatBump {
+    table: String,
+    /// The tenant the write acted as; the table resolves within it.
+    tenant: Option<String>,
+    delta: StatisticsDelta,
 }
 
 /// ADR-025: `DmlService` is the authoritative post-snapshot delta source for the
@@ -1447,56 +1529,18 @@ impl DmlService {
         }
     }
 
-    /// Apply statistics bumps queued by a committed transaction, in order.
+    /// Apply the statistics each statement of a committed transaction queued,
+    /// in statement order: one read-modify-write commit per statement.
     /// Best-effort, like every statistics update (planner-only, never data).
     pub async fn apply_deferred_stats(&self, bumps: Vec<DeferredStatBump>) {
-        for bump in bumps {
-            match bump {
-                DeferredStatBump::RowCount {
-                    table,
-                    tenant,
-                    delta,
-                } => {
-                    self.bump_row_count_stats(&table, tenant.as_deref(), delta)
-                        .await
-                }
-                DeferredStatBump::NullCounts {
-                    table,
-                    tenant,
-                    columns,
-                    null_counts,
-                } => {
-                    self.bump_column_null_counts(&table, tenant.as_deref(), &columns, &null_counts)
-                        .await
-                }
-                DeferredStatBump::MinMax {
-                    table,
-                    tenant,
-                    column_minmax,
-                } => {
-                    self.bump_column_minmax(&table, tenant.as_deref(), column_minmax)
-                        .await
-                }
-                DeferredStatBump::Ndv {
-                    table,
-                    tenant,
-                    ndv_per_column,
-                } => {
-                    self.bump_column_ndv(&table, tenant.as_deref(), ndv_per_column)
-                        .await
-                }
-            }
-        }
-    }
-
-    /// Queue `bump` when this is a transaction fork; `false` ⇒ apply it now.
-    fn defer_stat(&self, bump: impl FnOnce() -> DeferredStatBump) -> bool {
-        match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(bump());
-                true
-            }
-            None => false,
+        for DeferredStatBump {
+            table,
+            tenant,
+            delta,
+        } in bumps
+        {
+            self.apply_statistics_delta(&table, tenant.as_deref(), delta)
+                .await;
         }
     }
 
@@ -2085,6 +2129,7 @@ impl DmlService {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        Self::ensure_native_select_layout(&table_schema)?;
         let selected_columns =
             Self::resolve_select_projection(&table_schema, projection_column_names)?;
         let predicates = Self::resolve_select_predicates(&table_schema, predicates)?;
@@ -2150,6 +2195,7 @@ impl DmlService {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        Self::ensure_native_select_layout(&table_schema)?;
         let selected_columns =
             Self::resolve_select_projection(&table_schema, projection_column_names)?;
 
@@ -2221,6 +2267,18 @@ impl DmlService {
     ) -> Result<CatalogTableSchema> {
         let (table_schema, _table_id_name) = self.resolve_select_table(table_name, tenant).await?;
         Ok(table_schema)
+    }
+
+    pub(crate) async fn resolve_relational_schema_exact(
+        &self,
+        sql_name: &str,
+        tenant: Option<&str>,
+    ) -> Result<CatalogTableSchema> {
+        let (catalog, table_id) = self
+            .catalog_manager
+            .resolve_table_scoped_exact(sql_name, tenant)
+            .await?;
+        catalog.get_table(&table_id).await
     }
 
     /// FA-c Phase 2: resolve the ABAC row filter for a relational scan. Returns
@@ -2295,6 +2353,78 @@ impl DmlService {
             ));
         };
         Some(enforcer.predicate_for(&subject, tenant, target))
+    }
+
+    /// Resolve a Parquet-backed table's ABAC policy for governed DataFusion
+    /// execution.
+    ///
+    /// Returns:
+    /// * `Ok(Some(policy))` — enforceable on DataFusion (`Unrestricted`,
+    ///   `Restricted(FilterExpression)`, or `Denied`).
+    /// * `Ok(None)` — ABAC enforcement does not apply (passthrough).
+    /// * `Err(())` — policy carries column-level masking/forbids that the
+    ///   DataFusion Parquet path does not enforce; caller MUST fail closed
+    ///   (decline DataFusion and fall back to Volcano).
+    #[cfg(feature = "abac-policy")]
+    pub(crate) fn resolve_parquet_abac_policy(
+        &self,
+        identity: PortIdentity<'_>,
+        table_schema: &CatalogTableSchema,
+    ) -> std::result::Result<Option<crate::query::execution::engine::ParquetTableAbacPolicy>, ()>
+    {
+        use crate::query::execution::engine::ParquetTableAbacPolicy;
+        use crate::security::rls::RelationalAbacDecision;
+
+        match proximadb_tenant::read_enforcement_composition(
+            self.abac_enforcer.is_some(),
+            identity.subject.is_some(),
+            identity.tenant_stable_id.is_some(),
+            identity.auth_class,
+        ) {
+            proximadb_tenant::ReadEnforcementComposition::Passthrough => return Ok(None),
+            proximadb_tenant::ReadEnforcementComposition::DenyMissingStableId => {
+                tracing::warn!(
+                    target: "proximadb::tenant_audit",
+                    subject = identity.subject,
+                    auth_class = %identity.auth_class,
+                    table = table_schema.name,
+                    "ABAC denied a governed Parquet read whose tenant has no stable policy key"
+                );
+                return Ok(Some(ParquetTableAbacPolicy::Denied));
+            }
+            proximadb_tenant::ReadEnforcementComposition::ResolvePolicy => {}
+        }
+        let Some(enforcer) = self.abac_enforcer.as_ref() else {
+            return Ok(None);
+        };
+        let Some(subject_str) = identity.subject else {
+            return Ok(None);
+        };
+        // Match `relational_read_prelude`: governed subjects must carry a
+        // non-empty tenant string as well as stable ids.
+        if identity.tenant_id.is_none_or(str::is_empty) {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        }
+        let (Some(namespace), Some(table)) =
+            (table_schema.stable_namespace_id, table_schema.object_id)
+        else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let Some(tenant) = identity.tenant_stable_id else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let Some(target) = Target::try_from_object_ids(namespace, table) else {
+            return Ok(Some(ParquetTableAbacPolicy::Denied));
+        };
+        let subject = SubjectId(subject_str.to_string());
+        match enforcer.relational_decision_for(&subject, tenant, target) {
+            RelationalAbacDecision::Unrestricted => Ok(Some(ParquetTableAbacPolicy::Unrestricted)),
+            RelationalAbacDecision::Restricted(expr) => {
+                Ok(Some(ParquetTableAbacPolicy::Restricted(expr)))
+            }
+            RelationalAbacDecision::Denied(_) => Ok(Some(ParquetTableAbacPolicy::Denied)),
+            RelationalAbacDecision::ColumnMasked => Err(()),
+        }
     }
 
     /// Every visible record of a relational table as a bounded-memory, ordered
@@ -2382,6 +2512,7 @@ impl DmlService {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        Self::ensure_native_select_layout(&table_schema)?;
         #[cfg(feature = "abac-policy")]
         let access = match self.abac_row_filter(identity, &table_schema) {
             None | Some(crate::security::rls::AbacScanResult::Unrestricted) => {
@@ -3490,29 +3621,77 @@ impl DmlService {
         // cost-based routing across representations inexpressible (ADR-094 Decision 2).
         //
         // Read fresh from the catalog rather than reusing the pre-write `schema`, so a
-        // layout added between the snapshot scan and here is not lost. A failed read
-        // degrades to "no existing layouts" — the pre-TD-USUB-4 behaviour — rather than
-        // failing the materialize.
-        let existing_layouts = catalog
-            .get_table(&table_id)
-            .await
-            .map(|s| s.storage_layouts)
-            .unwrap_or_default();
+        // layout added between the snapshot scan and here is not lost.
         //
         // Forward-only (P2.4): a publication whose commit was overtaken — another
         // publisher committed a later metadata version and already flipped the
         // catalog to it — must not move the layout (and its `snapshot_lsn`) back.
-        let overtaken = materialize_stream::layout_is_newer(&existing_layouts, &layout);
-        if overtaken {
-            info!(
-                table = %table_name,
-                version,
-                "MATERIALIZE: a newer publication already flipped the catalog; keeping it"
-            );
-        } else {
-            let layouts = upsert_storage_layout(existing_layouts, layout);
-            catalog.set_storage_layouts(&table_id, layouts).await?;
-        }
+        //
+        // TD-SPINE-3 (deferred LOW): a failed read is NOT "no existing layouts" —
+        // that would defeat the forward-only check for a stale below-tip commit,
+        // and writing this layout alone would drop other representations'. The
+        // read is retried (3 attempts, short exponential backoff) so a transient
+        // error does not cost the flip. If every attempt fails, the flip, the NDV
+        // publish and this run's GC are skipped and MATERIALIZE returns an error
+        // naming the committed version — the same state (and the same Err) a
+        // failed layout write leaves, like a crash between commit and flip: readers open the
+        // Iceberg tip V (they LIST the latest metadata) while the layout records
+        // V-1 and its snapshot_lsn. Without deletion vectors the OLAP merge stays
+        // exact; a table whose base carries deletion vectors fails closed — merged
+        // OLAP reads refuse ("nonempty WAL delta cannot be ordered against a
+        // deletion-vector snapshot") — until a later MATERIALIZE flips. That
+        // MATERIALIZE is a full rewrite (the layout is not the latest snapshot).
+        let flip_read = proximadb_resilience::RetryPolicy::exponential_backoff(
+            2,
+            std::time::Duration::from_millis(50),
+        );
+        let mut flip_read_failure = None;
+        let existing_layouts = match flip_read.execute(|| catalog.get_table(&table_id)).await {
+            Ok(schema) => Some(schema.storage_layouts),
+            Err(proximadb_resilience::RetryError::RetriesExhausted {
+                attempts,
+                last_error,
+            }) => {
+                warn!(
+                    table = %table_name,
+                    version,
+                    attempts,
+                    "MATERIALIZE: catalog read before the flip failed: {last_error:#}"
+                );
+                flip_read_failure = Some((attempts, last_error));
+                None
+            }
+        };
+        let overtaken = match materialize_stream::plan_catalog_flip(existing_layouts, layout) {
+            materialize_stream::CatalogFlip::Flip(layouts) => {
+                catalog.set_storage_layouts(&table_id, layouts).await?;
+                false
+            }
+            materialize_stream::CatalogFlip::Overtaken => {
+                info!(
+                    table = %table_name,
+                    version,
+                    "MATERIALIZE: a newer publication already flipped the catalog; keeping it"
+                );
+                true
+            }
+            materialize_stream::CatalogFlip::LayoutsUnreadable => {
+                // Reported as an error, like a failed layout write: the
+                // publication is committed but not yet the table's layout.
+                let (attempts, cause) = match flip_read_failure {
+                    Some((attempts, cause)) => (attempts, cause),
+                    None => (0, anyhow!("the catalog read returned no layouts")),
+                };
+                return Err(cause.context(format!(
+                    "MATERIALIZE {table_name}: committed Iceberg metadata v{version}, but the \
+                     catalog could not be read to flip the table's layout after {attempts} \
+                     attempts; the layout still records the previous publication. The table \
+                     stays readable, but if it carries deletion vectors its merged OLAP reads \
+                     are refused until the layout is flipped: re-run MATERIALIZE once the \
+                     catalog is reachable (it reconciles with a full rewrite; no data is lost)"
+                )));
+            }
+        };
         // The catalog now records `snapshot_lsn`; published snapshots hold the WAL
         // truncation floor from here on.
         drop(snapshot);
@@ -3599,6 +3778,32 @@ impl DmlService {
         {
             Ok(deleted) => debug!(table = %table_name, version, deleted, "MATERIALIZE GC"),
             Err(e) => warn!(table = %table_name, "MATERIALIZE GC incomplete: {e}"),
+        }
+        // 7b. ADR-098 D4.2 / TD-SPINE-3: the same window for Iceberg metadata.
+        //     Older `metadata.json` documents (never the tip) and the manifests
+        //     and manifest lists no retained version reaches go too — under
+        //     `metadata_prefix` only (DrPathBuilder-derived), clock-free, and
+        //     best effort: a failure here never fails the publication.
+        if !proximadb_iceberg_engine::retention::metadata_gc_disabled() {
+            match bridge
+                .gc_iceberg_metadata(&metadata_prefix, version, retained)
+                .await
+            {
+                Ok(report) => {
+                    if let Some(reason) = &report.skipped {
+                        debug!(table = %table_name, version, "MATERIALIZE metadata GC skipped: {reason}");
+                    } else {
+                        debug!(
+                            table = %table_name,
+                            version,
+                            deleted = report.deleted,
+                            failed = report.failed,
+                            "MATERIALIZE metadata GC"
+                        );
+                    }
+                }
+                Err(e) => warn!(table = %table_name, "MATERIALIZE metadata GC incomplete: {e}"),
+            }
         }
 
         Ok(location)
@@ -4235,6 +4440,24 @@ impl DmlService {
         Ok((catalog.get_table(&table_id).await?, table_id.name.clone()))
     }
 
+    fn ensure_native_select_layout(schema: &CatalogTableSchema) -> Result<()> {
+        if schema
+            .storage_layouts
+            .iter()
+            .any(crate::services::ddl::is_pinned_external_layout)
+        {
+            return Err(anyhow!("external table requires the pinned read route"));
+        }
+        Ok(())
+    }
+
+    fn ensure_writable_layout(schema: &CatalogTableSchema) -> Result<()> {
+        if crate::services::ddl::is_catalog_only_external_table(schema) {
+            return Err(anyhow!("external file tables are read-only"));
+        }
+        Ok(())
+    }
+
     async fn select_table_records_with_resolved_predicates(
         &self,
         table_schema: &CatalogTableSchema,
@@ -4307,41 +4530,65 @@ impl DmlService {
         Ok((RelationalSelectAccessPath::TableScan, records))
     }
 
-    /// Explain table-to-table write routing without executing the write.
+    /// Explain table-to-table write routing without executing the write
+    /// (unscoped resolution — single-tenant/legacy callers and tests; the
+    /// request surfaces call [`Self::explain_table_write_with_overrides`] with
+    /// the caller's tenant).
     pub async fn explain_table_write(
         &self,
         statement: DmlStatement,
     ) -> Result<TableWriteRouteExplanation> {
-        self.explain_table_write_with_overrides(statement, None)
+        self.explain_table_write_with_overrides(statement, None, None)
             .await
     }
 
     /// Plan the write and then execute it, returning the route explanation enriched with actual
     /// wall-clock time and rows written. Used for `EXPLAIN ANALYZE <DML>`.
+    ///
+    /// TD-SPINE-6 round 2 (HIGH-2): the ANALYZED write executes **within the
+    /// caller's tenant scope** — previously `self.execute(...)` ran unscoped
+    /// (`execute_scoped(statement, None)`), so a tenant's `EXPLAIN (ANALYZE)
+    /// <DML>` could mutate another tenant's (unscoped) rows. `None` keeps the
+    /// legacy single-tenant semantics. Round 3: the PLANNING step resolves
+    /// within the same tenant too (it resolved unscoped).
     pub async fn explain_analyze_table_write(
         &self,
         statement: DmlStatement,
+        tenant_context: Option<&TenantContext>,
     ) -> Result<TableWriteRouteExplanation> {
-        let mut explanation = self.explain_table_write(statement.clone()).await?;
+        let mut explanation = self
+            .explain_table_write_with_overrides(statement.clone(), None, tenant_context)
+            .await?;
         let t0 = std::time::Instant::now();
-        let result = self.execute(statement).await?;
+        let result = self.execute_scoped(statement, tenant_context).await?;
         let elapsed_us = t0.elapsed().as_micros() as u64;
         explanation.execution_elapsed_us = Some(elapsed_us);
         explanation.execution_rows_written = Some(result.rows_affected);
         Ok(explanation)
     }
 
-    /// Explain table-to-table write routing with protocol/session write intent hints.
+    /// Explain table-to-table write routing with protocol/session write intent
+    /// hints, resolving the target (and source) table within `tenant_context`
+    /// (TD-SPINE-6 round 3, L7: planning resolved UNSCOPED, so a tenant's
+    /// `EXPLAIN <DML>` disclosed whether another tenant's table exists).
+    /// `None` keeps the legacy unscoped resolution.
     pub async fn explain_table_write_with_overrides(
         &self,
         statement: DmlStatement,
         write_intent_overrides: Option<&WriteIntentOverrides>,
+        tenant_context: Option<&TenantContext>,
     ) -> Result<TableWriteRouteExplanation> {
+        let tenant = tenant_context.map(|context| context.tenant_id.as_str());
         match statement {
             DmlStatement::InsertSelect { plan, columns }
             | DmlStatement::InsertOverwrite { plan, columns } => {
                 let routed = self
-                    .route_table_write_plan_with_overrides(&plan, &columns, write_intent_overrides)
+                    .route_table_write_plan_with_overrides(
+                        &plan,
+                        &columns,
+                        write_intent_overrides,
+                        tenant,
+                    )
                     .await?;
                 Ok(routed.route_explanation())
             }
@@ -4362,7 +4609,12 @@ impl DmlService {
                     ..plan
                 };
                 let routed = self
-                    .route_table_write_plan_with_overrides(&plan, &columns, Some(&overrides))
+                    .route_table_write_plan_with_overrides(
+                        &plan,
+                        &columns,
+                        Some(&overrides),
+                        tenant,
+                    )
                     .await?;
                 Ok(routed.route_explanation())
             }
@@ -4383,7 +4635,12 @@ impl DmlService {
                     distribution: DistributionMode::Auto,
                 };
                 let routed = self
-                    .route_table_write_plan_with_overrides(&plan, &columns, Some(&overrides))
+                    .route_table_write_plan_with_overrides(
+                        &plan,
+                        &columns,
+                        Some(&overrides),
+                        tenant,
+                    )
                     .await?;
                 Ok(routed.route_explanation())
             }
@@ -4396,7 +4653,12 @@ impl DmlService {
                     distribution: DistributionMode::Auto,
                 };
                 let routed = self
-                    .route_table_write_plan_with_overrides(&plan, &[], write_intent_overrides)
+                    .route_table_write_plan_with_overrides(
+                        &plan,
+                        &[],
+                        write_intent_overrides,
+                        tenant,
+                    )
                     .await?;
                 Ok(routed.route_explanation())
             }
@@ -4409,7 +4671,12 @@ impl DmlService {
                     distribution: DistributionMode::Auto,
                 };
                 let routed = self
-                    .route_table_write_plan_with_overrides(&plan, &[], write_intent_overrides)
+                    .route_table_write_plan_with_overrides(
+                        &plan,
+                        &[],
+                        write_intent_overrides,
+                        tenant,
+                    )
                     .await?;
                 Ok(routed.route_explanation())
             }
@@ -4429,6 +4696,7 @@ impl DmlService {
                 tenant_context.map(|tc| tc.tenant_id.as_str()),
             )
             .await?;
+        Self::ensure_writable_layout(&table_schema)?;
         let (_catalog, target_table_id) = self
             .catalog_manager
             .resolve_table_scoped(
@@ -4446,6 +4714,9 @@ impl DmlService {
             )
             .await?;
         let source_schema = source_metadata.as_ref().map(|(schema, _)| schema);
+        if let Some(schema) = source_schema {
+            Self::ensure_native_select_layout(schema)?;
+        }
         let source_stats = source_metadata.as_ref().map(|(_, stats)| stats);
         // The bulk-append lane must refuse above a DV-carrying parent BEFORE
         // the executor writes any Parquet (a commit-time refusal strands the
@@ -4641,21 +4912,25 @@ impl DmlService {
         plan: &CopyIntoPlan,
         target_columns: &[String],
         write_intent_overrides: Option<&WriteIntentOverrides>,
+        tenant: Option<&str>,
     ) -> Result<RoutedExecutionPlan> {
         let target_table_name = plan.target.qualified_name();
-        // Route/EXPLAIN planning is not a write boundary; resolve unscoped (the
-        // execution path `plan_table_write` resolves scoped via the tenant).
+        // Route/EXPLAIN planning resolves within the caller's tenant (round 3,
+        // L7) — the same scope the execution path `plan_table_write` uses, so
+        // EXPLAIN never discloses another tenant's table.
         let (table_schema, target_stats) = self
-            .resolve_table_metadata(&target_table_name, None)
+            .resolve_table_metadata(&target_table_name, tenant)
             .await?;
-        let source_metadata = self.resolve_table_write_source_metadata(plan, None).await?;
+        let source_metadata = self
+            .resolve_table_write_source_metadata(plan, tenant)
+            .await?;
         let source_schema = source_metadata.as_ref().map(|(schema, _)| schema);
         let source_stats = source_metadata.as_ref().map(|(_, stats)| stats);
         // Computed once per statement, before routing: the lane decision must
         // refuse the bulk path for a DV-carrying parent BEFORE the executor
         // writes any Parquet (a commit-time refusal would strand the parts).
         let parent_has_deletes = self
-            .published_parent_has_deletes(&target_table_name, None)
+            .published_parent_has_deletes(&target_table_name, tenant)
             .await;
         self.route_table_write_with_schemas(
             plan,
@@ -5324,6 +5599,7 @@ impl DmlService {
 
         // Get table schema for column mapping
         let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -5439,14 +5715,20 @@ impl DmlService {
             "Inserted rows"
         );
 
+        // One statement, one statistics commit: every family this write moved.
         let stats_tenant = tenant_context.map(|t| t.tenant_id.as_str());
-        self.bump_row_count_stats(table_name, stats_tenant, num_records as i64)
-            .await;
-        self.bump_column_null_counts(table_name, stats_tenant, columns, &null_counts_per_column)
-            .await;
-        self.bump_column_minmax(table_name, stats_tenant, column_minmax)
-            .await;
-        self.bump_column_ndv(table_name, stats_tenant, column_ndv)
+        let statistics_delta = StatisticsDelta {
+            row_delta: num_records as i64,
+            null_counts: columns
+                .iter()
+                .cloned()
+                .zip(null_counts_per_column)
+                .filter(|(_, nulls)| *nulls > 0)
+                .collect(),
+            column_minmax,
+            column_ndv,
+        };
+        self.apply_statistics_delta(table_name, stats_tenant, statistics_delta)
             .await;
 
         let result =
@@ -5472,6 +5754,7 @@ impl DmlService {
             .await?;
 
         let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -6339,6 +6622,7 @@ impl DmlService {
             .await?;
 
         let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -6559,6 +6843,7 @@ impl DmlService {
 
         // Get table schema
         let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
         // Bind the clause before taking any lock: a bad target or expression
         // is a statement error, not a write.
         let arbiters = Self::resolve_conflict_arbiters(&table_schema, &on_conflict.target)?;
@@ -7270,6 +7555,54 @@ impl DmlService {
             .as_millis() as i64
     }
 
+    /// Apply one statement's statistics delta to its table: ONE read, ONE
+    /// mutation, ONE catalog commit, ONE corpus-version bump.
+    ///
+    /// In a transaction fork the delta is queued as a [`DeferredStatBump`]
+    /// instead, for [`Self::apply_deferred_stats`] once the commit is durable.
+    /// Errors are non-fatal: they are logged as warnings and do not fail the
+    /// operation.
+    ///
+    /// The read-modify-write runs under the table's statistics lock
+    /// ([`CatalogManager::modify_statistics`]). A DML statement already holds
+    /// the table's op-lock, but a fast-lane record batch holds no lock while it
+    /// bumps the same record: unlocked, two writers read the same statistics and
+    /// whichever writes last drops the other's increment. The lock is taken
+    /// here, after the data write, and covers the statistics only.
+    async fn apply_statistics_delta(
+        &self,
+        table_name: &str,
+        tenant: Option<&str>,
+        delta: StatisticsDelta,
+    ) {
+        if let Some(queue) = &self.deferred_stats {
+            queue.lock().push(DeferredStatBump {
+                table: table_name.to_string(),
+                tenant: tenant.map(str::to_string),
+                delta,
+            });
+            return;
+        }
+        let Ok((catalog, table_id)) = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, tenant)
+            .await
+        else {
+            return;
+        };
+        let now_ms = Self::now_unix_ms();
+        let applied = self
+            .catalog_manager
+            .modify_statistics(&catalog, &table_id, |stats| delta.apply_to(stats, now_ms))
+            .await;
+        match applied {
+            Ok(()) => Self::bump_corpus_version_for_stats(&table_id).await,
+            Err(e) => {
+                warn!(table = %table_name, error = %e, "Failed to update statistics after DML")
+            }
+        }
+    }
+
     /// Increment or decrement the row count in catalog statistics after a successful write.
     /// Errors are non-fatal: they are logged as warnings and do not fail the operation.
     /// Called by DML paths and by fast-lane (gRPC/REST/Arrow Flight) write paths for
@@ -7280,32 +7613,8 @@ impl DmlService {
         tenant: Option<&str>,
         delta: i64,
     ) {
-        if self.defer_stat(|| DeferredStatBump::RowCount {
-            table: table_name.to_string(),
-            tenant: tenant.map(str::to_string),
-            delta,
-        }) {
-            return;
-        }
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        stats.row_count = if delta >= 0 {
-            stats.row_count.saturating_add(delta as u64)
-        } else {
-            stats.row_count.saturating_sub(delta.unsigned_abs())
-        };
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update row-count statistics after DML");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
+        self.apply_statistics_delta(table_name, tenant, StatisticsDelta::rows(delta))
+            .await;
     }
 
     /// Bump the process-wide corpus_version after a successful stats
@@ -7326,50 +7635,6 @@ impl DmlService {
             version,
             "🔄 corpus_version bumped after stats refresh"
         );
-    }
-
-    /// Increment per-column null counts in catalog statistics after a successful INSERT.
-    /// `null_counts[i]` is the number of NULL values for `columns[i]` in the inserted batch.
-    /// Errors are non-fatal. Called only from the INSERT path (null counts grow monotonically).
-    async fn bump_column_null_counts(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        columns: &[String],
-        null_counts: &[u64],
-    ) {
-        if columns.is_empty() || null_counts.iter().all(|&c| c == 0) {
-            return;
-        }
-        if self.defer_stat(|| DeferredStatBump::NullCounts {
-            table: table_name.to_string(),
-            tenant: tenant.map(str::to_string),
-            columns: columns.to_vec(),
-            null_counts: null_counts.to_vec(),
-        }) {
-            return;
-        }
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        for (col_name, &null_delta) in columns.iter().zip(null_counts.iter()) {
-            if null_delta > 0 {
-                let col_stats = stats.column_stats.entry(col_name.clone()).or_default();
-                col_stats.null_count =
-                    Some(col_stats.null_count.unwrap_or(0).saturating_add(null_delta));
-            }
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column-null statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
     }
 
     /// Convert a `ProximaValue` to a lexicographically sortable string for min/max tracking.
@@ -7422,55 +7687,6 @@ impl DmlService {
         minmax
     }
 
-    /// Merge per-column batch min/max into `CatalogTableStatistics.column_stats[col].min_value`
-    /// / `max_value`. Errors are non-fatal (logged as warnings).
-    async fn bump_column_minmax(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        column_minmax: HashMap<String, (String, String)>,
-    ) {
-        if column_minmax.is_empty() {
-            return;
-        }
-        let column_minmax = match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(DeferredStatBump::MinMax {
-                    table: table_name.to_string(),
-                    tenant: tenant.map(str::to_string),
-                    column_minmax,
-                });
-                return;
-            }
-            None => column_minmax,
-        };
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        for (col, (batch_min, batch_max)) in column_minmax {
-            let col_stats = stats.column_stats.entry(col).or_default();
-            col_stats.min_value = Some(match col_stats.min_value.take() {
-                Some(existing) if existing <= batch_min => existing,
-                _ => batch_min,
-            });
-            col_stats.max_value = Some(match col_stats.max_value.take() {
-                Some(existing) if existing >= batch_max => existing,
-                _ => batch_max,
-            });
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column min/max statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
-    }
-
     /// Convert a `ProximaValue` to a string key suitable for distinct-value counting.
     /// Covers a wider set than `value_to_minmax_string` (includes Float, Bool).
     fn value_to_ndv_key(value: &ProximaValue) -> Option<String> {
@@ -7493,7 +7709,7 @@ impl DmlService {
     fn compute_column_ndv_from_records(records: &[ProximaRecord]) -> HashMap<String, u64> {
         // HLL sketch per column instead of an exact HashSet<String> holding
         // EVERY distinct value (unbounded memory for high-cardinality
-        // columns on large batches). The consumer (`bump_column_ndv`)
+        // columns on large batches). The consumer (`StatisticsDelta::apply_to`)
         // already merges batches additively as an estimate — "seed NDV
         // before ANALYZE" — so the sketch's small relative error is within
         // the design's approximation.
@@ -7517,56 +7733,6 @@ impl DmlService {
             .into_iter()
             .map(|(col, sketch)| (col, sketch.estimate()))
             .collect()
-    }
-
-    /// Merge per-column distinct counts from a batch into `CatalogColumnStatistics.distinct_count`.
-    ///
-    /// Uses an additive estimate (assumes no overlap between batches), capped at the current
-    /// table row count. This matches how simple columnar stats systems seed NDV before ANALYZE.
-    /// Errors are non-fatal (logged as warnings).
-    async fn bump_column_ndv(
-        &self,
-        table_name: &str,
-        tenant: Option<&str>,
-        ndv_per_column: HashMap<String, u64>,
-    ) {
-        if ndv_per_column.is_empty() {
-            return;
-        }
-        let ndv_per_column = match &self.deferred_stats {
-            Some(queue) => {
-                queue.lock().push(DeferredStatBump::Ndv {
-                    table: table_name.to_string(),
-                    tenant: tenant.map(str::to_string),
-                    ndv_per_column,
-                });
-                return;
-            }
-            None => ndv_per_column,
-        };
-        let Ok((catalog, table_id)) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await
-        else {
-            return;
-        };
-        let mut stats = catalog.get_statistics(&table_id).await.unwrap_or_default();
-        let row_count_cap = stats.row_count.max(1);
-        for (col, batch_ndv) in ndv_per_column {
-            let col_stats = stats.column_stats.entry(col).or_default();
-            let new_ndv = col_stats
-                .distinct_count
-                .unwrap_or(0)
-                .saturating_add(batch_ndv);
-            col_stats.distinct_count = Some(new_ndv.min(row_count_cap));
-        }
-        stats.last_analyzed_ms = Some(Self::now_unix_ms());
-        if let Err(e) = catalog.update_statistics(&table_id, stats).await {
-            warn!(table = %table_name, error = %e, "Failed to update column NDV statistics after INSERT");
-        } else {
-            Self::bump_corpus_version_for_stats(&table_id).await;
-        }
     }
 
     /// Validate a batch of `ProximaRecord`s against the xCatalog schema for `collection_name`.

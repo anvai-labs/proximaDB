@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -63,10 +64,90 @@ from typing import Any
 PROTOCOL = "sc6_multi_tenant_soak"
 POOL_ID = "sc6-shared"
 PORT_DEFAULT = 5995  # 599x range; the 589x/1589x range belongs to another lane
+INTERNAL_REST_OFFSET = 10_000
 INTERNAL_MUX_OFFSET = 10_001
 SHUTDOWN_GRACE_SECONDS = 120
 HEALTH_TIMEOUT_SECONDS = 180
 API_TIMEOUT_SECONDS = 300  # warm phases stack object-store round trips
+
+# Bench [security] stanza — adapted from the shipped config/config.toml schema
+# with security and tenant-bound API-key authentication enabled for the four
+# bed tenants. The original harness template predated SecurityConfig making its
+# core sections non-optional (serde requires enabled/mode/authentication/rbac/
+# audit/tls/compliance explicitly even though the struct derives Default);
+# without this stanza the generated config fails to load ("missing field
+# `enabled` in `security`").
+SECURITY_STANZA = """
+[security]
+# ENABLED: multi-tenant network serving REQUIRES a security coordinator
+# (bootstrap_config.rs validate_listener_security — fail-closed invariant).
+# Development mode with tenant-bound API keys below; data calls stamp
+# X-Tenant-ID + Authorization: API-Key <key>, and /metrics/prometheus scrapes
+# stamp Authorization: API-Key <default_key>.
+enabled = true
+mode = "development"
+
+[security.authentication]
+# ENABLED with tenant-bound API keys: a coordinator-present multi-tenant
+# deployment rejects bare X-Tenant-ID assertion ("requires a tenant-bound
+# credential"). One key per bed tenant; the harness stamps
+# Authorization: API-Key <key> on every call (request_json/_status,
+# scrape, labelled_wal_bytes).
+enabled = true
+methods = ["api_key"]
+require_authentication = false
+default_session_timeout_minutes = 60
+
+[security.authentication.api_keys]
+"sc6-key-default" = { user_id = "bench-default", tenant_id = "default", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-a" = { user_id = "bench-perf-a", tenant_id = "sc6-perf-a", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-b" = { user_id = "bench-perf-b", tenant_id = "sc6-perf-b", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-bal" = { user_id = "bench-bal", tenant_id = "sc6-bal", permissions = ["*"], ip_restrictions = [] }
+
+[security.authentication.jwt]
+enabled = false
+secret = ""
+access_token_expiration_minutes = 60
+refresh_token_expiration_days = 7
+issuer = "proximadb"
+audience = "proximadb-clients"
+algorithm = "HS256"
+
+[security.authentication.sso]
+enabled = false
+providers = []
+token_cache_ttl_minutes = 60
+
+[security.rbac]
+enabled = false
+enable_field_level_permissions = false
+enable_audit_logging = false
+default_deny = false
+cache_permissions = true
+permission_cache_ttl_minutes = 60
+
+[security.audit]
+enable_audit_logging = false
+encryption_enabled = false
+retention_days = 30
+enable_real_time_alerts = false
+compliance_frameworks = []
+
+[security.audit.storage_backend]
+File = { directory = "./audit" }
+
+[security.tls]
+enabled = false
+require_client_certificates = false
+cert_file = ""
+key_file = ""
+ca_file = ""
+
+[security.compliance]
+frameworks = []
+encryption_at_rest = false
+encryption_in_transit = false
+"""
 # Harness-side pacing cap, NOT a server limit: the REST default allows 64MB
 # bodies (rest/server.rs max_request_size_mb). Keeping batches ~1.8MB paces
 # ingest at a steady, retryable granularity instead of shipping a few giant
@@ -103,6 +184,23 @@ class BedError(RuntimeError):
 # ── HTTP helpers ────────────────────────────────────────────────────────────
 
 
+API_KEY_BY_TENANT: dict[str, str] = {
+    "sc6-perf-a": "sc6-key-a",
+    "sc6-perf-b": "sc6-key-b",
+    "sc6-bal": "sc6-key-bal",
+}
+DEFAULT_API_KEY = "sc6-key-default"
+
+
+def bench_api_key(tenant: str | None) -> str:
+    if tenant in (None, "", "default"):
+        return DEFAULT_API_KEY
+    key = API_KEY_BY_TENANT.get(tenant)
+    if key is None:
+        raise BedError(f"no bench API key configured for tenant {tenant!r}")
+    return key
+
+
 def request_json(
     url: str,
     method: str = "GET",
@@ -114,6 +212,7 @@ def request_json(
     headers = {} if data is None else {"Content-Type": "application/json"}
     if tenant is not None:
         headers["X-Tenant-ID"] = tenant
+    headers["Authorization"] = f"API-Key {bench_api_key(tenant)}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = response.read()
@@ -133,6 +232,7 @@ def request_json_status(
     headers = {} if data is None else {"Content-Type": "application/json"}
     if tenant is not None:
         headers["X-Tenant-ID"] = tenant
+    headers["Authorization"] = f"API-Key {bench_api_key(tenant)}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -141,7 +241,7 @@ def request_json_status(
     except urllib.error.HTTPError as error:
         text = error.read().decode(errors="replace")
         status = error.code
-    except (TimeoutError, OSError) as error:
+    except (TimeoutError, OSError, http.client.HTTPException) as error:
         return 0, f"transport error: {error!r}", None
     try:
         return status, text, (json.loads(text) if text else None)
@@ -177,7 +277,7 @@ def post_batch_with_retry(
                 raise
             retry_counts[error.code] = retry_counts.get(error.code, 0) + 1
             time.sleep(min(10.0, 0.25 * (2**attempt)))
-        except (TimeoutError, OSError) as error:
+        except (TimeoutError, OSError, http.client.HTTPException) as error:
             if attempt == INGEST_RETRIES - 1:
                 raise BedError(
                     f"batch insert failed after retries: {error!r}"
@@ -189,7 +289,11 @@ def post_batch_with_retry(
 def scrape(server: str) -> dict[str, float]:
     """Sum every sample of each counter (process-global; cross-check only —
     per-tenant attribution comes from the per-query search_plan_trace)."""
-    with urllib.request.urlopen(server + "/metrics/prometheus", timeout=30) as response:
+    request = urllib.request.Request(
+        server + "/metrics/prometheus",
+        headers={"Authorization": f"API-Key {DEFAULT_API_KEY}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
         text = response.read().decode()
     totals: dict[str, float] = {}
     for raw_line in text.splitlines():
@@ -213,7 +317,11 @@ def metric_delta(before: dict[str, float], after: dict[str, float], name: str) -
 
 def labelled_wal_bytes(server: str, collection_id: str) -> float | None:
     """The collection's unflushed-WAL gauge, or None when not exposed."""
-    with urllib.request.urlopen(server + "/metrics/prometheus", timeout=30) as response:
+    request = urllib.request.Request(
+        server + "/metrics/prometheus",
+        headers={"Authorization": f"API-Key {DEFAULT_API_KEY}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
         text = response.read().decode()
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -517,10 +625,12 @@ def percentile(sorted_values: list[float], fraction: float) -> float:
 
 
 def wait_for_port_free(port: int, timeout: float = 120.0) -> None:
-    """Every port the server will bind must be free: the unified port plus
-    gRPC/Flight/pgwire (+1..+3) and the internal mux (+10001) — a contended
-    satellite port fails the server mid-startup, not this check."""
-    needed = [port, port + 1, port + 2, port + 3, port + INTERNAL_MUX_OFFSET]
+    """Every port the server will bind in unified_mode must be free: the
+    unified listener (port) plus the derived internal REST (+10000) and
+    internal gRPC/Flight mux (+10001) listeners (MultiServer::start_unified;
+    pgwire is disabled on this REST-only bed). A contended internal port fails
+    the server mid-startup, not this check."""
+    needed = [port, port + INTERNAL_REST_OFFSET, port + INTERNAL_MUX_OFFSET]
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         busy = []
@@ -618,42 +728,54 @@ class OwnedServer:
                 }
             )
         self.log_file = self.log_path.open("wb")
-        self.process = subprocess.Popen(
-            [str(self.binary), "-c", str(self.config)],
-            cwd=str(self.log_path.parent),
-            stdout=self.log_file,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise BedError(
-                    f"server exited with {self.process.returncode}; see {self.log_path}"
+        try:
+            self.process = subprocess.Popen(
+                [str(self.binary), "-c", str(self.config)],
+                cwd=str(self.log_path.parent),
+                stdout=self.log_file,
+                stderr=subprocess.STDOUT,
+                env=environment,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise BedError(
+                        f"server exited with {self.process.returncode}; "
+                        f"see {self.log_path}"
+                    )
+                status, _, _ = request_json_status(
+                    self.server + "/api/v2/collections/__liveness__",
+                    timeout=5,
+                    tenant="default",
                 )
-            try:
-                request_json(self.server + "/health/live", timeout=5)
-                return
-            except (OSError, urllib.error.URLError, json.JSONDecodeError):
+                if status in (200, 404):
+                    return
                 time.sleep(1.0)
-        raise BedError(f"server did not become live; see {self.log_path}")
+            # Never leak the server or log fd on a failed liveness wait (a
+            # leaked holder blocks the next run on held ports + access.lock).
+            raise BedError(f"server did not become live; see {self.log_path}")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if self.process is None:
-            return
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
-            try:
-                # Graceful shutdown flushes unflushed data; a SIGKILL mid-drain
-                # leaves a half-written bed that fails later (sift1m lesson).
-                self.process.wait(timeout=SHUTDOWN_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=10)
-        if self.log_file is not None:
-            self.log_file.close()
-        self.process = None
+        try:
+            if self.process is not None:
+                if self.process.poll() is None:
+                    self.process.send_signal(signal.SIGTERM)
+                    try:
+                        # Graceful shutdown flushes unflushed data; a SIGKILL
+                        # mid-drain leaves a half-written bed (sift1m lesson).
+                        self.process.wait(timeout=SHUTDOWN_GRACE_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=10)
+        finally:
+            self.process = None
+            if self.log_file is not None:
+                self.log_file.close()
+                self.log_file = None
 
 
 # ── Config emission ─────────────────────────────────────────────────────────
@@ -710,9 +832,10 @@ data_dir = "{data}"
 mode = "multi_tenant"
 default_tenant = "default"
 
-# Bench-local identity trust (the harness stamps X-Tenant-ID per request).
+{SECURITY_STANZA}
+# Every request carries a tenant-bound API-Key (data calls also send matching X-Tenant-ID).
 [security.tenant]
-header_trust = "open"
+header_trust = "authenticated-only"
 
 [storage]
 metadata_url = "file://{data / 'metadata'}"
@@ -757,7 +880,9 @@ unified_port = {port}
 rest_port = {port}
 grpc_port = {port + 1}
 arrow_flight_port = {port + 2}
-pg_port = {port + 3}
+# The soak is REST-only and pgwire cannot serve trust auth under an
+# enabled coordinator in multi-tenant mode (TD-PGWIRE-AUTH-1 boot gate).
+enable_pgwire = false
 internal_mux_port = {port + INTERNAL_MUX_OFFSET}
 
 [monitoring]
@@ -889,7 +1014,7 @@ def search_once(
         return QueryOutcome(
             (time.perf_counter() - started) * 1000.0, 0, 0, [], f"HTTP {error.code}"
         )
-    except (TimeoutError, OSError) as error:
+    except (TimeoutError, OSError, http.client.HTTPException) as error:
         return QueryOutcome(
             (time.perf_counter() - started) * 1000.0,
             0,
@@ -1089,10 +1214,16 @@ def wait_settled(
         # An absent per-collection gauge means no remaining unflushed WAL (the
         # registry removes the labelled sample on retirement) — quiescent.
         settled = wal_bytes is None or wal_bytes == 0.0
-        if record_count is not None:
+        # record_count is CONTEXT, not a gate, exactly as this function's
+        # docstring states: the REST counter is an Option the write path does
+        # not maintain (#1527), so it reports Some(0) forever and gating on it
+        # made settle unreachable (every run burned the full timeout). Keep the
+        # stronger assertion only when the server actually reports a count.
+        if record_count is not None and int(record_count) > 0:
             settled = settled and int(record_count) >= expected_rows
         if settled:
-            stable_since = stable_since or time.monotonic()
+            if stable_since is None:
+                stable_since = time.monotonic()
             if time.monotonic() - stable_since >= stable_secs:
                 return {
                     "settled": True,

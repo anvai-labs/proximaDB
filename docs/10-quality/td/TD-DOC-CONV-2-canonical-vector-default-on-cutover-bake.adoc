@@ -7,7 +7,7 @@
 |Status|**Partial: bake (all criteria MEASURED-PASS, #718 metering) and the DEFAULT-ON flip with kill-switch (#726) shipped; open: legacy `document_wal` retirement (step 4, owned by TD-DOC-RETIRE-1) and the post-cutover follow-ups listed below (tenant-attribution audit, 100k-scale projection test, real access-tier threading, read-side KOU).**
 |Priority|MEDIUM
 |Scope|FEAT
-|Relates to|ADR-009 / RELATIONAL_DOCUMENT_GRAPH_CONVERGENCE_2026_05_14.adoc; landed #698, #705, #709, #713, #718, #726. link:TD-DOC-CONV-1-canonical-document-point-get-filter-pushdown.adoc[TD-DOC-CONV-1], link:TD-DOC-RETIRE-1-legacy-document-wal-retirement.adoc[TD-DOC-RETIRE-1] (overlap: cutover step 4 — canonical there), link:TD-DOC-TENANT-1-document-structural-tenant-isolation.adoc[TD-DOC-TENANT-1]. Backing: `src/storage/document/service.rs` (`canonical_route`, `doc_canonical_vector_enabled`).
+|Relates to|ADR-009 / RELATIONAL_DOCUMENT_GRAPH_CONVERGENCE_2026_05_14.adoc; landed #698, #705, #709, #713, #718, #726. link:archive/TD-DOC-CONV-1-canonical-document-point-get-filter-pushdown.adoc[TD-DOC-CONV-1], link:TD-DOC-RETIRE-1-legacy-document-wal-retirement.adoc[TD-DOC-RETIRE-1] (overlap: cutover step 4 — canonical there), link:TD-DOC-TENANT-1-document-structural-tenant-isolation.adoc[TD-DOC-TENANT-1]. Backing: `src/storage/document/service.rs` (`canonical_route`, `doc_canonical_vector_enabled`).
 |===
 
 == History (shipped)

@@ -167,10 +167,26 @@ pub(super) async fn check_commit(
                         .any(|v| &v.puffin_file == ours)
                 }),
             };
-            if landed {
-                CommitCheck::Landed(successor)
-            } else {
-                CommitCheck::NotLanded
+            if !landed {
+                return CommitCheck::NotLanded;
+            }
+            // TD-SPINE-3 review M1c: metadata GC frees old slots, so a stale
+            // publisher can land BELOW the tip (and the bridge's orphan delete
+            // may have failed). Only a version on the table's line of history
+            // counts as landed; anything unproven keeps the parts and never
+            // flips the catalog.
+            match proximadb_iceberg_engine::below_tip_evidence(
+                bridge,
+                metadata_prefix,
+                successor,
+                None,
+            )
+            .await
+            {
+                proximadb_iceberg_engine::TipEvidence::AtTip
+                | proximadb_iceberg_engine::TipEvidence::BuiltOn => CommitCheck::Landed(successor),
+                proximadb_iceberg_engine::TipEvidence::NotBuiltOn { .. }
+                | proximadb_iceberg_engine::TipEvidence::Unknown => CommitCheck::Unknown,
             }
         }
         Err(_) => CommitCheck::Unknown,
@@ -379,9 +395,7 @@ pub(super) async fn gc_older_generations(
     first_err.map_or(Ok(deleted), Err)
 }
 
-/// Layout property recording the Iceberg metadata version a publication
-/// committed; versions only grow (create-only CAS), so it orders publications.
-pub(super) const METADATA_VERSION_PROPERTY: &str = "iceberg_metadata_version";
+pub(super) use proximadb_catalog::ICEBERG_METADATA_VERSION_PROPERTY as METADATA_VERSION_PROPERTY;
 
 fn metadata_version_of(layout: &proximadb_catalog::CatalogStorageLayout) -> Option<u64> {
     layout
@@ -448,6 +462,37 @@ pub(super) fn layout_is_newer(
         .filter(|l| l.name == incoming.name)
         .filter_map(metadata_version_of)
         .any(|theirs| theirs > ours)
+}
+
+/// What MATERIALIZE does to the catalog after its Iceberg commit (see
+/// [`plan_catalog_flip`]).
+#[derive(Debug)]
+pub(super) enum CatalogFlip {
+    /// Write these layouts (the incoming one upserted by name).
+    Flip(Vec<proximadb_catalog::CatalogStorageLayout>),
+    /// A newer publication already flipped the catalog: keep it.
+    Overtaken,
+    /// The current layouts could not be read: leave the catalog alone (fail
+    /// safe; the next MATERIALIZE reconciles it).
+    LayoutsUnreadable,
+}
+
+/// TD-SPINE-3 (deferred LOW): decide the catalog flip. `existing` is the
+/// table's current layouts, or `None` when the catalog read failed. With the
+/// layouts in hand the forward-only rule ([`layout_is_newer`]) decides.
+/// Without them nothing is written: "no layouts" must never stand in for "not
+/// overtaken" (a stale below-tip commit would move the catalog backwards), and
+/// writing the incoming layout into an empty list would drop other
+/// representations' layouts. Even a tip commit waits for the next MATERIALIZE.
+pub(super) fn plan_catalog_flip(
+    existing: Option<Vec<proximadb_catalog::CatalogStorageLayout>>,
+    incoming: proximadb_catalog::CatalogStorageLayout,
+) -> CatalogFlip {
+    match existing {
+        None => CatalogFlip::LayoutsUnreadable,
+        Some(existing) if layout_is_newer(&existing, &incoming) => CatalogFlip::Overtaken,
+        Some(existing) => CatalogFlip::Flip(super::upsert_storage_layout(existing, incoming)),
+    }
 }
 
 /// Held for a whole publication of one table in this process.
@@ -517,6 +562,42 @@ mod tests {
             "other layouts"
         );
         assert!(!layout_is_newer(&[], &layout(Some(0))));
+    }
+
+    /// TD-SPINE-3 deferred LOW: a failed catalog read must not be taken for
+    /// "no existing layouts": nothing is written, whatever the commit's
+    /// standing. With the layouts in hand the forward-only rule decides.
+    #[test]
+    fn an_unreadable_catalog_never_flips() {
+        let other = proximadb_catalog::CatalogStorageLayout {
+            name: "other".to_string(),
+            ..layout(Some(9))
+        };
+        assert!(matches!(
+            plan_catalog_flip(None, layout(Some(3))),
+            CatalogFlip::LayoutsUnreadable
+        ));
+        assert!(matches!(
+            plan_catalog_flip(Some(vec![layout(Some(5))]), layout(Some(3))),
+            CatalogFlip::Overtaken
+        ));
+        // Positive control: readable layouts flip, keeping other representations.
+        let CatalogFlip::Flip(layouts) =
+            plan_catalog_flip(Some(vec![other, layout(Some(2))]), layout(Some(3)))
+        else {
+            panic!("readable, older layouts must flip");
+        };
+        let flipped: Vec<(String, Option<u64>)> = layouts
+            .iter()
+            .map(|l| (l.name.clone(), metadata_version_of(l)))
+            .collect();
+        assert_eq!(
+            flipped,
+            vec![
+                ("other".to_string(), Some(9)),
+                ("parquet-snapshot".to_string(), Some(3))
+            ]
+        );
     }
 
     #[tokio::test]

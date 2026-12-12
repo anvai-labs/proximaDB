@@ -70,7 +70,6 @@ use proximadb_hardware_caps::HardwareCapabilities;
 ///
 /// ### Key Differentiators:
 /// - **vs SST**: Pure columnar (Parquet) vs hybrid columnar (ProximaBlocks), 10x better compression
-/// - **vs VIPER**: Progressive search vs full scan, 5x faster selective queries
 /// - **vs SWIFT**: Higher compression vs lower latency
 ///
 /// ### Performance Characteristics:
@@ -78,6 +77,29 @@ use proximadb_hardware_caps::HardwareCapabilities;
 /// - **Selective Query**: ~5-15ms (progressive filtering eliminates 95%+ candidates)
 /// - **Batch Scan**: ~50-200ms (full columnar scan with SIMD)
 /// - **Compression**: 8-12x (multiple quantization levels + ZSTD)
+///
+/// Per-row values of a `vector_fp32` column, accepting both Arrow list flavors
+/// the writers emit: `List` from the shared columnar path, and `FixedSizeList`
+/// from the Parquet factory.
+///
+/// Re-homed from the removed VIPER engine (ADR-093 S3), which shared the same
+/// Parquet schema via the common writer.
+fn list_row_values(
+    col: &dyn arrow_array::Array,
+    row_idx: usize,
+) -> Option<std::sync::Arc<dyn arrow_array::Array>> {
+    if let Some(list) = col.as_any().downcast_ref::<arrow_array::ListArray>() {
+        Some(list.value(row_idx))
+    } else if let Some(fixed) = col
+        .as_any()
+        .downcast_ref::<arrow_array::FixedSizeListArray>()
+    {
+        Some(fixed.value(row_idx))
+    } else {
+        None
+    }
+}
+
 pub struct NovaEngine {
     /// **Filesystem Factory**
     ///
@@ -1558,8 +1580,8 @@ impl UnifiedStorageFormat for NovaEngine {
         // it builds (see columnar_reader.rs), so it can't be used for MVCC
         // resolution or dead-record filtering. This reads the raw Arrow
         // columns directly instead, mirroring the pattern VIPER's own
-        // point-read and the shared compaction dedup
-        // (columnar_compaction.rs::deduplicate_arrow_batches) already use —
+        // point-read and the former shared compaction dedup (since removed)
+        // used —
         // NOT VIPER's dead-record check itself, which has its own bugs (see
         // TD-DSEFF-2): it compares the millisecond `expires_at` column
         // against `timestamp_micros()` (1000x unit mismatch) and skips
@@ -1600,7 +1622,8 @@ impl UnifiedStorageFormat for NovaEngine {
         // Resolve MVCC winner across ALL candidate rows in ALL files before
         // any liveness check — a delete is itself a newer version and must
         // be able to shadow an older live one (CLAUDE.md invariant 16d).
-        let mut best_match: Option<(VectorRecord, i64, i64)> = None; // (record, version, timestamp)
+        // (record, its position in the shared newest-copy order)
+        let mut best_match: Option<(VectorRecord, proximadb_records::VersionKey)> = None;
 
         for file_path in &files {
             let file_fs = self.filesystem.get_filesystem(file_path)?;
@@ -1659,9 +1682,7 @@ impl UnifiedStorageFormat for NovaEngine {
 
                     let vector_values = batch
                         .column_by_name(FIELD_VECTOR_FP32)
-                        .and_then(|col| {
-                            crate::storage::engines::viper::engine::list_row_values(col, row_idx)
-                        })
+                        .and_then(|col| list_row_values(col, row_idx))
                         .ok_or_else(|| anyhow!("Missing or invalid 'vector_fp32' column"))?;
                     let vector_float_array = vector_values
                         .as_any()
@@ -1802,15 +1823,26 @@ impl UnifiedStorageFormat for NovaEngine {
                         source,
                     };
 
+                    // The shared newest-copy order (TD-ENGINE-MVCC-1 /
+                    // TD-MVCC-ORDER-1), the same one search uses. This was
+                    // version-first, so a version-2 live copy beat a later
+                    // version-0 tombstone, and get-by-id returned a record that
+                    // search hides.
+                    let key = proximadb_records::VersionKey {
+                        updated_at_ns: if updated_at != 0 {
+                            updated_at.saturating_mul(1_000_000)
+                        } else {
+                            timestamp.saturating_mul(1_000_000)
+                        },
+                        tombstone: expires_at == Some(0),
+                        version: u64::try_from(version).unwrap_or(0),
+                    };
                     let is_better = match &best_match {
-                        Some((_, best_version, best_timestamp)) => {
-                            version > *best_version
-                                || (version == *best_version && timestamp > *best_timestamp)
-                        }
+                        Some((_, best_key)) => key.supersedes(best_key),
                         None => true,
                     };
                     if is_better {
-                        best_match = Some((record, version, timestamp));
+                        best_match = Some((record, key));
                     }
                 }
             }

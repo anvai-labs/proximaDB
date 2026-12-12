@@ -1,0 +1,570 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-CI-8: Merge-latency and coverage-evidence pilots (Azurite build split, nextest archives, Rust coverage seed, post-merge dedup)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial.** Phase 1 (artifact-free dependency edges, no-op release leg, local entry points) and Phase 2 (coverage-ratchet + lane-census evidence hardening, trigger gaps) shipped in the PR that filed this TD. The measurement-gated pilots below remain OPEN.
+| Priority | **HIGH.** Ten sampled Rust PRs took a median 40.8 min to `CI Success` (p90 62.4, max 80.1); the integration burn-down lane was last-to-finish in 6/10 runs and the Azurite restart job in 4/10. The coverage gates had two reproduced false-greens (empty report passed the ratchet; a compile-only test counted as executed).
+| Component | `.github/workflows/ci.yml`, `.github/workflows/qa-gate.yml`, `scripts/run_cloud_emulator_tests.sh`, `scripts/coverage_ratchet.py`, `scripts/check_ci_lane_coverage.py`, `scripts/ci_tree_reuse.py`
+| Relates to | link:TD-CITIER-2-promotion-reruns-identical-trees.adoc[TD-CITIER-2] (tree-reuse + the nextest-archive proposal §), link:TD-CI-1-rust-test-compile-bottleneck.adoc[TD-CI-1] (root-compile experiments + OOM ceiling), link:TD-LANECOV-1-never-run-integration-targets-that-fail.adoc[TD-LANECOV-1] (the never-run baseline this TD's census builds on), mandate #9 (CI tiers), mandate #10 (quality ratchets)
+|===
+
+== Evidence baseline (2026-11-20 review, `origin/develop` @ 4cd469982)
+
+Ten successful first-attempt PR runs, 2026-11-12..20 (run IDs 44675584157, 44673928844,
+43574708531, 43520001590, 43463106533, 43338817154, 43307859216, 43276839052,
+43168402312, 43150257467): median 40.8 min to `CI Success`, 380 runner-minutes per run,
+51 jobs-with-steps. The full measured table and the coverage findings live in the
+review report (`report/CI_BUILD_FEEDBACK_2026-11-20.md`, local-only).
+
+== Shipped in the filing PR (Phases 1–2)
+
+* **Artifact-free edges removed.** The six integration lanes (`storage`, `query`,
+  `graph`, `cluster`, `api`, `burndown`) no longer `needs: rust-build` — none downloads
+  its artifact; each compiles its own tests from the shared `dev-test` rust-cache shape
+  (same precedent as `rust-test`/`authz`, TD-CITIER-1). `benchmarks` and
+  `tpc-perf-ledger` lost the same edge. `ci_tree_reuse.py` groups updated: the two
+  build legs are separate EXACT groups with no declared dependents.
+* **No-op release leg eliminated.** `rust-build`'s dev/release matrix split into
+  `rust-build` (dev, always) + `rust-build-release` (medium-tier only, uploads the
+  server binary). A feat→develop PR no longer pays the release leg's setup steps.
+  `integration-test` requires BOTH results at the FULL tier; `rust-build-release`
+  joined `ci-success.needs`; neither build job is reused at the FULL tier.
+* **Evidence hardening.** `coverage_ratchet.py` rejects empty/malformed/zero-denominator
+  reports (exit 2), `check` gained `--require-components` (absent ⇒ FAIL, not warn),
+  crate attribution is repo-relative via `--workspace-root` (apps/clients no longer
+  collapse into the root bucket). `check_ci_lane_coverage.py` excludes and counts
+  compile-only invocations (`--no-run`, `--list`, `nextest list`) in run blocks AND
+  harvested script bodies. Tarpaulin's `|| echo continuing` swallow removed (failure is
+  now a visible red step under the job-level advisory). `sdk-coverage-ratchet` rejects a
+  missing report and a zero-test run.
+* **Trigger gaps closed.** `.config/nextest.toml` added to the `rust:`/`compile:`
+  filters; a `coverage_gate:` filter (ratchet script + committed baseline + its tests)
+  wired into `sdk-coverage-ratchet`'s `if:`.
+* **Local entry points fixed.** `build-server`/`server-start(-release)` select
+  `-p proximadb-server --bin proximadb-server` (they failed: default-members select
+  only the root package); `make release` no longer starts with `clean`;
+  `test-fast`'s fallback is serial (`TEST_THREADS` override) instead of in-process
+  parallel; new package-scoped `check-pkg`/`test-pkg`/`server-dev` targets;
+  `affected_crates.py` now includes untracked files. Timing labels added to the four
+  critical-path jobs.
+
+== Pilot 1: split and time the Azurite restart build (HIGH)
+
+The `object-store-restart-recovery` job spent 71 of 74 minutes in one combined
+build-and-test step in the review sample. Its current `--restart` scope builds
+two Azure targets at `CARGO_BUILD_JOBS=1`: the server integration test and the
+root lib-test. Run 44742091797 attempts 1 and 2 lost communication with their
+hosted runners during the combined step. Attempt 3 on the same commit passed:
+fixture setup took 54 s, the two builds took about 35 min in total, and all
+13 tests passed in about 58 s. The interrupted attempts have no phase logs, so
+their last active phase and the cause of the lost communication are unknown.
+
+1. Separate the two compiles, Azurite fixture bootstrap, and test execution into
+   distinct GitHub Actions steps with per-phase timeouts. Build logs record peak
+   RSS and wall time. Nextest runs the binaries named by the saved build metadata
+   on the same runner. The fixture uses the pinned MCR image on a dynamically
+   assigned loopback port and needs only the Azure CLI.
+   In run 44790988943, the server build passed before the hosted runner lost
+   communication during the root lib-test compile. Each suite now gets a fresh
+   runner and keeps its default features plus Azure. The required check and
+   promotion reuse both require evidence from the two runners.
+2. Pilot a higher-memory runner (pinned setup, more build jobs) for the two Azure build
+   shapes, cold and warm trees; record peak RSS, swap, disk and cost. The prior sccache
+   experiment on the root unit job hit the 16 GiB ceiling — measure before enabling.
+3. Reuse an Azure-enabled test archive only after proving fixture AND feature parity.
+4. Keep the process-boundary recovery proof (fresh local disks, catalog recovery, WAL
+   replay, cold read-back, warm manifests, spill/fencing) on affected PRs.
+
+== Pilot 2: build test binaries once (nextest archives, MEDIUM)
+
+Per link:TD-CITIER-2-promotion-reruns-identical-trees.adoc[TD-CITIER-2] §existing
+proposal: pilot archives on a bounded subset of burn-down targets. Time compile, pack,
+transfer, unpack, execute separately; compare discovered vs executed test IDs against
+the current lane; preserve serial/resource groups and fixtures. A local one-binary pilot
+passed 11/11 from an archive; hosted large-archive net savings are UNMEASURED. Expand
+only across groups sharing package set, features, profile, target, toolchain, native
+libraries and flags. Doctests stay separate. Reject missing/mismatched archives (tie to
+producing run, exact tree, configuration, checksum).
+
+== Pilot 3: seed the Rust coverage baseline, then flip the ratchet (MEDIUM)
+
+QA's `rust-coverage-ratchet` emits a seed artifact under `continue-on-error`; the
+baseline has no `rust:*` entries and Main's Tarpaulin job is advisory.
+
+1. Get one clean QA run to produce `rust-coverage-seed.json`; review per-crate numbers,
+   denominators and the build configuration; commit a scoped baseline via
+   `coverage_ratchet.py write`.
+2. Gate `check --require-components rust:proximadb,...` in qa-gate; only then remove
+   `continue-on-error`.
+3. Retire the duplicate Tarpaulin instrumented build after proving llvm-cov parity.
+
+== Pilot 4: post-merge dedup, consolidation, merge queue (LOW; after ≥30 comparable PR runs)
+
+* Compare equivalent code paths over ≥30 PR runs (Rust, storage/recovery, lockfile,
+  SDK, docs) before any lane-removal: time to `CI Success`, queue/setup, runner
+  minutes; include cancelled/superseded runs and reruns.
+* Reduce protected-branch push duplication (one writer per cache shape; coalesce
+  scheduled warming) only after there is trusted exact-tree evidence per lane —
+  the TD-CITIER-2 machinery, not a new one.
+* Shadow-compare the workspace `--lib --bins --tests` compile against the separate
+  lib/bin legs before consolidation.
+* Merge queue only after CI handles `merge_group` with explicit base/head and measured
+  latency under representative churn.
+
+== Rollout targets and rollback
+
+Pilot goal: 30-min median / 50-min p90 to `CI Success` on comparable Rust PRs, ≥20%
+lower median runner minutes, no reduction in required executed regression scenarios.
+Track docs-only, SDK-docs, ordinary Rust, restart-sensitive Rust, lockfile and
+promotions separately. **Roll back to the original lanes** if executed test IDs fall
+out or the new path loses on latency or reliability. A failing dev build or integration
+test must still fail the gate in every variant.
+
+== Redundancy census (2026-11-20, post-#2540 pass)
+
+Two read-only censuses (jobs, step-blocks) over ci.yml / qa-gate.yml / prerelease-ci.yml
+classified every overlap candidate as STRICTLY-SUBSUMED, PARTIAL-OVERLAP, or DISTINCT.
+
+**Eliminated in the filing PR (pure dedup, gate semantics unchanged):**
+
+* `rust-compile` lib leg — `--workspace --lib --bins --tests` is a strict target
+  superset of `--workspace --lib --bins` (same toolchain/sccache/`check` shape; the
+  test shape is the only cache writer). ~12 runner-min on every PR. Sole cost:
+  lib-only compile failures surface at ~21 min instead of ~12 (feedback latency,
+  not coverage).
+* `python-sdk-codegen-drift` folded into `python-lint` — identical
+  checkout/setup-python/`pip install -e ".[dev]"`, and the drift check's black/isort
+  are installed there anyway. ~5–7 min per Python PR; `python-lint` gate widened with
+  `openapi_spec` (the drift check's input; mandate #15).
+
+**Owner decisions — RESOLVED 2026-11-20 (implemented in the filing PR unless noted):**
+
+* **#1 coverage unification — DONE (llvm-cov wins).** ci.yml's Tarpaulin job
+  retired (advisory today; qa-gate's llvm-cov ratchet is the surviving metric and
+  the future gate — Pilot 3 unchanged for the baseline seeding).
+* **#3 SIFT double-ratchet — DONE (qa-gate wins outright).** The test harness's
+  DEFAULT floor is 0.90 (`tests/sift_pax_recall_ratchet_test.rs:34`), so
+  qa-gate's 100k/1000q run asserts STRICTLY more than ci.yml's 0.85@10k —
+  porting 0.85 would have weakened it. ci.yml's job is dispatch-only now; no
+  qa-gate change.
+* **#5 release-proof — DONE (FULL tier only).** `rust-build-release` gated to
+  `extensive`; the qa-tier 30–60-min unconsumed-artifact build is gone; the
+  release link/codegen proof runs at qa→main before the release cut.
+* **#6 rust-affected-fast — ALREADY SATISFIED.** The lane early-exits when no
+  eligible leaf crate changed (`exit 0` on empty selection); no edit needed.
+* **Pilot 3 — DONE (2026-11-21):** clean qa-gate dispatch (run
+  44876346830, ~95 min, all jobs green — also the aggregate's first runtime
+  validation: guards correctly skipped on dispatch, `QA Gate Success` green)
+  seeded `rust:proximadb = 65.7` into COVERAGE_BASELINE.json (sdk entry
+  preserved). The ratchet flipped REQUIRED: `continue-on-error` removed, the
+  aggregate's hard gate names its failure+cancelled, and the wiring guard
+  pins the former-advisory split (`ADVISORY_JOBS` emptied; new
+  `test_formerly_advisory_jobs_are_now_required`). Below-target is a WARNING
+  for baselined components, so 65.7 gates as a floor of 65.2 (tolerance 0.5)
+  and ratchets up over time. Negative controls verified: at-seed PASS,
+  −0.7% FAIL. Duplicate Tarpaulin build already retired (#2548).
+* **Pilot 4 slice 1 — DONE (2026-11-21):** qa-gate.yml gained a
+  `qa-gate-summary` aggregate (context **"QA Gate Success"**) requiring every
+  qa-gate job green (skipped⇒pass), with the coverage ratchet advisory
+  (failure non-blocking, cancelled gating) until Pilot 3 seeds the rust
+  baseline. Wiring pinned by `tests/scripts/test_qa_gate_summary.py`
+  (`make qa-gate-summary-check`, in work-commit-check). Branch protection on
+  qa/main updated to require `["CI Success", "QA Gate Success"]` in the same
+  window — until that flip, the aggregate is a shadow. **#2 restart
+  subsumption is now UNBLOCKED once the protection flip is verified.**
+
+* **#2 restart subsumption — DONE (2026-11-21), precondition satisfied first.**
+  The protection flip (#2550) made qa-gate's `objstore-restart-qa-tier`
+  REQUIRED; ci.yml's restart job dropped its medium-tier arm (feat→develop
+  path-gated early proof only), and the qa `--qa` scope absorbed the four
+  TD-CACHE-7/spill lib contracts INTACT — same `--features azure`, same
+  ignored-only selection, same adls:// endpoint family (census correction:
+  the "near-free incremental" claim was wrong — lib-test is a distinct
+  codegen unit, the real cost is one azure lib-test build per qa run,
+  recorded against TD-OBJSTORE-5's budget ratchet). Net ~100
+  runner-min/develop→qa. The original ~130-min estimate overstated ci.yml's
+  azure arm saving; the qa scope's growth is accounted above. **BLOCKED
+  period (2026-11-20 → 2026-11-21):** precondition was false until the
+  protection flip (see the finding under the decision table).
+* **#4 coverage-on-python-test — REJECTED (2026-11-21), experiment recorded.**
+  Local parity experiment (isolated venv; Run A = current single-process
+  ratchet semantics: 4,905 passed / 1 failed, 3m14s; Run B = per-file
+  COVERAGE_FILE + combine): (a) pytest-cov's engine does NOT honor per-file
+  COVERAGE_FILE — `coverage combine` received zero data files, so the
+  proposed mechanism needs different engineering (parallel=true suffixing or
+  xdist-style distributed coverage); (b) 11 test files FAIL under the
+  ratchet's env (PROXIMADB_TEST_FORCE_FALLBACK_EMBEDDINGS + marker filters)
+  in per-file isolation while passing in python-test's own per-file loop —
+  riding coverage on python-test couples pass/fail sets and the coverage
+  denominator to instrumentation in exactly the way the separate-jobs design
+  avoids. The ~6-min/Python-PR saving does not justify that coupling; the
+  separate sdk-coverage-ratchet job stays. This CLOSES the owner-decision
+  table: 1/3/5 landed (#2548), 2 landed (#2555), 4 rejected with data,
+  6 already satisfied.
+
+
+|===
+| # | Candidate | Saving | Semantics change |
+| 1 | ci.yml `rust-coverage` (tarpaulin) vs qa-gate `rust-coverage-ratchet` (llvm-cov) both instrument the same lib at qa→main | 80–150 min/promotion | tarpaulin vs llvm-cov measure different percentages; floor + future rust baseline must be re-seeded against one metric (= Pilot 3) |
+| 2 | qa-gate `--qa` restart scope ⊇ ci.yml restart job except 4 TD-CACHE-7 lib tests | ~130 min/promotion | promotion proof moves from `CI Success` to qa-gate required check; verify branch protection lists qa-gate jobs |
+| 4 | SIFT ratchet runs at two scales at promotion | ~32 min/promotion | floors differ (10k/0.85 vs 100k/dataset) — pick the governing assertion |
+| 5ii | coverage rides `python-test` via per-file COVERAGE_FILE + `coverage combine` | ~6 min/python PR | ratchet exclusions would also stop gating pass/fail unless only cov flags are conditioned |
+| 8 | `rust-build-release` at develop→qa builds an artifact nobody downloads | 30–60 min/promotion | option (ii) drops the qa-tier release-compile proof |
+| 10 | `rust-affected-fast` duplicates `rust-test` unit signal (advisory) | ≤10 min/rust PR | loses early leaf-crate feedback |
+|===
+
+**Verified DISTINCT — do not re-litigate:** clippy vs check artifacts (different
+drivers), mlflow REST-conformance vs mlflow-s3-seam, feature-matrix legs
+(TD-CAT-8), benchmarks/tpc-ledger/sift (different targets/tiers/shapes),
+chunking vs unit dirs, Trivy vs cargo-audit, connectors vs lanes. No dead jobs.
+
+**Step-block fold (SHIPPED in the filing PR, ci.yml scope):** `.github/actions/rust-setup`
+composite created (pinned toolchain + optional apt/nextest + optional
+rust-cache with prefix-key "v2-rust" hardcoded; the CALLER owns
+actions/checkout — a LOCAL composite is loaded from the workspace and cannot
+run before checkout, which the first CI run of the fold proved the hard way
+(30 instant "Can't find 'action.yml'" failures)); 30 of ci.yml's 31 rust-cache triples
+converted (3 bail-outs kept inline where unique steps — Java setup, Python-dep
+installs — sit inside the span; 1 conditional bare-form site stays inline), plus the
+toolchain-only trio (rust-format/rust-security/rust-sdk-lint) as cache-less callers.
+~480 duplicated lines → 30 × ~7. Per-site policy (shared-key, save-if,
+add-job-id-key) still enforced at each call site by
+`check_deterministic_commit_contract.py`, retargeted to match the composite form;
+new `check_rust_setup_action` pins the action-file constants against drive-by
+edits; `.github/actions/**` added to the `rust:`/`compile:` selfdef filters;
+composite-form fixtures added to the contract tests. qa-gate.yml / prerelease-ci.yml
+conversion DEFERRED (their prefix-key-v1 shapes without shared-key/save-if have
+different cache semantics — a deliberate separate change). ~0 wall-clock delta by
+design; the payoff is single-point maintenance.
+
+Original fold plan for reference: 38 copies of the checkout+toolchain+rust-cache
+triple, 40 apt blocks, 7 reclaim + 8 swap blocks → 4 composite actions
+(`rust-setup`, `runner-prep`, `python-setup`, `dockerhub-login`). ~0 wall-clock delta;
+the payoff is single-point maintenance (40+ sites → 1). HARD PREREQUISITE: retarget
+`check_deterministic_commit_contract.py` to match the composite call sites, assert the
+action file keeps prefix-key/add-job-id-key/env-step-level invariants (else the gate
+fails vacuously or goes silently blind), add contract fixtures for the composite form,
+and add `.github/actions/**` to the selfdef filter groups. Timing pairs stay inline;
+reclaim/swap ordering (pre-checkout) means a local composite only works placed after
+checkout — functionally safe, preserve if deemed semantic.
+
+
+== Reliability ledger
+
+* **2026-11-20, PR #2546**: `feature-matrix-enterprise-catalogs` died 3× at
+  77–81 min with "hosted runner lost communication", always inside the
+  `serve enterprise-catalog tests` step (attempt 3's step timing: warm-cache
+  `cargo check` 9.4 min → serve step hung ~65+ min → runner death; logs
+  unrecoverable, BlobNotFound — runner death prevents upload). Same tree's
+  ~60 other jobs green. The job passed at 36.5 min earlier the same day
+  (#2540 run) and at ~25–30 min in #2541's run — no Rust delta between those
+  trees and this one. Incident recorded per the acceptance criteria's
+  "include rerun attempts in the reliability view"; NOT counted against the
+  fold's first-attempt record (the fold's two genuine defects — checkout
+  before local composite, undeclared input — were caught by guards on
+  earlier runs of this same PR and fixed pre-merge).
+
+=== Enterprise catalog build review (2026-11-22)
+
+Three successful jobs spent 8m58s–14m13s checking root test targets,
+21m59s–25m36s building the linked root unit-test binary, and
+5m03s–5m48s in enterprise Clippy. The 258–262 selected catalog tests
+executed in 0.44–0.78 seconds. The enterprise gate covers different
+contracts in its three steps. The wide check includes eligible integration
+targets (239 at the reviewed head), the filtered run exercises the actual
+serving contract, and Clippy runs its lint driver. All three already
+share one runner and one Cargo target directory.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/44911190081/job/136867576144[Warm job],
+link:https://github.com/anvai-labs/proximaDB/actions/runs/44833310990/job/136623878109[second warm job], and
+link:https://github.com/anvai-labs/proximaDB/actions/runs/44790112122/job/136475929059[cold job].
+
+On PR #2562, attempt 1 passed its check in 7m42s and then lost its runner
+66m20s into the combined build/run step. The runner supplied no job log.
+Two attempts of another PR that day reported the same GitHub communication
+error. The initial evidence establishes where the time went on successful
+runs and where the failed runner was last seen. Its peak RSS, swap usage,
+last compiler process and cause of death are unknown. On the same PR head,
+the default-feature unit job used one Cargo build job, built in 33m30s and
+ran 7,090 tests in 121s. Its features and cache differ from enterprise.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45030315199/job/137232860664[Enterprise attempt 1],
+link:https://github.com/anvai-labs/proximaDB/actions/runs/44991252452/job/137131221523[another runner loss], and
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45030315199/job/137232861384[same-head unit job].
+
+The failed-job retry on the identical #2562 head succeeded using the
+original workflow. Its type check took 9m17s, its test build 26m33s, and
+Clippy 4m54s. Libtest executed 262 catalog tests in 1.03s and filtered
+out 6,849 other tests in the linked harness. The runner restored a
+1.23 GB cache and reported 15 GiB RAM and 14 GiB configured swap before
+the check. This supplies an unchanged-workflow control for the trial.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45030315199/job/137254141372[Successful enterprise retry].
+
+. *First trial.* Cap Cargo at one job for building and serving the test
+  binary. Leave the broad check, Clippy and coverage intact. Separate the
+  build and execution timestamps on the same runner. Compare fresh and
+  warm runs under one and two compiler jobs before raising the limit.
+  GNU time reports maximum process RSS. Minute samples report host available memory, swap and paging, the
+  four largest compiler/linker RSS values in KiB, and each rustc crate
+  name. Readable v2 cgroup counters report usage, high-water marks,
+  OOM events and pressure during the build. A group
+  can include earlier steps or other processes. Runner loss can prevent
+  log upload.
+. *Reuse dependencies where it pays.* The enterprise job restores the
+  read-only `check` shape. A check produces metadata and codegen still
+  has to produce a linkable test executable. Two check-cache hits logged
+  667 Cargo compilation lines during the build, compared with 670 on a
+  miss. Compare `check` and `dev-test` on the same SHA, with restore time,
+  total compile, lint and runner-minutes. A shared cache key or a job
+  dependency alone cannot deliver a specific binary.
+  link:https://doc.rust-lang.org/cargo/commands/cargo-check.html[Cargo check semantics].
+. *Archive only for compatible consumers.* For integration suites that
+  share a binary, pilot one nextest archive per exact tree, lockfile,
+  toolchain, target, features, build profile and flags. Match runtime
+  libraries, fixtures and executed test IDs. Include packing, transfer,
+  restore and added critical-path waits in the comparison. The current
+  enterprise executable has one subsecond consumer. Run it beside the
+  producer. Default and enterprise builds exercise different feature
+  behavior and require distinct evidence.
+  link:https://nexte.st/docs/ci-features/archiving/[Nextest archives].
+. *Reduce the link input.* Candidate refactor: run catalog implementation
+  tests in `proximadb-catalog` with the Unity, Polaris and Delta features.
+  Move the production REST mount, authorization and failure cases to a
+  focused root integration target. Demonstrate executed test-ID and
+  behavior parity, including feature-disabled cases, before retiring
+  any root-harness coverage. Compare largest process RSS and whole-job
+  memory high-water marks because one rustc/link can exceed the available
+  memory even with Cargo concurrency capped at one.
+
+=== CI build cost and dependency audit on develop a0a084d5a
+
+*Keep correctness gates required when selected.* The enterprise check exercises
+catalog test targets, feature-enabled REST behavior and lint. On #2563 GitHub
+reported loss of contact with its hosted runner during the combined build/test
+step. The preceding check succeeded. The required aggregate correctly failed.
+No OOM counter or compiler failure survived that attempt. A retry of the same
+lane on #2565 succeeded on unchanged code. Its URL lockfile change and #2563's
+both matched the enterprise selector. An optional check would allow a broken
+catalog route to land. Keep exploratory timing comparisons advisory until a
+repeatable baseline can support a regression limit.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45057408698/job/137338489857[#2563 runner loss] and
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45058443254/job/137342002619[#2565 retry].
+
+[cols="2,2,3",options="header"]
+|===
+| Measured work on #2562, first attempt | Runner time | Decision
+| Seven default-feature integration lanes
+| 134.7 min combined, including 99.4 min in their first Cargo builds
+| Pilot shared compilation for cluster and API. Keep query/storage stack sizes, ignored replays, authz features and fixture isolation intact.
+| Cluster and API together
+| 29.8 min. First builds took 13m49s and 12m59s.
+| One checkout, cache restore and target directory. Run both lists in separate steps on one runner. Each failure fails the gate. Reuse requires a successful combined job.
+| Seventeen other feature-matrix jobs
+| 137.4 min combined. ONNX/CDC/DuckDB took 26.6 min.
+| Retain distinct feature combinations. Shadow affected-package and reverse-dependency selection for narrow PRs. Broad changes and promotions still need full coverage.
+| Burn-down integration suite
+| Build 17m24s, execute 642 tests across 68 binaries in 5m51s.
+| Include build, archive compression, transfer, runner disk and queue time before splitting this suite.
+| Query lane
+| All 29 query-cache cases ran three times under identical settings.
+| Deduplicate overlapping globs in first-match order. Keep the facade zero-test guard. All 12 distinct query invocations are preserved.
+|===
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45030315199[Source run].
+Times are summed job spans. Parallel jobs overlap on the PR clock. The retained
+first-attempt logs account for 437.8 runner-minutes plus 75.0 minutes recorded for
+the enterprise job whose log was lost. The burn-down and cluster/API rows are
+subsets of the seven lanes.
+
+*Thought experiment for cluster and API.* Let S be the common compilation
+time avoided on the second suite. Holding other durations fixed, a serial
+combined job costs approximately 29.8 − S minutes. Sharing the entire shorter
+first build would put S at 12m59s. Each suite still links its own test targets,
+so the measured saving can be smaller. On that run the unit job took 38m43s,
+which leaves room to reduce runner-minutes without lengthening the PR.
+Compare the combined job with both old jobs across similar cache states. Check
+the 18 API and 127 cluster case IDs from this sample, time to the aggregate,
+failures and memory high-water marks before extending the pattern.
+
+==== Cargo build graph
+
+Counted unique package IDs with Cargo 1.100 on x86_64 Linux. The starting root
+default graph has 761 normal/build packages, 799 with dev edges. Enterprise has
+763 and 801 respectively. The two extra packages in the enterprise test graph
+are `hyper-tls` and `tokio-native-tls`. Features also change code inside existing
+packages. The standalone catalog with Unity, Polaris and Delta features has
+345 packages including dev edges. The root also pulls 30 DataFusion packages.
+The bundled DuckDB, ONNX runtime and AWS SDK are already outside this enterprise
+graph. Preserve their explicit feature lanes.
+
+Audited the root crate's 262 normal, seven build and eleven dev declarations
+and screened the manifests and Rust targets of 153 workspace packages. Literal
+absence is a lead for checking generated code, Cargo features, targets, renamed
+libraries and owners. The root build script uses only the standard library.
+Remove its seven host edges, including the duplicate Avro compilation.
+The proto crate retains its regeneration dependency, and the reader retains
+runtime Avro. Remove unused `flume` and `tracing-appender` root edges. The server
+application owns its logging appender. Neither the root nor the block-format
+crate imports `proptest` in any Rust target, so their dev edges can also go.
+The remaining integration and bench dependencies have concrete consumers.
+For example, the OIDC unit tests use `httpmock`.
+
+For the enterprise root unit-test binary the plan falls from *1,018 to 970
+Cargo units*, and from 801 to 789 package IDs. A unit can be a crate, build
+script, or alternate feature/profile compilation. These counts describe work
+Cargo plans. A cache hit can satisfy a unit immediately.
+
+[cols="3,1,1,2",options="header"]
+|===
+| Local manifest experiment | Units | Packages | Root build modes
+| Applied cleanup | 970 | 789 | Test and normal library
+| Embedded test and benchmark ownership | 968 | 788 | Test only
+| Isolate Criterion benchmarks | 956 | 775 | Test and normal library
+| Both moves | 954 | 774 | Test only
+|===
+
+The root used to dev-depend on `proximadb-embedded`, which pulled the normal
+root library into the unit-test build. The embedded package now owns its
+eleven integration targets and three benchmark targets. The enterprise unit
+plan verifies 968 units and a single root test compilation. Criterion remains
+a dependency of both packages because each has benchmarks that use it. The
+Criterion-only and combined rows model separate benchmark packaging.
+
+Storage, graph, burn-down and QA lanes still select the same moved targets.
+The ABAC lane explicitly checks the embedded package against the ABAC-enabled
+root. The experimental-engine matrix also compiles its embedded tests.
+The root minimal-feature lane now checks the library with defaults disabled.
+The old dev dependency enabled AXIS through the embedded package, which
+masked unguarded AXIS imports in default integration targets. The workspace
+lane still compiles those targets with the default features.
+Run a moved target with `cargo test -p proximadb-embedded --test <target>`
+or `cargo bench -p proximadb-embedded --bench <target>`.
+
+Before the migration, a warm-dependency local probe at one Cargo job
+measured 5m40s and 11.05 GiB peak RSS for the normal root library. The
+separate root test build took 6m20s and 15.01 GiB peak RSS. The migration
+removes the first compilation from the unit lane. The test harness still
+sets the per-process memory budget. Compare hosted step durations, cache
+hits and memory across equivalent runs in
+link:https://github.com/anvai-labs/proximaDB/issues/2568[#2568] before
+changing the enterprise Cargo job limit.
+
+Run `cargo tree --locked -p proximadb -e normal,build,dev --features enterprise-catalogs`
+to inspect package paths. On the pinned toolchain, the local diagnostic
+`RUSTC_BOOTSTRAP=1 cargo test --locked -p proximadb --lib --features enterprise-catalogs -Z unstable-options --unit-graph`
+emits the build plan without compiling. Count `units` and distinct `pkg_id`
+values. The hosted build keeps the standard stable Cargo invocation and
+uploads its Cargo timing report. Compare healthy runs under one and two build
+jobs with the same inputs and cache provenance. Treat maximum RSS for one
+process and the runner's cgroup peak as separate measurements.
+
+==== Feature matrix memory isolation
+
+The original feature matrix inherited the workspace's five Cargo jobs and
+allocated no additional swap. The root unit and enterprise binary-build
+steps use one Cargo job and add a 12 GiB swap file. A successful enterprise
+runner reported 14 GiB total swap after setup. Burn-down also adds 12 GiB
+and uses two Cargo jobs for its linked test targets. The feature-matrix
+jobs type-check the normal root library and test harness, so the correction
+separates their memory peaks. Each staged job also allocates a
+10 GiB swap file on `/mnt` as runner headroom and logs processor count,
+RAM and swap after setup.
+
+On #2570, the OLTP integrity, experimental engines, cold deletion vectors
+and TurboQuant checks repeatedly failed during `cargo check --tests`.
+Several attempts logged a runner shutdown or ended without job logs. Reproducing the TurboQuant leg with four CPUs,
+15 GiB of RAM and 2 GiB of swap exhausted both budgets with either five or
+two Cargo jobs. The kernel identified `rustc` as the victim in both cgroups.
+The last sample before the five-job kill showed the normal root library at
+6.67 GiB RSS and the root unit-test harness at 8.45 GiB RSS at the same time.
+The hosted shutdown logs do not contain a matching kernel record.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45089139210/attempts/3[Hosted attempt].
+
+[cols="3,1,1,1,2",options="header"]
+|===
+| Cold TurboQuant root check | Elapsed | Cgroup RAM peak | Swap peak | Outcome
+| Full `--tests`, five Cargo jobs | 7m15s* | 15.00 GiB | 2.00 GiB | Kernel OOM kill
+| Full `--tests`, two Cargo jobs | 9m45s* | 15.00 GiB | 2.00 GiB | Kernel OOM kill
+| Full `--tests`, one Cargo job | 19m17s | 11.92 GiB | 0 | Passed
+| Staged, four jobs then two | 10m22s | 11.90 GiB | 0 | Passed
+|===
+
+The starred times end at the last recorded sample before termination.
+The successful staged TurboQuant check also compiled all five companion
+packages. These are local checks on Linux with the Rust 1.100 toolchain
+and a cold target directory for each row. Registry sources were already
+available offline. The local limits approximate the runner. The root
+warmup and final check took 6m23s and 3m58s. Cargo recorded the normal
+root library only in the warmup and the test harness only in the final
+phase.
+
+The four affected jobs now complete the normal root check first. The
+`embedded_service_profile` integration target activates the same dev-dependency
+graph as `--tests` while leaving the unit-test harness out of the first
+invocation. A library-only check would resolve a different graph.
+The second invocation retains `--tests` and uses two Cargo jobs.
+The root test harness can then overlap a smaller integration check.
+The existing per-package checks still cover embedded engines and all five
+TurboQuant companion packages. Cold unit graphs matched the normal library
+and the selected integration target between the two invocations for each
+affected feature.
+
+The experimental ledger check also shut down on the hosted run and its
+failed-job retry. The five-job check reproduced a kernel OOM in a cold local
+cgroup with four CPUs, 15 GiB of RAM and 2 GiB of swap. Both budgets were
+exhausted while the normal library and root test harness were running. The
+last sample showed 6.62 GiB and 8.53 GiB of process RSS respectively.
+The kernel identified `rustc` as the victim. The ledger leg now uses the same
+staging with the same `--features experimental-ledger` and full `--tests`
+coverage. link:https://github.com/anvai-labs/proximaDB/actions/runs/45118740213/job/137541561865[Hosted retry].
+
+The ONNX, CDC and DuckDB leg reproduced the same local kernel OOM at
+15 GiB of RAM and nearly 2 GiB of swap in the last sample. Its normal
+library and test harness were active at the same time, with 7.00 GiB and
+8.55 GiB of RSS respectively. This control reused dependency metadata
+from the ledger comparison and compiled the ONNX and bundled
+DuckDB dependencies for the first time in that target directory.
+The staged lane retains the full feature check and its separate ONNX
+runtime test step.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45118740213/job/137541562106[Hosted retry].
+
+The cluster leg lost its hosted runner on two different PR heads. The
+five-job local control also exhausted 15 GiB of RAM and 2 GiB of swap.
+The last sample showed the normal library at 6.63 GiB RSS and the unit
+test harness at 8.60 GiB RSS. The kernel identified `rustc` as the OOM
+victim. The cluster leg now stages the same feature and test targets.
+link:https://github.com/anvai-labs/proximaDB/actions/runs/45177446635/job/137703469388[Hosted check].
+
+The staged legs passed in separate four-CPU cgroups with 13 GiB
+of RAM and swap disabled. The targets reused dependency metadata from the
+failed controls or earlier constrained checks. There were no OOM events.
+
+[cols="2,1,1",options="header"]
+|===
+| Full feature leg under 13 GiB without swap | Elapsed | Cgroup RAM peak
+| OLTP integrity | 10m42s | 11.33 GiB
+| Cold deletion vectors | 10m16s | 10.84 GiB
+| Experimental engines, including embedded | 13m29s | 11.24 GiB
+| TurboQuant, including companion packages | 12m57s | 11.33 GiB
+| Experimental ledger | 7m17s | 11.43 GiB
+| ONNX, CDC and DuckDB | 7m03s | 10.99 GiB
+| Cluster | 7m35s | 11.31 GiB
+|===
+
+Use a fresh `CARGO_TARGET_DIR` for each cold comparison, then reuse the same
+directory between phases. This example covers the root portion of the
+TurboQuant leg. Choose four available CPU IDs for `taskset`.
+
+[source,bash]
+----
+export CARGO_TARGET_DIR="$(mktemp -d)"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+systemd-run --user --scope --collect \
+  -p MemoryMax=15G -p MemorySwapMax=2G -p CPUQuota=400% \
+  taskset -c 0,2,4,6 bash -ec '
+    cargo check --locked --timings --jobs 4 -p proximadb \
+      --features experimental-turboquant --lib --test embedded_service_profile
+    cargo check --locked --timings --jobs 2 -p proximadb \
+      --features experimental-turboquant --tests
+  '
+----

@@ -46,12 +46,44 @@ mod legacy_policy_tests;
 /// failure for the generation fence.
 const MIN_PRUNE_KEEP_K: usize = 2;
 
+/// Whether automatic `PMHEAD` versioned-head provisioning and mixed-read
+/// upgrade is enabled for control-plane manifest committers
+/// (`PROXIMADB_MANIFEST_VERSIONED_HEAD`, default OFF; truthy =
+/// `1`/`true`/`on`/`yes`, case-insensitive).
+pub fn manifest_versioned_head_enabled() -> bool {
+    std::env::var("PROXIMADB_MANIFEST_VERSIONED_HEAD")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// Required interpretation of unmarked historical bytes. Never infer this from
 /// payload contents; current lease/catalog callers declare GenerationPrefixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LegacyEncoding {
     Plain,
     GenerationPrefixed,
+}
+
+/// One verified read of the versioned publication head, including an empty head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedManifestHead {
+    /// Persisted identity of this authority. Reopened callers can compare it with
+    /// an independent durable witness before trusting the snapshot.
+    pub authority: [u8; 16],
+    pub snapshot: Option<VersionedManifestSnapshot>,
+}
+
+/// Revision, writer generation, and opaque payload read from the same head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedManifestSnapshot {
+    pub version: u64,
+    pub generation: u64,
+    pub payload: Bytes,
 }
 
 /// Atomic, optimistic-concurrency manifest committer over a [`ProximaObjectStore`].
@@ -62,9 +94,14 @@ pub struct ManifestCommitter {
     store: ProximaObjectStore,
     prefix: String,
     // Pinned on explicit provisioning/open or detection of a persisted authority.
-    // Format creation/migration remains explicit, never default-on.
+    // Format creation/migration remains opt-in (never default-on).
     authority: std::sync::OnceLock<[u8; 16]>,
     legacy_encoding: LegacyEncoding,
+    /// When enabled and `store.supports_conditional_replace()` is true, writes
+    /// automatically provision `PMHEAD` on empty prefixes or upgrade legacy
+    /// `v{N}.manifest` logs (preserving source files) before committing into
+    /// `_publication.head`.
+    auto_versioned_head: bool,
 }
 
 impl ManifestCommitter {
@@ -80,6 +117,7 @@ impl ManifestCommitter {
             prefix,
             authority: std::sync::OnceLock::new(),
             legacy_encoding: LegacyEncoding::Plain,
+            auto_versioned_head: false,
         }
     }
 
@@ -90,8 +128,38 @@ impl ManifestCommitter {
         self
     }
 
-    fn decode_legacy(&self, bytes: &Bytes) -> Result<(u64, Bytes), StorageError> {
-        match self.legacy_encoding {
+    /// Enable or disable automatic `PMHEAD` versioned-head provisioning and
+    /// mixed-read upgrade on write when the backing object store supports
+    /// conditional replacement (`ProximaObjectStore::supports_conditional_replace`).
+    ///
+    /// On stores without conditional replacement (e.g. `LocalFileSystem`),
+    /// writes cleanly fall back to legacy `v{N}.manifest` without creating
+    /// `_publication.format` or corrupting state.
+    pub fn with_auto_versioned_head(mut self, enabled: bool) -> Self {
+        self.auto_versioned_head = enabled;
+        self
+    }
+
+    /// Whether this handle has pinned a persisted `PMHEAD` authority.
+    pub fn is_versioned_head(&self) -> bool {
+        self.authority.get().is_some()
+    }
+
+    /// Whether the underlying object store supports conditional replacement
+    /// (`PutMode::Update`).
+    pub fn supports_conditional_replace(&self) -> bool {
+        self.store.supports_conditional_replace()
+    }
+
+    pub(super) fn decode_legacy(&self, bytes: &Bytes) -> Result<(u64, Bytes), StorageError> {
+        Self::decode_legacy_with_encoding(self.legacy_encoding, bytes)
+    }
+
+    pub(super) fn decode_legacy_with_encoding(
+        encoding: LegacyEncoding,
+        bytes: &Bytes,
+    ) -> Result<(u64, Bytes), StorageError> {
+        match encoding {
             LegacyEncoding::Plain => Ok((0, bytes.clone())),
             LegacyEncoding::GenerationPrefixed if bytes.len() >= 8 => Ok(decode_fenced(bytes)),
             LegacyEncoding::GenerationPrefixed => Err(StorageError::Corruption(
@@ -168,6 +236,11 @@ impl ManifestCommitter {
     ) -> Result<CommitOutcome, StorageError> {
         if let Some(head) = self.load_head().await? {
             return self.commit_versioned(head, parent, 0, manifest).await;
+        }
+        if self.auto_versioned_head && self.store.supports_conditional_replace() {
+            return self
+                .commit_with_auto_versioned_head(parent, None, manifest)
+                .await;
         }
         self.commit_legacy(parent, None, manifest).await
     }
@@ -255,6 +328,11 @@ impl ManifestCommitter {
                 .commit_versioned(head, parent, generation, payload)
                 .await;
         }
+        if self.auto_versioned_head && self.store.supports_conditional_replace() {
+            return self
+                .commit_with_auto_versioned_head(parent, Some(generation), payload)
+                .await;
+        }
         self.commit_legacy(parent, Some(generation), payload).await
     }
 
@@ -267,6 +345,23 @@ impl ManifestCommitter {
             return self.read_versioned(head, version).await;
         }
         self.decode_legacy(&self.read_legacy_manifest(version).await?)
+    }
+
+    /// Read the latest committed `(version, generation, payload)` in one O(1)
+    /// GET when the log uses `PMHEAD` (zero `LIST`), or fall back to legacy
+    /// `v{N}.manifest` discovery + read when no `PMHEAD` exists yet.
+    pub async fn read_latest_fenced(&self) -> Result<Option<(u64, u64, Bytes)>, StorageError> {
+        if let Some(head) = self.load_head().await? {
+            return Ok(head.into_latest_fenced());
+        }
+        match self.latest_legacy_version().await? {
+            Some(version) => {
+                let (generation, payload) =
+                    self.decode_legacy(&self.read_legacy_manifest(version).await?)?;
+                Ok(Some((version, generation, payload)))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Best-effort retention of versioned history. Legacy logs always return an
@@ -302,6 +397,19 @@ impl ManifestCommitter {
         Err(StorageError::TransactionCommitFailed(
             "manifest: legacy retention is disabled; migrate before pruning".into(),
         ))
+    }
+
+    /// Best-effort retention of versioned history; returns `Ok(0)` without
+    /// deleting anything if the log is not yet in `PMHEAD` format.
+    pub async fn prune_retention_if_versioned(
+        &self,
+        keep_k: usize,
+        min_age: std::time::Duration,
+    ) -> Result<usize, StorageError> {
+        if let Some(head) = self.load_head().await? {
+            return self.prune_versioned(head, keep_k, min_age).await;
+        }
+        Ok(0)
     }
 }
 

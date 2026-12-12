@@ -389,7 +389,9 @@ impl SstEngine {
             custom_staging_dir: None,
             auto_cleanup: true,
             max_orphaned_age_hours: 24,
-            skip_uuid_subdir: true,
+            // Finalization promotes every file in this prefix. A new attempt
+            // must never promote objects left behind by an earlier attempt.
+            skip_uuid_subdir: false,
         };
 
         tracing::debug!(storage_url = %storage_url, filename = %filename, "Starting flush operation");
@@ -435,6 +437,12 @@ impl SstEngine {
             format!("{}/{}", atomic_op.staging_url, filename)
         };
         tracing::debug!(staging_path = %staging_url, "Full staging path constructed");
+        let _pax_staging_attempt = (recovery_materialization.is_none()
+            && block_format == BlockFormat::PaxBlock)
+            .then(|| {
+                self.atomic_coordinator()
+                    .track_pax_staging(&atomic_op.operation_id, &staging_url)
+            });
 
         // TD-OBJSTORE-4 defect 6 (normal-flush arm): the segment writers below are
         // LOCAL-file writers. Stage through `StagedSegmentWrite` so a CLOUD staging
@@ -614,26 +622,31 @@ impl SstEngine {
 
         // Promote the locally staged bytes to the (possibly remote) staging URL
         // so the atomic commit has a real file to move.
-        let _staged_bytes = staged
-            .finalize(&self.filesystem_port())
-            .await
-            .context("Failed to upload staged segment to the staging URL")?;
-
-        // Get actual bytes written from the filesystem
-        let fs = self.filesystem().get_filesystem(&staging_url)?;
-        let file_metadata = fs.metadata(&staging_url).await.unwrap_or_else(|_| {
-            crate::storage::persistence::filesystem::FileMetadata {
-                path: staging_url.clone(),
-                size: entries_written * 1024, // Estimate if metadata unavailable
-                created: None,
-                modified: None,
-                is_directory: false,
-                permissions: None,
-                etag: None,
-                storage_class: None,
-            }
-        });
-        let bytes_written = file_metadata.size;
+        let remote_pax = recovery_materialization.is_none()
+            && block_format == BlockFormat::PaxBlock
+            && crate::storage::engines::sst::staged_write::StagedSegmentWrite::is_remote_target(
+                &staging_url,
+            );
+        //
+        // The segment's byte count is the one the publication itself reports:
+        // the local file's size (stat of the staged file before its rename) or
+        // the bytes the bounded upload sent. No HEAD of the staging key: it
+        // cost one object-store request per flush, and when it failed the flush
+        // reported `entries * 1024` instead — an estimate that reached the
+        // write-bytes meter and the at-rest counter (`flush_materializer`).
+        let (retained, bytes_written) = if remote_pax {
+            let bytes = staged
+                .upload_bounded_retaining_local(&self.filesystem_port())
+                .await
+                .context("Failed to upload PAX to its staging key")?;
+            (Some(staged), bytes)
+        } else {
+            let bytes = staged
+                .finalize(&self.filesystem_port())
+                .await
+                .context("Failed to publish staged segment")?;
+            (None, bytes)
+        };
 
         let publication_invalidation =
             crate::storage::engines::sst::search::SegmentListingPublicationGuard::new(
@@ -645,7 +658,9 @@ impl SstEngine {
             // The deterministic segment object is the recovery commit record.
             // Create-only publication closes the crash window between flush and
             // WAL retirement without a second marker object.
-            let staged_bytes = fs
+            let staged_bytes = self
+                .filesystem()
+                .get_filesystem(&staging_url)?
                 .read(&staging_url)
                 .await
                 .context("reading staged recovery segment")?;
@@ -695,13 +710,24 @@ impl SstEngine {
                     error
                 );
             }
+        } else if block_format == BlockFormat::PaxBlock {
+            self.atomic_coordinator()
+                .finalize_staged_pax(
+                    &atomic_op.operation_id,
+                    filename,
+                    retained
+                        .as_ref()
+                        .map(|staged| std::path::Path::new(staged.local_path())),
+                )
+                .await
+                .context("Failed to commit staged PAX segment")?;
         } else {
-            tracing::debug!(operation_id = %atomic_op.operation_id, "Committing atomic operation");
             self.atomic_coordinator()
                 .finalize_atomic_operation(&atomic_op.operation_id)
                 .await
                 .context("Failed to commit atomic flush operation")?;
         }
+        drop(retained);
         drop(publication_invalidation);
         tracing::debug!(
             final_url = %atomic_op.final_url,
@@ -784,6 +810,15 @@ impl SstEngine {
                 compaction_error: None,
                 flushed_batch_ids: params.batch_ids.clone(),
             });
+        }
+
+        // TD-PAXMETA-1 (ADR-098 D2): keep the collection segment directory
+        // current with the segment this flush just published (default ON;
+        // kill switch PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH=0). The publish never fails
+        // the flush — the directory is a projection, and without one readers
+        // use the per-segment footer path.
+        if block_format == BlockFormat::PaxBlock {
+            self.refresh_directory_after_flush(&final_file_path).await;
         }
 
         // Check if compaction should be triggered (per-collection tag cascade,
@@ -1014,6 +1049,74 @@ impl SstEngine {
         })
     }
 
+    /// TD-PAXMETA-1 (ADR-098 D2): bring the collection segment directory up to
+    /// date after this flush published `final_file_path`, behind the
+    /// default-ON `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH` kill switch (the
+    /// compaction publish path stays on
+    /// `PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY`). A publish failure is logged
+    /// and never fails the flush — the same discipline as the compaction
+    /// publish: the directory is a projection, so without one queries use the
+    /// per-segment footer path. The publish is awaited inline but bounded by
+    /// `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS` (default 5 s).
+    async fn refresh_directory_after_flush(&self, final_file_path: &str) {
+        use crate::storage::engines::sst::centroid_directory_publisher::{
+            centroid_directory_write_enabled, directory_at_flush_timeout,
+            directory_at_flush_write_enabled, publish_centroid_directory_bounded,
+        };
+        // The flush hook obeys the same master write kill-switch as the
+        // compaction publish (`refresh_centroid_directory`).
+        if !(centroid_directory_write_enabled() && directory_at_flush_write_enabled()) {
+            return;
+        }
+        let Some((dir_url, _)) = final_file_path.rsplit_once('/') else {
+            return;
+        };
+        let Ok(fs) = self.filesystem().get_filesystem(dir_url) else {
+            tracing::warn!(
+                dir = dir_url,
+                "PAX segment directory not published after flush"
+            );
+            return;
+        };
+        // Inline (so a reader right after the flush sees the directory) but
+        // BOUNDED: a slow or hung object-store call must not stall the flush
+        // (TD-PAXMETA-1 review M1). On timeout the publish is dropped; the
+        // next flush or compaction publish reconciles.
+        let bound = directory_at_flush_timeout();
+        let Some(outcome) = publish_centroid_directory_bounded(fs.as_ref(), dir_url, bound).await
+        else {
+            tracing::warn!(
+                dir = dir_url,
+                bound_ms = bound.as_millis() as u64,
+                "PAX segment directory publish after flush timed out; flush continues"
+            );
+            return;
+        };
+        match outcome {
+            Ok(Some(generation)) => {
+                tracing::debug!(
+                    dir = dir_url,
+                    generation,
+                    "published PAX segment directory after flush"
+                );
+                // TD-TIER-1 SC4-5: queries read the newest directory on every
+                // cold query; a granted collection makes it resident at once
+                // (detached; inert without a grant).
+                crate::storage::engines::sst::segment_io::spawn_warm_object(
+                    fs,
+                    format!(
+                        "{dir_url}/{}",
+                        proximadb_storage_common::centroid_directory::object_name(generation)
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(dir = dir_url, %error, "PAX segment directory not published after flush")
+            }
+        }
+    }
+
     /// Whether L0→base compaction should be triggered after this flush (TD-114,
     /// per-collection override TD-WLP-2 / ADR-061 D5).
     ///
@@ -1058,7 +1161,7 @@ impl SstEngine {
         // which converges.
         // `None` ≠ "no properties": it means THIS flush path never consulted
         // the catalog (bulk-ingest, the WAL flush coordinator, recovery,
-        // VIPER). Collapsing the two would make a stored
+        // the columnar engines). Collapsing the two would make a stored
         // `compaction.strategy = 'consolidate'` invisible on those paths —
         // the refusal NOTICE would never fire for exactly the collections
         // whose operator needs telling (#2418 review round 22; the gap is
@@ -1180,7 +1283,13 @@ impl SstEngine {
             if !path.url.ends_with(".pax") || !is_l0_segment_url(&path.url) {
                 continue;
             }
-            if let Ok(true) = self.segment_is_untrained(&path.url, min_bytes).await {
+            // The listing already carries the size: a segment below the floor
+            // costs no request, and one above it skips the stat (one HEAD per
+            // L0 segment per flush before).
+            if let Ok(true) = self
+                .segment_is_untrained(&path.url, path.size_bytes, min_bytes)
+                .await
+            {
                 tracing::info!(
                     segment = %path.url,
                     "TD-COMPACT-5: untrained L0 segment above size floor — arming training compaction"
@@ -1192,9 +1301,15 @@ impl SstEngine {
     }
 
     /// TD-COMPACT-5: is this segment untrained (no A0 coarse directory) and
-    /// big enough to be worth a training pass? One stat + one 72-byte read.
-    async fn segment_is_untrained(&self, path: &str, min_bytes: u64) -> Result<bool> {
-        segment_is_untrained_on(self.filesystem(), path, min_bytes).await
+    /// big enough to be worth a training pass? One 72-byte read, plus a stat
+    /// when `listed_size` is unknown.
+    async fn segment_is_untrained(
+        &self,
+        path: &str,
+        listed_size: Option<u64>,
+        min_bytes: u64,
+    ) -> Result<bool> {
+        segment_is_untrained_on(self.filesystem(), path, listed_size, min_bytes).await
     }
 }
 
@@ -1213,39 +1328,49 @@ pub(crate) fn training_compaction_min_bytes() -> u64 {
 /// The size of `path` when it is an untrained segment worth promoting (no A0
 /// coarse directory and at least `min_bytes`), else `None`. Callers that pick
 /// a promotion candidate need the size too, for the task's `input_bytes`.
+/// `listed_size` is the size a directory listing reported for this immutable
+/// object; when given, no stat (HEAD) is issued.
 pub(crate) async fn untrained_segment_size_on(
     filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
     path: &str,
+    listed_size: Option<u64>,
     min_bytes: u64,
 ) -> Result<Option<u64>> {
     use proximadb_storage_common::segment_layout::{SEG_HEADER_PREFIX_LEN, SegmentHeaderPrefix};
     let fs = filesystem.get_filesystem(path)?;
-    let meta = fs.metadata(path).await?;
-    if meta.size < min_bytes {
+    let size = match listed_size {
+        Some(size) => size,
+        None => fs.metadata(path).await?.size,
+    };
+    if size < min_bytes {
         return Ok(None);
     }
     let header_bytes = fs
-        .read_range(path, 0, (SEG_HEADER_PREFIX_LEN as u64).min(meta.size))
+        .read_range(path, 0, (SEG_HEADER_PREFIX_LEN as u64).min(size))
         .await?;
     Ok(match SegmentHeaderPrefix::parse(&header_bytes) {
-        Ok(h) if h.a0_len == 0 => Some(meta.size),
+        Ok(h) if h.a0_len == 0 => Some(size),
         _ => None,
     })
 }
 
 /// TD-COMPACT-5: is this segment untrained (no A0 coarse directory) and at
-/// least `min_bytes`? One stat + one 72-byte read. Defined ONCE, as the
+/// least `min_bytes`? One 72-byte read, plus a stat when `listed_size` is
+/// unknown. Defined ONCE, as the
 /// boolean view of [`untrained_segment_size_on`], so the flush trigger and
 /// the compaction worker's floor bound cannot disagree on what "untrained"
 /// means (#2418 review round 16).
 pub(crate) async fn segment_is_untrained_on(
     filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
     path: &str,
+    listed_size: Option<u64>,
     min_bytes: u64,
 ) -> Result<bool> {
-    Ok(untrained_segment_size_on(filesystem, path, min_bytes)
-        .await?
-        .is_some())
+    Ok(
+        untrained_segment_size_on(filesystem, path, listed_size, min_bytes)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Whether a segment URL names an L0 file the compaction executor can act
@@ -2053,6 +2178,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn flush_does_not_promote_an_abandoned_staging_object() -> Result<()> {
+        use crate::proto::proximadb_v1::{Collection, CollectionConfig, StorageAssignment};
+        use crate::storage::traits::UnifiedStorageFormat;
+
+        let root = tempfile::tempdir()?;
+        let collection_id = "isolated-flush-attempt";
+        let params = FlushParameters {
+            collection_id: Some(collection_id.into()),
+            vector_records: vec![create_test_vector("current", vec![0.1; 16])],
+            collection_config: Some(Collection {
+                id: collection_id.into(),
+                config: Some(CollectionConfig {
+                    dimension: 16,
+                    tags: vec!["compaction:off".into()],
+                    ..Default::default()
+                }),
+                storage_assignment: Some(StorageAssignment {
+                    base_location: root.path().display().to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            force: true,
+            synchronous: true,
+            ..Default::default()
+        };
+        let data =
+            std::path::PathBuf::from(SstEngine::get_collection_storage_url_from_params(&params)?);
+        let old_name = "L0_20260802T010203_deadbeef.pax";
+        let orphan = data.join("__flush").join(old_name);
+        tokio::fs::create_dir_all(data.join("__flush")).await?;
+        tokio::fs::write(&orphan, b"orphan from an earlier attempt").await?;
+
+        let engine = create_test_engine().await;
+        assert!(engine.do_flush(&params).await?.success);
+        assert!(!data.join(old_name).exists());
+        assert_eq!(
+            tokio::fs::read(&orphan).await?,
+            b"orphan from an earlier attempt"
+        );
+        assert_eq!(
+            engine
+                .discover_sstable_files(&data.display().to_string())
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
     #[test]
     fn flush_storage_path_matches_search_layout_policy() {
         use crate::proto::proximadb_v1::{Collection, StorageAssignment};
@@ -2597,7 +2773,7 @@ mod tests {
         let storage_url = data_dir.to_str().unwrap();
         assert!(
             engine
-                .segment_is_untrained(flushed.to_str().unwrap(), 0)
+                .segment_is_untrained(flushed.to_str().unwrap(), None, 0)
                 .await
                 .unwrap(),
             "a flush-written L0 carries no A0 directory (the premise)"
@@ -2971,5 +3147,163 @@ mod tests {
         assert!(resolve_pax_rg_layout(&tags_on));
         assert!(resolve_pax_rg_layout(&[]));
         assert!(rg_layout_enabled());
+    }
+
+    /// TD-PAXMETA-1 (ADR-098 D2): `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`
+    /// (default ON, kill switch). Killed (`=0`) a PAX flush publishes NO
+    /// directory object; with the gate UNSET (the shipped default) the
+    /// flush's untrained segments appear in the directory as `NO_MODEL`
+    /// entries carrying their zero-encoded decode keys; and the master
+    /// `PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY` kill switch still wins.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn flush_publishes_the_segment_directory_by_default_unless_killed() {
+        use crate::core::search::SearchParams;
+        use crate::proto::proximadb_v1::{Collection, CollectionConfig, StorageAssignment};
+        use crate::storage::traits::{FlushParameters, StorageQueryContext, UnifiedStorageFormat};
+        use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+        // SAFETY: pinned before the engine is constructed; #[serial] keeps
+        // the gate world private to this test in the shared `cargo test --lib`
+        // process, and the vars are restored at the end.
+        unsafe {
+            std::env::set_var("PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH", "0");
+            std::env::set_var("PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY", "1");
+            std::env::set_var("PROXIMADB_PAX_COALESCED_RABITQ", "1");
+            std::env::set_var("PROXIMADB_PAX_WRITE_DIRECTORY_DECODE_KEYS", "1");
+        }
+        let dim = 8usize;
+        let records = |seed: usize| -> Vec<ProximaRecord> {
+            (0..64usize)
+                .map(|i| ProximaRecord {
+                    oid: format!("s{seed}-{i}"),
+                    record_version: 1,
+                    embeddings: vec![EmbeddingCell::new_fp32(
+                        "test",
+                        "dense_vector",
+                        dim as u32,
+                        (0..dim)
+                            .map(|j| (((i + seed) * 13 + j * 7) % 31) as f32 * 0.01)
+                            .collect(),
+                    )],
+                    ..ProximaRecord::default()
+                })
+                .collect()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        // `compaction:off` keeps the compaction publisher out of the arm —
+        // this test isolates the FLUSH publish gate.
+        let collection = Collection {
+            id: "paxmeta-flush-gate".into(),
+            config: Some(CollectionConfig {
+                name: "paxmeta-flush-gate".into(),
+                dimension: dim as u32,
+                tags: vec!["compaction:off".into()],
+                ..Default::default()
+            }),
+            storage_assignment: Some(StorageAssignment {
+                base_location: tmp.path().to_str().unwrap().to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(
+                crate::storage::persistence::filesystem::FilesystemFactory::create({
+                    let mut fs_config =
+                        crate::storage::persistence::filesystem::FilesystemConfig::default();
+                    fs_config.default_fs = Some(format!("file://{}", tmp.path().display()));
+                    fs_config
+                })
+                .await
+                .unwrap(),
+            ),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap();
+        let ctx = StorageQueryContext::new(
+            Arc::new(SearchParams::default()),
+            Arc::new(collection.clone()),
+        );
+        let storage_url = ctx.collection_storage_path().unwrap();
+        tokio::fs::create_dir_all(&storage_url).await.unwrap();
+        let flush = |seed: usize| {
+            let engine = &engine;
+            let collection = collection.clone();
+            async move {
+                engine
+                    .do_flush(&FlushParameters {
+                        collection_id: Some("paxmeta-flush-gate".into()),
+                        vector_records: records(seed),
+                        force: true,
+                        synchronous: true,
+                        collection_config: Some(collection),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let directories = || {
+            std::fs::read_dir(&storage_url)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".pxcd"))
+                .map(|e| e.path())
+                .collect::<Vec<_>>()
+        };
+
+        // Kill switch set: the flush succeeds and writes NO directory.
+        assert!(flush(0).await.success);
+        assert!(
+            directories().is_empty(),
+            "AT_FLUSH=0: no directory object after a PAX flush"
+        );
+
+        // Gate UNSET (the shipped default): the next flush publishes
+        // generation 1, covering both untrained flush segments with
+        // zero-encoded decode keys.
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH") };
+        assert!(flush(1).await.success);
+        let published = directories();
+        assert_eq!(published.len(), 1, "exactly the newest generation is kept");
+        let bytes = std::fs::read(&published[0]).unwrap();
+        let dir = proximadb_storage_common::centroid_directory::PaxCentroidDirectory::parse(&bytes)
+            .unwrap();
+        assert_eq!(dir.generation, 1);
+        assert_eq!(dir.segments.len(), 2, "both flush segments are stamped");
+        for segment in &dir.segments {
+            assert!(!segment.is_covered(), "flush segments are untrained");
+            let key = segment.decode_key.as_ref().expect("untrained decode key");
+            assert_eq!(key.row_count, 64);
+            assert!(
+                key.rabitq_header.is_empty() && key.a0_seed == 0 && key.a0_trained_on == 0,
+                "zero-encoded A0 fields"
+            );
+        }
+
+        // Negative control for the master WRITE kill-switch: AT_FLUSH still
+        // on (unset = default ON), but PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY off ⇒ the flush
+        // succeeds and publishes no new generation.
+        // SAFETY: see above.
+        unsafe { std::env::set_var("PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY", "0") };
+        assert!(flush(2).await.success);
+        let after_off = directories();
+        assert_eq!(
+            after_off, published,
+            "master write kill-switch off: no new generation"
+        );
+
+        // Restore the gate world for the shared-process runner.
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY");
+            std::env::remove_var("PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH");
+            std::env::remove_var("PROXIMADB_PAX_COALESCED_RABITQ");
+            std::env::remove_var("PROXIMADB_PAX_WRITE_DIRECTORY_DECODE_KEYS");
+        }
     }
 }

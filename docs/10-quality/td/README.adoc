@@ -14,8 +14,10 @@ initiative work — it is collision-free across sessions. Use a global `TD-NNN` 
 for standalone one-offs, claiming the next free number.
 
 The canonical, full convention (id scheme, the CI guard, ADR filing) lives in
-`docs/12-design/HOW_TO_FILE_TD_AND_ADR.adoc`. The legacy monolithic table at
-`docs/10-quality/TECHNICAL_DEBT.adoc` remains the home of the ~100 existing TDs
-(not migrated — they are referenced ~900× across the codebase); the
-`td-adr-unique` CI guard treats those rows as declarations too, so ids stay unique
-across both.
+link:../../12-design/HOW_TO_FILE_TD_AND_ADR.adoc[HOW_TO_FILE_TD_AND_ADR.adoc].
+Resolved, superseded, and won't-do per-file TDs are archived under `archive/`
+(`docs/10-quality/td/archive/`). The legacy monolithic table at
+link:../TECHNICAL_DEBT.adoc[TECHNICAL_DEBT.adoc] remains the home of the pre-per-file TDs
+(referenced ~900× across the codebase); the `td-adr-unique` and `design-status` CI guards scan
+all three (`TECHNICAL_DEBT.adoc`, `td/`, and `td/archive/`) so IDs stay unique and reserved
+forever.

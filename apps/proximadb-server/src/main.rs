@@ -372,6 +372,11 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     // on the volume and win the writer epoch BEFORE any storage is opened, so a
     // replaced machine never writes alongside a still-running previous owner.
     // The watchdog it starts exits the process (code 75) if fenced.
+    // This is also where the WAL-mode preflight runs (TD-METERDIR-1 step 13).
+    // By then the directories, the ownership lease and the durable-locations
+    // record are already on the volume. The preflight comes before the volume
+    // identity is bound, before `_control` is created on it, and before the
+    // writer epoch is won.
     let _writer_epoch = writer_epoch::acquire(&config).await?;
     if let Some(guard) = &_writer_epoch {
         info!(
@@ -605,16 +610,6 @@ fn rebase_default_relative_paths(
         tracing::info!(dir = %next, "rebased shipped-/tmp WAL directory under the data dir");
         config.storage.wal_config.write_buffer_directory = next;
     }
-    if let Some(viper) = config.storage.viper_config.as_mut() {
-        let value = viper.data_directory.clone();
-        if value == "./data/viper_data" {
-            viper.data_directory = format!("{base}/data/viper_data");
-            tracing::info!(dir = %viper.data_directory, "rebased default viper directory under the data dir");
-        } else if let Some(next) = rebase_default_root(&value, &base, false) {
-            tracing::info!(dir = %next, "rebased shipped-/tmp viper directory under the data dir");
-            viper.data_directory = next;
-        }
-    }
     if let Some(sst) = config.storage.sst_config.as_mut() {
         let value = sst.data_directory.clone();
         if value == "./sst_data" {
@@ -715,10 +710,6 @@ mod path_rebase_tests {
             data_directory: "/tmp/proximadb/data/sst_data".into(),
             ..Default::default()
         });
-        config.storage.viper_config = Some(proximadb::core::config::ViperConfig {
-            data_directory: "/tmp/proximadb/data/data/viper_data".into(),
-            ..Default::default()
-        });
         config.security = Some(security_config_with_file_audit("/tmp/proximadb/audit"));
 
         rebase_default_relative_paths(&mut config, std::path::Path::new("/var/lib/proximadb"));
@@ -750,10 +741,6 @@ mod path_rebase_tests {
         assert_eq!(
             config.storage.sst_config.as_ref().unwrap().data_directory,
             "/var/lib/proximadb/data/sst_data"
-        );
-        assert_eq!(
-            config.storage.viper_config.as_ref().unwrap().data_directory,
-            "/var/lib/proximadb/data/data/viper_data"
         );
         match &config.security.as_ref().unwrap().audit.storage_backend {
             proximadb::security::AuditStorageBackend::File { directory } => {

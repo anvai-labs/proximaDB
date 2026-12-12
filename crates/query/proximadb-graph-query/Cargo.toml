@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared ProximaDB graph query contracts"
 
 [lib]
@@ -15,9 +14,12 @@ path = "src/lib.rs"
 
 [dependencies]
 async-trait.workspace = true
-nom = "7"
+nom = "8"
 proximadb-kernel = { path = "../../foundation/proximadb-kernel" }
 proximadb-proto = { path = "../../foundation/proximadb-proto" }
 proximadb-query-filter = { path = "../proximadb-query-filter" }
 serde.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

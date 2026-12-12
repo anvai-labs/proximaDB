@@ -195,7 +195,9 @@ fn avro_header_entries(buf: &[u8]) -> Result<(AvroHeaderEntries, usize), Storage
 /// empty manifest); since 0.21 `into_inner()` writes the header first, so this
 /// branch is defensive. An empty `container` gets a fresh header — `avro.schema`,
 /// `avro.codec` = `null`, `user_metadata` and a new sync marker — with no data
-/// blocks, which is a valid, empty Avro object container.
+/// blocks, which is a valid, empty Avro object container. Avro 0.23 omits the
+/// codec marker for uncompressed blocks. Write it explicitly because PyIceberg
+/// treats a missing marker as gzip.
 fn with_verbatim_schema(
     container: Vec<u8>,
     schema_json: &str,
@@ -205,7 +207,7 @@ fn with_verbatim_schema(
         .map_err(|e| ser_err("avro header schema", e))?
         .to_string();
     let empty_body;
-    let (entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
+    let (mut entries, body): (AvroHeaderEntries, &[u8]) = if container.is_empty() {
         let mut entries = vec![
             (b"avro.schema".to_vec(), Vec::new()),
             (b"avro.codec".to_vec(), b"null".to_vec()),
@@ -221,6 +223,9 @@ fn with_verbatim_schema(
         let (entries, body_start) = avro_header_entries(&container)?;
         (entries, &container[body_start..])
     };
+    if !entries.iter().any(|(key, _)| key == b"avro.codec") {
+        entries.push((b"avro.codec".to_vec(), b"null".to_vec()));
+    }
     let mut out = Vec::with_capacity(container.len() + compact.len());
     out.extend_from_slice(AVRO_MAGIC);
     write_avro_long(&mut out, entries.len() as i64);
@@ -486,7 +491,8 @@ pub fn write_manifest(
 ) -> Result<Vec<u8>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest writer", e))?;
     let user_metadata: Vec<(String, String)> = header
         .map(|h| {
             vec![
@@ -537,12 +543,14 @@ pub fn write_manifest(
     with_verbatim_schema(container, MANIFEST_SCHEMA_JSON, &user_metadata)
 }
 
-/// Read an Iceberg v2 manifest Avro back into the data-file list.
+/// Read an Iceberg Avro data manifest containing Parquet files.
 pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest value", e))?;
@@ -551,6 +559,21 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
         // status 2 == DELETED; skip deleted entries when surfacing live data files.
         if entry.status == 2 {
             continue;
+        }
+        if !matches!(entry.status, 0 | 1)
+            || entry.data_file.content != 0
+            || !entry.data_file.file_format.eq_ignore_ascii_case("PARQUET")
+        {
+            return Err(ser_err(
+                "read data manifest",
+                format!(
+                    "unsupported entry for {} (status {}, content {}, format {})",
+                    entry.data_file.file_path,
+                    entry.status,
+                    entry.data_file.content,
+                    entry.data_file.file_format
+                ),
+            ));
         }
         let column_stats = stats_from_avro(&entry.data_file);
         out.push(DataFileMeta {
@@ -567,7 +590,8 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
 pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open manifest-list writer", e))?;
     for m in manifests {
         let mf = AvroManifestFile {
             manifest_path: m.manifest_path.clone(),
@@ -599,8 +623,10 @@ pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, St
 pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFileMeta>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
-    let reader =
-        Reader::with_schema(&schema, bytes).map_err(|e| ser_err("open manifest-list reader", e))?;
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
+        .map_err(|e| ser_err("open manifest-list reader", e))?;
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest-list value", e))?;
@@ -690,7 +716,7 @@ pub fn schema_json(fields: &[IcebergField]) -> serde_json::Value {
 /// `schema.name-mapping.default`: maps Iceberg field ids to Parquet column names.
 /// ProximaDB's Parquet files carry no embedded field ids, so without this mapping
 /// PyIceberg refuses to read them and other engines fall back to guessing.
-fn name_mapping(fields: &[IcebergField]) -> String {
+pub(crate) fn name_mapping(fields: &[IcebergField]) -> String {
     let entries: Vec<serde_json::Value> = fields
         .iter()
         .map(|f| serde_json::json!({"field-id": f.id, "names": [f.name]}))
@@ -743,6 +769,10 @@ pub struct Lineage {
     pub parent_format_version: Option<i32>,
     /// The previous metadata log, extended with the previous metadata file.
     metadata_log: Vec<serde_json::Value>,
+    /// The parent's `write.metadata.previous-versions-max` table property, when
+    /// it carries a valid one: carried forward, and it may only LOWER the
+    /// generation-window bound on the log (TD-SPINE-3).
+    pub previous_versions_max: Option<u64>,
 }
 
 impl Lineage {
@@ -753,14 +783,23 @@ impl Lineage {
         parent_json: Option<&str>,
         parent_location: Option<&str>,
     ) -> Result<Self, StorageError> {
-        let Some(json) = parent_json else {
+        let parent = parent_json
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| ser_err("parse parent metadata", e))?;
+        Self::from_parent_metadata(parent.as_ref(), parent_location)
+    }
+
+    pub(crate) fn from_parent_metadata(
+        parent: Option<&serde_json::Value>,
+        parent_location: Option<&str>,
+    ) -> Result<Self, StorageError> {
+        let Some(v) = parent else {
             return Ok(Self {
                 sequence_number: 1,
                 ..Default::default()
             });
         };
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| ser_err("parse parent metadata", e))?;
         let last_seq = v
             .get("last-sequence-number")
             .and_then(|x| x.as_i64())
@@ -790,7 +829,7 @@ impl Lineage {
                 // with NO row lineage at all, so an absent next-row-id is
                 // adopted as "lineage never started" (start at 0) — but only on
                 // positive evidence that no row id was ever handed out.
-                if parent_format_version == Some(3) && !lineage_never_started(&v) {
+                if parent_format_version == Some(3) && !lineage_never_started(v) {
                     return Err(ser_err(
                         "parent metadata row lineage",
                         "a format-version 3 table must carry next-row-id",
@@ -832,13 +871,40 @@ impl Lineage {
                 "metadata-file": loc,
             }));
         }
+        let previous_versions_max = v
+            .get("properties")
+            .and_then(|p| p.get(crate::retention::PREVIOUS_VERSIONS_MAX_PROPERTY))
+            .and_then(|x| match x {
+                serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+                other => other.as_u64(),
+            });
         Ok(Self {
             sequence_number: last_seq + 1,
             parent_snapshot_id,
             first_row_id,
             parent_format_version,
             metadata_log,
+            previous_versions_max,
         })
+    }
+
+    /// Bound the `metadata-log` to its newest `max_entries` entries (ADR-098
+    /// D4.2 / TD-SPINE-3): the log follows the generation window, so an entry
+    /// older than it — naming a snapshot whose files the generation GC has
+    /// collected — is dropped. The log is oldest-first, so the tail is kept.
+    pub fn bound_metadata_log(&mut self, max_entries: usize) {
+        let excess = self.metadata_log.len().saturating_sub(max_entries);
+        if excess > 0 {
+            self.metadata_log.drain(..excess);
+        }
+    }
+
+    /// The `metadata-file` locations the log names, oldest-first.
+    pub fn metadata_log_files(&self) -> Vec<&str> {
+        self.metadata_log
+            .iter()
+            .filter_map(|e| e.get("metadata-file").and_then(|f| f.as_str()))
+            .collect()
     }
 }
 
@@ -860,16 +926,22 @@ pub struct SnapshotCommit<'a> {
 
 /// Build the `TableMetadata` JSON for `commit`, chained onto `lineage`.
 ///
-/// The snapshot is the table's complete current file set, so a commit with a parent
-/// is an `overwrite` and the parent snapshot is not carried forward: a rewrite replaces
-/// the parent's files, which are then collected, and an append re-lists the files it
-/// carries (as added, so `added-files`/`added-records` count them). The parent stays referenced through `parent-snapshot-id` and the
-/// previous metadata file through `metadata-log`, exactly as after snapshot expiry.
+/// The snapshot is the table's complete current file set, so a commit with a
+/// parent is an `overwrite`. This entry point emits the current snapshot;
+/// the explicit-file publication path can also supply retained v2 snapshots.
 /// The table is unpartitioned (spec id 0). v3 adds the row-lineage fields
 /// (`next-row-id`, `first-row-id`, `added-rows`).
 pub fn build_table_metadata(
     commit: &SnapshotCommit<'_>,
     lineage: &Lineage,
+) -> Result<String, StorageError> {
+    build_table_metadata_with_history(commit, lineage, None)
+}
+
+pub(crate) fn build_table_metadata_with_history(
+    commit: &SnapshotCommit<'_>,
+    lineage: &Lineage,
+    history: Option<Vec<serde_json::Value>>,
 ) -> Result<String, StorageError> {
     let fields = commit.fields;
     let last_column_id = fields.iter().map(|f| f.id).max().unwrap_or(0);
@@ -915,7 +987,6 @@ pub fn build_table_metadata(
         },
         "current-snapshot-id": commit.snapshot_id,
         "snapshots": [],
-        "snapshot-log": [{"snapshot-id": commit.snapshot_id, "timestamp-ms": commit.timestamp_ms}],
         "metadata-log": lineage.metadata_log,
         "refs": {"main": {"snapshot-id": commit.snapshot_id, "type": "branch"}},
     });
@@ -924,8 +995,71 @@ pub fn build_table_metadata(
         snapshot["added-rows"] = serde_json::json!(commit.added_records);
         metadata["next-row-id"] = serde_json::json!(lineage.first_row_id + commit.added_records);
     }
-    metadata["snapshots"] = serde_json::json!([snapshot]);
+    if let Some(max) = lineage.previous_versions_max {
+        metadata["properties"][crate::retention::PREVIOUS_VERSIONS_MAX_PROPERTY] =
+            serde_json::json!(max.to_string());
+    }
+    if history.is_some() {
+        metadata["properties"][crate::snapshot_history::WINDOW_PROPERTY] =
+            serde_json::json!(crate::snapshot_history::WINDOW_POLICY);
+    }
+    let mut snapshots = history.unwrap_or_default();
+    snapshots.push(snapshot);
+    // Keep exact pins discoverable across clock regressions. The optional
+    // timestamp log would misrepresent the order in that case.
+    if snapshots
+        .windows(2)
+        .all(|pair| pair[0]["timestamp-ms"].as_i64() <= pair[1]["timestamp-ms"].as_i64())
+    {
+        metadata["snapshot-log"] = serde_json::Value::Array(
+            snapshots
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "snapshot-id": entry["snapshot-id"],
+                        "timestamp-ms": entry["timestamp-ms"],
+                    })
+                })
+                .collect(),
+        );
+    }
+    metadata["snapshots"] = serde_json::Value::Array(snapshots);
     serde_json::to_string_pretty(&metadata).map_err(|e| ser_err("serialize table metadata", e))
+}
+
+/// The current schema's primitive fields of a `TableMetadata` JSON (the
+/// schema whose `schema-id` is `current-schema-id`, or the only one). Nested
+/// fields and fields without an id/name are skipped; unparseable metadata
+/// yields none, which only disables manifest pruning (never wrong).
+pub fn current_schema_fields(metadata_json: &str) -> Vec<IcebergField> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
+        return Vec::new();
+    };
+    let current = v.get("current-schema-id").and_then(|x| x.as_i64());
+    let Some(schemas) = v.get("schemas").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let schema = schemas
+        .iter()
+        .find(|s| s.get("schema-id").and_then(|x| x.as_i64()) == current)
+        .or_else(|| (schemas.len() == 1).then(|| &schemas[0]));
+    let Some(fields) = schema
+        .and_then(|s| s.get("fields"))
+        .and_then(|f| f.as_array())
+    else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|f| {
+            Some(IcebergField {
+                id: i32::try_from(f.get("id")?.as_i64()?).ok()?,
+                name: f.get("name")?.as_str()?.to_string(),
+                type_name: f.get("type")?.as_str()?.to_string(),
+                required: f.get("required").and_then(|r| r.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 /// Extract the current snapshot's manifest-list location from a `TableMetadata` JSON.
@@ -1137,6 +1271,14 @@ mod tests {
             write_manifest_list(&[ManifestFileMeta::default()]).unwrap(),
         ] {
             let (entries, _) = avro_header_entries(&bytes).unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .find(|(key, _)| key == b"avro.codec")
+                    .map(|(_, codec)| codec.as_slice()),
+                Some(b"null".as_slice()),
+                "PyIceberg requires an explicit uncompressed codec marker",
+            );
             let schema = entries
                 .iter()
                 .find(|(k, _)| k == b"avro.schema")

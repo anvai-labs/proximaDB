@@ -1,0 +1,18 @@
+// Copyright (C) 2025 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DECOMP-44: Extract type validators → new proximadb-type-validators crate (horizontal)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-08-10).** Moved `core/types/validators.rs` (7 tests) into a new horizontal crate (#1564).
+| Component | `crates/horizontal/proximadb-type-validators`; root `src/core/types/mod.rs`
+| Relates to | link:../../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe)
+|===
+
+== History
+
+Deps: anyhow + regex + serde_json + uuid.
+
+* Gotcha (recurring in 44/47/50/51/58): deps not in `[workspace.dependencies]` (`uuid`, `hex`, `base64`,
+  `bytes`) must be declared inline in the new crate's manifest.

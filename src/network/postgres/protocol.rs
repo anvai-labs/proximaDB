@@ -421,9 +421,86 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
     }) {
         return "53000";
     }
-    proximadb_catalog::relational::find_relational_constraint_violation(err)
-        .map(|violation| violation.sqlstate())
+    if let Some(violation) =
+        proximadb_catalog::relational::find_relational_constraint_violation(err)
+    {
+        return violation.sqlstate();
+    }
+    // A table the tenant cannot see reads as missing (typed); otherwise a
+    // missing column or table is read from the producers' own messages.
+    if proximadb_catalog::TableNotVisible::is(err) {
+        return "42P01";
+    }
+    err.chain()
+        .find_map(|cause| not_found_sqlstate(&cause.to_string()))
         .unwrap_or(fallback)
+}
+
+/// The SQLSTATE of a missing column (42703) or a missing table (42P01) for
+/// one error message, `None` for any other.
+///
+/// The executors report these as text, so the match is anchored on the
+/// WHOLE message in the exact shapes their producers write (the DML/DDL
+/// services' `Table 'x' does not exist` / `Column 'x' does not exist [in
+/// table 'y']`, the catalog's `Column 'x' not found [in table 'y']`, the
+/// relational frontend's `table not found: x` /
+/// `column not found: x`, DataFusion's `Schema error: No field named …`,
+/// PostgreSQL's `relation "x" does not exist`). A word inside a user value
+/// (`'table not found'` in a failed INSERT) never matches: the message must
+/// BE the producer's, from its first character.
+fn not_found_sqlstate(message: &str) -> Option<&'static str> {
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            let ident = r#"[^'"\s]+"#;
+            [
+                (
+                    format!(r#"^(?i:column) '{ident}' does not exist( (in|on) table '{ident}')?$"#),
+                    "42703",
+                ),
+                (
+                    format!(r#"^vector column '{ident}' does not exist on table '{ident}'$"#),
+                    "42703",
+                ),
+                (format!(r#"^column not found: {ident}$"#), "42703"),
+                (
+                    format!(r#"^Column '{ident}' not found( in table '{ident}'| in schema)?$"#),
+                    "42703",
+                ),
+                (
+                    format!(r#"^column "{ident}"( of relation "{ident}")? does not exist$"#),
+                    "42703",
+                ),
+                (r"^Schema error: No field named ".to_string(), "42703"),
+                (format!(r#"^Table '{ident}' does not exist$"#), "42P01"),
+                (format!(r#"^table not found: {ident}$"#), "42P01"),
+                (format!(r#"^relation "{ident}" does not exist$"#), "42P01"),
+            ]
+            .into_iter()
+            .filter_map(|(pattern, code)| regex::Regex::new(&pattern).ok().map(|re| (re, code)))
+            .collect()
+        });
+    let message = message.trim();
+    PATTERNS
+        .iter()
+        .find(|(re, _)| re.is_match(message))
+        .map(|(_, code)| *code)
+}
+
+/// The SQLSTATE of an execution error: the first cause in its chain that is
+/// a missing column or table (see [`not_found_sqlstate`]), else XX000.
+/// Only the classification reads the chain; the client is sent the error's
+/// own message, never its internal causes.
+fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
+    error
+        .chain()
+        .find_map(|cause| not_found_sqlstate(&cause.to_string()))
+        .unwrap_or("XX000")
+}
+
+/// [`not_found_sqlstate`] for an error that reaches the wire as text only
+/// (the relational pipeline's message), else XX000.
+fn message_error_sqlstate(message: &str) -> &'static str {
+    not_found_sqlstate(message).unwrap_or("XX000")
 }
 
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
@@ -650,6 +727,238 @@ fn classify_transaction_statement(query: &str) -> Option<TransactionStatement> {
             ))
         }
         _ => None,
+    }
+}
+
+/// `sql` without its leading whitespace and SQL comments: `-- …` to the end
+/// of the line and `/* … */` blocks, which nest as in PostgreSQL. An
+/// unterminated block is left in place for the dispatcher to reject.
+///
+/// Health checks send comment-only statements (pgx `Ping()` sends
+/// `-- ping`), and tools prefix statements with comments; the dispatcher
+/// classifies by the first word, so it must see past them.
+fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = match after.find('\n') {
+                Some(end) => &after[end + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let bytes = rest.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = None;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            match end {
+                Some(end) => {
+                    rest = &rest[end..];
+                    continue;
+                }
+                None => return rest,
+            }
+        }
+        return rest;
+    }
+}
+
+/// Whether `sql` holds no statement once comments, whitespace and the
+/// terminating `;` are gone: PostgreSQL answers it with EmptyQueryResponse.
+fn is_empty_sql_statement(sql: &str) -> bool {
+    strip_leading_sql_comments(sql)
+        .trim_start_matches(';')
+        .trim()
+        .is_empty()
+}
+
+/// `sql` with one pair of parentheses removed when they enclose the whole
+/// statement (`(SELECT 1)`), repeatedly; quoted parentheses do not count.
+fn unwrap_parenthesized_statement(sql: &str) -> &str {
+    let mut current = sql.trim().trim_end_matches(';').trim_end();
+    loop {
+        if !current.starts_with('(') || !current.ends_with(')') {
+            return current;
+        }
+        let mut depth = 0i32;
+        let mut in_quote = false;
+        let mut closes_at_end = false;
+        for (index, ch) in current.char_indices() {
+            match ch {
+                '\'' => in_quote = !in_quote,
+                '(' if !in_quote => depth += 1,
+                ')' if !in_quote => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closes_at_end = index + 1 == current.len();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            return current;
+        }
+        current = current[1..current.len() - 1].trim();
+    }
+}
+
+/// The statement the dispatcher routes: leading comments stripped and an
+/// enclosing pair of parentheses removed.
+fn dispatchable_statement(sql: &str) -> &str {
+    unwrap_parenthesized_statement(strip_leading_sql_comments(sql))
+}
+
+const PGWIRE_SERVER_VERSION: &str = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
+
+/// A query the dispatcher answers with one text value before any executor
+/// runs (`SHOW` translated to `SELECT … AS server_version`, `version()`,
+/// `current_schema()`, …). One classifier serves Execute and Describe, so
+/// the extended protocol describes the column Execute sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleValueQuery {
+    ServerVersion,
+    Version,
+    Encoding,
+    TimeZone,
+    SearchPath,
+    CurrentSchema,
+    CurrentDatabase,
+    CurrentUser,
+    MaxIndexKeys,
+    DefaultTransactionIsolation,
+}
+
+impl SingleValueQuery {
+    /// Classify an upper-cased statement (first match wins, as Execute
+    /// always dispatched them).
+    fn classify(upper: &str) -> Option<Self> {
+        let select = upper.starts_with("SELECT");
+        if upper.contains("AS SERVER_VERSION") {
+            Some(Self::ServerVersion)
+        } else if upper.contains("VERSION()") {
+            Some(Self::Version)
+        } else if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
+            Some(Self::Encoding)
+        } else if upper.contains("AS TIMEZONE") {
+            Some(Self::TimeZone)
+        } else if upper.contains("AS SEARCH_PATH") {
+            Some(Self::SearchPath)
+        } else if select && upper.contains("CURRENT_SCHEMA()") {
+            Some(Self::CurrentSchema)
+        } else if select && upper.contains("CURRENT_DATABASE()") {
+            Some(Self::CurrentDatabase)
+        } else if select && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER")) {
+            Some(Self::CurrentUser)
+        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS") && upper.contains("MAX_INDEX_KEYS")
+        {
+            Some(Self::MaxIndexKeys)
+        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS")
+            && upper.contains("DEFAULT_TRANSACTION_ISOLATION")
+        {
+            Some(Self::DefaultTransactionIsolation)
+        } else {
+            None
+        }
+    }
+
+    /// The name of the one text column the answer carries.
+    fn column(self) -> &'static str {
+        match self {
+            Self::ServerVersion => "server_version",
+            Self::Version => "version",
+            Self::Encoding => "encoding",
+            Self::TimeZone => "timezone",
+            Self::SearchPath => "search_path",
+            Self::CurrentSchema => "current_schema",
+            Self::CurrentDatabase => "current_database",
+            Self::CurrentUser => "current_user",
+            Self::MaxIndexKeys | Self::DefaultTransactionIsolation => "setting",
+        }
+    }
+}
+
+/// What the dispatcher does with a statement no executor claimed.
+///
+/// The dispatcher used to answer `OK` to every such statement, so a typo
+/// (`SELEC * FROM emp`) or a statement ProximaDB does not implement read as
+/// a success that did nothing. Only the session statements drivers and
+/// pools send on their own are still accepted, each with PostgreSQL's
+/// command tag; everything else is an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnroutedStatement {
+    /// The empty string the translator leaves for a `SET` inside a batch.
+    Empty,
+    /// `SET name = value` / `SET name TO value` (the extended protocol).
+    Set,
+    /// `SHOW name` (the extended protocol; the simple path translates it).
+    Show,
+    /// Accepted without effect, answered with this command tag:
+    /// connection-reset and maintenance statements whose effect ProximaDB
+    /// has no state for (`RESET`, `DISCARD`, `DEALLOCATE`, `CLOSE`,
+    /// `UNLISTEN`, `ANALYZE`, `VACUUM`).
+    Accepted(&'static str),
+    /// A PostgreSQL statement ProximaDB does not implement (SQLSTATE 0A000).
+    Unsupported(String),
+    /// Not a statement ProximaDB or PostgreSQL knows (SQLSTATE 42601).
+    Unrecognized(String),
+}
+
+/// Classify a statement that reached the end of the dispatcher.
+fn classify_unrouted_statement(query: &str) -> UnroutedStatement {
+    let normalized = query.trim().trim_end_matches(';').trim();
+    let upper = normalized.to_ascii_uppercase();
+    let mut words = upper.split_whitespace();
+    let Some(first) = words.next() else {
+        return UnroutedStatement::Empty;
+    };
+    let second = words.next().unwrap_or_default();
+    let first_word = normalized
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    match first {
+        "SET" => UnroutedStatement::Set,
+        "SHOW" => UnroutedStatement::Show,
+        "RESET" => UnroutedStatement::Accepted("RESET"),
+        "DISCARD" => UnroutedStatement::Accepted(if second == "ALL" {
+            "DISCARD ALL"
+        } else {
+            "DISCARD"
+        }),
+        "DEALLOCATE" => UnroutedStatement::Accepted(if second == "ALL" {
+            "DEALLOCATE ALL"
+        } else {
+            "DEALLOCATE"
+        }),
+        "CLOSE" => UnroutedStatement::Accepted("CLOSE CURSOR"),
+        "UNLISTEN" => UnroutedStatement::Accepted("UNLISTEN"),
+        "ANALYZE" | "ANALYSE" => UnroutedStatement::Accepted("ANALYZE"),
+        "VACUUM" => UnroutedStatement::Accepted("VACUUM"),
+        "VALUES" | "TABLE" | "CALL" | "DO" | "MERGE" | "GRANT" | "REVOKE" | "LOCK" | "DECLARE"
+        | "FETCH" | "MOVE" | "LISTEN" | "NOTIFY" | "PREPARE" | "EXECUTE" | "REFRESH"
+        | "REINDEX" | "CLUSTER" | "COMMENT" | "CHECKPOINT" | "LOAD" | "SECURITY" | "IMPORT"
+        | "REASSIGN" | "SAVEPOINT" | "RELEASE" => UnroutedStatement::Unsupported(first_word),
+        _ => UnroutedStatement::Unrecognized(first_word),
     }
 }
 
@@ -2141,8 +2450,18 @@ impl PostgresProtocol {
 
     /// Handle simple query
     async fn handle_query(&mut self, body: &[u8]) -> Result<()> {
-        let query = self.parse_cstring(body)?;
-        debug!("Received query: {}", query);
+        let raw_query = self.parse_cstring(body)?;
+        debug!("Received query: {}", raw_query);
+        // Leading comments are not part of the statement (pgx `Ping()`
+        // sends `-- ping`); a query with no statement left is answered
+        // with EmptyQueryResponse, as PostgreSQL does.
+        if is_empty_sql_statement(&raw_query) {
+            self.send_empty_query_response().await?;
+            self.send_ready_for_query(self.transaction_status_byte().await)
+                .await?;
+            return Ok(());
+        }
+        let query = strip_leading_sql_comments(&raw_query).to_string();
 
         // ADR-018 P2.D (TD-076): classify once; real control executes,
         // recognized-but-unsupported forms fail closed with the reason.
@@ -2250,6 +2569,11 @@ impl PostgresProtocol {
         // classification + abort-on-error remain, so the historical
         // silent-INSERT-drop bug stays fixed by construction.
         for statement in statements {
+            if is_empty_sql_statement(&statement) {
+                self.send_empty_query_response().await?;
+                continue;
+            }
+            let statement = strip_leading_sql_comments(&statement).to_string();
             // Control statements execute inline (no per-statement RFQ; the
             // batch sends one at the end from the session status byte).
             match classify_transaction_statement(&statement) {
@@ -2315,7 +2639,8 @@ impl PostgresProtocol {
                 // (review S4a F2).
                 Ok(Err(e)) if e.downcast_ref::<AtomicCommitFatal>().is_some() => return Err(e),
                 Ok(Err(e)) => {
-                    self.send_error("ERROR", "XX000", &format!("execution failed: {}", e))
+                    let message = format!("execution failed: {e}");
+                    self.send_error("ERROR", execution_error_sqlstate(&e), &message)
                         .await?;
                     self.transaction_fail_if_active().await;
                     break;
@@ -3010,6 +3335,18 @@ impl PostgresProtocol {
             .unwrap_or(rest)
             .trim_start();
 
+        // `SET TIME ZONE value` is PostgreSQL's spelling of
+        // `SET timezone = value`.
+        if rest.len() > "TIME ZONE ".len()
+            && rest[.."TIME ZONE ".len()].eq_ignore_ascii_case("TIME ZONE ")
+        {
+            let value = rest["TIME ZONE ".len()..].trim();
+            if value.is_empty() {
+                return Err(anyhow!("missing SET TIME ZONE value"));
+            }
+            return Ok(("timezone".to_string(), Self::strip_set_value_literal(value)));
+        }
+
         // Both separators found OUTSIDE quotes (a quoted name may contain
         // ' TO '; a quoted value may contain '='), then split at whichever
         // comes first — mis-splitting garbles the name and silently skips
@@ -3103,18 +3440,24 @@ impl PostgresProtocol {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
         controls.cancellation_flag = Some(cancellation_flag);
-        let tenant = self.pgwire_resolve_read_tenant().await;
+        let (tenant, tenant_stable_id) = self.pgwire_resolve_read_tenant_identity().await;
         // E0 (edge consistency): give every pgwire query a request-id correlation
         // scope — matching REST's request_id middleware — so logs and error
-        // envelopes carry it; then the per-query io_trace span (tenant-attributed).
+        // envelopes carry it; then the per-query io_trace span (tenant-attributed,
+        // carrying catalog-authoritative `tenant_stable_id` like REST v2 / gRPC / Flight).
         let request_id = crate::network::middleware::request_id::RequestId::generate();
+        // Keep the dispatcher out of the enclosing task-local futures. Debug
+        // builds otherwise reserve large stack slots for the dispatcher at
+        // each wrapper, including on short catalog-only statements.
+        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
-                crate::observability::io_trace::instrument(
+                crate::observability::io_trace::instrument_with_stable_tenant(
                     Some(tenant),
+                    tenant_stable_id,
                     "pgwire.query",
-                    self.execute_query_with_controls_inner(query, controls),
+                    execution,
                 ),
             )
             .await
@@ -3125,6 +3468,10 @@ impl PostgresProtocol {
         query: &str,
         controls: ExecutionControls,
     ) -> Result<()> {
+        if is_empty_sql_statement(query) {
+            return self.send_empty_query_response().await;
+        }
+        let query = dispatchable_statement(query);
         let upper = query.to_uppercase();
 
         // ADR-018 P2.D: the extended protocol honors the same control
@@ -3176,71 +3523,34 @@ impl PostgresProtocol {
             }
         }
 
-        // Handle SHOW commands converted to SELECT
-        if upper.contains("AS SERVER_VERSION") {
-            return self
-                .send_single_value_result(
-                    "server_version",
-                    "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)",
-                )
-                .await;
-        }
-        if upper.contains("VERSION()") {
-            return self
-                .send_single_value_result(
-                    "version",
-                    "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)",
-                )
-                .await;
-        }
-        if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
-            return self.send_single_value_result("encoding", "UTF8").await;
-        }
-        if upper.contains("AS TIMEZONE") {
-            return self.send_single_value_result("timezone", "UTC").await;
-        }
-        if upper.contains("AS SEARCH_PATH") {
-            // TD-064 S1: reflect the connection's effective schema (namespace),
-            // honoring `SET search_path`, rather than a hardcoded `public`.
-            let schema = self.session.read().await.current_schema();
-            return self.send_single_value_result("search_path", &schema).await;
-        }
-        if upper.starts_with("SELECT") && upper.contains("CURRENT_SCHEMA()") {
-            let schema = self.session.read().await.current_schema();
-            return self
-                .send_single_value_result("current_schema", &schema)
-                .await;
-        }
-        if upper.starts_with("SELECT") && upper.contains("CURRENT_DATABASE()") {
-            // TD-064 S1: reflect the connection's catalog (`database` == account
-            // == tenant). Fall back to the conventional `postgres` default when
-            // the client sent no database on startup.
-            let database = {
-                let session = self.session.read().await;
-                session
+        // Handle SHOW commands converted to SELECT, and the other one-value
+        // queries drivers send. Describe reports the same column
+        // (`SingleValueQuery::column`), so both protocols agree.
+        if let Some(single) = SingleValueQuery::classify(&upper) {
+            let value = match single {
+                SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
+                    PGWIRE_SERVER_VERSION.to_string()
+                }
+                SingleValueQuery::Encoding => "UTF8".to_string(),
+                SingleValueQuery::TimeZone => "UTC".to_string(),
+                // TD-064 S1: reflect the connection's effective schema
+                // (namespace), honoring `SET search_path`.
+                SingleValueQuery::SearchPath | SingleValueQuery::CurrentSchema => {
+                    self.session.read().await.current_schema()
+                }
+                // TD-064 S1: the connection's catalog (`database` == account
+                // == tenant), else the conventional `postgres`.
+                SingleValueQuery::CurrentDatabase => self
+                    .session
+                    .read()
+                    .await
                     .catalog_tenant()
-                    .unwrap_or_else(|| "postgres".to_string())
+                    .unwrap_or_else(|| "postgres".to_string()),
+                SingleValueQuery::CurrentUser => "postgres".to_string(),
+                SingleValueQuery::MaxIndexKeys => "32".to_string(),
+                SingleValueQuery::DefaultTransactionIsolation => "read committed".to_string(),
             };
-            return self
-                .send_single_value_result("current_database", &database)
-                .await;
-        }
-        if upper.starts_with("SELECT")
-            && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER"))
-        {
-            return self
-                .send_single_value_result("current_user", "postgres")
-                .await;
-        }
-        if upper.contains("FROM PG_CATALOG.PG_SETTINGS") {
-            if upper.contains("MAX_INDEX_KEYS") {
-                return self.send_single_value_result("setting", "32").await;
-            }
-            if upper.contains("DEFAULT_TRANSACTION_ISOLATION") {
-                return self
-                    .send_single_value_result("setting", "read committed")
-                    .await;
-            }
+            return self.send_single_value_result(single.column(), &value).await;
         }
 
         if upper.starts_with("EXPLAIN") {
@@ -3420,17 +3730,11 @@ impl PostgresProtocol {
                         .await
                     {
                         Ok(result) => {
-                            if upper.starts_with("CREATE TABLE")
-                                // The AST name (quoted/mixed-case names
-                                // diverged from string extraction — a stray
-                                // backing collection was minted while the
-                                // real table got none). Under
-                                // upper.starts_with("CREATE TABLE") with a
-                                // parsed statement it is ALWAYS Some.
-                                && let Some(table_name) = ddl_table.clone()
+                            if result.provision_backing_collection
+                                && let Some(table_name) = &ddl_table
                             {
                                 self.ensure_relational_backing_collection(
-                                    &table_name,
+                                    table_name,
                                     ddl_scope.as_deref(),
                                     backing_precision.as_deref(),
                                     backing_dimension,
@@ -3498,7 +3802,7 @@ impl PostgresProtocol {
                                 )
                             } else {
                                 warn!("DdlService execution failed: {e:#}");
-                                ("XX000", format!("DDL failed: {e}"))
+                                (execution_error_sqlstate(&e), format!("DDL failed: {e}"))
                             };
                             return self.send_error("ERROR", sqlstate, &message).await;
                         }
@@ -3555,8 +3859,62 @@ impl PostgresProtocol {
             return self.execute_copy(query).await;
         }
 
-        // Handle other commands
-        self.send_command_complete("OK").await
+        // Every executor above declined the statement.
+        self.execute_unrouted_statement(query, controls).await
+    }
+
+    /// Answer a statement no executor claimed: the session statements
+    /// drivers send are accepted (see [`UnroutedStatement`]); anything else
+    /// is an error, never a silent `OK`.
+    async fn execute_unrouted_statement(
+        &mut self,
+        query: &str,
+        controls: ExecutionControls,
+    ) -> Result<()> {
+        match classify_unrouted_statement(query) {
+            UnroutedStatement::Empty => self.send_command_complete("OK").await,
+            UnroutedStatement::Set => match self.execute_set_parameter(query).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.send_error("ERROR", "42601", &format!("SET failed: {e}"))
+                        .await
+                }
+            },
+            UnroutedStatement::Show => {
+                let translated = self.translator.translate(query)?;
+                if translated
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT")
+                {
+                    Box::pin(self.execute_query_with_controls_inner(&translated, controls)).await
+                } else {
+                    self.send_error(
+                        "ERROR",
+                        "42601",
+                        &format!("syntax error: cannot read setting from {query:?}"),
+                    )
+                    .await
+                }
+            }
+            UnroutedStatement::Accepted(tag) => self.send_command_complete(tag).await,
+            UnroutedStatement::Unsupported(word) => {
+                self.send_error(
+                    "ERROR",
+                    "0A000",
+                    &format!("{word} statements are not supported"),
+                )
+                .await
+            }
+            UnroutedStatement::Unrecognized(word) => {
+                self.send_error(
+                    "ERROR",
+                    "42601",
+                    &format!("syntax error at or near \"{word}\""),
+                )
+                .await
+            }
+        }
     }
 
     async fn ensure_relational_backing_collection(
@@ -3619,6 +3977,25 @@ impl PostgresProtocol {
                 let msg = e.to_string();
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("already exists") || msg.contains("COLLECTION_EXISTS") {
+                    // Collection names are unique across tenants: a name
+                    // another tenant holds leaves this table without a
+                    // backing collection, so it is absent from this
+                    // tenant's REST list (TD-COLLNAME-1). Say so.
+                    if tenant_id.is_some()
+                        && matches!(
+                            self.collection_port
+                                .get_collection(table_name, tenant_id)
+                                .await,
+                            Ok(None)
+                        )
+                    {
+                        warn!(
+                            table = %table_name,
+                            tenant = ?tenant_id,
+                            "relational table created without a backing collection: \
+                             the collection name is held by another tenant (TD-COLLNAME-1)"
+                        );
+                    }
                     Ok(())
                 } else {
                     warn!(
@@ -3802,11 +4179,21 @@ impl PostgresProtocol {
     }
 
     async fn execute_explain(&mut self, query: &str) -> Result<()> {
-        let (is_analyze, inner_query) = match Self::extract_explain_with_analyze(query) {
-            Ok(pair) => pair,
+        // TD-SPINE-6 round 3 (MED-1): the ONE shared EXPLAIN parser. pgwire's
+        // private copy substring-matched "ANALYZE" in the option list, so
+        // `EXPLAIN (ANALYZE off) INSERT …` EXECUTED the write; invalid option
+        // lists / values are now syntax errors, never "execute".
+        let (is_analyze, inner_query) = match crate::query::sql_frontend::parse_explain_kind(query)
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return self
+                    .send_error("ERROR", "42601", "EXPLAIN failed: statement is not EXPLAIN")
+                    .await;
+            }
             Err(error) => {
                 return self
-                    .send_error("ERROR", "0A000", &format!("EXPLAIN failed: {}", error))
+                    .send_error("ERROR", "42601", &format!("EXPLAIN failed: {error}"))
                     .await;
             }
         };
@@ -3912,11 +4299,64 @@ impl PostgresProtocol {
         };
 
         let write_intent_overrides = self.write_intent_overrides_from_session().await;
+        let mut statement = statement;
+        // TD-DML-3 (round 4): an analyzed upsert carries the session caller so
+        // `ON CONFLICT DO UPDATE` enforces the read policy exactly as the DML
+        // entry does (it ran as an "internal" statement — `None` caller).
+        statement.stamp_on_conflict_caller(self.session_caller_identity().await);
+        let table = statement.target_table_name().to_string();
+        // TD-SPINE-6 round 3/4 (L2): the SAME target gate sequence as the DML
+        // entry (`gate_dml_target`): the primary-pod gate for an analyzed write
+        // (a plan-only EXPLAIN writes nothing), then tenant visibility for both
+        // (L7: a plan-only EXPLAIN must not disclose another tenant's table).
+        // The write tenant is the connection tenant (round 2, HIGH-2).
+        let pod_gate_phrase = is_analyze.then_some("EXPLAIN ANALYZE for");
+        let write_tenant = match self
+            .gate_dml_target(&dml_service, &table, pod_gate_phrase)
+            .await?
+        {
+            Some(tenant) => tenant,
+            None => return Ok(()),
+        };
+        if is_analyze && self.transaction_in_progress().await {
+            // An analyzed write executes immediately, so it cannot join the
+            // transaction's buffered writes (ADR-018 P2.D).
+            return if self.transaction_is_read_only().await {
+                self.send_error(
+                    "ERROR",
+                    "25006",
+                    "cannot execute EXPLAIN ANALYZE of a write in a read-only transaction",
+                )
+                .await
+            } else {
+                self.send_error(
+                    "ERROR",
+                    "0A000",
+                    "EXPLAIN ANALYZE of a write inside a transaction block is not supported",
+                )
+                .await
+            };
+        }
+        let tenant_ctx = (!write_tenant.is_empty())
+            .then(|| crate::storage::tenant::context::TenantContext::for_tenant_id(&write_tenant));
         let explain_result = if is_analyze {
-            dml_service.explain_analyze_table_write(statement).await
+            let analyzed = dml_service
+                .explain_analyze_table_write(statement, tenant_ctx.as_ref())
+                .await;
+            if analyzed.is_ok() {
+                // Mandate #16b: the analyzed write committed — invalidate the
+                // tenant-scoped OLAP result cache for the table.
+                super::relational_pipeline::invalidate_olap_result_cache_for(&write_tenant, &table)
+                    .await;
+            }
+            analyzed
         } else {
             dml_service
-                .explain_table_write_with_overrides(statement, Some(&write_intent_overrides))
+                .explain_table_write_with_overrides(
+                    statement,
+                    Some(&write_intent_overrides),
+                    tenant_ctx.as_ref(),
+                )
                 .await
         };
         match explain_result {
@@ -3934,10 +4374,26 @@ impl PostgresProtocol {
             }
             Err(error) => {
                 warn!("DmlService EXPLAIN failed: {}", error);
-                self.send_error("ERROR", "0A000", &format!("Explain failed: {}", error))
+                // An analyzed write's integrity / privilege violation keeps its
+                // SQLSTATE (e.g. 42501 for the TD-DML-3 read policy) — the
+                // same mapping the DML entry uses.
+                let code = dml_error_sqlstate(&error, "0A000");
+                self.send_error("ERROR", code, &format!("Explain failed: {}", error))
                     .await
             }
         }
+    }
+
+    /// The session caller as the canonical owned identity — what a parsed
+    /// upsert carries for the TD-DML-3 `ON CONFLICT DO UPDATE` read-policy
+    /// check (`DmlStatement::stamp_on_conflict_caller`).
+    async fn session_caller_identity(&self) -> Option<proximadb_runtime::OwnedPortIdentity> {
+        self.session
+            .read()
+            .await
+            .identity
+            .as_ref()
+            .map(|identity| proximadb_runtime::PortIdentity::from(identity).into_owned())
     }
 
     async fn write_intent_overrides_from_session(&self) -> WriteIntentOverrides {
@@ -3978,6 +4434,27 @@ impl PostgresProtocol {
     /// READ/search collection resolution — see [`Self::write_tenant_for_session`].
     async fn pgwire_resolve_read_tenant(&self) -> String {
         Self::write_tenant_for_session(&*self.session.read().await)
+    }
+
+    /// Pure session -> `(tenant, tenant_stable_id)` projection used for
+    /// `io_trace::instrument_with_stable_tenant` so pgwire traces carry the
+    /// catalog-authoritative numeric tenant identity whenever the resolved
+    /// tenant matches the startup identity.
+    pub(super) fn read_tenant_identity_for_session(session: &Session) -> (String, Option<u64>) {
+        let tenant = Self::write_tenant_for_session(session);
+        let stable_id = session
+            .identity
+            .as_ref()
+            .filter(|id| id.tenant == tenant)
+            .and_then(|id| id.tenant_stable_id);
+        (tenant, stable_id)
+    }
+
+    /// Resolve both the external tenant label and the catalog-authoritative
+    /// `tenant_stable_id` stamped on `session.identity` (when the resolved
+    /// tenant matches the startup identity) for `io_trace` instrumentation.
+    async fn pgwire_resolve_read_tenant_identity(&self) -> (String, Option<u64>) {
+        Self::read_tenant_identity_for_session(&*self.session.read().await)
     }
 
     /// TD-064 (write-half): resolve the tenant/catalog scope used to authorize
@@ -4043,65 +4520,6 @@ impl PostgresProtocol {
             "0" | "off" | "false" | "no" => Some(false),
             _ => None,
         }
-    }
-
-    /// Parse an EXPLAIN [ANALYZE] statement, returning `(is_analyze, inner_dml_sql)`.
-    /// `EXPLAIN ANALYZE` and `EXPLAIN (ANALYZE)` both set `is_analyze = true`.
-    fn extract_explain_with_analyze(query: &str) -> Result<(bool, &str)> {
-        let trimmed = query.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if !upper.starts_with("EXPLAIN") {
-            return Err(anyhow!("statement is not EXPLAIN"));
-        }
-
-        let mut rest = trimmed["EXPLAIN".len()..].trim_start();
-        let mut is_analyze = false;
-
-        let rest_upper = rest.to_ascii_uppercase();
-        if rest_upper.starts_with("ANALYZE") {
-            is_analyze = true;
-            rest = rest["ANALYZE".len()..].trim_start();
-        } else if rest.starts_with('(') {
-            let mut depth = 0usize;
-            let mut end = None;
-            for (index, ch) in rest.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            end = Some(index);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end_index) = end else {
-                return Err(anyhow!("unterminated EXPLAIN option list"));
-            };
-            let options = &rest[1..end_index];
-            if options.to_ascii_uppercase().contains("ANALYZE") {
-                is_analyze = true;
-            }
-            rest = rest[end_index + 1..].trim_start();
-        }
-
-        let rest_upper = rest.to_ascii_uppercase();
-        for keyword in ["VERBOSE", "COSTS", "BUFFERS", "TIMING", "SUMMARY"] {
-            if rest_upper == keyword || rest_upper.starts_with(&format!("{keyword} ")) {
-                return Err(anyhow!(
-                    "EXPLAIN option '{}' must use parenthesized syntax",
-                    keyword
-                ));
-            }
-        }
-
-        if rest.is_empty() {
-            return Err(anyhow!("EXPLAIN requires an inner statement"));
-        }
-
-        Ok((is_analyze, rest))
     }
 
     /// Extract table name from query
@@ -5087,12 +5505,10 @@ impl PostgresProtocol {
             .collect::<Vec<_>>();
 
         // Apply ORDER BY if present (ADR-018 Phase 2: multi-column +
-        // NULLS handling). Sort by the string representation of each
-        // column's value, lex-ordering across keys. Correct for
-        // TEXT/VARCHAR and ordering-preserving for canonical
-        // numeric/timestamp string forms produced by
-        // `text_encode`. Real type-aware sort lands with
-        // the relational planner in a later phase.
+        // NULLS handling). Each key compares by value
+        // (`relational_pipeline::order_of`), the first key that differs
+        // deciding the row. It used to compare the cells' text, which is
+        // not the numbers' order: `ORDER BY id` answered 1, 2, 20, 3, 30.
         if let Some(keys) = order_by.as_ref() {
             // Resolve each key's column to its row index up-front so
             // the per-row hot path is `Vec<usize>` lookups, not
@@ -5160,13 +5576,12 @@ impl PostgresProtocol {
                                 std::cmp::Ordering::Less
                             };
                         }
-                        let av = a_val
-                            .and_then(super::relational_pipeline::text_encode)
-                            .unwrap_or_default();
-                        let bv = b_val
-                            .and_then(super::relational_pipeline::text_encode)
-                            .unwrap_or_default();
-                        let cmp = if *desc { bv.cmp(&av) } else { av.cmp(&bv) };
+                        // Neither cell is null here: those cases returned.
+                        let (Some(av), Some(bv)) = (a_val, b_val) else {
+                            continue;
+                        };
+                        let cmp = super::relational_pipeline::order_of(av, bv);
+                        let cmp = if *desc { cmp.reverse() } else { cmp };
                         if cmp != std::cmp::Ordering::Equal {
                             return cmp;
                         }
@@ -5187,6 +5602,28 @@ impl PostgresProtocol {
         let collection_name = table_name
             .trim_start_matches("doc_")
             .trim_start_matches("documents.");
+
+        // TD-METERDIR-1 step 14: on a multi-tenant server the collection
+        // resolves in the connection's tenant, the scope its `USING DOCUMENT`
+        // create uses, so a named tenant reads the table it created. On a
+        // single-tenant server every session uses the bare name, as before.
+        let scoped_collection = match Self::legacy_document_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_read_tenant().await,
+            collection_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42602",
+                        &format!("invalid document collection: {message}"),
+                    )
+                    .await;
+            }
+        };
+        let collection_name = scoped_collection.as_str();
 
         // Parse WHERE clause for JSON path filters
         let filter = self.parse_document_where_clause(query);
@@ -5819,6 +6256,49 @@ impl PostgresProtocol {
         Ok((table_name, if_not_exists))
     }
 
+    /// The tenant a legacy `USING …` statement acts as. On a multi-tenant
+    /// server it is the session's tenant, or the default tenant when the
+    /// session named none. On a single-tenant server it is always the default
+    /// tenant: every session shares the bare names, whatever `database` it
+    /// connected with, as it always did.
+    fn legacy_session_tenant(multi_tenant: bool, session_tenant: &str) -> String {
+        match multi_tenant {
+            true => proximadb_tenant::resolve_request_tenant(Some(session_tenant)),
+            false => proximadb_tenant::DEFAULT_TENANT.to_string(),
+        }
+    }
+
+    /// The document-collection key the legacy `USING DOCUMENT` statement uses
+    /// (TD-METERDIR-1 step 14). On a multi-tenant server a named tenant is
+    /// scoped to `{tenant}/{name}` and the default tenant keeps the bare name.
+    /// On a single-tenant server every session uses the bare name.
+    fn legacy_document_key(
+        multi_tenant: bool,
+        session_tenant: &str,
+        name: &str,
+    ) -> std::result::Result<String, String> {
+        crate::storage::document::service::scoped_document_collection(
+            &Self::legacy_session_tenant(multi_tenant, session_tenant),
+            name,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// The graph key the legacy `USING GRAPH` statement uses, under the same
+    /// rule as [`Self::legacy_document_key`]: the one composition every graph
+    /// surface shares.
+    fn legacy_graph_key(
+        multi_tenant: bool,
+        session_tenant: &str,
+        name: &str,
+    ) -> std::result::Result<String, String> {
+        crate::graph::scoped_graph_id(
+            &Self::legacy_session_tenant(multi_tenant, session_tenant),
+            name,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// Execute CREATE TABLE - creates a ProximaDB collection
     /// Supports multiple store types:
     /// - Vector: CREATE TABLE name (id TEXT, embedding vector(dim)) [USING VECTOR]
@@ -5913,7 +6393,27 @@ impl PostgresProtocol {
             Err(e) => {
                 // ADR-018 Phase 2: Only suppress "already exists" error if IF NOT EXISTS was specified
                 if if_not_exists && e.to_string().contains("already exists") {
-                    self.send_command_complete("CREATE TABLE").await
+                    // Collection names are unique across tenants
+                    // (TD-COLLNAME-1): IF NOT EXISTS is a no-op only when
+                    // THIS tenant has the table. A name another tenant holds
+                    // is refused like the REST 409, without naming it.
+                    let own = self
+                        .collection_port
+                        .get_collection(table_name, Some(&tenant))
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if own {
+                        self.send_command_complete("CREATE TABLE").await
+                    } else {
+                        self.send_error(
+                            "ERROR",
+                            "42P07",
+                            &format!("relation \"{table_name}\" already exists"),
+                        )
+                        .await
+                    }
                 } else {
                     warn!("Failed to create collection '{}': {}", table_name, e);
                     self.send_error("ERROR", "42P07", &format!("Failed to create table: {}", e))
@@ -5934,14 +6434,38 @@ impl PostgresProtocol {
 
         use crate::proto::proximadb_v1::DocumentCollectionConfig;
 
+        // TD-METERDIR-1 step 14: on a multi-tenant server the collection is
+        // the connection's tenant's. A named tenant gets a collection scoped
+        // to it, as the vector branch beside this one records it as owner;
+        // the default tenant keeps the bare name. Before this the collection
+        // was filed under the bare name for every tenant, so a tenant could
+        // not see the table it created. On a single-tenant server every
+        // session uses the bare name, as it always did.
+        let key = match Self::legacy_document_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_write_tenant().await,
+            table_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42P07",
+                        &format!("Failed to create table: {message}"),
+                    )
+                    .await;
+            }
+        };
+
         let config = DocumentCollectionConfig {
-            name: table_name.to_string(),
+            name: key.clone(),
             enable_fulltext: true,
             ..Default::default()
         };
 
         if let Some(document_service) = self.document_service.clone() {
-            match document_service.create_collection(table_name, config).await {
+            match document_service.create_collection(&key, config).await {
                 Ok(_) => {
                     info!(
                         "Created document collection '{}' via PostgreSQL",
@@ -6013,9 +6537,31 @@ impl PostgresProtocol {
     ) -> Result<()> {
         debug!("Creating graph '{}'", table_name);
 
+        // TD-METERDIR-1 step 14: on a multi-tenant server, scoped to the
+        // connection's tenant, the key the REST and gRPC graph surfaces
+        // compose (`{tenant}/{graph_id}`); the default tenant keeps the bare
+        // id. On a single-tenant server every session uses the bare id, as it
+        // always did.
+        let key = match Self::legacy_graph_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_write_tenant().await,
+            table_name,
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "42P07",
+                        &format!("Failed to create table: {message}"),
+                    )
+                    .await;
+            }
+        };
+
         if let Some(graph_service) = self.graph_service.clone() {
             let request = crate::proto::proximadb_v1::CreateGraphRequest {
-                graph_id: table_name.to_string(),
+                graph_id: key,
                 name: Some(table_name.to_string()),
                 ..Default::default()
             };
@@ -6055,6 +6601,11 @@ impl PostgresProtocol {
     ) -> Result<()> {
         debug!("Creating observability namespace '{}'", table_name);
 
+        // Not scoped to the session's tenant (TD-METERDIR-1 step 14): no
+        // statement can use a namespace created here. The read derives
+        // `{session tenant}/{name without its log_ prefix}` and REST and gRPC
+        // hold a different `ObservabilityService`, so the namespace this
+        // creates, named by the full table name, is reached by nothing.
         if let Some(observability_service) = self.observability_service.clone() {
             let config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {
                 name: table_name.to_string(),
@@ -6196,6 +6747,48 @@ impl PostgresProtocol {
         Ok(Some(write_tenant))
     }
 
+    /// THE pgwire DML target gate sequence, shared by the DML entry
+    /// (`execute_dml_via_dml_service`) and the `EXPLAIN [ANALYZE]` write path
+    /// so the two cannot drift (TD-SPINE-6 round 4):
+    /// 1. with `pod_gate_phrase`, the TD-PGWIRE-COPY-1 primary-pod gate
+    ///    (57P03 — a write must run on its owner pod); a plan-only EXPLAIN
+    ///    writes nothing and passes `None`;
+    /// 2. the TD-064 write-half tenant visibility gate: a target the
+    ///    connection tenant cannot resolve fails closed as 42P01, never
+    ///    leaking that another tenant's table exists.
+    ///
+    /// Returns `Ok(Some(write_tenant))` to proceed, `Ok(None)` once the error
+    /// frame was sent (the caller must stop), `Err` if it could not be sent.
+    async fn gate_dml_target(
+        &mut self,
+        dml_service: &Arc<DmlService>,
+        table: &str,
+        pod_gate_phrase: Option<&str>,
+    ) -> Result<Option<String>> {
+        let write_tenant = match pod_gate_phrase {
+            Some(phrase) => match self.resolve_write_tenant_gated(phrase, table).await? {
+                Some(tenant) => tenant,
+                None => return Ok(None),
+            },
+            None => self.pgwire_resolve_write_tenant().await,
+        };
+        if !write_tenant.is_empty()
+            && !dml_service
+                .table_visible_for_tenant(table, Some(write_tenant.as_str()))
+                .await
+                .unwrap_or(false)
+        {
+            self.send_error(
+                "ERROR",
+                "42P01",
+                &format!("relation \"{table}\" does not exist"),
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(Some(write_tenant))
+    }
+
     /// Execute INSERT through canonical catalog-backed DML (shared body —
     /// see `execute_dml_via_dml_service`).
     async fn execute_insert_via_dml_service(
@@ -6232,14 +6825,7 @@ impl PostgresProtocol {
                 // read policy on the conflicting row (abac-policy), so the
                 // statement carries the session identity — through buffering
                 // too, since it travels with the statement.
-                if let crate::services::dml::DmlStatement::Upsert { on_conflict, .. } =
-                    &mut statement
-                {
-                    on_conflict.caller_identity =
-                        self.session.read().await.identity.as_ref().map(|identity| {
-                            proximadb_runtime::PortIdentity::from(identity).into_owned()
-                        });
-                }
+                statement.stamp_on_conflict_caller(self.session_caller_identity().await);
                 // Slice 6.3: gate runs post-parse so the (tenant_id,
                 // target_table) pair is known; pre-execute so a
                 // misroute never touches the catalog or WAL on this
@@ -6249,37 +6835,18 @@ impl PostgresProtocol {
                 // the session var alone checked `default` for a `database=acme`
                 // client whose write then landed in acme's partition.
                 let table = statement.target_table_name().to_string();
+                // TD-PGWIRE-COPY-1 primary-pod gate + TD-064 write-half tenant
+                // visibility — the ONE gate sequence shared with the
+                // `EXPLAIN ANALYZE` write path (`gate_dml_target`).
                 let write_tenant = match self
-                    .resolve_write_tenant_gated(verb.gate_phrase(), &table)
+                    .gate_dml_target(dml_service, &table, Some(verb.gate_phrase()))
                     .await?
                 {
                     Some(tenant) => tenant,
                     None => return Ok(()),
                 };
-
-                // TD-064 write-half: resolve the tenant scope (catalog/database
-                // binding) and authorize the target table within it. A
-                // cross-tenant target fails closed with 42P01 (never leaking
-                // existence); the scope is then threaded into execute_scoped so
-                // the write lands in the tenant's partition.
-                // `write_tenant` resolved once above, before the gate.
-                let tenant_scope = (!write_tenant.is_empty()).then(|| write_tenant.clone());
-                if let Some(ref tenant) = tenant_scope
-                    && !dml_service
-                        .table_visible_for_tenant(&table, Some(tenant.as_str()))
-                        .await
-                        .unwrap_or(false)
-                {
-                    return self
-                        .send_error(
-                            "ERROR",
-                            "42P01",
-                            &format!("relation \"{}\" does not exist", table),
-                        )
-                        .await;
-                }
-                let tenant_ctx = tenant_scope.as_ref().map(|tenant| {
-                    crate::storage::tenant::context::TenantContext::for_tenant_id(tenant)
+                let tenant_ctx = (!write_tenant.is_empty()).then(|| {
+                    crate::storage::tenant::context::TenantContext::for_tenant_id(&write_tenant)
                 });
 
                 // ADR-018 P2.D: inside an explicit transaction the write
@@ -6377,8 +6944,11 @@ impl PostgresProtocol {
                                 // TD-DML-1: an integrity violation (INSERT or any
                                 // UPSERT spelling) carries its own SQLSTATE
                                 // (23505/23503/23514/21000) so drivers can key
-                                // on it.
-                                let code = dml_error_sqlstate(&e, "42P01");
+                                // on it. A missing table or column has its own
+                                // class; anything else is an internal error (the
+                                // old 42P01 catch-all called a bad value a
+                                // missing table).
+                                let code = dml_error_sqlstate(&e, "XX000");
                                 self.send_error(
                                     "ERROR",
                                     code,
@@ -7206,6 +7776,38 @@ impl PostgresProtocol {
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
     async fn describe_select_shape(&self, query: &str) -> DescribedShape {
+        // Describe what Execute will run: Execute routes the statement
+        // without its leading comments or enclosing parentheses, and runs a
+        // `SHOW` as the `SELECT` the translator makes of it.
+        let query = dispatchable_statement(query);
+        let translated_show;
+        let query = if query.to_ascii_uppercase().starts_with("SHOW ") {
+            match self.translator.translate(query) {
+                Ok(translated) => {
+                    translated_show = translated;
+                    if SingleValueQuery::classify(&translated_show.to_ascii_uppercase()).is_none()
+                        && let Some((column, _)) =
+                            Self::extract_simple_constant_select(&translated_show)
+                    {
+                        // `SELECT '<value>' AS <setting>`: one text column.
+                        return DescribedShape::Fields(vec![(
+                            FieldDescription::new(&column, PgType::Text),
+                            PgType::Text,
+                        )]);
+                    }
+                    translated_show.as_str()
+                }
+                Err(_) => return DescribedShape::Unknown,
+            }
+        } else {
+            query
+        };
+        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase()) {
+            return DescribedShape::Fields(vec![(
+                FieldDescription::new(single.column(), PgType::Text),
+                PgType::Text,
+            )]);
+        }
         match crate::network::postgres::pgvector_params::described_result_fields(query) {
             Ok(fields) if !fields.is_empty() => {
                 return DescribedShape::Fields(
@@ -7223,7 +7825,7 @@ impl PostgresProtocol {
         }
 
         let upper = query.trim().to_uppercase();
-        if !upper.starts_with("SELECT") {
+        if !upper.starts_with("SELECT") && !upper.starts_with("WITH") {
             return DescribedShape::Unknown;
         }
         // Special cases `execute_query` answers before its SELECT dispatch —
@@ -7239,14 +7841,56 @@ impl PostgresProtocol {
         let tenant = self.pgwire_resolve_read_tenant().await;
         let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
 
+        #[cfg(feature = "datafusion-integration")]
+        if self.session.read().await.current_schema() == "public"
+            && let Some(names) = super::relational_pipeline::pinned_query_table_names(query)
+        {
+            let count = names.len();
+            let mut pinned = Vec::new();
+            for name in names {
+                if let Ok(schema) = dml_service
+                    .resolve_relational_schema_exact(&name, tenant)
+                    .await
+                    && schema
+                        .storage_layouts
+                        .iter()
+                        .any(crate::services::ddl::is_pinned_external_layout)
+                {
+                    pinned.push((name, schema));
+                }
+            }
+            if !pinned.is_empty() {
+                if pinned.len() != count {
+                    return DescribedShape::Unknown;
+                }
+                let Ok(columns) = Box::pin(
+                    crate::query::execution::datafusion_engine::describe_pinned_projection(
+                        query, pinned,
+                    ),
+                )
+                .await
+                else {
+                    return DescribedShape::Unknown;
+                };
+                let fields = columns
+                    .into_iter()
+                    .map(|(name, column_type)| {
+                        let ty = super::relational_pipeline::pg_type_for(&column_type);
+                        (FieldDescription::new(&name, ty.clone()), ty)
+                    })
+                    .collect();
+                return DescribedShape::Fields(fields);
+            }
+        }
+        if !upper.starts_with("SELECT") {
+            return DescribedShape::Unknown;
+        }
         if super::relational_pipeline::select_engages_relational_engine(query) {
-            // The pipeline resolves tables in the session's `search_path`
-            // namespace; `describe_select_columns` resolves the default one.
+            // The pipeline resolves tables in the session's search-path namespace.
             if self.session.read().await.current_schema() != "public" {
                 return DescribedShape::Unknown;
             }
-            let Some(projection) = crate::network::postgres::describe::pipeline_projection(query)
-            else {
+            let Some(projection) = super::describe::pipeline_projection(query) else {
                 return DescribedShape::Unknown;
             };
             let sources: Vec<String> = projection
@@ -7697,7 +8341,8 @@ impl PostgresProtocol {
             // connection on every Execute-time error; the simple path has
             // always answered XX000 and kept it open).
             Err(error) => {
-                self.send_error("ERROR", "XX000", &format!("execution failed: {error}"))
+                let message = format!("execution failed: {error}");
+                self.send_error("ERROR", execution_error_sqlstate(&error), &message)
                     .await?;
                 self.transaction_fail_if_active().await;
                 Ok(())
@@ -7756,13 +8401,14 @@ impl PostgresProtocol {
             // the SAME request-id + per-query io_trace scope the general path
             // provides (around the query execution — materialization + the
             // first page emit). The fall-through carries its own scope.
-            let tenant = self.pgwire_resolve_read_tenant().await;
+            let (tenant, tenant_stable_id) = self.pgwire_resolve_read_tenant_identity().await;
             let request_id = crate::network::middleware::request_id::RequestId::generate();
             let outcome = proximadb_api::rest::errors::REQUEST_ID
                 .scope(
                     request_id.0,
-                    crate::observability::io_trace::instrument(
+                    crate::observability::io_trace::instrument_with_stable_tenant(
                         Some(tenant),
+                        tenant_stable_id,
                         "pgwire.portal_query",
                         self.execute_portal_fast_paths(portal_name, query, max_rows),
                     ),
@@ -7798,6 +8444,7 @@ impl PostgresProtocol {
                 self.try_run_relational_select_pipeline(
                     query,
                     ExecutionControls {
+                        prepared_statement: true,
                         cancellation_flag: Some(cancellation_flag),
                         ..Default::default()
                     },
@@ -7995,9 +8642,13 @@ impl PostgresProtocol {
     /// `PortalSuspended` when more rows remain.
     fn execution_controls_for_execute_max_rows(max_rows: i32) -> ExecutionControls {
         if max_rows <= 0 {
-            return ExecutionControls::default();
+            return ExecutionControls {
+                prepared_statement: true,
+                ..Default::default()
+            };
         }
         ExecutionControls {
+            prepared_statement: true,
             max_rows: Some(max_rows as usize),
             row_limit_mode: RowLimitMode::Truncate,
             ..Default::default()
@@ -8011,7 +8662,8 @@ impl PostgresProtocol {
         } else if let Some(message) = message.strip_prefix("0A000: ") {
             self.send_error("ERROR", "0A000", message).await
         } else {
-            self.send_error("ERROR", "XX000", message).await
+            self.send_error("ERROR", message_error_sqlstate(message), message)
+                .await
         }
     }
 
@@ -8279,6 +8931,14 @@ impl PostgresProtocol {
         self.write_buffer.put_i32(len as i32);
         self.write_buffer.put_slice(tag.as_bytes());
         self.write_buffer.put_u8(0);
+        self.flush_write_buffer().await
+    }
+
+    /// Send EmptyQueryResponse: the answer to a query that holds no
+    /// statement (only whitespace, comments or `;`).
+    async fn send_empty_query_response(&mut self) -> Result<()> {
+        self.write_buffer.put_u8(b'I');
+        self.write_buffer.put_i32(4);
         self.flush_write_buffer().await
     }
 

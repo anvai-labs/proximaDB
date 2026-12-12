@@ -1,3 +1,4 @@
+{{- include "proximadb.validateValues" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,6 +38,15 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: {{ include "proximadb.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.proximadb.storage.objectStoreUrl }}
+          # Object-storage deployment: the chart renders the server
+          # configuration (configmap-object-store.yaml) and the server runs it
+          # instead of the image's own file. Unset, no arguments are passed and
+          # the image default applies, as before.
+          args:
+            - "--config"
+            - "/config/proximadb/config.toml"
+          {{- end }}
           ports:
             - name: rest
               containerPort: {{ .Values.proximadb.server.restPort }}
@@ -70,6 +80,21 @@ spec:
               value: {{ .Values.proximadb.storage.wal.enabled | quote }}
             - name: RUST_LOG
               value: {{ .Values.proximadb.logging.level | quote }}
+            {{- with .Values.proximadb.storage.durabilityMode }}
+            # Declares the WAL durability mode (TD-METERDIR-1 step 13).
+            - name: PROXIMADB_WAL_DURABILITY_MODE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if and .Values.proximadb.storage.objectStoreUrl (eq .Values.proximadb.storage.durabilityMode "local_volume") }}
+            # The WAL volume: the data volume, already mounted at the data
+            # directory. Its root is the mount point; data_dir lies beneath it.
+            - name: PROXIMADB_OLTP_DURABLE_VOLUME
+              value: {{ include "proximadb.dataDir" . | quote }}
+            - name: PROXIMADB_OLTP_DEPLOYMENT_ID
+              value: {{ .Values.proximadb.durableVolume.deploymentId | quote }}
+            - name: PROXIMADB_OLTP_CONTROL_URL
+              value: {{ .Values.proximadb.durableVolume.controlUrl | quote }}
+            {{- end }}
             {{- if .Values.proximadb.auth.enabled }}
             - name: PROXIMADB_AUTH_ENABLED
               value: "true"
@@ -107,6 +132,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: {{ include "proximadb.dataDir" . }}
+            {{- if .Values.proximadb.storage.objectStoreUrl }}
+            - name: config
+              mountPath: /config/proximadb
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -121,6 +151,11 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if .Values.proximadb.storage.objectStoreUrl }}
+        - name: config
+          configMap:
+            name: {{ include "proximadb.fullname" . }}-object-store
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

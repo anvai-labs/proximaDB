@@ -66,7 +66,7 @@ publication direction is v3-first (owner reaffirmed 2026-10-26, ADR-097 D3).
 ** AXIS IVF on disk/cloud is a placeholder
    (`src/index/axis/storage/ivf_posting_list_storage.rs:339`).
 ** A vector collection created without an index defaults to HELIX, which measured 2% recall
-   (link:../../10-quality/td/TD-ENGSEL-1-auto-selected-engine-is-beta-helix.adoc[TD-ENGSEL-1],
+   (link:../../10-quality/td/archive/TD-ENGSEL-1-auto-selected-engine-is-beta-helix.adoc[TD-ENGSEL-1],
    link:../../10-quality/td/TD-HELIX-3-multi-engine-benchmark-low-recall-helix-swift.adoc[TD-HELIX-3]).
 
 == 3. Part A — Thought experiments (each one decides a seam)
@@ -547,17 +547,17 @@ every selectivity band; the TE-1 query runs over pgwire with `EXPLAIN` showing p
 |===
 | Document | Claimed | What is true (verified 2026-10-18)
 
-| link:../../10-quality/td/TD-OLAPFMT-2-spec-parquet-layout-and-pruning.adoc[TD-OLAPFMT-2]
+| link:../../10-quality/td/archive/TD-OLAPFMT-2-spec-parquet-layout-and-pruning.adoc[TD-OLAPFMT-2]
 | TPC-DS A/B "row-identical across all 63 queries × 3 engines"
 | Per the evidence doc: DataFusion 63/63, DuckDB 63/63 only after the empty-result fix
 (56/63 before), native 40/63. The comparison was of row counts, not values.
 
-| link:../../10-quality/td/TD-OLAPFMT-2-spec-parquet-layout-and-pruning.adoc[TD-OLAPFMT-2]
+| link:../../10-quality/td/archive/TD-OLAPFMT-2-spec-parquet-layout-and-pruning.adoc[TD-OLAPFMT-2]
 | The rustc `--lib` test build is OOM-killed "at ~13.7 GB RSS"
 | 13.7 GB is the figure the evidence doc records for the SF 0.05 MATERIALIZE OOM. The rustc
 peak was not separately measured; marked "re-measure".
 
-| link:../../10-quality/td/TD-OLAPFMT-3-incremental-parquet-publication.adoc[TD-OLAPFMT-3]
+| link:../../10-quality/td/archive/TD-OLAPFMT-3-incremental-parquet-publication.adoc[TD-OLAPFMT-3]
 | "On develop the WAL is truncated behind manifest durability (TD-USUB-1)"
 | Not built. The table record WAL is never truncated: slice 2b does not exist,
 `SpillRecordStorage::min_unflushed_lsn` (`src/services/record_spill.rs:1055`) has no

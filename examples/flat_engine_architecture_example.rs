@@ -4,7 +4,6 @@
 //! where all 12 engines are accessible directly at the engines/ level.
 
 use proximadb::storage::engines::{StorageEngineFactory, WorkloadType};
-use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -33,7 +32,7 @@ fn demonstrate_direct_engine_access() -> Result<(), Box<dyn std::error::Error>> 
     // Major Engines (Phase 1)
     println!("   🏭 Major Engines (Phase 1):");
     println!("      use proximadb::storage::engines::sst::SstEngine;");
-    println!("      use proximadb::storage::engines::viper::ViperEngine;");
+    println!("      use proximadb::storage::engines::nova::NovaEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
     println!("      use proximadb::storage::engines::swift::SwiftEngine;");
     println!("      use proximadb::storage::engines::raptor::RaptorEngine;");
@@ -68,15 +67,15 @@ async fn demonstrate_automatic_selection() -> Result<(), Box<dyn std::error::Err
     println!();
 
     // Transactional workload → SST engine
-    let oltp_engine = StorageEngineFactory::create_for_workload(WorkloadType::Transactional)?;
+    let _oltp_engine = StorageEngineFactory::create_for_workload(WorkloadType::Transactional)?;
     println!("   📊 Transactional Workload → SST Engine (Real-time queries, frequent updates)");
 
-    // Analytics workload → VIPER engine
-    let olap_engine = StorageEngineFactory::create_for_workload(WorkloadType::Analytics)?;
-    println!("   📈 Analytics Workload → VIPER Engine (Analytics, batch operations)");
+    // Analytics workload → NOVA engine
+    let _olap_engine = StorageEngineFactory::create_for_workload(WorkloadType::Analytics)?;
+    println!("   📈 Analytics Workload → NOVA Engine (Analytics, batch operations)");
 
     // Mixed workload → NOVA engine
-    let mixed_engine = StorageEngineFactory::create_for_workload(WorkloadType::Mixed)?;
+    let _mixed_engine = StorageEngineFactory::create_for_workload(WorkloadType::Mixed)?;
     println!("   🔀 Mixed Workload → NOVA Engine (Combined OLTP/OLAP)");
 
     println!("\n   💡 Factory pattern remains unchanged - backward compatible!");
@@ -96,7 +95,7 @@ async fn demonstrate_all_engines() -> Result<(), Box<dyn std::error::Error>> {
             "Real-time queries, frequent updates",
             "Transactional",
         ),
-        ("VIPER", "Analytics, batch operations", "Analytics"),
+        ("NOVA", "Analytics, batch operations", "Analytics"),
         ("NOVA", "Mixed workloads", "Mixed"),
         ("SWIFT", "High-throughput", "Experimental"),
         ("RAPTOR", "Matrix operations", "Analytics"),

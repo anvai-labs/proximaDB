@@ -1,0 +1,33 @@
+= TD-MLOPS-4: ArtifactRepository seam + query pushdown, v2 (re-land design)
+:status: Done
+:dim: D2
+:pillar: OE
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-09-13).** The `ArtifactBackend` seam extracted from the hardened local store (#1894), the run-search pushdown re-landed with its consumers (#1895), and a tracked-S3 artifact backend added behind the seam (#1896). _(Body previously still listed S3 + S1-remainder as open; both merged.)_
+| Component | `crates/control/proximadb-catalog/src/run_store.rs` (port + battery), `src/network/rest/mlflow/artifacts.rs`, `src/services/mlflow_artifact_s3.rs`
+| Related | link:../TD-MLOPS-1-mlflow-compatibility-adapter.adoc[TD-MLOPS-1] (adapter laws), link:../TD-MLOPS-2-traces-logged-models.adoc[TD-MLOPS-2] (#1876 opening, #1889 consumer wave), #1891 (revert + hardening)
+|===
+
+== History
+
+* **Origin.** The TD-MLOPS-2 opening (#1876) shipped an `ArtifactRepository` port + `RunQuery` pushdown
+  with an unsafe implementation: distinct tenant ids could share artifact bytes through lossy directory
+  mapping, and blocking filesystem work ran inside async request paths. #1891 reverted both and hardened
+  the concrete store (injective `mlflow_artifacts_v2/<byte-length>/<hex>` tenant roots, capability-relative
+  no-follow traversal, `spawn_blocking`, Windows fail-closed).
+* **Design rule that still applies — extract the port FROM the proven implementation**, not the reverse.
+  The port encodes the lessons as contract: (1) tenant bound at construction (factory), never a path
+  argument; (2) async-only, implementations own their blocking strategy; (3) platform capability declared
+  before any I/O; (4) segments validated IN the port via an `ArtifactPath` newtype; (5) the red evidence
+  (tenant collision, symlink/parent-swap) becomes the capability-shaped conformance battery, run against
+  in-memory, hardened local and S3.
+* **Pushdown.** `search_runs(&RunQuery)` (clauses over params/tags/metrics with absent-value semantics;
+  default composes `list_runs`, substrates override) re-landed together with its consumers so one review
+  covered the seam and its users, not an orphan abstraction.
+* **S3 backend.** Selected by `PROXIMADB_MLFLOW_ARTIFACTS_URL` (unset = hardened local), feature-gated
+  behind `aws` with a fail-closed stub; GET-miss falls back to a prefix listing because object stores have
+  no directories. The battery's first run against real MinIO caught a bug (child slicing used the
+  caller-relative prefix against absolute `ObjectMeta` locations).

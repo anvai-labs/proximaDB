@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared ProximaDB storage primitives reused across storage engines and modalities"
 
 [lib]
@@ -51,7 +50,7 @@ proximadb-bloom = { workspace = true }
 proximadb-hardware.workspace = true
 proximadb-hardware-caps.workspace = true
 regex.workspace = true
-arrow-select = { version = "59", default-features = false }
+arrow-select = { version = "60.1.0", default-features = false }
 crc32fast.workspace = true
 proximadb-runtime-common.workspace = true
 # columnar footer_cache + utilities (TD-DECOMP-76)

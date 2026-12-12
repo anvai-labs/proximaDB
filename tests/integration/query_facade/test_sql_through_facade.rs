@@ -17,7 +17,8 @@
 //! # SQL Query Through Facade Integration Tests
 //!
 //! Tests that validate SQL and federated queries route correctly through the
-//! `UnifiedQueryFacade` when the `unified-facade-routing` feature is enabled.
+//! `UnifiedQueryFacade` (always; the `unified-facade-routing` feature was empty and
+//! was removed on 2026-12-08).
 //!
 //! ## Test Coverage
 //!
@@ -575,7 +576,7 @@ async fn test_adapter_federated_query_method() {
 /// Test that validates the unified-facade-routing concept for SQL
 #[tokio::test]
 async fn test_unified_facade_routing_sql_concept() {
-    // When unified-facade-routing is enabled:
+    // Through the unified facade:
     // 1. SQL/federated requests route through QueryFacadeAdapter
     // 2. Adapter creates QueryRequest with appropriate type
     // 3. Facade selects SQL strategy

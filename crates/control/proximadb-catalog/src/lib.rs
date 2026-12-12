@@ -209,6 +209,11 @@ pub use proximadb_catalog_schema::{
     RelationalCapabilities, StoragePoolClass, catalog_arrow_type, same_column_set,
 };
 
+/// Layout property recording the latest Iceberg metadata generation the
+/// catalog has acknowledged. Storage can lead this value, for example
+/// between the metadata commit and the layout flip.
+pub const ICEBERG_METADATA_VERSION_PROPERTY: &str = "iceberg_metadata_version";
+
 /// Typed accessors for the opaque `mlops_asset` payload on [`CatalogTableSchema`].
 ///
 /// The `mlops_asset` field is `Option<serde_json::Value>` in the foundation
@@ -2333,6 +2338,20 @@ pub trait CatalogAuthority: Send + Sync {
         namespace_key: &str,
     ) -> anyhow::Result<Option<(u32, u16, u32)>>;
 
+    /// Mint everything a new collection is created under — its `object_id`
+    /// and, when `account` is non-empty, its typed triple (as
+    /// [`Self::mint_collection_typed_identity`]) — and reserve both durably
+    /// in ONE write before returning. Storage is built under these ids before
+    /// any row records them, so a restart must not re-issue them; one
+    /// reservation instead of one per id keeps a create to a single extra
+    /// commit. Fails closed: an id whose reservation is not durable is never
+    /// returned.
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> anyhow::Result<(u64, Option<(u32, u16, u32)>)>;
+
     /// Lookup-or-mint the durable account stable id. `None` only for an
     /// empty/absent account.
     async fn account_id_u32(&self, account: &str) -> anyhow::Result<Option<u32>>;
@@ -2353,6 +2372,15 @@ pub trait CatalogAuthority: Send + Sync {
         &self,
         object_id: u64,
     ) -> anyhow::Result<Option<Vec<String>>>;
+}
+
+/// One property write for [`Catalog::set_table_properties`]: the row, the
+/// property and the value it is set to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePropertyWrite {
+    pub identifier: TableIdentifier,
+    pub key: String,
+    pub value: String,
 }
 
 /// Core catalog trait — every ProximaDB catalog backend implements this.
@@ -2471,6 +2499,22 @@ pub trait Catalog: Send + Sync {
                     .mint_collection_typed_identity(account, namespace_key)
                     .await
             }
+            None => Ok(None),
+        }
+    }
+    /// [`CatalogAuthority::allocate_collection_identity`] on an identity
+    /// authority; `None` when this catalog has none (callers fall back to the
+    /// compatibility allocator, as for [`Self::allocate_object_id`]).
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> anyhow::Result<Option<(u64, Option<(u32, u16, u32)>)>> {
+        match self.identity_authority() {
+            Some(authority) => authority
+                .allocate_collection_identity(account, namespace_key)
+                .await
+                .map(Some),
             None => Ok(None),
         }
     }
@@ -2641,6 +2685,46 @@ pub trait Catalog: Send + Sync {
         }
     }
 
+    /// Resolve the collection's system-owned ID, including SQL vector tables
+    /// whose table object ID was allocated before the collection was adopted.
+    async fn get_table_by_collection_id(
+        &self,
+        collection_id: u64,
+    ) -> anyhow::Result<Option<TableIdentifier>> {
+        if self.identity_authority().is_none() {
+            return Ok(None);
+        }
+        let expected = collection_id.to_string();
+        let id_property = table_properties::COLLECTION_ID_PROPERTY;
+        if let Some(identifier) = self.get_table_by_object_id(collection_id).await?
+            && self
+                .get_table(&identifier)
+                .await?
+                .properties
+                .get(id_property)
+                == Some(&expected)
+        {
+            return Ok(Some(identifier));
+        }
+        let mut matched = None;
+        for identifier in self.list_all_tables_in_scope(None).await? {
+            if self
+                .get_table(&identifier)
+                .await?
+                .properties
+                .get(id_property)
+                == Some(&expected)
+            {
+                anyhow::ensure!(
+                    matched.is_none(),
+                    "multiple rows have collection ID {collection_id}"
+                );
+                matched = Some(identifier);
+            }
+        }
+        Ok(matched)
+    }
+
     /// Resolve a namespace's levels from its stable catalog `object_id`
     /// (ADR-031 / TD-181) — the namespace analogue of `get_table_by_object_id`.
     /// Default `Ok(None)` for external/federated catalogs that don't mint
@@ -2760,6 +2844,62 @@ pub trait Catalog: Send + Sync {
         identifier: &TableIdentifier,
         stats: CatalogTableStatistics,
     ) -> anyhow::Result<()>;
+
+    /// Set one property of a table's schema in place and touch nothing else on
+    /// the row: not its statistics, its object ids, its columns or its layouts.
+    ///
+    /// A field-level write, for a caller that maintains one property of a row
+    /// other writers update read-modify-write. [`Self::replace_table`] is not
+    /// that: a backend without an in-place replace implements it as
+    /// drop-then-create, which removes the row for a moment and discards its
+    /// statistics. A missing table is an error, never a silent no-op.
+    ///
+    /// The default refuses, so a backend without this write fails loudly. It
+    /// must never fall back to a whole-row write.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (identifier, key, value);
+        Err(anyhow::anyhow!(
+            "setting a single table property is not supported by catalog '{}' ({})",
+            self.name(),
+            self.catalog_type()
+        ))
+    }
+
+    /// [`Self::set_table_property`] for several rows. A backend that commits
+    /// atomically overrides this with ONE commit for the whole batch: the cost
+    /// of a commit is the commit, not the row (a WAL append and, on some
+    /// backends, a snapshot publish), and a metering pass writes one property
+    /// on many rows.
+    ///
+    /// The default writes the rows one by one, so a failure can leave the
+    /// earlier rows written. That is safe for a caller that writes absolute
+    /// values and retries the whole batch, which is what this is for.
+    async fn set_table_properties(&self, writes: &[TablePropertyWrite]) -> anyhow::Result<()> {
+        for write in writes {
+            self.set_table_property(&write.identifier, &write.key, &write.value)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Check each named row's stable collection ID before writing its property.
+    /// Backends with a catalog writer lock hold it across the check and commit.
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            writes.is_empty(),
+            "catalog '{}' does not support collection-conditional property writes",
+            self.name()
+        );
+        Ok(())
+    }
 
     // Partitioning (default: not supported)
     async fn get_partition_spec(

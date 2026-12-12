@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: S1 shared claim vocabulary, S2 Flight tier hook, S3 tier normalization at the stamp shipped (#1688); S4 measurability (#1757) and alias-honoring removal (#1773) shipped; S4 item 2 closed by TD-TENANT-4; open: delete the deprecated alias names/detection at the next release boundary.**
 | Component | `crates/foundation/proximadb-tenant` (`claim_vocabulary.rs`); `src/network/{middleware/tenant.rs,grpc/auth.rs,arrow_ipc/service.rs,postgres}`; `src/services/record_store.rs` (`set_tenant_tier`)
-| Relates to | link:TD-TENANT-1-header-trust-policy.adoc[TD-TENANT-1], link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6], link:TD-TENANT-4-client-ip-provenance.adoc[TD-TENANT-4], TD-OSS-1, ADR-037 (2026-08-19 amendment), AnvaiOps ADR-0053
+| Relates to | link:TD-TENANT-1-header-trust-policy.adoc[TD-TENANT-1], link:TD-ABAC-6-unified-identity-seam.adoc[TD-ABAC-6], link:archive/TD-TENANT-4-client-ip-provenance.adoc[TD-TENANT-4], TD-OSS-1, ADR-037 (2026-08-19 amendment), AnvaiOps ADR-0053
 |===
 
 == History (shipped)
