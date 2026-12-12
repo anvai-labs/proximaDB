@@ -90,6 +90,20 @@ fn validate_request(request: &SqlRequest) -> ApiResult<u64> {
             "SQL query exceeds the {MAX_QUERY_BYTES}-byte limit"
         )));
     }
+    // A SELECT without FROM past pgwire's bounds is refused before the
+    // statement is parsed to count its statements. That parse builds a tree as
+    // deep as the statement is long, and dropping one overflowed a worker's
+    // stack within the cap above. The answer is the one the authority gives a
+    // shorter statement past the same bounds.
+    if let Some(message) =
+        crate::network::postgres::relational_pipeline::from_less_select_is_too_complex(
+            &request.query,
+        )
+    {
+        return Err(map_execution_error(
+            crate::query::facade::adapter::relational_failure(&message),
+        ));
+    }
     crate::query::sql_frontend::validate_single_statement(&request.query)
         .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
 

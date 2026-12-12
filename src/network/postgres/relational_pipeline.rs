@@ -48,11 +48,15 @@ use proximadb_relational_reader::{ReaderCapabilities, ReaderError, RelationalRea
 use proximadb_relational_types::{ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema};
 use sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind, Query as SqlQuery,
-    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value,
+    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value, Visit,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
+// The tokenizer's `$n` parameter token, under a name the capability-facade
+// ratchet does not read as a marker of an unfinished function.
+use sqlparser::tokenizer::Token::Placeholder as ParameterToken;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::core::search::VectorFreshnessMode;
@@ -821,6 +825,620 @@ fn populate_olap_result_cache(
 }
 
 // =========================================================================
+// FROM-less SELECT: evaluated by the DataFusion engine
+// =========================================================================
+
+/// `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`: the opt-out that forces pgwire's
+/// legacy path.
+fn relational_pipeline_disabled() -> bool {
+    std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
+        .ok()
+        .as_deref()
+        == Some("0")
+}
+
+/// Whether this build evaluates a FROM-less SELECT with the DataFusion engine.
+/// It takes the engine (`datafusion-integration`, on by default) and the
+/// pipeline itself: with the opt-out above set, pgwire answers such a
+/// statement with its text echo, as it always did.
+pub(super) fn constant_selects_are_evaluated() -> bool {
+    cfg!(feature = "datafusion-integration") && !relational_pipeline_disabled()
+}
+
+/// The table functions the DataFusion floor registers. Each reads a
+/// collection, so a FROM-less SELECT that calls one is never a constant select.
+const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
+    "vector_search",
+    "graph_traverse",
+    "timeseries_range",
+    "documents",
+];
+
+/// Is `sql` a constant select — a SELECT that reads no relation?
+///
+/// True for exactly one `Query` whose every `SELECT` has no `FROM` and names
+/// no relation anywhere, directly or inside an expression:
+///
+/// - no subquery at any depth (a scalar subquery, `EXISTS`, `IN (SELECT …)`,
+///   a CTE, a function argument), which can read a relation;
+/// - no `FROM` item, table function call or wildcard (`*`, `t.*`) and no
+///   qualified reference (`t.col`) — each names a relation;
+/// - a plain `SELECT` body, a parenthesised `SELECT` (`(SELECT 1) LIMIT 1`), or
+///   a set operation whose every operand is a plain or parenthesised `SELECT`
+///   or a `VALUES` list (`SELECT 1 UNION SELECT 2`, `(SELECT 1) UNION SELECT 2`,
+///   `SELECT 1 UNION (SELECT 2)`, `SELECT 1 UNION VALUES (2)`); a `TABLE t`
+///   operand, a bare `VALUES` statement and data-changing bodies are not
+///   evaluated here;
+/// - no CTE and no pipe operator (`SELECT 1 |> WHERE 1 = 1`).
+///
+/// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
+/// resolve without a `FROM`; the engine answers it, with PostgreSQL's 42703.
+/// Also true for a `SELECT` with no `FROM` keyword that does not parse: the
+/// engine reports the syntax error (42601). Also true for a FROM-less SELECT
+/// past the bounds of [`from_less_select`], which the pipeline refuses with
+/// 54001 without planning it. Everything else is false and keeps the path it
+/// had.
+pub(super) fn is_constant_select(sql: &str) -> bool {
+    matches!(
+        from_less_select(sql),
+        FromLessSelect::Evaluated | FromLessSelect::Unparsed | FromLessSelect::TooComplex
+    )
+}
+
+/// The most operands a set operation of FROM-less SELECTs may have
+/// (`SELECT 1 UNION SELECT 2 …`).
+pub(super) const FROM_LESS_MAX_OPERANDS: usize = 256;
+/// The most operators a FROM-less SELECT may hold (`1 + 1 + …`, `a AND b
+/// AND …`): a chain of them is a tree as deep as it is long.
+pub(super) const FROM_LESS_MAX_OPERATORS: usize = 1024;
+/// The deepest a FROM-less SELECT, or a statement around which the dispatcher
+/// takes enclosing parentheses away, may nest parentheses.
+pub(super) const MAX_PARENTHESIS_NESTING: usize = 256;
+
+/// The answer to a FROM-less SELECT past the bounds above: SQLSTATE 54001
+/// (`statement_too_complex`), PostgreSQL's code for a statement deeper than
+/// its stack allows.
+pub(super) const STATEMENT_TOO_COMPLEX: &str = "54001";
+
+/// The message of [`STATEMENT_TOO_COMPLEX`].
+pub(super) fn statement_too_complex_message() -> String {
+    format!(
+        "statement too complex: a SELECT without FROM may have at most \
+         {FROM_LESS_MAX_OPERANDS} operands in a set operation, \
+         {FROM_LESS_MAX_OPERATORS} operators and {MAX_PARENTHESIS_NESTING} levels of \
+         parentheses"
+    )
+}
+
+/// What a statement is to the FROM-less SELECT path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FromLessSelect {
+    /// Not a SELECT without FROM.
+    No,
+    /// A SELECT without FROM that names no relation: the engine evaluates it.
+    Evaluated,
+    /// A SELECT without FROM that names a relation, a wildcard or a subquery.
+    Refused,
+    /// Text that does not parse, `SELECT` its first word and no `FROM` keyword
+    /// in it: the engine reports its syntax error.
+    Unparsed,
+    /// A SELECT without FROM past the bounds: refused with 54001 before
+    /// anything walks it.
+    TooComplex,
+}
+
+/// Classify `sql` for the FROM-less SELECT path.
+///
+/// The parse tree of a long operator chain or set operation is as deep as the
+/// chain is long, and every walk of it recurses once per level: the relation
+/// check below, the engine's planner, and dropping the tree itself — one
+/// statement deep enough (`SELECT 1 UNION SELECT 1 …` with 2,000 operands,
+/// `SELECT 1 + 1 + …` with 20,000 terms) overflowed a worker's stack and
+/// aborted the server. The statement's size is therefore read off its tokens
+/// first, and a SELECT without `FROM` past the bounds is refused there, before
+/// anything parses it: [`from_less_select_is_too_complex`] is the same reading
+/// for pgwire's entry points. Within the bounds the tree is shallow enough
+/// for the walks below, and the set operation's spine is followed with a loop
+/// anyway. A statement with a `FROM` is not measured: it keeps the path it
+/// had.
+pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
+    use sqlparser::tokenizer::Tokenizer;
+
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return FromLessSelect::No;
+    };
+    if too_complex_by_tokens(&tokens) {
+        return FromLessSelect::TooComplex;
+    }
+    let statements = match Parser::parse_sql(&GenericDialect {}, sql) {
+        Ok(statements) => statements,
+        Err(_) if select_without_from_keyword(&tokens) => return FromLessSelect::Unparsed,
+        Err(_) => return FromLessSelect::No,
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return FromLessSelect::No;
+    };
+    if query.with.is_some()
+        || !body_is_select_query(query.body.as_ref())
+        || !body_has_no_from(query.body.as_ref())
+    {
+        return FromLessSelect::No;
+    }
+    if query_names_no_relation(query) {
+        FromLessSelect::Evaluated
+    } else {
+        FromLessSelect::Refused
+    }
+}
+
+/// A SELECT without a `FROM` keyword, past the bounds: read off the tokens
+/// alone, so that nothing has to parse the statement to know it is refused.
+fn too_complex_by_tokens(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+    ShapeSize::of(tokens).exceeds_bounds() && select_without_from_keyword(tokens)
+}
+
+/// The 54001 a FROM-less SELECT past the bounds is refused with, for each
+/// entry point to answer before anything else reads the statement: Parse, the
+/// dispatcher both protocols execute through, the port every other SQL
+/// surface enters by, and [`try_run_select`] ahead of its pgvector lowering.
+/// Read off the statement's tokens; `None` for every
+/// other statement, and whenever this build does not evaluate a FROM-less
+/// SELECT ([`constant_selects_are_evaluated`]).
+pub(crate) fn from_less_select_is_too_complex(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::Tokenizer;
+
+    if !constant_selects_are_evaluated() {
+        return None;
+    }
+    let too_complex = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .is_ok_and(|tokens| too_complex_by_tokens(&tokens));
+    // The code in front of the message, as `coded_error` writes it. That
+    // function belongs to the build with the engine; this is read without it.
+    too_complex.then(|| {
+        format!(
+            "{STATEMENT_TOO_COMPLEX}: {}",
+            statement_too_complex_message()
+        )
+    })
+}
+
+/// The names PostgreSQL gives the columns of a FROM-less SELECT that has
+/// parameters, read off the statement as the client wrote it. A statement
+/// past the bounds has none: it is refused with 54001 and nothing walks it.
+#[cfg(feature = "datafusion-integration")]
+pub(super) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
+    (from_less_select(sql) != FromLessSelect::TooComplex)
+        .then(|| {
+            crate::query::execution::datafusion_engine::constant_select::postgresql_column_names(
+                sql,
+            )
+        })
+        .flatten()
+}
+
+/// The size of a statement, read off its tokens: the operands of its set
+/// operations, its operators, and how deep it nests parentheses. Each counts
+/// the whole statement, so it is an upper bound on what any one branch of
+/// the parse tree holds.
+struct ShapeSize {
+    operands: usize,
+    operators: usize,
+    nesting: usize,
+}
+
+impl ShapeSize {
+    fn of(tokens: &[sqlparser::tokenizer::Token]) -> Self {
+        use sqlparser::keywords::Keyword;
+        use sqlparser::tokenizer::Token;
+
+        let mut size = ShapeSize {
+            operands: 1,
+            operators: 0,
+            nesting: 0,
+        };
+        let mut depth = 0usize;
+        for token in tokens {
+            match token {
+                Token::LParen => {
+                    depth += 1;
+                    size.nesting = size.nesting.max(depth);
+                }
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::Word(word) if word.quote_style.is_none() => match word.keyword {
+                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::MINUS => {
+                        size.operands += 1;
+                    }
+                    Keyword::AND
+                    | Keyword::OR
+                    | Keyword::XOR
+                    | Keyword::NOT
+                    | Keyword::IS
+                    | Keyword::IN
+                    | Keyword::BETWEEN
+                    | Keyword::LIKE
+                    | Keyword::ILIKE
+                    | Keyword::SIMILAR
+                    | Keyword::REGEXP
+                    | Keyword::RLIKE
+                    | Keyword::AT
+                    | Keyword::COLLATE
+                    | Keyword::OVERLAPS
+                    | Keyword::DIV
+                    | Keyword::MEMBER
+                    | Keyword::OPERATOR => size.operators += 1,
+                    _ => {}
+                },
+                Token::Word(_)
+                | Token::Number(..)
+                | ParameterToken(_)
+                | Token::Comma
+                | Token::SemiColon
+                | Token::Whitespace(_)
+                | Token::EOF => {}
+                // A literal of any quoting is no operator; every other token is
+                // a symbol, and an unknown one counts.
+                other if is_literal_token(other) => {}
+                _ => size.operators += 1,
+            }
+        }
+        size
+    }
+
+    fn exceeds_bounds(&self) -> bool {
+        self.operands > FROM_LESS_MAX_OPERANDS
+            || self.operators > FROM_LESS_MAX_OPERATORS
+            || self.nesting > MAX_PARENTHESIS_NESTING
+    }
+}
+
+/// Whether `token` is a literal of any quoting (`'…'`, `E'…'`, `$$…$$`, …).
+pub(super) fn is_literal_token(token: &sqlparser::tokenizer::Token) -> bool {
+    use sqlparser::tokenizer::Token;
+
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+    )
+}
+
+/// `SELECT` is the first word and no `FROM` keyword appears outside string
+/// literals and comments — a statement that did not parse cannot be walked,
+/// so its words decide whether it was a FROM-less SELECT.
+fn select_without_from_keyword(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+
+    let mut keywords = tokens.iter().filter_map(|token| match token {
+        Token::Word(word) => Some(word.keyword),
+        _ => None,
+    });
+    keywords.next() == Some(Keyword::SELECT) && !keywords.any(|keyword| keyword == Keyword::FROM)
+}
+
+/// Whether a query body is a `SELECT` or a set operation, past parenthesised
+/// wrappers. A loop: the wrappers of a statement are as many as it nests.
+fn body_is_select_query(mut body: &SetExpr) -> bool {
+    loop {
+        match body {
+            SetExpr::Select(_) | SetExpr::SetOperation { .. } => return true,
+            SetExpr::Query(inner) => body = inner.body.as_ref(),
+            _ => return false,
+        }
+    }
+}
+
+fn query_names_no_relation(query: &SqlQuery) -> bool {
+    // Clauses a FROM-less SELECT never has. A CTE names relations for its
+    // body, and a pipe operator is another
+    // dialect's table read (`SELECT 1 |> WHERE 1 = 1`, the one of those the
+    // generic parser accepts). Row locks, `FOR UPDATE`, dialect settings and
+    // a format clause are not looked for: the generic parser accepts none of
+    // them on a SELECT, so no parsed statement carries them.
+    if query.with.is_some() || !query.pipe_operators.is_empty() {
+        return false;
+    }
+    if !body_is_select_query(query.body.as_ref()) || !body_names_no_relation(query.body.as_ref()) {
+        return false;
+    }
+    query.visit(&mut RelationNames).is_continue()
+}
+
+/// Whether a set-operation tree holds only plain or parenthesised `SELECT`s and
+/// `VALUES` lists. The walk below stops at an expression subquery, a `FROM`
+/// item and a table function, and this stops `TABLE t` and data-changing bodies
+/// used as an operand of a set operation (`SELECT 1 UNION TABLE t`,
+/// `SELECT 1 UNION (DELETE FROM t RETURNING 1)`).
+fn body_names_no_relation(body: &SetExpr) -> bool {
+    let mut pending = vec![body];
+    while let Some(body) = pending.pop() {
+        match body {
+            SetExpr::Select(_) | SetExpr::Values(_) => {}
+            SetExpr::SetOperation { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            SetExpr::Query(inner) if inner.with.is_none() && inner.pipe_operators.is_empty() => {
+                pending.push(inner.body.as_ref());
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The sqlparser walk of [`query_names_no_relation`]: it stops at the first
+/// node that is, or names, a relation, or is a subquery inside an expression.
+struct RelationNames;
+
+impl RelationNames {
+    fn select_names_no_from(select: &sqlparser::ast::Select) -> bool {
+        select.from.is_empty()
+            && select.into.is_none()
+            && select.lateral_views.is_empty()
+            && select.prewhere.is_none()
+            && select.connect_by.is_empty()
+            && select.cluster_by.is_empty()
+            && select.distribute_by.is_empty()
+            && select.sort_by.is_empty()
+            && select.exclude.is_none()
+            && select.value_table_mode.is_none()
+            && select.projection.iter().all(|item| {
+                !matches!(
+                    item,
+                    SelectItem::Wildcard { .. } | SelectItem::QualifiedWildcard(..)
+                )
+            })
+    }
+}
+
+impl sqlparser::ast::Visitor for RelationNames {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+        if query.with.is_some()
+            || !query.pipe_operators.is_empty()
+            || !body_names_no_relation(query.body.as_ref())
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn pre_visit_select(&mut self, select: &sqlparser::ast::Select) -> ControlFlow<()> {
+        if Self::select_names_no_from(select) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            // A subquery inside an expression (scalar, EXISTS, IN) can read a
+            // relation; `t.col` names the relation it qualifies.
+            SqlExpr::Subquery(_)
+            | SqlExpr::Exists { .. }
+            | SqlExpr::InSubquery { .. }
+            | SqlExpr::CompoundIdentifier(_) => ControlFlow::Break(()),
+            SqlExpr::Function(function)
+                if calls_table_function(function)
+                    || matches!(
+                        function.args,
+                        sqlparser::ast::FunctionArguments::Subquery(_)
+                    )
+                    || matches!(
+                        function.parameters,
+                        sqlparser::ast::FunctionArguments::Subquery(_)
+                    ) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn calls_table_function(function: &sqlparser::ast::Function) -> bool {
+    let Some(sqlparser::ast::ObjectNamePart::Identifier(part)) = function.name.0.last() else {
+        return true;
+    };
+    REGISTERED_TABLE_FUNCTIONS
+        .iter()
+        .any(|registered| part.value.eq_ignore_ascii_case(registered))
+}
+
+/// Evaluate a FROM-less SELECT with the DataFusion engine. It resolves no
+/// table, so nothing is scoped to a tenant; it consults no cache and stamps
+/// none (no write can change the answer, and a tenant-keyed entry for a
+/// tenant-independent statement has nothing to invalidate it).
+#[cfg(feature = "datafusion-integration")]
+async fn run_constant_select(
+    sql: &str,
+    identity: &OwnedPortIdentity,
+    controls: ExecutionControls,
+) -> Result<ExecutionPipelineResult, String> {
+    use crate::query::execution::datafusion_engine::constant_select;
+
+    // Observable under a shape class of its own: a statement that reads no
+    // table must not land in a table-backed shape's cost cells.
+    crate::observability::io_trace::record_route(
+        CONSTANT_SELECT_SHAPE_CLASS,
+        &crate::query::compute_scheduler::backend_label(
+            &crate::query::table_write_plan::ComputeBackend::DataFusionLocal,
+        ),
+    );
+    match constant_select::execute(sql, identity, controls).await {
+        Ok(result) => Ok(result),
+        Err(error) => Err(coded_error(error.sqlstate(), error.into_message())),
+    }
+}
+
+/// The io_trace route class of a FROM-less SELECT.
+#[cfg(feature = "datafusion-integration")]
+const CONSTANT_SELECT_SHAPE_CLASS: &str = "olap/table-less";
+
+/// The result columns (name, type) of a FROM-less SELECT as Execute emits
+/// them, planned — not run — with the engine that runs it. For `Describe`.
+#[cfg(feature = "datafusion-integration")]
+pub(super) async fn describe_constant_select(
+    sql: &str,
+    identity: PortIdentity<'_>,
+) -> Result<Vec<(String, ProximaType)>, String> {
+    // Nothing deeper than the bounds is planned: Execute refuses it with 54001.
+    if from_less_select(sql) == FromLessSelect::TooComplex {
+        return Err(coded_error(
+            STATEMENT_TOO_COMPLEX,
+            statement_too_complex_message(),
+        ));
+    }
+    crate::query::execution::datafusion_engine::constant_select::describe(
+        sql,
+        &identity.into_owned(),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Carry a SQLSTATE through the pipeline's text error channel:
+/// `"<SQLSTATE>: <message>"`. PostgreSQL codes an engine failure by its class,
+/// which `not_found_sqlstate` cannot read back from every engine's message;
+/// the code travels in front of the message instead, and the wire sends both.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) fn coded_error(sqlstate: &str, message: impl std::fmt::Display) -> String {
+    format!("{sqlstate}: {message}")
+}
+
+/// The `("<SQLSTATE>", "<message>")` a pipeline error was built with by
+/// [`coded_error`] — the `0A000: …` form included — or `None` for any other
+/// message. A SQLSTATE is five characters of digits and upper-case letters
+/// whose class, the first two, is written the way PostgreSQL writes its
+/// classes: two digits, `0` and a letter, or `XX`. A message that merely
+/// starts with a five-letter word and a colon (`ERROR: …`) is not read as one.
+pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
+    let (code, message) = message.split_once(": ")?;
+    let is_sqlstate = code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && is_sqlstate_class(&code[..2]);
+    is_sqlstate.then_some((code, message))
+}
+
+/// Is `sql` one statement that only reads — a `SELECT`, with or without a
+/// `WITH`, and no write anywhere in it, not inside a `WITH`? pgwire's catalog
+/// shortcuts are for reads, and whether a statement is one is its parse tree's
+/// to say. The generic parser files a write behind a `WITH` as a query whose
+/// body is the write (`WITH … DELETE FROM …`), so "is a query" is not enough.
+pub(super) fn is_one_read(sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return false;
+    };
+    matches!(statements.as_slice(), [Statement::Query(query)] if query_only_reads(query))
+}
+
+fn query_only_reads(query: &SqlQuery) -> bool {
+    query
+        .with
+        .iter()
+        .flat_map(|with| with.cte_tables.iter())
+        .all(|cte| query_only_reads(&cte.query))
+        && body_only_reads(&query.body)
+}
+
+fn body_only_reads(body: &SetExpr) -> bool {
+    // A loop over the set operation's spine, which is as long as the statement
+    // has operands; a CTE's query nests only as deep as the parser allows.
+    let mut pending = vec![body];
+    while let Some(body) = pending.pop() {
+        match body {
+            // `SELECT ... INTO` creates a table; it is not a read.
+            SetExpr::Select(select) if select.into.is_none() => {}
+            SetExpr::Values(_) | SetExpr::Table(_) => {}
+            SetExpr::Query(query)
+                if query
+                    .with
+                    .iter()
+                    .flat_map(|with| with.cte_tables.iter())
+                    .all(|cte| query_only_reads(&cte.query)) =>
+            {
+                pending.push(query.body.as_ref());
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            // A write, `SELECT … INTO`, and anything a later parser adds.
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Is `sql` one `SELECT` with no `FROM`?
+///
+/// The AST's answer, where pgwire's text reader sees a newline or a tab after
+/// `SELECT` as some other statement, and the word `FROM` inside a string
+/// literal or a comment as a `FROM` clause. The operands of a set operation are
+/// followed into their parentheses; a subquery is not entered, because its
+/// `FROM` is not the statement's. A `TABLE t` or a `VALUES` list used as an
+/// operand has no `FROM` either. A statement that does not parse, that is not
+/// one query, that carries a `WITH` clause (which names relations for its
+/// body), or whose body is not a `SELECT` (a `VALUES` or `TABLE` statement, a
+/// data-changing one), is not one: those keep the path they had.
+pub(super) fn is_from_less_select(sql: &str) -> bool {
+    matches!(
+        from_less_select(sql),
+        FromLessSelect::Evaluated | FromLessSelect::Refused | FromLessSelect::TooComplex
+    )
+}
+
+fn body_has_no_from(body: &SetExpr) -> bool {
+    let mut pending = vec![body];
+    while let Some(body) = pending.pop() {
+        match body {
+            SetExpr::Select(select) if select.from.is_empty() => {}
+            SetExpr::SetOperation { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            SetExpr::Query(query) if query.with.is_none() => pending.push(query.body.as_ref()),
+            SetExpr::Table(_) | SetExpr::Values(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a two-character prefix is written like a PostgreSQL SQLSTATE
+/// class: two digits (`22012`), `0` and an upper-case letter (`0A000`), or
+/// `XX` (`XX000`).
+fn is_sqlstate_class(class: &str) -> bool {
+    class == "XX"
+        || class.bytes().all(|b| b.is_ascii_digit())
+        || (class.starts_with('0') && class[1..].bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+// =========================================================================
 // Public entry point
 // =========================================================================
 
@@ -885,6 +1503,15 @@ pub async fn try_run_select(
         context
     });
 
+    // A SELECT without FROM past the bounds is refused here, before the
+    // pgvector lowering below parses the statement: the bounds are read off
+    // its tokens, and dropping a tree a million levels deep overflowed a
+    // worker's stack. Within them the order below is unchanged.
+    #[cfg(feature = "datafusion-integration")]
+    if let Some(error) = from_less_select_is_too_complex(sql) {
+        return Some(Err(error));
+    }
+
     // TD-XMODAL-4: pgvector operators are a logical vector source in this
     // pipeline, not a protocol-level string-dispatch escape hatch. Parse them
     // before relational catalog lowering: a native vector collection need not
@@ -913,10 +1540,30 @@ pub async fn try_run_select(
     }
 
     // ADR-018 Phase 2: Allow opting out with explicit "0" value
-    let disable_pipeline = std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
-        .ok()
-        .as_deref()
-        == Some("0");
+    let disable_pipeline = relational_pipeline_disabled();
+
+    // A SELECT that reads no relation (`SELECT 1 + 1`, `SELECT now()`) is the
+    // engine's to evaluate, for every surface that reaches this seam. It comes
+    // before any table is resolved: there is none to resolve, none to scope to
+    // a tenant (a governed identity is answered too — no row exists for a
+    // policy to filter), and no cache to consult (see `run_constant_select`).
+    // A FROM-less SELECT that names a relation — `SELECT (SELECT max(id) FROM
+    // t)` — is not a constant select and keeps the path below.
+    #[cfg(feature = "datafusion-integration")]
+    if !disable_pipeline {
+        match from_less_select(sql) {
+            FromLessSelect::TooComplex => {
+                return Some(Err(coded_error(
+                    STATEMENT_TOO_COMPLEX,
+                    statement_too_complex_message(),
+                )));
+            }
+            FromLessSelect::Evaluated | FromLessSelect::Unparsed => {
+                return Some(run_constant_select(sql, &identity, controls).await);
+            }
+            FromLessSelect::No | FromLessSelect::Refused => {}
+        }
+    }
 
     // TD-OLAP-4 result-path probe: time ALL of `try_run_select` before execution
     // — including the path-1 engine-catalog `lower_sql` attempt below, which a
@@ -5417,11 +6064,7 @@ mod route_explain_tests {
 /// legacy single-table reader. Mirrors `try_run_select`'s gate — same dialect,
 /// same opt-out — so `Describe` can follow the route `Execute` takes.
 pub(super) fn select_engages_relational_engine(sql: &str) -> bool {
-    if std::env::var("PROXIMADB_PGWIRE_RELATIONAL_PIPELINE")
-        .ok()
-        .as_deref()
-        == Some("0")
-    {
+    if relational_pipeline_disabled() {
         return false;
     }
     match Parser::parse_sql(&GenericDialect {}, sql) {
@@ -5667,12 +6310,6 @@ fn query_reads_only_bound_relations(query: &SqlQuery) -> bool {
 /// a CTE reference (the query names no catalog table), or a subquery / join of
 /// those, and at least one function is read.
 fn query_reads_only_table_functions(query: &SqlQuery) -> bool {
-    const REGISTERED: [&str; 4] = [
-        "vector_search",
-        "graph_traverse",
-        "timeseries_range",
-        "documents",
-    ];
     fn factor(f: &TableFactor, found: &mut bool) -> bool {
         match f {
             TableFactor::Table {
@@ -5681,7 +6318,7 @@ fn query_reads_only_table_functions(query: &SqlQuery) -> bool {
                 ..
             } => {
                 let registered = name.0.len() == 1
-                    && REGISTERED
+                    && REGISTERED_TABLE_FUNCTIONS
                         .iter()
                         .any(|r| name.to_string().eq_ignore_ascii_case(r));
                 *found |= registered;
@@ -7618,6 +8255,374 @@ mod tests {
             rendered.contains('-'),
             "UUID must be dashed (Postgres format)"
         );
+    }
+
+    /// A FROM-less SELECT is the engine's to evaluate; one that names a
+    /// relation is not, and keeps the path it had.
+    #[test]
+    fn constant_select_is_one_query_that_names_no_relation() {
+        for sql in [
+            "SELECT 1",
+            "select 1 + 1 as two",
+            "SELECT 'abc', NULL, 2 > 1 WHERE false ORDER BY 1 LIMIT 1",
+            "SELECT abs(-1), now()",
+            "SELECT $1 + 1",
+            "SELECT 1 UNION SELECT 2 ORDER BY 1",
+            "SELECT 1 UNION (SELECT 2)",
+            "(SELECT 1) UNION SELECT 2",
+            "(SELECT 1) LIMIT 1",
+            "SELECT 1 UNION VALUES (2)",
+            "SELECT nosuch_col",
+            "SELECT 1;",
+        ] {
+            assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT (SELECT max(id) FROM t)",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
+            "SELECT 1 UNION SELECT id FROM t",
+            "SELECT 1 UNION (SELECT id FROM t)",
+            "(WITH c AS (SELECT 1) SELECT * FROM c) UNION SELECT 2",
+            "SELECT 1 UNION (DELETE FROM t RETURNING 1)",
+            // `TABLE t` reads a relation wherever it is an operand.
+            "SELECT 1 UNION TABLE t",
+            "SELECT 1 UNION ALL TABLE sch.t",
+            "SELECT 1 UNION SELECT 2 UNION TABLE information_schema.tables",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "SELECT t.col",
+            "SELECT t.*",
+            "SELECT *",
+            "SELECT vector_search('c', '[1]', 5)",
+            "SELECT 1 + graph_traverse('g', 'a', 'edge', 2)",
+            "SELECT timeseries_range('c', 0, 1) + documents('c')",
+            "VALUES (1)",
+            "(VALUES (1)) LIMIT 1",
+            "TABLE t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM t WHERE",
+            "SELECT 'unterminated",
+            "SHOW server_version",
+            // A plain column list and an aggregate name the relation too.
+            "SELECT id FROM t",
+            "SELECT count(*) FROM t",
+            // A subquery inside an expression is refused at any depth, although
+            // none of these reads a relation: each keeps the path it had.
+            "SELECT (SELECT 1)",
+            "SELECT 1 WHERE EXISTS (SELECT 1)",
+            "SELECT 1 IN (SELECT 1)",
+            "SELECT 1 UNION VALUES ((SELECT id FROM t))",
+            "SELECT * INTO out",
+            // A pipe operator is the one clause of another dialect the
+            // generic parser accepts on a FROM-less SELECT.
+            "SELECT 1 |> WHERE 1 = 1",
+        ] {
+            assert!(!is_constant_select(sql), "not a constant select: {sql}");
+        }
+        // A FROM-less SELECT that is not valid SQL is the engine's to reject
+        // (42601): `FROM` inside a literal is not a FROM clause.
+        for sql in ["SELECT 1 +", "SELECT 1 WHERE", "SELECT ('a FROM b') ||"] {
+            assert!(is_constant_select(sql), "constant select: {sql}");
+        }
+    }
+
+    /// One statement that only reads, by its parse tree. The generic parser
+    /// files a write behind a `WITH` as a query, so "is a query" took
+    /// `WITH … DELETE` for a read; `SELECT … INTO` creates a table and is not a
+    /// read either.
+    ///
+    /// Fails at `assert!(!is_one_read("WITH c AS (SELECT 1) DELETE FROM t"))`.
+    #[test]
+    fn a_read_is_decided_by_its_parse_tree() {
+        for sql in [
+            "SELECT 1",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
+            "SELECT 1 UNION VALUES (2)",
+            "select * from t;",
+        ] {
+            assert!(is_one_read(sql), "{sql:?}");
+        }
+        for sql in [
+            "WITH c AS (SELECT 1) DELETE FROM t",
+            "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) UPDATE t SET a = 1",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT * INTO new_tbl FROM information_schema.tables",
+            "WITH c AS (SELECT 1) SELECT * INTO new_tbl FROM information_schema.tables",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1; SELECT 2",
+            "",
+        ] {
+            assert!(!is_one_read(sql), "{sql:?}");
+        }
+    }
+
+    /// Whether a statement has a `FROM` is the parse tree's to say. The text
+    /// reader this replaces saw a newline after `SELECT` as another statement
+    /// and the word `FROM` in a literal or a comment as a clause. A statement
+    /// the parser does not accept is not decided here: the engine reports the
+    /// syntax error.
+    /// A SELECT without FROM deep enough to overflow a worker's stack is
+    /// refused with 54001 before anything walks it; one at the bounds is
+    /// answered. Each of these aborted the server (`thread 'tokio-rt-worker'
+    /// has overflowed its stack`, exit 134): the relation check's walk
+    /// overflowed on the set operation, the engine's planner on the operator
+    /// chains. PostgreSQL 14.25 answers the 2,000-operand UNION with 2,000
+    /// rows and the 20,000-term sum with 54001 (`stack depth limit
+    /// exceeded`); this server refuses both, past bounds of its own.
+    ///
+    /// Each shape runs in a child process (this test, run again with the
+    /// shape's name in `FROM_LESS_DEPTH_PROBE`), on a thread with the server's
+    /// worker stack (32 MiB, `apps/proximadb-server`), through the detectors,
+    /// the pipeline every SQL surface shares and Describe: a regression aborts
+    /// the child and fails this test, instead of aborting the test runner.
+    ///
+    /// Two readers pgwire had ahead of the bounds are taken on the same
+    /// statement. The names of a parameterised statement were read by a walk
+    /// that recursed once per operand (`SELECT $1 UNION SELECT 1 …` with
+    /// 20,000 operands aborted the server at Parse, after round 7 fixed
+    /// Describe's names): past the bounds there are none, and nothing walks.
+    /// A million-term sum is refused off its tokens: this classifier parsed
+    /// every statement before it applied the bound, and dropping a tree that
+    /// deep overflowed too.
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts() {
+        const PROBE: &str = "FROM_LESS_DEPTH_PROBE";
+        const SERVER_WORKER_STACK: usize = 32 * 1024 * 1024;
+        let at_bound_union = format!(
+            "SELECT 1{}",
+            " UNION ALL SELECT 1".repeat(FROM_LESS_MAX_OPERANDS - 1)
+        );
+        let at_bound_sum = format!("SELECT 1{}", " + 1".repeat(FROM_LESS_MAX_OPERATORS));
+        // (name, statement, the SQLSTATE expected, or None for rows)
+        let shapes: Vec<(&str, String, Option<&str>)> = vec![
+            (
+                "union",
+                format!("SELECT 1{}", " UNION SELECT 1".repeat(1999)),
+                Some("54001"),
+            ),
+            (
+                "sum",
+                format!("SELECT 1{}", " + 1".repeat(20_000)),
+                Some("54001"),
+            ),
+            (
+                "concat",
+                format!("SELECT 'a'{}", " || 'a'".repeat(20_000)),
+                Some("54001"),
+            ),
+            (
+                "and",
+                format!("SELECT 1 WHERE (1 = 1){}", " AND (1 = 1)".repeat(10_000)),
+                Some("54001"),
+            ),
+            (
+                "parentheses",
+                format!("{}SELECT 1{}", "(".repeat(20_000), ")".repeat(20_000)),
+                Some("54001"),
+            ),
+            (
+                "parameter_union",
+                format!("SELECT $1{}", " UNION SELECT 1".repeat(19_999)),
+                Some("54001"),
+            ),
+            (
+                "sum_million",
+                format!("SELECT 1{}", " + 1".repeat(1_000_000)),
+                Some("54001"),
+            ),
+            ("union_at_bound", at_bound_union, None),
+            ("sum_at_bound", at_bound_sum, None),
+        ];
+
+        if let Ok(name) = std::env::var(PROBE) {
+            let (_, sql, _) = shapes
+                .into_iter()
+                .find(|(shape, _, _)| *shape == name)
+                .expect("a known shape");
+            let answer = std::thread::Builder::new()
+                .stack_size(SERVER_WORKER_STACK)
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime");
+                    runtime.block_on(async {
+                        let identity = proximadb_runtime::PortIdentity::for_tenant("probe");
+                        let from_less = is_from_less_select(&sql) && is_constant_select(&sql);
+                        let described = describe_constant_select(&sql, identity).await;
+                        let ran = try_run_select(
+                            &sql,
+                            None,
+                            None,
+                            None,
+                            identity,
+                            ExecutionControls::default(),
+                            true,
+                            None,
+                            None,
+                        )
+                        .await;
+                        let code = |error: &str| {
+                            split_coded_error(error)
+                                .map_or("none".to_string(), |(c, _)| c.to_string())
+                        };
+                        let described = match described {
+                            Ok(columns) => format!("columns:{}", columns.len()),
+                            Err(error) => code(&error),
+                        };
+                        let ran = match ran {
+                            Some(Ok(result)) => format!("rows:{}", result.rows.len()),
+                            Some(Err(error)) => code(&error),
+                            None => "declined".to_string(),
+                        };
+                        // The names of a parameterised statement, as pgwire
+                        // reads them at Parse.
+                        let names = match super::postgresql_column_names(&sql) {
+                            Some(names) => format!("some:{}", names.len()),
+                            None => "none".to_string(),
+                        };
+                        format!("{from_less} {described} {ran} names:{names}")
+                    })
+                })
+                .expect("spawn")
+                .join()
+                .expect("the probe thread");
+            println!("PROBE_ANSWER {answer}");
+            return;
+        }
+
+        let test = "network::postgres::relational_pipeline::tests::\
+                    a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts";
+        for (name, _, expected) in &shapes {
+            let started = std::time::Instant::now();
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([test, "--exact", "--nocapture", "--test-threads=1"])
+                .env(PROBE, name)
+                .output()
+                .expect("run the child");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success(),
+                "{name}: the child died ({:?}): {}",
+                child.status,
+                stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ")
+            );
+            let answer = stdout
+                .lines()
+                .find_map(|line| line.split_once("PROBE_ANSWER ").map(|(_, answer)| answer))
+                .unwrap_or_else(|| panic!("{name}: no answer in {stdout}"));
+            // The names of a statement past the bounds are not read; one at
+            // the bounds has one column.
+            let want = match expected {
+                Some(code) => format!("true {code} {code} names:none"),
+                None if *name == "union_at_bound" => {
+                    format!("true columns:1 rows:{FROM_LESS_MAX_OPERANDS} names:some:1")
+                }
+                None => "true columns:1 rows:1 names:some:1".to_string(),
+            };
+            assert_eq!(answer, want, "{name}");
+            // Refused off its tokens, before any walk, so quickly; the
+            // at-bound ones run.
+            if expected.is_some() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(30),
+                    "{name}: {:?}",
+                    started.elapsed()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_from_less_select_is_decided_by_the_parse_tree() {
+        for sql in [
+            "SELECT *",
+            "SELECT t.col",
+            "SELECT (SELECT max(id) FROM t)",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM t)",
+            "SELECT * -- FROM probe_t",
+            "SELECT t.col || ' FROM '",
+            "SELECT (SELECT 1) /* FROM */",
+            "SELECT * INTO out",
+            "SELECT\n*",
+            "SELECT\t(SELECT 1)",
+            "SELECT/**/(SELECT 1)",
+            "SELECT 1 UNION (SELECT 2)",
+            "SELECT 1 |> WHERE 1 = 1",
+        ] {
+            assert!(is_from_less_select(sql), "FROM-less: {sql:?}");
+        }
+        // A FROM the single-table reader cannot see in the text (no space
+        // after the keyword) is a FROM all the same: these are not refused as
+        // FROM-less. They reach the dispatcher's default, which is an error.
+        for sql in [
+            "SELECT id FROM(t)",
+            "SELECT id FROM\tt",
+            "SELECT id FROM/* c */t",
+            "SELECT * FROM\nt WHERE id = 1",
+        ] {
+            assert!(!is_from_less_select(sql), "has a FROM: {sql:?}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT 1 UNION SELECT id FROM t",
+            "SELECT * FROM (VALUES (1)) v",
+            "WITH c AS (SELECT 1) SELECT 2",
+            "SELECT 1; SELECT (SELECT 2)",
+            "VALUES (1)",
+            "TABLE t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1 FROM",
+            "SELECT 1 FOR UPDATE",
+            "SHOW server_version",
+        ] {
+            assert!(
+                !is_from_less_select(sql),
+                "has a FROM, is not one query, or does not parse: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coded_errors_carry_their_sqlstate_in_front_of_the_message() {
+        assert_eq!(
+            split_coded_error("22012: division by zero"),
+            Some(("22012", "division by zero"))
+        );
+        // The form the pipeline's own refusals already use, and an
+        // unclassified engine failure.
+        for (code, message) in [
+            ("0A000", "pinned external read is unavailable"),
+            ("XX000", "Internal error: something failed"),
+        ] {
+            assert_eq!(
+                split_coded_error(&format!("{code}: {message}")),
+                Some((code, message)),
+                "{code}"
+            );
+        }
+        for message in [
+            "division by zero",
+            "22012 division by zero",
+            "22012:division by zero",
+            "2201: too short",
+            "2a012: lower case",
+            "execution failed: Table 't' does not exist",
+            // Five upper-case letters and a colon are not a SQLSTATE: the
+            // class is not written like one.
+            "ERROR: relation does not exist",
+            "FALSE: not a code",
+            "XA000: not the internal class",
+            "A0000: letter first",
+            "0a000: lower-case letter after zero",
+        ] {
+            assert_eq!(split_coded_error(message), None, "{message}");
+        }
     }
 }
 

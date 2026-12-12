@@ -696,6 +696,17 @@ async fn run_sql_via_one_planner_within_deadline(
     // L4: the size cap applies to every text the port executes (the bound /
     // lowered text — each entry also checks the RAW input before lowering).
     ensure_query_size(sql)?;
+    // A SELECT without FROM past pgwire's bounds is refused here, before the
+    // AST read classification below parses it. That parse builds a tree as
+    // deep as the statement is long, and dropping it recurses once per level:
+    // a 1 MiB `SELECT 1 + 1 + …` within the size cap above overflowed a
+    // worker's stack. The answer is the one the authority gives a shorter
+    // statement past the same bounds.
+    if let Some(message) =
+        crate::network::postgres::relational_pipeline::from_less_select_is_too_complex(sql)
+    {
+        return Err(crate::query::facade::adapter::relational_failure(&message));
+    }
     if origin == PortSqlOrigin::PortLowered {
         // Port-synthesized extension SQL (VECTOR_SEARCH/GRAPH_QUERY/
         // DOCUMENT_QUERY/LOGS/METRICS/RERANK): keep the federated lowering +

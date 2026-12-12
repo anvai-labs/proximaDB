@@ -1,0 +1,191 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-PARITY-2: what a SELECT without FROM still answers unlike PostgreSQL
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. None of it is started.
+| Priority | **MEDIUM.** The first two are wrong answers in a success: a wrapped integer, and a column name that carries the statement's own text. The rest are errors where PostgreSQL answers, engine-internal text in a message, and one family of aborts.
+| Component | `src/query/execution/datafusion_engine.rs` (`constant_select`), `src/network/postgres/protocol.rs`, `src/network/rest/v2/sql.rs`
+| Relates to | link:TD-PGEXT-1-extended-protocol-select-describes-no-columns.adoc[TD-PGEXT-1] (the fix that evaluates a SELECT without FROM, with a remaining list of its own), PR #2617
+|===
+
+== Where this comes from
+
+PR #2617 evaluates a `SELECT` without `FROM` in the DataFusion engine instead of echoing its
+text. An independent review of it found the differences below. They were taken out of that PR,
+so that it closes on its own fix; they are the next step of the same work. What the same review
+found as an abort or a wrong order, that PR fixes: see the last section.
+
+Each table's right-hand column was read over pgwire's simple protocol on 2026-12-11.
+
+== 1. Integer overflow wraps
+
+[cols="3,3,3", options="header"]
+|===
+| Statement | PostgreSQL 14.25 | This server
+| `SELECT 9223372036854775807 + 1` | 22003 `bigint out of range` | `-9223372036854775808`
+| `SELECT 9223372036854775807 * 2` | 22003 `bigint out of range` | `-2`
+| `SELECT 2147483647::int * 2::int` | 22003 `integer out of range` | `-2`
+| `SELECT 32767::smallint + 1::smallint` | 22003 `smallint out of range` | `-32768`
+| `SELECT abs(-9223372036854775807 - 1)` | 22003 `bigint out of range` | 22000 `Int64Array overflow on abs(-9223372036854775808)`
+| `SELECT 3000000000::int` | 22003 `integer out of range` | 22P02 `Can't cast value 3000000000 to type Int32`
+| `SELECT 1e30::bigint` | 22003 `bigint out of range` | 22P02 `Can't cast value 1e30 to type Int64`
+| `SELECT 2147483647 + 1` | 22003 `integer out of range` | `2147483648` (an integer literal is `bigint` here)
+| `SELECT 32767::smallint + 1` | `32768` | `32768`
+|===
+
+The first four answer a wrong number as a success, on pgwire and on REST alike.
+
+Next action: the engine's binary expressions carry a flag that makes Arrow raise an overflow
+error (`BinaryExpr::with_fail_on_overflow`), which this path already maps to 22003; the SQL
+planner never sets it (the session's `enable_ansi_mode` is read by the Spark functions alone). An
+expression planner on the constant-select session that sets it for the integer `+`, `-`, `*`, `/`
+and `%`, and the same for unary minus, `abs` and the two casts above. The table is the fixture
+set. The engine's arithmetic on table data wraps the same way; that is the engine's own decision
+and is noted here for this path alone.
+
+== 2. Unaliased columns carry the engine's rendering
+
+[cols="3,3,3", options="header"]
+|===
+| Statement | PostgreSQL 14.25 | This server
+| `SELECT 1` | `?column?` | `Int64(1)`
+| `SELECT 'secret-token'` | `?column?` | `Utf8("secret-token")`
+| `SELECT count(*)` | `count` | `count(*)`
+| `SELECT length('abc')` | `length` | `length(Utf8("abc"))`
+| `SELECT TRUE` | `bool` | `Boolean(true)`
+| `SELECT now()::text` | `now` | `now()`
+| `SELECT 1::text` | `text` | `Int64(1)`
+| `SELECT CASE WHEN true THEN 1 ELSE 2 END` | `case` | `CASE WHEN Boolean(true) THEN Int64(1) ELSE Int64(2) END`
+|===
+
+Of the 125 statements without `FROM` that both answered in the review's corpus, 84 differ in a
+column name. REST carries the name as the JSON key
+(`"columns":["Int64(9223372036854775807) + Int64(1)"]`). A literal's value thus reaches the
+column name — for a statement's own literal, what TD-PGEXT-1 removed for a parameter's value.
+
+Next action: name the columns of every SELECT without FROM as PostgreSQL does, not only of a
+statement with parameters or with two columns of one name (the two cases named from the
+statement's text today): the alias; a function's name; the type of a cast; `?column?`; and the
+keywords PostgreSQL names by themselves (`bool`, `case`, `coalesce`, `nullif`, `current_timestamp`).
+The rule the parameterised path reads is most of it. Where PostgreSQL answers two columns of one
+name, a private alias keeps the engine's projection unique. PostgreSQL 14.25's names are the
+fixtures: CI has no PostgreSQL.
+
+== 3. REST answers 500 for failures of class 22 and 42
+
+[cols="3,3,3", options="header"]
+|===
+| `POST /api/v2/sql` | PostgreSQL 14.25 | This server
+| `{"query": "SELECT 1/0"}` | 22012 `division by zero` | HTTP 500, `internal_error`: `Internal error: SQL execution failed: Relational query execution failed: division by zero (SQLSTATE 22012)`
+| `{"query": "SELECT nosuch"}` | 42703 `column "nosuch" does not exist` | HTTP 500 (SQLSTATE 42703)
+| `{"query": "SELECT 1 + 1 + … "}` past the bounds | — | HTTP 500 (SQLSTATE 54001)
+|===
+
+The endpoint's own document says 400 for "Invalid SQL request (incl. data / undefined-object
+violations)": class 22 is Data Exception and class 42 is Syntax Error or Access Rule Violation.
+
+Next action: map the pipeline's coded failures by their class where the REST handler classifies
+execution errors, and decide the class of 54 (a statement too large is the client's to change).
+A change to the document regenerates the SDKs with it.
+
+== 4. Engine-internal text in a message
+
+[cols="3,2,5", options="header"]
+|===
+| Statement | PostgreSQL 14.25 | This server
+| `SELECT ARRAY[1,2]` | column `array`, `{1,2}` | 0A000 `Could not plan array literal. Hint: Please try with `nested_expressions` DataFusion feature enabled`
+| `SELECT 'a' COLLATE "C"` | `?column?`, `a` | 0A000 `Unsupported ast node in sqltorel: Collate { expr: Value(ValueWithSpan { value: SingleQuotedString("a"), span: Span(Location(1,8)..Location(1,11)) }), …` — a debug dump of the engine's parse tree
+| `SELECT 1 HAVING true` | `?column?`, `1` | XX000 `Error during planning: HAVING clause references: Boolean(true) must appear in the GROUP BY clause or be used in an aggregate function`
+|===
+
+Next action: answer `ARRAY[…]`, a `COLLATE` on a literal and `HAVING` without `GROUP BY` as
+PostgreSQL does, and give what the engine still cannot plan a 0A000 message that names the
+construct and neither the engine nor its features.
+
+== 5. Functions drivers send that the engine does not have
+
+[cols="3,3,3", options="header"]
+|===
+| Statement | PostgreSQL 14.25 | This server
+| `SELECT current_schema(), session_user` | `current_schema`, `session_user`: `public`, `postgres` | 42883 `function current_schema does not exist`
+| `SELECT current_database(), current_schema(), current_user` | three columns | 42883 `function current_database does not exist`
+| `SELECT current_setting('max_index_keys')` | `current_setting`: `32` | 42883 `function current_setting does not exist`
+| `SELECT pg_catalog.abs(-1)` | `abs`: `1` | 42883 `function pg_catalog.abs does not exist`
+| `SELECT version() FROM t` | `version`, one row per row of `t` | 42703 `Column 'version()' does not exist in table 't'`
+| `SELECT setting FROM pg_catalog.pg_settings WHERE name = 'server_version'` | `setting`: `14.25 (Homebrew)` | an empty result with no column (`SELECT 0`)
+| `SELECT name, setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'` | `max_index_keys`, `32` | an empty result with no column
+| `SELECT arrow_typeof(1)` | 42883 `function arrow_typeof(integer) does not exist` | `Int64`
+|===
+
+The first three are answered one function at a time (`SELECT current_schema()`), and so is the
+one-column `pg_settings` lookup with `32`; two in one statement are not. The engine looks a
+schema-qualified call up as written: PR #2617 registers `pg_catalog.version` alone, the call the
+text answer used to give. The last row is the other way round: a function of the engine's that
+PostgreSQL does not have.
+
+Next action: register the session functions in the constant-select session (`current_schema`,
+`current_database`, `current_user`, `session_user`, `current_setting`) and `pg_settings` over the
+translation table; resolve a `pg_catalog.`-qualified call of a registered function; decide
+whether the engine's own functions stay reachable.
+
+== 6. Long chains in other statements abort the server
+
+PostgreSQL 14.25 answers 54001 `stack depth limit exceeded` to each statement below and stays
+up. This server's worker stack is 32 MiB (`apps/proximadb-server`), and a tree deep enough
+overflows it: `thread 'tokio-rt-worker' has overflowed its stack`, exit 134, over the simple
+protocol, the extended one and `POST /api/v2/sql` alike. Run on PR #2617's head and on develop
+`03c450868`, 2026-12-10:
+
+* `SELECT 1 + 1 + … FROM t` with 200,000 terms;
+* `SELECT * FROM t WHERE 1 + 1 + … = 1` with 200,000 terms;
+* `INSERT INTO t VALUES (1 + 1 + …)` with 200,000 terms;
+* `EXPLAIN SELECT 1 + 1 + …` with 200,000 terms.
+
+These are parsed before any size is read: on REST by the SQL handler, which counts the
+statements by parsing, then by the write dispatch for an `INSERT` and by the explainer for
+`EXPLAIN`; on pgwire by the relational frontend's lowering. A SELECT without `FROM` of a million
+terms aborted the same way and is closed (last section).
+
+Memory: after one message, a 200,000-operand `UNION` of 2.9 MB, the server's resident size went
+from 3.3 GB to 8.7 GB.
+
+Next action: cap a pgwire message at a size statements need (`MAX_PGWIRE_MESSAGE_LEN` is
+256 MiB; the port caps a query at 1 MiB), and read the size of every statement off its tokens
+before anything parses it, on the three paths that parse first.
+
+== 7. A parameter without a value
+
+[cols="3,3,3", options="header"]
+|===
+| Statement | PostgreSQL 14.25 | This server
+| `SELECT $1::text` on the simple protocol | 42P02 `there is no parameter $1` | XX000 `Execution error: Placeholder '$1' was not provided a value for execution.`
+| Parse `SELECT $1::text` with one text parameter, Bind with no value, Execute | 08P01 at Bind, `bind message supplies 0 parameters, but prepared statement "" requires 1` | ParseComplete, two RowDescriptions (`text`), BindComplete, XX000 at Execute
+|===
+
+TD-PGEXT-1 records the second row among its remaining gaps; the first is added here.
+
+Next action: 42P02 from the dispatcher for a parameter named outside an extended-protocol
+message, and 08P01 at Bind for a count that does not match.
+
+== What PR #2617's round 8 closes
+
+From the same review, in that PR:
+
+* A SELECT without `FROM` past the bounds is refused before anything reads it, on every entry
+  path. Readers came first, and two of them aborted the server: Describe read the names of a
+  statement with parameters with a walk that recursed once per operand (`SELECT $1 UNION SELECT
+  1 …` with 20,000 operands); REST's SQL handler parsed the statement to count its statements (a
+  1,023 KB one is within REST's 1 MiB cap); the classifier itself parsed every statement before
+  applying its bound; the dispatcher's one-value rule and its catalog shortcut parsed it before
+  the pipeline; the port classified it by parsing it; and the seam lowered pgvector first.
+  Parse answers 54001 as PostgreSQL does
+  (`a_from_less_select_past_the_bounds_is_refused_before_anything_reads_it`).
+* A `UNION ALL` under a `LIMIT`, an `OFFSET` or a row cap answers its operands left to right;
+  it took its rows as the engine's partitions finished (`SELECT 1 UNION ALL SELECT 2 LIMIT 1`
+  answered 2, where PostgreSQL answers 1)
+  (`a_union_all_under_a_limit_answers_its_operands_left_to_right`).
+* `SELECT pg_catalog.version()::text` is the server's version again; it had become 42883
+  (`version_in_a_from_less_select_is_the_servers`).
