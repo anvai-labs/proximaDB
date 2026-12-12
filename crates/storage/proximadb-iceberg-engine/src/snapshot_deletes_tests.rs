@@ -209,6 +209,38 @@ async fn pinned_producer_metadata_is_independent_of_the_managed_tip() {
         deletion.positions()
     );
 
+    // Keep the paths fixed, advance only the inherited data sequence.
+    let original_list = doc["snapshots"][0]["manifest-list"].as_str().unwrap();
+    let path = Path::from(original_list.strip_prefix("memory://warehouse/").unwrap());
+    let mut manifests = iceberg::read_manifest_list(&b.store.get(&path).await.unwrap()).unwrap();
+    for manifest in &mut manifests {
+        if manifest.content == iceberg::ManifestContent::Data {
+            manifest.sequence_number += 1;
+        }
+    }
+    let list = Path::from("t/metadata/advanced.avro");
+    b.store
+        .put(
+            &list,
+            iceberg::write_manifest_list(&manifests).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let mut advanced = doc.clone();
+    advanced["snapshots"][0]["manifest-list"] = serde_json::json!(b.object_uri(list.as_ref()));
+    let key = Path::from("t/metadata/advanced.json");
+    b.store
+        .put(&key, serde_json::to_vec(&advanced).unwrap().into())
+        .await
+        .unwrap();
+    let plan = b
+        .read_pinned_iceberg_snapshot(&table, &b.object_uri(key.as_ref()), Some(42))
+        .await
+        .unwrap()
+        .plan;
+    assert_eq!(plan.files.data_files, pinned.plan.files.data_files);
+    assert!(plan.files.deletion_vectors.is_empty());
+
     for (case, bad_list) in [
         "memory://warehouse/t-other/snap.avro",
         "memory://warehouse/t/../t-other/snap.avro",
@@ -1249,7 +1281,17 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
     bad_schema["snapshots"][0]["schema-id"] = serde_json::json!(99);
     let mut bad_main = doc.clone();
     bad_main["refs"]["main"]["snapshot-id"] = serde_json::json!(999);
+    let mut wrong_spec = doc.clone();
+    wrong_spec["partition-specs"][0]["spec-id"] = serde_json::json!(17);
+    wrong_spec["default-spec-id"] = serde_json::json!(17);
+    let mut missing_spec_id = doc.clone();
+    missing_spec_id["partition-specs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("spec-id");
     for candidate in [
+        wrong_spec,
+        missing_spec_id,
         evolved,
         duplicate_snapshot,
         duplicate_schema,
@@ -1305,6 +1347,51 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
         .unwrap();
     let tickets = plan.tickets().collect::<Vec<_>>();
     assert_eq!(tickets.len(), 2);
+    let proof = plan.file_proof(&tickets[0], |_| Some([1; 32])).unwrap();
+    // The same absolute objects can be enrolled through a broader table root.
+    let mut moved = doc.clone();
+    moved["location"] = serde_json::json!("memory://warehouse");
+    let bytes = serde_json::to_vec(&moved).unwrap();
+    let changed = StaticRunInput {
+        metadata_sha256: Sha256::digest(&bytes).into(),
+        ..input
+    };
+    b.store.put(&variant, Bytes::from(bytes)).await.unwrap();
+    let broader = b
+        .open_assigned_splits(&Path::from(""), &variant_uri, &changed, 2, || Ok(()))
+        .await
+        .unwrap();
+    assert_ne!(
+        proof,
+        broader
+            .file_proof(&broader.tickets().next().unwrap(), |_| Some([1; 32]))
+            .unwrap()
+    );
+    assert!(plan.file_proof(&tickets[0], |_| None).is_err());
+    assert!(
+        plan.file_proof(&tickets[0], |path| (!path.as_ref().ends_with(".puffin"))
+            .then_some([1; 32]))
+            .is_err()
+    );
+    assert_ne!(
+        proof,
+        plan.file_proof(&tickets[0], |path| Some(
+            if path.as_ref().ends_with(".puffin") {
+                [7; 32]
+            } else {
+                [1; 32]
+            }
+        ))
+        .unwrap()
+    );
+    assert_ne!(
+        proof,
+        plan.file_proof(&tickets[0], |_| Some([3; 32])).unwrap()
+    );
+    assert_ne!(
+        proof,
+        plan.file_proof(&tickets[1], |_| Some([1; 32])).unwrap()
+    );
     let mut first = plan.scan(&tickets[0], 1).unwrap();
     let staged = first.try_next().await.unwrap().unwrap();
     active.store(false, Ordering::SeqCst);
@@ -1317,6 +1404,7 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
             .contains("revoked")
     );
     assert!(first.next().await.is_none());
+    assert!(plan.file_proof(&tickets[0], |_| Some([1; 32])).is_err());
     assert!(plan.scan(&tickets[1], 1).is_err());
     drop(first);
     drop(plan);
@@ -1332,6 +1420,11 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
         .open_assigned_splits(&table, &uri, &input, 1, || Ok(()))
         .await
         .unwrap();
+    assert!(
+        regrouped
+            .file_proof(&regrouped.tickets().next().unwrap(), |_| Some([1; 32]))
+            .is_err()
+    );
     assert!(regrouped.scan(&tickets[0], 1).is_err());
     assert!(reopened.scan(&tickets[0], 0).is_err());
     let mut cancelled = reopened.scan(&recovered[0], 1).unwrap();
@@ -1405,6 +1498,11 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
             .open_assigned_splits(&table, &uri, &different, 2, || Ok(()))
             .await
             .unwrap();
+        assert!(other.file_proof(&tickets[0], |_| Some([1; 32])).is_err());
+        let next = other
+            .file_proof(&other.tickets().next().unwrap(), |_| Some([1; 32]))
+            .unwrap();
+        assert_eq!(proof == next, different.field_ids == input.field_ids);
         assert!(other.scan(&tickets[0], 1).is_err());
     }
     let count = StaticRunInput {
@@ -1423,4 +1521,55 @@ async fn pinned_split_reopens_one_committed_projection_and_discards_partial_outp
         .unwrap();
     assert!(rows.iter().all(|batch| batch.num_columns() == 0));
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+}
+
+#[tokio::test]
+async fn pinned_split_empty_plan_requires_summary_eligibility() {
+    use sha2::{Digest, Sha256};
+    let b = bridge().with_root_url("memory://warehouse");
+    let list = Path::from("t/metadata/empty.avro");
+    b.store
+        .put(&list, iceberg::write_manifest_list(&[]).unwrap().into())
+        .await
+        .unwrap();
+    let mut doc = serde_json::json!({
+        "table-uuid": "eeff0011-2233-4455-6677-8899aabbccdd", "location": b.object_uri("t"),
+        "current-schema-id": 0, "current-snapshot-id": 7,
+        "schemas": [{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"age","type":"long","required":false}]}],
+        "partition-specs": [{"spec-id":0,"fields":[]}],
+        "snapshots": [{"snapshot-id":7,"schema-id":0,"manifest-list": b.object_uri(list.as_ref())}]
+    });
+    for (version, partitioned, eligible) in [(2, false, false), (3, true, false), (3, false, true)]
+    {
+        doc["format-version"] = serde_json::json!(version);
+        doc["partition-specs"][0]["fields"] = if partitioned {
+            serde_json::json!([{"source-id":1,"field-id":1000,"name":"age","transform":"identity"}])
+        } else {
+            serde_json::json!([])
+        };
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let key = Path::from(format!("t/metadata/empty-{version}-{partitioned}.json"));
+        let input = crate::StaticRunInput {
+            assignment_sha256: [3; 32],
+            alias: "orders",
+            table_uuid: doc["table-uuid"].as_str().unwrap().parse().unwrap(),
+            snapshot_id: 7,
+            schema_id: doc["current-schema-id"].as_i64().unwrap() as i32,
+            metadata_sha256: Sha256::digest(&bytes).into(),
+            field_ids: &[1],
+        };
+        b.store.put(&key, bytes.into()).await.unwrap();
+        let plan = b
+            .open_assigned_splits(
+                &Path::from("t"),
+                &b.object_uri(key.as_ref()),
+                &input,
+                1,
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.tickets().count(), 0);
+        assert_eq!(plan.file_summary_schema().is_ok(), eligible);
+    }
 }

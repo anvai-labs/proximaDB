@@ -150,6 +150,56 @@ impl PinnedSplitPlan {
         (0..self.count).map(|i| self.ticket(i as u64))
     }
 
+    /// Preflight before enumeration, including when no file tickets exist.
+    /// The host must also validate the types expected by its operator.
+    pub fn file_summary_schema(&self) -> Result<arrow_schema::Schema, StorageError> {
+        (self.check)()?;
+        self.validate_file_layout()?;
+        self.reader
+            .schema()
+            .project(&self.projection)
+            .map_err(|e| read_err("projected schema", e))
+    }
+
+    fn validate_file_layout(&self) -> Result<(), StorageError> {
+        if !self.reader.has_file_context() {
+            return Err(read_err("split proof", "requires unpartitioned v3"));
+        }
+        if self.count != self.reader.snapshot().plan.files.data_files.len() {
+            return Err(read_err(
+                "split proof",
+                "requires exactly one file per ticket",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, split: &PinnedSplit) -> Result<(), StorageError> {
+        (self.check)()?;
+        if split.ordinal >= self.count as u64 || self.ticket(split.ordinal) != *split {
+            return Err(read_err("split scan", "changed split"));
+        }
+        Ok(())
+    }
+
+    /// Return the physical identity of exactly one file under a current ticket.
+    /// content must resolve each bridge-relative path to the trusted digest of
+    /// the immutable object for this publication. The host adds tenant, grant,
+    /// execution semantics and implementation identity before any cache lookup.
+    pub fn file_proof(
+        &self,
+        split: &PinnedSplit,
+        content: impl FnMut(&Path) -> Option<[u8; 32]>,
+    ) -> Result<[u8; 32], StorageError> {
+        self.validate(split)?;
+        self.validate_file_layout()?;
+        let proof = self
+            .reader
+            .file_proof(split.ordinal as usize, &self.projection, content)?;
+        (self.check)()?;
+        Ok(proof)
+    }
+
     /// The host discards any staged batches on error, cancellation or loss
     /// of ownership. A subsequent attempt starts at the first assigned file.
     pub fn scan(
@@ -157,15 +207,9 @@ impl PinnedSplitPlan {
         split: &PinnedSplit,
         batch_size: usize,
     ) -> Result<BoxStream<'static, Result<RecordBatch, StorageError>>, StorageError> {
-        (self.check)()?;
-        if batch_size == 0
-            || split.ordinal >= self.count as u64
-            || self.ticket(split.ordinal) != *split
-        {
-            return Err(read_err(
-                "split scan",
-                "invalid batch size or changed split",
-            ));
+        self.validate(split)?;
+        if batch_size == 0 {
+            return Err(read_err("split scan", "invalid batch size"));
         }
         let reader = self.reader.clone();
         let projection = self.projection.clone();

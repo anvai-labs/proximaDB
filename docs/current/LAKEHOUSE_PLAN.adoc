@@ -149,6 +149,26 @@ retry horizon. Exercise optional interop using the public wheel and this
 repository's worker example. No release requires matching Arrow versions,
 a Git submodule, or a commercial coordinator.
 
+==== Fact summary experiment
+
+Use the public 01h contract for one direct static v3 inner equality join.
+Each worker reopens the authorized plan. A one-file proof includes immutable
+content evidence, the applied deletion vector, ordered projection, root and
+schema. Require a host-provided digest of each retained object under the
+current grant. The host owns viewer and policy isolation. Keep logical
+summary identity separate from a job's run-specific ticket. Preflight even
+an empty plan. Resolve the entry's data sequence before scanning or proving
+membership. Only added entries inherit a newer manifest sequence. A vector
+older than its target is out of scope. Still reject duplicate or orphan
+vectors. Fail on ambiguous inheritance. Cover equality, explicit older
+delete sequence and newer inherited data sequence independently.
+
+The native execution layer groups two nullable Int64 columns after deletes
+and seals a sorted FJS1 state at EOF under an explicit group limit. Storage
+supplies batches and membership proofs. It has no query cache or join policy.
+No SQL routing change. Compare against a full independent join including cold,
+warm, delete, compaction, budget and revocation controls before expanding scope.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the

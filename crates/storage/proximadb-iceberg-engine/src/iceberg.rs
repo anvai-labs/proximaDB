@@ -29,6 +29,7 @@ use proximadb_kernel::error::StorageError;
 use serde::{Deserialize, Serialize};
 
 mod deletes;
+pub(crate) use deletes::read_delete_entries;
 pub use deletes::{DeleteFileMeta, read_delete_manifest, write_delete_manifest};
 
 fn ser_err(context: &str, e: impl std::fmt::Display) -> StorageError {
@@ -543,14 +544,112 @@ pub fn write_manifest(
     with_verbatim_schema(container, MANIFEST_SCHEMA_JSON, &user_metadata)
 }
 
+/// A live manifest entry, before resolving its data sequence against the list.
+pub(crate) struct LiveFile<T> {
+    pub file: T,
+    added: bool,
+    sequence: Option<i64>,
+}
+
+impl<T> LiveFile<T> {
+    pub(crate) fn data_sequence(
+        &self,
+        manifest: i64,
+        is_delete: bool,
+    ) -> Result<i64, StorageError> {
+        // Only ADDED entries inherit. Legacy data can carry sequence zero.
+        // File sequence describes physical addition, not delete applicability.
+        match self.sequence {
+            Some(n) if (0..=manifest).contains(&n) => Ok(n),
+            None if self.added && manifest >= 0 => Ok(manifest),
+            None if manifest == 0 && !is_delete => Ok(0),
+            _ => Err(ser_err("manifest", "missing or invalid data sequence")),
+        }
+    }
+}
+
+#[test]
+fn data_sequence_requires_unambiguous_inheritance() {
+    let mut entry = LiveFile {
+        file: (),
+        added: true,
+        sequence: None,
+    };
+    assert_eq!(entry.data_sequence(3, true).unwrap(), 3);
+    assert!(entry.data_sequence(-1, false).is_err());
+    entry.added = false;
+    assert!(entry.data_sequence(3, true).is_err());
+    assert!(entry.data_sequence(3, false).is_err());
+    assert_eq!(entry.data_sequence(0, false).unwrap(), 0);
+    assert!(entry.data_sequence(0, true).is_err());
+    entry.sequence = Some(1);
+    assert_eq!(entry.data_sequence(3, false).unwrap(), 1);
+    assert!(entry.data_sequence(0, true).is_err());
+    entry.sequence = Some(-1);
+    assert!(entry.data_sequence(3, true).is_err());
+}
+
+// Avro resolution against the projected schema discards partition fields.
+// Inspect the original writer record before decoding either manifest kind.
+fn validate_unpartitioned(reader: &Reader<'_, &[u8]>, id: i32) -> Result<(), StorageError> {
+    let mut schema = reader.writer_schema();
+    for name in ["data_file", "partition"] {
+        let Schema::Record(record) = schema else {
+            return Err(ser_err("manifest", "expected record"));
+        };
+        let field = record
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .ok_or_else(|| ser_err("manifest", "missing partition record"))?;
+        schema = &field.schema;
+    }
+    if !matches!(schema, Schema::Record(record) if record.fields.is_empty()) {
+        return Err(ser_err("manifest", "expected empty partition record"));
+    }
+    let metadata = reader.user_metadata();
+    if metadata.get("partition-spec-id").is_some_and(|v| v.as_slice() != id.to_string().as_bytes())
+        || metadata.get("partition-spec").is_some_and(|v| {
+            !matches!(serde_json::from_slice::<serde_json::Value>(v), Ok(serde_json::Value::Array(fields)) if fields.is_empty())
+        }) {
+        return Err(ser_err("manifest", "inconsistent partition header"));
+    }
+    Ok(())
+}
+
+#[test]
+fn hidden_partition_fields_fail_before_projection() {
+    let mut schema: serde_json::Value = serde_json::from_str(MANIFEST_SCHEMA_JSON).unwrap();
+    schema["fields"][4]["type"]["fields"][3]["type"]["fields"] =
+        serde_json::json!([{"name":"k","type":"long","field-id":1000}]);
+    let schema = Schema::parse_str(&schema.to_string()).unwrap();
+    let writer = Writer::new(&schema, Vec::new()).unwrap();
+    let bytes = writer.into_inner().unwrap();
+    assert!(read_data_entries(&bytes, None).is_ok());
+    assert!(read_data_entries(&bytes, Some(0)).is_err());
+}
+
 /// Read an Iceberg Avro data manifest containing Parquet files.
 pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
+    Ok(read_data_entries(bytes, None)?
+        .into_iter()
+        .map(|entry| entry.file)
+        .collect())
+}
+
+pub(crate) fn read_data_entries(
+    bytes: &[u8],
+    summary_spec: Option<i32>,
+) -> Result<Vec<LiveFile<DataFileMeta>>, StorageError> {
     let schema =
         Schema::parse_str(MANIFEST_SCHEMA_JSON).map_err(|e| ser_err("parse manifest schema", e))?;
     let reader = Reader::builder(bytes)
         .reader_schema(&schema)
         .build()
         .map_err(|e| ser_err("open manifest reader", e))?;
+    if let Some(id) = summary_spec {
+        validate_unpartitioned(&reader, id)?;
+    }
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read manifest value", e))?;
@@ -576,11 +675,15 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<DataFileMeta>, StorageError> {
             ));
         }
         let column_stats = stats_from_avro(&entry.data_file);
-        out.push(DataFileMeta {
-            file_path: entry.data_file.file_path,
-            record_count: entry.data_file.record_count,
-            file_size_in_bytes: entry.data_file.file_size_in_bytes,
-            column_stats,
+        out.push(LiveFile {
+            added: entry.status == 1,
+            sequence: entry.sequence_number,
+            file: DataFileMeta {
+                file_path: entry.data_file.file_path,
+                record_count: entry.data_file.record_count,
+                file_size_in_bytes: entry.data_file.file_size_in_bytes,
+                column_stats,
+            },
         });
     }
     Ok(out)
@@ -621,6 +724,13 @@ pub fn write_manifest_list(manifests: &[ManifestFileMeta]) -> Result<Vec<u8>, St
 
 /// Read an Iceberg v2 manifest list back into its entries.
 pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFileMeta>, StorageError> {
+    read_manifest_list_checked(bytes, None)
+}
+
+pub(crate) fn read_manifest_list_checked(
+    bytes: &[u8],
+    summary_spec: Option<i32>,
+) -> Result<Vec<ManifestFileMeta>, StorageError> {
     let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse manifest-list schema", e))?;
     let reader = Reader::builder(bytes)
@@ -632,6 +742,9 @@ pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFileMeta>, Storage
         let value = value.map_err(|e| ser_err("read manifest-list value", e))?;
         let mf: AvroManifestFile =
             apache_avro::from_value(&value).map_err(|e| ser_err("decode manifest_file", e))?;
+        if summary_spec.is_some_and(|id| id != mf.partition_spec_id) {
+            return Err(ser_err("manifest list", "undeclared partition spec ID"));
+        }
         out.push(ManifestFileMeta {
             manifest_path: mf.manifest_path,
             manifest_length: mf.manifest_length,

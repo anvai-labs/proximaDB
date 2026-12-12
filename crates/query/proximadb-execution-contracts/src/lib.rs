@@ -22,6 +22,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fact_groups;
+
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;

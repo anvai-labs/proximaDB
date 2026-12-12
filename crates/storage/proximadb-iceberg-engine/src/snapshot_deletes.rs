@@ -9,7 +9,7 @@
 //! * a data file has at most one vector, which holds every deleted position (a new
 //!   vector for a file replaces the previous one and must include its positions).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use object_store::path::Path;
@@ -88,6 +88,7 @@ struct ProducerMetadata {
     current_schema_id: Option<i32>,
     schemas: Option<Vec<serde_json::Value>>,
     partition_specs: Option<Vec<serde_json::Value>>,
+    default_spec_id: Option<i32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -172,6 +173,7 @@ impl IcebergObjectStoreBridge {
             snapshot,
             schema,
             metadata.partition_specs.as_deref(),
+            metadata.location.trim_end_matches('/'),
         )
     }
 
@@ -306,12 +308,34 @@ impl IcebergObjectStoreBridge {
             .manifest_list
             .as_deref()
             .ok_or_else(|| invalid(format!("snapshot {snapshot_id} has no manifest list")))?;
+        // Validate both data and delete references before dropping the
+        // manifest-list spec IDs. Only a single explicitly declared empty
+        // spec is eligible for per-file summaries.
+        let summary_spec = match meta.partition_specs.as_deref() {
+            Some([spec])
+                if expected.is_some()
+                    && meta.format_version == 3
+                    && spec["fields"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                let id = spec["spec-id"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| invalid("invalid partition spec ID"))?;
+                if meta.default_spec_id.is_some_and(|default| default != id) {
+                    return Err(invalid("unknown default partition spec ID"));
+                }
+                Some(id)
+            }
+            _ => None,
+        };
         let plan = self
             .read_manifest_plan(
                 list,
                 iceberg::current_schema_fields(json),
                 snapshot_id,
                 meta.format_version == 3,
+                summary_spec,
                 resolve,
             )
             .await?;
@@ -368,7 +392,7 @@ impl IcebergObjectStoreBridge {
             .strip_suffix("metadata")
             .map(|p| p.trim_end_matches('/'))
             .unwrap_or("");
-        self.read_manifest_plan(&list_loc, fields, version, true, |path| {
+        self.read_manifest_plan(&list_loc, fields, version, true, None, |path| {
             Ok(self.resolve_recorded_path(path, table_location.as_deref(), table_prefix))
         })
         .await
@@ -380,53 +404,65 @@ impl IcebergObjectStoreBridge {
         fields: Vec<iceberg::IcebergField>,
         snapshot: impl std::fmt::Display,
         allow_deletion_vectors: bool,
+        summary_spec: Option<i32>,
         resolve: impl Fn(&str) -> Result<Path, StorageError>,
     ) -> Result<IcebergSnapshotPlan, StorageError> {
         let list_bytes = self.store.get(&resolve(list_loc)?).await?;
         let mut out = IcebergSnapshotFiles::default();
         let mut file_stats = Vec::new();
         let mut vectors = Vec::new();
-        for m in iceberg::read_manifest_list(&list_bytes)? {
+        let mut sequences = Vec::new();
+        for m in iceberg::read_manifest_list_checked(&list_bytes, summary_spec)? {
             if m.content == iceberg::ManifestContent::Deletes && !allow_deletion_vectors {
                 return Err(invalid("delete manifests in Iceberg v2 are unsupported"));
             }
             let bytes = self.store.get(&resolve(&m.manifest_path)?).await?;
             match m.content {
                 iceberg::ManifestContent::Data => {
-                    for df in iceberg::read_manifest(&bytes)? {
+                    for entry in iceberg::read_data_entries(&bytes, summary_spec)? {
+                        sequences.push(entry.data_sequence(m.sequence_number, false)?);
+                        let df = entry.file;
                         let path = resolve(&df.file_path)?;
                         file_stats.push((path.clone(), df.column_stats));
                         out.data_files.push(path);
                     }
                 }
                 iceberg::ManifestContent::Deletes => {
-                    vectors.extend(iceberg::read_delete_manifest(&bytes)?);
+                    for entry in iceberg::read_delete_entries(&bytes, summary_spec)? {
+                        vectors.push((entry.data_sequence(m.sequence_number, true)?, entry.file));
+                    }
                 }
             }
         }
-        let data: HashSet<&Path> = out.data_files.iter().collect();
+        let data: HashMap<&Path, i64> = out.data_files.iter().zip(sequences).collect();
         if data.len() != out.data_files.len() {
             return Err(invalid(format!(
                 "duplicate data files in snapshot {snapshot}"
             )));
         }
         let mut seen: HashSet<Path> = HashSet::new();
-        for v in vectors {
+        for (delete_sequence, v) in vectors {
             let data_file = resolve(&v.referenced_data_file)?;
-            if !data.contains(&data_file) {
+            let Some(&data_sequence) = data.get(&data_file) else {
                 return Err(invalid(format!(
                     "a deletion vector references {data_file}, which is not a data file of \
                      snapshot {snapshot}"
                 )));
-            }
+            };
             if !seen.insert(data_file.clone()) {
                 return Err(invalid(format!(
                     "{data_file} has more than one deletion vector in snapshot {snapshot}"
                 )));
             }
+            let puffin_file = resolve(&v.file_path)?;
+            // Resolve scope and duplicates even for a stale vector, but never
+            // read it or include it in the file proof.
+            if delete_sequence < data_sequence {
+                continue;
+            }
             out.deletion_vectors.push(SnapshotDeletionVector {
                 data_file,
-                puffin_file: resolve(&v.file_path)?,
+                puffin_file,
                 content_offset: to_u64(v.content_offset, "content_offset")?,
                 content_size_in_bytes: to_u64(v.content_size_in_bytes, "content_size_in_bytes")?,
                 puffin_file_size_in_bytes: to_u64(v.file_size_in_bytes, "file_size_in_bytes")?,
