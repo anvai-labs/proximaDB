@@ -820,117 +820,30 @@ impl SharedServices {
         Self::open_abac_stores(opt_config).map(|s| Self::build_enforcer_from_stores(&s))
     }
 
-    /// Create shared services with full business logic configuration
-    /// SharedServices owns all business logic and configuration decisions
-    /// Returns (SharedServices, CollectionService) - the collection service is needed by StorageEngine
-    pub async fn new(
-        metrics_collector: Option<Arc<MetricsCollector>>,
+    /// Open the server's default catalog backend into `catalog_manager` (when
+    /// none is registered yet) and designate it the default. Shared by the
+    /// server boot and `proximadb-migrate`, so both open the same catalog.
+    /// TD-COLLNAME-1: collection names are unique per tenant and every
+    /// collection's catalog entry is keyed by its owning tenant. An entry
+    /// written under another key would be invisible to its owner (there is
+    /// no read fallback), so refuse to serve until it is re-keyed. Fail
+    /// closed (review F11): a catalog that cannot be opened at boot is a
+    /// boot failure, not a skipped check.
+    pub async fn ensure_collection_entries_keyed_at_boot(
+        catalog_manager: &crate::catalog::CatalogManager,
+    ) -> Result<()> {
+        let catalog = catalog_manager
+            .default_catalog()
+            .await
+            .context("TD-COLLNAME-1 boot check: the default catalog is not available")?;
+        proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref()).await
+    }
+
+    pub async fn register_default_catalog(
+        catalog_manager: &crate::catalog::CatalogManager,
         storage_config: &crate::core::config::StorageConfig,
-        orchestrator: Option<Arc<crate::storage::cache::orchestrator::CrossCacheOrchestrator>>,
-        // Optional full runtime config for hybrid/graph overrides
         opt_config: Option<&crate::core::config::Config>,
-        // Which consumer is building the core; gates network-only background work
-        // (see `ServiceProfile`). `Embedded` builds no Prometheus/billing surfaces.
-        profile: ServiceProfile,
-    ) -> Result<(Self, Arc<CollectionService>)> {
-        info!("🔧 SharedServices: Initializing business logic hub for ALL protocols");
-        debug!(
-            "🔧 SharedServices::new - Starting with storage_config: {:?}",
-            storage_config
-        );
-
-        // Initialize the process-global multitenant footer/index caches for the
-        // PAX v2 ranged read path. Work-conserving elasticity: 256 MiB pooled,
-        // an 8 MiB per-tenant floor (protected working set), and a 128 MiB (50%)
-        // hard ceiling as a runaway guard — a solo tenant borrows idle capacity
-        // up to 128 MiB; under pressure each is reclaimed toward the fair share
-        // (total / active tenants). ObjectStoreVectorRecordStore auto-picks up.
-        // Multitenant footer cache: 256 MiB pool, 8 MiB floor, 128 MiB hard
-        // ceiling, work-conserving elasticity (0.9 watermark). An operator may
-        // supply a tier policy via PROXIMADB_CACHE_TIERS_PATH (generic JSON, no
-        // commercial data in OSS); the resolver maps tenant→tier through the
-        // process-global registry the auth layer stamps (set_tenant_tier). With
-        // no config it stays uniform elastic fair share.
-        let cache_total_bytes: u64 = 256 * 1024 * 1024;
-        let cache_budget = proximadb_cache::CacheBudget::new(cache_total_bytes, 128 * 1024 * 1024)
-            .with_floor(8 * 1024 * 1024)
-            .with_high_watermark(0.9);
-        let limits_resolver = std::env::var("PROXIMADB_CACHE_TIERS_PATH")
-            .ok()
-            .and_then(|path| std::fs::read_to_string(&path).ok())
-            .and_then(|json| proximadb_cache::TierPolicy::from_json(&json).ok())
-            .map(|policy| {
-                let policy = std::sync::Arc::new(policy);
-                let default_tier = policy.default_tier.clone();
-                // TD-TENANT-3 S3: probe the canonical tier id first, then the
-                // operator's original spelling, so two spellings of one
-                // entitlement cannot land in different cache buckets.
-                let probe_policy = std::sync::Arc::clone(&policy);
-                let tenant_to_tier: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
-                    std::sync::Arc::new(move |t: &str| {
-                        crate::services::record_store::tenant_tier_policy_key(t, |key| {
-                            probe_policy.has_tier(key)
-                        })
-                        .unwrap_or_else(|| default_tier.clone())
-                    });
-                policy.resolver(cache_total_bytes, tenant_to_tier)
-            });
-        if limits_resolver.is_some() {
-            info!("🎟️  SharedServices: cache tier policy loaded from PROXIMADB_CACHE_TIERS_PATH");
-        }
-        crate::services::record_store::init_segment_caches(cache_budget, limits_resolver);
-
-        // Publish per-tenant cache stats for observability/chargeback (the
-        // multitenant fairness + noisy-neighbor signal) on the consumption gauge.
-        // Server-only: this 30s emitter feeds a Prometheus/network scrape surface
-        // that no in-process embedded consumer reads (co-design tenets 1 & 5).
-        if profile.is_server() {
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-                loop {
-                    tick.tick().await;
-                    let stats = crate::services::record_store::segment_cache_tenant_stats();
-                    if !stats.is_empty() {
-                        crate::metrics::consumption_metrics::record_cache_tenant_stats(
-                            "footer", &stats,
-                        );
-                    }
-                }
-            });
-        }
-
-        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
-        // TD-METERDIR-1 step 14: resolve the server's request-tenant mode once
-        // and publish it where every path that creates a collection or a
-        // catalog row reads it — the catalog manager they already hold, and the
-        // collection service built below. Without a config (the embedded
-        // binding) both stay single-tenant.
-        let tenant_deployment_mode = match opt_config {
-            Some(config) => crate::database::resolve_server_tenant_mode(
-                &config.server.tenant,
-                config.security.as_ref().filter(|security| security.enabled),
-            )?,
-            None => proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
-        };
-        if !catalog_manager.set_tenant_deployment_mode(tenant_deployment_mode.clone()) {
-            anyhow::bail!(
-                "the catalog manager already publishes a request-tenant mode; it is resolved \
-                 once per server"
-            );
-        }
-        let model_registry_service = Arc::new(
-            proximadb_catalog::model_registry_service::CatalogModelRegistryService::new(
-                catalog_manager.clone(),
-            ),
-        );
-        // Inject the object-store filesystem resolver (root half of the
-        // CatalogFilesystemResolver port-inversion). Lazily creates a
-        // FilesystemFactory only if an s3://gs://az:// catalog URL is used;
-        // local `file://` setups never touch it.
-        catalog_manager
-            .set_filesystem_resolver(Arc::new(crate::catalog::LazyFilesystemResolver::new()))
-            .await;
-
+    ) -> Result<()> {
         // SharedServices owns metadata configuration logic
         info!(
             "🔧 SharedServices: Metadata URL from config: {}",
@@ -1113,6 +1026,123 @@ impl SharedServices {
                 );
             }
         }
+
+        Ok(())
+    }
+
+    /// Create shared services with full business logic configuration
+    /// SharedServices owns all business logic and configuration decisions
+    /// Returns (SharedServices, CollectionService) - the collection service is needed by StorageEngine
+    pub async fn new(
+        metrics_collector: Option<Arc<MetricsCollector>>,
+        storage_config: &crate::core::config::StorageConfig,
+        orchestrator: Option<Arc<crate::storage::cache::orchestrator::CrossCacheOrchestrator>>,
+        // Optional full runtime config for hybrid/graph overrides
+        opt_config: Option<&crate::core::config::Config>,
+        // Which consumer is building the core; gates network-only background work
+        // (see `ServiceProfile`). `Embedded` builds no Prometheus/billing surfaces.
+        profile: ServiceProfile,
+    ) -> Result<(Self, Arc<CollectionService>)> {
+        info!("🔧 SharedServices: Initializing business logic hub for ALL protocols");
+        debug!(
+            "🔧 SharedServices::new - Starting with storage_config: {:?}",
+            storage_config
+        );
+
+        // Initialize the process-global multitenant footer/index caches for the
+        // PAX v2 ranged read path. Work-conserving elasticity: 256 MiB pooled,
+        // an 8 MiB per-tenant floor (protected working set), and a 128 MiB (50%)
+        // hard ceiling as a runaway guard — a solo tenant borrows idle capacity
+        // up to 128 MiB; under pressure each is reclaimed toward the fair share
+        // (total / active tenants). ObjectStoreVectorRecordStore auto-picks up.
+        // Multitenant footer cache: 256 MiB pool, 8 MiB floor, 128 MiB hard
+        // ceiling, work-conserving elasticity (0.9 watermark). An operator may
+        // supply a tier policy via PROXIMADB_CACHE_TIERS_PATH (generic JSON, no
+        // commercial data in OSS); the resolver maps tenant→tier through the
+        // process-global registry the auth layer stamps (set_tenant_tier). With
+        // no config it stays uniform elastic fair share.
+        let cache_total_bytes: u64 = 256 * 1024 * 1024;
+        let cache_budget = proximadb_cache::CacheBudget::new(cache_total_bytes, 128 * 1024 * 1024)
+            .with_floor(8 * 1024 * 1024)
+            .with_high_watermark(0.9);
+        let limits_resolver = std::env::var("PROXIMADB_CACHE_TIERS_PATH")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .and_then(|json| proximadb_cache::TierPolicy::from_json(&json).ok())
+            .map(|policy| {
+                let policy = std::sync::Arc::new(policy);
+                let default_tier = policy.default_tier.clone();
+                // TD-TENANT-3 S3: probe the canonical tier id first, then the
+                // operator's original spelling, so two spellings of one
+                // entitlement cannot land in different cache buckets.
+                let probe_policy = std::sync::Arc::clone(&policy);
+                let tenant_to_tier: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
+                    std::sync::Arc::new(move |t: &str| {
+                        crate::services::record_store::tenant_tier_policy_key(t, |key| {
+                            probe_policy.has_tier(key)
+                        })
+                        .unwrap_or_else(|| default_tier.clone())
+                    });
+                policy.resolver(cache_total_bytes, tenant_to_tier)
+            });
+        if limits_resolver.is_some() {
+            info!("🎟️  SharedServices: cache tier policy loaded from PROXIMADB_CACHE_TIERS_PATH");
+        }
+        crate::services::record_store::init_segment_caches(cache_budget, limits_resolver);
+
+        // Publish per-tenant cache stats for observability/chargeback (the
+        // multitenant fairness + noisy-neighbor signal) on the consumption gauge.
+        // Server-only: this 30s emitter feeds a Prometheus/network scrape surface
+        // that no in-process embedded consumer reads (co-design tenets 1 & 5).
+        if profile.is_server() {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    let stats = crate::services::record_store::segment_cache_tenant_stats();
+                    if !stats.is_empty() {
+                        crate::metrics::consumption_metrics::record_cache_tenant_stats(
+                            "footer", &stats,
+                        );
+                    }
+                }
+            });
+        }
+
+        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+        // TD-METERDIR-1 step 14: resolve the server's request-tenant mode once
+        // and publish it where every path that creates a collection or a
+        // catalog row reads it — the catalog manager they already hold, and the
+        // collection service built below. Without a config (the embedded
+        // binding) both stay single-tenant.
+        let tenant_deployment_mode = match opt_config {
+            Some(config) => crate::database::resolve_server_tenant_mode(
+                &config.server.tenant,
+                config.security.as_ref().filter(|security| security.enabled),
+            )?,
+            None => proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
+        };
+        if !catalog_manager.set_tenant_deployment_mode(tenant_deployment_mode.clone()) {
+            anyhow::bail!(
+                "the catalog manager already publishes a request-tenant mode; it is resolved \
+                 once per server"
+            );
+        }
+        let model_registry_service = Arc::new(
+            proximadb_catalog::model_registry_service::CatalogModelRegistryService::new(
+                catalog_manager.clone(),
+            ),
+        );
+        // Inject the object-store filesystem resolver (root half of the
+        // CatalogFilesystemResolver port-inversion). Lazily creates a
+        // FilesystemFactory only if an s3://gs://az:// catalog URL is used;
+        // local `file://` setups never touch it.
+        catalog_manager
+            .set_filesystem_resolver(Arc::new(crate::catalog::LazyFilesystemResolver::new()))
+            .await;
+
+        Self::register_default_catalog(&catalog_manager, storage_config, opt_config).await?;
+        Self::ensure_collection_entries_keyed_at_boot(&catalog_manager).await?;
 
         // TD-ABAC-11 / ADR-087: make the policy-lookup key total before any
         // authenticated request can reach an armed enforcer. This is an
@@ -4533,5 +4563,79 @@ mod warehouse_root_tests {
         );
         assert_eq!(resolved.url, "file:///data/warehouse");
         assert!(!resolved.from_override);
+    }
+}
+
+#[cfg(test)]
+mod td_collname_boot_check_tests {
+    use super::*;
+
+    /// TD-COLLNAME-1 review F11: the boot check fails closed. A catalog that
+    /// cannot be opened is a boot failure, not a skipped check; a catalog with
+    /// a misplaced collection entry refuses boot naming the re-key command;
+    /// a clean catalog boots.
+    #[tokio::test]
+    async fn boot_check_fails_closed() {
+        // No default catalog registered: an error, never a skip.
+        let manager = crate::catalog::CatalogManager::new();
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("an unopenable catalog refuses boot");
+        assert!(refused.to_string().contains("boot check"), "{refused}");
+
+        // A clean catalog passes.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = crate::catalog::CatalogManager::new();
+        manager
+            .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
+            .await
+            .expect("catalog");
+        manager
+            .set_default_catalog("default")
+            .await
+            .expect("default");
+        SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect("a clean catalog boots");
+
+        // A misplaced collection entry refuses, naming the remedy.
+        let catalog = manager.default_catalog().await.expect("catalog");
+        catalog
+            .create_namespace(&["default".to_string()], Default::default())
+            .await
+            .expect("default namespace");
+        let bare =
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "x".to_string());
+        let mut schema = proximadb_catalog::CatalogTableSchema::new("x".to_string()).with_column(
+            proximadb_catalog::CatalogColumn::new(
+                1,
+                "id",
+                proximadb_data_model::ProximaType::Int64,
+            ),
+        );
+        schema.properties.insert(
+            proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY.to_string(),
+            "61".to_string(),
+        );
+        schema.properties.insert(
+            proximadb_catalog::collection_keys::COLLECTION_NAME_PROPERTY.to_string(),
+            "x".to_string(),
+        );
+        schema
+            .properties
+            .insert("tags".to_string(), "tenant:acme".to_string());
+        catalog
+            .create_table(&bare, schema)
+            .await
+            .expect("misplaced entry");
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("a misplaced entry refuses boot");
+        assert!(
+            refused
+                .to_string()
+                .contains("proximadb-migrate --config <server config> rekey-collections"),
+            "{refused}"
+        );
     }
 }

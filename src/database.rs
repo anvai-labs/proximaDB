@@ -522,49 +522,12 @@ impl ProximaDB {
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create storage engine: {}", e))?;
 
-        // Wire CanonicalPrecisionResolver into Compaction. The catalog
-        // already exists (constructed inside SharedServices::new above)
-        // but the storage engine was built without knowing about it;
-        // `Compaction::set_precision_resolver` is the post-construction
-        // hook that closes the gap. When no default catalog is
-        // registered (degraded boot), the resolver isn't wired and
-        // compaction keeps producing fp32 records.
-        match shared_services.catalog_manager.default_catalog().await {
-            Ok(catalog) => {
-                let resolver_cache =
-                    Arc::new(proximadb_catalog::cache::CatalogCache::new(10_000, 60));
-                let resolver = Arc::new(
-                    proximadb_catalog::canonical_precision::CanonicalPrecisionResolver::new(
-                        catalog,
-                        resolver_cache,
-                    ),
-                );
-                // TD-PRECISE-GLOBAL: arm the process-global resolver so EVERY
-                // Compaction stamps precision_hint — including the per-collection
-                // SstEngines the boot path can't individually wire. The former
-                // `storage_engine.compaction_manager().set_precision_resolver(..)`
-                // targeted the StorageEngine's idle instance, so fp16/bf16/int8
-                // collections silently degraded to fp32 at compaction.
-                crate::storage::engines::sst::set_global_precision_resolver(resolver.clone());
-                tracing::info!(
-                    "✅ Global compaction precision resolver armed — fp16/bf16/int8 \
-                     collections preserve precision through compaction"
-                );
-                // Also wire the resolver into the REST/gRPC vector
-                // batch path so direct inserts coerce to the
-                // collection's canonical precision (matches what the
-                // queue drainer does via BulkLoadDrainerSink).
-                shared_services.record_ops.set_precision_resolver(resolver);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "compaction bootstrap: no default catalog; precision lookup \
-                     disabled, compaction rewrites will produce fp32 records \
-                     regardless of collection canonical precision"
-                );
-            }
-        }
+        // TD-COLLNAME-1 review round 2 (F2): the former wiring of a
+        // CanonicalPrecisionResolver into Compaction / a global resolver and the
+        // record batch path is retired with the bare-key precision mirror it
+        // served. Precision now travels with the tenant-resolved collection
+        // (record batch path, flush/compaction admission) and the embedding
+        // drainer keeps its own catalog-backed resolver (wired below).
 
         // A6: inject the storage-write fence (over the SAME PartitionLeaseManager
         // the network write-gates use) into the storage engine's shutdown flush

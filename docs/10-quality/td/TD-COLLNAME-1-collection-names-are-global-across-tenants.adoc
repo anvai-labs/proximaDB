@@ -8,7 +8,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.** Fix batch 3 (2026-12-03) made the refusal a 409 instead of a 500 and left the name space global; the per-tenant name space below is not built.
+| Status | **Open; PR-1 of 4 (feat/collname-pr1, 2026-12-10; review round 2 fixed, 2026-12-12).** Collection catalog entries are keyed by their owning tenant (every tenant, the default one included), `CollectionService::resolve(CollectionScope, identifier)` is the one resolver, the existence check is scoped to the tenant, the `resolve_table_scoped` bare-key fallback and `PROXIMADB_CATALOG_TENANT_NAMESPACES` are gone, and the server refuses to boot on an entry under any other key until `proximadb-migrate rekey-collections` moves it. Review round 2 (adversarial) found and fixed the residual by-name action shapes (delete/update by name with a same-name sibling 500'd; the record-batch precision mirror read the default tenant's entry; the WAL fast path and Arrow/REST flush-compact-suspend-resume re-resolved by name); see the round-2 section below. PR-2..4 below remain.
 | Relates to | TD-CAT-2 (its `PROXIMADB_CATALOG_TENANT_NAMESPACES` slice), link:TD-COLLID-1-duplicate-collection-id-rows-stay-hidden.adoc[TD-COLLID-1], TD-064 (pgwire tenant-prefixed tables), link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1]
 |===
 
@@ -168,6 +168,40 @@ Not traced for this note: index state under AXIS (`src/index/axis/`), and whethe
 storage path below `DrPathBuilder` is keyed by collection id rather than name. Both are the
 first task of PR-1; if either is name-keyed it joins PR-1's scope.
 
+==== Census note (2026-12-10, PR-1's first task): storage paths and AXIS state are keyed by id
+
+*Run.* A throwaway e2e (not committed) booted a server, created `census_aaa` for `acme`,
+`census_bbb` for `globex` and `census_ccc` for the default tenant over REST (SST engine),
+inserted 600 records into each, forced a flush of each and listed every file under the data
+directory. Every file a collection wrote is keyed by its numeric collection id, none by name:
+
+----
+1/data/L0_…_61bbcd19.pax           1/data/centroids-0000000000000001.pxcd     (acme)
+9/data/L0_…_1c2c80ca.pax           9/data/centroids-0000000000000001.pxcd     (globex)
+17/data/L0_…_84e374a9.pax          17/data/centroids-0000000000000001.pxcd    (default)
+metadata/_operator/leases/{acme/1,globex/9,default/17}/_manifests/v…manifest
+wal/manifest_…jsonl, metadata/system-catalog.{wal,hw}   (shared; entries carry ids)
+----
+
+The only name-keyed object is the collection's catalog entry itself (the subject of this TD).
+
+*Read.* AXIS state (`src/index/axis/management/manager.rs`: `insert_record`, `is_suspended`,
+`has_persisted_ivf_index`, IVF rebuild/persist under `axis/indexes/{collection_id}/…`) is keyed
+by the string it is handed; the write paths hand it the object id
+(`services/operations/vectors/legacy.rs` → `resolve_collection_object_id`; the SST flush,
+per `storage/object_attribution.rs`), and external collections hand it the registry id
+`ext_<hex>` since 2026-12-04 (files written before then are keyed by the external spec's
+name and are already left unattributed by the storage listing). `DrPathBuilder` roots are
+`data/{tenant}/{namespace}/{collection_id}/` or the typed `accounts/{…}/{…}/{…}/`; neither
+carries the name.
+
+*Verdict.* Nothing in storage or AXIS joins PR-1's scope; the PR split stands. One read-only
+side finding for PR-2: the route-health diagnostic
+(`network/rest/v2/collections.rs`, `collection_id_for_discovery`) asks AXIS and the pin
+registry with the identifier from the URL path, which is a name when the caller used one, so
+it reports "no index" for a collection whose index is keyed by id. It resolves the
+collection within the caller's tenant first, so it leaks nothing across tenants.
+
 === The change
 
 . **Identity.** A collection is identified by its id; a name is an alias that is unique *within
@@ -189,8 +223,10 @@ first task of PR-1; if either is name-keyed it joins PR-1's scope.
   request's `TenantContext` (all of them run inside a request) or switch to ids. The port's
   `get_collection_internal(identifier)` is narrowed to ids, so a request path cannot resolve a
   name without a tenant at compile time.
-. **Caches** key by `(tenant, name)`: `resolve_collection_id_cached`, and the syscat hot cache,
-  which can then serve multi-tenant reads too.
+. **Caches** key by `(tenant, name)`: the syscat hot cache (which can then serve
+  multi-tenant reads too). `resolve_collection_id_cached` was deleted in review round 2:
+  it had no callers and was exactly the name-keyed, tenant-blind cache shape this row
+  retires.
 . **Write path.** `resolve_collection_meta_from_catalog` resolves ids; where a write still
   arrives by name, the batch carries its tenant.
 . **Migration.** Pre-GA clean break per question 1: version bytes kept, no gate; the boot
@@ -218,3 +254,71 @@ first task of PR-1; if either is name-keyed it joins PR-1's scope.
 | One e2e per surface — REST v2, gRPC v2, Arrow Flight, pgwire (simple and extended protocol), MCP — on a multi-tenant server with A and B both holding `x`.
 | For each surface: list shows only the caller's `x`; get, insert, search/SELECT and count touch only the caller's data; B's DROP leaves A's `x` and its rows; B's re-create after drop does not see A's rows; pgwire `CREATE TABLE x` for B creates B's backing collection (visible in B's REST list). Each target is wired into a CI lane in the same PR (TD-LANECOV-1).
 |===
+
+== Review round 2 record (2026-12-12, PR #2636)
+
+A fresh zero-context review of PR-1 reproduced two HIGH defects by running; both fixed with
+fail-first tests and mutation probes:
+
+* **F1 (HIGH):** a tenant could not delete or update its own collection BY NAME once another
+  tenant held the same name (REST, gRPC, MCP: a 500 "held by 2 tenants").
+  `delete_collection_with_tenant_context` and the collection port's `update_collection`
+  resolved in the tenant and then re-resolved the name system-wide. Fixed: both act on the
+  record the tenant scoping resolved (by id). Audit of the same shape on the other
+  maintenance surfaces: Arrow Flight `flush_collection` / `flush_and_compact` /
+  `compact_collection` and `trigger_collection_compaction`, and REST v2 `suspend` / `resume`
+  had the identical scoped-check-then-act-on-the-raw-name shape and now act on the resolved
+  record. Statistics, route-health, recall-tune, recluster and compaction already acted on
+  the resolved id. The tenantless surfaces that remain live until PR-2 (listed in the
+  resolver census): Arrow Flight DoPut's post-write compaction, the embedded binding,
+  `get_collection_internal` callers (search, federated execution, semantic analysis, vector
+  ops resolver), and SQL lowering.
+* **F2 (HIGH):** `collection_to_table_identifier` — a hand-built mirror of the catalog key
+  (`default.{name}`) in the record-batch path, the embedding drainer and
+  `sst::compaction::resolve_precision_hint` — read the DEFAULT tenant's same-named entry
+  after PR-1 (or nothing): a tenant's fp16 inserts silently coerced to fp32, and worse, a
+  tenant's inserts took a same-named default-tenant collection's precision. Fixed: the
+  record-batch path takes the precision from the collection the request tenant resolved;
+  the drainer keys the payload through the shared `collection_keys::collection_key` with the
+  payload's tenant; the compaction mirror (no production callers — admitted work carries the
+  precision from the tenant-resolved config) and its per-instance/global resolver plumbing
+  are deleted. No other `"{namespace}.{name}"` catalog-key mirror remains.
+* **F3:** the WAL's `resolve_collection_meta_from_catalog` fast path (`resolve_table(name)`,
+  the bare key) is gone; it matches by the collection's object id only. Callers (flush,
+  auto-flush driver, recovery, path resolver) pass ids.
+* **F4:** `assign_owner_if_unattributed` moves the entry FIRST and stamps the owner second,
+  so a taken target leaves the source entry untouched instead of stranding a stamped,
+  misplaced entry `rekey-collections` refuses forever. Fails first: the taken-target test
+  asserts no owner is stamped and the catalog stays boot-clean.
+* **F5/F6:** a re-key preserves the entry's recorded timestamps (`move_collection_entry`
+  restores what a backend's rename stamped); `NativeCatalog::rename_table` checks the
+  post-save steps — a failed index repoint rolls the new copy back and errors, an
+  unremovable old copy is reported as a warning (partial-move state is visible).
+* **F7:** the boot check no longer skips an entry that records a collection id but no
+  `collection.name`: it refuses boot with a re-create remedy, and the re-key refuses it too
+  (such an entry is invisible to its owner). Fail closed over skip.
+* **F8 / TD-TENANTID-1:** an entry owned by a tenant id containing a dot collides with
+  another tenant's namespaced key on the string-keyed backends; the boot check and the
+  re-key refuse it with the TD-TENANTID-1 remedy instead of keying into the wrong tenant.
+* **F9:** `proximadb-migrate` builds the root crate with `default-features = false`
+  (measured: `cargo check` passes without the defaults; binary shrinks).
+* **F10/F11/F12:** the storage CI lane now tracks `collection_keys.rs`; the boot check
+  fails closed when the default catalog cannot be opened (extracted,
+  `ensure_collection_entries_keyed_at_boot`, unit-tested);
+  `docs/06-internals/CATALOG_OBJECT_ID_LAYOUT.adoc` marks the retired gate.
+
+Costs and records:
+
+* **System-scope name lookups now scan the whole catalog** (id match, then a name match that
+  errors when two tenants hold the name). This is fail-closed, not fast; PR-2 moves the
+  remaining system callers to ids.
+* The **anonymous-identity allow-list** grew (manager 21→22, shared_services 2→3, plus the
+  offline `catalog_rekey.rs` 1) — these are the boot-time default-tenant reads.
+* A **WAL written before this change replays its entries at the old key**; the next boot
+  then refuses on the misplaced entry until `rekey-collections` runs. Expected (no read
+  fallback); the command is idempotent and offline.
+* The **tenantless name resolvers that stay live until PR-2** (fail closed — a two-holder
+  name errors rather than picking): `get_collection_internal` and its callers (search
+  interface, vector ops resolver, federated execution, semantic analysis, embedded
+  binding), Arrow Flight DoPut's post-write compaction resolve, and SQL lowering through
+  `resolve_table_scoped` with no tenant. PR-3 keys the syscat hot cache by `(tenant, name)`.

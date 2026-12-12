@@ -123,6 +123,8 @@ pub mod tenant_posture;
 // moved from the root `src/catalog/mod.rs`. Object-store catalog URLs route
 // through the injected `CatalogFilesystemResolver` port (no catalog->storage
 // up-edge).
+/// TD-COLLNAME-1: where a collection's catalog entry lives (keyed by tenant).
+pub mod collection_keys;
 pub mod manager;
 pub mod table_properties;
 pub use manager::{

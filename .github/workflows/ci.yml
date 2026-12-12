@@ -509,6 +509,10 @@ jobs:
               - 'src/services/**'
             storage_changes:
               - 'crates/binding/proximadb-embedded/**'
+              # TD-COLLNAME-1 (review F10): the boot check + re-key logic lives
+              # here; the re-key e2e that proves it runs in this lane, so a
+              # change to either must run the lane.
+              - 'crates/control/proximadb-catalog/src/collection_keys.rs'
               - 'src/storage/**'
               - 'tests/*storage*'
               - 'tests/*sst*'

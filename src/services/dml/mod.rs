@@ -2892,6 +2892,7 @@ impl DmlService {
     /// `col_names` is `schema`'s column names, in order.
     ///
     /// [`NativeTableSource::full_table_records`]: crate::query::execution::native_table_provider::NativeTableSource::full_table_records
+    #[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
     pub(crate) fn relational_record_for(
         record: &ProximaRecord,
         schema: &CatalogTableSchema,

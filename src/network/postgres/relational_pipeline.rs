@@ -2483,6 +2483,7 @@ pub(crate) fn catalog_table_is_pax_backed(schema: &proximadb_catalog::CatalogTab
 /// ProximaDB generated — materialized parquet (`ProjectionPublication`, the form
 /// `ALTER TABLE … MATERIALIZE` produces), `ExportedPublication`, the WAL-owned
 /// authorities — is [`StatsTrust::Trusted`] (ProximaDB wrote the footer).
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 fn parquet_stats_trust(schema: &proximadb_catalog::CatalogTableSchema) -> StatsTrust {
     use proximadb_catalog::CatalogAuthorityMode;
     let external = schema
@@ -5581,6 +5582,7 @@ fn abac_filter_catalog_types_exact_parity(
     }
 }
 
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 fn query_has_table_function(query: &SqlQuery) -> bool {
     use std::ops::ControlFlow;
 
@@ -5666,6 +5668,7 @@ fn query_reads_only_bound_relations(query: &SqlQuery) -> bool {
 /// for what it recognizes: every FROM item is one of the registered functions,
 /// a CTE reference (the query names no catalog table), or a subquery / join of
 /// those, and at least one function is read.
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 fn query_reads_only_table_functions(query: &SqlQuery) -> bool {
     const REGISTERED: [&str; 4] = [
         "vector_search",
