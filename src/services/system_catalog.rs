@@ -1035,8 +1035,13 @@ impl SystemCatalog {
                 _ => None,
             })
             .collect();
+        let remote = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|cfg| cfg.store.requires_snapshot_on_commit());
         for (entry, delta) in entries.into_iter().zip(deltas) {
-            self.state.apply_committed(entry.sequence_number, delta);
+            self.state
+                .apply_staged(entry.sequence_number, delta, remote);
         }
         touched.extend(
             touched_levels
@@ -1104,7 +1109,8 @@ impl SystemCatalog {
         };
         if self.read_only.load(Ordering::SeqCst)
             || !cfg.store.requires_snapshot_on_commit()
-            || self.commits_since_snapshot.load(Ordering::SeqCst) == 0
+            || (self.commits_since_snapshot.load(Ordering::SeqCst) == 0
+                && !self.state.has_pending_accounts())
         {
             return Ok(());
         }
@@ -1123,12 +1129,13 @@ impl SystemCatalog {
         if account.is_empty() {
             return Ok(None);
         }
-        if let Some(id) = self.state.account_id_u32(account) {
+        if self.state.account_id_u32(account).is_some() {
             self.publish_pending_snapshot_locked().await?;
-            if self.read_only.load(Ordering::SeqCst) {
-                return Ok(self.state.account_id_u32(account));
-            }
-            return Ok(Some(id));
+            return self
+                .state
+                .published_account_id(account)
+                .map(Some)
+                .context("account ID is awaiting publication on the owning pod");
         }
         if self.read_only.load(Ordering::SeqCst) {
             return Err(anyhow!(
@@ -1321,6 +1328,7 @@ impl SystemCatalog {
             }
         }
 
+        self.state.confirm_accounts();
         // 1b. TD-PATH-2 4a: durable high-water sidecar BEFORE compaction. The
         //     snapshot published above carries the high-water, but a LATER
         //     older-binary publisher overwrites the snapshot with a field-less
@@ -1517,6 +1525,7 @@ impl SystemCatalog {
             }
         }
 
+        self.state.confirm_accounts();
         self.pending_shards
             .lock()
             .retain(|account| !touched.contains(account));
@@ -1600,29 +1609,34 @@ impl SystemCatalog {
     /// the losing owner fenced if the winner cannot be loaded.
     async fn adopt_winner_locked(&self, cfg: &SnapshotConfig) -> Result<()> {
         let fenced = self.read_only.swap(true, Ordering::SeqCst);
+        // A definitive refusal must not replay on restart, even if the
+        // winner cannot yet be fetched or its first root is still pending.
+        // Ambiguous PUT errors never call this handoff.
+        if cfg.store.requires_snapshot_on_commit() {
+            let staged = self.appender.read_all_entries().await?;
+            let kept: Vec<_> = staged
+                .into_iter()
+                .filter(|e| {
+                    !matches!(
+                        e.operation,
+                        proximadb_storage_common::CanonicalOperation::CatalogMutation { .. }
+                    )
+                })
+                .collect();
+            crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
+            self.commits_since_snapshot.store(0, Ordering::SeqCst);
+        }
         let outcome = self.reload_from_store_locked(cfg).await?;
-        if let ReloadOutcome::Reloaded { superseded, .. } = outcome {
-            if cfg.store.requires_snapshot_on_commit() {
-                // The remote root is authoritative. The local catalog log
-                // has no acknowledged mutations beyond the published root.
-                // Preserve unrelated records. A failed PUT still follows
-                // normal staging recovery and never reaches this branch.
-                let staged = self.appender.read_all_entries().await?;
-                let kept: Vec<_> = staged
-                    .into_iter()
-                    .filter(|e| {
-                        !matches!(
-                            e.operation,
-                            proximadb_storage_common::CanonicalOperation::CatalogMutation { .. }
-                        )
-                    })
-                    .collect();
-                crate::services::canonical_wal::rewrite_canonical_wal(&cfg.wal_path, &kept).await?;
-                self.commits_since_snapshot.store(0, Ordering::SeqCst);
-            }
-            if !fenced && !superseded {
-                self.read_only.store(false, Ordering::SeqCst);
-            }
+        if !fenced
+            && matches!(
+                outcome,
+                ReloadOutcome::Reloaded {
+                    superseded: false,
+                    ..
+                }
+            )
+        {
+            self.read_only.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -1665,7 +1679,10 @@ impl SystemCatalog {
         } else {
             std::collections::HashSet::new()
         };
-        let restore_current = !dirty.is_empty() && loaded_is_root && root_read.version == loaded;
+        let restore_current = (!dirty.is_empty() || self.state.has_pending_accounts())
+            && self.is_read_only()
+            && loaded_is_root
+            && root_read.version == loaded;
         if !restore_current && !reload_needed(loaded, loaded_is_root, root_read.version, true) {
             // Another reload already pulled this version (or newer); never
             // reload an older root over a current one (monotonic reads).
@@ -2131,20 +2148,9 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         if account.is_empty() {
             return Ok(None);
         }
-        if let Some(id) = self.state.account_id_u32(account) {
-            if self
-                .snapshot
-                .as_ref()
-                .is_some_and(|cfg| cfg.store.requires_snapshot_on_commit())
-                && self.commits_since_snapshot.load(Ordering::SeqCst) > 0
-                && !self.read_only.load(Ordering::SeqCst)
-            {
-                let _guard = self.write_lock.lock().await;
-                self.publish_pending_snapshot_locked().await?;
-                // A fencing reload can replace the state while repairing the
-                // publication, so never return the pre-lock value blindly.
-                return Ok(self.state.account_id_u32(account));
-            }
+        // The state lock makes folding and masking one indivisible change,
+        // including the sidecar await before the commit counter advances.
+        if let Some(id) = self.state.published_account_id(account) {
             return Ok(Some(id));
         }
         if self.read_only.load(Ordering::SeqCst) {
@@ -2163,7 +2169,7 @@ impl proximadb_catalog::CatalogAuthority for SystemCatalog {
         if account.is_empty() {
             return None;
         }
-        self.state.account_id_u32(account)
+        self.state.published_account_id(account)
     }
     async fn get_table_by_object_id(&self, object_id: u64) -> Result<Option<TableIdentifier>> {
         Ok(self.state.get_table_by_object_id(object_id))
@@ -5396,6 +5402,7 @@ mod tests {
     /// START of `commit_root` — i.e. after the caller's index-coverage check
     /// and before its root CAS.
     struct RootRaceStore {
+        reads_until_failure: AtomicU64,
         inner: Arc<crate::services::catalog_snapshot_store::ObjectStoreSnapshotStore>,
         hook: parking_lot::Mutex<
             Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>>,
@@ -5431,6 +5438,13 @@ mod tests {
         async fn read_root(
             &self,
         ) -> Result<Option<crate::services::catalog_snapshot_store::SnapshotRead>> {
+            if self
+                .reads_until_failure
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+            {
+                anyhow::bail!("injected winner read failure");
+            }
             self.inner.read_root().await
         }
         async fn latest_root_version(&self) -> Result<Option<u64>> {
@@ -5481,6 +5495,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn losing_wal_is_clean_even_if_winner_reload_fails() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let backing: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let a = open_owner(&dir.path().join("a.wal"), &backing).await?;
+        let wal = dir.path().join("b.wal");
+        let store = Arc::new(RootRaceStore {
+            inner: object_store(&backing),
+            hook: parking_lot::Mutex::new(None),
+            reads_until_failure: AtomicU64::new(0),
+        });
+        let b = SystemCatalog::open_with_snapshot_store("default", &wal, store.clone()).await?;
+        a.checkpoint().await?;
+        // The coverage probe sees the winning root. The adoption GET fails.
+        store.reads_until_failure.store(2, Ordering::SeqCst);
+        let result = CatalogAuthority::account_id_u32(&b, "loser").await;
+        assert!(format!("{result:?}").contains("injected winner read failure"));
+        assert!(b.is_read_only());
+        assert_eq!(CatalogAuthority::account_id_u32_lookup(&b, "loser"), None);
+        assert!(CatalogAuthority::account_id_u32(&b, "loser").await.is_err());
+        drop(b);
+        let reopened = open_owner(&wal, &backing).await?;
+        assert_eq!(reopened.state.account_id_u32("loser"), None);
+        Ok(())
+    }
+
     /// TD-SPINE-2 R4 (expected-parent CAS): another equal-generation owner's
     /// root commit lands AFTER this pod's index-coverage check passed and
     /// BEFORE its root CAS. The CAS is against the checked version, so this
@@ -5513,6 +5556,7 @@ mod tests {
         }
         let inner = object_store(&backing);
         let race = Arc::new(RootRaceStore {
+            reads_until_failure: AtomicU64::new(0),
             inner: inner.clone(),
             hook: parking_lot::Mutex::new(None),
         });
@@ -5909,6 +5953,80 @@ mod tests {
             reader.table_exists(&recovered).await?,
             "the healed root must name the replayed shard"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn account_visibility_follows_remote_publication() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("owner.wal");
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let owner = open_owner_counting(&wal, &ledger, &backing).await?;
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(
+            CatalogAuthority::account_id_u32(&owner, "pending")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            CatalogAuthority::account_id_u32_lookup(&owner, "pending"),
+            None
+        );
+        drop(owner);
+        // An ambiguous PUT must retain staging without leaking it as a confirmed ID.
+        let owner = open_owner_counting(&wal, &ledger, &backing).await?;
+        assert!(owner.state.account_id_u32("pending").is_some());
+        assert_eq!(
+            CatalogAuthority::account_id_u32_lookup(&owner, "pending"),
+            None
+        );
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+        let id = CatalogAuthority::account_id_u32(&owner, "pending").await?;
+        assert!(id.is_some());
+        assert_eq!(
+            CatalogAuthority::account_id_u32_lookup(&owner, "pending"),
+            id
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_staging_without_a_winner_root_is_not_replayed() -> Result<()> {
+        use proximadb_catalog::CatalogAuthority;
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("owner.wal");
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let owner = open_owner_counting(&wal, &ledger, &backing).await?;
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(
+            CatalogAuthority::account_id_u32(&owner, "loser")
+                .await
+                .is_err()
+        );
+        // Exercise the same state as a definitive first-shard refusal.
+        {
+            let _guard = owner.write_lock.lock().await;
+            owner
+                .adopt_winner_locked(owner.snapshot.as_ref().context("config")?)
+                .await?;
+        }
+        assert!(owner.is_read_only());
+        assert!(
+            CatalogAuthority::account_id_u32(&owner, "loser")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            CatalogAuthority::account_id_u32_lookup(&owner, "loser"),
+            None
+        );
+        drop(owner);
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+        let reopened = open_owner_counting(&wal, &ledger, &backing).await?;
+        assert_eq!(reopened.state.account_id_u32("loser"), None);
         Ok(())
     }
 
