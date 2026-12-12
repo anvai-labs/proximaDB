@@ -422,3 +422,17 @@ What PR-1 built, and where it departs from or settles what the text above leaves
   factory, once per store build, in production code; it is never set in production. CI runs the
   object-store crate's suite twice, once with it on. The crate's suite ran in no gating lane
   before this PR; both runs are new steps.
+
+== PR-2 implementation scope (2026-12-12)
+
+Background scopes attribute provider requests during the shadow phase. The existing
+read and compute counters retain the enclosing foreground query's tenant, if any.
+Detached background work does not create a legacy bill. Recovery resolves each
+flush owner from the catalog collection in the worker, including per-file replay.
+Both PAX directory refresh hooks warn and skip publication before the first LIST
+when the collection has no tenant.
+
+Catalog root commits and the AXIS event log still need dedicated operator scopes.
+Strict-mode validation across all storage integration lanes remains open until
+those paths are covered. The read and write billing switches remain separate
+steps under D4.

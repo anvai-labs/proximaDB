@@ -1040,9 +1040,28 @@ impl RecoveryManager {
             trigger_compaction: false,
             ..Default::default()
         };
-        let result = engine.do_flush(&params).await?;
+        let result = Self::flush_with_recovery_owner(engine.as_ref(), &params).await?;
         Self::record_recovered_bytes(collection_id, &result);
         Ok(result)
+    }
+
+    /// Recovery bypasses the normal flush materializer. Open the scope at
+    /// the engine call in *both* replay paths so a spawned per-file worker
+    /// uses its own catalog assignment, never a caller's task-local tenant.
+    async fn flush_with_recovery_owner(
+        engine: &dyn UnifiedStorageFormat,
+        params: &crate::storage::traits::FlushParameters,
+    ) -> Result<crate::storage::traits::FlushResult> {
+        let tenant = params
+            .collection_config
+            .as_ref()
+            .and_then(proximadb_tenant::tenant_id_of);
+        crate::observability::io_trace::with_collection_scope(
+            tenant.as_deref(),
+            "bg:recovery_flush",
+            engine.do_flush(params),
+        )
+        .await
     }
 
     /// Report a recovery flush's published bytes to the collection's at-rest
@@ -1133,7 +1152,7 @@ impl RecoveryManager {
         };
 
         // Execute flush using the storage engine's do_flush method
-        let result = engine.do_flush(&flush_params).await?;
+        let result = Self::flush_with_recovery_owner(engine.as_ref(), &flush_params).await?;
         Self::record_recovered_bytes(&file_info.collection_id, &result);
 
         Ok(result)
@@ -1516,7 +1535,7 @@ mod tests {
             .expect("Failed to create WAL directory");
 
         // Create a mock storage engine
-        let (storage_engine, _flush_hints) = create_mock_storage_engine();
+        let (storage_engine, flush_hints) = create_mock_storage_engine(Some("wal-restart"));
         recovery_manager
             .register_storage_engine(collection_id, storage_engine.clone())
             .await
@@ -1559,6 +1578,44 @@ mod tests {
             .expect("Failed to list files after writing");
         assert_eq!(written_files.len(), 3);
 
+        // On restart the engine recovers from the catalog, without an
+        // ambient tenant. Both the deterministic range and spawned per-file
+        // flushes must pick up its tag, even with a different owner field.
+        use crate::proto::proximadb_v1::{Collection, CollectionConfig, StorageAssignment};
+        use crate::storage::metadata::collection_mapping::catalog_schema_from_collection;
+        use proximadb_catalog::{Catalog, TableIdentifier};
+
+        let catalog = Arc::new(crate::testing::InMemoryTestCatalog::new("recovery".into()));
+        let namespace = vec!["default".to_string()];
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = catalog_schema_from_collection(&Collection {
+            id: collection_id.into(),
+            config: Some(CollectionConfig {
+                name: collection_id.into(),
+                dimension: 4,
+                tags: vec!["tenant:wal-restart".into()],
+                owner: Some("different-owner".into()),
+                ..Default::default()
+            }),
+            storage_assignment: Some(StorageAssignment {
+                base_location: temp_dir.path().display().to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        catalog
+            .create_table(&TableIdentifier::new(namespace, collection_id), schema)
+            .await
+            .unwrap();
+        let manager = Arc::new(crate::catalog::CatalogManager::new());
+        manager.register(catalog).await.unwrap();
+        let slot = super::super::get_global_catalog();
+        let previous = slot.write().await.replace(manager);
+
         // Recover the collection (should go to storage engine)
         let recovered = recovery_manager
             .recover_collection(collection_id)
@@ -1584,6 +1641,31 @@ mod tests {
             .expect("Failed to get stats");
         assert_eq!(stats.total_vectors_recovered, 3);
         assert_eq!(stats.total_files_recovered, 3);
+
+        let data = serializer
+            .serialize_batch(&[create_test_vector("parallel")])
+            .unwrap();
+        disk_manager
+            .write_batch(
+                collection_id,
+                &BatchId::new(),
+                &data,
+                SerializationFormat::ProtocolBuffers,
+                1,
+            )
+            .await
+            .unwrap();
+        let parallel = ParallelRecoveryManager {
+            recovery_manager: Arc::new(recovery_manager),
+            num_workers: 2,
+        };
+        let result = parallel.recover_collection_parallel(collection_id).await;
+        *slot.write().await = previous;
+        assert_eq!(result.unwrap(), 1, "the per-file worker reached do_flush");
+        let hints = flush_hints.lock().await;
+        assert_eq!(hints.len(), 2);
+        assert!(hints[0].contains_key("recovery_materialization_id"));
+        assert!(!hints[1].contains_key("recovery_materialization_id"));
 
         // Drop the singleton again: this test's runtime dies with it, and a
         // leftover service would hand later tests the same closed channel.
@@ -1829,7 +1911,7 @@ mod tests {
             "the resolved (defaulted) WAL root is the replay's first candidate"
         );
 
-        let (storage_engine, _flush_hints) = create_mock_storage_engine();
+        let (storage_engine, _flush_hints) = create_mock_storage_engine(None);
         recovery_manager
             .register_storage_engine(collection_id, storage_engine)
             .await
@@ -1852,7 +1934,9 @@ mod tests {
     // Mock storage engine for testing. Returns the engine and a capture of
     // every `FlushParameters::hints` map it received, so tests can pin the
     // recovery-flush contract (e.g. the TD-TIER-1 SC5 suppression hint).
-    fn create_mock_storage_engine() -> (
+    fn create_mock_storage_engine(
+        expected_tenant: Option<&'static str>,
+    ) -> (
         Arc<dyn UnifiedStorageFormat>,
         Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
     ) {
@@ -1864,6 +1948,7 @@ mod tests {
         use std::collections::HashMap;
 
         struct MockStorageEngine {
+            expected_tenant: Option<&'static str>,
             vectors_received: Arc<tokio::sync::Mutex<Vec<proximadb_records::ProximaRecord>>>,
             flush_hints_received: Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
         }
@@ -1883,6 +1968,13 @@ mod tests {
             }
 
             async fn do_flush(&self, params: &FlushParameters) -> Result<FlushResult> {
+                let trace = crate::observability::io_trace::current_handle()
+                    .filter(|t| t.is_billing_scope())
+                    .expect("recovery must own the I/O inside do_flush");
+                assert_eq!(trace.tenant().as_deref(), self.expected_tenant);
+                if self.expected_tenant.is_none() {
+                    assert_eq!(trace.operator_reason(), Some("ownerless_collection"));
+                }
                 // Store the vectors we receive during recovery
                 let mut vectors = self.vectors_received.lock().await;
                 vectors.extend(params.vector_records.clone());
@@ -1945,6 +2037,7 @@ mod tests {
 
         let hints = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let engine = Arc::new(MockStorageEngine {
+            expected_tenant,
             vectors_received: Arc::new(tokio::sync::Mutex::new(Vec::<
                 proximadb_records::ProximaRecord,
             >::new())),
@@ -1966,7 +2059,7 @@ mod tests {
         use std::collections::HashMap;
 
         let collection_id = "sc5_suppress_hint_col";
-        let (engine, hints) = create_mock_storage_engine();
+        let (engine, hints) = create_mock_storage_engine(None);
         let mut engines = HashMap::new();
         engines.insert(collection_id.to_string(), engine);
         let storage_engines: Arc<

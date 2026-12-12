@@ -832,7 +832,13 @@ mod tests {
                 estimated_size: 0,
                 collection_properties: None,
             };
-            let result = arm.engine.do_flush(&params).await.expect("flush");
+            let result = crate::observability::io_trace::with_collection_scope(
+                Some("dbp-flush"),
+                "bg:flush",
+                arm.engine.do_flush(&params),
+            )
+            .await
+            .expect("flush");
             assert!(result.success);
         }
         // The newest published directory: every flushed segment has a v3 key

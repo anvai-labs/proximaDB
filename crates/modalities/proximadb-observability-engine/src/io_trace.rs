@@ -440,6 +440,9 @@ pub struct IoTrace {
     tenant_stable_id: Mutex<Option<u64>>,
     /// Immutable operator attribution follows the handle across task boundaries.
     operator_reason: Option<String>,
+    /// ADR-100 D4: a background scope changes only the provider owner. The
+    /// pre-existing meters stay with the enclosing query, if there is one.
+    legacy_billing: LegacyBilling,
     /// ADR-100 D2/D3: the per-scope provider-request ledger (one entry per
     /// physical HTTP request the metered connector saw). Drained once, when an
     /// owner scope emits; recording into a drained ledger is refused so the
@@ -449,6 +452,22 @@ pub struct IoTrace {
     /// to billing, so it can own provider entries. A bare `scope()` never
     /// emits, so its entries are unscoped.
     billing_scope: std::sync::atomic::AtomicBool,
+}
+
+/// Which pre-existing meters would have observed this work before the
+/// provider shadow scopes were added? An unlabelled foreground query still
+/// has a bill. Detached work had no query at all.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum LegacyBilling {
+    #[default]
+    NoQuery,
+    Query(Option<String>),
+}
+
+fn enclosing_query() -> LegacyBilling {
+    IO_TRACE
+        .try_with(|trace| trace.legacy_billing.clone())
+        .unwrap_or_default()
 }
 
 /// ADR-100: the provider-request counters of one trace.
@@ -1432,6 +1451,7 @@ impl IoTrace {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
             query_id: self.query_id(),
+            legacy_billing: LegacyBilling::NoQuery,
             provider_requests: {
                 let ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
                 provider_request_cells(&ledger.requests)
@@ -1742,6 +1762,10 @@ pub struct IoTraceSnapshot {
     /// ADR-100: provider bytes per (provider, direction, tier).
     #[serde(default)]
     pub provider_bytes: Vec<ProviderBytesCount>,
+    /// In-process attribution for the billing observer only. Never export
+    /// an enclosing query's identity on a background trace.
+    #[serde(skip)]
+    pub legacy_billing: LegacyBilling,
 }
 
 impl IoTraceSnapshot {
@@ -2485,7 +2509,8 @@ pub async fn instrument_with_stable_tenant<F>(
 where
     F: std::future::Future,
 {
-    instrument_inner(tenant_id, tenant_stable_id, None, route, future).await
+    let billing = LegacyBilling::Query(tenant_id.clone());
+    instrument_inner(tenant_id, tenant_stable_id, None, billing, route, future).await
 }
 
 /// ADR-100 D3 (PR-2): an operator owner scope for background work that serves
@@ -2502,7 +2527,15 @@ pub async fn instrument_operator<F>(
 where
     F: std::future::Future,
 {
-    instrument_inner(None, None, Some(reason.into()), route, future).await
+    instrument_inner(
+        None,
+        None,
+        Some(reason.into()),
+        enclosing_query(),
+        route,
+        future,
+    )
+    .await
 }
 
 /// ADR-100 D3 (PR-2): the owner scope for background work on a collection.
@@ -2518,9 +2551,18 @@ where
 {
     use futures::FutureExt;
     match tenant_id.filter(|t| !t.is_empty()) {
-        Some(tenant) => {
-            instrument_with_stable_tenant(Some(tenant.to_string()), None, route, future).boxed()
+        Some(tenant) => async move {
+            instrument_inner(
+                Some(tenant.to_string()),
+                None,
+                None,
+                enclosing_query(),
+                route,
+                future,
+            )
+            .await
         }
+        .boxed(),
         None => instrument_operator("ownerless_collection", route, future).boxed(),
     }
 }
@@ -2553,6 +2595,7 @@ async fn instrument_inner<F>(
     tenant_id: Option<String>,
     tenant_stable_id: Option<u64>,
     operator_reason: Option<String>,
+    legacy_billing: LegacyBilling,
     route: impl Into<String>,
     future: F,
 ) -> F::Output
@@ -2562,6 +2605,7 @@ where
     let route = route.into();
     let trace = Arc::new(IoTrace {
         operator_reason,
+        legacy_billing,
         ..IoTrace::new()
     });
     IO_TRACE
@@ -2611,7 +2655,9 @@ where
                     || !snap.provider_requests.is_empty()
                     || !snap.provider_bytes.is_empty()
                 {
+                    snap.legacy_billing = trace.legacy_billing.clone();
                     notify_billing_observer(&snap, tenant_id.as_deref(), trace.operator_reason());
+                    snap.legacy_billing = LegacyBilling::NoQuery;
                 }
                 // TD-TRACE-2 durable trace sink (separate, default-OFF observer —
                 // billing above stays always-on/never-gated). Fires last; only

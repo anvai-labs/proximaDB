@@ -2774,7 +2774,7 @@ impl Compaction {
     /// compaction.
     async fn refresh_centroid_directory(&self, output: &Path) {
         use super::centroid_directory_publisher::{
-            centroid_directory_write_enabled, publish_centroid_directory,
+            centroid_directory_write_enabled, publication_has_owner, publish_centroid_directory,
         };
         if !centroid_directory_write_enabled() {
             return;
@@ -2783,6 +2783,9 @@ impl Compaction {
             return;
         };
         let dir_url = dir.to_string_lossy();
+        if !publication_has_owner(&dir_url) {
+            return;
+        }
         let fs = match self.filesystem_factory.get_filesystem(&dir_url) {
             Ok(fs) => fs,
             Err(error) => {

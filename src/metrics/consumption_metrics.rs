@@ -833,6 +833,40 @@ pub fn install_billing_observer() {
         |snap: &crate::observability::io_trace::IoTraceSnapshot,
          tenant_id: Option<&str>,
          operator_reason: Option<&str>| {
+            // ADR-100 D2/D3: drain the trace's provider ledger into the provider
+            // family. A tenant scope bills its tenant; a tenant-less operator
+            // scope (`instrument_operator`) emits `_operator` with its reason;
+            // anything else is `_operator/unscoped`. Never `"default"`.
+            let labels =
+                provider_owner_labels(tenant_id, "", operator_reason.unwrap_or("unscoped"));
+            for cell in &snap.provider_requests {
+                record_provider_requests(
+                    labels,
+                    &cell.provider,
+                    &cell.kind,
+                    &cell.status,
+                    cell.requests,
+                );
+            }
+            for cell in &snap.provider_bytes {
+                record_provider_bytes(
+                    labels,
+                    &cell.provider,
+                    &cell.direction,
+                    &cell.tier,
+                    cell.bytes,
+                );
+            }
+
+            // ADR-100 D4: a background scope introduces no legacy charge.
+            // Keep inline work on the original query's bill and leave the
+            // read_ranges drain untouched for detached and cancelled work.
+            let crate::observability::io_trace::LegacyBilling::Query(query_tenant) =
+                &snap.legacy_billing
+            else {
+                return;
+            };
+            let tenant_id = query_tenant.as_deref();
             let t_id = tenant_id.unwrap_or("default");
             // KRU (read-compute): per-(tenant, engine), straight from the engine-keyed
             // compute_ms map — no extra attribution needed.
@@ -914,30 +948,6 @@ pub fn install_billing_observer() {
             // this catch-all emits them here. Mutually exclusive per metric
             // instance by `take()` semantics.
             drain_and_emit_read_ranges_metrics(t_id);
-            // ADR-100 D2/D3: drain the trace's provider ledger into the provider
-            // family. A tenant scope bills its tenant; a tenant-less operator
-            // scope (`instrument_operator`) emits `_operator` with its reason;
-            // anything else is `_operator/unscoped`. Never `"default"`.
-            let labels =
-                provider_owner_labels(tenant_id, "", operator_reason.unwrap_or("unscoped"));
-            for cell in &snap.provider_requests {
-                record_provider_requests(
-                    labels,
-                    &cell.provider,
-                    &cell.kind,
-                    &cell.status,
-                    cell.requests,
-                );
-            }
-            for cell in &snap.provider_bytes {
-                record_provider_bytes(
-                    labels,
-                    &cell.provider,
-                    &cell.direction,
-                    &cell.tier,
-                    cell.bytes,
-                );
-            }
         },
     )));
 }

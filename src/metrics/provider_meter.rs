@@ -311,6 +311,64 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(adr100_operator_line)]
+    async fn background_provider_scopes_leave_legacy_billing_unchanged() {
+        use crate::metrics::consumption_metrics::{
+            OBJECT_STORE_REQUESTS_TOTAL, TASK_EXECUTION_TIME_MS,
+        };
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = s3(&fake, Some(true));
+        let requests = |id: &str| OBJECT_STORE_REQUESTS_TOTAL.with_label_values(&[id]).get();
+        let compute = |id: &str| {
+            TASK_EXECUTION_TIME_MS
+                .with_label_values(&[id, "adr100-shadow"])
+                .get()
+        };
+        let tenant = "adr100-background";
+        let caller = "adr100-caller";
+        let wal = || count("_operator", "wal_manifest_log", "head", "4xx");
+        let prev = wal();
+        let default_before = compute("default");
+        let head = || async {
+            // The filesystem still records the logical request during shadow.
+            io_trace::record_head();
+            io_trace::record_compute_ms("adr100-shadow", 2);
+            assert!(matches!(
+                store.head(&Path::from("missing")).await,
+                Err(object_store::Error::NotFound { .. })
+            ));
+        };
+        io_trace::instrument_operator("wal_manifest_log", "bg:wal_manifest", head()).await;
+        io_trace::with_collection_scope(Some(tenant), "bg:flush", head()).await;
+        assert_eq!(wal(), prev + 1);
+        assert_eq!(count(tenant, "", "head", "4xx"), 1);
+        assert_eq!(compute("default"), default_before);
+        assert_eq!(requests(tenant), 0.0);
+        assert_eq!(compute(tenant), 0.0);
+
+        // Before the new scopes, inline work inside a foreground query accrued
+        // to that query. Its legacy meters must keep that attribution.
+        io_trace::instrument(Some(caller.to_string()), "query", async {
+            head().await;
+            io_trace::with_collection_scope(Some(tenant), "bg:flush", async {
+                head().await;
+                io_trace::instrument_operator("wal_manifest_log", "bg:wal_manifest", head()).await;
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(count(caller, "", "head", "4xx"), 1);
+        assert_eq!(count(tenant, "", "head", "4xx"), 2);
+        assert_eq!(wal(), prev + 2);
+        assert_eq!(requests(caller), 3.0);
+        assert_eq!(compute(caller), 6.0);
+        assert_eq!(requests(tenant), 0.0);
+        assert_eq!(fake.received().len(), 5);
+    }
+
+    #[tokio::test]
     async fn cancelled_scope_bills_completed_requests_and_closes_captured_handles() {
         install_billing_observer();
         let fake = FakeProvider::new();

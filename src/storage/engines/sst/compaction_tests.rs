@@ -2286,6 +2286,32 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+#[serial]
+async fn ownerless_compaction_skips_publication_before_listing() -> anyhow::Result<()> {
+    use crate::observability::io_trace::with_collection_scope;
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::persistence::filesystem::test_object_store::{
+        RequestKind, TestObjectStore,
+    };
+
+    let store = TestObjectStore::new();
+    let mut fs = FilesystemFactory::create(Default::default()).await?;
+    fs.register_test_backend("s3", store.clone());
+    let mut compaction = Compaction::new(SstConfig::default()).await?;
+    compaction.filesystem_factory = Arc::new(fs);
+    let output = std::path::Path::new("s3://bucket/segments/test.pax");
+    let publish = || compaction.refresh_centroid_directory(output);
+    with_collection_scope(None, "bg:compaction", publish()).await;
+    assert!(store.requests().is_empty(), "no owner, no directory I/O");
+    with_collection_scope(Some("pax-compact"), "bg:compaction", publish()).await;
+    assert!(
+        store.requests().iter().any(|r| r.kind == RequestKind::List
+            && r.owner == Some(("pax-compact".into(), String::new())))
+    );
+    Ok(())
+}
+
 /// TD-PAXDIR-1 D3: with the shared-model and directory write gates on, a
 /// compaction classifies its output with the collection's shared cell space
 /// (read from the published centroid directory beside the inputs) instead of
@@ -2385,9 +2411,12 @@ async fn shared_model_gate_classifies_compaction_output_with_the_collection_mode
         access_tier: None,
         min_live_segments: None,
     };
-    compaction
-        .perform_compaction_enhanced(&task, &config, None, None)
-        .await?;
+    crate::observability::io_trace::with_collection_scope(
+        Some("t"),
+        "bg:compaction",
+        compaction.perform_compaction_enhanced(&task, &config, None, None),
+    )
+    .await?;
 
     let output_url = output.to_string_lossy().to_string();
     let size = fs.metadata(&output_url).await?.size;
