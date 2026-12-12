@@ -15,6 +15,18 @@ class ParityTests(unittest.TestCase):
         rows = [{"gets": "5", "fused_us": "1000", "fetch_decode_us": "500"}]
         self.assertEqual(parity.projected_p95(rows, 4, 1), 13.5)
 
+    def test_parallel_worker_cost_is_distinct_from_elapsed_latency(self):
+        row = {
+            "fused_us": "1000",
+            "tiled_us": "400",
+            "workers": "4",
+            "fetch_decode_us": "100",
+            "gets": "0",
+        }
+        self.assertEqual(parity.busy_us(row, True), 1700)
+        self.assertEqual(parity.busy_us(row, False), 1100)
+        self.assertEqual(parity.projected_p95([row], 4, 0, True), 0.5)
+
     def test_s3_vectors_uses_per_index_tiers(self):
         self.assertAlmostEqual(parity.s3(250_000, 5.17 * 1024), 5.87, places=2)
         self.assertAlmostEqual(

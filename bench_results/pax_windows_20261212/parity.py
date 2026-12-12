@@ -11,7 +11,6 @@ import math
 from pathlib import Path
 from statistics import mean
 
-ROWS = 100_000
 DIM = 128
 KEY = 16
 GET = 0.40  # S3 Standard per million requests
@@ -68,9 +67,15 @@ def trials(corpus):
         yield case, samples
 
 
-def projected_p95(samples, rtt, extra_waves):
+def busy_us(row, tiled):
+    scan = int(row["tiled_us"]) * int(row["workers"]) if tiled else int(row["fused_us"])
+    return scan + int(row["fetch_decode_us"])
+
+
+def projected_p95(samples, rtt, extra_waves, tiled=False):
+    key = "tiled_us" if tiled else "fused_us"
     times = sorted(
-        (int(r["fused_us"]) + int(r["fetch_decode_us"])) / 1000
+        (int(r[key]) + int(r["fetch_decode_us"])) / 1000
         + (math.ceil(int(r["gets"]) / 4) + extra_waves) * rtt
         for r in samples
     )
@@ -87,6 +92,12 @@ def eligible(case, output, allocation, ceiling, delay, deadline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--million", action="store_true", help="use 1M-vector trials")
+    parser.add_argument(
+        "--tiled",
+        action="store_true",
+        help="use measured parallel shortlist on 1M trials",
+    )
     parser.add_argument("--output", choices=["ids", "scores"], default="ids")
     parser.add_argument(
         "--extra-waves", type=int, default=0, help="additional serial RTTs"
@@ -118,26 +129,30 @@ def main():
         or a.recall > 1
     ):
         parser.error("use finite nonnegative rates, positive volume and margin < 1")
+    if a.tiled and not a.million:
+        parser.error("parallel trials require --million")
+    n = 1_000_000 if a.million else 100_000
     row_size = DIM * 4 + KEY
-    aws = s3(ROWS, row_size)
-    tp = tpuf(ROWS * row_size)
+    aws = s3(n, row_size)
+    tp = tpuf(n * row_size)
     target = min(aws, tp) * (1 - a.margin)
     print(f"USD/M  S3 Vectors {aws:.3f}  tpuf scan {tp:.3f}  cost ceiling {target:.3f}")
     print(
         "corpus policy        GETs  MiB  alloc_USD/M  left_USD/M  extra_GETs  model_p95_ms"
     )
     # Include row keys so a ready hit need not go back for its ID.
-    base = 24 + (ROWS + 7) // 8 + ROWS * (DIM + KEY)
+    base = 24 + (n + 7) // 8 + n * (DIM + KEY)
     for corpus in ("sift", "rotate"):
         feasible = []
-        for case, samples in trials(corpus):
+        dataset = f"million-{corpus}" if a.million else corpus
+        for case, samples in trials(dataset):
             extra = DIM + 8 if case.startswith("fine_") else 4
-            resident = base + ROWS * (0 if case == "full" else extra)
+            resident = base + n * (0 if case == "full" else extra)
             if case == "resident":
-                resident = base + ROWS * DIM * 4
+                resident = base + n * DIM * 4
             gets = mean(int(r["gets"]) for r in samples)
-            # Single-threaded warmed wall time as a CPU occupancy proxy.
-            us = mean(int(r["fused_us"]) + int(r["fetch_decode_us"]) for r in samples)
+            # Charge each reserved worker for the full parallel scan.
+            us = mean(busy_us(r, a.tiled) for r in samples)
             allocation = (
                 cost(
                     gets + a.other_gets,
@@ -150,7 +165,7 @@ def main():
                 + a.overhead
             )
             left = target - allocation
-            delay = projected_p95(samples, a.rtt_ms, a.extra_waves)
+            delay = projected_p95(samples, a.rtt_ms, a.extra_waves, a.tiled)
             recall = mean(int(r["hits_at_10"]) for r in samples) / 10
             if (
                 eligible(case, a.output, allocation, target, delay, a.deadline_ms)

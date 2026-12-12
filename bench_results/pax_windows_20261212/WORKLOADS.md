@@ -46,6 +46,24 @@ Same 100k x 128 SIFT sample as the [range experiment](README.md), 32 queries rep
 
 All six paths matched the ordered f32 shortlist rerank for every query. Recall@10 against exhaustive search was 98.75% and 100% respectively. The production fused SQ8 L2 kernel reduced median resident prefix scoring and selection from 8.15 to 1.33 ms on SIFT and 8.31 to 1.42 ms rotated. No shortlist membership changes were observed. The fused kernel always ran second. Cache warmth, concurrent builds, scalar summation order and this small query set limit inference. The hosted services were not benchmarked.
 
+### One million vectors under contention
+
+Use the same release commands with `RAYON_NUM_THREADS=4` and add `--million`. Save the six files with an additional `million-` prefix. This mode alternates serial and parallel fused scoring first across query IDs. The parallel scan retains 128 rows per 8,192-row tile and reduces those candidates in the same distance and ID order. Any globally qualifying row must first qualify within its tile. Every ordered shortlist matched its serial counterpart.
+
+| 1M view | Recall@10 | Full → refined ID GETs | Refined distance GETs | Serial → tiled scan median | Tiled scan p95 |
+|---|---:|---:|---:|---:|---:|
+| SIFT | 98.125% | 125.03 → 0.375 | 10.00 | 15.72 → 7.15 ms | 37.86 ms |
+| Rotated | 100% | 125.06 → 1.563 | 10.13 | 21.20 → 18.61 ms | 50.84 ms |
+
+This run shared a 16-vCPU WSL host with builds. The median improved while the tail missed a 10 ms target. Do not promise a latency service level on these samples. Reserve workers only with available capacity, bound active tiles and back off to one worker when queued. Measure a dedicated host before choosing admission thresholds.
+
+```sh
+python3 parity.py --million --memory-mib 650 --deadline-ms 50
+python3 parity.py --million --memory-mib 650 --tiled --millions 10 --deadline-ms 10
+```
+
+Both scenarios return no qualifying candidate. With a million monthly queries, a 267 MiB refined cache alone costs about $0.95/M under the assumptions below. The 626 MiB full cache costs about $2.23/M before CPU. In the second scenario the model charges four workers for the measured parallel scan time and one for reranking. Higher usage amortizes RAM, but cannot resolve the observed latency tail. Next test the existing coarse directory and selective cell residency before spending more on parallel scans. The older [wire study](../../docs/history/evidence/PAX_SIFT_SCALE_REQUESTS_2026_11_22.adoc) also found a discovery LIST per cold query. Include that cost when a pinned immutable directory is unavailable.
+
 ### Why it works
 
 1. Scan the resident SQ8 prefix with the existing fused kernel. For the experiment, score all 100k rows to isolate reranking. Production coarse routing should reduce this work. Preserve the original candidates.

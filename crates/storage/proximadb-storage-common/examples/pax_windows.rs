@@ -22,7 +22,6 @@ mod refine;
 
 const DIM: usize = 128;
 const ROW: usize = DIM * 4;
-const N: usize = 100_000;
 const QUERIES: usize = 32;
 
 fn load(path: &str, count: usize) -> Result<Vec<Vec<f32>>> {
@@ -52,14 +51,18 @@ fn l2(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
-fn top(mut scores: Vec<(f32, usize)>, count: usize) -> Vec<usize> {
+fn top(scores: Vec<(f32, usize)>, count: usize) -> Vec<usize> {
+    best(scores, count).into_iter().map(|(_, id)| id).collect()
+}
+
+fn best(mut scores: Vec<(f32, usize)>, count: usize) -> Vec<(f32, usize)> {
     let cmp = |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     if scores.len() > count {
         scores.select_nth_unstable_by(count, cmp);
     }
     scores.truncate(count);
     scores.sort_unstable_by(cmp);
-    scores.into_iter().map(|(_, id)| id).collect()
+    scores
 }
 
 async fn measure(
@@ -124,7 +127,9 @@ fn main() -> Result<()> {
     let root = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("supply SIFT directory"))?;
-    let mut base = load(&format!("{root}/sift_base.fvecs"), N)?;
+    let million = std::env::args().any(|arg| arg == "--million");
+    let rows = if million { 1_000_000 } else { 100_000 };
+    let mut base = load(&format!("{root}/sift_base.fvecs"), rows)?;
     let mut queries = load(&format!("{root}/sift_query.fvecs"), QUERIES)?;
     let workloads = std::env::args().any(|arg| arg == "--workloads");
     // A distance-preserving change of basis stresses the residual model.
@@ -187,11 +192,13 @@ fn main() -> Result<()> {
     };
     // A periodic selective predicate. Each group drops eight rows. Their
     // bytes may be fetched, but none may enter the distance calculation.
-    let groups: Vec<_> = (0..N)
+    let groups: Vec<_> = (0..rows)
         .step_by(256)
-        .map(|id| (id * ROW) as u64..((id + 248).min(N) * ROW) as u64)
+        .map(|id| (id * ROW) as u64..((id + 248).min(rows) * ROW) as u64)
         .collect();
-    let suffix = if workloads {
+    let suffix = if workloads && million {
+        ",shortlist_us,fused_us,shortlist_changes,tiled_us,workers"
+    } else if workloads {
         ",shortlist_us,fused_us,shortlist_changes"
     } else {
         ""
@@ -212,7 +219,7 @@ fn main() -> Result<()> {
         // is deliberately independent of the production RaBitQ cascade.
         let shortlist_start = Instant::now();
         let shortlist = top(
-            (0..N)
+            (0..rows)
                 .map(|id| {
                     let row = sq.decode_row(id).expect("all vectors present");
                     (l2(&row[..112], q), id)
@@ -222,23 +229,45 @@ fn main() -> Result<()> {
         );
         let shortlist_us = shortlist_start.elapsed().as_micros();
         if workloads {
-            let fused_start = Instant::now();
-            let fused = top(
-                (0..N)
-                    .map(|id| {
-                        let codes = sq.row_codes(id).expect("present");
-                        let d = proximadb_codec::functions::sq8::l2_squared(
-                            &codes[..112],
-                            &q[..112],
-                            &sq.header.params,
-                        )
-                        .expect("width");
-                        (d, id)
-                    })
-                    .collect(),
-                128,
-            );
-            let fused_us = fused_start.elapsed().as_micros();
+            let score = |id| {
+                let codes = sq.row_codes(id).expect("present");
+                let d = proximadb_codec::functions::sq8::l2_squared(
+                    &codes[..112],
+                    &q[..112],
+                    &sq.header.params,
+                )
+                .expect("width");
+                (d, id)
+            };
+            let serial = || {
+                let start = Instant::now();
+                let ids = top((0..rows).map(score).collect(), 128);
+                (ids, start.elapsed().as_micros())
+            };
+            // A global top-128 row must be in its tile's top 128 under
+            // the same total order. Bound each worker's score scratch.
+            let tiled = || {
+                let start = Instant::now();
+                let retained = (0..rows)
+                    .into_par_iter()
+                    .chunks(8192)
+                    .flat_map_iter(|tile| best(tile.into_iter().map(score).collect(), 128))
+                    .collect();
+                let ids = top(retained, 128);
+                (ids, start.elapsed().as_micros())
+            };
+            let ((fused, fused_us), tile) = if million && qid % 2 == 0 {
+                let first = tiled();
+                (serial(), Some(first))
+            } else {
+                (serial(), million.then(tiled))
+            };
+            let extra_columns = if let Some((parallel, us)) = tile {
+                ensure!(parallel == fused, "tiled shortlist order drift");
+                format!(",{us},{}", rayon::current_num_threads())
+            } else {
+                String::new()
+            };
             let changes = fused.iter().filter(|id| !shortlist.contains(id)).count();
             let shortlist = fused;
             let expected = top(
@@ -271,7 +300,7 @@ fn main() -> Result<()> {
                     ensure!(ranking == expected, "resident ranking drift");
                     let hits = ranking.iter().filter(|id| full.contains(id)).count();
                     println!(
-                        "{qid},ann,{case},0,0,{us},{hits},{shortlist_us},{fused_us},{changes}"
+                        "{qid},ann,{case},0,0,{us},{hits},{shortlist_us},{fused_us},{changes}{extra_columns}"
                     );
                     continue;
                 }
@@ -311,7 +340,7 @@ fn main() -> Result<()> {
                 let hits = ranking.iter().filter(|id| full.contains(id)).count();
                 ensure!(ranking == expected, "bounds changed ordered results");
                 println!(
-                    "{qid},ann,{case},{gets},{bytes},{us},{hits},{shortlist_us},{fused_us},{changes}"
+                    "{qid},ann,{case},{gets},{bytes},{us},{hits},{shortlist_us},{fused_us},{changes}{extra_columns}"
                 );
             }
             continue;
@@ -351,7 +380,7 @@ fn main() -> Result<()> {
                     "range plan changed ranking"
                 );
                 let hits = ids.iter().filter(|id| truth.contains(id)).count();
-                ensure!(route != "exact" || hits == 10);
+                ensure!(route != "exact" || ids == *truth, "exact order drift");
                 println!("{qid},{route},{policy},{gets},{bytes},{us},{hits}");
             }
         }
