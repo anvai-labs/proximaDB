@@ -919,21 +919,9 @@ impl CatalogManager {
             );
         }
         let (catalog, id) = self.resolve_table(fqn).await?;
-        let base_id = id.clone();
         let id = match tenant {
             Some(tenant) if !tenant.is_empty() => {
-                if id
-                    .namespace
-                    .first()
-                    .is_some_and(|segment| segment == tenant)
-                {
-                    id
-                } else {
-                    let mut namespace = Vec::with_capacity(id.namespace.len() + 1);
-                    namespace.push(tenant.to_string());
-                    namespace.extend(id.namespace.iter().cloned());
-                    TableIdentifier::new(namespace, id.name)
-                }
+                crate::collection_keys::scope_to_tenant(id, tenant)
             }
             _ => id,
         };
@@ -956,41 +944,12 @@ impl CatalogManager {
                 return Ok((catalog, declared));
             }
         }
-        // A collection's catalog entry is recorded under the unprefixed
-        // identifier; a tenant whose own namespace has no entry of that name
-        // resolves to it when — and only when — it records a collection visible
-        // to the tenant (its owner).
-        if id != base_id
-            && !catalog.table_exists(&id).await.unwrap_or(false)
-            && Self::records_collection_visible_to(catalog.as_ref(), &base_id, tenant).await
-        {
-            return Ok((catalog, base_id));
-        }
+        // TD-COLLNAME-1: no fallback to an unprefixed key. A collection's
+        // entry is keyed by its owning tenant (`collection_keys`), so the
+        // tenant's own key is the only place its table can be; reading another
+        // key would be the cross-tenant name lookup that rule removes.
         Self::ensure_visible_to(catalog.as_ref(), &id, fqn, tenant).await?;
         Ok((catalog, id))
-    }
-
-    /// Whether `id` exists and records a collection visible to `tenant`.
-    async fn records_collection_visible_to(
-        catalog: &dyn Catalog,
-        id: &TableIdentifier,
-        tenant: Option<&str>,
-    ) -> bool {
-        let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty()) else {
-            return false;
-        };
-        if !catalog.table_exists(id).await.unwrap_or(false) {
-            return false;
-        }
-        let Ok(schema) = catalog.get_table(id).await else {
-            return false;
-        };
-        schema.properties.contains_key("collection.id")
-            && proximadb_tenant::collection_entry_visible_to(
-                schema.properties.get("owner").map(String::as_str),
-                schema.properties.get("tags").map(String::as_str),
-                Some(tenant),
-            )
     }
 
     /// A request acting as `tenant` resolves a catalog entry that records a
@@ -1073,6 +1032,57 @@ mod tests {
         CatalogTableStatistics,
     };
     use proximadb_data_model::ProximaType;
+
+    /// TD-COLLNAME-1: a tenant's table name resolves to that tenant's key and
+    /// nowhere else. An entry under the unprefixed key that records the
+    /// tenant's own collection is not a fallback (the server refuses to boot
+    /// on such an entry until it is re-keyed); the tenant's own entry, once
+    /// written, is what resolves (positive control).
+    #[tokio::test]
+    async fn a_tenant_name_never_falls_back_to_the_unprefixed_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = CatalogManager::new();
+        let catalog = manager
+            .create_native_catalog("default", &format!("file://{}", dir.path().display()))
+            .await?;
+        manager.set_default_catalog("default").await?;
+        let entry = |name: &str| {
+            let mut schema = CatalogTableSchema::new(name).with_column(CatalogColumn::new(
+                1,
+                "id",
+                ProximaType::Int64,
+            ));
+            schema
+                .properties
+                .insert("collection.id".to_string(), "7".to_string());
+            schema
+                .properties
+                .insert("tags".to_string(), "tenant:acme".to_string());
+            schema
+        };
+        let bare = TableIdentifier::new(vec!["default".to_string()], "x");
+        catalog
+            .create_namespace(&bare.namespace, HashMap::new())
+            .await?;
+        catalog.create_table(&bare, entry("x")).await?;
+
+        let own = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "x");
+        let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
+        assert_eq!(
+            resolved, own,
+            "acme's name is acme's key, never the bare one"
+        );
+        assert!(!catalog.table_exists(&resolved).await?);
+
+        catalog
+            .create_namespace_for_tenant(&own.namespace, HashMap::new(), Some("acme"))
+            .await?;
+        catalog.create_table(&own, entry("x")).await?;
+        let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
+        assert_eq!(resolved, own);
+        assert!(catalog.table_exists(&resolved).await?);
+        Ok(())
+    }
 
     /// `table_schemas` finds tables in nested namespaces exactly once, and
     /// `include` filters whole catalogs.

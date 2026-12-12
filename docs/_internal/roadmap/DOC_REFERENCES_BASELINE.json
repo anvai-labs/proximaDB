@@ -20,7 +20,7 @@
     "docs/10-quality/td/archive/TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc": 2,
     "docs/10-quality/td/archive/TD-WLP-4-appendbulk-clustering-at-compaction.adoc": 1,
     "docs/12-design/CODE_GRAPH_CORRELATED_SUBSTRATE_2026_06_22.adoc": 2,
-    "docs/12-design/ENV_GATE_REGISTRY.adoc": 8,
+    "docs/12-design/ENV_GATE_REGISTRY.adoc": 7,
     "docs/12-design/TD-SELECTOR-1_selector-benchmark-framework.adoc": 1,
     "docs/12-design/adr/ADR-027-unified-storage-and-metering-substrate.adoc": 6,
     "docs/12-design/adr/ADR-029-shared-codegraph-chunker-package.adoc": 5,

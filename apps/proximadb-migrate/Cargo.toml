@@ -12,8 +12,18 @@ description = "ProximaDB schema migration tool"
 name = "proximadb-migrate"
 path = "src/main.rs"
 
+[features]
+# Object-store catalogs (`metadata_url` on S3/Azure/GCS) need the same backends
+# the server was built with; forwarded like proximadb-server's.
+aws = ["proximadb/aws"]
+azure = ["proximadb/azure"]
+gcp = ["proximadb/gcp"]
+cloud-full = ["aws", "azure", "gcp"]
+
 [dependencies]
 anyhow.workspace = true
+# `rekey-collections` opens the server's catalog exactly as the server does.
+proximadb = { path = "../../", default-features = false }
 clap.workspace = true
 tokio.workspace = true
 tracing = "0.1"

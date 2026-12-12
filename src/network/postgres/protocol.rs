@@ -3977,25 +3977,8 @@ impl PostgresProtocol {
                 let msg = e.to_string();
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("already exists") || msg.contains("COLLECTION_EXISTS") {
-                    // Collection names are unique across tenants: a name
-                    // another tenant holds leaves this table without a
-                    // backing collection, so it is absent from this
-                    // tenant's REST list (TD-COLLNAME-1). Say so.
-                    if tenant_id.is_some()
-                        && matches!(
-                            self.collection_port
-                                .get_collection(table_name, tenant_id)
-                                .await,
-                            Ok(None)
-                        )
-                    {
-                        warn!(
-                            table = %table_name,
-                            tenant = ?tenant_id,
-                            "relational table created without a backing collection: \
-                             the collection name is held by another tenant (TD-COLLNAME-1)"
-                        );
-                    }
+                    // The tenant already holds this collection (names are
+                    // unique per tenant, TD-COLLNAME-1): nothing to create.
                     Ok(())
                 } else {
                     warn!(

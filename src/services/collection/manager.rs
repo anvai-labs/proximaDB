@@ -438,14 +438,6 @@ pub struct CollectionService {
     /// `with_catalog_manager` (which builds the cache). `None` ⇒ hot → canonical.
     syscat_warm_dir: Option<std::path::PathBuf>,
 
-    /// TD-CAT-2b (S3a): whether collection catalog assets are stored under a
-    /// tenant-prefixed namespace (`[tenant, ...levels]`, the convention the
-    /// DDL/DML path already uses via `resolve_table_scoped`). Read once from
-    /// `PROXIMADB_CATALOG_TENANT_NAMESPACES` at construction (default-OFF);
-    /// interior mutability so tests toggle it deterministically without env
-    /// races. Off ⇒ today's bare-namespace behavior.
-    tenant_namespaces: std::sync::atomic::AtomicBool,
-
     // NEW: Multi-tenant integration
     /// Optional tenant manager for multi-tenant isolation
     tenant_manager: Option<Arc<crate::storage::tenant::TenantManager>>,
@@ -514,9 +506,8 @@ impl CollectionService {
             catalog_manager: None,
             syscat_cache: None,    // Built in `with_catalog_manager`.
             syscat_warm_dir: None, // Set via `with_syscat_warm_dir` / env.
-            tenant_namespaces: std::sync::atomic::AtomicBool::new(Self::tenant_namespaces_enabled()),
-            tenant_manager: None, // Will be set via with_tenant_manager()
-            rbac_enforcer: None,  // Will be set via with_rbac_enforcer()
+            tenant_manager: None,  // Will be set via with_tenant_manager()
+            rbac_enforcer: None,   // Will be set via with_rbac_enforcer()
             tenant_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             #[cfg(feature = "experimental-turboquant")]
             turboquant_registry: None, // Will be set via with_turboquant_registry()
@@ -780,60 +771,37 @@ impl CollectionService {
         proximadb_tenant::tenant_id_of(collection)
     }
 
-    /// TD-CAT-2b (S3a): presence-based, default-OFF gate for storing collection
-    /// catalog assets under a tenant-prefixed namespace. Read once at
-    /// construction into [`tenant_namespaces`](Self::tenant_namespaces); call
-    /// sites consult [`tenant_namespaces_on`](Self::tenant_namespaces_on).
-    fn tenant_namespaces_enabled() -> bool {
-        std::env::var_os("PROXIMADB_CATALOG_TENANT_NAMESPACES").is_some()
-    }
-
-    /// Whether collection assets are written under a tenant-prefixed namespace.
-    fn tenant_namespaces_on(&self) -> bool {
-        self.tenant_namespaces
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test-only deterministic toggle for the tenant-namespaces gate, avoiding
-    /// the process-global env races a parallel test suite would otherwise hit.
-    #[cfg(test)]
-    fn set_tenant_namespaces_for_test(&self, on: bool) {
-        self.tenant_namespaces
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// TD-CAT-2b (S3a): tenant-scope a collection's catalog identifier by
-    /// prepending the tenant as namespace level 0 — the same convention the
-    /// DDL/DML path uses via `CatalogManager::resolve_table_scoped`. This keeps
-    /// two tenants' identically-named namespaces (`default`, …) structurally
-    /// distinct in the single multi-tenant catalog instead of colliding on the
-    /// bare `levels.join(".")` key. A no-op when the gate is off or the
-    /// collection is not tenant-scoped, so legacy bare assets are unchanged.
-    fn tenant_scoped_identifier(
-        enabled: bool,
-        tenant: Option<&str>,
-        identifier: crate::catalog::TableIdentifier,
-    ) -> crate::catalog::TableIdentifier {
-        match tenant {
-            Some(tenant) if enabled && !tenant.is_empty() => {
-                let mut namespace = Vec::with_capacity(identifier.namespace.len() + 1);
-                namespace.push(tenant.to_string());
-                namespace.extend(identifier.namespace.iter().cloned());
-                crate::catalog::TableIdentifier::new(namespace, identifier.name)
-            }
-            _ => identifier,
-        }
+    /// TD-COLLNAME-1: the catalog key of `collection`'s entry,
+    /// `[owner, namespace…, name]` ([`proximadb_catalog::collection_keys`]).
+    /// The owner is the one ownership rule's (an unattributed collection is
+    /// the default tenant's); a collection recording conflicting owners has
+    /// no key and is refused.
+    fn collection_asset_identifier(
+        collection: &Collection,
+    ) -> Result<crate::catalog::TableIdentifier> {
+        let config = collection
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("collection {} has no config", collection.id))?;
+        let owner = proximadb_tenant::collection_owner(collection);
+        let tenant = proximadb_catalog::collection_keys::owner_tenant(&owner).ok_or_else(|| {
+            anyhow::anyhow!(
+                "collection '{}' records conflicting owners {:?}; it has no catalog key",
+                config.name,
+                owner
+            )
+        })?;
+        Ok(proximadb_catalog::collection_keys::collection_key(
+            &config.name,
+            tenant,
+        ))
     }
 
     /// TD-SC-4 (S4): provision a tenant's bare-minimum system-catalog skeleton at
-    /// signup (idempotent). A no-op unless tenant-prefixed namespaces are enabled
-    /// (a single-tenant deployment needs no per-tenant skeleton) and a catalog is
-    /// configured — so it's safe to call unconditionally from any onboarding
-    /// path. Delegates to the catalog-manager-only free function of the same name.
+    /// signup (idempotent). A no-op when no catalog is configured, so it's
+    /// safe to call unconditionally from any onboarding path. Delegates to the
+    /// catalog-manager-only free function of the same name.
     pub async fn provision_tenant_system_catalog(&self, tenant: &str) -> Result<()> {
-        if !self.tenant_namespaces_on() {
-            return Ok(());
-        }
         let Some(catalog_manager) = &self.catalog_manager else {
             return Ok(());
         };
@@ -899,20 +867,15 @@ impl CollectionService {
             return Ok(None);
         }
 
-        let collection = self.collection(collection_identifier).await?;
-
-        let Some(collection) = collection else {
+        let Some(collection) = self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(&tenant_ctx.tenant_id),
+                collection_identifier,
+            )
+            .await?
+        else {
             return Ok(None);
         };
-
-        if !proximadb_tenant::collection_visible_to(&collection, Some(&tenant_ctx.tenant_id)) {
-            debug!(
-                tenant = %tenant_ctx.tenant_id,
-                collection = %collection_identifier,
-                "collection is not resolvable for this tenant"
-            );
-            return Ok(None);
-        }
 
         if self.rbac_enforcer.is_some() {
             debug!(
@@ -988,16 +951,18 @@ impl CollectionService {
         tenant: &str,
     ) -> Result<bool> {
         // Serialized with `update_collection` so the read and the write see
-        // the same record (no lost owner, no lost update).
+        // the same record (no lost owner, no lost update). TD-COLLNAME-1
+        // (review F4): an unattributed collection lives at the DEFAULT
+        // tenant's key, so the backfill resolves THERE — a system-wide name
+        // lookup would refuse once another tenant holds the same name.
         let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-        // Under tenant-prefixed catalog namespaces (TD-CAT-2b gate) an owner
-        // change would move the catalog asset to another namespace; leave such
-        // collections to the default tenant (fail closed) rather than rewrite
-        // the asset key here.
-        if self.tenant_namespaces_on() {
-            return Ok(false);
-        }
-        let Some(mut record) = self.collection(identifier).await? else {
+        let Some(mut record) = self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(proximadb_tenant::DEFAULT_TENANT),
+                identifier,
+            )
+            .await?
+        else {
             return Ok(false);
         };
         if proximadb_tenant::collection_owner(&record)
@@ -1005,21 +970,67 @@ impl CollectionService {
         {
             return Ok(false);
         }
+        let Some(catalog_manager) = &self.catalog_manager else {
+            return Ok(false);
+        };
+        let catalog = catalog_manager.default_catalog().await?;
+        let from = Self::collection_asset_identifier(&record)?;
         let Some(config) = record.config.as_mut() else {
             return Ok(false);
         };
         proximadb_tenant::stamp_collection_owner(config, tenant);
         let name = config.name.clone();
+        // TD-COLLNAME-1: the entry is keyed by its owner, so a new owner moves
+        // it to that tenant's key. A tenant that already holds the name keeps
+        // its own collection; this one stays the default tenant's.
+        let to = Self::collection_asset_identifier(&record)?;
+        // TD-COLLNAME-1 (review F4): move FIRST, stamp second. The move fails
+        // clean when the tenant created the name meanwhile, leaving the entry
+        // untouched under its old key (still unattributed — no misplaced
+        // state). Stamping before the move would record the new owner on an
+        // entry that then cannot move: misplaced at a key whose target is
+        // taken, which `rekey-collections` refuses forever.
+        if to != from {
+            if catalog.table_exists(&to).await? {
+                warn!(
+                    collection = %record.id,
+                    tenant = %tenant,
+                    "owner not assigned: the tenant already holds a collection named '{}'",
+                    name
+                );
+                return Ok(false);
+            }
+            if let Err(e) = proximadb_catalog::collection_keys::move_collection_entry(
+                catalog.as_ref(),
+                &from,
+                &to,
+            )
+            .await
+            {
+                // The rename is atomic and failed, so nothing moved; the entry
+                // keeps its old key and stays unattributed. Not an error: the
+                // backfill simply does not claim this collection.
+                warn!(
+                    collection = %record.id,
+                    tenant = %tenant,
+                    error = %e,
+                    "owner not assigned: the name was taken while the entry was being moved"
+                );
+                return Ok(false);
+            }
+        }
+        // Stamp the owner at the key the entry now lives at. If this fails
+        // after the move, the entry sits at the tenant's key unattributed:
+        // still recoverable (`rekey-collections` moves it back to the default
+        // tenant's key), and the boot check refuses until then — fail closed.
         if !self
-            .write_owner_metadata_in_place(&record)
+            .write_owner_metadata_in_place(&record, &to)
             .await
             .context("Failed to record collection owner")?
         {
             return Ok(false);
         }
-        let _ = crate::catalog::CorpusVersionRegistry::global()
-            .bump(Self::DEFAULT_VERSION_TENANT, &name)
-            .await;
+        let _ = Self::bump_corpus_versions(tenant, &name).await;
         Ok(true)
     }
 
@@ -1027,21 +1038,20 @@ impl CollectionService {
     /// its existing catalog entry and change nothing else: columns, layouts,
     /// identity and every other property stay as they are. Only an entry that
     /// records exactly this collection is touched. Returns whether it wrote.
-    async fn write_owner_metadata_in_place(&self, record: &Collection) -> Result<bool> {
+    async fn write_owner_metadata_in_place(
+        &self,
+        record: &Collection,
+        identifier: &crate::catalog::TableIdentifier,
+    ) -> Result<bool> {
         let (Some(catalog_manager), Some(config)) = (&self.catalog_manager, record.config.as_ref())
         else {
             return Ok(false);
         };
         let catalog = catalog_manager.default_catalog().await?;
-        let identifier = Self::tenant_scoped_identifier(
-            self.tenant_namespaces_on(),
-            Self::collection_tenant_id(record).as_deref(),
-            crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-        );
-        if !catalog.table_exists(&identifier).await? {
+        if !catalog.table_exists(identifier).await? {
             return Ok(false);
         }
-        let mut schema = catalog.get_table(&identifier).await?;
+        let mut schema = catalog.get_table(identifier).await?;
         if schema.properties.get("collection.id") != Some(&record.id) {
             return Ok(false);
         }
@@ -1075,7 +1085,7 @@ impl CollectionService {
         }
         // TD-CATREPLACE-1: replace in place — no drop window (this path used
         // the drop+create pattern this TD retires).
-        catalog.replace_table(&identifier, schema).await?;
+        catalog.replace_table(identifier, schema).await?;
         Ok(true)
     }
 
@@ -1084,8 +1094,15 @@ impl CollectionService {
     /// meanwhile gained an owner. Same catalog write and lock as
     /// [`Self::assign_owner_if_unattributed`].
     pub async fn mark_owner_unattributable(&self, identifier: &str, marker: &str) -> Result<()> {
+        // Same default-tenant key rule as `assign_owner_if_unattributed`.
         let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-        let Some(mut record) = self.collection(identifier).await? else {
+        let Some(mut record) = self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(proximadb_tenant::DEFAULT_TENANT),
+                identifier,
+            )
+            .await?
+        else {
             return Ok(());
         };
         if proximadb_tenant::collection_owner(&record)
@@ -1101,7 +1118,8 @@ impl CollectionService {
         }
         config.tags.push(marker.to_string());
         let name = config.name.clone();
-        self.write_owner_metadata_in_place(&record)
+        let identifier = Self::collection_asset_identifier(&record)?;
+        self.write_owner_metadata_in_place(&record, &identifier)
             .await
             .context("Failed to record collection owner backfill outcome")?;
         let _ = crate::catalog::CorpusVersionRegistry::global()
@@ -1122,12 +1140,12 @@ impl CollectionService {
             return Ok(None);
         };
         if self.tenant_manager.is_none() {
-            return Ok(self
-                .collection(collection_name)
-                .await?
-                .filter(|collection| {
-                    proximadb_tenant::collection_visible_to(collection, Some(&tenant_ctx.tenant_id))
-                }));
+            return self
+                .resolve(
+                    proximadb_tenant::CollectionScope::Tenant(&tenant_ctx.tenant_id),
+                    collection_name,
+                )
+                .await;
         }
         let collection = self
             .validate_tenant_collection_access(collection_name, tenant_ctx)
@@ -1211,7 +1229,11 @@ impl CollectionService {
             });
         };
 
-        let response = self.delete_collection(collection_name).await?;
+        // TD-COLLNAME-1 (review F1): act on the record the tenant scoping
+        // resolved, never re-resolve the name system-wide — with two tenants
+        // holding the name, a system lookup by name refuses and this tenant's
+        // own delete would fail.
+        let response = self.delete_collection(&target.id).await?;
         // TD-TIER-1 SC3-2: the inner delete is the authoritative release
         // (keyed by the record it removed). This belt-and-braces release keys
         // the REQUEST tenant against the outer-resolved target — idempotent
@@ -1818,7 +1840,30 @@ impl CollectionService {
             // This allows collections to be created with quantization enabled, but enforces IDs at insert time
         }
 
-        if self.collection(&config.name).await?.is_some() {
+        // TD-COLLNAME-1: a name is unique within its owning tenant only. The
+        // same tenant holding it is a conflict; another tenant's collection of
+        // that name is invisible here and does not stand in the way.
+        let owner = proximadb_tenant::collection_owner(&Collection {
+            config: Some(enriched_config.clone()),
+            ..Default::default()
+        });
+        let Some(owner_tenant) = proximadb_catalog::collection_keys::owner_tenant(&owner) else {
+            return Ok(CollectionServiceResponse::error(
+                format!(
+                    "INVALID_OWNER: collection '{}' records conflicting owners",
+                    config.name
+                ),
+                start_time.elapsed().as_micros() as i64,
+            ));
+        };
+        if self
+            .resolve(
+                proximadb_tenant::CollectionScope::Tenant(owner_tenant),
+                &config.name,
+            )
+            .await?
+            .is_some()
+        {
             return Ok(CollectionServiceResponse {
                 success: false,
                 collection: None,
@@ -2101,35 +2146,60 @@ impl CollectionService {
         })
     }
 
-    /// Get the full proto collection with all metadata - direct access to deserialized object
+    /// System-scope lookup by name or id: `resolve(CollectionScope::System, ..)`.
+    /// A name two tenants hold is an error (TD-COLLNAME-1); request paths
+    /// resolve within their tenant.
     pub async fn collection(&self, identifier: &str) -> Result<Option<Collection>> {
-        // Serve through the hot cache only on the path where invalidation is
-        // provably coherent: single-tenant mode (writes bump corpus_version under
-        // the `"default"` bucket, #435) AND a NAME key (not a UUID). A UUID lookup
-        // is keyed in a version space the name-keyed write bump never touches, so
-        // it would never invalidate — bypass it. Multi-tenant reads also bypass
-        // until a tenant-aware caching slice lands. Bypass ⇒ today's direct read.
-        if let Some(cache) = &self.syscat_cache
-            && self.tenant_manager.is_none()
-            && uuid::Uuid::parse_str(identifier).is_err()
-        {
-            return cache
-                .resolve(Self::DEFAULT_VERSION_TENANT, identifier)
-                .await;
-        }
-        self.get_native_proto(identifier).await
+        self.resolve(proximadb_tenant::CollectionScope::System, identifier)
+            .await
     }
 
-    /// Get Collection by name or UUID
-    async fn get_native_proto(&self, identifier: &str) -> Result<Option<Collection>> {
-        if let Some(collection) = self.collection_from_catalog_asset(identifier).await? {
-            return Ok(Some(collection));
+    /// TD-COLLNAME-1: THE collection resolver. Every lookup by name or id
+    /// goes through here, scoped to a tenant or to the system:
+    ///
+    /// * `Tenant(t)`: a name is read from `t`'s own catalog key, never from a
+    ///   scan, so another tenant's collection of that name is invisible; an
+    ///   id resolves only to a collection `t` owns. Anything else is `None`,
+    ///   exactly as for a collection that does not exist.
+    /// * `System`: an id resolves whoever owns it; a name resolves only when
+    ///   one tenant holds it, and is an error when several do.
+    pub async fn resolve(
+        &self,
+        scope: proximadb_tenant::CollectionScope<'_>,
+        identifier: &str,
+    ) -> Result<Option<Collection>> {
+        let Some(catalog_manager) = &self.catalog_manager else {
+            return Ok(None);
+        };
+        match scope {
+            proximadb_tenant::CollectionScope::Tenant(tenant) => {
+                read_collection_asset_for_tenant(catalog_manager, tenant, identifier).await
+            }
+            proximadb_tenant::CollectionScope::System => {
+                // The hot cache serves system lookups only where invalidation
+                // is provably coherent: single-tenant mode (every write bumps
+                // the `"default"` bucket, #435) AND a NAME key (not a UUID): a
+                // UUID lookup is keyed in a version space the name-keyed write
+                // bump never touches. Otherwise read directly.
+                if let Some(cache) = &self.syscat_cache
+                    && self.tenant_manager.is_none()
+                    && uuid::Uuid::parse_str(identifier).is_err()
+                {
+                    return cache
+                        .resolve(Self::DEFAULT_VERSION_TENANT, identifier)
+                        .await;
+                }
+                read_collection_asset(catalog_manager, identifier).await
+            }
         }
+    }
 
-        // The catalog is the sole read authority: collection_from_catalog_asset
-        // already resolves by both name and UUID, so a miss means the collection
-        // does not exist.
-        Ok(None)
+    /// Uncached system-scope lookup by name or id (see [`read_collection_asset`]).
+    async fn get_native_proto(&self, identifier: &str) -> Result<Option<Collection>> {
+        let Some(catalog_manager) = &self.catalog_manager else {
+            return Ok(None);
+        };
+        read_collection_asset(catalog_manager, identifier).await
     }
 
     /// ✅ RESOLVE COLLECTION NAME/ID TO COLLECTION ID
@@ -2756,24 +2826,17 @@ impl CollectionService {
         let listed_record = listed.and_then(|slice| {
             listed_at.and_then(|position| slice.get(position).map(|record| (record, slice)))
         });
+        // Renamed or dropped since the listing, or the catalog could not
+        // tell: the index decides.
         if let Some((record, _)) = listed_record
-            && let Some(config) = record.config.as_ref()
+            && let Ok(identifier) = Self::collection_asset_identifier(record)
+            && let Ok(row) = catalog.get_table(&identifier).await
+            && row
+                .properties
+                .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+                == Some(&collection_object_id.to_string())
         {
-            let identifier = Self::tenant_scoped_identifier(
-                self.tenant_namespaces_on(),
-                Self::collection_tenant_id(record).as_deref(),
-                crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-            );
-            if let Ok(row) = catalog.get_table(&identifier).await
-                && row
-                    .properties
-                    .get(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
-                    == Some(&collection_object_id.to_string())
-            {
-                return DataSizeRowLookup::Found(identifier);
-            }
-            // Renamed or dropped since the listing, or the catalog could not
-            // tell: the index decides.
+            return DataSizeRowLookup::Found(identifier);
         }
         match catalog
             .get_table_by_collection_id(collection_object_id)
@@ -3818,41 +3881,20 @@ impl CollectionService {
         };
 
         let catalog = catalog_manager.default_catalog().await?;
-        // TD-CAT-2b (S3a): scope the asset under a tenant-prefixed namespace when
-        // the gate is on, so two tenants' identically-named namespaces don't
-        // collide on the bare key. Done once here, then every op below
-        // (namespace_exists / create / table_exists / get / drop / create_table)
-        // is consistently tenant-scoped.
-        let identifier = Self::tenant_scoped_identifier(
-            self.tenant_namespaces_on(),
-            Self::collection_tenant_id(collection).as_deref(),
-            crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-        );
+        // TD-COLLNAME-1: the entry is keyed by its owning tenant (namespace
+        // level 0), so two tenants' collections of one name are two entries.
+        // Every op below (namespace_exists / create / table_exists / get /
+        // create_table) uses this one key.
+        let identifier = Self::collection_asset_identifier(collection)?;
 
         if !catalog.namespace_exists(&identifier.namespace).await? {
             // TD-CAT-2a (audit gap G6): record the owning tenant on the persisted
-            // namespace via the tenant-aware constructor, instead of the
-            // tenant-less `create_namespace` that left `CatalogNamespace.tenant_id`
-            // = None. The tenant is derived the same way every storage/network
-            // boundary derives it (`collection_tenant_id`: `tenant:` tag / owner).
-            // Additive + inert until consumed: the only behavior-shifting reader,
-            // DrPathBuilder index-location resolution, is gated default-OFF
-            // (`PROXIMADB_INDEX_CATALOG_PATHS`), and catalog asset paths are still
-            // flat/name-keyed — so this records identity now for the
-            // tenant-prefixed-paths slice (TD-CAT-2b) without shifting any path.
-            // Without tenant-prefixed namespaces (TD-CAT-2b gate off) a
-            // namespace is shared by every tenant's collections, so it records
-            // no single owner even though the collection itself does.
-            let namespace_tenant = if self.tenant_namespaces_on() {
-                Self::collection_tenant_id(collection)
-            } else {
-                None
-            };
+            // namespace; level 0 of the key is that tenant.
             catalog
                 .create_namespace_for_tenant(
                     &identifier.namespace,
                     std::collections::HashMap::new(),
-                    namespace_tenant.as_deref(),
+                    identifier.namespace.first().map(String::as_str),
                 )
                 .await?;
         }
@@ -4008,29 +4050,18 @@ impl CollectionService {
             return Ok(());
         };
 
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(());
-        };
+        }
 
         let catalog = catalog_manager.default_catalog().await?;
         // TD-CAT-2b (S3a): mirror the write-side scoping so a drop targets the
         // same tenant-prefixed asset the upsert created.
-        let identifier = Self::tenant_scoped_identifier(
-            self.tenant_namespaces_on(),
-            Self::collection_tenant_id(collection).as_deref(),
-            crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-        );
+        let identifier = Self::collection_asset_identifier(collection)?;
         if catalog.table_exists(&identifier).await? {
             let _ = catalog.drop_table(&identifier, false).await?;
         }
         Ok(())
-    }
-
-    async fn collection_from_catalog_asset(&self, identifier: &str) -> Result<Option<Collection>> {
-        let Some(catalog_manager) = &self.catalog_manager else {
-            return Ok(None);
-        };
-        read_collection_asset(catalog_manager, identifier).await
     }
 
     async fn list_collections_from_catalog(&self) -> Result<Vec<Collection>> {
@@ -4137,42 +4168,79 @@ mod adr031_collection_id_tests {
 /// only the one `"default"` bucket (≤1 MB).
 const SYSCAT_CACHE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Read a single collection asset from the catalog by name-or-UUID. Free function
-/// (depends only on the catalog manager) so it can back BOTH the
+/// System-scope read of one collection asset by id or name (TD-COLLNAME-1).
+/// An id matches whoever owns it. A name matches the collections whose name
+/// denotes the same tenant-relative identifier (`x` and `default.x` alike);
+/// when several tenants hold it the lookup is an error, never a pick. Free
+/// function (depends only on the catalog manager) so it can back BOTH the
 /// `CollectionService` method and the hot-cache's inner source **without a
-/// self-referential `Arc` cycle** (the cache must not hold the service that holds
-/// the cache).
+/// self-referential `Arc` cycle** (the cache must not hold the service that
+/// holds the cache).
 async fn read_collection_asset(
     catalog_manager: &CatalogManager,
     identifier: &str,
 ) -> Result<Option<Collection>> {
-    if let Ok((catalog, table_id)) = catalog_manager.resolve_table(identifier).await
-        && catalog.table_exists(&table_id).await.unwrap_or(false)
-    {
-        let schema = catalog.get_table(&table_id).await?;
+    let collections = read_collections_from_catalog(catalog_manager).await?;
+    if let Some(collection) = collections.iter().find(|c| c.id == identifier) {
+        return Ok(Some(collection.clone()));
+    }
+    let wanted = proximadb_catalog::collection_keys::collection_name_identifier(identifier);
+    let mut named = collections.into_iter().filter(|collection| {
+        collection.config.as_ref().is_some_and(|config| {
+            proximadb_catalog::collection_keys::collection_name_identifier(&config.name) == wanted
+        })
+    });
+    let Some(first) = named.next() else {
+        return Ok(None);
+    };
+    let holders = 1 + named.count();
+    if holders > 1 {
+        anyhow::bail!(
+            "collection name '{identifier}' is held by {holders} tenants; a system lookup \
+             must name the collection by id (TD-COLLNAME-1)"
+        );
+    }
+    Ok(Some(first))
+}
+
+/// Tenant-scope read of one collection asset (TD-COLLNAME-1): a name is read
+/// from `tenant`'s own catalog key only; an id resolves only to a collection
+/// `tenant` owns. Another tenant's collection reads exactly like a missing one.
+async fn read_collection_asset_for_tenant(
+    catalog_manager: &CatalogManager,
+    tenant: &str,
+    identifier: &str,
+) -> Result<Option<Collection>> {
+    let tenant = proximadb_tenant::resolve_request_tenant(Some(tenant));
+    let catalog = match catalog_manager.default_catalog().await {
+        Ok(catalog) => catalog,
+        Err(_) => return Ok(None),
+    };
+    let key = proximadb_catalog::collection_keys::collection_key(identifier, &tenant);
+    if catalog.table_exists(&key).await.unwrap_or(false) {
+        let schema = catalog.get_table(&key).await?;
         match crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-            &table_id, &schema,
+            &key, &schema,
         ) {
-            Ok(Some(collection)) => return Ok(Some(collection)),
-            Ok(None) => {}
+            Ok(Some(collection))
+                if proximadb_tenant::collection_visible_to(&collection, Some(&tenant)) =>
+            {
+                return Ok(Some(collection));
+            }
+            Ok(_) => {}
             Err(error) => {
-                tracing::error!(table = ?table_id, %error, "unreadable collection catalog entry; skipped");
+                tracing::error!(table = ?key, %error, "unreadable collection catalog entry; skipped");
             }
         }
     }
-
-    for collection in read_collections_from_catalog(catalog_manager).await? {
-        if collection.id == identifier {
-            return Ok(Some(collection));
-        }
-        if let Some(config) = &collection.config
-            && config.name == identifier
-        {
-            return Ok(Some(collection));
-        }
-    }
-
-    Ok(None)
+    // Not a name this tenant holds: an id, resolved only to its own collection.
+    Ok(read_collections_from_catalog(catalog_manager)
+        .await?
+        .into_iter()
+        .find(|collection| {
+            collection.id == identifier
+                && proximadb_tenant::collection_visible_to(collection, Some(&tenant))
+        }))
 }
 
 /// List every collection asset across namespaces (the expensive 1+N+M path the
@@ -4664,7 +4732,6 @@ mod tests {
     async fn adopting_a_ddl_row_carries_the_creating_tenants_owner_onto_it() -> Result<()> {
         let (service, catalog_manager, _temp_dir) =
             catalog_service(Some(proximadb_tenant::TenantDeploymentMode::MultiTenant)).await?;
-        service.set_tenant_namespaces_for_test(true);
 
         // What pgwire does for tenant acme: the DDL writes the row, then the
         // collection port creates the backing collection in the same scope.
@@ -4761,7 +4828,6 @@ mod tests {
         // Another tenant's row at the identifier the request would adopt.
         let (service, catalog_manager, _temp_dir) =
             catalog_service(Some(TenantDeploymentMode::MultiTenant)).await?;
-        service.set_tenant_namespaces_for_test(true);
         let catalog = catalog_manager.default_catalog().await?;
         let taken = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "taken");
         let mut owned_row = proximadb_catalog::CatalogTableSchema::new("taken".to_string())
@@ -5901,7 +5967,6 @@ mod tests {
     #[tokio::test]
     async fn data_size_bytes_land_under_tenant_prefixed_namespaces() -> Result<()> {
         let env = crate::testing::collection_service_in_tempdir().await?;
-        env.set_tenant_namespaces_for_test(true);
         let mut config = collection_config("atrest_namespaced");
         config.owner = Some("tenant-a".to_string());
         assert!(env.create_collection(&config).await?.success);
@@ -6367,7 +6432,6 @@ mod tests {
         let service = CollectionService::new(StorageConfig::default())
             .await?
             .with_catalog_manager(catalog_manager);
-        service.set_tenant_namespaces_for_test(false);
         let config = CollectionConfig {
             name: "gperson".to_string(),
             dimension: 1,
@@ -6548,7 +6612,6 @@ mod tests {
             .with_catalog_manager(catalog_manager.clone());
         // Owner recording applies to tenant-prefixed namespaces (TD-CAT-2b);
         // a namespace shared by every tenant records no single owner.
-        service.set_tenant_namespaces_for_test(true);
 
         // A namespaced name → the upsert creates a brand-new namespace
         // `tdc2a_ns` (the tenant is recorded only on namespace creation, so the
@@ -6611,30 +6674,33 @@ mod tests {
         }
     }
 
-    /// A taken name comes back from the port as an "already exists" error,
-    /// which every surface maps to its conflict answer (REST 409); it was an
-    /// opaque "returned no collection" error, which REST answered with 500.
+    /// A name the tenant already holds comes back from the port as an "already
+    /// exists" error, which every surface maps to its conflict answer (REST
+    /// 409); it was an opaque "returned no collection" error, which REST
+    /// answered with 500. Names are unique per tenant (TD-COLLNAME-1): another
+    /// tenant creating that name gets its own collection.
     #[tokio::test]
     async fn port_create_of_a_taken_name_is_an_already_exists_error() -> Result<()> {
         use proximadb_runtime::CollectionPort;
         let (service, _dir) = service_with_catalog().await?;
-        CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
-            .await
-            .context("first create")?;
-        for tenant in ["acme", "globex"] {
-            let error = CollectionPort::create_collection(
-                &service,
-                scope_config("taken_name"),
-                Some(tenant),
-            )
-            .await
-            .expect_err("a taken name is refused");
-            let message = error.to_string();
-            assert!(
-                message.contains("already exists") && message.contains("taken_name"),
-                "{tenant}: {message}"
-            );
-        }
+        let acme =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
+                .await
+                .context("first create")?;
+        let error =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("acme"))
+                .await
+                .expect_err("a name the tenant holds is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("already exists") && message.contains("taken_name"),
+            "{message}"
+        );
+        let globex =
+            CollectionPort::create_collection(&service, scope_config("taken_name"), Some("globex"))
+                .await
+                .context("another tenant creates its own")?;
+        assert_ne!(acme.id, globex.id);
         Ok(())
     }
 
@@ -6791,40 +6857,16 @@ mod tests {
         Ok(())
     }
 
-    /// TD-CAT-2b (S3a): the pure scoping function prepends the tenant as
-    /// namespace level 0 only when enabled and a non-empty tenant is present.
-    #[test]
-    fn tenant_scoped_identifier_prepends_tenant_when_enabled() {
-        let base = TableIdentifier::new(vec!["default".to_string()], "t".to_string());
-
-        let scoped = CollectionService::tenant_scoped_identifier(true, Some("acme"), base.clone());
-        assert_eq!(
-            scoped.namespace,
-            vec!["acme".to_string(), "default".to_string()]
-        );
-        assert_eq!(scoped.name, "t");
-
-        // Off ⇒ unchanged; no tenant ⇒ unchanged; empty tenant ⇒ unchanged.
-        assert_eq!(
-            CollectionService::tenant_scoped_identifier(false, Some("acme"), base.clone())
-                .namespace,
-            vec!["default".to_string()]
-        );
-        assert_eq!(
-            CollectionService::tenant_scoped_identifier(true, None, base.clone()).namespace,
-            vec!["default".to_string()]
-        );
-        assert_eq!(
-            CollectionService::tenant_scoped_identifier(true, Some(""), base).namespace,
-            vec!["default".to_string()]
-        );
-    }
-
-    /// TD-CAT-2b (S3a): with the gate ON, two tenants creating an
-    /// identically-named namespace land under DISTINCT tenant-prefixed
-    /// namespaces — no collision on the bare key — each recording its own tenant.
+    /// TD-COLLNAME-1: a collection name is unique within its owning tenant.
+    /// Two tenants create `x` (and `shared.x`): each gets its own entry under
+    /// its own key, each resolves its own by name and by id, and neither
+    /// resolves the other's id (`None`: "not found", never "forbidden"). The
+    /// same tenant creating its name again is `COLLECTION_EXISTS`. A system
+    /// lookup by id resolves whoever owns it; by a name two tenants hold it is
+    /// an error, never a pick.
     #[tokio::test]
-    async fn tenant_namespaces_isolate_same_named_namespace() -> Result<()> {
+    async fn two_tenants_hold_one_name_and_each_resolves_only_its_own() -> Result<()> {
+        use proximadb_tenant::CollectionScope::{System, Tenant};
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().context("temp dir")?;
@@ -6838,55 +6880,239 @@ mod tests {
             .await
             .context("service")?
             .with_catalog_manager(catalog_manager.clone());
-        service.set_tenant_namespaces_for_test(true);
-
-        // Two collections in the SAME bare namespace `shared`, different tenants
-        // (distinct collection names — the service dedupes by name; it's the
-        // shared NAMESPACE that must not collide across tenants).
-        for tenant in ["acme", "globex"] {
-            let config = CollectionConfig {
-                name: format!("shared.{tenant}_tbl"),
-                dimension: 8,
-                primary_index: Some("default".to_string()),
-                auto_index_selection: Some(false),
-                tags: vec![format!("tenant:{tenant}")],
-                ..Default::default()
-            };
-            assert!(
-                service
-                    .create_collection(&config)
-                    .await
-                    .with_context(|| format!("create for {tenant}"))?
-                    .success
-            );
-        }
+        let config = |name: &str, tenant: &str| CollectionConfig {
+            name: name.to_string(),
+            dimension: 8,
+            primary_index: Some("default".to_string()),
+            auto_index_selection: Some(false),
+            tags: vec![format!("tenant:{tenant}")],
+            ..Default::default()
+        };
 
         let catalog = catalog_manager
             .default_catalog()
             .await
             .context("default catalog")?;
+        for name in ["x", "shared.x"] {
+            let mut ids = std::collections::HashMap::new();
+            for tenant in ["acme", "globex"] {
+                let created = service
+                    .create_collection(&config(name, tenant))
+                    .await
+                    .with_context(|| format!("create {name} for {tenant}"))?;
+                assert!(created.success, "{tenant} creates its own {name}");
+                ids.insert(tenant, created.collection.context("created")?.id);
+            }
+            assert_ne!(ids["acme"], ids["globex"]);
 
-        // Each tenant has its OWN `shared` namespace, recording its own tenant.
-        for tenant in ["acme", "globex"] {
-            let ns = catalog
-                .get_namespace(&[tenant.to_string(), "shared".to_string()])
+            for (tenant, other) in [("acme", "globex"), ("globex", "acme")] {
+                // Its own entry, under its own key, recording its own tenant.
+                let key = proximadb_catalog::collection_keys::collection_key(name, tenant);
+                assert_eq!(key.namespace.first().map(String::as_str), Some(tenant));
+                let entry = catalog.get_table(&key).await.context("own entry")?;
+                assert_eq!(
+                    entry.properties.get("collection.id"),
+                    Some(&ids[tenant]),
+                    "{tenant}'s key holds {tenant}'s collection"
+                );
+                let namespace = catalog.get_namespace(&key.namespace).await?;
+                assert_eq!(namespace.tenant_id.as_deref(), Some(tenant));
+
+                // By name and by its own id: its own collection.
+                for identifier in [name, ids[tenant].as_str()] {
+                    let own = service
+                        .resolve(Tenant(tenant), identifier)
+                        .await?
+                        .with_context(|| format!("{tenant} resolves {identifier}"))?;
+                    assert_eq!(own.id, ids[tenant], "{tenant} by {identifier}");
+                }
+                // The other tenant's id: not found, not the other's collection.
+                assert!(
+                    service
+                        .resolve(Tenant(tenant), &ids[other])
+                        .await?
+                        .is_none(),
+                    "{tenant} must not resolve {other}'s id"
+                );
+                // The request-path resolvers answer the same.
+                let ctx = service.request_tenant_context(Some(tenant))?;
+                assert_eq!(
+                    service
+                        .get_collection_with_tenant_context(name, ctx.as_ref())
+                        .await?
+                        .map(|c| c.id),
+                    Some(ids[tenant].clone())
+                );
+                assert!(
+                    service
+                        .get_collection_with_tenant_context(&ids[other], ctx.as_ref())
+                        .await?
+                        .is_none()
+                );
+
+                // System: by id, whoever owns it.
+                assert_eq!(
+                    service.resolve(System, &ids[tenant]).await?.map(|c| c.id),
+                    Some(ids[tenant].clone())
+                );
+            }
+            // The default tenant holds no collection of that name.
+            assert!(service.resolve(Tenant("default"), name).await?.is_none());
+            // System by a name two tenants hold: an error, never a pick.
+            let ambiguous = service
+                .resolve(System, name)
                 .await
-                .with_context(|| format!("get_namespace for {tenant}"))?;
-            assert_eq!(
-                ns.tenant_id.as_deref(),
-                Some(tenant),
-                "tenant-prefixed namespace records its owning tenant"
-            );
+                .expect_err("a system name lookup with two holders is an error");
+            assert!(ambiguous.to_string().contains("2 tenants"), "{ambiguous}");
+
+            // The same tenant taking its own name again is a conflict.
+            let again = service.create_collection(&config(name, "acme")).await?;
+            assert!(!again.success);
+            assert_eq!(again.error_code.as_deref(), Some("COLLECTION_EXISTS"));
         }
 
-        // The bare `shared` namespace was never created — no cross-tenant
-        // collision on the shared key.
-        assert!(
-            !catalog
-                .namespace_exists(&["shared".to_string()])
+        use proximadb_runtime::CollectionPort;
+        // TD-COLLNAME-1 review F1: with a sibling holding the same name, a
+        // tenant still deletes and updates ITS OWN collection by name — the
+        // action acts on the record the tenant scoping resolved, never
+        // re-resolves the name system-wide (which refuses on two holders).
+        {
+            let name = "shared_action";
+            let mut ids = std::collections::HashMap::new();
+            for tenant in ["acme", "globex"] {
+                let created = service.create_collection(&config(name, tenant)).await?;
+                assert!(created.success, "{tenant} creates {name}");
+                ids.insert(tenant, created.collection.expect("created").id);
+            }
+
+            // Delete by name: globex deletes its own; acme's survives.
+            let ctx = service.request_tenant_context(Some("globex"))?;
+            let deleted = service
+                .delete_collection_with_tenant_context(name, ctx.as_ref())
+                .await?;
+            assert!(
+                deleted.success,
+                "globex deletes its own {name}: {deleted:?}"
+            );
+            assert!(service.resolve(Tenant("globex"), name).await?.is_none());
+            assert!(
+                service.resolve(Tenant("acme"), name).await?.is_some(),
+                "acme's {name} survives globex's delete"
+            );
+
+            // Update by name through the port: acme updates its own.
+            CollectionPort::update_collection(&service, name, config(name, "acme"), Some("acme"))
                 .await
-                .context("bare namespace_exists")?,
-            "no bare `shared` namespace ⇒ tenants did not collide on the shared key"
+                .expect("acme updates its own collection by name");
+            let updated = service.resolve(Tenant("acme"), name).await?;
+            assert_eq!(
+                updated.and_then(|c| c.config).map(|c| c.dimension),
+                Some(config(name, "acme").dimension),
+            );
+
+            // Deleting by ID is unchanged: acme deletes its own by id.
+            let ctx = service.request_tenant_context(Some("acme"))?;
+            let deleted = service
+                .delete_collection_with_tenant_context(&ids["acme"], ctx.as_ref())
+                .await?;
+            assert!(deleted.success, "acme deletes by id: {deleted:?}");
+        }
+
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 review F4: `assign_owner_if_unattributed` moves the entry
+    /// FIRST and stamps the owner second, so a tenant that already holds the
+    /// name leaves the source entry untouched (unattributed at its key). The
+    /// old order stamped the new owner at the OLD key first and only then
+    /// tried to move — a taken target stranded a stamped, misplaced entry the
+    /// boot check refuses and `rekey-collections` refuses forever.
+    #[tokio::test]
+    async fn owner_backfill_taken_target_leaves_the_entry_unstamped() -> Result<()> {
+        use proximadb_tenant::CollectionScope::Tenant;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().context("temp dir")?;
+        let temp_path = format!("file://{}", temp_dir.path().display());
+        let catalog_manager = Arc::new(CatalogManager::new());
+        catalog_manager
+            .create_native_catalog("default", &temp_path)
+            .await
+            .context("xcatalog")?;
+        let service = CollectionService::new(StorageConfig::default())
+            .await
+            .context("service")?
+            .with_catalog_manager(catalog_manager.clone());
+        let catalog = catalog_manager.default_catalog().await?;
+        let config = |name: &str, tenant: &str| CollectionConfig {
+            name: name.to_string(),
+            dimension: 8,
+            primary_index: Some("default".to_string()),
+            auto_index_selection: Some(false),
+            tags: vec![format!("tenant:{tenant}")],
+            ..Default::default()
+        };
+
+        // An unattributed collection under the default tenant's key.
+        let mut unattributed = config("adopt_me", "default");
+        unattributed.tags.clear();
+        let created = service.create_collection(&unattributed).await?;
+        assert!(created.success, "default creates adopt_me");
+
+        // The tenant already holds that name.
+        let taken = service
+            .create_collection(&config("adopt_me", "acme"))
+            .await?;
+        assert!(taken.success, "acme holds adopt_me");
+
+        // The backfill declines without stamping or moving anything.
+        let assigned = service
+            .assign_owner_if_unattributed("adopt_me", "acme")
+            .await?;
+        assert!(!assigned, "the backfill declines a taken target");
+
+        // The entry is exactly where it was, with no owner recorded.
+        let from = proximadb_catalog::collection_keys::collection_key("adopt_me", "default");
+        let schema = catalog.get_table(&from).await?;
+        assert_eq!(
+            schema.properties.get("collection.id").map(String::as_str),
+            Some(created.collection.as_ref().expect("created").id.as_str()),
+        );
+        assert!(
+            !schema.properties.contains_key("owner"),
+            "no owner was stamped at the old key"
+        );
+        // And the catalog is boot-clean: nothing misplaced anywhere.
+        let misplaced =
+            proximadb_catalog::collection_keys::misplaced_collection_entries(catalog.as_ref())
+                .await?;
+        assert!(
+            misplaced.is_empty(),
+            "a declined backfill must not strand a misplaced entry: {misplaced:?}"
+        );
+
+        // Control: with the name FREE, the same call succeeds and moves the
+        // entry (the positive shape the decline protects).
+        let mut unattributed2 = config("adopt_me_later", "default");
+        unattributed2.tags.clear();
+        assert!(service.create_collection(&unattributed2).await?.success);
+        let assigned = service
+            .assign_owner_if_unattributed("adopt_me_later", "globex")
+            .await?;
+        assert!(assigned, "the backfill claims a free name");
+        assert!(
+            service
+                .resolve(Tenant("globex"), "adopt_me_later")
+                .await?
+                .is_some(),
+            "the moved entry resolves for its new owner"
+        );
+        assert!(
+            service
+                .resolve(Tenant("default"), "adopt_me_later")
+                .await?
+                .is_none(),
+            "the default tenant no longer resolves the moved entry"
         );
 
         Ok(())
@@ -6910,7 +7136,6 @@ mod tests {
             .await
             .context("service")?
             .with_catalog_manager(catalog_manager.clone());
-        service.set_tenant_namespaces_for_test(true);
 
         // Provision twice — the second call must be a safe no-op.
         service
@@ -6934,45 +7159,6 @@ mod tests {
             ns.tenant_id.as_deref(),
             Some("acme"),
             "provisioned system namespace records its owning tenant"
-        );
-
-        Ok(())
-    }
-
-    /// TD-SC-4 (S4): with tenant namespaces off (single-tenant deployments),
-    /// provisioning is a no-op — no per-tenant skeleton is created.
-    #[tokio::test]
-    async fn provision_tenant_system_catalog_noop_when_gate_off() -> Result<()> {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().context("temp dir")?;
-        let temp_path = format!("file://{}", temp_dir.path().display());
-        let catalog_manager = Arc::new(CatalogManager::new());
-        catalog_manager
-            .create_native_catalog("default", &temp_path)
-            .await
-            .context("xcatalog")?;
-        let service = CollectionService::new(StorageConfig::default())
-            .await
-            .context("service")?
-            .with_catalog_manager(catalog_manager.clone());
-        service.set_tenant_namespaces_for_test(false);
-
-        service
-            .provision_tenant_system_catalog("acme")
-            .await
-            .context("provision (gate off)")?;
-
-        let catalog = catalog_manager
-            .default_catalog()
-            .await
-            .context("default catalog")?;
-        assert!(
-            !catalog
-                .namespace_exists(&["acme".to_string(), "default".to_string()])
-                .await
-                .context("namespace_exists")?,
-            "gate off ⇒ provisioning creates nothing"
         );
 
         Ok(())
@@ -8725,13 +8911,15 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         config: crate::proto::proximadb_v1::CollectionConfig,
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::Collection> {
-        // Scoped to the request tenant (no tenant ⇒ deny).
-        if self.collection_for_tenant(id, tenant_id).await?.is_none() {
-            return Err(
-                proximadb_search_types::client_argument::CollectionNotFound::new(id).into(),
-            );
-        }
-        let resp = CollectionService::update_collection(self, id, Some(config)).await?;
+        // Scoped to the request tenant (no tenant ⇒ deny). TD-COLLNAME-1
+        // (review F1): the update must act on the record the tenant scoping
+        // resolved (by id) — re-resolving the caller's identifier system-wide
+        // would refuse when another tenant holds the same name.
+        let target = self
+            .collection_for_tenant(id, tenant_id)
+            .await?
+            .ok_or(proximadb_search_types::client_argument::CollectionNotFound::new(id))?;
+        let resp = CollectionService::update_collection(self, &target.id, Some(config)).await?;
         resp.collection.ok_or_else(|| {
             anyhow::anyhow!(
                 "update_collection returned no collection: error_code={:?}",
@@ -8793,15 +8981,11 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         let Some(collection) = self.get_collection(id, tenant_id).await? else {
             return Ok(());
         };
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(());
-        };
+        }
         let catalog = catalog_manager.default_catalog().await?;
-        let identifier = Self::tenant_scoped_identifier(
-            self.tenant_namespaces_on(),
-            Self::collection_tenant_id(&collection).as_deref(),
-            crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-        );
+        let identifier = Self::collection_asset_identifier(&collection)?;
         // TD-CATREPLACE-1 (review m4): fail closed. The canonical columns are
         // the schema authority; silently dropping them while reporting success
         // (which the old best-effort no-op did once the caller reordered to
@@ -8855,15 +9039,11 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         let Some(collection) = self.get_collection(id, tenant_id).await? else {
             return Ok(None);
         };
-        let Some(config) = collection.config.as_ref() else {
+        if collection.config.is_none() {
             return Ok(None);
-        };
+        }
         let catalog = catalog_manager.default_catalog().await?;
-        let identifier = Self::tenant_scoped_identifier(
-            self.tenant_namespaces_on(),
-            Self::collection_tenant_id(&collection).as_deref(),
-            crate::storage::metadata::collection_mapping::collection_table_identifier(config),
-        );
+        let identifier = Self::collection_asset_identifier(&collection)?;
         if !catalog.table_exists(&identifier).await.unwrap_or(false) {
             return Ok(None);
         }

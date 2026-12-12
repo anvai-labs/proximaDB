@@ -1058,64 +1058,20 @@ pub(crate) async fn resolve_collection_from_catalog(
 }
 
 /// [`resolve_collection_from_catalog`] carrying the collection's catalog
-/// properties alongside (TD-COMPACT-15) — same resolution order (table-name
-/// fast path, then id/name scan), same `["default"]`-guaranteed namespace
-/// walk.
+/// properties alongside (TD-COMPACT-15).
+///
+/// TD-COLLNAME-1 (review F3): matches by the collection's object id ONLY.
+/// The former bare-key fast path (`resolve_table(name)` = `default.{name}`)
+/// resolved the DEFAULT tenant's same-named entry once every entry moved
+/// under its owning tenant's key, and the name match in the scan had the
+/// same cross-tenant shape. Every caller passes a collection id (the WAL,
+/// the flush materializer, the path resolver); a caller that only holds a
+/// name resolves it in its tenant first (see
+/// `CollectionService::resolve`).
 pub(crate) async fn resolve_collection_meta_from_catalog(
     collection_id: &str,
 ) -> Option<CatalogCollectionMeta> {
-    let global = get_global_catalog();
-    let catalog_manager = global.read().await.clone()?;
-
-    // Fast path: the identifier is a fully-qualified table name.
-    if let Ok((catalog, table_id)) = catalog_manager.resolve_table(collection_id).await
-        && catalog.table_exists(&table_id).await.unwrap_or(false)
-        && let Ok(schema) = catalog.get_table(&table_id).await
-        && let Ok(Some(collection)) =
-            crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-                &table_id, &schema,
-            )
-    {
-        // MOVED, not cloned: `schema` is owned here, so a caller that only
-        // wants the collection (the WAL batch-write path, path resolution)
-        // pays nothing for the properties (#2418 review round 9).
-        return Some(CatalogCollectionMeta {
-            collection,
-            properties: schema.properties,
-        });
-    }
-
-    // Fallback: the identifier is an opaque collection id. Scan the catalog and
-    // match by id or name. TD-FLUSH-8: use the `["default"]`-guaranteed namespace
-    // walk so this agrees with the write path even when `list_namespaces(None)`
-    // omits `["default"]`.
-    let catalog = catalog_manager.default_catalog().await.ok()?;
-    for namespace in catalog_default_namespaces(catalog.as_ref()).await {
-        let Ok(table_ids) = catalog.list_tables(&namespace).await else {
-            continue;
-        };
-        for table_id in table_ids {
-            let Ok(schema) = catalog.get_table(&table_id).await else {
-                continue;
-            };
-            if let Ok(Some(collection)) =
-                crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-                    &table_id, &schema,
-                )
-                && (collection.id == collection_id
-                    || collection
-                        .config
-                        .as_ref()
-                        .is_some_and(|cfg| cfg.name == collection_id))
-            {
-                return Some(CatalogCollectionMeta {
-                    collection,
-                    properties: schema.properties, // moved, see the fast path
-                });
-            }
-        }
-    }
-    None
+    resolve_collection_meta_by_id_from_catalog(collection_id).await
 }
 
 /// A catalog-resolved collection PLUS its policy properties (TD-COMPACT-15):
@@ -3962,6 +3918,131 @@ mod optimization_validation_tests {
         debug!("   Batch hint: {:?}", context.batch_size_hint);
         debug!("   Priority: {:?}", context.priority);
         debug!("🎉 Context contains all required metadata for background operations!");
+    }
+}
+
+#[cfg(test)]
+mod td_collname_meta_resolution_tests {
+    use super::{resolve_collection_meta_by_id_from_catalog, resolve_collection_meta_from_catalog};
+    use crate::storage::persistence::write_ahead_log::set_global_catalog;
+    use std::sync::Arc;
+
+    /// TD-COLLNAME-1 review F3: `resolve_collection_meta_from_catalog` matches
+    /// by the collection's object id only. A NAME must not resolve through the
+    /// bare-key fast path (`default.{name}`) — after PR-1 that key is the
+    /// DEFAULT tenant's entry, so a name lookup would hand the default
+    /// tenant's metadata to another tenant's flush. With two tenants holding
+    /// `x`, by-name is `None` and by-id resolves each tenant's own.
+    #[tokio::test]
+    async fn meta_resolution_matches_by_id_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(crate::catalog::CatalogManager::new());
+        manager
+            .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
+            .await
+            .expect("catalog");
+        manager
+            .set_default_catalog("default")
+            .await
+            .expect("default");
+
+        let catalog = manager.default_catalog().await.expect("catalog");
+        use proximadb_catalog::collection_keys::COLLECTION_NAME_PROPERTY;
+        use proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY;
+        for (key, name, id, tags) in [
+            (
+                proximadb_catalog::TableIdentifier::new(
+                    vec!["default".to_string()],
+                    "x".to_string(),
+                ),
+                "x",
+                "101",
+                None,
+            ),
+            (
+                proximadb_catalog::TableIdentifier::new(
+                    vec!["acme".to_string(), "default".to_string()],
+                    "x".to_string(),
+                ),
+                "x",
+                "102",
+                Some("tenant:acme"),
+            ),
+        ] {
+            if !catalog.namespace_exists(&key.namespace).await.expect("ns") {
+                let tenant = key.namespace.first().map(String::as_str);
+                catalog
+                    .create_namespace_for_tenant(&key.namespace, Default::default(), tenant)
+                    .await
+                    .expect("ns for tenant");
+            }
+            let mut schema = proximadb_catalog::CatalogTableSchema::new(key.name.clone())
+                .with_column(proximadb_catalog::CatalogColumn::new(
+                    1,
+                    "id",
+                    proximadb_data_model::ProximaType::Int64,
+                ));
+            schema
+                .properties
+                .insert(COLLECTION_ID_PROPERTY.to_string(), id.to_string());
+            schema
+                .properties
+                .insert(COLLECTION_NAME_PROPERTY.to_string(), name.to_string());
+            // The reader accepts an entry only when the collection writer
+            // recorded it (provenance marker) or the object id IS the
+            // collection id. The backend allocates its own object id on
+            // create, so the fixture proves itself the FIRST way.
+            schema.properties.insert(
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_PROPERTY.to_string(),
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_VALUE.to_string(),
+            );
+            // The reader also classifies the asset: a collection entry carries
+            // the collection asset kind.
+            schema
+                .properties
+                .insert("asset.kind".to_string(), "collection".to_string());
+            if let Some(tags) = tags {
+                schema
+                    .properties
+                    .insert("tags".to_string(), tags.to_string());
+            }
+            catalog.create_table(&key, schema).await.expect("table");
+        }
+
+        unsafe { crate::storage::persistence::write_ahead_log::reset_global_wal_state_for_tests() };
+        set_global_catalog(manager).await;
+
+        // By NAME: nothing resolves — names are per-tenant and this resolver
+        // is id-only.
+        assert!(
+            resolve_collection_meta_from_catalog("x").await.is_none(),
+            "a bare name must not resolve any tenant's entry"
+        );
+
+        // By ID: each tenant's own entry.
+        let default_meta = resolve_collection_meta_by_id_from_catalog("101")
+            .await
+            .expect("the default tenant's x resolves by id");
+        assert_eq!(default_meta.collection.id, "101");
+        let acme_meta = resolve_collection_meta_by_id_from_catalog("102")
+            .await
+            .expect("acme's x resolves by id");
+        assert_eq!(acme_meta.collection.id, "102");
+        assert_eq!(
+            acme_meta
+                .collection
+                .config
+                .as_ref()
+                .map(|c| c.name.as_str()),
+            Some("x")
+        );
+        // The unified entry point agrees with the by-id one.
+        let via_entry = resolve_collection_meta_from_catalog("102")
+            .await
+            .expect("entry point is id-only");
+        assert_eq!(via_entry.collection.id, "102");
+
+        unsafe { crate::storage::persistence::write_ahead_log::reset_global_wal_state_for_tests() };
     }
 }
 

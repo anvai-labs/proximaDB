@@ -56,84 +56,12 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 /// Backwards-compat alias for [`SstCompactionTask`].
 pub type CompactionTask = SstCompactionTask;
-
-/// TD-PRECISE-GLOBAL: process-global `CanonicalPrecisionResolver`, set ONCE at
-/// boot (database.rs) and consulted by EVERY `Compaction` as the fallback when
-/// its per-instance resolver is unset. This closes the "wrong instance" wiring
-/// defect: the SST engine creates a fresh `Compaction` per collection (each with
-/// its own empty resolver), and the boot-time `storage_engine
-/// .compaction_manager().set_precision_resolver(..)` targeted the StorageEngine's
-/// idle instance — so fp16/bf16/int8 collections silently degraded to fp32 at
-/// compaction. A global (same pattern as `GLOBAL_SST_AXIS_MANAGER` /
-/// `GLOBAL_WARM_TIER_CACHES` in core.rs) reaches every per-collection Compaction
-/// without per-instance wiring. Per-instance wiring (`set_precision_resolver` /
-/// `with_precision_resolver`) still takes precedence for tests/overrides.
-static GLOBAL_PRECISION_RESOLVER: std::sync::OnceLock<
-    Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-> = std::sync::OnceLock::new();
-
-/// Test-binary override, consulted BEFORE the set-once global: under
-/// `cargo test --lib` every test shares one process, so whichever test (or
-/// in-process database boot) arms the OnceLock first would otherwise pin its
-/// catalog against every other precision-asserting test. In the test binary
-/// a setter that loses the OnceLock race swaps this slot instead (last
-/// setter wins); the production binary keeps first-wins semantics.
-#[cfg(test)]
-static GLOBAL_PRECISION_RESOLVER_TEST: std::sync::Mutex<
-    Option<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>>,
-> = std::sync::Mutex::new(None);
-
-/// Set the process-global precision resolver (first writer wins; idempotent
-/// thereafter — mirrors the OnceLock registry pattern). Called once at boot.
-pub fn set_global_precision_resolver(
-    resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-) {
-    if GLOBAL_PRECISION_RESOLVER
-        .set(Arc::clone(&resolver))
-        .is_err()
-    {
-        // Already armed. In the test binary, re-arm the override slot so a
-        // shared-process test can install its own catalog; in production the
-        // original first-wins arm stands.
-        #[cfg(test)]
-        {
-            if let Ok(mut slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-                *slot = Some(resolver);
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let _ = resolver;
-        }
-    }
-}
-
-/// The process-global precision resolver, if boot armed one.
-pub fn get_global_precision_resolver()
--> Option<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>> {
-    #[cfg(test)]
-    if let Ok(slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-        if let Some(resolver) = slot.as_ref() {
-            return Some(Arc::clone(resolver));
-        }
-    }
-    GLOBAL_PRECISION_RESOLVER.get().cloned()
-}
-
-/// Test-only: drop a test-armed override so later shared-process tests fall
-/// back to the boot-armed global again.
-#[cfg(test)]
-pub fn clear_global_precision_resolver_for_tests() {
-    if let Ok(mut slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-        *slot = None;
-    }
-}
 
 /// Stage-boundary process-RSS checkpoints for the unified compaction pipeline
 /// (memory-holder triage: the PAX writer's own peak buffer is ~65 MB while the
@@ -614,18 +542,6 @@ pub struct Compaction {
     /// read — reporting a real multi-segment collapse as `passes: 0,
     /// bytes_read: 0` (#2418 review round 22). Eviction skips awaited keys.
     awaited_outcomes: Arc<tokio::sync::RwLock<std::collections::HashSet<String>>>,
-    /// Set-once resolver — initialized after bootstrap once the catalog
-    /// handle becomes available (the storage engine constructs Compaction
-    /// before SharedServices does, so the resolver can't be injected at
-    /// construction time). When initialized, `check_compaction_needed`
-    /// populates the produced `SstCompactionTask.precision_hint` from
-    /// `resolver.resolve(table_id)` so the writer reconstitution sites
-    /// coerce records to the collection's canonical precision before
-    /// flushing. When unset, `precision_hint` stays `None` (records keep
-    /// whatever precision the VectorRecord intermediate hands them —
-    /// always fp32 today).
-    precision_resolver:
-        Arc<OnceCell<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>>>,
     // manifest: Option<Arc<super::SstManifest>>, // Removed - using directory discovery
     /// TD-COMPACT-8 / TD-COMPACT-6 (ADR-076 D1): per-collection
     /// `training_in_flight` guard, shared (same `Arc`) with the `SstEngine`
@@ -876,7 +792,6 @@ impl Compaction {
             filesystem_factory,
             spill_scratch_owner,
             compaction_orchestrator: orchestrator,
-            precision_resolver: Arc::new(OnceCell::new()),
             // TD-COMPACT-6 D1: disconnected empty set until
             // `set_training_in_flight` links this instance to the owning
             // `SstEngine`'s guard (done in core.rs before `start_workers`).
@@ -915,91 +830,13 @@ impl Compaction {
         }
     }
 
-    /// Attach a `CanonicalPrecisionResolver` so produced `SstCompactionTask`s
-    /// carry `precision_hint = Some(target)` for fp16 / non-fp32 collections.
-    /// Without this, all tasks ship with `precision_hint: None` and
-    /// compaction writes records at whatever precision the VectorRecord
-    /// intermediate produced (today: always fp32).
-    ///
-    /// Maps `collection_id` strings to `TableIdentifier` using the same
-    /// convention as `CollectionManager::collection_table_identifier`:
-    /// `TableIdentifier::parse(id)`, with unqualified names defaulting
-    /// to the `"default"` namespace.
-    ///
-    /// Builder form — consumes self. For post-construction injection
-    /// (the bootstrap path, where Compaction is wrapped in `Arc` before
-    /// the catalog handle becomes available), use
-    /// [`Self::set_precision_resolver`].
-    pub fn with_precision_resolver(
-        self,
-        resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    ) -> Self {
-        // Best-effort init; the resolver is the first one set in this
-        // construction path so a duplicate-set is a programming error.
-        let _ = self.precision_resolver.set(resolver);
-        self
-    }
-
-    /// Post-construction setter for the canonical-precision resolver.
-    /// Works through `Arc<Compaction>`, so bootstrap code that builds
-    /// the catalog handle after the storage engine has already wrapped
-    /// Compaction in `Arc` can still wire the resolver.
-    ///
-    /// Returns `Err` if the resolver was already set (typically: a
-    /// bootstrap-ordering bug — there should only be one
-    /// `with_precision_resolver` or `set_precision_resolver` call per
-    /// Compaction instance).
-    pub fn set_precision_resolver(
-        &self,
-        resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    ) -> std::result::Result<
-        (),
-        tokio::sync::SetError<
-            Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-        >,
-    > {
-        self.precision_resolver.set(resolver)
-    }
-
-    /// Existing catalog-name adapter for callers that have not yet migrated
-    /// canonical precision into the resolved collection scope. New compaction
-    /// tasks receive the precision at flush admission and do not carry this
-    /// string representation through the worker queue.
-    fn collection_to_table_identifier(collection: &str) -> proximadb_catalog::TableIdentifier {
-        let parsed = proximadb_catalog::TableIdentifier::parse(collection);
-        if parsed.namespace.is_empty() {
-            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], parsed.name)
-        } else {
-            parsed
-        }
-    }
-
-    /// Resolve canonical precision through the pre-existing catalog-name
-    /// adapter. This remains for non-flush callers while the v1 metadata DTO is
-    /// retired; admitted flush/compaction work carries a native precision hint.
-    pub async fn resolve_precision_hint(
-        &self,
-        collection: &str,
-    ) -> Option<proximadb_records::EmbeddingScalarType> {
-        let resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver> =
-            if let Some(resolver) = self.precision_resolver.get() {
-                Arc::clone(resolver)
-            } else {
-                get_global_precision_resolver()?
-            };
-        let table_id = Self::collection_to_table_identifier(collection);
-        match resolver.resolve(&table_id).await {
-            Ok(precision) => Some(precision),
-            Err(error) => {
-                warn!(
-                    collection,
-                    %error,
-                    "compaction: precision resolver failed; falling back to fp32"
-                );
-                None
-            }
-        }
-    }
+    // TD-COLLNAME-1 review round 2 (F2): the former bare-key precision mirror
+    // (`collection_to_table_identifier` + `resolve_precision_hint` + the
+    // per-instance/global resolver plumbing) is retired. It had no production
+    // callers and resolved the DEFAULT tenant's same-named entry once every
+    // entry moved under its tenant key. Admitted flush/compaction work carries
+    // the precision from the tenant-resolved collection config
+    // (`precision_hint` parameter, stamped in sst/trait_impl.rs and flush/mod.rs).
 
     // Quantization sorting now handled by unified compute module
     pub async fn with_quantization_sorting(mut self) -> Result<Self> {

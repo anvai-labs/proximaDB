@@ -3403,14 +3403,18 @@ pub struct ResumeResponse {
     pub in_memory_index: bool,
 }
 
-/// 404 a missing collection (tenant-scoped) before mutating index state.
+/// Resolve a collection (tenant-scoped) or 404. TD-COLLNAME-1 review round 2:
+/// callers act on the returned record — a name from the URL must not be
+/// re-resolved system-wide after the scoped check.
 async fn ensure_collection_exists(
     state: &AppState,
     collection_id: &str,
     tenant: &TenantContext,
-) -> ApiResult<()> {
-    get_collection_for_tenant(state, collection_id, tenant).await?;
-    Ok(())
+) -> ApiResult<crate::proto::proximadb_v1::Collection> {
+    let resp = get_collection_for_tenant(state, collection_id, tenant).await?;
+    resp.collection
+        .filter(|collection| !collection.id.is_empty())
+        .ok_or_else(|| ApiError::CollectionNotFound(collection_id.to_string()))
 }
 
 // `PATCH /api/v2/collections/{id}/properties` was REMOVED (#2419 review
@@ -3524,7 +3528,10 @@ pub async fn post_collection_suspend_v2(
         ));
     }
     require_recall_admin(user_context.as_ref().map(|e| &e.0), "suspend")?;
-    ensure_collection_exists(&state, &collection_id, &tenant).await?;
+    // The index state is keyed by the collection's canonical id (TD-COLLNAME-1
+    // review round 2): suspend the record the tenant resolved, not the raw
+    // URL-path identifier.
+    let collection = ensure_collection_exists(&state, &collection_id, &tenant).await?;
 
     let Some(axis) = crate::storage::engines::sst::core::get_sst_axis_manager() else {
         return Err(ApiError::NotImplemented(
@@ -3532,7 +3539,7 @@ pub async fn post_collection_suspend_v2(
                 .to_string(),
         ));
     };
-    axis.suspend_collection(&collection_id)
+    axis.suspend_collection(&collection.id)
         .await
         .map_err(|e| ApiError::Internal(format!("suspend '{collection_id}': {e:#}")))?;
     info!("V2 API: suspended collection '{}'", collection_id);

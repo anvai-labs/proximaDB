@@ -2366,12 +2366,35 @@ impl Catalog for NativeCatalog {
         // ADR-031 O1 + TD-181 P1: object_id is preserved across rename
         // (metadata-only); repoint the reverse + forward index to the new
         // identifier and persist. The new copy is already on disk (authority).
-        if let Some(oid) = meta.schema.object_id {
-            self.index_rename_table(oid, from, to).await?;
+        //
+        // TD-COLLNAME-1 review F6: the steps after the save are CHECKED — a
+        // failed index repoint (or an unremovable old copy) would leave a
+        // duplicate entry that a later re-key refuses forever, so it rolls
+        // the new copy back and reports the error instead of reporting a
+        // move that only half happened.
+        if let Some(oid) = meta.schema.object_id
+            && let Err(e) = self.index_rename_table(oid, from, to).await
+        {
+            self.io_remove_file(&Self::table_metadata_rel(to)).await;
+            self.tables.write().await.remove(&to.to_fqn());
+            self.cache.invalidate_table_in_catalog(&self.name, to);
+            return Err(anyhow!(
+                "rename '{from}' -> '{to}' failed while repointing the object-id                  index; the new copy was rolled back and the table remains at                  '{from}': {e}"
+            ));
         }
 
         // Delete old location (best-effort; the new copy is already persisted).
-        self.io_remove_file(&Self::table_metadata_rel(from)).await;
+        let old_removed = self.io_remove_file(&Self::table_metadata_rel(from)).await;
+        if !old_removed {
+            // The new copy and the index are in place, so reads are correct;
+            // the stale old file only means a later recovery scan could see
+            // the table twice. Surface it rather than fail the move.
+            tracing::warn!(
+                from = %from,
+                to = %to,
+                "rename: the old table copy could not be removed; the catalog                  serves the new key and the stale copy at the old key should                  be cleaned up manually"
+            );
+        }
 
         // Update in-memory cache
         self.tables.write().await.remove(&from.to_fqn());

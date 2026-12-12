@@ -201,11 +201,9 @@ impl EmbeddingDrainer {
     /// `canonical_embedding_precision`. Without this, records flow
     /// through as fp32 regardless of the collection's setting.
     ///
-    /// The drainer maps a `target_collection: String` to a
-    /// `TableIdentifier` using the same convention as
-    /// `CollectionManager::collection_table_identifier`:
-    /// `TableIdentifier::parse(name)`, with unqualified names defaulting
-    /// to the `"default"` namespace.
+    /// The drainer maps each payload to its collection's catalog key through
+    /// `proximadb_catalog::collection_keys::collection_key` — the payload's
+    /// tenant scopes the name, per TD-COLLNAME-1.
     pub fn with_precision_resolver(
         mut self,
         resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
@@ -214,20 +212,19 @@ impl EmbeddingDrainer {
         self
     }
 
-    /// Map a drainer-side `target_collection` string to the catalog
-    /// `TableIdentifier`. Mirrors
-    /// `src/services/collection/manager.rs:collection_table_identifier`
-    /// so the resolver hits the same key the manager wrote on
-    /// collection creation.
+    /// Map a drainer-side payload to the catalog key of the collection it
+    /// targets: the payload's tenant scopes the name (TD-COLLNAME-1 review F2)
+    /// through the one shared key rule — never a bare-key mirror, which after
+    /// PR-1 resolves the DEFAULT tenant's same-named entry.
     fn collection_to_table_identifier(
-        target_collection: &str,
+        payload: &EmbedIngestPayload,
     ) -> proximadb_catalog::TableIdentifier {
-        let parsed = proximadb_catalog::TableIdentifier::parse(target_collection);
-        if parsed.namespace.is_empty() {
-            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], parsed.name)
+        let tenant = if payload.tenant_id.is_empty() {
+            proximadb_tenant::DEFAULT_TENANT
         } else {
-            parsed
-        }
+            payload.tenant_id.as_str()
+        };
+        proximadb_catalog::collection_keys::collection_key(&payload.target_collection, tenant)
     }
 
     /// Spawn the drainer onto the current tokio runtime. Returns the
@@ -522,7 +519,7 @@ impl EmbeddingDrainer {
         payload: &EmbedIngestPayload,
     ) -> Option<proximadb_records::EmbeddingScalarType> {
         let resolver = self.precision_resolver.as_ref()?;
-        let table_id = Self::collection_to_table_identifier(&payload.target_collection);
+        let table_id = Self::collection_to_table_identifier(payload);
         match resolver.resolve(&table_id).await {
             Ok(precision) => Some(precision),
             Err(e) => {
@@ -1406,7 +1403,18 @@ mod tests {
         cat.create_namespace(&["default".to_string()], HashMap::new())
             .await
             .unwrap();
-        let table_id = TableIdentifier::new(vec!["default".to_string()], "fp16_docs");
+        // TD-COLLNAME-1: the entry lives at the PAYLOAD tenant's key — the
+        // drainer scopes the collection name by `payload.tenant_id`.
+        cat.create_namespace(
+            &["tenant-fp16".to_string(), "default".to_string()],
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let table_id = TableIdentifier::new(
+            vec!["tenant-fp16".to_string(), "default".to_string()],
+            "fp16_docs",
+        );
         let mut schema = CatalogTableSchema {
             name: "fp16_docs".to_string(),
             ..Default::default()
@@ -1422,7 +1430,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let producer = queue.producer();
         let payload = EmbedIngestPayload {
-            target_collection: "fp16_docs".to_string(), // unqualified → default namespace
+            target_collection: "fp16_docs".to_string(), // scoped by the payload tenant
             tenant_id: "tenant-fp16".to_string(),
             embedding_route_identity: (&route).into(),
             expected_dimension: 3,
