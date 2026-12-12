@@ -314,25 +314,11 @@ async fn comments_and_parentheses_do_not_change_what_a_statement_is() {
         format!("/* a /* nested */ b */ SELECT id FROM {table}"),
         format!("(SELECT id FROM {table})"),
         format!("((SELECT id FROM {table}))"),
+        "-- c\nSELECT 1".to_owned(),
+        "/* c */ SELECT 1".to_owned(),
+        "(SELECT 1)".to_owned(),
     ] {
         let sql = sql.as_str();
-        let messages = client
-            .simple_query(sql)
-            .await
-            .unwrap_or_else(|e| panic!("{sql:?}: {e:?}"));
-        assert_eq!(
-            simple_rows(&messages),
-            vec![vec![Some("1".to_string())]],
-            "{sql:?}"
-        );
-        let rows = client
-            .query(sql, &[])
-            .await
-            .unwrap_or_else(|e| panic!("{sql:?} (extended): {e:?}"));
-        assert_eq!(rows.len(), 1, "{sql:?} (extended)");
-    }
-    // FROM-less SELECTs with leading comments or parentheses over both protocols.
-    for sql in ["-- c\nSELECT 1", "/* c */ SELECT 1", "(SELECT 1)"] {
         let messages = client
             .simple_query(sql)
             .await
@@ -2039,6 +2025,41 @@ fn show(answer: &Answer) -> String {
     format!("{answer:?}")
 }
 
+/// Check driver probes on both wire protocols, including a paged portal.
+async fn check_session_answer(
+    client: &tokio_postgres::Client,
+    conn: &mut RawConn,
+    sql: &str,
+    column: &str,
+    value: &str,
+    failures: &mut Vec<String>,
+) {
+    let described = ask!(
+        conn,
+        parse(sql, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        describe(b'P'),
+        execute()
+    );
+    let limited = ask!(
+        conn,
+        parse(sql, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        execute_with_limit(1)
+    );
+    for (path, answer, shapes) in [
+        ("extended", described, 2),
+        ("row-limited", limited, 1),
+        ("simple", simple(client, sql).await, 1),
+    ] {
+        if let Err(failure) = one_value(&answer, column, value, shapes) {
+            failures.push(format!("{path} {sql:?}: {failure}"));
+        }
+    }
+}
+
 /// The one-value statements drivers send are answered whole, however they
 /// are written: schema-qualified (`SELECT pg_catalog.version()`, SQLAlchemy's
 /// and psycopg 2's startup query) and with an alias (`AS v`), with the alias as
@@ -2080,31 +2101,7 @@ async fn the_one_value_statements_drivers_send_accept_a_qualification_and_an_ali
             "postgres",
         ),
     ] {
-        let extended = ask!(
-            conn,
-            parse(sql, &[]),
-            describe(b'S'),
-            bind(&[], &[]),
-            describe(b'P'),
-            execute()
-        );
-        if let Err(failure) = one_value(&extended, column, value, 2) {
-            failures.push(format!("describe only {sql:?}: {failure}"));
-        }
-        let limited = ask!(
-            conn,
-            parse(sql, &[]),
-            describe(b'S'),
-            bind(&[], &[]),
-            execute_with_limit(1)
-        );
-        if let Err(failure) = one_value(&limited, column, value, 1) {
-            failures.push(format!("row-limited {sql:?}: {failure}"));
-        }
-        let simple = simple(&client, sql).await;
-        if let Err(failure) = one_value(&simple, column, value, 1) {
-            failures.push(format!("simple {sql:?}: {failure}"));
-        }
+        check_session_answer(&client, &mut conn, sql, column, value, &mut failures).await;
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
@@ -2180,30 +2177,7 @@ async fn the_two_settings_lookups_answer_their_value_on_both_protocols() {
             "32",
         ),
     ] {
-        let extended = ask!(
-            conn,
-            parse(sql, &[]),
-            describe(b'S'),
-            bind(&[], &[]),
-            describe(b'P'),
-            execute()
-        );
-        if let Err(failure) = one_value(&extended, "setting", value, 2) {
-            failures.push(format!("extended {sql:?}: {failure}"));
-        }
-        let limited = ask!(
-            conn,
-            parse(sql, &[]),
-            describe(b'S'),
-            bind(&[], &[]),
-            execute_with_limit(1)
-        );
-        if let Err(failure) = one_value(&limited, "setting", value, 1) {
-            failures.push(format!("row-limited {sql:?}: {failure}"));
-        }
-        if let Err(failure) = one_value(&simple(&client, sql).await, "setting", value, 1) {
-            failures.push(format!("simple {sql:?}: {failure}"));
-        }
+        check_session_answer(&client, &mut conn, sql, "setting", value, &mut failures).await;
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -3626,20 +3600,7 @@ async fn the_settings_lookups_are_read_off_the_parse_tree() {
         "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys' GROUP BY setting",
         "SELECT setting FROM \"pg_catalog\".\"pg_settings\" WHERE name = 'max_index_keys'",
     ] {
-        if let Err(failure) = one_value(&simple(&client, sql).await, "setting", "32", 1) {
-            failures.push(format!("simple {sql:?}: {failure}"));
-        }
-        let extended = ask!(
-            conn,
-            parse(sql, &[]),
-            describe(b'S'),
-            bind(&[], &[]),
-            describe(b'P'),
-            execute()
-        );
-        if let Err(failure) = one_value(&extended, "setting", "32", 2) {
-            failures.push(format!("extended {sql:?}: {failure}"));
-        }
+        check_session_answer(&client, &mut conn, sql, "setting", "32", &mut failures).await;
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
