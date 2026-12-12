@@ -1010,12 +1010,7 @@ impl RecoveryManager {
         let engine = engines.get(collection_id).ok_or_else(|| {
             anyhow::anyhow!("No storage engine registered for collection {collection_id}")
         })?;
-        let collection_config =
-            if let Some(collection) = super::resolve_collection_from_catalog(collection_id).await {
-                Some(collection)
-            } else {
-                Self::create_minimal_collection_config(collection_id, storage_url)
-            };
+        let collection_config = Self::recovery_collection_config(collection_id, storage_url).await;
         let mut hints = HashMap::new();
         hints.insert(
             "recovery_materialization_id".to_string(),
@@ -1043,6 +1038,23 @@ impl RecoveryManager {
         let result = Self::flush_with_recovery_owner(engine.as_ref(), &params).await?;
         Self::record_recovered_bytes(collection_id, &result);
         Ok(result)
+    }
+
+    /// WAL entries carry collection IDs. A different table may be named
+    /// after that ID, so a name-first lookup could direct the replay and
+    /// its provider bill to the wrong collection.
+    async fn recovery_collection_config(
+        collection_id: &str,
+        storage_url: &str,
+    ) -> Option<crate::proto::proximadb_v1::Collection> {
+        if let Some(meta) = super::resolve_collection_meta_by_id_from_catalog(collection_id).await {
+            return Some(meta.collection);
+        }
+        warn!(
+            collection_id,
+            "recovery has no catalog collection, using minimal config"
+        );
+        Self::create_minimal_collection_config(collection_id, storage_url)
     }
 
     /// Recovery bypasses the normal flush materializer. Open the scope at
@@ -1108,23 +1120,8 @@ impl RecoveryManager {
             )
         })?;
 
-        // The catalog is the sole read authority; resolve collection config from
-        // it, otherwise fall back to a minimal config.
-        let collection_config = if let Some(collection) =
-            super::resolve_collection_from_catalog(&file_info.collection_id).await
-        {
-            info!(
-                "✅ Using collection config from catalog for {}",
-                file_info.collection_id
-            );
-            Some(collection)
-        } else {
-            warn!(
-                "⚠️ Collection {} not found in catalog, using minimal config",
-                file_info.collection_id
-            );
-            Self::create_minimal_collection_config(&file_info.collection_id, storage_url)
-        };
+        let collection_config =
+            Self::recovery_collection_config(&file_info.collection_id, storage_url).await;
 
         // Create flush parameters with REAL collection config
         //
@@ -1508,7 +1505,7 @@ mod tests {
     async fn test_recovery_manager_direct_to_storage() {
         let (disk_manager, _flush_coordinator, recovery_manager, temp_dir) =
             create_test_managers().await;
-        let collection_id = "test_collection";
+        let collection_id = "42639";
 
         // The global WAL manifest is a process-global singleton whose background
         // worker is spawned on the runtime of whichever test initialized it. In
@@ -1591,26 +1588,33 @@ mod tests {
             .create_namespace(&namespace, HashMap::new())
             .await
             .unwrap();
-        let schema = catalog_schema_from_collection(&Collection {
-            id: collection_id.into(),
-            config: Some(CollectionConfig {
-                name: collection_id.into(),
-                dimension: 4,
-                tags: vec!["tenant:wal-restart".into()],
-                owner: Some("different-owner".into()),
+        // The other table's NAME equals the replayed collection's ID.
+        // A name-first resolver would send both flushes to that tenant.
+        for (id, name, tenant) in [
+            ("42638", collection_id, "name-collision"),
+            (collection_id, "restarted", "wal-restart"),
+        ] {
+            let schema = catalog_schema_from_collection(&Collection {
+                id: id.into(),
+                config: Some(CollectionConfig {
+                    name: name.into(),
+                    dimension: 4,
+                    tags: vec![format!("tenant:{tenant}")],
+                    owner: Some("different-owner".into()),
+                    ..Default::default()
+                }),
+                storage_assignment: Some(StorageAssignment {
+                    base_location: temp_dir.path().display().to_string(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            storage_assignment: Some(StorageAssignment {
-                base_location: temp_dir.path().display().to_string(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .unwrap();
-        catalog
-            .create_table(&TableIdentifier::new(namespace, collection_id), schema)
-            .await
+            })
             .unwrap();
+            catalog
+                .create_table(&TableIdentifier::new(namespace.clone(), name), schema)
+                .await
+                .unwrap();
+        }
         let manager = Arc::new(crate::catalog::CatalogManager::new());
         manager.register(catalog).await.unwrap();
         let slot = super::super::get_global_catalog();
@@ -1972,6 +1976,10 @@ mod tests {
                     .filter(|t| t.is_billing_scope())
                     .expect("recovery must own the I/O inside do_flush");
                 assert_eq!(trace.tenant().as_deref(), self.expected_tenant);
+                assert_eq!(
+                    params.collection_config.as_ref().map(|c| &c.id),
+                    params.collection_id.as_ref()
+                );
                 if self.expected_tenant.is_none() {
                     assert_eq!(trace.operator_reason(), Some("ownerless_collection"));
                 }

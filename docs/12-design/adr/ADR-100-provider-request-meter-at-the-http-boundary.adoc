@@ -426,13 +426,17 @@ What PR-1 built, and where it departs from or settles what the text above leaves
 == PR-2 implementation scope (2026-12-12)
 
 Background scopes attribute provider requests during the shadow phase. The existing
-read and compute counters retain the enclosing foreground query's tenant, if any.
+read and compute counters stay on the enclosing query until it finishes.
+Cancelling a child preserves completed measurements on the query. Cancelling the
+query drops its legacy bill, while completed provider requests still count.
 Detached background work does not create a legacy bill. Recovery resolves each
-flush owner from the catalog collection in the worker, including per-file replay.
+flush owner by catalog collection ID in the worker, including per-file replay.
 Both PAX directory refresh hooks warn and skip publication before the first LIST
 when the collection has no tenant.
 
 Catalog root commits and the AXIS event log still need dedicated operator scopes.
-Strict-mode validation across all storage integration lanes remains open until
-those paths are covered. The read and write billing switches remain separate
-steps under D4.
+Collection WAL discovery, reads and deletions outside the recovery flush still
+need owner propagation. The cross-collection retirement sweep uses the operator
+line because its durable sidecar lacks an owner. Resolving those owners and
+validating all storage integration lanes in strict mode remain open. The read
+and write billing switches remain separate steps under D4.

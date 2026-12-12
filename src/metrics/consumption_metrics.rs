@@ -858,15 +858,12 @@ pub fn install_billing_observer() {
                 );
             }
 
-            // ADR-100 D4: a background scope introduces no legacy charge.
-            // Keep inline work on the original query's bill and leave the
-            // read_ranges drain untouched for detached and cancelled work.
-            let crate::observability::io_trace::LegacyBilling::Query(query_tenant) =
-                &snap.legacy_billing
-            else {
+            // ADR-100 D4: background scopes contribute only provider
+            // entries. Inline legacy readings belong to the enclosing
+            // query, including the read_ranges drain at its end.
+            if snap.provider_only {
                 return;
-            };
-            let tenant_id = query_tenant.as_deref();
+            }
             let t_id = tenant_id.unwrap_or("default");
             // KRU (read-compute): per-(tenant, engine), straight from the engine-keyed
             // compute_ms map — no extra attribution needed.

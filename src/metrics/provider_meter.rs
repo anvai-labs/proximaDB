@@ -369,6 +369,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_provider_ownership_preserves_the_query_cancellation_boundary() {
+        use crate::metrics::consumption_metrics::{
+            OBJECT_STORE_REQUESTS_TOTAL, TASK_EXECUTION_TIME_MS,
+        };
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = s3(&fake, Some(true));
+        let legacy = |id: &str| OBJECT_STORE_REQUESTS_TOTAL.with_label_values(&[id]).get();
+        let compute = |id: &str| {
+            TASK_EXECUTION_TIME_MS
+                .with_label_values(&[id, "adr100-cancel"])
+                .get()
+        };
+        let head = || async {
+            io_trace::record_head();
+            io_trace::record_compute_ms("adr100-cancel", 3);
+            assert!(matches!(
+                store.head(&Path::from("missing")).await,
+                Err(object_store::Error::NotFound { .. })
+            ));
+        };
+
+        // Abandon the child after a completed HEAD. The parent query still
+        // finishes, so that logical HEAD remains visible on its bill.
+        io_trace::instrument(Some("adr100-complete".into()), "query", async {
+            let (done, received) = tokio::sync::oneshot::channel();
+            let work = io_trace::with_collection_scope(Some("adr100-child"), "bg:flush", async {
+                head().await;
+                done.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            tokio::select! {
+                _ = work => unreachable!(),
+                signal = received => signal.unwrap(),
+            }
+        })
+        .await;
+
+        // Conversely a completed child must not post a legacy charge when
+        // the enclosing query is abandoned before it can emit.
+        let (done, received) = tokio::sync::oneshot::channel();
+        let query = io_trace::instrument(Some("adr100-abandoned".into()), "query", async {
+            io_trace::with_collection_scope(Some("adr100-child"), "bg:flush", head()).await;
+            done.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::select! {
+            _ = query => unreachable!(),
+            signal = received => signal.unwrap(),
+        }
+        assert_eq!(count("adr100-child", "", "head", "4xx"), 2);
+        assert_eq!(legacy("adr100-child"), 0.0);
+        assert_eq!(
+            (compute("adr100-complete"), compute("adr100-abandoned")),
+            (3.0, 0.0)
+        );
+        assert_eq!(
+            (legacy("adr100-complete"), legacy("adr100-abandoned")),
+            (1.0, 0.0)
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_scope_bills_completed_requests_and_closes_captured_handles() {
         install_billing_observer();
         let fake = FakeProvider::new();
