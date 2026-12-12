@@ -272,9 +272,10 @@ fn transaction_control_classifies_every_statement_in_a_mixed_batch() {
     // former whole-batch rejection is gone, replaced by per-statement
     // classification in the loop (the historical silent-INSERT-drop bug stays
     // fixed by per-statement dispatch + abort-on-error).
-    let statements = PostgresProtocol::split_sql_statements(
+    let statements = PostgresProtocol::split_sql_statements_checked(
         "BEGIN; INSERT INTO orders (id) VALUES (1); COMMIT;",
-    );
+    )
+    .expect("the batch tokenizes");
     let kinds: Vec<bool> = statements
         .iter()
         .map(|s| {
@@ -392,7 +393,7 @@ fn substitute_placeholders_handles_two_digit_indices() {
     // The old ordered str::replace turned "$10" into "<val1>0"; verify each
     // placeholder is matched by its full digit run.
     let rendered: Vec<Option<String>> = (1..=12).map(|n| Some(format!("v{n}"))).collect();
-    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered);
+    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]);
     assert_eq!(out, "a='v1' b='v10' c='v11' d='v2' e='v12'");
 }
 
@@ -400,11 +401,11 @@ fn substitute_placeholders_handles_two_digit_indices() {
 fn substitute_placeholders_null_and_escaping_and_literals() {
     let rendered = vec![None, Some("O'Brien".to_string())];
     // $1 -> NULL (unquoted); $2 -> quoted with '' escaping.
-    let out = substitute_placeholders("x=$1, y=$2", &rendered);
+    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]);
     assert_eq!(out, "x=NULL, y='O''Brien'");
 
     // A `$1` inside a single-quoted string literal must NOT be substituted.
-    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered);
+    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]);
     assert_eq!(out2, "SELECT '$1', 'O''Brien'");
 
     // A substituted value that itself contains `$2` is not re-substituted.
@@ -412,7 +413,7 @@ fn substitute_placeholders_null_and_escaping_and_literals() {
         Some("has $2 inside".to_string()),
         Some("second".to_string()),
     ];
-    let out3 = substitute_placeholders("$1 | $2", &rendered2);
+    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]);
     assert_eq!(out3, "'has $2 inside' | 'second'");
 }
 
@@ -2205,23 +2206,329 @@ fn leading_comments_and_enclosing_parentheses_are_not_the_statement() {
         "(SELECT 1) UNION (SELECT 2)"
     );
     assert_eq!(dispatchable_statement("(SELECT ')')"), "SELECT ')'");
+    assert_eq!(
+        dispatchable_statement("(/* inner */ SELECT $1::INTEGER)"),
+        "SELECT $1::INTEGER"
+    );
+    assert_eq!(dispatchable_statement("(SELECT 1) -- trailing"), "SELECT 1");
+    assert_eq!(dispatchable_statement("(SELECT 1 -- it's\n)"), "SELECT 1");
+    assert_eq!(dispatchable_statement("; SELECT 1;;"), "SELECT 1");
+}
+
+/// Enclosing parentheses are taken away in one pass, up to the bound on
+/// nesting; past it the statement stays as written, and the SELECT path
+/// refuses it with 54001. Matched afresh for every pair, 20,000 pairs took
+/// 4.5 s and 50,000 took 19.5 s.
+#[test]
+fn enclosing_parentheses_are_taken_away_in_one_pass_up_to_the_bound() {
+    use crate::network::postgres::relational_pipeline::MAX_PARENTHESIS_NESTING;
+
+    let wrapped = |pairs: usize| format!("{}SELECT 1{}", "(".repeat(pairs), ")".repeat(pairs));
+    let at_bound = wrapped(MAX_PARENTHESIS_NESTING);
+    assert_eq!(dispatchable_statement(&at_bound), "SELECT 1");
+    let past = wrapped(MAX_PARENTHESIS_NESTING + 1);
+    assert_eq!(dispatchable_statement(&past), past.as_str());
+    // A pair that does not enclose the whole statement stops the unwrapping.
+    assert_eq!(
+        dispatchable_statement("((SELECT 1) UNION (SELECT 2))"),
+        "(SELECT 1) UNION (SELECT 2)"
+    );
+    let started = std::time::Instant::now();
+    let deep = wrapped(50_000);
+    assert_eq!(dispatchable_statement(&deep), deep.as_str());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A token's place in the text is found by walking the text forward from the
+/// tokenizer's line and column, which count characters: newlines, characters
+/// outside ASCII and a Windows line ending before a placeholder or a
+/// semicolon.
+#[test]
+fn a_token_is_located_after_newlines_and_wide_characters() {
+    let one = vec![Some("42".to_string())];
+    let cast = vec![Some("INTEGER")];
+    assert_eq!(
+        substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast),
+        "SELECT 'héllo wörld — ✓', '42'::INTEGER"
+    );
+    assert_eq!(
+        substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]),
+        "INSERT INTO t\nVALUES\n('a;\nb', '42')"
+    );
+    assert_eq!(
+        PostgresProtocol::split_sql_statements_checked("SELECT 'é;\n' AS a;\nSELECT 2 AS b")
+            .expect("the message tokenizes"),
+        vec![
+            "SELECT 'é;\n' AS a".to_string(),
+            "SELECT 2 AS b".to_string()
+        ]
+    );
+    assert_eq!(
+        PostgresProtocol::split_sql_statements_checked("SELECT 1;\r\nSELECT 2")
+            .expect("the message tokenizes"),
+        vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+    );
+    assert_eq!(
+        dispatchable_statement("(SELECT 1) -- até mais\n"),
+        "SELECT 1"
+    );
+}
+
+/// A prepared statement holds at most one non-empty statement, counted as
+/// PostgreSQL counts: empty statements (`;;`, `; SELECT 1`, `SELECT 1;;`) do
+/// not add to the count, and a semicolon inside a literal of any kind or a
+/// comment is not a separator. Text that does not tokenize is `Err`.
+#[test]
+fn a_parse_message_is_counted_by_its_top_level_semicolons() {
+    for (sql, count) in [
+        ("", 0),
+        ("  -- a comment\n", 0),
+        (";;", 0),
+        ("SELECT 1", 1),
+        ("SELECT 1;", 1),
+        ("SELECT 1;;", 1),
+        ("; SELECT 1", 1),
+        (";;SELECT 1", 1),
+        ("SELECT 1; -- a trailing comment", 1),
+        ("SELECT 1; SELECT 2", 2),
+        ("SELECT 1;\nSELECT 2;", 2),
+        ("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)", 2),
+        ("SELECT ';'", 1),
+        ("SELECT \";\"", 1),
+        ("SELECT $$a;b$$", 1),
+        ("SELECT 1 -- ;\n", 1),
+        ("SELECT 1 /* ; */", 1),
+        ("SELECT E'it\\'s;fine'", 1),
+    ] {
+        assert_eq!(
+            PostgresProtocol::statement_count(sql).ok(),
+            Some(count),
+            "{sql:?}"
+        );
+    }
+    // Text that does not tokenize is rejected at Parse with 42601.
+    assert!(PostgresProtocol::statement_count("SELECT 'unterminated").is_err());
+    assert!(PostgresProtocol::statement_count("SELECT $a$ unterminated").is_err());
+    assert!(PostgresProtocol::statement_count("SELECT /* unterminated").is_err());
+}
+
+/// The dispatcher's text rules read a statement outside its string literals,
+/// quoted identifiers and comments: literals become `''`, quoted names become
+/// `"_"` (preserving token boundaries so `FROM "t" WHERE ...` never fuses),
+/// whitespace collapses to one space, and tokenizer errors return `None`.
+#[test]
+fn a_value_is_not_a_statement() {
+    let screened = |sql: &str| {
+        PostgresProtocol::screened(sql)
+            .expect("valid tokens")
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        screened("INSERT INTO t (id, name) VALUES (1, 'FROM PG_CATALOG.x')"),
+        "INSERT INTO t (id, name) VALUES (1, '')"
+    );
+    assert_eq!(
+        screened(
+            "SELECT 'a' AS \"FROM PG_CATALOG\", \"version()\" FROM t -- version()\nWHERE n = 'pg_catalog.pg_index'"
+        ),
+        "SELECT '' AS \"_\", \"_\" FROM t WHERE n = ''"
+    );
+    assert_eq!(
+        screened("SELECT $$a;b$$::TEXT, E'it\\'s'"),
+        "SELECT ''::TEXT, ''"
+    );
+    assert_eq!(
+        screened("SELECT id FROM \"my_table\" WHERE id IN (1, 2)"),
+        "SELECT id FROM \"_\" WHERE id IN (1, 2)"
+    );
+    assert_eq!(
+        PostgresProtocol::legacy_unsupported_from_shape(
+            &screened("SELECT id FROM \"my_table\" WHERE id IN (1, 2)").to_uppercase()
+        ),
+        None
+    );
+    // Words, numbers and operators are kept as written.
+    assert_eq!(screened("SELECT\n  version()"), "SELECT version()");
+    assert_eq!(
+        screened("select $1::INTEGER + 2.5 FROM t.x WHERE a<>b"),
+        "select $1::INTEGER + 2.5 FROM t.x WHERE a<>b"
+    );
+    // Text that does not tokenize returns None (never raw unscreened text).
+    assert_eq!(PostgresProtocol::screened("select  'unterminated"), None);
+}
+
+/// A `SHOW` is read by its tokens: the keyword, then one setting — a name,
+/// a qualified name, or one of the two multi-word forms PostgreSQL accepts
+/// (`TIME ZONE`, `TRANSACTION ISOLATION LEVEL`) — and nothing else (`SHOW x
+/// AS timezone`, a bare `SHOW`, `SHOW TRANSACTION ISOLATION`, which
+/// PostgreSQL 14.25 refuses as a syntax error).
+#[test]
+fn show_is_read_by_its_tokens() {
+    for (sql, setting) in [
+        ("SHOW server_version", "server_version"),
+        ("SHOW TimeZone", "TimeZone"),
+        ("show\ttimezone", "timezone"),
+        ("-- driver\nSHOW search_path", "search_path"),
+        ("SHOW pg_catalog.something", "pg_catalog.something"),
+        (
+            "SHOW TRANSACTION ISOLATION LEVEL",
+            "TRANSACTION ISOLATION LEVEL",
+        ),
+        ("SHOW TIME ZONE", "timezone"),
+        ("SHOW server_version ;", "server_version"),
+    ] {
+        assert!(is_show_statement(sql), "{sql:?}");
+        assert_eq!(parse_show_setting(sql).as_deref(), Some(setting), "{sql:?}");
+    }
+    for sql in [
+        "SHOW x AS timezone",
+        "SHOW",
+        "SHOW;",
+        "SHOW a b",
+        "SELECT 1",
+        "SHOW 'timezone'",
+        "SHOW TRANSACTION ISOLATION",
+    ] {
+        assert_eq!(parse_show_setting(sql), None, "{sql:?}");
+    }
+    assert!(!is_show_statement("SELECT 'SHOW x'"));
+    assert!(!is_show_statement("-- SHOW x"));
 }
 
 #[test]
 fn single_value_queries_name_their_column_and_set_time_zone_parses() {
-    for (sql, column) in [
-        ("SELECT '16.0' AS SERVER_VERSION", "server_version"),
-        ("SELECT VERSION()", "version"),
-        ("SELECT 'public' AS SEARCH_PATH", "search_path"),
-        ("SELECT CURRENT_SCHEMA()", "current_schema"),
+    // What the translator makes of a `SHOW`: one text column, named by its
+    // alias. The same alias in a SELECT of the user's is not a setting.
+    for (sql, single, column) in [
+        (
+            "SELECT '16.0' AS server_version",
+            SingleValueQuery::ServerVersion,
+            "server_version",
+        ),
+        (
+            "SELECT 'public' AS search_path",
+            SingleValueQuery::SearchPath,
+            "search_path",
+        ),
+        (
+            "SELECT 'UTC' AS timezone",
+            SingleValueQuery::TimeZone,
+            "timezone",
+        ),
+        (
+            "SELECT 'UTF8' AS client_encoding",
+            SingleValueQuery::ClientEncoding,
+            "client_encoding",
+        ),
+        (
+            "SELECT 'UTF8' AS server_encoding",
+            SingleValueQuery::ServerEncoding,
+            "server_encoding",
+        ),
+    ] {
+        assert_eq!(single.column(), column, "{sql}");
+        assert_eq!(
+            SingleValueQuery::classify(sql, true),
+            Some((single, column.to_string())),
+            "{sql}"
+        );
+        assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
+    }
+    // The statements drivers send, whole, including pg_catalog qualification,
+    // explicit aliases, and the two pg_settings lookups.
+    for (sql, single, column) in [
+        ("SELECT VERSION()", SingleValueQuery::Version, "version"),
+        (
+            "SELECT pg_catalog.version()",
+            SingleValueQuery::Version,
+            "version",
+        ),
+        ("SELECT version() AS v", SingleValueQuery::Version, "v"),
+        (
+            "SELECT version() \"my_ver\"",
+            SingleValueQuery::Version,
+            "my_ver",
+        ),
+        (
+            "SELECT CURRENT_SCHEMA()",
+            SingleValueQuery::CurrentSchema,
+            "current_schema",
+        ),
+        (
+            "SELECT pg_catalog.current_schema() AS s",
+            SingleValueQuery::CurrentSchema,
+            "s",
+        ),
+        (
+            "SELECT CURRENT_DATABASE() ;",
+            SingleValueQuery::CurrentDatabase,
+            "current_database",
+        ),
+        (
+            "SELECT CURRENT_USER",
+            SingleValueQuery::CurrentUser,
+            "current_user",
+        ),
+        (
+            "SELECT SESSION_USER",
+            SingleValueQuery::SessionUser,
+            "session_user",
+        ),
+        (
+            "SELECT pg_catalog.session_user()",
+            SingleValueQuery::SessionUser,
+            "session_user",
+        ),
+        (
+            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys'",
+            SingleValueQuery::MaxIndexKeys,
+            "setting",
+        ),
+        (
+            "SELECT setting FROM pg_settings WHERE name = 'default_transaction_isolation'",
+            SingleValueQuery::DefaultTransactionIsolation,
+            "setting",
+        ),
     ] {
         assert_eq!(
-            SingleValueQuery::classify(sql).map(SingleValueQuery::column),
-            Some(column),
+            SingleValueQuery::classify(sql, false),
+            Some((single, column.to_string())),
+            "{sql}"
+        );
+        assert_eq!(
+            SingleValueQuery::classify(sql, true),
+            Some((single, column.to_string())),
             "{sql}"
         );
     }
-    assert_eq!(SingleValueQuery::classify("SELECT 1"), None);
+    // Anything else is NOT a one-value query.
+    for sql in [
+        "SELECT VERSION() FROM t",
+        "SELECT 1, VERSION()",
+        "INSERT INTO t VALUES (1, VERSION())",
+        "UPDATE t SET name = VERSION()",
+        "EXPLAIN SELECT VERSION()",
+        "SELECT CURRENT_SCHEMA() || $1",
+        "SELECT 'hello' version()",
+        "SELECT version() 'garbage'",
+        "'garbage' SELECT version()",
+        "SELECT 'hello' current_user",
+        "SELECT \"foo\" current_user",
+        "SELECT \"current_user\"",
+        "SELECT session_user()",
+        "SELECT pg_catalog.current_user",
+        "SELECT id FROM pg_settings",
+    ] {
+        assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
+        assert_eq!(SingleValueQuery::classify(sql, true), None, "{sql}");
+    }
+    assert_eq!(SingleValueQuery::classify("SELECT 1", true), None);
+    assert_eq!(SingleValueQuery::classify("SELECT 1", false), None);
     assert_eq!(
         PostgresProtocol::parse_set_parameter("SET TIME ZONE 'UTC'").unwrap(),
         ("timezone".to_string(), "UTC".to_string())
@@ -2229,5 +2536,25 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     assert_eq!(
         PostgresProtocol::parse_set_parameter("SET SESSION TIME ZONE 'Europe/Paris'").unwrap(),
         ("timezone".to_string(), "Europe/Paris".to_string())
+    );
+    // Token-based placeholder substitution leaves dollar-quoted, escape-quoted,
+    // comment-guarded, and quoted-identifier occurrences of `$1` untouched.
+    let one = vec![Some("42".to_string())];
+    let int_cast = vec![Some("INTEGER")];
+    assert_eq!(
+        substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast),
+        "SELECT $$price $1$$, '42'::INTEGER"
+    );
+    assert_eq!(
+        substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast),
+        "SELECT E'it\\'s $1', '42'::INTEGER"
+    );
+    assert_eq!(
+        substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast),
+        "SELECT -- don't\n '42'::INTEGER"
+    );
+    assert_eq!(
+        substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast),
+        "SELECT '42'::INTEGER AS \"$1\""
     );
 }

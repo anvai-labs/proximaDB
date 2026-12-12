@@ -120,6 +120,11 @@ pub struct PostgresProtocol {
     /// Execute would have sent is checked against these; a difference is a
     /// `DescribeMismatch` (0A000) before any DataRow, never a desynced stream.
     active_described_fields: Vec<FieldDescription>,
+    /// The portal being executed was described with names read off its
+    /// statement's text (a parameterised FROM-less SELECT): Execute checks its
+    /// columns by type alone, as it sends no names, and the engine names the
+    /// bound statement's columns after the values in it.
+    active_names_from_text: bool,
     /// TD-PGEXT-1: ErrorResponses sent on this connection. The main loop uses
     /// it to enter the extended protocol's skip-until-Sync state.
     errors_sent: u64,
@@ -780,117 +785,664 @@ fn strip_leading_sql_comments(sql: &str) -> &str {
     }
 }
 
-/// Whether `sql` holds no statement once comments, whitespace and the
-/// terminating `;` are gone: PostgreSQL answers it with EmptyQueryResponse.
-fn is_empty_sql_statement(sql: &str) -> bool {
-    strip_leading_sql_comments(sql)
-        .trim_start_matches(';')
-        .trim()
-        .is_empty()
+/// Whether a classified transaction statement is allowed to end a failed
+/// (`25P02`) transaction block: PostgreSQL allows only `COMMIT` (which rolls
+/// back) and `ROLLBACK`. `BEGIN` and `SET TRANSACTION` must be rejected with
+/// `25P02` so they cannot mutate `pending_read_only` or mask the aborted state.
+fn ends_failed_transaction(statement: &Option<TransactionStatement>) -> bool {
+    matches!(
+        statement,
+        Some(TransactionStatement::Control(
+            TransactionControl::Commit | TransactionControl::Rollback
+        ))
+    )
 }
 
-/// `sql` with one pair of parentheses removed when they enclose the whole
-/// statement (`(SELECT 1)`), repeatedly; quoted parentheses do not count.
-fn unwrap_parenthesized_statement(sql: &str) -> &str {
-    let mut current = sql.trim().trim_end_matches(';').trim_end();
-    loop {
-        if !current.starts_with('(') || !current.ends_with(')') {
-            return current;
+/// Where the tokenizer's line-and-column locations are in the text. Walks the
+/// text once, forward: locations are asked for in the order the tokens come,
+/// so a long statement with many placeholders costs one pass and not one per
+/// placeholder.
+struct ByteLocations<'a> {
+    chars: std::str::Chars<'a>,
+    byte: usize,
+    line: u64,
+    column: u64,
+}
+
+impl<'a> ByteLocations<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            chars: sql.chars(),
+            byte: 0,
+            line: 1,
+            column: 1,
         }
-        let mut depth = 0i32;
-        let mut in_quote = false;
-        let mut closes_at_end = false;
-        for (index, ch) in current.char_indices() {
-            match ch {
-                '\'' => in_quote = !in_quote,
-                '(' if !in_quote => depth += 1,
-                ')' if !in_quote => {
-                    depth -= 1;
-                    if depth == 0 {
-                        closes_at_end = index + 1 == current.len();
-                        break;
-                    }
-                }
-                _ => {}
+    }
+
+    /// The byte offset of a location the tokenizer has not been passed yet.
+    /// `None` where the location is past the end of the text.
+    fn seek(&mut self, location: sqlparser::tokenizer::Location) -> Option<usize> {
+        while (self.line, self.column) < (location.line, location.column) {
+            let character = self.chars.next()?;
+            self.byte += character.len_utf8();
+            if character == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
             }
         }
-        if !closes_at_end {
-            return current;
-        }
-        current = current[1..current.len() - 1].trim();
+        Some(self.byte)
     }
 }
 
-/// The statement the dispatcher routes: leading comments stripped and an
-/// enclosing pair of parentheses removed.
+fn tokenize_sql(
+    sql: &str,
+) -> std::result::Result<
+    Vec<sqlparser::tokenizer::TokenWithSpan>,
+    sqlparser::tokenizer::TokenizerError,
+> {
+    sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::GenericDialect {}, sql)
+        .tokenize_with_location()
+}
+
+/// Whether `sql` holds no statement once comments, whitespace and semicolons
+/// are gone: PostgreSQL answers it with EmptyQueryResponse.
+fn is_empty_sql_statement(sql: &str) -> bool {
+    use sqlparser::tokenizer::Token;
+    match tokenize_sql(sql) {
+        Ok(tokens) => tokens.iter().all(|t| {
+            matches!(
+                t.token,
+                Token::EOF | Token::Whitespace(_) | Token::SemiColon
+            )
+        }),
+        Err(_) => false,
+    }
+}
+
+/// `sql` with leading/trailing comments, whitespace and semicolons trimmed and
+/// enclosing pairs of parentheses removed when they enclose the whole
+/// statement (`(SELECT 1)`, `(/* inner */ SELECT 1)`, `(SELECT 1) -- tail`,
+/// `(SELECT 1 -- it's\n)`), repeatedly. Token-driven so quotes and comments
+/// cannot confuse the parenthesis balance.
+///
+/// One pass: each opening parenthesis is matched with its closing one once,
+/// and a pair is removed while the outermost opening one closes at the end.
+/// Matching afresh for every pair made `(((… SELECT 1 …)))` quadratic: 4.5 s
+/// for 20,000 pairs. Past [`MAX_PARENTHESIS_NESTING`] pairs nothing is
+/// removed, and the SELECT path refuses the statement with 54001.
+///
+/// [`MAX_PARENTHESIS_NESTING`]: super::relational_pipeline::MAX_PARENTHESIS_NESTING
+fn unwrap_parenthesized_statement(sql: &str) -> &str {
+    use sqlparser::tokenizer::Token;
+
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return sql.trim();
+    };
+    let mut locations = ByteLocations::new(sql);
+    let significant: Vec<&sqlparser::tokenizer::TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::EOF | Token::Whitespace(_)))
+        .collect();
+    let mut start = 0usize;
+    let mut end = significant.len();
+    // Strip leading/trailing empty statement semicolons (`; SELECT 1`, `SELECT 1;;`).
+    while start < end && matches!(significant[start].token, Token::SemiColon) {
+        start += 1;
+    }
+    while start < end && matches!(significant[end - 1].token, Token::SemiColon) {
+        end -= 1;
+    }
+    // `closing[i]`: where the parenthesis opened at `i` closes, if it does.
+    let mut closing = vec![None; significant.len()];
+    let mut open = Vec::new();
+    for (index, token) in significant.iter().enumerate().take(end).skip(start) {
+        match token.token {
+            Token::LParen => open.push(index),
+            Token::RParen => {
+                if let Some(opened) = open.pop() {
+                    closing[opened] = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Past the bound, nothing is taken away: the statement stays as written.
+    let (outer_start, outer_end) = (start, end);
+    while start + 1 < end && closing[start] == Some(end - 1) {
+        start += 1;
+        end -= 1;
+    }
+    if start - outer_start > super::relational_pipeline::MAX_PARENTHESIS_NESTING {
+        (start, end) = (outer_start, outer_end);
+    }
+    if start >= end {
+        return "";
+    }
+    match (
+        locations.seek(significant[start].span.start),
+        locations.seek(significant[end - 1].span.end),
+    ) {
+        (Some(lo), Some(hi)) if lo <= hi && hi <= sql.len() => &sql[lo..hi],
+        _ => sql.trim(),
+    }
+}
+
+/// The statement the dispatcher routes: leading/trailing comments and
+/// semicolons stripped and enclosing pairs of parentheses removed.
 fn dispatchable_statement(sql: &str) -> &str {
     unwrap_parenthesized_statement(strip_leading_sql_comments(sql))
 }
 
-const PGWIRE_SERVER_VERSION: &str = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
+/// Whether `screened_upper` begins as a `SELECT` or `WITH` query, including
+/// parenthesised set operations and limits such as `(SELECT 1) UNION SELECT 2`
+/// and `(SELECT 1) LIMIT 1`.
+fn starts_as_select_or_with(screened_upper: &str) -> bool {
+    let trimmed = screened_upper.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '(');
+    trimmed.starts_with("SELECT") || trimmed.starts_with("WITH")
+}
+
+/// Whether the first significant SQL token of `sql` (past comments and
+/// whitespace) is the unquoted keyword `SHOW`.
+fn is_show_statement(sql: &str) -> bool {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    tokens
+        .iter()
+        .find(|t| {
+            !matches!(
+                t.token,
+                Token::EOF | Token::Whitespace(_) | Token::SemiColon
+            )
+        })
+        .is_some_and(|t| {
+            matches!(
+                &t.token,
+                Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::SHOW
+            )
+        })
+}
+
+/// Validate a PostgreSQL `SHOW` command and return the normalized setting
+/// target (`ALL`, `TRANSACTION ISOLATION LEVEL`, or a single optionally
+/// dotted identifier). Returns `None` for malformed forms such as
+/// `SHOW x AS timezone` or bare `SHOW`, which must error with `42601`.
+fn parse_show_setting(sql: &str) -> Option<String> {
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::Token;
+
+    let tokens = tokenize_sql(sql).ok()?;
+    let mut sig: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::EOF | Token::Whitespace(_)))
+        .collect();
+    while matches!(sig.first(), Some(Token::SemiColon)) {
+        sig.remove(0);
+    }
+    while matches!(sig.last(), Some(Token::SemiColon)) {
+        sig.pop();
+    }
+    let Some(Token::Word(first)) = sig.first() else {
+        return None;
+    };
+    if first.quote_style.is_some() || first.keyword != Keyword::SHOW {
+        return None;
+    }
+    let rest = &sig[1..];
+    match rest {
+        [Token::Word(w)] => Some(w.value.clone()),
+        [Token::Word(a), Token::Period, Token::Word(b)] => Some(format!("{}.{}", a.value, b.value)),
+        // The two-word forms PostgreSQL accepts: `SHOW TIME ZONE` is `SHOW
+        // timezone`, and `SHOW TRANSACTION ISOLATION LEVEL` the isolation
+        // level (below). `SHOW TRANSACTION ISOLATION` is a syntax error there
+        // (42601, PostgreSQL 14.25), and so here.
+        [Token::Word(a), Token::Word(b)]
+            if a.quote_style.is_none()
+                && b.quote_style.is_none()
+                && a.value.eq_ignore_ascii_case("TIME")
+                && b.value.eq_ignore_ascii_case("ZONE") =>
+        {
+            Some("timezone".to_string())
+        }
+        [Token::Word(a), Token::Word(b), Token::Word(c)]
+            if a.quote_style.is_none()
+                && b.quote_style.is_none()
+                && c.quote_style.is_none()
+                && a.value.eq_ignore_ascii_case("TRANSACTION")
+                && b.value.eq_ignore_ascii_case("ISOLATION")
+                && c.value.eq_ignore_ascii_case("LEVEL") =>
+        {
+            Some("TRANSACTION ISOLATION LEVEL".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The server's version string: what `SELECT version()` answers on every path,
+/// the engine's FROM-less SELECT included.
+pub(crate) const PGWIRE_SERVER_VERSION: &str =
+    "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
+
+/// The parameters a Bind message can carry: its count is sixteen bits.
+const MAX_PARAMETERS: usize = u16::MAX as usize;
 
 /// A query the dispatcher answers with one text value before any executor
 /// runs (`SHOW` translated to `SELECT … AS server_version`, `version()`,
-/// `current_schema()`, …). One classifier serves Execute and Describe, so
-/// the extended protocol describes the column Execute sends.
+/// `current_schema()`, …). One parse-tree classifier serves Execute, Describe,
+/// and the portal fast paths, so every path agrees on the answer and its column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleValueQuery {
     ServerVersion,
     Version,
-    Encoding,
+    ServerEncoding,
+    ClientEncoding,
     TimeZone,
     SearchPath,
     CurrentSchema,
     CurrentDatabase,
     CurrentUser,
+    SessionUser,
     MaxIndexKeys,
     DefaultTransactionIsolation,
 }
 
 impl SingleValueQuery {
-    /// Classify an upper-cased statement (first match wins, as Execute
-    /// always dispatched them).
-    fn classify(upper: &str) -> Option<Self> {
-        let select = upper.starts_with("SELECT");
-        if upper.contains("AS SERVER_VERSION") {
-            Some(Self::ServerVersion)
-        } else if upper.contains("VERSION()") {
-            Some(Self::Version)
-        } else if upper.contains("AS SERVER_ENCODING") || upper.contains("AS CLIENT_ENCODING") {
-            Some(Self::Encoding)
-        } else if upper.contains("AS TIMEZONE") {
-            Some(Self::TimeZone)
-        } else if upper.contains("AS SEARCH_PATH") {
-            Some(Self::SearchPath)
-        } else if select && upper.contains("CURRENT_SCHEMA()") {
-            Some(Self::CurrentSchema)
-        } else if select && upper.contains("CURRENT_DATABASE()") {
-            Some(Self::CurrentDatabase)
-        } else if select && (upper.contains("CURRENT_USER") || upper.contains("SESSION_USER")) {
-            Some(Self::CurrentUser)
-        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS") && upper.contains("MAX_INDEX_KEYS")
+    /// Classify a statement by its SQL parse tree, returning the variant and
+    /// the column name to emit (honoring any explicit alias, folded as
+    /// PostgreSQL folds identifiers).
+    ///
+    /// `from_show` says the statement is what the translator made of a
+    /// validated `SHOW`: `SELECT '<value>' AS <setting>`. Only such a statement
+    /// is matched by those setting aliases (`SELECT 1 AS timezone` stays the
+    /// engine's).
+    fn classify(query: &str, from_show: bool) -> Option<(Self, String)> {
+        use sqlparser::ast::{
+            BinaryOperator, Expr, FunctionArguments, GroupByExpr, Ident, ObjectNamePart,
+            SelectItem, SetExpr, Statement, TableFactor, Value,
+        };
+        use sqlparser::dialect::GenericDialect;
+        use sqlparser::parser::Parser;
+
+        let fold_alias = |ident: &Ident| -> String {
+            if ident.quote_style.is_some() {
+                ident.value.clone()
+            } else {
+                ident.value.to_ascii_lowercase()
+            }
+        };
+
+        let statements = match Parser::parse_sql(&GenericDialect {}, query) {
+            Ok(statements) => statements,
+            Err(_) => {
+                // `sqlparser 0.63` rejects `SELECT pg_catalog.session_user()`
+                // because `SESSION_USER` is parsed as a keyword expression,
+                // whereas PostgreSQL accepts schema-qualified `pg_catalog.session_user()`.
+                return Self::classify_qualified_session_user_call(query);
+            }
+        };
+        let mut iter = statements.into_iter();
+        let (Some(Statement::Query(mut top)), None) = (iter.next(), iter.next()) else {
+            return None;
+        };
+        // Unwrap any outer parenthesised query wrapper without clauses. An
+        // `ORDER BY` is kept for the settings lookup, whose one row it leaves
+        // as it is.
+        let mut order_by = Vec::new();
+        let select = loop {
+            if top.with.is_some()
+                || top.limit_clause.is_some()
+                || top.fetch.is_some()
+                || !top.pipe_operators.is_empty()
+            {
+                return None;
+            }
+            if let Some(ordering) = top.order_by.take() {
+                let sqlparser::ast::OrderByKind::Expressions(exprs) = ordering.kind else {
+                    return None;
+                };
+                order_by.extend(exprs.into_iter().map(|order| order.expr));
+            }
+            match *top.body {
+                SetExpr::Select(sel) => break sel,
+                SetExpr::Query(inner) => top = inner,
+                _ => return None,
+            }
+        };
+        // `DISTINCT` (not `DISTINCT ON`) and a `GROUP BY` of the column itself
+        // are likewise kept for the settings lookup alone.
+        let distinct = match &select.distinct {
+            None => false,
+            Some(sqlparser::ast::Distinct::Distinct) => true,
+            Some(_) => return None,
+        };
+        let group_by = match &select.group_by {
+            GroupByExpr::Expressions(exprs, mods) if mods.is_empty() => exprs.clone(),
+            _ => return None,
+        };
+        if select.into.is_some() || select.having.is_some() || select.projection.len() != 1 {
+            return None;
+        }
+        let (expr, alias) = match &select.projection[0] {
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                // PostgreSQL column aliases are unquoted or double-quoted
+                // identifiers, never single-quoted string literals (`SELECT
+                // version() 'garbage'` is a syntax error in PostgreSQL).
+                if !matches!(alias.quote_style, None | Some('"')) {
+                    return None;
+                }
+                (expr, Some(fold_alias(alias)))
+            }
+            _ => return None,
+        };
+
+        // 1. FROM-less one-value queries (SHOW translation or driver session functions).
+        if select.from.is_empty() {
+            if select.selection.is_some()
+                || distinct
+                || !group_by.is_empty()
+                || !order_by.is_empty()
+            {
+                return None;
+            }
+            if from_show
+                && let Expr::Value(val) = expr
+                && matches!(val.value, Value::SingleQuotedString(_))
+                && let Some(ref alias_name) = alias
+            {
+                let variant = match alias_name.as_str() {
+                    "server_version" => Some(Self::ServerVersion),
+                    "server_encoding" => Some(Self::ServerEncoding),
+                    "client_encoding" => Some(Self::ClientEncoding),
+                    "timezone" => Some(Self::TimeZone),
+                    "search_path" => Some(Self::SearchPath),
+                    _ => None,
+                };
+                if let Some(v) = variant {
+                    return Some((v, v.column().to_string()));
+                }
+            }
+            let Expr::Function(func) = expr else {
+                return None;
+            };
+            if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+                return None;
+            }
+            let idents: Option<Vec<&Ident>> = func
+                .name
+                .0
+                .iter()
+                .map(|part| match part {
+                    ObjectNamePart::Identifier(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let idents = idents?;
+            match &func.args {
+                FunctionArguments::None => {
+                    // Bare SQL-standard keywords `CURRENT_USER` / `SESSION_USER`
+                    // (no schema prefix, unquoted).
+                    let [id] = idents.as_slice() else {
+                        return None;
+                    };
+                    if id.quote_style.is_some() {
+                        return None;
+                    }
+                    if id.value.eq_ignore_ascii_case("current_user") {
+                        return Some((
+                            Self::CurrentUser,
+                            alias.unwrap_or_else(|| "current_user".to_string()),
+                        ));
+                    }
+                    if id.value.eq_ignore_ascii_case("session_user") {
+                        return Some((
+                            Self::SessionUser,
+                            alias.unwrap_or_else(|| "session_user".to_string()),
+                        ));
+                    }
+                    return None;
+                }
+                FunctionArguments::List(list)
+                    if list.args.is_empty()
+                        && list.clauses.is_empty()
+                        && list.duplicate_treatment.is_none() =>
+                {
+                    let (qualified_pg_catalog, fn_ident) = match idents.as_slice() {
+                        [name] => (false, *name),
+                        [schema, name] if schema.value.eq_ignore_ascii_case("pg_catalog") => {
+                            (true, *name)
+                        }
+                        _ => return None,
+                    };
+                    if fn_ident.value.eq_ignore_ascii_case("version") {
+                        return Some((
+                            Self::Version,
+                            alias.unwrap_or_else(|| "version".to_string()),
+                        ));
+                    }
+                    if fn_ident.value.eq_ignore_ascii_case("current_schema") {
+                        return Some((
+                            Self::CurrentSchema,
+                            alias.unwrap_or_else(|| "current_schema".to_string()),
+                        ));
+                    }
+                    if fn_ident.value.eq_ignore_ascii_case("current_database") {
+                        return Some((
+                            Self::CurrentDatabase,
+                            alias.unwrap_or_else(|| "current_database".to_string()),
+                        ));
+                    }
+                    if qualified_pg_catalog && fn_ident.value.eq_ignore_ascii_case("session_user") {
+                        return Some((
+                            Self::SessionUser,
+                            alias.unwrap_or_else(|| "session_user".to_string()),
+                        ));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
+        // 2. The two `pg_settings` lookups drivers send:
+        //    `SELECT setting FROM [pg_catalog.]pg_settings WHERE name = '<setting>'`.
+        if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+            return None;
+        }
+        let TableFactor::Table {
+            name: table_name,
+            alias: table_alias,
+            ..
+        } = &select.from[0].relation
+        else {
+            return None;
+        };
+        let table_parts: Option<Vec<&Ident>> = table_name
+            .0
+            .iter()
+            .map(|part| match part {
+                ObjectNamePart::Identifier(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let table_parts = table_parts?;
+        // An unquoted name is folded; a quoted one names exactly what it says.
+        let names = |ident: &Ident, name: &str| {
+            if ident.quote_style.is_some() {
+                ident.value == name
+            } else {
+                ident.value.eq_ignore_ascii_case(name)
+            }
+        };
+        let is_pg_settings = match table_parts.as_slice() {
+            [tbl] => names(tbl, "pg_settings"),
+            [schema, tbl] => names(schema, "pg_catalog") && names(tbl, "pg_settings"),
+            _ => false,
+        };
+        if !is_pg_settings {
+            return None;
+        }
+        let allowed_qual = |q: &Ident| -> bool {
+            q.value.eq_ignore_ascii_case("pg_settings")
+                || table_alias
+                    .as_ref()
+                    .is_some_and(|a| q.value.eq_ignore_ascii_case(&a.name.value))
+        };
+        let is_col = |e: &Expr, expected: &str| -> bool {
+            match e {
+                Expr::Identifier(id) => id.value.eq_ignore_ascii_case(expected),
+                Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                    [q, col] => allowed_qual(q) && col.value.eq_ignore_ascii_case(expected),
+                    [s, q, col] => {
+                        s.value.eq_ignore_ascii_case("pg_catalog")
+                            && q.value.eq_ignore_ascii_case("pg_settings")
+                            && col.value.eq_ignore_ascii_case(expected)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        if !is_col(expr, "setting") {
+            return None;
+        }
+        // One row, which `DISTINCT`, a `GROUP BY setting` and an `ORDER BY` of
+        // the table's two columns (or of the one result column) leave as it is.
+        if !group_by.iter().all(|e| is_col(e, "setting"))
+            || !order_by.iter().all(|e| {
+                is_col(e, "setting")
+                    || is_col(e, "name")
+                    || matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n == "1"))
+            })
         {
-            Some(Self::MaxIndexKeys)
-        } else if upper.contains("FROM PG_CATALOG.PG_SETTINGS")
-            && upper.contains("DEFAULT_TRANSACTION_ISOLATION")
-        {
-            Some(Self::DefaultTransactionIsolation)
+            return None;
+        }
+        let _ = distinct;
+        let Some(Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        }) = &select.selection
+        else {
+            return None;
+        };
+        // The setting's name is a string literal of any PostgreSQL quoting
+        // (`'…'`, `E'…'`, `$$…$$`, `U&'…'`, `N'…'`), or a cast of one to a
+        // string type (`'max_index_keys'::text`).
+        fn setting_literal(e: &Expr) -> Option<&str> {
+            match e {
+                Expr::Value(v) => match &v.value {
+                    Value::SingleQuotedString(s)
+                    | Value::EscapedStringLiteral(s)
+                    | Value::UnicodeStringLiteral(s)
+                    | Value::NationalStringLiteral(s) => Some(s.as_str()),
+                    Value::DollarQuotedString(s) => Some(s.value.as_str()),
+                    _ => None,
+                },
+                Expr::Cast {
+                    expr, data_type, ..
+                } if matches!(
+                    data_type,
+                    sqlparser::ast::DataType::Text
+                        | sqlparser::ast::DataType::Varchar(_)
+                        | sqlparser::ast::DataType::CharacterVarying(_)
+                ) || matches!(
+                    data_type,
+                    sqlparser::ast::DataType::Custom(name, modifiers)
+                        if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case("name")
+                ) =>
+                {
+                    setting_literal(expr)
+                }
+                Expr::Nested(inner) => setting_literal(inner),
+                _ => None,
+            }
+        }
+        let setting_name = if is_col(left, "name") {
+            setting_literal(right)
+        } else if is_col(right, "name") {
+            setting_literal(left)
         } else {
             None
+        }?;
+        let col = alias.unwrap_or_else(|| "setting".to_string());
+        match setting_name {
+            "max_index_keys" => Some((Self::MaxIndexKeys, col)),
+            "default_transaction_isolation" => Some((Self::DefaultTransactionIsolation, col)),
+            _ => None,
         }
     }
 
-    /// The name of the one text column the answer carries.
+    /// Token-level match exclusively for `SELECT pg_catalog.session_user() [AS alias]`,
+    /// which PostgreSQL accepts but `sqlparser 0.63` refuses to parse because
+    /// `SESSION_USER` is a reserved keyword.
+    fn classify_qualified_session_user_call(query: &str) -> Option<(Self, String)> {
+        use sqlparser::keywords::Keyword;
+        use sqlparser::tokenizer::Token;
+
+        let tokens = tokenize_sql(query).ok()?;
+        let mut sig: Vec<&Token> = tokens
+            .iter()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, Token::EOF | Token::Whitespace(_)))
+            .collect();
+        while matches!(sig.first(), Some(Token::SemiColon)) {
+            sig.remove(0);
+        }
+        while matches!(sig.last(), Some(Token::SemiColon)) {
+            sig.pop();
+        }
+        let is_word = |tok: &Token, expected: &str| matches!(tok, Token::Word(w) if w.value.eq_ignore_ascii_case(expected));
+        if sig.len() < 6 {
+            return None;
+        }
+        let matches_head = matches!(sig[0], Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::SELECT)
+            && is_word(sig[1], "pg_catalog")
+            && matches!(sig[2], Token::Period)
+            && is_word(sig[3], "session_user")
+            && matches!(sig[4], Token::LParen)
+            && matches!(sig[5], Token::RParen);
+        if !matches_head {
+            return None;
+        }
+        let fold_word = |w: &sqlparser::tokenizer::Word| -> String {
+            if w.quote_style.is_some() {
+                w.value.clone()
+            } else {
+                w.value.to_ascii_lowercase()
+            }
+        };
+        match &sig[6..] {
+            [] => Some((Self::SessionUser, "session_user".to_string())),
+            [Token::Word(w)] => Some((Self::SessionUser, fold_word(w))),
+            [Token::Word(as_kw), Token::Word(w)]
+                if as_kw.quote_style.is_none() && as_kw.keyword == Keyword::AS =>
+            {
+                Some((Self::SessionUser, fold_word(w)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The default name of the one text column the answer carries.
     fn column(self) -> &'static str {
         match self {
             Self::ServerVersion => "server_version",
             Self::Version => "version",
-            Self::Encoding => "encoding",
+            Self::ServerEncoding => "server_encoding",
+            Self::ClientEncoding => "client_encoding",
             Self::TimeZone => "timezone",
             Self::SearchPath => "search_path",
             Self::CurrentSchema => "current_schema",
             Self::CurrentDatabase => "current_database",
             Self::CurrentUser => "current_user",
+            Self::SessionUser => "session_user",
             Self::MaxIndexKeys | Self::DefaultTransactionIsolation => "setting",
         }
     }
@@ -1090,6 +1642,11 @@ struct Portal {
     result_fields: Vec<FieldDescription>,
     /// The statement's describe error, echoed by Describe(portal).
     describe_error: Option<String>,
+    /// Why Execute must refuse this portal, set at Bind.
+    execute_refusal: Option<String>,
+    /// Its fields carry the names of the statement's text, not the names the
+    /// engine gives the bound statement's columns.
+    names_from_text: bool,
     /// Bound query with parameters substituted
     bound_query: String,
     /// Original translated query
@@ -1327,6 +1884,7 @@ impl PostgresProtocol {
             primary_pod_gate: None,
             suppress_row_description: false,
             active_described_fields: Vec::new(),
+            active_names_from_text: false,
             errors_sent: 0,
             ignore_until_sync: false,
             active_result_formats: Vec::new(),
@@ -1414,6 +1972,7 @@ impl PostgresProtocol {
             primary_pod_gate: None,
             suppress_row_description: false,
             active_described_fields: Vec::new(),
+            active_names_from_text: false,
             errors_sent: 0,
             ignore_until_sync: false,
             active_result_formats: Vec::new(),
@@ -1475,6 +2034,7 @@ impl PostgresProtocol {
             primary_pod_gate: None,
             suppress_row_description: false,
             active_described_fields: Vec::new(),
+            active_names_from_text: false,
             errors_sent: 0,
             ignore_until_sync: false,
             active_result_formats: Vec::new(),
@@ -2452,10 +3012,22 @@ impl PostgresProtocol {
     async fn handle_query(&mut self, body: &[u8]) -> Result<()> {
         let raw_query = self.parse_cstring(body)?;
         debug!("Received query: {}", raw_query);
-        // Leading comments are not part of the statement (pgx `Ping()`
-        // sends `-- ping`); a query with no statement left is answered
-        // with EmptyQueryResponse, as PostgreSQL does.
-        if is_empty_sql_statement(&raw_query) {
+        // Lex the whole simple-query message first (matching PostgreSQL): an
+        // unterminated string literal, comment or dollar-quote anywhere in the
+        // message is a syntax error (42601) and runs nothing.
+        let statements = match Self::split_sql_statements_checked(&raw_query) {
+            Ok(statements) => statements,
+            Err(error) => {
+                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                    .await?;
+                self.send_ready_for_query(self.transaction_status_byte().await)
+                    .await?;
+                return Ok(());
+            }
+        };
+        // Leading comments or semicolons alone (pgx `Ping()` sends `-- ping`)
+        // are empty queries, answered with EmptyQueryResponse, as PostgreSQL does.
+        if statements.is_empty() {
             self.send_empty_query_response().await?;
             self.send_ready_for_query(self.transaction_status_byte().await)
                 .await?;
@@ -2469,18 +3041,14 @@ impl PostgresProtocol {
         // classified per statement — whole-string classification would
         // mis-read a mid-batch word ("BEGIN WORK; ..." tokenizes
         // words[1] as "WORK;") and reject valid PG batches with 0A000.
-        let transaction_statement = if Self::split_sql_statements(&query).len() == 1 {
-            classify_transaction_statement(&query)
-        } else {
-            None
-        };
+        let single_statement =
+            (statements.len() == 1).then(|| strip_leading_sql_comments(&statements[0]));
+        let transaction_statement = single_statement.and_then(classify_transaction_statement);
 
-        // In a FAILED transaction every non-control statement errors until
-        // ROLLBACK (PostgreSQL 25P02 semantics).
-        if !matches!(
-            &transaction_statement,
-            Some(TransactionStatement::Control(_))
-        ) && self.transaction_state_is_failed().await
+        // In a FAILED transaction every non-ending statement errors until
+        // ROLLBACK/COMMIT (PostgreSQL 25P02 semantics).
+        if !ends_failed_transaction(&transaction_statement)
+            && self.transaction_state_is_failed().await
         {
             self.send_error(
                 "ERROR",
@@ -2532,8 +3100,10 @@ impl PostgresProtocol {
             return Ok(());
         }
 
-        if Self::is_set_statement(&query) {
-            match self.execute_set_parameter(&query).await {
+        if let Some(single) = single_statement
+            && Self::is_set_statement(single)
+        {
+            match self.execute_set_parameter(single).await {
                 Ok(()) => {}
                 Err(e) => {
                     self.send_error("ERROR", "42601", &format!("SET failed: {}", e))
@@ -2545,24 +3115,6 @@ impl PostgresProtocol {
             return Ok(());
         }
 
-        // Split semicolon-separated statements. The PostgreSQL Simple
-        // Query protocol explicitly supports multi-statement queries;
-        // each statement gets its own RowDescription / DataRow /
-        // CommandComplete sequence. The split is quote-aware so
-        // semicolons inside string literals don't accidentally cut a
-        // statement.
-        //
-        // Previously the entire multi-statement string was passed to
-        // the translator + execute_query, which only matched the
-        // FIRST keyword — meaning `BEGIN; INSERT ...; COMMIT;` was
-        // processed as a single `BEGIN` and the INSERT silently
-        // disappeared. This was a data-loss bug, not a feature gap.
-        let statements = Self::split_sql_statements(&query);
-        if statements.is_empty() {
-            self.send_ready_for_query(self.transaction_status_byte().await)
-                .await?;
-            return Ok(());
-        }
         // NOTE (ADR-018 P2.D): the former whole-batch transaction rejection is
         // gone — control statements execute inline in the loop below, which is
         // what makes `BEGIN; INSERT …; COMMIT;` work. Per-statement
@@ -2576,7 +3128,19 @@ impl PostgresProtocol {
             let statement = strip_leading_sql_comments(&statement).to_string();
             // Control statements execute inline (no per-statement RFQ; the
             // batch sends one at the end from the session status byte).
-            match classify_transaction_statement(&statement) {
+            let stmt_txn = classify_transaction_statement(&statement);
+            // FAILED-transaction gate inside batches: 25P02 for everything
+            // except COMMIT and ROLLBACK.
+            if self.transaction_state_is_failed().await && !ends_failed_transaction(&stmt_txn) {
+                self.send_error(
+                    "ERROR",
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                )
+                .await?;
+                break;
+            }
+            match stmt_txn {
                 Some(TransactionStatement::Control(control)) => {
                     self.handle_transaction_control(control, false).await?;
                     continue;
@@ -2588,18 +3152,26 @@ impl PostgresProtocol {
                 }
                 None => {}
             }
-            // FAILED-transaction gate inside batches: 25P02 until ROLLBACK.
-            if self.transaction_state_is_failed().await {
-                self.send_error(
-                    "ERROR",
-                    "25P02",
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                )
-                .await?;
-                break;
-            }
-            // Translate each statement to ProximaDB format.
-            let translated = match self.translator.translate(&statement) {
+            // Translate each statement to ProximaDB format. A `SHOW` becomes
+            // a `SELECT`, and only a validated `SHOW` is answered by its
+            // settings (malformed `SHOW x AS timezone` is 42601).
+            let from_show = is_show_statement(&statement);
+            let to_translate = if from_show {
+                let Some(setting) = parse_show_setting(&statement) else {
+                    self.send_error(
+                        "ERROR",
+                        "42601",
+                        &format!("syntax error in SHOW statement: {statement:?}"),
+                    )
+                    .await?;
+                    self.transaction_fail_if_active().await;
+                    break;
+                };
+                format!("SHOW {setting}")
+            } else {
+                statement.clone()
+            };
+            let translated = match self.translator.translate(&to_translate) {
                 Ok(t) => t,
                 Err(e) => {
                     self.send_error("ERROR", "42601", &format!("Syntax error: {}", e))
@@ -2629,9 +3201,10 @@ impl PostgresProtocol {
             // corrupted (mid-response writes), so we still stop
             // processing subsequent statements in this multi-
             // statement query.
-            let exec_result = std::panic::AssertUnwindSafe(self.execute_query(&translated))
-                .catch_unwind()
-                .await;
+            let exec_result =
+                std::panic::AssertUnwindSafe(self.execute_query(&translated, from_show))
+                    .catch_unwind()
+                    .await;
             match exec_result {
                 Ok(Ok(())) => {}
                 // A FATAL (atomic commit outcome unknown) was already sent: end the
@@ -3244,52 +3817,82 @@ impl PostgresProtocol {
         Ok(())
     }
 
-    /// Split a multi-statement SQL query on top-level semicolons.
-    /// Quote-aware: semicolons inside single- or double-quoted
-    /// strings are not statement separators. SQL-style `''`
-    /// inside a single-quoted string is treated as an escaped
-    /// single quote, not as the end of the string.
-    fn split_sql_statements(query: &str) -> Vec<String> {
-        let mut statements = Vec::new();
-        let mut current = String::new();
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut chars = query.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\'' if !in_double => {
-                    current.push(c);
-                    if in_single && chars.peek() == Some(&'\'') {
-                        // SQL '' escape — consume the second quote
-                        // verbatim and stay inside the literal.
-                        // `peek() == Some(&'\'')` proves the iterator has
-                        // at least one element, so `next()` cannot return
-                        // None on this branch.
-                        #[allow(clippy::unwrap_used)]
-                        current.push(chars.next().unwrap());
-                    } else {
-                        in_single = !in_single;
+    /// How many non-empty statements a Parse message holds, counted as
+    /// PostgreSQL counts them: empty statements (`;;`, `; SELECT 1`,
+    /// `SELECT 1;;`, comments and whitespace alone) do not add to the count,
+    /// and a semicolon inside a literal (a dollar-quoted or escape-quoted one
+    /// included) or a comment is not a separator. `Err` where the text does not
+    /// tokenize (unterminated string, dollar-quote or comment) — Parse rejects
+    /// it with `42601`.
+    fn statement_count(query: &str) -> std::result::Result<usize, String> {
+        use sqlparser::tokenizer::Token;
+
+        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let mut count = 0usize;
+        let mut has_token = false;
+        for tok in tokens {
+            match tok.token {
+                Token::EOF | Token::Whitespace(_) => {}
+                Token::SemiColon => {
+                    if has_token {
+                        count += 1;
+                        has_token = false;
                     }
                 }
-                '"' if !in_single => {
-                    current.push(c);
-                    in_double = !in_double;
+                _ => {
+                    has_token = true;
                 }
-                ';' if !in_single && !in_double => {
-                    let trimmed = current.trim();
-                    if !trimmed.is_empty() {
-                        statements.push(trimmed.to_string());
-                    }
-                    current.clear();
-                }
-                _ => current.push(c),
             }
         }
-        let trimmed = current.trim();
-        if !trimmed.is_empty() {
-            statements.push(trimmed.to_string());
+        if has_token {
+            count += 1;
         }
-        statements
+        Ok(count)
+    }
+
+    /// Split a multi-statement SQL query on top-level semicolons using the SQL
+    /// tokenizer so semicolons inside single-, double-, escape-, or
+    /// dollar-quoted strings and inside line or nested block comments are never
+    /// treated as separators. Returns `Err` if tokenization fails (e.g. an
+    /// unterminated string literal, dollar-quote or comment).
+    fn split_sql_statements_checked(query: &str) -> std::result::Result<Vec<String>, String> {
+        use sqlparser::tokenizer::Token;
+
+        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let mut locations = ByteLocations::new(query);
+        let mut statements = Vec::new();
+        let mut seg_start = 0usize;
+        let mut has_token = false;
+        for tok in &tokens {
+            match tok.token {
+                Token::EOF | Token::Whitespace(_) => {}
+                Token::SemiColon => {
+                    let (Some(semi_start), Some(semi_end)) =
+                        (locations.seek(tok.span.start), locations.seek(tok.span.end))
+                    else {
+                        return Err("invalid semicolon span".to_string());
+                    };
+                    if has_token {
+                        let slice = query[seg_start..semi_start].trim();
+                        if !slice.is_empty() {
+                            statements.push(slice.to_string());
+                        }
+                    }
+                    seg_start = semi_end;
+                    has_token = false;
+                }
+                _ => {
+                    has_token = true;
+                }
+            }
+        }
+        if has_token {
+            let slice = query[seg_start..].trim();
+            if !slice.is_empty() {
+                statements.push(slice.to_string());
+            }
+        }
+        Ok(statements)
     }
 
     fn is_set_statement(query: &str) -> bool {
@@ -3385,11 +3988,14 @@ impl PostgresProtocol {
     /// each query pays exactly once regardless of which path serves it: a
     /// Declined budgeted Execute falls through to
     /// `execute_query_with_controls` UNMETERED (see its comment).
-    async fn execute_query(&mut self, query: &str) -> Result<()> {
+    /// A statement of the simple protocol. `from_show` says it is what the
+    /// translator made of a `SHOW`: only such a statement is answered by the
+    /// settings the translator writes (`SingleValueQuery`).
+    async fn execute_query(&mut self, query: &str, from_show: bool) -> Result<()> {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
-        self.execute_query_with_controls(query, ExecutionControls::default())
+        self.execute_query_with_controls(query, ExecutionControls::default(), from_show)
             .await
     }
 
@@ -3436,6 +4042,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         mut controls: ExecutionControls,
+        from_show: bool,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -3449,7 +4056,8 @@ impl PostgresProtocol {
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
-        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls));
+        let execution =
+            Box::pin(self.execute_query_with_controls_inner(query, controls, from_show));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -3467,24 +4075,37 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         controls: ExecutionControls,
+        from_show: bool,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
         }
         let query = dispatchable_statement(query);
-        let upper = query.to_uppercase();
+        // Every rule below that reads words reads them here, outside string
+        // literals, quoted identifiers and comments. Both protocols refuse
+        // text that does not tokenize before they come here (a Parse message
+        // at Parse, a simple message whole); this is the floor under them.
+        let Some(screened) = Self::screened(query) else {
+            return self
+                .send_error(
+                    "ERROR",
+                    "42601",
+                    "syntax error: failed to tokenize statement",
+                )
+                .await;
+        };
+        let upper = screened.trim().to_uppercase();
 
         // ADR-018 P2.D: the extended protocol honors the same control
         // classification. No ReadyForQuery here — Sync sends it from the
         // session status byte.
         let transaction_statement = classify_transaction_statement(query);
-        // Failed-txn gate FIRST (mirrors handle_query / PG): every
-        // non-control statement in an aborted transaction reports 25P02 —
-        // including otherwise-unsupported forms, so both wire paths agree.
-        if !matches!(
-            &transaction_statement,
-            Some(TransactionStatement::Control(_))
-        ) && self.transaction_state_is_failed().await
+        // Failed-txn gate FIRST (mirrors handle_query / PG): every statement
+        // other than COMMIT / ROLLBACK in an aborted transaction reports 25P02
+        // — including BEGIN, SET TRANSACTION and unsupported forms, so both
+        // wire paths agree.
+        if !ends_failed_transaction(&transaction_statement)
+            && self.transaction_state_is_failed().await
         {
             return self
                 .send_error(
@@ -3523,15 +4144,25 @@ impl PostgresProtocol {
             }
         }
 
+        // A SELECT without FROM past the bounds is refused before anything
+        // below parses it (the one-value rule and the catalog shortcut read
+        // the parse tree first); the pipeline would refuse it with the same
+        // 54001. A Parse of it never gets this far.
+        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(query) {
+            return self.send_relational_error(&message).await;
+        }
+
         // Handle SHOW commands converted to SELECT, and the other one-value
-        // queries drivers send. Describe reports the same column
-        // (`SingleValueQuery::column`), so both protocols agree.
-        if let Some(single) = SingleValueQuery::classify(&upper) {
+        // queries drivers send. Describe reports the same column from the same
+        // parse-tree classifier, so both protocols agree.
+        if let Some((single, column)) = Self::single_value(query, &upper, from_show) {
             let value = match single {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
                 }
-                SingleValueQuery::Encoding => "UTF8".to_string(),
+                SingleValueQuery::ServerEncoding | SingleValueQuery::ClientEncoding => {
+                    "UTF8".to_string()
+                }
                 SingleValueQuery::TimeZone => "UTC".to_string(),
                 // TD-064 S1: reflect the connection's effective schema
                 // (namespace), honoring `SET search_path`.
@@ -3546,11 +4177,13 @@ impl PostgresProtocol {
                     .await
                     .catalog_tenant()
                     .unwrap_or_else(|| "postgres".to_string()),
-                SingleValueQuery::CurrentUser => "postgres".to_string(),
+                SingleValueQuery::CurrentUser | SingleValueQuery::SessionUser => {
+                    "postgres".to_string()
+                }
                 SingleValueQuery::MaxIndexKeys => "32".to_string(),
                 SingleValueQuery::DefaultTransactionIsolation => "read committed".to_string(),
             };
-            return self.send_single_value_result(single.column(), &value).await;
+            return self.send_single_value_result(&column, &value).await;
         }
 
         if upper.starts_with("EXPLAIN") {
@@ -3561,21 +4194,23 @@ impl PostgresProtocol {
             return self.execute_truncate(&tables).await;
         }
 
-        if crate::services::CatalogIntrospectionService::is_catalog_query(query) {
-            return self.execute_catalog_introspection_query(query).await;
-        }
-
-        // Handle pg_catalog compatibility queries not yet backed by xCatalog.
-        if upper.contains("FROM PG_CATALOG") || upper.contains("FROM INFORMATION_SCHEMA") {
+        // A catalog query is a parsed read-only statement (no writes, no
+        // `SELECT ... INTO`, no invalid SQL) referencing a catalog relation
+        // outside literals and quoted names. The same `is_catalog_shortcut`
+        // predicate gates Describe and the portal fast paths.
+        if Self::is_catalog_shortcut(query, &screened, &upper) {
+            if crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim()) {
+                return self.execute_catalog_introspection_query(query).await;
+            }
+            // Handle pg_catalog / information_schema compatibility queries not
+            // yet backed by xCatalog.
             return self.send_empty_result().await;
         }
 
-        // Handle SELECT queries. TD-185a: WITH (CTE) statements are dispatched
-        // here too — before this, `WITH …` failed the SELECT gate and fell
-        // through every DML branch to the terminal "OK" fallthrough, returning
-        // a clean success with ZERO rows (the recursive-CTE empty-result bug;
-        // TPC-DS `cte` was a silent false pass for the same reason).
-        if upper.starts_with("SELECT") || upper.starts_with("WITH") {
+        // Handle SELECT queries (including parenthesised set operations and
+        // limits like `(SELECT 1) UNION SELECT 2` and `(SELECT 1) LIMIT 1`).
+        // TD-185a: WITH (CTE) statements are dispatched here too.
+        if starts_as_select_or_with(&upper) {
             // S5c new-pipeline interception. When the env flag is
             // set AND the SQL lowers cleanly against the in-memory
             // relational engine's catalog, route through
@@ -3611,8 +4246,32 @@ impl PostgresProtocol {
                     )
                     .await;
             }
-            if let Some((column, value)) = Self::extract_simple_constant_select(query) {
+            // A FROM-less SELECT was the relational pipeline's to evaluate
+            // above. Only a build without the DataFusion engine, or one with
+            // the pipeline forced off, has no evaluator for it: there pgwire
+            // answers with the statement's text, as it always did.
+            if !super::relational_pipeline::constant_selects_are_evaluated()
+                && let Some((column, value)) = Self::extract_simple_constant_select(query)
+            {
                 return self.send_single_value_result(&column, &value).await;
+            }
+
+            // A SELECT with no FROM is the engine's when it names no relation
+            // (above). One that names a relation, a wildcard or a subquery is
+            // not evaluated anywhere: the shared frontend declines it and the
+            // single-table path below reads a table name off the text it does
+            // not have. It must not fall through to the empty answer below,
+            // which reads as a successful query that returned nothing.
+            if Self::from_less_select_is_refused(query) {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "SELECT without FROM is supported only for an expression that names no \
+                         relation: this statement names a relation, a wildcard or a subquery, \
+                         which the engine does not lower without a FROM (TD-PGEXT-1).",
+                    )
+                    .await;
             }
 
             // TD-REL-LOWER-1: the legacy path below is SINGLE-TABLE only — its
@@ -3653,8 +4312,29 @@ impl PostgresProtocol {
                 };
             }
 
-            // Default: return empty result for unknown queries
-            return self.send_empty_result().await;
+            // Nothing served this SELECT. The default used to be an empty
+            // result, which reads as a successful query that returned
+            // nothing: `SELECT 1 FROM` answered it on both protocols. It is
+            // an error: the parser's words where the statement is not SQL,
+            // and otherwise that no path serves it.
+            return match sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::GenericDialect {},
+                query,
+            ) {
+                Err(error) => {
+                    self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                        .await
+                }
+                Ok(_) => {
+                    self.send_error(
+                        "ERROR",
+                        "0A000",
+                        "this SELECT is served by no path of the server (TD-PGEXT-1); run \
+                         the server with RUST_LOG=proximadb=debug to see why each declined it",
+                    )
+                    .await
+                }
+            };
         }
 
         if (upper.starts_with("CREATE ")
@@ -3881,13 +4561,23 @@ impl PostgresProtocol {
                 }
             },
             UnroutedStatement::Show => {
-                let translated = self.translator.translate(query)?;
+                let Some(setting) = parse_show_setting(query) else {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "42601",
+                            &format!("syntax error in SHOW statement: {query:?}"),
+                        )
+                        .await;
+                };
+                let translated = self.translator.translate(&format!("SHOW {setting}"))?;
                 if translated
                     .trim_start()
                     .to_ascii_uppercase()
                     .starts_with("SELECT")
                 {
-                    Box::pin(self.execute_query_with_controls_inner(&translated, controls)).await
+                    Box::pin(self.execute_query_with_controls_inner(&translated, controls, true))
+                        .await
                 } else {
                     self.send_error(
                         "ERROR",
@@ -4102,27 +4792,33 @@ impl PostgresProtocol {
         done
     }
 
+    /// The identity a SELECT on this connection runs under. TD-ABAC-10b: the
+    /// one startup identity intact. The fallback is tenant-only for
+    /// pre-startup/internal test sessions; it has no subject and therefore
+    /// remains an explicit system passthrough.
+    async fn select_identity(&self) -> proximadb_runtime::OwnedPortIdentity {
+        let read_tenant = self.pgwire_resolve_read_tenant().await;
+        let session_identity = self.session.read().await.identity.clone();
+        session_identity
+            .as_ref()
+            .map(proximadb_runtime::PortIdentity::from)
+            .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&read_tenant))
+            .into_owned()
+    }
+
     /// Try to materialize a SELECT through the relational execution seam.
     async fn try_run_relational_select_pipeline(
         &self,
         query: &str,
         controls: ExecutionControls,
     ) -> Option<Result<ExecutionPipelineResult, String>> {
-        let read_tenant = self.pgwire_resolve_read_tenant().await;
         // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
         // structural key component / a short-circuit. The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
         // to the pre-cache behavior.
         let namespace = self.session.read().await.current_schema();
         let olap_cache = super::relational_pipeline::olap_result_cache();
-        // TD-ABAC-10b: carry the one startup identity intact. The fallback is
-        // tenant-only for pre-startup/internal test sessions; it has no subject
-        // and therefore remains an explicit system passthrough.
-        let session_identity = self.session.read().await.identity.clone();
-        let identity = session_identity
-            .as_ref()
-            .map(proximadb_runtime::PortIdentity::from)
-            .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&read_tenant));
+        let identity = self.select_identity().await;
         super::relational_pipeline::try_run_select(
             query,
             self.dml_service.as_ref(),
@@ -4134,7 +4830,7 @@ impl PostgresProtocol {
             self.graph_service
                 .clone()
                 .map(|g| g as Arc<dyn proximadb_graph_query::service::GraphQueryReadService>),
-            identity,
+            identity.as_borrowed(),
             controls,
             // pgwire keeps simple single-table SELECTs on its hardened legacy
             // path; only relational-engaging shapes go through this pipeline.
@@ -4529,28 +5225,124 @@ impl PostgresProtocol {
     /// misparsing `customer,` or `(select` as a table name. Inspects only the
     /// FROM clause segment (up to the next clause keyword), so commas in the
     /// projection, WHERE `IN (…)` lists, or ORDER BY never false-positive.
-    /// TD-PGPORTAL-1: does `upper` name a statement the pre-dispatch special
-    /// cases answer (version/settings/catalog introspection)? Both Describe's
-    /// classification and the portal legacy branch must exclude these — one
-    /// predicate so the two cannot drift.
-    fn is_pre_dispatch_special(upper: &str) -> bool {
-        const SPECIAL: [&str; 13] = [
-            "AS SERVER_VERSION",
-            "VERSION()",
-            "AS SERVER_ENCODING",
-            "AS CLIENT_ENCODING",
-            "AS TIMEZONE",
-            "AS SEARCH_PATH",
-            "CURRENT_SCHEMA()",
-            "CURRENT_DATABASE()",
+    /// Whether `query` is a parsed read-only statement (no writes, no
+    /// `SELECT ... INTO`) referencing a `pg_catalog`, `information_schema`, or
+    /// `xcatalog` relation outside string literals and quoted identifiers.
+    fn is_catalog_shortcut(query: &str, screened: &str, screened_upper: &str) -> bool {
+        // The parse is made only where a statement's own words carry a name
+        // the catalog service can match on; `normalize_sql` folds whitespace
+        // and case and nothing else, so these are its names.
+        const NAMED: [&str; 6] = [
+            "PG_CATALOG",
+            "INFORMATION_SCHEMA",
+            "XCATALOG",
+            "PG_CLASS",
+            "PG_INDEX",
+            // The schema of `proximadb_catalog.props_promotion_candidates`,
+            // spelled in two parts: written whole, the guard that keeps every
+            // environment variable registered reads it as one of theirs.
+            concat!("PROXIMADB", "_CATALOG"),
+        ];
+        NAMED.iter().any(|name| screened_upper.contains(name))
+            && super::relational_pipeline::is_one_read(query)
+            && (crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
+                || screened_upper.contains("FROM PG_CATALOG")
+                || screened_upper.contains("FROM INFORMATION_SCHEMA"))
+    }
+
+    /// The one-value query `query` is, where its words say it may be one. The
+    /// parse is not free, and an ordinary statement pays none: a statement is
+    /// parsed only when it is a `SELECT` naming one of the functions or the
+    /// settings table, or is what a validated `SHOW` was translated to.
+    fn single_value(
+        query: &str,
+        screened_upper: &str,
+        from_show: bool,
+    ) -> Option<(SingleValueQuery, String)> {
+        const NAMES: [&str; 6] = [
+            "VERSION",
+            "CURRENT_SCHEMA",
+            "CURRENT_DATABASE",
             "CURRENT_USER",
             "SESSION_USER",
-            "FROM PG_CATALOG",
-            "FROM INFORMATION_SCHEMA",
             "PG_SETTINGS",
         ];
-        SPECIAL.iter().any(|marker| upper.contains(marker))
-            || crate::services::CatalogIntrospectionService::is_catalog_query(upper)
+        // The settings table may be written as a quoted name
+        // (`"pg_catalog"."pg_settings"`), which the screening blanks out; its
+        // name is looked for in the text as written too.
+        let may = from_show
+            || (screened_upper.starts_with("SELECT")
+                && (NAMES.iter().any(|name| screened_upper.contains(name))
+                    || query.to_ascii_uppercase().contains("PG_SETTINGS")));
+        may.then(|| SingleValueQuery::classify(query, from_show))
+            .flatten()
+    }
+
+    /// TD-PGPORTAL-1: does `query` match a pre-dispatch special handler
+    /// (one-value driver query or catalog shortcut)? Shared by Execute,
+    /// Describe, and the portal legacy branch — one predicate over the parse
+    /// tree so the three cannot drift apart.
+    fn is_pre_dispatch_special(
+        query: &str,
+        screened: &str,
+        screened_upper: &str,
+        from_show: bool,
+    ) -> bool {
+        Self::single_value(query, screened_upper, from_show).is_some()
+            || Self::is_catalog_shortcut(query, screened, screened_upper)
+    }
+
+    /// The statement as a text rule should read it: every comment and run of
+    /// whitespace collapsed to one space, every string literal replaced by `''`,
+    /// and every quoted identifier replaced by `"_"`, keeping every other token
+    /// as written. A literal and a quoted name keep a token of their own, so
+    /// the statement's token structure stays intact: `FROM "my_table" WHERE id
+    /// IN (1, 2)` stays `FROM "_" WHERE id IN (1, 2)` (never collapsing `FROM`
+    /// into `WHERE`), and `'garbage' SELECT ...` stays `'' SELECT ...` (never
+    /// starting with `SELECT`).
+    ///
+    /// Returns `None` if tokenization fails (e.g. an unterminated literal,
+    /// comment, or dollar-quote) — callers must reject or decline, never run
+    /// rules against unscreened text.
+    fn screened(query: &str) -> Option<String> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+
+        let tokens = Tokenizer::new(&sqlparser::dialect::GenericDialect {}, query)
+            .tokenize()
+            .ok()?;
+        let mut screened = String::with_capacity(query.len());
+        fn blank(screened: &mut String) {
+            if !screened.ends_with(' ') {
+                screened.push(' ');
+            }
+        }
+        for token in tokens {
+            match token {
+                Token::EOF => {}
+                Token::Whitespace(_) => blank(&mut screened),
+                Token::Word(word) if word.quote_style.is_some() => screened.push_str("\"_\""),
+                Token::Word(word) => screened.push_str(&word.value),
+                Token::Number(text, _) => screened.push_str(&text),
+                Token::Char(character) => screened.push(character),
+                // A literal of any quoting: replace with a neutral empty-string
+                // literal token so adjacent keywords never fuse together.
+                literal if super::relational_pipeline::is_literal_token(&literal) => {
+                    screened.push_str("''")
+                }
+                other => screened.push_str(&other.to_string()),
+            }
+        }
+        Some(screened)
+    }
+
+    /// A `SELECT` without `FROM` that the engine does not take: it names a
+    /// relation, a wildcard or a subquery. Execute answers it with an error
+    /// (TD-PGEXT-1), so nothing else may describe or serve it: the
+    /// single-table reader reads a table name off the text, a comment's as
+    /// well as a clause's.
+    fn from_less_select_is_refused(query: &str) -> bool {
+        super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_from_less_select(dispatchable_statement(query))
     }
 
     fn legacy_unsupported_from_shape(upper: &str) -> Option<&'static str> {
@@ -4622,6 +5414,12 @@ impl PostgresProtocol {
         after_limit[..limit_end].trim().parse().ok()
     }
 
+    /// The one text column a `SELECT` with no `FROM` is answered with when no
+    /// engine evaluates it: `(column, value)` are read off the statement's
+    /// text, not computed. That is the `SHOW` translation (`SELECT '<value>'
+    /// AS <setting>`), and — in a build without the DataFusion engine, or with
+    /// the relational pipeline forced off — a user's FROM-less SELECT. The
+    /// default build evaluates the latter (`relational_pipeline::is_constant_select`).
     fn extract_simple_constant_select(query: &str) -> Option<(String, String)> {
         let trimmed = query.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
@@ -7775,17 +8573,26 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
-    async fn describe_select_shape(&self, query: &str) -> DescribedShape {
+    // `param_types` is read where the engine evaluates FROM-less SELECTs.
+    #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
+    async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
         let query = dispatchable_statement(query);
+        // Only what the translator makes of a validated `SHOW` is read by its
+        // `AS <setting>` alias. A malformed `SHOW` (e.g. `SHOW x AS timezone`)
+        // describes as unknown and fails at Execute with 42601.
+        let from_show = is_show_statement(query);
         let translated_show;
-        let query = if query.to_ascii_uppercase().starts_with("SHOW ") {
-            match self.translator.translate(query) {
+        let query = if from_show {
+            let Some(setting) = parse_show_setting(query) else {
+                return DescribedShape::Unknown;
+            };
+            match self.translator.translate(&format!("SHOW {setting}")) {
                 Ok(translated) => {
                     translated_show = translated;
-                    if SingleValueQuery::classify(&translated_show.to_ascii_uppercase()).is_none()
+                    if SingleValueQuery::classify(&translated_show, true).is_none()
                         && let Some((column, _)) =
                             Self::extract_simple_constant_select(&translated_show)
                     {
@@ -7802,9 +8609,13 @@ impl PostgresProtocol {
         } else {
             query
         };
-        if let Some(single) = SingleValueQuery::classify(&query.trim().to_uppercase()) {
+        let Some(screened) = Self::screened(query) else {
+            return DescribedShape::Unknown;
+        };
+        let upper = screened.trim().to_uppercase();
+        if let Some((_, column)) = Self::single_value(query, &upper, from_show) {
             return DescribedShape::Fields(vec![(
-                FieldDescription::new(single.column(), PgType::Text),
+                FieldDescription::new(&column, PgType::Text),
                 PgType::Text,
             )]);
         }
@@ -7824,15 +8635,31 @@ impl PostgresProtocol {
             Ok(_) => {}
         }
 
-        let upper = query.trim().to_uppercase();
-        if !upper.starts_with("SELECT") && !upper.starts_with("WITH") {
+        if !starts_as_select_or_with(&upper) {
             return DescribedShape::Unknown;
+        }
+        // A FROM-less SELECT that names no relation is evaluated by the engine
+        // (`relational_pipeline::is_constant_select`): its columns are the
+        // engine's plan of it — the plan Execute runs. It needs no DML service,
+        // and it comes first, as it does in `execute_query`: a value that
+        // mentions a catalog is no catalog query.
+        #[cfg(feature = "datafusion-integration")]
+        if super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(query)
+        {
+            return self.describe_constant_select(query, param_types).await;
         }
         // Special cases `execute_query` answers before its SELECT dispatch —
         // the SAME shared predicate the portal legacy branch excludes by
         // (TD-PGPORTAL-1 review round 2, N1): Describe's classification and
         // Execute's routing must not drift apart.
-        if Self::is_pre_dispatch_special(&upper) {
+        if Self::is_pre_dispatch_special(query, &screened, &upper, from_show) {
+            return DescribedShape::Unknown;
+        }
+        // A FROM-less SELECT the engine does not take is an error at Execute.
+        // It has no columns to describe, and the single-table reader further
+        // down must not find one in a comment (`SELECT * -- FROM t`).
+        if Self::from_less_select_is_refused(query) {
             return DescribedShape::Unknown;
         }
         let Some(dml_service) = self.dml_service.clone() else {
@@ -7979,18 +8806,152 @@ impl PostgresProtocol {
         }
     }
 
+    /// Describe a FROM-less SELECT: plan it with the engine that executes it.
+    ///
+    /// Describe(statement) runs before Bind, so a `$N` parameter is unknown
+    /// here and is planned as NULL of its type (`param_types`: the types the
+    /// client declared, or the inferred ones), which keeps the column list and
+    /// the types the engine infers around it (`$1::INTEGER + 1` is a number).
+    /// Bind renders each value as a literal of the same type, so the bound
+    /// statement has the same column types; its column names are the portal's
+    /// (`bound_constant_select_shape`). A statement that does not plan is
+    /// described as unknown; Execute sends the engine's error.
+    #[cfg(feature = "datafusion-integration")]
+    async fn describe_constant_select(
+        &self,
+        query: &str,
+        param_types: &[PgType],
+    ) -> DescribedShape {
+        let planned = if param_types.is_empty() {
+            query.to_string()
+        } else {
+            match self.bind_parameters_typed(
+                query,
+                &vec![None; param_types.len()],
+                &[],
+                param_types,
+            ) {
+                Ok(planned) => planned,
+                Err(_) => return DescribedShape::Unknown,
+            }
+        };
+        let identity = self.select_identity().await;
+        // A statement with parameters is named from its own text (`$1` is
+        // `?column?`): the planned one has a NULL or a value in each place.
+        // Past the bounds there are no names and no walk
+        // (`relational_pipeline::postgresql_column_names`); the planned text
+        // below is then refused with 54001 by `describe_constant_select`.
+        let written_names = (!param_types.is_empty())
+            .then(|| super::relational_pipeline::postgresql_column_names(query))
+            .flatten();
+        match super::relational_pipeline::describe_constant_select(&planned, identity.as_borrowed())
+            .await
+        {
+            Ok(mut columns) => {
+                if let Some(names) = written_names.filter(|names| names.len() == columns.len()) {
+                    for (column, name) in columns.iter_mut().zip(names) {
+                        column.0 = name;
+                    }
+                }
+                DescribedShape::Fields(
+                    columns
+                        .into_iter()
+                        .map(|(name, column_type)| {
+                            let pg = super::relational_pipeline::pg_type_for(&column_type);
+                            (FieldDescription::new(&name, pg.clone()), pg)
+                        })
+                        .collect(),
+                )
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "proximadb::pgwire::describe",
+                    %error,
+                    "a FROM-less SELECT did not plan; Execute reports the engine's error"
+                );
+                DescribedShape::Unknown
+            }
+        }
+    }
+
+    /// The columns of a FROM-less SELECT after Bind, for a statement that has
+    /// parameters: the names and types it was described with at Parse, once
+    /// the bound statement is planned with those types. The names never come
+    /// from the bound statement, whose columns the engine names after the
+    /// values in it (`Utf8("41")`, a text parameter's own text). `Err` where the
+    /// bound statement's columns are not of the types the statement was
+    /// described with at Parse — the client decodes by those — and Execute is
+    /// then refused. `None` leaves the Parse-time shape in place (no parameters,
+    /// a shape that was unknown at Parse, or a bound statement that does not
+    /// plan — Execute reports that error).
+    ///
+    /// Both texts are taken as the dispatcher runs them: leading comments and
+    /// an enclosing pair of parentheses removed. Describe planned that form
+    /// at Parse, and Execute runs it; a statement written `(SELECT $1)` is the
+    /// same statement to all three.
+    async fn bound_constant_select_shape(
+        &self,
+        statement_query: &str,
+        bound_query: &str,
+        param_values: &[Option<Vec<u8>>],
+        described_at_parse: &[FieldDescription],
+    ) -> Option<std::result::Result<(Vec<FieldDescription>, Vec<PgType>), String>> {
+        let statement = dispatchable_statement(statement_query);
+        if param_values.is_empty()
+            || described_at_parse.is_empty()
+            || !super::relational_pipeline::constant_selects_are_evaluated()
+            || !super::relational_pipeline::is_constant_select(statement)
+        {
+            return None;
+        }
+        match self
+            .describe_select_shape(dispatchable_statement(bound_query), &[])
+            .await
+        {
+            DescribedShape::Fields(fields) => {
+                let types: Vec<PgType> = fields.into_iter().map(|(_, ty)| ty).collect();
+                let same_types = types.len() == described_at_parse.len()
+                    && types
+                        .iter()
+                        .zip(described_at_parse)
+                        .all(|(ty, field)| ty.oid() == field.type_oid);
+                Some(if same_types {
+                    Ok((described_at_parse.to_vec(), types))
+                } else {
+                    Err("cached plan must not change result type".to_string())
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Handle Parse message (extended query)
     async fn handle_parse(&mut self, body: &[u8]) -> Result<()> {
         let mut cursor = Cursor::new(body);
 
         // Read statement name
         let name = self.read_cstring(&mut cursor)?;
+        // PostgreSQL (`DropUnnamedStmt`): replacing the unnamed statement drops
+        // any previous unnamed statement up front, so a refused Parse never
+        // leaves a stale unnamed statement around to be bound after Sync.
+        if name.is_empty() {
+            self.prepared_statements.remove("");
+        }
 
         // Read query string
         let query = self.read_cstring(&mut cursor)?;
 
-        // Read parameter types count
-        let param_count = cursor.get_i16() as usize;
+        // Read parameter types count (unsigned 16-bit, bounds-checked against
+        // remaining message bytes so 32768..=65535 never sign-extend into a
+        // capacity-overflow panic and truncated messages fail cleanly).
+        let param_count = match cursor.try_get_u16() {
+            Ok(count) if cursor.remaining() >= usize::from(count) * 4 => usize::from(count),
+            _ => {
+                return self
+                    .send_error("ERROR", "08P01", "invalid parameter type count in Parse")
+                    .await;
+            }
+        };
         let mut param_types = Vec::with_capacity(param_count);
 
         for _ in 0..param_count {
@@ -7998,21 +8959,66 @@ impl PostgresProtocol {
             param_types.push(PgType::from_oid(oid));
         }
 
-        // TD-102: when the client supplies no explicit parameter OIDs
-        // (tokio_postgres and psycopg/mem0 both do this, letting the server
-        // infer), derive the parameter arity + best-effort types from the
-        // `$N` placeholders. Without this `ParameterDescription` reports 0
-        // parameters and the client aborts Bind with `Parameters(expected, 0)`.
-        // Client-supplied OIDs (JDBC, Npgsql, psycopg 3, `prepare_typed`) are
-        // kept as sent.
-        if param_types.is_empty() {
-            param_types = crate::network::postgres::pgvector_params::infer_param_types(&query);
+        // Lex and count statements: tokenizer errors (unterminated string,
+        // comment, or dollar-quote) fail Parse with 42601, and more than one
+        // non-empty statement fails with PostgreSQL's 42601.
+        match Self::statement_count(&query) {
+            Err(error) => {
+                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                    .await?;
+                return Ok(());
+            }
+            Ok(count) if count > 1 => {
+                self.send_error(
+                    "ERROR",
+                    "42601",
+                    "cannot insert multiple commands into a prepared statement",
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(_) => {}
+        }
+
+        // A Bind message carries its parameter count in sixteen bits: a
+        // statement naming more can never be bound, and each one was given a
+        // type here, one allocation per index.
+        if crate::network::postgres::pgvector_params::highest_parameter_index(&query)
+            .is_some_and(|highest| highest > MAX_PARAMETERS)
+        {
+            self.send_error(
+                "ERROR",
+                "54000",
+                &format!("number of parameters must be between 0 and {MAX_PARAMETERS}"),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        // A SELECT without FROM past the bounds is refused here, as PostgreSQL
+        // refuses a statement deeper than its stack allows at Parse (54001),
+        // and the rest of this transaction block is skipped until Sync:
+        // nothing below reads it — not the shape, not the translator — and no
+        // portal is ever bound from it. Before this, Describe planned a
+        // statement with parameters from its own text first, with a walk that
+        // recursed once per operand.
+        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(&query) {
+            return self.send_relational_error(&message).await;
+        }
+
+        // TD-102: when the client supplies no explicit parameter OIDs (or
+        // fewer OIDs than `$N` placeholders in the statement), fill the missing
+        // tail from inferred placeholder types while preserving every
+        // client-supplied OID.
+        let inferred = crate::network::postgres::pgvector_params::infer_param_types(&query);
+        if param_types.len() < inferred.len() {
+            param_types.extend(inferred.into_iter().skip(param_types.len()));
         }
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
         let (parsed_fields, parsed_field_types, describe_error) =
-            match self.describe_select_shape(&query).await {
+            match self.describe_select_shape(&query, &param_types).await {
                 DescribedShape::Fields(fields) => {
                     let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
                     (fields, types, None)
@@ -8058,23 +9064,47 @@ impl PostgresProtocol {
         // Read statement name (source prepared statement)
         let statement_name = self.read_cstring(&mut cursor)?;
 
-        // Read parameter format codes. Per the PG protocol: 0 codes → all params
-        // are text; 1 code → it applies to every param; N codes → one per param.
-        let format_code_count = cursor.get_i16() as usize;
+        // Read parameter format codes (unsigned 16-bit, bounds-checked).
+        // Per the PG protocol: 0 codes → all params are text; 1 code → it
+        // applies to every param; N codes → one per param.
+        let format_code_count = match cursor.try_get_u16() {
+            Ok(count) if cursor.remaining() >= usize::from(count) * 2 => usize::from(count),
+            _ => {
+                return self
+                    .send_error("ERROR", "08P01", "invalid parameter format codes in Bind")
+                    .await;
+            }
+        };
         let mut format_codes: Vec<i16> = Vec::with_capacity(format_code_count);
         for _ in 0..format_code_count {
             format_codes.push(cursor.get_i16());
         }
 
-        // Read parameter values count
-        let param_count = cursor.get_i16() as usize;
+        // Read parameter values count (unsigned 16-bit, bounds-checked against
+        // at least one 4-byte length prefix per parameter).
+        let param_count = match cursor.try_get_u16() {
+            Ok(count) if cursor.remaining() >= usize::from(count) * 4 => usize::from(count),
+            _ => {
+                return self
+                    .send_error("ERROR", "08P01", "invalid parameter value count in Bind")
+                    .await;
+            }
+        };
         let mut param_values: Vec<Option<Vec<u8>>> = Vec::with_capacity(param_count);
 
         for _ in 0..param_count {
-            let value_len = cursor.get_i32();
+            let Ok(value_len) = cursor.try_get_i32() else {
+                return self
+                    .send_error("ERROR", "08P01", "truncated parameter length in Bind")
+                    .await;
+            };
             if value_len == -1 {
                 // NULL value
                 param_values.push(None);
+            } else if value_len < -1 || cursor.remaining() < value_len as usize {
+                return self
+                    .send_error("ERROR", "08P01", "invalid parameter value length in Bind")
+                    .await;
             } else {
                 let mut value = vec![0u8; value_len as usize];
                 cursor.copy_to_slice(&mut value);
@@ -8084,10 +9114,10 @@ impl PostgresProtocol {
 
         // Read result format codes (TD-PGEXT-1: no longer ignored — the
         // DataRow writers encode binary cells per these codes).
-        // Bounds-checked: a negative or oversized count is a protocol error,
-        // never a capacity-overflow or short-read panic.
-        let result_format_codes: Vec<i16> = match cursor.try_get_i16() {
-            Ok(count) if count >= 0 && cursor.remaining() >= count as usize * 2 => {
+        // Bounds-checked: an oversized count is a protocol error, never a
+        // capacity-overflow or short-read panic.
+        let result_format_codes: Vec<i16> = match cursor.try_get_u16() {
+            Ok(count) if cursor.remaining() >= usize::from(count) * 2 => {
                 (0..count).map(|_| cursor.get_i16()).collect()
             }
             _ => {
@@ -8127,11 +9157,10 @@ impl PostgresProtocol {
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
             Some(data) => data,
+            // PostgreSQL: 26000, for the unnamed statement too. A BindComplete
+            // for a statement that was never parsed answered nothing and left
+            // no portal.
             None => {
-                // If unnamed statement (""), use the query directly
-                if statement_name.is_empty() {
-                    return self.send_bind_complete().await;
-                }
                 return self
                     .send_error(
                         "ERROR",
@@ -8141,6 +9170,34 @@ impl PostgresProtocol {
                     .await;
             }
         };
+
+        // PostgreSQL reads a text-format parameter in the client encoding,
+        // UTF8, at Bind: a NUL byte or bytes that are not UTF-8 are 22021
+        // there, before the statement sees the value. Read lossily, a NUL went
+        // into a statement's text and, through the column name the engine
+        // derived from the value, into a RowDescription, whose names are NUL-
+        // terminated.
+        for (value, format) in param_values.iter().zip(&param_formats) {
+            let (0, Some(bytes)) = (format, value) else {
+                continue;
+            };
+            let bad = match std::str::from_utf8(bytes) {
+                Ok(text) => text.bytes().position(|b| b == 0),
+                Err(error) => Some(error.valid_up_to()),
+            };
+            if let Some(at) = bad {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "22021",
+                        &format!(
+                            "invalid byte sequence for encoding \"UTF8\": 0x{:02x}",
+                            bytes[at]
+                        ),
+                    )
+                    .await;
+            }
+        }
 
         // TD-PGEXT-1: only text (0) and binary (1) exist, and the count must be
         // 0, 1 or one per result column (validated below once the statement's
@@ -8158,18 +9215,47 @@ impl PostgresProtocol {
                 .await;
         }
 
-        // Bind parameters to the query (format- and type-aware).
-        let bound_query = match self.bind_parameters(
-            &stmt_query,
-            &param_values,
-            &param_formats,
-            &stmt_param_types,
-        ) {
+        // Bind parameters to the query (format- and type-aware). A FROM-less
+        // SELECT binds them as literals of their types.
+        let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
+            && super::relational_pipeline::is_constant_select(dispatchable_statement(&stmt_query));
+        let bound = if constant_select {
+            self.bind_parameters_typed(
+                &stmt_query,
+                &param_values,
+                &param_formats,
+                &stmt_param_types,
+            )
+        } else {
+            self.bind_parameters(
+                &stmt_query,
+                &param_values,
+                &param_formats,
+                &stmt_param_types,
+            )
+        };
+        let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
                 // 22P03 = invalid_binary_representation.
                 return self.send_error("ERROR", "22P03", &format!("{}", e)).await;
             }
+        };
+
+        // A FROM-less SELECT with parameters was planned at Parse with every
+        // parameter NULL. Describe(portal) and the binary cell encoding follow
+        // the bound statement: its columns are what Execute emits.
+        let (stmt_fields, stmt_field_types, execute_refusal, names_from_text) = match self
+            .bound_constant_select_shape(&stmt_query, &bound_query, &param_values, &stmt_fields)
+            .await
+        {
+            Some(Ok((fields, types))) => (fields, types, None, true),
+            // The bound statement's columns are not of the types the statement
+            // was described with. The client decodes by those, so Execute is
+            // refused, as PostgreSQL refuses a plan that changed its result
+            // type, rather than sending cells it would read as other values.
+            Some(Err(refusal)) => (stmt_fields, stmt_field_types, Some(refusal), false),
+            None => (stmt_fields, stmt_field_types, None, false),
         };
 
         // Create portal
@@ -8217,6 +9303,8 @@ impl PostgresProtocol {
             result_types: stmt_field_types,
             result_fields,
             describe_error: stmt_describe_error,
+            execute_refusal,
+            names_from_text,
             statement_name: statement_name.clone(),
             bound_query,
             translated: stmt_translated,
@@ -8248,6 +9336,62 @@ impl PostgresProtocol {
         param_formats: &[i16],
         param_types: &[PgType],
     ) -> Result<String> {
+        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        Ok(substitute_placeholders(query, &rendered, &[]))
+    }
+
+    /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
+    /// literal of its type (`'41'::INTEGER`), and a NULL one `CAST(NULL AS
+    /// INTEGER)`. The statement is planned at Parse with its parameters NULL of
+    /// their types; bound the same way, the two plans have one type per column,
+    /// and a client that decodes by the types Describe(statement) reported
+    /// reads what Execute sent. Bound as bare text literals, the plans parted
+    /// wherever a type follows a value: `SELECT $1 UNION ALL SELECT $2::BIGINT`
+    /// with two int8 parameters was described `bigint` and sent as text.
+    /// A parameter whose type the engine has none for stays a text literal.
+    fn bind_parameters_typed(
+        &self,
+        query: &str,
+        param_values: &[Option<Vec<u8>>],
+        param_formats: &[i16],
+        param_types: &[PgType],
+    ) -> Result<String> {
+        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let casts: Vec<Option<&'static str>> = (0..rendered.len())
+            .map(|index| param_types.get(index).and_then(Self::sql_type_of))
+            .collect();
+        Ok(substitute_placeholders(query, &rendered, &casts))
+    }
+
+    /// The SQL type the engine has for a parameter of this PostgreSQL type.
+    /// `None` where it has none.
+    fn sql_type_of(ty: &PgType) -> Option<&'static str> {
+        match ty {
+            PgType::Bool => Some("BOOLEAN"),
+            PgType::Int2 => Some("SMALLINT"),
+            PgType::Int4 => Some("INTEGER"),
+            PgType::Int8 => Some("BIGINT"),
+            PgType::Float4 => Some("REAL"),
+            PgType::Float8 => Some("DOUBLE PRECISION"),
+            PgType::Text | PgType::Varchar | PgType::Unknown => Some("TEXT"),
+            PgType::Date => Some("DATE"),
+            PgType::Timestamp => Some("TIMESTAMP"),
+            PgType::Timestamptz => Some("TIMESTAMPTZ"),
+            PgType::Bytea
+            | PgType::Json
+            | PgType::Jsonb
+            | PgType::Uuid
+            | PgType::Array(_)
+            | PgType::Vector => None,
+        }
+    }
+
+    fn render_parameters(
+        &self,
+        param_values: &[Option<Vec<u8>>],
+        param_formats: &[i16],
+        param_types: &[PgType],
+    ) -> Result<Vec<Option<String>>> {
         let mut rendered: Vec<Option<String>> = Vec::with_capacity(param_values.len());
         for (i, value) in param_values.iter().enumerate() {
             match value {
@@ -8266,7 +9410,7 @@ impl PostgresProtocol {
                 }
             }
         }
-        Ok(substitute_placeholders(query, &rendered))
+        Ok(rendered)
     }
 
     /// Handle Execute message - executes a portal
@@ -8277,26 +9421,29 @@ impl PostgresProtocol {
         let portal_name = self.read_cstring(&mut cursor)?;
 
         // Read max rows (0 = unlimited).
-        let max_rows = cursor.get_i32();
+        let Ok(max_rows) = cursor.try_get_i32() else {
+            return self
+                .send_error("ERROR", "08P01", "truncated Execute message")
+                .await;
+        };
 
         // Get the portal
-        let portal_bound_query = match self.portals.get(&portal_name) {
+        let (portal_bound_query, execute_refusal) = match self.portals.get(&portal_name) {
             Some(p) => {
                 // TD-PGEXT-1: activate this portal's result formats for the
                 // DataRow writers (binary cells for binary-requesting drivers).
                 self.active_result_formats = p.result_formats.clone();
                 self.active_result_types = p.result_types.clone();
                 self.active_described_fields = p.result_fields.clone();
+                self.active_names_from_text = p.names_from_text;
                 // Execute dispatches on trimmed text, as the simple protocol
-                // does (`split_sql_statements`): a leading newline must not
+                // does (`split_sql_statements_checked`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
-                p.bound_query.trim().to_string()
+                (p.bound_query.trim().to_string(), p.execute_refusal.clone())
             }
+            // PostgreSQL: 34000, for the unnamed portal too. An Execute for a
+            // portal that was never bound answered `SELECT 0`.
             None => {
-                // If unnamed portal (""), execute as simple query
-                if portal_name.is_empty() {
-                    return self.send_command_complete("SELECT 0").await;
-                }
                 return self
                     .send_error(
                         "ERROR",
@@ -8306,6 +9453,37 @@ impl PostgresProtocol {
                     .await;
             }
         };
+
+        // Failed-transaction gate FIRST (before any Bind-time execute_refusal):
+        // in an aborted transaction, only COMMIT / ROLLBACK may proceed; every
+        // other portal answers 25P02 rather than 0A000.
+        if self.transaction_state_is_failed().await
+            && !ends_failed_transaction(&classify_transaction_statement(dispatchable_statement(
+                &portal_bound_query,
+            )))
+        {
+            self.active_result_formats.clear();
+            self.active_result_types.clear();
+            self.active_described_fields.clear();
+            self.active_names_from_text = false;
+            return self
+                .send_error(
+                    "ERROR",
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                )
+                .await;
+        }
+
+        if let Some(message) = execute_refusal {
+            self.active_result_formats.clear();
+            self.active_result_types.clear();
+            self.active_described_fields.clear();
+            self.active_names_from_text = false;
+            self.send_error("ERROR", "0A000", &message).await?;
+            self.transaction_fail_if_active().await;
+            return Ok(());
+        }
 
         // Execute the bound query
         debug!(
@@ -8325,6 +9503,7 @@ impl PostgresProtocol {
         self.active_result_formats.clear();
         self.active_result_types.clear();
         self.active_described_fields.clear();
+        self.active_names_from_text = false;
         match result {
             Ok(()) => Ok(()),
             Err(error) if error.downcast_ref::<DescribeMismatch>().is_some() => {
@@ -8358,9 +9537,15 @@ impl PostgresProtocol {
     ) -> Result<()> {
         // Hardening: the fast paths below bypass execute_query_with_controls,
         // so enforce the failed-transaction gate here too — a Failed txn must
-        // never serve rows regardless of shape (25P02, same as the simple and
-        // batch paths).
-        if self.transaction_state_is_failed().await {
+        // never serve rows or accept BEGIN / SET TRANSACTION regardless of
+        // shape (25P02, same as the simple and batch paths).
+        // Only COMMIT and ROLLBACK (even with leading comments such as
+        // `/* cleanup */ ROLLBACK`) may pass to end the failed transaction.
+        if self.transaction_state_is_failed().await
+            && !ends_failed_transaction(&classify_transaction_statement(dispatchable_statement(
+                query,
+            )))
+        {
             return self
                 .send_error(
                     "ERROR",
@@ -8422,6 +9607,7 @@ impl PostgresProtocol {
         self.execute_query_with_controls(
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
+            false,
         )
         .await
     }
@@ -8437,7 +9623,18 @@ impl PostgresProtocol {
         query: &str,
         max_rows: i32,
     ) -> Result<PortalFastPathOutcome> {
-        if query.trim_start().to_uppercase().starts_with("SELECT")
+        let query = dispatchable_statement(query);
+        let Some(screened) = Self::screened(query) else {
+            return Ok(PortalFastPathOutcome::Declined);
+        };
+        let upper = screened.trim().to_uppercase();
+        // A one-value query drivers send (`SELECT version()`,
+        // `current_schema()`, `pg_settings`, …) is the dispatcher's to answer,
+        // before any executor. The pipeline takes FROM-less SELECTs now, so
+        // without this gate it evaluated them instead, with another column
+        // than Describe reported: `version()` where Describe said `version`.
+        if starts_as_select_or_with(&upper)
+            && !Self::is_pre_dispatch_special(query, &screened, &upper, false)
             && let Some(result) = {
                 let cancellation_flag = self.session.read().await.cancellation_flag.clone();
                 cancellation_flag.store(false, Ordering::Relaxed);
@@ -8491,14 +9688,16 @@ impl PostgresProtocol {
         // `execute_query_with_controls`, which streamed EVERY row plus
         // CommandComplete regardless of the Execute budget and re-ran the
         // query on the next Execute.
-        let upper = query.trim_start().to_uppercase();
         if upper.starts_with("SELECT")
             // Classification PARITY with the pre-dispatch gates the
             // fall-through used to run (TD-PGPORTAL-1 review round 1,
             // finding 2): special cases and catalog introspection keep
             // their own handlers; unsupported FROM shapes keep the
             // actionable 0A000 instead of a misparsed-table XX000.
-            && !Self::is_pre_dispatch_special(&upper)
+            && !Self::is_pre_dispatch_special(query, &screened, &upper, false)
+            // A FROM-less SELECT that names a relation is an error at Execute
+            // (TD-PGEXT-1): this reader must not find its table in a comment.
+            && !Self::from_less_select_is_refused(query)
             && Self::legacy_unsupported_from_shape(&upper).is_none()
             && let Some(table_name) = self.extract_table_name(query)
             && matches!(
@@ -8656,11 +9855,16 @@ impl PostgresProtocol {
     }
 
     async fn send_relational_error(&mut self, message: &str) -> Result<()> {
-        if message.contains("query execution was cancelled") {
+        // Check classified engine SQLSTATEs FIRST so user text containing
+        // "query execution was cancelled" (e.g. an unknown column or bad cast
+        // with that name) keeps its real SQLSTATE (42703 / 42883 / 22P02)
+        // instead of being hijacked into 57014. A genuinely cancelled
+        // DataFusion query already carries `57014: ...` from `coded_error`.
+        if let Some((code, message)) = super::relational_pipeline::split_coded_error(message) {
+            self.send_error("ERROR", code, message).await
+        } else if message.contains("query execution was cancelled") {
             self.send_error("ERROR", "57014", "canceling statement due to user request")
                 .await
-        } else if let Some(message) = message.strip_prefix("0A000: ") {
-            self.send_error("ERROR", "0A000", message).await
         } else {
             self.send_error("ERROR", message_error_sqlstate(message), message)
                 .await
@@ -8855,10 +10059,9 @@ impl PostgresProtocol {
             return None;
         }
         let same = described.len() == fields.len()
-            && described
-                .iter()
-                .zip(fields)
-                .all(|(d, f)| d.name == f.name && d.type_oid == f.type_oid);
+            && described.iter().zip(fields).all(|(d, f)| {
+                (self.active_names_from_text || d.name == f.name) && d.type_oid == f.type_oid
+            });
         (!same).then(|| {
             let show = |fs: &[FieldDescription]| {
                 fs.iter()
@@ -8979,7 +10182,7 @@ impl PostgresProtocol {
         let len = 4 + 2 + types.len() * 4;
         self.write_buffer.put_u8(b't');
         self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_i16(types.len() as i16);
+        self.write_buffer.put_u16(types.len() as u16);
         for t in types {
             self.write_buffer.put_i32(t.oid());
         }
@@ -9040,67 +10243,79 @@ impl PostgresProtocol {
 }
 
 /// Substitute `$N` placeholders in `query` with the rendered parameter values in
-/// a single left-to-right pass. `rendered[N-1]` is the parameter's textual value
-/// (`None` = SQL NULL); present values are emitted as quoted, `''`-escaped string
-/// literals (implicit-cast in the SQL layer, matching the historical behavior).
+/// a single left-to-right token pass. `rendered[N-1]` is the parameter's textual
+/// value (`None` = SQL NULL); present values are emitted as quoted, `''`-escaped
+/// string literals (implicit-cast in the SQL layer, matching the historical
+/// behavior). `casts[N-1]`, where it is a SQL type name, makes the value a
+/// literal of that type (`'41'::INTEGER`, `CAST(NULL AS INTEGER)`): a FROM-less
+/// SELECT binds its parameters that way, so that the statement planned at Parse,
+/// where every parameter is NULL of its type, and the statement bound here have
+/// one type per column.
 ///
-/// Correctness properties the old ordered `str::replace` lacked:
-/// - Each `$N` is matched by its **full digit run**, so `$10` is never clobbered
-///   by the `$1` substitution, and a substituted value that itself contains a
-///   `$K` sequence is never re-substituted (single forward pass).
-/// - `$N` inside single-quoted string literals is left untouched.
-/// - UTF-8 is preserved (verbatim spans are copied as `&str` slices).
-///
-/// An out-of-range or unparsable `$N` is passed through verbatim.
-fn substitute_placeholders(query: &str, rendered: &[Option<String>]) -> String {
-    let bytes = query.as_bytes();
+/// Uses the SQL tokenizer (`tokenize_sql` + `ByteLocations`) so `$N` inside
+/// single-quoted, escape-quoted (`E'it\'s $1'`), or dollar-quoted
+/// (`$$price $1$$`) strings, inside `--` or `/* */` comments (even ones
+/// containing apostrophes), and inside double-quoted identifiers (`"$1"`) is
+/// never mistaken for a placeholder, and substituted values are never
+/// re-scanned. An out-of-range or unparsable `$N` is passed through verbatim.
+fn substitute_placeholders(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&'static str>],
+) -> String {
+    use sqlparser::tokenizer::Token;
+
+    let Ok(tokens) = tokenize_sql(query) else {
+        return query.to_string();
+    };
+    let mut locations = ByteLocations::new(query);
     let mut out = String::with_capacity(query.len() + 16);
-    let mut last = 0usize; // start of the not-yet-copied verbatim span
-    let mut i = 0usize;
-    let mut in_squote = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_squote {
-            if c == b'\'' {
-                // '' is an escaped quote inside the literal — stay inside.
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_squote = false;
-            }
-            i += 1;
+    let mut last = 0usize;
+    for tok in &tokens {
+        let Token::Placeholder(raw) = &tok.token else {
+            continue;
+        };
+        let Some(digits) = raw.strip_prefix('$') else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        match c {
-            b'\'' => {
-                in_squote = true;
-                i += 1;
-            }
-            b'$' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() => {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if let Ok(num) = query[i + 1..j].parse::<usize>()
-                    && num >= 1
-                    && num <= rendered.len()
-                {
-                    out.push_str(&query[last..i]);
-                    match &rendered[num - 1] {
-                        Some(v) => {
-                            out.push('\'');
-                            out.push_str(&v.replace('\'', "''"));
-                            out.push('\'');
-                        }
-                        None => out.push_str("NULL"),
-                    }
-                    last = j;
-                }
-                i = j;
-            }
-            _ => i += 1,
+        let Ok(num) = digits.parse::<usize>() else {
+            continue;
+        };
+        if num < 1 || num > rendered.len() {
+            continue;
         }
+        let (Some(start), Some(end)) =
+            (locations.seek(tok.span.start), locations.seek(tok.span.end))
+        else {
+            continue;
+        };
+        if start < last || end > query.len() {
+            continue;
+        }
+        out.push_str(&query[last..start]);
+        match &rendered[num - 1] {
+            Some(v) => {
+                out.push('\'');
+                out.push_str(&v.replace('\'', "''"));
+                out.push('\'');
+                if let Some(cast) = casts.get(num - 1).copied().flatten() {
+                    out.push_str("::");
+                    out.push_str(cast);
+                }
+            }
+            None => match casts.get(num - 1).copied().flatten() {
+                Some(cast) => {
+                    out.push_str("CAST(NULL AS ");
+                    out.push_str(cast);
+                    out.push(')');
+                }
+                None => out.push_str("NULL"),
+            },
+        }
+        last = end;
     }
     out.push_str(&query[last..]);
     out

@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way).
+| Status | **Partial (2026-10-22).** Describe(statement) and Describe(portal) now report the columns Execute streams, typed from the same source Execute uses: the legacy single-table reader's shape comes from the DML service's own column resolution (`SELECT *` included), a relational-pipeline SELECT of plain columns and `count()` is typed from the table schema, and the pgvector shape keeps its typed lowerer. Clients that send parameter OIDs are described too. Bind result-format codes are honored, with binary encoders for the describable types, and an Execute-time error is an ErrorResponse instead of a dropped connection. Pinned by `tests/pgwire_extended_relational_e2e.rs`, including a differential check against the simple protocol. Execute re-checks the shape it streams against Describe and answers 0A000 ("cached plan must not change result type") on any difference, so a parameter value that changes the route or DDL on a cached statement fails cleanly. After an extended-protocol error the server skips messages until Sync. Remaining: (a) pipeline shapes other than plain columns and `count()` (other aggregates, expressions, joins, set operations) are described as empty; (b) sparse/binary vectors and UInt64 above `i64::MAX` cannot be binary-encoded and fail the Execute with XX000 when a client requests binary; (c) pipeline column names and types on the DataFusion (MATERIALIZEd) route are not covered by the differential test — JSON, UUID and bytea pipeline columns are therefore described as empty, and a pipeline SELECT under a non-default `search_path` is too; (d) Describe of a no-result statement sends an empty RowDescription instead of NoData (pre-existing); (e) Parse now does one catalog lookup per SELECT — unmeasured; (f) an error in an implicit extended-protocol transaction does not roll back statements already executed before it in the same Sync batch; (g) a statement described as empty serves binary-format requests as text (pre-existing); (h) a COPY framing error inside an extended Execute leaves the connection desynced instead of closing it (the simple path already behaved this way). A FROM-less SELECT is evaluated since 2026-12-05 — planned by the engine, described, typed and failed with PostgreSQL's code (see "FROM-less SELECT" below; its rules were rebuilt on the SQL tokenizer and the parse tree on 2026-12-08, after an independent review, and on 2026-12-11 its bounds became the first thing every entry point reads and a `UNION ALL` under a limit kept its operands' order); (a) does not apply to it. Integer overflow, the names of unaliased columns and the other differences from PostgreSQL that remain are TD-PGWIRE-PARITY-2's list.
 | Priority | **HIGH** — JDBC, asyncpg, psycopg 3 and most ORMs use the extended protocol, so most real clients fail; ADR-096 makes pgwire the front door.
 | Component | pgwire extended protocol (`Describe` for portals and statements, `src/network/postgres/protocol.rs`)
-| Relates to | ADR-096, TD-102 (extended protocol, Slice A), roadmap v0.5
+| Relates to | ADR-096, TD-102 (extended protocol, Slice A), roadmap v0.5, link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (what a SELECT without FROM still answers unlike PostgreSQL)
 |===
 
 == Problem
@@ -51,6 +51,375 @@ Workarounds for psycopg 3: `prepare_threshold=None` keeps unparameterized querie
   0A000 on a difference, before any DataRow (the RowDescription it suppresses, and the
   portal-paging pipeline route).
 * Execute dispatches on the trimmed bound query, as the simple protocol does.
+
+== FROM-less SELECT (2026-12-05)
+
+A `SELECT` without a `FROM` was never evaluated over pgwire. The relational pipeline declined
+it (`query_engages_relational_engine` is false for a plain SELECT), and the dispatcher answered
+with the statement's text: `SELECT 1/0` returned the string `1/0` as a row, `SELECT 2 + 2`
+returned `2 + 2`, in one text column at most. Over the extended protocol Describe reported zero
+columns and Execute sent one — remaining item (a), reachable by `SELECT 1` itself.
+
+Fixed at the pipeline seam pgwire, REST, gRPC and MCP share
+(`relational_pipeline::is_constant_select`, `run_constant_select`,
+`describe_constant_select`), pinned by `tests/pgwire_sqlstate_e2e.rs` and the in-process
+transport parity test (`tests/integration/query_facade/test_sql_transport_rendering_parity.rs`):
+
+* A single query whose every `SELECT` has no `FROM` and names no relation is planned and run by
+  the DataFusion engine with no table source — the OLAP floor's own session, planner and result
+  conversion, with no table provider, no vector or graph port, and no cache. "Names no
+  relation" is decided by an AST walk: no subquery at any depth (scalar, `EXISTS`,
+  `IN (SELECT …)`, a CTE, a function argument), no `FROM` item, table function call, wildcard or
+  qualified reference. A set operation of such SELECTs (`SELECT 1 UNION SELECT 2`) is evaluated,
+  and so is one with a `VALUES` operand (`SELECT 1 UNION VALUES (2)`); a `TABLE t` operand, a
+  `VALUES` statement and data-changing bodies are not. A bare identifier (`SELECT nosuch_col`)
+  is left to the engine, which answers 42703 as PostgreSQL does.
+* A FROM-less SELECT that names a relation, a wildcard or a subquery is not evaluated. Over
+  pgwire it is an error on both protocols (0A000, saying why), never an empty answer: before
+  this fix the dispatcher answered it with its text, and with that answer gone it fell through
+  to the dispatcher's default, an empty result that reads as success
+  (`tests/pgwire_sqlstate_e2e.rs`, `a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answer`).
+  The other surfaces already answered it with an error. Whether a statement has a
+  `FROM` is decided on its parse tree (`relational_pipeline::is_from_less_select`),
+  and the error is answered before the single-table path, which read a table name
+  out of a comment. One predicate decides it (`PostgresProtocol::from_less_select_is_refused`),
+  and nothing else describes or serves such a statement: neither Describe nor the portal's
+  single-table reader, which with a row limit read the table a comment named
+  (`a_table_named_only_in_a_comment_is_neither_described_nor_read`). A pipe operator
+  (`SELECT 1 |> WHERE 1 = 1`) is refused the same way. A parenthesised operand of a set
+  operation (`SELECT 1 UNION (SELECT 2)`) is an operand like any other and is evaluated.
+* A `SELECT` that reaches the end of the dispatcher is an error, where it was an empty result
+  with `SELECT 0`: 42601 with the parser's words where the statement is not SQL
+  (`SELECT 1 FROM`), and otherwise 0A000, that no path serves it
+  (`a_select_that_nothing_serves_is_an_error_never_an_empty_answer`). What reaches it is listed
+  under "Remaining" below.
+* A prepared statement holds one statement, as in PostgreSQL: a Parse message with two is
+  refused at Parse with 42601, `cannot insert multiple commands into a prepared statement`. The
+  statements are counted with the SQL tokenizer, as PostgreSQL counts them: empty statements
+  (`;;`, `SELECT 1;;`, `; SELECT 1`) are none, and a semicolon inside a literal (`$$a;b$$` too)
+  or a comment is not a separator (`a_prepared_statement_holds_one_statement`,
+  `a_prepared_statement_counts_its_statements_as_postgresql_does`). The simple protocol splits a
+  message with the same tokenizer, so `SELECT $$a;b$$` is one statement there too
+  (`a_dollar_quoted_literal_is_one_statement_on_the_simple_protocol_too`); a message that does
+  not tokenize is one syntax error (42601) and runs nothing, as in PostgreSQL. A Parse whose text
+  does not tokenize is refused at Parse. A refused Parse leaves no unnamed statement to bind:
+  PostgreSQL drops it, and a Bind of the unnamed statement afterwards is 26000
+  (`a_refused_parse_of_the_unnamed_statement_leaves_none_to_bind`).
+* What the dispatcher answers itself is decided on the parse tree, by one classifier that serves
+  Execute, Describe and the portal's fast paths (`SingleValueQuery::classify`,
+  `is_pre_dispatch_special`). Text rules read the statement's tokens, outside string literals,
+  quoted identifiers and comments (`PostgresProtocol::screened`: a literal is `''`, a quoted
+  name is `"_"`), and text that does not tokenize — a literal, a name or a comment that never
+  ends — is a syntax error (42601) on both protocols: read as it was written, `SELECT ' FROM
+  pg_catalog.pg_type` answered the catalog's rows
+  (`an_unterminated_literal_comment_or_dollar_quote_is_a_syntax_error`). The catalog shortcuts
+  are for a parsed statement that only reads: a write behind a `WITH` (the generic parser files
+  it as a query whose body is the write) and a `SELECT … INTO`, which creates a table, do not
+  reach them (`a_select_into_is_not_a_read_of_the_catalog`). A table whose column is named
+  `current_user_id`, or whose name contains `pg_settings`, is described with its column and paged
+  like any other.
+* pgwire's one-value answers are for the statements drivers send, read from the parse tree:
+  `version()`, `current_schema()` and `current_database()`, bare or qualified by `pg_catalog`
+  (`SELECT pg_catalog.version()` is SQLAlchemy's and psycopg 2's startup query),
+  `pg_catalog.session_user()`, `current_user` and `session_user`, and the two `pg_settings`
+  lookups (`max_index_keys`, `default_transaction_isolation`); each with the column the statement
+  asks for — its alias
+  (`SELECT version() AS v` is `v`), else the function's name. A name in any other statement is a
+  name: `SELECT 'hello' version()`, `SELECT version() 'garbage'` and `'garbage' SELECT …` are
+  syntax errors, `SELECT "foo" current_user` a missing column, and `SELECT 'hello' current_user`
+  is the literal under that alias
+  (`the_one_value_statements_drivers_send_accept_a_qualification_and_an_alias`,
+  `a_statement_that_only_looks_like_a_one_value_statement_is_the_engines`). Text rules took
+  `SELECT id FROM "t" WHERE id IN (1, 2)` for a comma-separated table list, and returned the
+  version string for a syntax error.
+* ROLLBACK and COMMIT pass the failed-transaction gate of the portal path. Sent through Parse,
+  Bind and Execute in a failed transaction they were refused 25P02 like every other statement,
+  so a client that sends them that way could never leave the transaction
+  (`rollback_sent_through_a_portal_ends_a_failed_transaction`). A FROM-less `SELECT` that fails
+  inside a transaction makes that reachable from any client.
+* An Execute for a portal that was never bound is 34000, and a Bind for a statement that was
+  never parsed is 26000, as in PostgreSQL: each answered a success before, `SELECT 0` and
+  BindComplete (`an_unbound_portal_and_an_unparsed_statement_are_errors`).
+* A statement may name at most 65,535 parameters, the number a Bind message can carry. Parse
+  answers 54000 beyond it: each parameter was given a type there, one allocation per index, so
+  `SELECT $50000000` grew the server by 3.8 GB in 2.5 s
+  (`a_statement_naming_more_parameters_than_a_bind_can_carry_is_refused`).
+* `SHOW server_encoding` and `SHOW client_encoding` name their columns as PostgreSQL does. Both
+  were named `encoding`.
+* The settings a `SHOW` is translated to (`SELECT 'UTC' AS timezone`) are read by their alias in
+  a `SHOW`'s translation alone. Open to every statement, the rule answered `SELECT 1 AS timezone`
+  with `UTC` and `SELECT 'x' AS server_version` with the compatibility string, where the other
+  SQL surfaces evaluate them
+  (`a_show_translation_is_answered_by_its_setting_and_no_other_select_is`). The one-value
+  statements drivers send as they are stay pgwire's own answers on every path, a row-limited
+  Execute included: the pipeline's portal fast path runs ahead of the dispatcher, and with the
+  pipeline taking FROM-less SELECTs it evaluated `version()` under the column `version()` where
+  Describe said `version`, and failed `current_schema()` with 42883
+  (`the_one_value_statements_drivers_send_answer_the_same_with_a_row_limit`).
+* Rows, NULLs, column names and column types are the engine's. An integer literal is `Int64`,
+  so `SELECT 1` is `bigint` (OID 20) where PostgreSQL says `integer`; `1::INTEGER` is 23. An
+  unaliased expression column carries the engine's derived name (`Int64(1)`, and for a literal
+  the literal: `Utf8("secret-token")`) where PostgreSQL says `?column?` — as every
+  DataFusion-routed pipeline answer does, and REST carries it as the JSON key. A statement with
+  parameters is the exception: it is named from its own text (below). Naming every column as
+  PostgreSQL does is TD-PGWIRE-PARITY-2's second item.
+* A column whose Arrow type is `Null` (NULL in every row, `SELECT NULL`) is converted to a NULL
+  cell (`arrow_cell_to_proxima`, `D::Null`). It fell through the conversion's match before and
+  read as an empty string. The conversion is the DataFusion route's for table data too, so a
+  `Null`-typed column of a MATERIALIZEd table's answer reads NULL there as well.
+* Describe plans the statement at Parse. Describe(statement) precedes Bind, so there a `$N`
+  parameter is planned as `CAST(NULL AS <type>)`, of the type the client declared or, left
+  undeclared, of the inferred one (text, unless the statement casts it). Bind renders the value
+  as a literal of the same type (`'41'::INTEGER`), so the statement planned at Parse and the
+  one bound for Execute have one type per column, and a client that decodes by what
+  Describe(statement) reported reads what Execute sent. Describe(portal) and the binary cell
+  encoding take the names and types the statement was described with at Parse, once the bound
+  statement is planned with those types. Where the bound statement's
+  column types still differ from the described ones — a parameter whose type the engine has no
+  SQL type for, bytea among them — Execute is refused with 0A000, `cached plan must not change
+  result type`, as PostgreSQL refuses a plan that changed its type. Planned with bare NULLs
+  and bound as text literals, `SELECT $1 UNION ALL SELECT $2::BIGINT` with two int8
+  parameters was described `bigint` and sent as text, and a binary client read other numbers
+  (`a_from_less_select_sends_what_its_description_said`). That is read off the wire
+  (`the_portal_of_a_parameterised_from_less_select_is_described_as_it_is_executed`), because
+  tokio-postgres never asks for a portal to be described. A statement written inside
+  parentheses is unwrapped before Parse, Bind and Execute alike: keyed on the text as written,
+  Bind once skipped the unwrapping and Execute refused `(SELECT $1::INTEGER)` with 0A000.
+* A failure carries PostgreSQL's code, read from the DataFusion error's kind: `22012` division
+  by zero, `42601` syntax error, `42703` unknown column, and `42883` for three planning
+  failures DataFusion reports by message only: a function it does not know, one called with
+  argument types it has no overload for, and operands no operator takes together. The other
+  Arrow and DataFusion kinds map to their
+  PostgreSQL classes (`22003`, `22P02`, `22000`, `22023`, `53200`, `0A000`, `57014`), anything
+  else is `XX000` with the engine's message. `22003` is the code of an overflow the engine
+  reports; its integer arithmetic wraps instead of reporting one, which is
+  TD-PGWIRE-PARITY-2's first item. The code reaches the wire through the pipeline's
+  text error channel (`coded_error`), which `send_relational_error` splits. The engine's
+  typed failure is a private type of its module and reaches this path alone: every other
+  caller of the engine — the execution trait, its stream, the pinned-table description, and
+  through them REST, gRPC, MCP and pgwire's table reads — gets the `Execution(String)` it
+  always got, the phase in front of the engine's message
+  (`an_engine_failure_reaches_every_caller_but_the_from_less_select_as_text`).
+
+* A `$N` parameter is a placeholder token, outside every literal, comment and quoted name:
+  the placeholder substitution, the parameter count and the parameter cap read the tokenizer's
+  tokens. A regular expression on the text refused `SELECT '$100000'` and
+  `INSERT … VALUES ($1, '$100000')` at Parse, and the substitution's hand-written quote tracking
+  replaced `$1` inside `$$price $1$$`, misread `E'it\'s $1'` and lost the placeholder after a
+  comment with an apostrophe
+  (`a_parameter_is_a_placeholder_outside_literals_comments_and_quoted_names`). The parameter
+  counts of Parse and Bind are unsigned sixteen-bit numbers (32768 of them sign-extended to a
+  huge capacity and panicked, closing the connection), a message shorter than its counts is
+  08P01, and a statement may name at most 65,535 parameters
+  (`parameter_counts_are_unsigned_sixteen_bit_numbers_and_a_short_message_is_refused`).
+* `SELECT $1, $2` is described with two columns and sends two. Planned with both parameters NULL
+  it is `CAST(NULL AS INTEGER), CAST(NULL AS INTEGER)`: two columns the engine derives one name
+  for, and the engine refuses a projection with two expressions of one name, so Describe
+  reported none and Execute sent two. Such a statement is planned again with a private alias on
+  every unaliased column, and its columns are then named as PostgreSQL names them — `?column?`
+  for a literal, the type for a cast, the function's name, the statement's own alias. A name the
+  statement itself gives twice (`SELECT 1 AS a, 2 AS a`) stays the engine's error
+  (`several_parameters_are_described_with_as_many_columns_as_are_sent`).
+* Parentheses around a SELECT and comments around it do not change what it is: `(SELECT 1) UNION
+  SELECT 2`, `SELECT 1 UNION (SELECT 2)`, `(SELECT 1) LIMIT 1`, `(SELECT 1) -- trailing` and
+  `(SELECT 1 -- it's` followed by a newline and a closing parenthesis are evaluated on both
+  protocols, and a comment-led set operation under a row limit pages with PortalSuspended like
+  any other (`parentheses_and_comments_around_a_select_do_not_change_what_it_is`). The enclosing
+  parentheses are found with the tokenizer; the hand that found them read the apostrophe inside
+  the comment as a quote.
+* Only a COMMIT or a ROLLBACK passes the gate of a failed transaction: sent alone over the
+  simple protocol, through Parse and a portal, or as the statement of a batch of extended
+  messages, and with a comment in front. `/* cleanup */ ROLLBACK` was refused 25P02, and `BEGIN`
+  and `SET TRANSACTION READ ONLY` went through, the latter marking the NEXT transaction
+  read-only (`only_commit_and_rollback_pass_the_gate_of_a_failed_transaction`). A portal Execute
+  refused at Bind answers 25P02 first inside a failed transaction. A simple-protocol message of
+  several statements is refused whole with 25P02 in a failed transaction, even when it starts
+  with COMMIT or ROLLBACK (`ROLLBACK; SELECT 1`), as it was before this fix; see Remaining.
+* An engine failure keeps its code when the statement's own text says `query execution was
+  cancelled`: `SELECT "query execution was cancelled"` is 42703, not 57014
+  (`an_engine_failure_keeps_its_code_when_the_statement_says_cancelled`).
+* `SHOW` takes a setting's name, and the two multi-word forms PostgreSQL accepts: `SHOW TIME
+  ZONE` is `timezone` and `SHOW TRANSACTION ISOLATION LEVEL` the isolation level. `SHOW x AS
+  timezone` is a syntax error, as in PostgreSQL, where it was answered with the time zone
+  (`show_takes_a_settings_name_and_nothing_else`), and so is `SHOW TRANSACTION ISOLATION`, which
+  PostgreSQL 14.25 refuses (42601) and an earlier round of this fix answered with the
+  isolation level (`show_is_read_by_its_tokens`).
+* A SELECT without FROM past the server's bounds — more than 256 operands in a set operation,
+  more than 1,024 operators, or parentheses nested more than 256 deep — is refused with 54001
+  (`statement too complex`) before anything walks it. The parse tree of a long operator chain or
+  set operation is as deep as the chain is long, and the relation check's walk and the engine's
+  planner recurse once per level: `SELECT 1 UNION SELECT 1 …` with 2,000 operands, `SELECT 1 +
+  1 + …` or `'a' || 'a' …` with 20,000 terms, `SELECT 1 WHERE (1 = 1) AND …` with 10,000 and
+  20,000 parentheses around `SELECT 1` aborted the server (`thread 'tokio-rt-worker' has
+  overflowed its stack`, exit 134), over pgwire and `POST /api/v2/sql` alike. The bounds were
+  read off the statement's tokens, and readers still came first (found by the next review):
+  this classifier parsed every statement before it applied its own bound — and dropping a tree
+  a million levels deep overflows as well; Describe read the names of a statement with
+  parameters with a walk that recursed once per operand, so `SELECT $1 UNION SELECT 1 …` with
+  20,000 operands aborted at Parse; the dispatcher's one-value rule, its catalog shortcut and
+  the port's read classification parsed the statement before the pipeline was reached; REST's
+  SQL handler parsed it to count its statements, so a statement within REST's own 1 MiB cap
+  aborted the server there; and the shared seam ran its pgvector lowering first. The reading is
+  now the first thing each entry point does: Parse answers 54001 and skips Describe, Bind and
+  Execute until Sync, as PostgreSQL does for a statement deeper than its stack; the dispatcher
+  both protocols execute through answers it before anything parses; REST's SQL handler before
+  it counts the statements; the port every other SQL surface enters by before its read
+  classification; the seam before its pgvector lowering; and the two walks that name a
+  statement's columns are loops. A statement with a `FROM` is not measured and keeps its
+  path (TD-PGWIRE-PARITY-2). The bounds are the server's own: PostgreSQL 14.25 answers the
+  2,000-operand UNION and the 20,000-term sum alike with 54001 (`stack depth limit exceeded`)
+  (`a_from_less_select_too_deep_to_walk_is_refused_with_54001_and_never_aborts`, run in a child
+  process on the server's worker stack; `a_from_less_select_past_the_bounds_is_refused_with_54001`;
+  `a_from_less_select_past_the_bounds_is_refused_before_anything_reads_it`).
+  Enclosing parentheses are taken away in one pass, and past the bound not at all: matched afresh
+  for every pair, 20,000 pairs took 4.5 s and 50,000 took 19.5 s
+  (`enclosing_parentheses_are_taken_away_in_one_pass_up_to_the_bound`).
+* A parameterised SELECT without FROM is named from the statement as the client wrote it, in
+  Describe(statement) and Describe(portal) alike: `?column?` for a parameter, the type for a
+  cast, the alias. Planned with its parameters replaced, it was named after what replaced them:
+  `SELECT $1, $2` was `int4, int4` at Parse and `Utf8("41"), Utf8("42")` once bound, and a text
+  parameter's own text became a column name. A text-format parameter with a NUL byte or bytes
+  that are not UTF-8 is refused at Bind with 22021, as in PostgreSQL: the NUL went into the
+  RowDescription, whose names end at a NUL, and the other bytes were replaced in silence
+  (`a_parameterised_from_less_select_is_named_from_its_own_text`).
+* The two `pg_settings` lookups are read off the parse tree in every form PostgreSQL answers
+  them in: the setting's name in any quoting (`E'…'`, `$$…$$`) or cast to a string type, the
+  table's names quoted, and `DISTINCT`, `ORDER BY setting` and `GROUP BY setting`, which leave
+  the one row as it is. The text rule before this fix answered each with `32`; the first
+  parse-tree rule answered them with an empty result
+  (`the_settings_lookups_are_read_off_the_parse_tree`).
+* `version()` in a SELECT without FROM is the server's version string, the one `SELECT
+  version()` gets: the engine's own (`Apache DataFusion 56.0.0, aarch64 on macos`) answered
+  `SELECT version()::text` and `SELECT version(), version()`. The statement is planned in a
+  session of its own, which registers that function under its name and under
+  `pg_catalog.version`, the engine looking a schema-qualified call up as written (with a cast the
+  qualified call reached the engine and failed with 42883)
+  (`version_in_a_from_less_select_is_the_servers`). Other schema-qualified calls of functions the
+  engine has (`SELECT pg_catalog.abs(-1)`) still fail with 42883: TD-PGWIRE-PARITY-2.
+* A UNION ALL of SELECTs without FROM answers its operands left to right, under a `LIMIT`, an
+  `OFFSET` and Execute's row cap too, a page at a time as well: the engine plans one partition
+  per operand, and collecting them as they finished answered the right operand first, so a
+  client paging one row at a time got PostgreSQL's second row first. Under a limit the engine
+  merges the partitions as they finish, so `SELECT 1 UNION ALL SELECT 2 LIMIT 1` answered 2 and
+  the three-operand `LIMIT 2` answered 3 and 1; every merge of partitions on this path is now
+  made in partition order (`a_union_all_of_from_less_selects_answers_left_to_right`,
+  `a_union_all_under_a_limit_answers_its_operands_left_to_right`).
+
+Remaining after this fix:
+
+* A FROM-less SELECT that names a relation (`SELECT (SELECT max(id) FROM t)`) is evaluated
+  nowhere: the shared relational frontend declines every FROM-less outer SELECT. Over pgwire it
+  is refused with 0A000 on both protocols, described with no column and served by no reader.
+  Before the refusal, the legacy path read the statement off its text: the table name included
+  the closing parenthesis (42P01, `Table 't)' does not exist`), and `SELECT 1 WHERE EXISTS
+  (SELECT 1 FROM t)` was read as a column list (42703, `Column '1' does not exist`). Lowering a
+  FROM-less outer SELECT onto a one-row `Values` source in the frontend is the work that would
+  close it.
+* A plain single-table read whose `FROM` is not followed by a space — `SELECT id FROM(t)`,
+  `FROM` and a tab, `FROM` and a newline before the table — is served by no path, and over
+  pgwire it is an error (0A000) where it was an empty result. The relational pipeline leaves a
+  simple single-table SELECT to the legacy reader (`query_engages_relational_engine`), and that
+  reader finds its table in the text after `FROM` and a space (`extract_table_name`). Reading
+  the table from the parse tree, or letting the pipeline take the statement, closes it.
+* A `pg_catalog` or `information_schema` SELECT the catalog service does not serve still answers
+  an empty result: the dispatcher's compatibility shorthand for them is unchanged. The legacy
+  readers of the other stores answer an empty result for a missing or failed collection too
+  (`SELECT * FROM doc_missing`, `vec_missing`, `log_missing`, `metric_missing`), where PostgreSQL
+  answers 42P01. The legacy single-table reader answers `SELECT * FROM t WHERE id = ANY
+  (ARRAY[1, 2])` with no rows (PostgreSQL: two), and reads `SELECT name AS n`, `SELECT id + 1`
+  and an `OFFSET` as if the alias, the arithmetic and the offset were not there; all four are
+  as they were before this fix. Every other `SELECT` that reaches the relational paths is
+  answered or refused, never empty.
+* A statement that does not parse but has `FROM <name>` in its text
+  (`SELECT 1 UNION VALUES (SELECT id FROM t)`, `SELECT 1 |> SELECT * FROM t`) is read by the
+  legacy single-table reader off its text and fails with that reader's error: 42P01, `Table 't)'
+  does not exist`, or 42703, `Column '1' does not exist in table 't'`, where PostgreSQL gives the
+  syntax error. It is an error, not an empty answer; the reader reads the table from the text
+  (see two bullets above).
+* A parameter is bound as a quoted text literal on every path but a FROM-less `SELECT`'s,
+  where it is a literal of its type (`$1 + 1` with an int4 parameter is 42). Elsewhere, and
+  for a parameter of a FROM-less `SELECT` left undeclared and uncast (inferred text), `$1 + 1`
+  reaches the engine as `'41' + 1` and fails (42883, `Cannot coerce arithmetic expression Utf8
+  + Int64 to valid types`) where PostgreSQL computes with the parameter's type; cast the
+  parameter (`$1::INTEGER + 1`).
+  A parameter of a date or timestamp type sent in the binary format is refused with 22P03: the
+  binary decoding reads booleans, integers, floats, text and vectors; send it as text.
+* Integer overflow is not detected: `2147483647 + 1` is `2147483648` (widened), and a sum past
+  the 64-bit range wraps in silence (`9223372036854775807 + 1` is `-9223372036854775808`);
+  PostgreSQL answers 22003 for both. The engine's arithmetic on table data behaves the same
+  way, outside this fix. Values of types the pipeline has no PostgreSQL type for (interval, time,
+  numeric) come back as text; an array or a map literal is not planned (0A000).
+* Further from PostgreSQL, measured with the engine on 2026-12-06: the special float values
+  come back as the text `inf`, `-inf` and `NaN`; `chr(0)` returns a cell holding a NUL byte;
+  two columns the statement itself names alike (`SELECT 1 AS a, 2 AS a`) are refused; `SELECT now()` is described as `timestamp` without a
+  time zone. None is specific to a FROM-less SELECT: they are the engine's answers for table
+  data too.
+* `SHOW transaction_isolation` and `SHOW ALL`, which the translation table has no entry for,
+  answer one row holding an empty string, where PostgreSQL gives the setting's value and every
+  setting (unchanged).
+* Found while testing this, not changed, both in the legacy single-table reader
+  (`execute_relational_query`, `src/network/postgres/protocol.rs`): it sorts `ORDER BY` keys
+  by their text encoding, so `ORDER BY id` on an integer column returns 1, 2, 20, 3, 30 (read in
+  the code and observed over pgwire on 2026-12-07); and it reads a literal on the left of a
+  `WHERE` predicate as a column (`WHERE 'x' <> 'version()'` fails XX000, `Column ''x'' does not
+  exist in table`). The first is its own fix.
+* A Parse is neither rate-limited nor inside the request's I/O trace, and it plans the statement
+  there; a Bind of a statement with parameters plans it again: about 0.25 ms per expression, 37
+  ms for a `SELECT` of 2,000 expressions.
+* A constant `SELECT` is materialised whole before it is sent, with no row or byte cap: a
+  400 MB payload took 3.6 GB above the baseline, and REST reports `rows_scanned: 1` for it.
+* `EXPLAIN SELECT 1` reports `compute_route: Native(Volcano)`: the route prediction predates
+  the evaluation, which runs on the DataFusion engine, and a single-table read shows the same
+  stale prediction.
+* A quoted function name that contains `'` garbles the 42883 message.
+* Describe of an unknown unnamed portal answers an empty RowDescription, where PostgreSQL
+  answers 34000.
+* Describe of a `SHOW` the translation table has no entry for reports one text column under the
+  setting's name, and Execute then fails the statement it was translated to (`SHOW
+  pg_catalog.server_version`: 42601, PostgreSQL 42704) or answers it with an empty string.
+  Unchanged.
+* In a failed transaction a simple-protocol message of several statements is refused whole with
+  25P02 even when it starts with COMMIT or ROLLBACK (`ROLLBACK; SELECT 1`, `COMMIT; SELECT 1`);
+  PostgreSQL ends the transaction and runs the rest. `ROLLBACK TO SAVEPOINT` and `COMMIT AND
+  CHAIN` are refused with 25P02 there too (PostgreSQL: 3B001 without the savepoint, and a
+  rollback). Unchanged by this fix. `SET TRANSACTION READ ONLY` outside a transaction makes the
+  NEXT transaction read-only (`INSERT` then fails 25006); PostgreSQL warns (25P01) and does
+  nothing. Unchanged.
+  A Parse of a SELECT without FROM past the bounds keeps its 54001 in a failed transaction too,
+  as a Parse's other refusals keep their code there; PostgreSQL answers 25P02 (the simple
+  protocol does: its gate comes first).
+* Bind is lenient about parameter counts: a Bind with fewer values than the statement's
+  parameters is accepted, Describe(portal) names the missing one's column `$2` and Execute
+  fails XX000 (`Placeholder '$2' was not provided a value`); one with more is accepted; and
+  `SELECT $0` is XX000. PostgreSQL answers 08P01 at Bind for the counts and 42P02 for `$0`.
+  Unchanged. On the simple protocol `SELECT $1::text` is XX000 as well (PostgreSQL: 42P02);
+  TD-PGWIRE-PARITY-2 holds both.
+* Parameters of some types are read differently: a bytea parameter in text format (`\x41`) is
+  taken as its four characters (`\x5c783431`); a timestamptz parameter comes back as a
+  timestamp in UTC, and `SELECT $1::timestamp` with an offset in the value shifts it where
+  PostgreSQL ignores the offset; ParameterDescription answers OID 0 for numeric, char and time
+  parameters, which the type table has no entry for. Unchanged.
+* `SELECT current_user, session_user`, `SELECT user` and `SELECT version() FROM t` are errors
+  (42703): one-value answers are for a single-column statement, and the engine has no such
+  columns. Before this fix the first answered one column, the second the text `user`, the third
+  one row; PostgreSQL answers all three. `SELECT 1.0 / 0` is `inf` (PostgreSQL: 22012) and
+  `SELECT length(1)` is 1 (42883): the engine's answers.
+* `DROP TABLE x` followed by `CREATE TABLE x` leaves a table that reads as its backing
+  collection's system columns: found while reviewing this fix, the same before it, outside it.
+* The bounds on a SELECT without FROM are the server's: a UNION of 257 operands, which
+  PostgreSQL answers, is refused with 54001.
+* Planning failures the engine reports without a class of their own are XX000 with the engine's
+  message: `SELECT 1 ORDER BY 2` (PostgreSQL: 42P10), `sqrt(-1)` and an invalid regular
+  expression (2201F, 2201B).
+* Found while reviewing this fix, not changed: the default `storage.metadata_url` is
+  `file://metadata`, relative to the process's working directory, and `data_dir` alone does not
+  move it (`src/services/catalog_backend_choice.rs`, `SystemCatalogLocal`). A server test that
+  sets `data_dir` to a temporary directory and nothing else therefore shares one catalog with
+  every test run from the same directory: the worktree keeps `metadata/system-catalog.wal`, and
+  a table one test creates is there for the next run. A test has to name its tables uniquely to
+  be independent of the runs before it.
+* A build without `datafusion-integration` has no engine for the statement and keeps the text
+  answer, as does `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`.
 
 == Original fix proposal
 

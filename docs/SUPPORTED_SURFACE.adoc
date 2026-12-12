@@ -227,6 +227,38 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   (TD-064). *Out of scope on gRPC:* multi-statement transactions — the RPC is single-statement.
   It is *not* deprecated. For large
   columnar result sets prefer Arrow Flight.
+* A `SELECT` without a `FROM` (`SELECT 1`, `SELECT 1 + 1 AS two`, `SELECT now()`, `(SELECT 1)
+  UNION SELECT 2`) is *evaluated*, never echoed back as text, on every SQL surface — pgwire, REST
+  `POST /api/v2/sql`, gRPC `ExecuteQuery` and the unified query port MCP uses. The relational
+  pipeline hands it to the DataFusion engine with no table source, so rows, NULLs, column names
+  and column types are the engine's (an integer literal is `bigint`; cast it for `integer`);
+  over the extended protocol Describe reports the columns Execute sends; a failure carries
+  PostgreSQL's code (`22012` division by zero, `42883` undefined function, `42601` syntax
+  error). One past the server's bounds — more than 256 operands in a set operation, 1,024
+  operators, or parentheses 256 deep — is refused with 54001 (`statement too complex`) before
+  anything walks it; `version()` in it is the server's compatibility string; a UNION ALL answers
+  its operands left to right; a parameterised one is named from its own text (`$1` is
+  `?column?`); and over pgwire a text parameter with a NUL byte or bytes that are not UTF-8 is
+  refused at Bind with 22021. pgwire keeps two answers of its own for the statements drivers send it, read from the
+  statement's parse tree however they are written (`pg_catalog.version()`, with an alias): a
+  `SHOW` translation (`SELECT 'UTC' AS timezone`) and a one-value statement (`version()`,
+  `current_schema()`, `current_database()`, `current_user`, `session_user`,
+  `pg_catalog.session_user()`, the two `pg_settings` lookups) are answered with the session's
+  value, so pgwire's `SELECT version()`
+  is its PostgreSQL compatibility string and `SELECT current_schema()` the session's schema. A
+  FROM-less SELECT that names a relation — a scalar subquery, `EXISTS`, a CTE, a table function —
+  is not evaluated this way: over pgwire it is an error (0A000), never an empty result, as is
+  every other `SELECT` of a relational table that no path serves, and a prepared statement holds
+  one statement, as in PostgreSQL. A FROM-less `SELECT` is never taken for a catalog query, so
+  it reaches the engine. Two kinds of `SELECT` still answer an empty result there, as they
+  always have: a catalog `SELECT` the catalog service does not serve, and a read of a collection
+  of another store (document, vector, log, metric) that does not exist, where PostgreSQL answers
+  42P01; and pgwire's single-table reader answers `WHERE id = ANY (ARRAY[…])` with no rows. A write against a catalog relation is an error. A statement is read by its tokens —
+  outside string literals, quoted names and comments — and on its parse tree for all of this, so
+  a value that says `FROM PG_CATALOG` or `version()` is a value, text that does not tokenize is
+  a syntax error, and a FROM-less `SELECT`'s parameters are of the types its description
+  reported (TD-PGEXT-1). A build without the `datafusion-integration` feature (not the default)
+  still answers with the statement's text.
 * *Apache Calcite*, if adopted, is an *internal* federated-SQL planner behind pgwire and the
   Federated path — not a client surface, and not a substitute for the non-SQL languages.
 * SSO/governance (auth, RLS, tenancy) is enforced uniformly at the `TenantContext` I/O boundary,

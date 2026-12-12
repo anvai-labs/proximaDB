@@ -1,7 +1,7 @@
 #[cfg(feature = "datafusion-integration")]
-use crate::query::execution::engine::RowLimitMode;
-#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::normalize_table_key;
+#[cfg(feature = "datafusion-integration")]
+use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
 use crate::query::execution::engine::{
     ExecutionEngine, ExecutionError, ExecutionPipelineResult, ExecutionStreamResult,
     QueryExecutionContext,
@@ -142,7 +142,7 @@ impl DataFusionLocalEngine {
             datafusion::prelude::SessionContext,
             datafusion::prelude::DataFrame,
         ),
-        ExecutionError,
+        EngineFailure,
     > {
         context.controls.check_cancelled()?;
         // F4/F6: when the route owns the vector / graph services, register the cross-modal
@@ -187,7 +187,8 @@ impl DataFusionLocalEngine {
             if context.parquet_abac_required && abac_policy.is_none() {
                 return Err(ExecutionError::Context(format!(
                     "ABAC policy missing for governed Parquet table {name}"
-                )));
+                ))
+                .into());
             }
             // ADR-025 (relational cold path): a materialized table reads its cold
             // Parquet base reconciled with the authoritative post-snapshot WAL
@@ -316,7 +317,8 @@ impl DataFusionLocalEngine {
                         return Err(ExecutionError::Planning(format!(
                             "{}: {name}",
                             crate::query::execution::native_table_provider::MIXED_QUERY_ROW_CAP_DECLINE
-                        )));
+                        ))
+                        .into());
                     }
                     continue;
                 };
@@ -421,7 +423,9 @@ impl DataFusionLocalEngine {
                         None
                     }
                     Err(e) => {
-                        return Err(ExecutionError::Planning(format!("lower logical node: {e}")));
+                        return Err(
+                            ExecutionError::Planning(format!("lower logical node: {e}")).into()
+                        );
                     }
                 }
             }
@@ -436,15 +440,13 @@ impl DataFusionLocalEngine {
             Some(Err(e)) => {
                 return Err(ExecutionError::Planning(format!(
                     "shared relational frontend declined SQL: {e}"
-                )));
+                ))
+                .into());
             }
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => ctx
-                .sql(sql)
-                .await
-                .map_err(|e| ExecutionError::Execution(format!("sql: {e}")))?,
+            None if pinned_uses_engine_sql => ctx.sql(sql).await.map_err(|e| typed("sql", e))?,
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -452,7 +454,7 @@ impl DataFusionLocalEngine {
                 );
                 ctx.execute_logical_plan(plan)
                     .await
-                    .map_err(|e| ExecutionError::Execution(format!("execute logical plan: {e}")))?
+                    .map_err(|e| typed("execute logical plan", e))?
             }
             None => {
                 tracing::debug!(
@@ -493,29 +495,22 @@ impl DataFusionLocalEngine {
                     }
                 }
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
-                ctx.sql(&repaired)
-                    .await
-                    .map_err(|e| ExecutionError::Execution(format!("sql: {e}")))?
+                ctx.sql(&repaired).await.map_err(|e| typed("sql", e))?
             }
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
         record_logical_plan_geometry(df.logical_plan());
-        let df = match context.controls.max_rows {
-            Some(max_rows) => {
-                let fetch = match context.controls.row_limit_mode {
-                    RowLimitMode::Truncate => max_rows,
-                    RowLimitMode::Error => max_rows.saturating_add(1),
-                };
-                df.limit(0, Some(fetch))
-                    .map_err(|e| ExecutionError::Planning(format!("apply row cap: {e}")))?
-            }
-            None => df,
-        };
+        let df = cap_rows(df, &context.controls)?;
 
         Ok((ctx, df))
     }
 
     /// Execute a DataFusion query and fully materialize the result.
+    ///
+    /// The result is the one every caller of the engine always received: an
+    /// engine failure is [`ExecutionError::Execution`] with its phase in front
+    /// of its message. The typed form ([`EngineFailure`]) stays inside, for
+    /// the `FROM`-less `SELECT` alone.
     async fn execute_datafusion(
         &self,
         sql: &str,
@@ -524,15 +519,36 @@ impl DataFusionLocalEngine {
         // `_ctx` is held until after collection: the frame's table providers were
         // resolved against this session.
         let (_ctx, df) = self.prepare_dataframe(sql, &context).await?;
-        let arrow_schema = df.schema().as_arrow().clone();
-        let batches = df
-            .collect()
+        Self::collect_frame(df, &context.controls)
             .await
-            .map_err(|e| ExecutionError::Execution(format!("collect: {e}")))?;
-        context.controls.check_cancelled()?;
-        let result = record_batches_to_pipeline_result(&arrow_schema, &batches);
-        match context.controls.row_limit_mode {
-            RowLimitMode::Error => result.enforce_row_limit(context.controls.max_rows),
+            .map_err(ExecutionError::from)
+    }
+
+    /// Collect a planned frame into rows under `controls`: the tail of the
+    /// materialized OLAP path, shared with the FROM-less SELECT
+    /// (`constant_select::execute`), so both convert a result and report a
+    /// failure the same way. The frame's session must outlive this call.
+    async fn collect_frame(
+        df: datafusion::prelude::DataFrame,
+        controls: &ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, EngineFailure> {
+        let arrow_schema = df.schema().as_arrow().clone();
+        let batches = df.collect().await.map_err(|e| typed("collect", e))?;
+        Self::collected_rows(&arrow_schema, &batches, controls)
+    }
+
+    /// Collected batches as rows, under `controls`' row limit.
+    fn collected_rows(
+        arrow_schema: &arrow_schema::Schema,
+        batches: &[arrow_array::RecordBatch],
+        controls: &ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, EngineFailure> {
+        controls.check_cancelled()?;
+        let result = record_batches_to_pipeline_result(arrow_schema, batches);
+        match controls.row_limit_mode {
+            RowLimitMode::Error => result
+                .enforce_row_limit(controls.max_rows)
+                .map_err(EngineFailure::from),
             RowLimitMode::Truncate => Ok(result),
         }
     }
@@ -1151,6 +1167,87 @@ mod tests {
             );
         }
     }
+
+    /// Every caller of the engine but the `FROM`-less `SELECT` gets what it
+    /// always got for an engine failure: `ExecutionError::Execution`, the
+    /// phase in front of the engine's message, and no cause behind it — on the
+    /// execution trait, on its stream (starting it and pulling it), and on the
+    /// pinned-table description. The typed failure stays inside the module.
+    ///
+    /// Fails without the conversion at the first `matches!`.
+    #[tokio::test]
+    async fn an_engine_failure_reaches_every_caller_but_the_from_less_select_as_text() {
+        let engine = DataFusionLocalEngine;
+        let context = || QueryExecutionContext {
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+        let missing = "SELECT * FROM nosuch_table_r6";
+        let no_table =
+            "sql: Error during planning: table 'datafusion.public.nosuch_table_r6' not found";
+
+        let error = engine
+            .execute_sql(missing, context())
+            .await
+            .expect_err("no such table");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "no cause behind the text: {error:?}"
+        );
+
+        let error = engine
+            .execute_sql("SELECT 1/0", context())
+            .await
+            .expect_err("division by zero");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "query execution error: collect: Arrow error: Divide by zero error"
+        );
+
+        // The stream result has no `Debug`, so the error is matched, not
+        // unwrapped with `expect_err`.
+        let error = match engine.execute_sql_stream(missing, context()).await {
+            Err(error) => error,
+            Ok(_) => panic!("no such table: the stream must not start"),
+        };
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+
+        // A failure that surfaces while the stream is pulled.
+        let streamed = engine
+            .execute_sql_stream("SELECT 1/0", context())
+            .await
+            .expect("the stream starts");
+        let mut rows = streamed.rows;
+        let error = match futures::StreamExt::next(&mut rows).await {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("the first pulled item was a row, not the failure"),
+            None => panic!("the stream ended before the failure surfaced"),
+        };
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "query execution error: scan: Arrow error: Divide by zero error"
+        );
+
+        let error = describe_pinned_projection(missing, Vec::new())
+            .await
+            .expect_err("no such table");
+        assert!(matches!(error, ExecutionError::Execution(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("query execution error: {no_table}")
+        );
+    }
 }
 
 // Helpers copied from relational_pipeline.rs or shared utilities
@@ -1505,6 +1602,1107 @@ pub(crate) fn arrow_type_to_proxima(
     }
 }
 
+/// A failure of the engine's own planning and collection, typed for the one
+/// caller that classifies it by its kind: the `FROM`-less `SELECT`
+/// ([`constant_select`]), which answers a PostgreSQL wire.
+///
+/// It is private to this module. Every other caller of the engine — the
+/// execution trait, its stream, the pinned-table description — receives
+/// [`ExecutionError::Execution`] with the text it always received,
+/// `{phase}: {error}`, through the conversion below; the public
+/// [`ExecutionError`] has no variant for it.
+#[derive(Debug)]
+#[cfg(feature = "datafusion-integration")]
+enum EngineFailure {
+    /// The engine's own failure at `phase` of a statement (`sql`, `collect`).
+    DataFusion {
+        phase: &'static str,
+        source: datafusion::error::DataFusionError,
+    },
+    /// Any other failure of the same step, as every engine reports it.
+    Other(ExecutionError),
+}
+
+/// `df` with the row cap of `controls` pushed into its plan, so the executor
+/// stops early instead of materializing the whole result. Under
+/// [`RowLimitMode::Error`] one row more is fetched, to tell a result at the
+/// cap from one past it.
+#[cfg(feature = "datafusion-integration")]
+fn cap_rows(
+    df: datafusion::prelude::DataFrame,
+    controls: &ExecutionControls,
+) -> Result<datafusion::prelude::DataFrame, ExecutionError> {
+    match controls.max_rows {
+        Some(max_rows) => {
+            let fetch = match controls.row_limit_mode {
+                RowLimitMode::Truncate => max_rows,
+                RowLimitMode::Error => max_rows.saturating_add(1),
+            };
+            df.limit(0, Some(fetch))
+                .map_err(|e| ExecutionError::Planning(format!("apply row cap: {e}")))
+        }
+        None => Ok(df),
+    }
+}
+
+/// The engine's own failure at `phase`, typed.
+#[cfg(feature = "datafusion-integration")]
+fn typed(phase: &'static str, error: datafusion::error::DataFusionError) -> EngineFailure {
+    EngineFailure::DataFusion {
+        phase,
+        source: error,
+    }
+}
+
+#[cfg(feature = "datafusion-integration")]
+impl From<ExecutionError> for EngineFailure {
+    fn from(error: ExecutionError) -> Self {
+        EngineFailure::Other(error)
+    }
+}
+
+/// What every caller but the `FROM`-less `SELECT` gets: the same variant and
+/// the same text as before the typed failure existed.
+#[cfg(feature = "datafusion-integration")]
+impl From<EngineFailure> for ExecutionError {
+    fn from(failure: EngineFailure) -> Self {
+        match failure {
+            EngineFailure::DataFusion { phase, source } => {
+                ExecutionError::Execution(format!("{phase}: {source}"))
+            }
+            EngineFailure::Other(error) => error,
+        }
+    }
+}
+
+/// A SELECT without a FROM (`SELECT 1 + 1`): evaluated by the engine with no
+/// table source.
+///
+/// The caller (`relational_pipeline::from_less_select`) proves the statement
+/// names no relation and is within the bounds its walks can take. This module
+/// plans it in a session made by the OLAP floor's session factory, with
+/// DataFusion's SQL planner and the floor's row cap, collects it partition by
+/// partition, converts it with the shared result conversion, and classifies a
+/// failure for a PostgreSQL wire.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) mod constant_select {
+    use super::{DataFusionLocalEngine, EngineFailure, arrow_schema_to_relational};
+    use crate::query::execution::engine::{
+        ExecutionControls, ExecutionError, ExecutionPipelineResult,
+    };
+    use crate::query::table_write_plan::ComputeBackend;
+    use arrow_schema::ArrowError;
+    use datafusion::error::DataFusionError;
+    use proximadb_data_model::ProximaType;
+    use proximadb_runtime::OwnedPortIdentity;
+
+    /// Whether the engine refused a projection for two expressions with one
+    /// name ("Projections require unique expression names …"), under whichever
+    /// context it was reported.
+    fn is_duplicate_projection_error(error: &DataFusionError) -> bool {
+        match error {
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+                is_duplicate_projection_error(inner)
+            }
+            DataFusionError::Shared(inner) => is_duplicate_projection_error(inner),
+            DataFusionError::Collection(errors) => errors.iter().any(is_duplicate_projection_error),
+            DataFusionError::Plan(message) => {
+                message.contains("Projections require unique expression names")
+            }
+            _ => false,
+        }
+    }
+
+    /// The first `SELECT` of a set operation: its leftmost operand, past
+    /// parenthesised wrappers. A loop, not a recursion: the spine of a set
+    /// operation is as long as the statement has operands.
+    fn leftmost_select(mut body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Select> {
+        use sqlparser::ast::SetExpr;
+
+        loop {
+            match body {
+                SetExpr::Select(select) => return Some(select),
+                SetExpr::SetOperation { left, .. } => body = left,
+                SetExpr::Query(query) => body = query.body.as_ref(),
+                _ => return None,
+            }
+        }
+    }
+
+    /// A FROM-less SELECT the engine refused because two of its columns derive
+    /// one name, written again so that it plans, with the names PostgreSQL gives
+    /// its columns.
+    struct Renamed {
+        sql: String,
+        /// One name per result column, in order.
+        columns: Vec<String>,
+    }
+
+    /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
+    /// INTEGER)` and `SELECT 'a', 'a'` as two columns named after their literal:
+    /// the engine refuses a projection with two expressions of one name, where
+    /// PostgreSQL answers it (both columns `?column?`). The statement is
+    /// written again with a private alias on every unaliased column, which
+    /// makes the names unique for the engine, and the columns are then named as
+    /// PostgreSQL names them: the alias where there is one, a function's name,
+    /// a cast's type, and `?column?` for anything else. Columns the statement
+    /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
+    /// error. `None` where the text is not one query with a `SELECT` first.
+    fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
+        use sqlparser::ast::{DataType, Expr, ObjectNamePart, SelectItem};
+
+        /// The name PostgreSQL gives the type a column is cast to.
+        fn type_name(data_type: &DataType) -> String {
+            match data_type.to_string().as_str() {
+                "INT" | "INTEGER" | "INT4" => "int4",
+                "SMALLINT" | "INT2" => "int2",
+                "BIGINT" | "INT8" => "int8",
+                "REAL" | "FLOAT4" => "float4",
+                "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => "float8",
+                "BOOLEAN" => "bool",
+                "CHARACTER VARYING" | "VARCHAR" => "varchar",
+                "CHARACTER" | "CHAR" => "bpchar",
+                "TIMESTAMP WITH TIME ZONE" => "timestamptz",
+                "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => "timestamp",
+                "TIME WITH TIME ZONE" => "timetz",
+                "TIME" | "TIME WITHOUT TIME ZONE" => "time",
+                "DECIMAL" | "DEC" | "NUMERIC" => "numeric",
+                other => return other.to_lowercase(),
+            }
+            .to_string()
+        }
+
+        let mut statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let [sqlparser::ast::Statement::Query(query)] = statements.as_mut_slice() else {
+            return None;
+        };
+        let select = leftmost_select(&query.body)?;
+        let mut columns = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let name = match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
+                    Some(ObjectNamePart::Identifier(name)) => Some(name.value.clone()),
+                    _ => None,
+                },
+                SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
+                SelectItem::UnnamedExpr(_) => Some("?column?".to_string()),
+                _ => None,
+            }?;
+            columns.push(name);
+        }
+        if !alias_unnamed_in_set_expr(&mut query.body) {
+            return Some(Renamed {
+                sql: String::new(),
+                columns,
+            });
+        }
+        Some(Renamed {
+            sql: statements[0].to_string(),
+            columns,
+        })
+    }
+
+    /// The names PostgreSQL gives the columns of the FROM-less SELECT `sql`,
+    /// read off the statement as the client wrote it: the alias, a function's
+    /// name, a cast's type, and `?column?` for anything else — a parameter
+    /// (`$1`) included. A statement with parameters is planned with each one
+    /// replaced (by a typed NULL at Parse, by its value at Bind), and the
+    /// engine names a column after what it planned: `SELECT $1, $2` bound
+    /// with 41 and 42 was described with columns named after the values, a
+    /// text parameter's value became a column name, and a NUL in it went
+    /// into the RowDescription. `None` where the text is not one query with a
+    /// `SELECT` first.
+    ///
+    /// The parse here and the rendering in [`rename_unnamed_columns`] recurse
+    /// once per level of the statement. pgwire reaches this through
+    /// `relational_pipeline::postgresql_column_names`, which answers `None`
+    /// for a statement past the bounds before calling this; within them the
+    /// tree is shallow enough.
+    pub(crate) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
+        rename_unnamed_columns(sql).map(|renamed| renamed.columns)
+    }
+
+    /// Give every unaliased column of the set operation's SELECTs a private
+    /// alias, and say whether anything changed. A loop over the operation's
+    /// spine and its parenthesised operands, not a recursion: the spine is as
+    /// long as the statement has operands, and one level per operand overflowed
+    /// a worker's stack.
+    fn alias_unnamed_in_set_expr(body: &mut sqlparser::ast::SetExpr) -> bool {
+        use sqlparser::ast::{Ident, SelectItem, SetExpr};
+        const PRIVATE_ALIAS: &str = "__proximadb_unnamed_";
+        let mut pending = vec![body];
+        let mut changed = false;
+        while let Some(body) = pending.pop() {
+            match body {
+                SetExpr::Select(select) => {
+                    for (index, item) in select.projection.iter_mut().enumerate() {
+                        if let SelectItem::UnnamedExpr(expr) = item {
+                            let owned = std::mem::replace(
+                                expr,
+                                sqlparser::ast::Expr::Value(
+                                    sqlparser::ast::Value::Null.with_empty_span(),
+                                ),
+                            );
+                            *item = SelectItem::ExprWithAlias {
+                                expr: owned,
+                                alias: Ident::with_quote('"', format!("{PRIVATE_ALIAS}{index}")),
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    pending.push(right);
+                    pending.push(left);
+                }
+                SetExpr::Query(query) => pending.push(query.body.as_mut()),
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// The message of a syntax error PostgreSQL answers and the engine's
+    /// parser does not: a column alias in single quotes or backticks
+    /// (`SELECT version() 'garbage'`), which the engine reads as an alias and
+    /// answers. `None` where the statement is not one query.
+    fn syntax_postgresql_rejects(sql: &str) -> Option<String> {
+        use sqlparser::ast::{SelectItem, SetExpr};
+
+        fn first_rejected(body: &SetExpr) -> Option<String> {
+            match body {
+                SetExpr::Select(select) => select.projection.iter().find_map(|item| {
+                    let SelectItem::ExprWithAlias { alias, .. } = item else {
+                        return None;
+                    };
+                    let quote = alias.quote_style?;
+                    (quote != '"').then(|| {
+                        format!("syntax error at or near \"{quote}{}{quote}\"", alias.value)
+                    })
+                }),
+                SetExpr::SetOperation { left, right, .. } => {
+                    first_rejected(left).or_else(|| first_rejected(right))
+                }
+                SetExpr::Query(query) => first_rejected(&query.body),
+                _ => None,
+            }
+        }
+
+        let statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
+            return None;
+        };
+        first_rejected(&query.body)
+    }
+
+    /// The result columns (name, type) of a FROM-less SELECT, read from the
+    /// plan of it — the columns Execute emits. Plans, never runs.
+    pub(crate) async fn describe(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+    ) -> Result<Vec<(String, ProximaType)>, DataFusionSqlError> {
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Err(DataFusionSqlError::with_message("42601", &message));
+        }
+        let (session, frame, names) = plan(sql, identity, ExecutionControls::default()).await?;
+        drop(session);
+        let mut columns: Vec<(String, ProximaType)> =
+            arrow_schema_to_relational(frame.schema().as_arrow())
+                .columns
+                .into_iter()
+                .map(|column| (column.name, column.ty))
+                .collect();
+        if let Some(names) = names.filter(|names| names.len() == columns.len()) {
+            for (column, name) in columns.iter_mut().zip(names) {
+                column.0 = name;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// Evaluate a FROM-less SELECT and convert its rows like every other
+    /// DataFusion answer.
+    pub(crate) async fn execute(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+        controls: ExecutionControls,
+    ) -> Result<ExecutionPipelineResult, DataFusionSqlError> {
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Err(DataFusionSqlError::with_message("42601", &message));
+        }
+        let started = std::time::Instant::now();
+        let outcome: Result<ExecutionPipelineResult, EngineFailure> = async {
+            // The session is held until after collection: the frame was planned
+            // against it.
+            let (_session, frame, names) = plan(sql, identity, controls.clone()).await?;
+            // Partition by partition, in order: a UNION ALL plans one
+            // partition per operand, and collecting them as they finished
+            // answered `SELECT 1 UNION ALL SELECT 2` with 2 first, where
+            // PostgreSQL answers its operands left to right. A limit above
+            // them merges the partitions into one, also as they finish, so
+            // that merge reads them in order too ([`in_order`]).
+            let arrow_schema = frame.schema().as_arrow().clone();
+            let task = std::sync::Arc::new(frame.task_ctx());
+            let physical = frame
+                .create_physical_plan()
+                .await
+                .and_then(in_order::coalesced_in_order)
+                .map_err(|e| super::typed("collect", e))?;
+            let batches: Vec<arrow_array::RecordBatch> =
+                datafusion::physical_plan::collect_partitioned(physical, task)
+                    .await
+                    .map_err(|e| super::typed("collect", e))?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            let mut result =
+                DataFusionLocalEngine::collected_rows(&arrow_schema, &batches, &controls)?;
+            if let Some(names) = names.filter(|names| names.len() == result.schema.columns.len()) {
+                for (column, name) in result.schema.columns.iter_mut().zip(names) {
+                    column.name = name;
+                }
+            }
+            Ok(result)
+        }
+        .await;
+        // ADR-030 / TD-158: time the execution so the billing observer can
+        // attribute compute to this engine at scope close (no-op outside a trace).
+        crate::observability::io_trace::record_compute_ms(
+            &crate::query::compute_scheduler::backend_label(&ComputeBackend::DataFusionLocal),
+            started.elapsed().as_millis() as u64,
+        );
+        outcome.map_err(DataFusionSqlError::from)
+    }
+
+    /// `version()` in a FROM-less SELECT: the server's version string, the
+    /// one pgwire answers `SELECT version()` with. The engine's own names the
+    /// engine, its version and the host it runs on ("Apache DataFusion
+    /// 56.0.0, aarch64 on macos"), which `SELECT version()::text` and
+    /// `SELECT version(), version()` sent to the client. Registered under the
+    /// name given: the engine looks a schema-qualified call up as written, so
+    /// `pg_catalog.version()` needs a function of that name, which
+    /// `SELECT pg_catalog.version()::text` failed with 42883 without
+    /// (PostgreSQL and the text answer before this change answer it).
+    fn server_version_udf(name: &'static str) -> datafusion::logical_expr::ScalarUDF {
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
+        create_udf(
+            name,
+            Vec::new(),
+            arrow_schema::DataType::Utf8,
+            Volatility::Immutable,
+            std::sync::Arc::new(|_| {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                    crate::network::postgres::protocol::PGWIRE_SERVER_VERSION.to_string(),
+                ))))
+            }),
+        )
+    }
+
+    /// Plan `sql` with the OLAP floor's session and DataFusion's SQL planner,
+    /// and nothing to read: no catalog table, no pinned provider, and no vector
+    /// or graph port, so the two cross-modal table functions that need a port
+    /// are not registered. The session's own functions are pure row-wise
+    /// kernels, `version()` is the server's ([`server_version_udf`]), and a
+    /// table function is reachable only through a `FROM`, which the caller
+    /// (`relational_pipeline::is_constant_select`) has refused. The shared
+    /// relational frontend, which the table path tries first, declines every
+    /// FROM-less SELECT, so it is not asked.
+    ///
+    /// The third element is the column names to report where the statement was
+    /// written again for the engine ([`rename_unnamed_columns`]).
+    async fn plan(
+        sql: &str,
+        identity: &OwnedPortIdentity,
+        controls: ExecutionControls,
+    ) -> Result<
+        (
+            datafusion::prelude::SessionContext,
+            datafusion::prelude::DataFrame,
+            Option<Vec<String>>,
+        ),
+        EngineFailure,
+    > {
+        controls.check_cancelled()?;
+        let session_start = std::time::Instant::now();
+        let session =
+            crate::datafusion::create_session_context_with_ports(None, None, identity.clone())
+                .map_err(|e| ExecutionError::Context(format!("session: {e}")))?;
+        session.register_udf(server_version_udf("version"));
+        session.register_udf(server_version_udf("pg_catalog.version"));
+        crate::observability::io_trace::record_session_ms(
+            session_start.elapsed().as_millis() as u64
+        );
+        let plan_start = std::time::Instant::now();
+        let (frame, names) = match frame(&session, sql, &controls).await {
+            Ok(frame) => (frame, None),
+            Err(EngineFailure::DataFusion { source, phase })
+                if is_duplicate_projection_error(&source) =>
+            {
+                match rename_unnamed_columns(sql).filter(|renamed| !renamed.sql.is_empty()) {
+                    Some(renamed) => (
+                        frame(&session, &renamed.sql, &controls).await?,
+                        Some(renamed.columns),
+                    ),
+                    None => return Err(EngineFailure::DataFusion { phase, source }),
+                }
+            }
+            Err(other) => return Err(other),
+        };
+        crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
+        super::record_logical_plan_geometry(frame.logical_plan());
+        Ok((session, frame, names))
+    }
+
+    /// `sql` planned in `session`, with the row cap of `controls`.
+    async fn frame(
+        session: &datafusion::prelude::SessionContext,
+        sql: &str,
+        controls: &ExecutionControls,
+    ) -> Result<datafusion::prelude::DataFrame, EngineFailure> {
+        let frame = session.sql(sql).await.map_err(|e| super::typed("sql", e))?;
+        Ok(super::cap_rows(frame, controls)?)
+    }
+
+    /// Merging partitions in their order. DataFusion merges a plan's
+    /// partitions into one (`CoalescePartitionsExec`, below every limit) by
+    /// running them all and taking batches as they arrive, so a `UNION ALL`
+    /// of FROM-less SELECTs under a `LIMIT`, an `OFFSET` or Execute's row cap
+    /// answered whichever operand finished first (`SELECT 1 UNION ALL SELECT
+    /// 2 LIMIT 1` answered 2). Here each such merge is replaced by one that
+    /// runs the partitions one after another, first to last: the operands
+    /// are constants, so running them in turn costs nothing.
+    mod in_order {
+        use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+        use datafusion::error::Result as DFResult;
+        use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+            PlanProperties,
+        };
+        use futures::{StreamExt, TryStreamExt};
+        use std::sync::Arc;
+
+        /// `plan` with every `CoalescePartitionsExec` replaced by a merge in
+        /// partition order, its row limit kept.
+        pub(super) fn coalesced_in_order(
+            plan: Arc<dyn ExecutionPlan>,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            plan.transform_up(|node| {
+                let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let merged: Arc<dyn ExecutionPlan> =
+                    Arc::new(InOrderCoalesceExec::new(Arc::clone(coalesce.input())));
+                Ok(Transformed::yes(match node.fetch() {
+                    Some(fetch) => Arc::new(GlobalLimitExec::new(merged, 0, Some(fetch))),
+                    None => merged,
+                }))
+            })
+            .map(|transformed| transformed.data)
+        }
+
+        /// One partition: the input's partitions, first to last.
+        #[derive(Debug)]
+        struct InOrderCoalesceExec {
+            input: Arc<dyn ExecutionPlan>,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl InOrderCoalesceExec {
+            fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+                let properties = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(input.schema()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                ));
+                Self { input, properties }
+            }
+        }
+
+        impl DisplayAs for InOrderCoalesceExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "InOrderCoalesceExec")
+            }
+        }
+
+        impl ExecutionPlan for InOrderCoalesceExec {
+            fn name(&self) -> &str {
+                "InOrderCoalesceExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DFResult<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self::new(children.swap_remove(0))))
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                context: Arc<TaskContext>,
+            ) -> DFResult<SendableRecordBatchStream> {
+                let input = Arc::clone(&self.input);
+                let partitions = input.output_partitioning().partition_count();
+                // Each partition is started only when the one before it ended.
+                let batches = futures::stream::iter(0..partitions)
+                    .map(move |partition| input.execute(partition, Arc::clone(&context)))
+                    .try_flatten();
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    batches,
+                )))
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+            ) -> DFResult<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        }
+    }
+
+    /// A DataFusion failure classified for a PostgreSQL wire: the SQLSTATE of
+    /// its kind, and the message to send with it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct DataFusionSqlError {
+        sqlstate: &'static str,
+        message: String,
+    }
+
+    impl DataFusionSqlError {
+        pub(crate) fn sqlstate(&self) -> &'static str {
+            self.sqlstate
+        }
+
+        pub(crate) fn into_message(self) -> String {
+            self.message
+        }
+
+        /// PostgreSQL's classification, read from the error's KIND wherever
+        /// DataFusion has one: its SQL parser's rejection is a syntax error
+        /// (42601); an Arrow arithmetic fault keeps Arrow's own distinction
+        /// between division by zero (22012), an overflow (22003) and any other
+        /// computation fault of the user's data (22000); a value that cannot be
+        /// cast or parsed is an invalid text representation (22P02); an
+        /// exhausted resource is 53200. Two failures DataFusion reports by
+        /// message only are recognised by that message, anchored at its first
+        /// character: an undefined function (`Invalid function '…'`, 42883) and
+        /// an unknown column (42703). Anything else is XX000, with the engine's
+        /// own message.
+        fn classify(error: &DataFusionError) -> Self {
+            match error {
+                DataFusionError::Context(_, inner) => Self::classify(inner),
+                DataFusionError::Diagnostic(_, inner) => Self::classify(inner),
+                DataFusionError::Shared(inner) => Self::classify(inner),
+                DataFusionError::Collection(errors) => match errors.first() {
+                    Some(first) => Self::classify(first),
+                    None => Self::unclassified(error),
+                },
+                DataFusionError::SQL(parser, _) => Self::syntax_error(parser),
+                DataFusionError::ArrowError(arrow, _) => Self::classify_arrow(arrow, error),
+                DataFusionError::SchemaError(schema, _) => Self::classify_schema(schema, error),
+                DataFusionError::Plan(message) => Self::classify_plan(message, error),
+                DataFusionError::NotImplemented(message) => Self::feature_not_supported(message),
+                DataFusionError::ExecutionJoin(join) if join.is_cancelled() => Self::cancelled(),
+                DataFusionError::ResourcesExhausted(message) => {
+                    Self::with_message("53200", message)
+                }
+                other => Self::unclassified(other),
+            }
+        }
+
+        /// DataFusion's SQL parser rejected the statement. The SQLSTATE says it
+        /// in PostgreSQL's words; the message keeps the parser's own detail.
+        fn syntax_error(parser: &sqlparser::parser::ParserError) -> Self {
+            let detail = parser.to_string();
+            let detail = detail.strip_prefix("sql parser error: ").unwrap_or(&detail);
+            Self {
+                sqlstate: "42601",
+                message: format!("syntax error: {detail}"),
+            }
+        }
+
+        fn classify_arrow(arrow: &ArrowError, whole: &DataFusionError) -> Self {
+            match arrow {
+                ArrowError::DivideByZero => Self {
+                    sqlstate: "22012",
+                    message: "division by zero".to_string(),
+                },
+                ArrowError::ArithmeticOverflow(message) => Self::with_message("22003", message),
+                ArrowError::CastError(message) | ArrowError::ParseError(message) => {
+                    Self::with_message("22P02", message)
+                }
+                ArrowError::ComputeError(message) => Self::with_message("22000", message),
+                ArrowError::InvalidArgumentError(message) => Self::with_message("22023", message),
+                ArrowError::MemoryError(message) => Self::with_message("53200", message),
+                ArrowError::NotYetImplemented(message) => Self::feature_not_supported(message),
+                _ => Self::unclassified(whole),
+            }
+        }
+
+        fn classify_schema(
+            schema: &datafusion::common::SchemaError,
+            whole: &DataFusionError,
+        ) -> Self {
+            match schema {
+                datafusion::common::SchemaError::FieldNotFound { field, .. } => Self {
+                    sqlstate: "42703",
+                    message: format!("column \"{}\" does not exist", field.flat_name()),
+                },
+                datafusion::common::SchemaError::AmbiguousReference { field } => Self {
+                    sqlstate: "42702",
+                    message: format!("column reference \"{}\" is ambiguous", field.flat_name()),
+                },
+                _ => Self::unclassified(whole),
+            }
+        }
+
+        /// Three planning errors are reported by message only, and each has
+        /// PostgreSQL's code for "no such function or operator for these
+        /// types" (42883): `Invalid function '…'`, a function DataFusion does
+        /// not know; `Function '…' expects … No function matches the given
+        /// name and argument types …`, one it knows with other argument types;
+        /// and `Cannot coerce … to valid types`, operands no operator or
+        /// function takes together. Every other planning error stays XX000
+        /// with the engine's message.
+        fn classify_plan(message: &str, whole: &DataFusionError) -> Self {
+            match message
+                .strip_prefix("Invalid function '")
+                .and_then(|rest| rest.split_once('\''))
+            {
+                Some((name, _)) => Self {
+                    sqlstate: "42883",
+                    message: format!("function {name} does not exist"),
+                },
+                None if message.starts_with("Function '")
+                    && message
+                        .contains("No function matches the given name and argument types") =>
+                {
+                    Self::with_message("42883", message)
+                }
+                None if message.starts_with("Cannot coerce ") => {
+                    Self::with_message("42883", message)
+                }
+                None => Self::unclassified(whole),
+            }
+        }
+
+        fn feature_not_supported(message: &str) -> Self {
+            Self {
+                sqlstate: "0A000",
+                message: message.to_string(),
+            }
+        }
+
+        fn cancelled() -> Self {
+            Self {
+                sqlstate: "57014",
+                message: "canceling statement due to user request".to_string(),
+            }
+        }
+
+        fn with_message(sqlstate: &'static str, message: &str) -> Self {
+            Self {
+                sqlstate,
+                message: message.to_string(),
+            }
+        }
+
+        fn unclassified(error: &DataFusionError) -> Self {
+            Self {
+                sqlstate: "XX000",
+                message: error.to_string(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for DataFusionSqlError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}: {}", self.sqlstate, self.message)
+        }
+    }
+
+    impl From<EngineFailure> for DataFusionSqlError {
+        fn from(failure: EngineFailure) -> Self {
+            match failure {
+                EngineFailure::DataFusion { source, .. } => Self::classify(&source),
+                EngineFailure::Other(ExecutionError::Cancelled) => Self::cancelled(),
+                EngineFailure::Other(other) => Self::with_message("XX000", &other.to_string()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use proximadb_data_model::ProximaValue;
+
+        /// A tenant-scoped identity: a constant select reads no table, but a
+        /// test should not lean on the tenant-less default the repository's
+        /// identity guard lists.
+        fn identity() -> OwnedPortIdentity {
+            proximadb_runtime::PortIdentity::for_tenant("constant-select-test").into_owned()
+        }
+
+        fn run<F: std::future::Future>(future: F) -> F::Output {
+            crate::query::execution::test_runtime::run_sync(future)
+        }
+
+        #[test]
+        fn constant_select_is_evaluated_and_described_as_the_engine_types_it() {
+            run(async {
+                let result = execute(
+                    "SELECT 1 + 1 AS two, 'x' AS letter",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .expect("the engine evaluates a FROM-less SELECT");
+                let columns: Vec<(&str, &ProximaType)> = result
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.as_str(), &c.ty))
+                    .collect();
+                assert_eq!(
+                    columns,
+                    vec![
+                        ("two", &ProximaType::Int64),
+                        ("letter", &ProximaType::String)
+                    ]
+                );
+                assert_eq!(
+                    result.rows,
+                    vec![vec![
+                        ProximaValue::Int64(2),
+                        ProximaValue::String("x".to_string())
+                    ]]
+                );
+
+                let described = describe("SELECT NULL AS nothing, 1.5", &identity())
+                    .await
+                    .expect("a FROM-less SELECT plans");
+                assert_eq!(
+                    described,
+                    vec![
+                        ("nothing".to_string(), ProximaType::String),
+                        ("Float64(1.5)".to_string(), ProximaType::Float64)
+                    ]
+                );
+
+                // A NULL literal is a NULL cell, not an empty string: its column
+                // has the NULL type, which `SELECT` alone produces.
+                let null = execute(
+                    "SELECT NULL AS nothing",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .expect("the engine evaluates SELECT NULL");
+                assert_eq!(null.rows, vec![vec![ProximaValue::Null]]);
+                assert_eq!(null.schema.columns[0].ty, ProximaType::String);
+            });
+        }
+
+        #[test]
+        fn constant_select_failures_are_classified_by_kind() {
+            run(async {
+                let failure = |sql: &'static str| async move {
+                    execute(sql, &identity(), ExecutionControls::default())
+                        .await
+                        .err()
+                        .unwrap_or_else(|| panic!("{sql:?} must fail"))
+                };
+                let division = failure("SELECT 1/0").await;
+                assert_eq!(division.sqlstate(), "22012");
+                assert_eq!(division.into_message(), "division by zero");
+
+                let unknown_function = failure("SELECT nosuch_function(1)").await;
+                assert_eq!(unknown_function.sqlstate(), "42883");
+                assert_eq!(
+                    unknown_function.into_message(),
+                    "function nosuch_function does not exist"
+                );
+
+                let syntax = failure("SELECT 1 +").await;
+                assert_eq!(syntax.sqlstate(), "42601", "{syntax}");
+                assert!(syntax.into_message().starts_with("syntax error: "));
+
+                let unknown_column = failure("SELECT nosuch_col").await;
+                assert_eq!(unknown_column.sqlstate(), "42703", "{unknown_column}");
+                assert_eq!(
+                    unknown_column.into_message(),
+                    "column \"nosuch_col\" does not exist"
+                );
+
+                // A function that exists with other argument types, and two
+                // operands no operator takes together: PostgreSQL codes both
+                // 42883, with the engine's own detail kept.
+                let other_argument_types = failure("SELECT abs('5')").await;
+                assert_eq!(other_argument_types.sqlstate(), "42883");
+                let detail = other_argument_types.into_message();
+                assert!(
+                    detail.contains("abs") && detail.contains("No function matches"),
+                    "{detail}"
+                );
+
+                let incoercible = failure("SELECT 1 + '1'").await;
+                assert_eq!(incoercible.sqlstate(), "42883", "{incoercible}");
+            });
+        }
+
+        /// Two columns the engine derives one name for (`SELECT 'a', 'a'`, a
+        /// `SELECT $1, $2` planned as two `CAST(NULL AS INTEGER)`) are planned
+        /// again and named as PostgreSQL names them: `?column?` for a literal,
+        /// the type for a cast, the function's name, the statement's own alias.
+        /// The engine refused them, so Describe reported no column and Execute
+        /// sent two.
+        ///
+        /// Fails without the second planning at `described`.
+        #[test]
+        fn two_columns_of_one_name_are_planned_again_and_named_as_postgresql_names_them() {
+            crate::query::execution::test_runtime::run_with_timeout(30, async {
+                let names = |sql: &'static str| async move {
+                    describe(sql, &identity())
+                        .await
+                        .unwrap_or_else(|error| panic!("{sql:?}: {error}"))
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(names("SELECT 'a', 'a'").await, ["?column?", "?column?"]);
+                assert_eq!(names("SELECT 1, 1").await, ["?column?", "?column?"]);
+                assert_eq!(
+                    names(
+                        "SELECT CAST(NULL AS INTEGER), CAST(NULL AS INTEGER), CAST(NULL AS TEXT)"
+                    )
+                    .await,
+                    ["int4", "int4", "text"]
+                );
+                assert_eq!(
+                    names("SELECT abs(-1), 'a', 'a', 1 AS one").await,
+                    ["abs", "?column?", "?column?", "one"]
+                );
+                assert_eq!(
+                    names("SELECT 2 AS v UNION ALL SELECT $1::INTEGER").await,
+                    ["v"]
+                );
+                let result = execute("SELECT 'a', 'a'", &identity(), ExecutionControls::default())
+                    .await
+                    .expect("planned again");
+                assert_eq!(
+                    result.rows,
+                    vec![vec![ProximaValue::String("a".to_string()); 2]]
+                );
+                let names: Vec<&str> = result
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect();
+                assert_eq!(names, ["?column?", "?column?"]);
+
+                // A name the statement itself gives twice stays the engine's error.
+                let twice = execute(
+                    "SELECT 1 AS a, 2 AS a",
+                    &identity(),
+                    ExecutionControls::default(),
+                )
+                .await
+                .err()
+                .expect("two columns the statement names alike are refused");
+                assert_eq!(twice.sqlstate(), "XX000", "{twice}");
+            });
+        }
+
+        /// A column alias in single quotes is a syntax error in PostgreSQL; the
+        /// engine's parser reads it as an alias and answered the statement.
+        ///
+        /// Fails without the check at the first `sqlstate()`.
+        #[test]
+        fn a_single_quoted_alias_is_a_syntax_error_as_in_postgresql() {
+            crate::query::execution::test_runtime::run_with_timeout(30, async {
+                for sql in [
+                    "SELECT version() 'garbage'",
+                    "SELECT 1 `x`",
+                    "SELECT 2 AS v UNION ALL SELECT version() 'garbage'",
+                ] {
+                    let described = describe(sql, &identity()).await.err();
+                    let executed = execute(sql, &identity(), ExecutionControls::default())
+                        .await
+                        .err();
+                    for failure in [described, executed] {
+                        let failure = failure.unwrap_or_else(|| panic!("{sql:?} must fail"));
+                        assert_eq!(failure.sqlstate(), "42601", "{sql:?}: {failure}");
+                        assert!(
+                            failure
+                                .into_message()
+                                .starts_with("syntax error at or near "),
+                            "{sql:?}"
+                        );
+                    }
+                }
+                // A double-quoted alias is PostgreSQL's own.
+                assert_eq!(names_of(r#"SELECT 1 "x""#).await, ["x"]);
+            });
+        }
+
+        /// A `UNION ALL` of FROM-less SELECTs under a `LIMIT`, an `OFFSET` or
+        /// Execute's row cap answers its operands left to right, every time.
+        /// The engine plans one partition per operand, and a limit over them
+        /// took rows as the partitions finished: `SELECT 1 UNION ALL SELECT 2
+        /// LIMIT 1` answered 2. PostgreSQL 14.25's answers; each case runs 50
+        /// times on a multi-threaded runtime, as the server's.
+        #[test]
+        fn a_union_all_under_a_limit_answers_its_operands_left_to_right() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("a multi-threaded runtime");
+            let capped = |max_rows: usize| ExecutionControls {
+                max_rows: Some(max_rows),
+                row_limit_mode: crate::query::execution::engine::RowLimitMode::Truncate,
+                ..ExecutionControls::default()
+            };
+            let cases: [(&str, ExecutionControls, &[i64]); 7] = [
+                (
+                    "SELECT 1 UNION ALL SELECT 2 LIMIT 1",
+                    ExecutionControls::default(),
+                    &[1],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 LIMIT 2",
+                    ExecutionControls::default(),
+                    &[1, 2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 2",
+                    ExecutionControls::default(),
+                    &[1, 2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 OFFSET 1",
+                    ExecutionControls::default(),
+                    &[2],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 1 OFFSET 1",
+                    ExecutionControls::default(),
+                    &[2],
+                ),
+                (
+                    "(SELECT 1 UNION ALL SELECT 2) LIMIT 1",
+                    ExecutionControls::default(),
+                    &[1],
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3",
+                    capped(2),
+                    &[1, 2],
+                ),
+            ];
+            for (sql, controls, expected) in cases {
+                for round in 0..50 {
+                    let result = runtime
+                        .block_on(execute(sql, &identity(), controls.clone()))
+                        .unwrap_or_else(|error| panic!("{sql:?}: {error}"));
+                    let values: Vec<i64> = result
+                        .rows
+                        .iter()
+                        .map(|row| match row.first() {
+                            Some(ProximaValue::Int64(value)) => *value,
+                            other => panic!("{sql:?}: not an integer: {other:?}"),
+                        })
+                        .collect();
+                    assert_eq!(values, expected, "{sql:?}, round {round}");
+                }
+            }
+        }
+
+        /// The two walks of a set operation's spine are loops. On a 2 MiB
+        /// stack they cross 300,000 operands; a recursion once per operand does
+        /// not fit there (the server's workers have 32 MiB, and a statement
+        /// with 20,000 operands overflowed one). Fails without either loop by
+        /// overflowing the stack, which ends the test process.
+        #[test]
+        fn the_walks_of_a_set_operations_spine_are_loops() {
+            use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Statement};
+            use sqlparser::dialect::GenericDialect;
+            use sqlparser::parser::Parser;
+
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    // One query's body, parsed.
+                    let body = |sql: &str| -> Box<SetExpr> {
+                        let statements = Parser::parse_sql(&GenericDialect {}, sql)
+                            .unwrap_or_else(|error| panic!("{sql:?}: {error}"));
+                        let Some(Statement::Query(query)) = statements.into_iter().next() else {
+                            panic!("{sql:?} is one query");
+                        };
+                        query.body
+                    };
+                    let mut spine = body("SELECT 1");
+                    let operand = body("VALUES (1)");
+                    for _ in 1..300_000 {
+                        spine = Box::new(SetExpr::SetOperation {
+                            left: spine,
+                            op: SetOperator::Union,
+                            set_quantifier: SetQuantifier::All,
+                            right: operand.clone(),
+                        });
+                    }
+                    let columns = leftmost_select(&spine).map(|select| select.projection.len());
+                    assert_eq!(columns, Some(1));
+                    assert!(alias_unnamed_in_set_expr(&mut spine));
+                    // Dropping a tree this deep recurses once per operand as
+                    // well: it is leaked instead.
+                    std::mem::forget(spine);
+                })
+                .expect("spawn")
+                .join()
+                .expect("the walk stayed within the stack");
+        }
+
+        async fn names_of(sql: &'static str) -> Vec<String> {
+            describe(sql, &identity())
+                .await
+                .unwrap_or_else(|error| panic!("{sql:?}: {error}"))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        }
+    }
+}
+
 #[cfg(feature = "datafusion-integration")]
 fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
     let columns: Vec<ColumnInfo> = arrow_schema
@@ -1568,6 +2766,9 @@ fn arrow_cell_to_proxima(
         };
     }
     match array.data_type() {
+        // A NULL-typed column (`SELECT NULL`) is null in every row, but carries
+        // no validity buffer, so `is_null` above does not see it.
+        D::Null => Some(ProximaValue::Null),
         D::Boolean => v!(BooleanArray, ProximaValue::Boolean),
         D::Int8 => v!(Int8Array, ProximaValue::Int8),
         D::Int16 => v!(Int16Array, ProximaValue::Int16),
