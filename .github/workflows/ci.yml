@@ -3077,6 +3077,8 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Check portable split inputs and native ownership without external hosts
+        run: cargo test --locked -p proximadb-iceberg-engine --lib --test static_worker --example pinned_split_probe
       - name: Set up Python (Iceberg read-back readers)
         uses: actions/setup-python@v7
         with:

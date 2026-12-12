@@ -99,7 +99,9 @@ pub use metadata_gc::{MetadataGcPlan, TipEvidence, below_tip_evidence, plan_meta
 mod pinned_reader;
 pub use pinned_reader::PinnedIcebergReader;
 mod pinned_splits;
+mod static_worker;
 pub use pinned_splits::{PinnedSplit, PinnedSplitPlan, StaticRunInput};
+pub use static_worker::StaticWorker;
 pub mod retention;
 mod snapshot_deletes;
 mod snapshot_history;

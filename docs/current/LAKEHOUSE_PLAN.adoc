@@ -126,6 +126,29 @@ takes the binary path, verifies a SQLite assignment with the embedded wheel,
 and restarts a worker after an uncommitted batch. Only use the example on
 a private fixture directory. It deliberately accepts already checked input.
 
+==== Worker input and upgrade boundary
+
+The portable ingress for TD-119 is pgdatalake module 01g, static worker v1.
+Accept only bytes matching the supervisor's independent descriptor SHA-256.
+The supervisor authenticates that digest and the worker's assignment. The
+public verifier checks the original request, committed record, enrollment
+and input alias. Keep enrollment, policy and storage handles outside the
+descriptor. This is a projection of a selected input, never a catalog query.
+
+Keep the decoder beside the native Iceberg adapter. The typed split planner
+can still be called directly by a local host. Its tickets are engine-specific.
+The scheduler freezes the ordered ticket set and arbitrates output independently.
+Do not propagate the worker schema to SQL planning, xCatalog publication or
+other file readers. Reuse the existing routing and compute contracts for remote
+placement once revocation and durable output recovery have been qualified.
+
+Run the golden producer vector and rejection tests without an external
+checkout. Keep the consumer's expected digest pinned. Upgrade by accepting
+a second reviewed version before dispatching it, retaining v1 through its
+retry horizon. Exercise optional interop using the public wheel and this
+repository's worker example. No release requires matching Arrow versions,
+a Git submodule, or a commercial coordinator.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the

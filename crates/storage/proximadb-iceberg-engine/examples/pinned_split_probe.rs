@@ -7,19 +7,14 @@ use std::sync::Arc;
 use arrow_array::Int64Array;
 use futures::TryStreamExt;
 use object_store::{local::LocalFileSystem, path::Path};
-use proximadb_iceberg_engine::{IcebergObjectStoreBridge, PinnedSplit, StaticRunInput};
+use proximadb_iceberg_engine::{IcebergObjectStoreBridge, PinnedSplit, StaticWorker};
 use proximadb_object_store::ProximaObjectStore;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Probe {
-    assignment_sha256: [u8; 32],
-    metadata_sha256: [u8; 32],
-    table_uuid: String,
-    snapshot_id: String,
-    schema_id: i32,
-    field_ids: Vec<i32>,
-    ticket: Option<PinnedSplit>,
+    descriptor: String,
+    ticket: Option<String>,
     partial: bool,
 }
 
@@ -29,15 +24,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local = LocalFileSystem::new_with_prefix(std::env::args().nth(1).ok_or("fixture root")?)?;
     let bridge = IcebergObjectStoreBridge::new(ProximaObjectStore::new(Arc::new(local)))
         .with_root_url("file:///published/splits");
-    let input = StaticRunInput {
-        assignment_sha256: probe.assignment_sha256,
-        alias: "orders",
-        table_uuid: probe.table_uuid.parse()?,
-        snapshot_id: probe.snapshot_id.parse()?,
-        schema_id: probe.schema_id,
-        metadata_sha256: probe.metadata_sha256,
-        field_ids: &probe.field_ids,
-    };
+    // Fixture-only side channel. Production hosts authenticate this digest.
+    let expected: [u8; 32] = serde_json::from_str(&std::env::var("EXPECTED_WORKER_DIGEST")?)?;
+    let worker = StaticWorker::decode(probe.descriptor.as_bytes(), expected)?;
+    let input = worker.as_run_input();
     let plan = bridge
         .open_assigned_splits(
             &Path::from(""),
@@ -48,12 +38,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     let Some(ticket) = probe.ticket else {
-        println!(
-            "{}",
-            serde_json::to_string(&plan.tickets().collect::<Vec<_>>())?
-        );
+        // Return opaque UTF-8 ticket bytes. The host never needs to parse
+        // or reserialize a native split to store it for a replacement process.
+        let tickets = plan
+            .tickets()
+            .map(|ticket| serde_json::to_string(&ticket))
+            .collect::<Result<Vec<_>, _>>()?;
+        println!("{}", serde_json::to_string(&tickets)?);
         return Ok(());
     };
+    let ticket: PinnedSplit = serde_json::from_str(&ticket)?;
     let mut batches = plan.scan(&ticket, if probe.partial { 1 } else { 16 })?;
     while let Some(batch) = batches.try_next().await? {
         let scores = batch
