@@ -2799,7 +2799,14 @@ async fn run_sift_get_counts(at_flush: bool) {
                 .enumerate()
                 .map(|(j, v)| vector_record((chunk_index * batch_size + j) as u32, v.clone()))
                 .collect();
-            flush_batch(&engine, &collection, batch).await;
+            // ADR-100 requires a tenant for directory publication. Give both
+            // arms the same owner and keep the outer trace for batch totals.
+            proximadb::observability::io_trace::with_collection_scope(
+                Some("sift-get-counts"),
+                "bg:flush",
+                flush_batch(&engine, &collection, batch),
+            )
+            .await;
         }
         proximadb::observability::io_trace::snapshot().expect("io_trace scope active during ingest")
     })
