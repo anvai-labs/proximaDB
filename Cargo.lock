@@ -8481,6 +8481,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "futures",
+ "half",
  "memmap2",
  "moka",
  "object_store",
