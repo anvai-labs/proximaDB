@@ -3172,6 +3172,18 @@ impl PostgresProtocol {
                 statement.clone()
             };
             let translated = match self.translator.translate(&to_translate) {
+                // The legacy translator rewrites NOW() and JSON operators
+                // even inside quoted values. The engine can plan this SQL
+                // directly, as Describe and Execute do on the extended path.
+                Ok(t)
+                    if t != to_translate
+                        && !from_show
+                        && starts_as_select_or_with(&to_translate.to_ascii_uppercase())
+                        && super::relational_pipeline::constant_selects_are_evaluated()
+                        && super::relational_pipeline::is_from_less_select(&to_translate) =>
+                {
+                    to_translate
+                }
                 Ok(t) => t,
                 Err(e) => {
                     self.send_error("ERROR", "42601", &format!("Syntax error: {}", e))
@@ -5244,7 +5256,7 @@ impl PostgresProtocol {
             concat!("PROXIMADB", "_CATALOG"),
         ];
         NAMED.iter().any(|name| screened_upper.contains(name))
-            && super::relational_pipeline::is_one_read(query)
+            && super::relational_pipeline::is_read_with_from(query)
             && (crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
                 || screened_upper.contains("FROM PG_CATALOG")
                 || screened_upper.contains("FROM INFORMATION_SCHEMA"))

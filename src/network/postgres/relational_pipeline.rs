@@ -873,7 +873,7 @@ const REGISTERED_TABLE_FUNCTIONS: [&str; 4] = [
 ///
 /// A bare identifier (`SELECT nosuch_col`) is a column reference that cannot
 /// resolve without a `FROM`; the engine answers it, with PostgreSQL's 42703.
-/// Also true for a `SELECT` with no `FROM` keyword that does not parse: the
+/// Also true for a `SELECT` with no `FROM` clause that does not parse: the
 /// engine reports the syntax error (42601). Also true for a FROM-less SELECT
 /// past the bounds of [`from_less_select`], which the pipeline refuses with
 /// 54001 without planning it. Everything else is false and keeps the path it
@@ -919,7 +919,7 @@ pub(super) enum FromLessSelect {
     Evaluated,
     /// A SELECT without FROM that names a relation, a wildcard or a subquery.
     Refused,
-    /// Text that does not parse, `SELECT` its first word and no `FROM` keyword
+    /// Text that does not parse, `SELECT` its first word and no `FROM` clause
     /// in it: the engine reports its syntax error.
     Unparsed,
     /// A SELECT without FROM past the bounds: refused with 54001 before
@@ -952,7 +952,7 @@ pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
     }
     let statements = match Parser::parse_sql(&GenericDialect {}, sql) {
         Ok(statements) => statements,
-        Err(_) if select_without_from_keyword(&tokens) => return FromLessSelect::Unparsed,
+        Err(_) if select_without_from_clause(&tokens) => return FromLessSelect::Unparsed,
         Err(_) => return FromLessSelect::No,
     };
     let [Statement::Query(query)] = statements.as_slice() else {
@@ -971,10 +971,10 @@ pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
     }
 }
 
-/// A SELECT without a `FROM` keyword, past the bounds: read off the tokens
+/// A SELECT without a `FROM` clause, past the bounds: read off the tokens
 /// alone, so that nothing has to parse the statement to know it is refused.
 fn too_complex_by_tokens(tokens: &[sqlparser::tokenizer::Token]) -> bool {
-    ShapeSize::of(tokens).exceeds_bounds() && select_without_from_keyword(tokens)
+    ShapeSize::of(tokens).exceeds_bounds() && select_without_from_clause(tokens)
 }
 
 /// The 54001 a FROM-less SELECT past the bounds is refused with, for each
@@ -1120,18 +1120,48 @@ pub(super) fn is_literal_token(token: &sqlparser::tokenizer::Token) -> bool {
     )
 }
 
-/// `SELECT` is the first word and no `FROM` keyword appears outside string
-/// literals and comments — a statement that did not parse cannot be walked,
-/// so its words decide whether it was a FROM-less SELECT.
-fn select_without_from_keyword(tokens: &[sqlparser::tokenizer::Token]) -> bool {
+/// Before parsing, look for a FROM clause at the depth of each SELECT
+/// operand. A FROM in EXTRACT, SUBSTRING or a subquery is inside parentheses,
+/// and IS [NOT] DISTINCT FROM is a comparison at the operand's own depth.
+fn select_without_from_clause(tokens: &[sqlparser::tokenizer::Token]) -> bool {
     use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::Token;
 
-    let mut keywords = tokens.iter().filter_map(|token| match token {
+    let first = tokens.iter().find_map(|token| match token {
         Token::Word(word) => Some(word.keyword),
         _ => None,
     });
-    keywords.next() == Some(Keyword::SELECT) && !keywords.any(|keyword| keyword == Keyword::FROM)
+    if first != Some(Keyword::SELECT) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut operand_depth = None;
+    let mut after_distinct = false;
+    for token in tokens {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if operand_depth == Some(depth) {
+                    operand_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Token::Word(word) => match word.keyword {
+                Keyword::SELECT if operand_depth.is_none() => operand_depth = Some(depth),
+                Keyword::FROM if operand_depth == Some(depth) && !after_distinct => return false,
+                Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::MINUS
+                    if operand_depth == Some(depth) =>
+                {
+                    operand_depth = None
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        after_distinct = matches!(token, Token::Word(w) if w.keyword == Keyword::DISTINCT);
+    }
+    true
 }
 
 /// Whether a query body is a `SELECT` or a set operation, past parenthesised
@@ -1344,16 +1374,16 @@ pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
     is_sqlstate.then_some((code, message))
 }
 
-/// Is `sql` one statement that only reads — a `SELECT`, with or without a
-/// `WITH`, and no write anywhere in it, not inside a `WITH`? pgwire's catalog
-/// shortcuts are for reads, and whether a statement is one is its parse tree's
-/// to say. The generic parser files a write behind a `WITH` as a query whose
-/// body is the write (`WITH … DELETE FROM …`), so "is a query" is not enough.
-pub(super) fn is_one_read(sql: &str) -> bool {
+/// Catalog shortcuts require a read with a FROM clause of its own. A
+/// comparison ending in `FROM pg_catalog.version()` and a scalar subquery
+/// reading a catalog view both belong to the FROM-less dispatcher. A write
+/// behind a WITH is also parsed as a query, so check its body too.
+pub(super) fn is_read_with_from(sql: &str) -> bool {
     let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
         return false;
     };
-    matches!(statements.as_slice(), [Statement::Query(query)] if query_only_reads(query))
+    matches!(statements.as_slice(), [Statement::Query(query)]
+        if query_only_reads(query) && !body_has_no_from(&query.body))
 }
 
 fn query_only_reads(query: &SqlQuery) -> bool {
@@ -8331,20 +8361,21 @@ mod tests {
     /// files a write behind a `WITH` as a query, so "is a query" took
     /// `WITH … DELETE` for a read; `SELECT … INTO` creates a table and is not a
     /// read either.
-    ///
-    /// Fails at `assert!(!is_one_read("WITH c AS (SELECT 1) DELETE FROM t"))`.
     #[test]
-    fn a_read_is_decided_by_its_parse_tree() {
+    fn a_read_with_from_is_decided_by_its_parse_tree() {
+        for sql in [
+            "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
+            "SELECT 1 UNION SELECT id FROM t",
+            "select * from t;",
+        ] {
+            assert!(is_read_with_from(sql), "{sql:?}");
+        }
         for sql in [
             "SELECT 1",
             "WITH c AS (SELECT 1) SELECT 2",
-            "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
             "SELECT 1 UNION VALUES (2)",
-            "select * from t;",
-        ] {
-            assert!(is_one_read(sql), "{sql:?}");
-        }
-        for sql in [
+            "SELECT 'x' IS DISTINCT FROM pg_catalog.version()",
+            "SELECT (SELECT count(*) FROM pg_catalog.pg_settings)",
             "WITH c AS (SELECT 1) DELETE FROM t",
             "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
             "WITH c AS (SELECT 1) UPDATE t SET a = 1",
@@ -8355,7 +8386,7 @@ mod tests {
             "SELECT 1; SELECT 2",
             "",
         ] {
-            assert!(!is_one_read(sql), "{sql:?}");
+            assert!(!is_read_with_from(sql), "{sql:?}");
         }
     }
 
@@ -8535,6 +8566,29 @@ mod tests {
                     started.elapsed()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bounds_distinguish_expression_froms_from_table_reads() {
+        use sqlparser::tokenizer::Tokenizer;
+
+        for (select, refused) in [
+            ("SELECT 1 IS NOT DISTINCT /* comment */ FROM 1", true),
+            ("SELECT EXTRACT(YEAR FROM DATE '2025-01-01')", true),
+            ("(SELECT SUBSTRING('abc' FROM 2))", true),
+            ("SELECT (SELECT x FROM t)", true),
+            ("SELECT x FROM t", false),
+            ("(SELECT x FROM t)", false),
+            ("SELECT 1 UNION (SELECT x FROM t)", false),
+            ("SELECT x IS DISTINCT FROM 1 FROM t", false),
+        ] {
+            let sql = format!(
+                "{select}{}",
+                " UNION SELECT 1".repeat(FROM_LESS_MAX_OPERANDS)
+            );
+            let tokens = Tokenizer::new(&GenericDialect {}, &sql).tokenize().unwrap();
+            assert_eq!(too_complex_by_tokens(&tokens), refused, "{select}");
         }
     }
 

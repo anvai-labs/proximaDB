@@ -1100,17 +1100,38 @@ pub async fn try_sql_write_dispatch(
     Ok(None)
 }
 
+/// The SQL facade's consumers key cells by name. Preserve the first
+/// occurrence of every label and skip suffixes already used by the query.
+/// Pgwire reads the positional result directly and keeps repeated labels.
+fn distinct_column_names<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    let reserved: HashSet<_> = names.clone().collect();
+    let mut counts = HashMap::new();
+    names
+        .map(|name| {
+            let count = counts.entry(name).or_insert(0usize);
+            *count += 1;
+            if *count == 1 {
+                return name.to_string();
+            }
+            loop {
+                let candidate = format!("{name}_{count}");
+                if !reserved.contains(candidate.as_str()) {
+                    return candidate;
+                }
+                *count += 1;
+            }
+        })
+        .collect()
+}
+
 /// Preserve a relational-pipeline result as typed SQL output. No wire-format
 /// conversion occurs at this application seam.
 fn pipeline_result_to_sql_result(
     result: crate::query::execution::ExecutionPipelineResult,
 ) -> proximadb_runtime::SqlExecutionResult {
-    let columns: Vec<String> = result
-        .schema
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    let columns = distinct_column_names(result.schema.columns.iter().map(|c| c.name.as_str()));
     let column_types = result
         .schema
         .columns

@@ -239,7 +239,10 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   anything walks it; `version()` in it is the server's compatibility string; a UNION ALL answers
   its operands left to right; a parameterised one is named from its own text (`$1` is
   `?column?`); and over pgwire a text parameter with a NUL byte or bytes that are not UTF-8 is
-  refused at Bind with 22021. pgwire keeps two answers of its own for the statements drivers send it, read from the
+  refused at Bind with 22021. Pgwire preserves repeated result labels by position. SQL
+  surfaces that key rows by column name add `_2`, `_3` and so on to repeated labels,
+  skipping names the query already uses. This keeps every projected value in the row.
+  Pgwire keeps two answers of its own for the statements drivers send it, read from the
   statement's parse tree however they are written (`pg_catalog.version()`, with an alias): a
   `SHOW` translation (`SELECT 'UTC' AS timezone`) and a one-value statement (`version()`,
   `current_schema()`, `current_database()`, `current_user`, `session_user`,
@@ -250,8 +253,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   is not evaluated this way: over pgwire it is an error (0A000), never an empty result, as is
   every other `SELECT` of a relational table that no path serves, and a prepared statement holds
   one statement, as in PostgreSQL. A FROM-less `SELECT` is never taken for a catalog query, so
-  it reaches the engine. Two kinds of `SELECT` still answer an empty result there, as they
-  always have: a catalog `SELECT` the catalog service does not serve, and a read of a collection
+  it reaches the engine. A `FROM` inside `IS DISTINCT FROM`, `EXTRACT` or `SUBSTRING`
+  leaves the statement subject to the same limits. An empty result is still possible for
+  a catalog `SELECT` the catalog service does not serve, and a read of a collection
   of another store (document, vector, log, metric) that does not exist, where PostgreSQL answers
   42P01; and pgwire's single-table reader answers `WHERE id = ANY (ARRAY[…])` with no rows. A write against a catalog relation is an error. A statement is read by its tokens —
   outside string literals, quoted names and comments — and on its parse tree for all of this, so

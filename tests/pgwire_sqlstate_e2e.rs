@@ -70,6 +70,7 @@ impl PgwireTestServer {
             url: format!("file://{}", tmp_data.path().display()),
             ..Default::default()
         }];
+        config.storage.metadata_url = format!("file://{}/metadata", tmp_data.path().display());
         config.storage.wal_config.write_buffer_directory =
             format!("file://{}/wal", tmp_data.path().display());
 
@@ -3742,4 +3743,121 @@ async fn a_union_all_of_from_less_selects_answers_left_to_right() {
         failures.push(format!("first page: {}", show(&answer)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_requires_a_catalog_relation_for_the_catalog_shortcut() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let sql = "SELECT 'x' IS DISTINCT FROM pg_catalog.version() AS different";
+    let answer = simple(&client, sql).await;
+    let extended = ask!(
+        conn,
+        parse(sql, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        describe(b'P'),
+        execute_with_limit(1)
+    );
+    let expected = vec![vec![Some("t".to_string())]];
+    assert_eq!(
+        answer.rows,
+        expected,
+        "simple {}, extended {}",
+        show(&answer),
+        show(&extended)
+    );
+    assert_eq!(extended.rows, expected, "{}", show(&extended));
+    assert_eq!(
+        extended.shapes,
+        vec![vec![("different".to_string(), Type::BOOL.oid() as i32, 0)]; 2]
+    );
+    let sql = "SELECT (SELECT count(*) FROM pg_catalog.pg_settings)";
+    assert_eq!(simple_error(&client, sql).await.0, "0A000");
+    let answer = ask!(conn, parse(sql, &[]), bind(&[], &[]), execute());
+    assert_eq!(answer.error.as_ref().map(|e| e.0.as_str()), Some("0A000"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_preserves_literals_during_translation() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let sql = "SELECT length('NOW()') AS n, $$doc->>'name'$$ AS literal";
+    let (_, rows) = simple_answer(&client, sql).await;
+    let expected = vec![vec![
+        Some("5".to_string()),
+        Some("doc->>'name'".to_string()),
+    ]];
+    assert_eq!(rows, expected);
+    let rows = extended(&client, sql, &[], &[]).await;
+    assert_eq!(rows[0].get::<_, i32>(0), 5);
+    assert_eq!(rows[0].get::<_, String>(1), "doc->>'name'");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_counts_from_inside_expressions_towards_the_limit() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let sql = format!(
+        "SELECT 'x' IS DISTINCT FROM 'y'{}",
+        " UNION ALL SELECT true".repeat(256)
+    );
+    let answer = ask!(conn, parse(&sql, &[]), describe(b'S'));
+    assert_eq!(
+        answer.error.as_ref().map(|e| e.0.as_str()),
+        Some("54001"),
+        "{}",
+        show(&answer)
+    );
+    assert_eq!(simple_error(&client, &sql).await.0, "54001");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_keeps_all_cells_in_object_rows() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let sql = r#"SELECT 1, 1, 2, 3 AS "?column?_2""#;
+    let (names, rows) = simple_answer(&client, sql).await;
+    assert_eq!(names, ["?column?", "?column?", "?column?", "?column?_2"]);
+    assert_eq!(rows[0].len(), 4);
+    let rest: serde_json::Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("HTTP client")
+        .post(format!("http://127.0.0.1:{}/api/v2/sql", server.rest_port))
+        .json(&serde_json::json!({ "query": sql }))
+        .send()
+        .await
+        .expect("POST /api/v2/sql")
+        .json()
+        .await
+        .expect("SQL response");
+    assert_eq!(
+        rest["columns"],
+        serde_json::json!(["?column?", "?column?_3", "?column?_4", "?column?_2"]),
+        "{rest}"
+    );
+    assert_eq!(
+        rest["rows"][0],
+        serde_json::json!({"?column?": 1, "?column?_3": 1, "?column?_4": 2, "?column?_2": 3})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_preserves_quoted_aliases_and_folds_unquoted_ones() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let sql = r#"SELECT $1 AS MixedCase, $1 AS "QuotedCase", ABS($1)"#;
+    let rows = extended(&client, sql, &[Type::INT4], &[&1_i32]).await;
+    let names: Vec<_> = rows[0].columns().iter().map(|field| field.name()).collect();
+    assert_eq!(names, ["mixedcase", "QuotedCase", "abs"]);
+    let sql = r#"SELECT 1, 1, 2 AS "__proximadb_unnamed_0", 3 AS MixedCase"#;
+    let (names, rows) = simple_answer(&client, sql).await;
+    assert_eq!(
+        names,
+        ["?column?", "?column?", "__proximadb_unnamed_0", "mixedcase"]
+    );
+    assert_eq!(rows[0][2].as_deref(), Some("2"));
 }

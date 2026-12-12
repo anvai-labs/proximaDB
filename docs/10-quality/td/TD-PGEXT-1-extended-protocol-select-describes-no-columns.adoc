@@ -304,6 +304,18 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   the three-operand `LIMIT 2` answered 3 and 1; every merge of partitions on this path is now
   made in partition order (`a_union_all_of_from_less_selects_answers_left_to_right`,
   `a_union_all_under_a_limit_answers_its_operands_left_to_right`).
+* The catalog shortcut requires a read with a FROM clause of its own.
+  `SELECT 'x' IS DISTINCT FROM pg_catalog.version()` returns a boolean, and a
+  scalar subquery against a catalog relation returns 0A000. An expression's
+  `FROM` also leaves the statement subject to the same complexity limits.
+* The simple protocol evaluates the original SQL of a FROM-less SELECT.
+  `length('NOW()')` returns 5 and a dollar-quoted example of a JSON operator
+  stays literal on both protocols.
+* The aliases in a parameterised or repeated projection follow identifier
+  quoting rules. The engine's temporary names avoid aliases in the query.
+  Pgwire keeps repeated labels in their original positions. The SQL facade
+  adds numeric suffixes to repeated names so a JSON object can preserve
+  all three cells of `SELECT 1, 1, 2`.
 
 Remaining after this fix:
 

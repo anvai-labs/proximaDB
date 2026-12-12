@@ -1738,6 +1738,14 @@ pub(crate) mod constant_select {
         columns: Vec<String>,
     }
 
+    fn result_identifier(ident: &sqlparser::ast::Ident) -> String {
+        if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
     /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
     /// INTEGER)` and `SELECT 'a', 'a'` as two columns named after their literal:
     /// the engine refuses a projection with two expressions of one name, where
@@ -1782,9 +1790,9 @@ pub(crate) mod constant_select {
         let mut columns = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
             let name = match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                SelectItem::ExprWithAlias { alias, .. } => Some(result_identifier(alias)),
                 SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
-                    Some(ObjectNamePart::Identifier(name)) => Some(name.value.clone()),
+                    Some(ObjectNamePart::Identifier(name)) => Some(result_identifier(name)),
                     _ => None,
                 },
                 SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
@@ -1838,8 +1846,29 @@ pub(crate) mod constant_select {
         while let Some(body) = pending.pop() {
             match body {
                 SetExpr::Select(select) => {
-                    for (index, item) in select.projection.iter_mut().enumerate() {
+                    // A caller can already have named a column with this prefix.
+                    // Reserve every explicit alias before assigning private ones.
+                    let reserved: std::collections::HashSet<_> = select
+                        .projection
+                        .iter()
+                        .filter_map(|item| {
+                            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                                Some(result_identifier(alias))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let mut index = 0usize;
+                    for item in &mut select.projection {
                         if let SelectItem::UnnamedExpr(expr) = item {
+                            let private = loop {
+                                let candidate = format!("{PRIVATE_ALIAS}{index}");
+                                index += 1;
+                                if !reserved.contains(&candidate) {
+                                    break candidate;
+                                }
+                            };
                             let owned = std::mem::replace(
                                 expr,
                                 sqlparser::ast::Expr::Value(
@@ -1848,7 +1877,7 @@ pub(crate) mod constant_select {
                             );
                             *item = SelectItem::ExprWithAlias {
                                 expr: owned,
-                                alias: Ident::with_quote('"', format!("{PRIVATE_ALIAS}{index}")),
+                                alias: Ident::with_quote('"', private),
                             };
                             changed = true;
                         }
