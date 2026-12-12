@@ -1469,7 +1469,9 @@ impl NativeCatalog {
     /// Whether a key exists.
     async fn io_exists(&self, rel: &str) -> Result<bool> {
         match &self.fs {
-            None => Ok(self.local_path(rel).exists()),
+            None => fs::try_exists(self.local_path(rel))
+                .await
+                .map_err(|e| anyhow!("catalog exists {rel}: {e}")),
             Some(fs) => fs
                 .exists(&self.fs_url(rel))
                 .await
@@ -1505,6 +1507,23 @@ impl NativeCatalog {
         }
     }
 
+    /// Object-store list entries use canonical schemes. S3 and Azure also
+    /// encode the key through `object_store::path::Path`; GCS uses it verbatim.
+    /// Local listings are already direct and may resolve a relative root.
+    fn object_listing_parent(url: &str) -> Option<String> {
+        let (scheme, path) = url.split_once("://")?;
+        let (bucket, key) = path.split_once('/')?;
+        let canonical = match scheme {
+            "file" => return None,
+            "s3" | "s3a" => "s3",
+            "az" | "azure" | "abfs" | "adls" => "az",
+            "gs" | "gcs" => return Some(format!("gs://{path}")),
+            _ => return Some(url.to_owned()),
+        };
+        let key = object_store::path::Path::from(key);
+        Some(format!("{canonical}://{bucket}/{key}"))
+    }
+
     /// List JSON stems. An unavailable root is not an empty namespace.
     async fn io_list_json_stems(&self, rel: &str) -> Result<Vec<String>> {
         let mut stems = Vec::new();
@@ -1525,7 +1544,8 @@ impl NativeCatalog {
                 }
             }
             Some(fs) => {
-                let entries = match fs.list(&self.fs_url(rel)).await {
+                let url = self.fs_url(rel);
+                let entries = match fs.list(&url).await {
                     Ok(entries) => entries,
                     Err(FilesystemError::NotFound(_)) => return Ok(stems),
                     Err(FilesystemError::Io(error))
@@ -1535,8 +1555,21 @@ impl NativeCatalog {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                // Cloud list is recursive and returns just the basename in
+                // `name`. Keep only direct children of the requested directory.
+                let parent = Self::object_listing_parent(&url);
                 for entry in entries {
-                    if let Some(stem) = entry.name.strip_suffix(".json") {
+                    if let Some(expected) = &parent
+                        && !entry
+                            .url
+                            .rsplit_once('/')
+                            .is_some_and(|(dir, _)| dir == url || dir == expected)
+                    {
+                        continue;
+                    }
+                    if !entry.metadata.is_directory
+                        && let Some(stem) = entry.name.strip_suffix(".json")
+                    {
                         stems.push(stem.to_string());
                     }
                 }
@@ -3673,6 +3706,76 @@ mod tests {
     }
 
     use crate::testfs::{IoFault, MemFs};
+
+    #[tokio::test]
+    async fn native_listing_keeps_recursive_cloud_results_in_their_namespace() -> Result<()> {
+        use crate::collection_keys::{ensure_collection_entries_keyed, rekey_collection_entries};
+
+        for (scheme, listed) in [
+            ("s3a", "s3"),
+            ("az", "az"),
+            ("adls", "az"),
+            ("abfs", "az"),
+            ("azure", "az"),
+            ("gcs", "gs"),
+            ("gs", "gs"),
+        ] {
+            let fs = Arc::new(MemFs::with_recursive_listing(listed));
+            let open = || {
+                NativeCatalog::new_with_filesystem(
+                    "test".into(),
+                    NativeCatalogConfig {
+                        storage_url: format!("{scheme}://bucket/catalog#1/"),
+                        ..Default::default()
+                    },
+                    Arc::new(CatalogCache::new(64, 60)),
+                    Some(fs.clone()),
+                )
+            };
+            let cat = open().await?;
+            let parent = vec!["default".to_string()];
+            let nested = TableIdentifier::new(vec!["default".into(), "sales".into()], "orders");
+            let sibling = TableIdentifier::new(vec!["default2".into()], "reports");
+            for id in [&nested, &sibling] {
+                cat.create_namespace(&id.namespace, HashMap::new()).await?;
+                cat.create_table(id, schema_with_id_col(&id.name)).await?;
+            }
+            drop(cat);
+
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(false);
+            // Boot also checks bare default when it has no namespace record.
+            ensure_collection_entries_keyed(&cat).await?;
+            assert!(cat.list_tables(&parent).await?.is_empty());
+            assert_eq!(cat.list_tables(&nested.namespace).await?, vec![nested]);
+            assert_eq!(cat.list_tables(&sibling.namespace).await?, vec![sibling]);
+
+            // Real direct children on both sides of the nested key survive in order.
+            cat.create_namespace(&parent, HashMap::new()).await?;
+            let first = TableIdentifier::new(parent.clone(), "accounts");
+            let last = TableIdentifier::new(parent.clone(), "users");
+            for id in [&last, &first] {
+                cat.create_table(id, schema_with_id_col(&id.name)).await?;
+            }
+            assert_eq!(cat.list_tables(&parent).await?, vec![first, last]);
+            ensure_collection_entries_keyed(&cat).await?;
+            assert!(rekey_collection_entries(&cat).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_local_existence_check_propagates_io_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cat = fresh_catalog(&tmp).await;
+        let id = TableIdentifier::new(vec!["default".into()], "orders");
+        assert!(!cat.table_exists(&id).await?);
+        // A file in place of the table directory makes stat fail with NotADirectory.
+        cat.io_write(&NativeCatalog::tables_dir_rel(&id.namespace), b"")
+            .await?;
+        assert!(cat.table_exists(&id).await.is_err());
+        Ok(())
+    }
 
     /// TD-CAT-1: an injected object-store backend persists the catalog durably
     /// (proven by reading back through a FRESH catalog instance over the same

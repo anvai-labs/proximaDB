@@ -1,8 +1,8 @@
 //! In-memory `FileSystem` test double shared by catalog backend tests
 //! (TD-CAT-1 native, TD-OBJSTORE-1 delta): an object store keyed by full
 //! URL. Only the methods the catalog exercises via the injected path are
-//! implemented (read/write/exists/list/delete/create_dir_all); `list`
-//! returns DIRECT children only, matching the native catalog's usage.
+//! implemented (read/write/exists/list/delete/create_dir_all). By default
+//! `list` returns direct children. Cloud tests can request recursive listings.
 
 use async_trait::async_trait;
 use proximadb_storage_filesystem_types::{FileOptions, FileSystem, FilesystemError};
@@ -25,9 +25,17 @@ pub(crate) enum IoFault {
 pub(crate) struct MemFs {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     fail_io: parking_lot::Mutex<Option<(String, IoFault)>>,
+    recursive_list_scheme: Option<&'static str>,
 }
 
 impl MemFs {
+    pub(crate) fn with_recursive_listing(scheme: &'static str) -> Self {
+        Self {
+            recursive_list_scheme: Some(scheme),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn fail_next_io(&self, path: String, fault: IoFault) {
         *self.fail_io.lock() = Some((path, fault));
     }
@@ -101,17 +109,36 @@ impl FileSystem for MemFs {
         let prefix = path.trim_end_matches('/');
         let mut entries = Vec::new();
         for key in self.files.lock().unwrap().keys() {
-            if let Some(rest) = key.strip_prefix(prefix) {
-                let rest = rest.trim_start_matches('/');
-                if !rest.is_empty() && !rest.contains('/') {
-                    entries.push(proximadb_storage_filesystem_types::DirEntry {
-                        name: rest.to_string(),
-                        url: key.clone(),
-                        metadata: proximadb_storage_filesystem_types::FsFileMetadata::default(),
-                    });
+            let Some(rest) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            let (name, url) = if let Some(scheme) = self.recursive_list_scheme {
+                // Cloud listings can return all prefix matches with just the
+                // basename in `name` and the provider's canonical scheme in `url`.
+                let (_, path) = key
+                    .split_once("://")
+                    .ok_or_else(|| FilesystemError::InvalidPath(key.clone()))?;
+                let url = match scheme {
+                    "s3" | "az" => format!("{scheme}://{}", object_store::path::Path::from(path)),
+                    _ => format!("{scheme}://{path}"),
+                };
+                (key.rsplit('/').next().unwrap_or(key), url)
+            } else {
+                let Some(name) = rest.strip_prefix('/') else {
+                    continue;
+                };
+                if name.is_empty() || name.contains('/') {
+                    continue;
                 }
-            }
+                (name, key.clone())
+            };
+            entries.push(proximadb_storage_filesystem_types::DirEntry {
+                name: name.to_string(),
+                url,
+                metadata: proximadb_storage_filesystem_types::FsFileMetadata::default(),
+            });
         }
+        entries.sort_by(|a, b| a.url.cmp(&b.url));
         Ok(entries)
     }
     // Unused by the catalog's injected path.
