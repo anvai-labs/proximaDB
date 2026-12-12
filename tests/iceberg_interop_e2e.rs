@@ -1000,6 +1000,126 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
     eprintln!("✓ external Iceberg engines read both snapshots and rediscover the retained pin");
 }
 
+fn check_score_bag(actual: &serde_json::Value, expected: &[Option<i64>]) {
+    let mut scores: Vec<Option<i64>> = serde_json::from_value(actual.clone()).expect("score array");
+    let mut oracle = expected.to_vec();
+    scores.sort_unstable();
+    oracle.sort_unstable();
+    assert_eq!(scores, oracle, "consumer rows differ from pgwire");
+}
+
+/// The producer supplies an independently enrolled local table directory and
+/// pgwire row oracle. The external consumer owns its run records and reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the installed pgdatalake wheel and its xCatalog qualification script"]
+async fn published_pins_replay_in_pgdatalake() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    assert_eq!(
+        std::env::var("PROXIMADB_MATERIALIZE_GC_RETAINED_GENERATIONS").as_deref(),
+        Ok("2"),
+        "the third publication must expire the first"
+    );
+    let python = std::env::var("PROXIMADB_PYTHON").expect("qualified Python interpreter");
+    let script = std::env::var("PROXIMADB_PGDATALAKE_CHECK").expect("pgdatalake xcatalog.py path");
+    let server = TestPgServer::start().await.expect("server start");
+    let client = connect_pg(&server).await;
+    let state = TempDir::new().expect("consumer assignments");
+    let table = "embedded_catalog_events";
+    let mut first_publication = None;
+    let mut pins = std::collections::HashSet::new();
+    client
+        .simple_query(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, score BIGINT)"
+        ))
+        .await
+        .expect("create");
+    for (index, values) in ["(1,10), (2,20), (3,NULL), (4,20)", "(5,30)", "(6,40)"]
+        .iter()
+        .enumerate()
+    {
+        client
+            .simple_query(&format!("INSERT INTO {table} (id,score) VALUES {values}"))
+            .await
+            .expect("insert");
+        client
+            .simple_query(&format!("ALTER TABLE {table} MATERIALIZE"))
+            .await
+            .expect("publish");
+        let rows: Vec<Option<i64>> = client
+            .query(&format!("SELECT score FROM {table}"), &[])
+            .await
+            .expect("pgwire oracle")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let load = rest_metadata_location(server.rest_port, table).await;
+        let request = serde_json::json!({
+            "generation": index + 1, "port": server.rest_port, "tenant": TENANT, "namespace": NAMESPACE,
+            "table": table, "directory": table_base_dir(&server, table), "state": state.path(),
+            "metadata_location": load["metadata-location"], "rows": rows,
+        });
+        let mut child = Command::new(&python)
+            .arg(&script)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start external catalog reader");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        let result = child.wait_with_output().expect("wait for external reader");
+        assert!(
+            result.status.success(),
+            "external reader: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&result.stdout).expect("one pgdatalake JSON receipt");
+        let metadata = &load["metadata"];
+        let uuid = metadata["table-uuid"].as_str().expect("published UUID");
+        let pin = metadata["current-snapshot-id"]
+            .as_i64()
+            .expect("published pin")
+            .to_string();
+        assert!(pins.insert(pin.clone()), "expected a fresh pin");
+        assert_eq!(receipt["generation"], index + 1);
+        assert_eq!(receipt["uuid"], uuid);
+        assert_eq!(receipt["record"]["table_uuid"], uuid);
+        assert_eq!(receipt["record"]["snapshot_id"], pin);
+        check_score_bag(&receipt["pgwire_and_native_rows"], &rows);
+        if index == 0 {
+            assert_eq!(
+                receipt["missing_resource_errors"],
+                serde_json::json!(["NoSuchNamespaceException", "NoSuchTableException"])
+            );
+            assert!(matches!(
+                receipt["other_tenant_status"].as_u64(),
+                Some(403 | 404)
+            ));
+            first_publication = Some((uuid.to_owned(), pin, rows));
+        } else {
+            let (first_uuid, first_pin, first_rows) = first_publication.as_ref().unwrap();
+            assert_eq!(uuid, first_uuid);
+            if index == 1 {
+                check_score_bag(&receipt["retained_parent_rows"], first_rows);
+            } else {
+                assert_eq!(&receipt["expired_pin"], first_pin);
+                assert_eq!(receipt["damaged_head_status"], 500);
+                check_score_bag(&receipt["recovered_rows"], &rows);
+            }
+        }
+        eprintln!("pgdatalake receipt {receipt}");
+    }
+}
+
 /// TD-USUB-10 3c rung 2 — a **plain v3 table through the rung-1 knob**: the
 /// first publication commits format-version 3 with row lineage, no deletes, no
 /// `_ns` columns — and pinned external readers (pyiceberg static+REST; DuckDB

@@ -90,6 +90,119 @@ Pinned pyiceberg/DuckDB versions must support each exercised v3 feature; unsuppo
 stay gated and visible in the support matrix. Spark/Trino certification is a later expansion,
 not a reason to silently emit v2 from a new v3-first table.
 
+=== Restartable pinned Iceberg splits (TD-119)
+
+The existing DataFusion binding owns in-process file indices. An index alone is
+ambiguous on a newly opened reader. For a restartable static export, the host
+first verifies the committed run, enrolled table root, main snapshot, ordered
+field IDs and effective tenant grant. Give the engine the verified assignment
+digest, input alias, UUID, snapshot, schema ID, stored metadata digest and
+ordered projection. Retain the complete immutable file graph for the run.
+The host supplies a scoped store and a live grant/cancellation check.
+
+The engine checks the stored metadata and selected identity before manifest
+planning. The initial profile requires the current main snapshot and a
+single schema. Refuse ambiguous snapshots, conflicting main references and
+snapshot schema drift. Retained ancestors and evolution need separate tests.
+Compute one deterministic plan over the ordered data paths and their
+deletion vector descriptors. Divide whole files into balanced contiguous ranges.
+A versioned split ticket binds the plan, assignment, projection, effective split
+count and ordinal. The worker reopens the same input and verifies the ticket
+before reading data. Tickets contain no credentials and confer no authority.
+The scheduler authenticates dispatch and assigns each ordinal once per attempt.
+
+Exercise nulls, duplicate values, projection by field ID, zero-column row
+counts, changed inventory, grant loss and cancellation during delivery. Discard
+uncommitted output on failure and retry the same split from the beginning.
+The host owns commit arbitration. Keep the existing SQL path and catalog
+publication protocol unchanged. Remote scheduling, transport interruption
+and durable output publication each need independent qualification.
+
+Run `cargo test --locked -p proximadb-iceberg-engine` for the in-process controls.
+Build the optional trusted local worker with
+`cargo build --locked -p proximadb-iceberg-engine --example pinned_split_probe`.
+The companion pgdatalake fixture `src/test/lakehouse/fixtures/proxima_split_probe.py`
+takes the binary path, verifies a SQLite assignment with the embedded wheel,
+and restarts a worker after an uncommitted batch. Only use the example on
+a private fixture directory. It deliberately accepts already checked input.
+
+==== Worker input and upgrade boundary
+
+The portable ingress for TD-119 is pgdatalake module 01g, static worker v1.
+Accept only bytes matching the supervisor's independent descriptor SHA-256.
+The supervisor authenticates that digest and the worker's assignment. The
+public verifier checks the original request, committed record, enrollment
+and input alias. Keep enrollment, policy and storage handles outside the
+descriptor. This is a projection of a selected input, never a catalog query.
+
+Keep the decoder beside the native Iceberg adapter. The typed split planner
+can still be called directly by a local host. Its tickets are engine-specific.
+The scheduler freezes the ordered ticket set and arbitrates output independently.
+Do not propagate the worker schema to SQL planning, xCatalog publication or
+other file readers. Reuse the existing routing and compute contracts for remote
+placement once revocation and durable output recovery have been qualified.
+
+Run the golden producer vector and rejection tests without an external
+checkout. Keep the consumer's expected digest pinned. Upgrade by accepting
+a second reviewed version before dispatching it, retaining v1 through its
+retry horizon. Exercise optional interop using the public wheel and this
+repository's worker example. No release requires matching Arrow versions,
+a Git submodule, or a commercial coordinator.
+
+==== Fact summary experiment
+
+Use the public 01h contract for one direct static v3 inner equality join.
+Each worker reopens the authorized plan. A one-file proof includes immutable
+content evidence, the applied deletion vector, ordered projection, root and
+schema. Require a host-provided digest of each retained object under the
+current grant. The host owns viewer and policy isolation. Keep logical
+summary identity separate from a job's run-specific ticket. Preflight even
+an empty plan. Resolve the entry's data sequence before scanning or proving
+membership. Only added entries inherit a newer manifest sequence. A vector
+older than its target is out of scope. Still reject duplicate or orphan
+vectors. Fail on ambiguous inheritance. Cover equality, explicit older
+delete sequence and newer inherited data sequence independently.
+
+The native execution layer groups two nullable Int64 columns after deletes
+and seals a sorted FJS1 state at EOF under an explicit group limit. Storage
+supplies batches and membership proofs. It has no query cache or join policy.
+No SQL routing change. Compare against a full independent join including cold,
+warm, delete, compaction, budget and revocation controls before expanding scope.
+
+==== Local admission and shared builds
+
+The optional 01i host elects one producer per verified physical proof and
+entitlement scope. Each execution still opens its own 01g assignment. A
+producer scans using its own ticket only. The host reserves a maximum
+FJS1 payload per active caller and checks grants on delivery. The example
+accepts an optional payload budget. The bounded constructor rejects less
+than 4 + 40 times the group limit before opening a batch stream. Keep the
+ordinary 01h constructor available for local callers with their own budget.
+The native library does not own waiters, cache lifetime or output fencing.
+Charge Arrow buffers and the group map separately before enabling parallel
+scheduling in a service. Keep remote scheduling and recovery as open gates.
+
+==== Typed projection template and supervised local worker
+
+The 01j experiment allows one execution-layer template slot per worker.
+The shape binds producer and entitlement scope, table UUID, schema ID,
+ordered key and measure IDs, and the projected Arrow schema. Derive column
+positions by field ID. Reject incompatible inputs, including drift between
+binding and consumption. Allocate a fresh bounded FJS1 accumulator every
+time. Report a hit only for exact shape equality. This optimization covers
+one fixed operator. Every input reopens metadata and verifies its own ticket
+and proof before binding.
+
+The optional example's --session mode reads framed build requests through
+inherited streams. A local supervisor provides the root and a fixed list of
+approved descriptor digests and scopes independently. Keep grants valid for
+the session and close the channel on withdrawal, timeout, invalid frame or
+incomplete output. No listener or transport protocol enters the engine.
+The host owns admission, failure recovery and final publication. The
+loopback comparison measures application traffic and process high water
+marks. Qualifying multi-machine operation still requires authenticated
+transport, a durable ownership authority, spill and fault injection.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the
@@ -344,6 +457,61 @@ visibility and resource descriptors around one TextMatchExec or FilteredAnnExec 
 Only propose a scheduler replacement after a profile demonstrates that these contracts cannot
 be implemented efficiently within the existing boundary. Keep broad scan/aggregate paths as
 negative controls and select them when indexing or scattered hydration costs more.
+
+=== Published join aggregates before remote exchange
+
+Proposed experiment under the existing native execution gates.
+Use the public pgdatalake 01k execution decision for conformance cases.
+Keep the adapter optional. The reader owns immutable task interpretation
+and delete positions. The executor owns typed operators and runtime
+reservations. The host owns selection, live grants, placement and any
+conditional output commit. Keep those responsibilities outside catalog
+discovery. Ordinary SQL and the native search experiments remain independent.
+
+[cols="1,3",options="header"]
+|===
+| Reuse first | Qualification gap
+| Existing relational plan
+| Compare an ordinary join and a maintained fact aggregate on the same
+authorized pins. For a small authorized dimension, test multiplicity
+lookup at the scan and local reduction before moving any fact rows.
+For changing dimensions test reuse of complete per-file states. Decline
+unproved arithmetic, visibility or placement before output.
+| DataFusion runtime
+| At the Cargo pin 7e7ae72, inspect memory reservations, disk limits,
+spillable repartition and partial aggregation bypass on the selected plan.
+Verify actual reservations and scratch writes under pressure. Charge
+native maps, decoded buffers, retained allocations and transport outside
+the pool where necessary. Keep consumer drain capacity. A pool limit
+alone cannot establish peak process memory.
+| Existing distributed adapter
+| The outer shuffle module re-exports the query crate. The callbacks in
+`src/query/distributed/coordinator.rs` simulate sends, count records,
+receive no peer data and return original results. The query crate can
+suppress receive failures. Exclude this path from distributed qualification
+until real transfer, byte accounting, backpressure, cancellation and
+failure propagation pass. This observation is specific to that adapter.
+| Storage and recovery
+| Keep WAL-backed record spill separate from disposable query scratch and
+durable stage outputs. Bound scratch before writing and charge orphaned
+bytes until reclaimed. A partial aggregate must be discarded on failure
+unless durable per-unit completion proves selective replay safe.
+|===
+
+For one job, validate the complete expected inventory, each reply's
+producer, binding, epoch, attempt, split, length, integrity, typed state
+and EOF before accepting its contribution. Stage privately. Recheck
+authority on delivery. Test missing, duplicate and stale replies plus
+worker loss after a partial fold. Verify the host recovers one winner.
+
+Compare serial, alternating and weighted file assignment on real skewed
+Parquet with independent full SQL. Keep total budgets fixed and distinguish
+file imbalance from key skew. Report request and reply bytes separately
+from storage traffic, plus spill, peak memory, latency and replay work.
+Only if redistribution remains material, evaluate DataFusion Distributed
+and Ballista for compatibility with the pinned runtime and host fencing
+before writing another transport. Neither is a dependency of this proposal.
+Multi-machine claims require peer traffic and failure tests on separate hosts.
 
 === Experiments before promotion
 

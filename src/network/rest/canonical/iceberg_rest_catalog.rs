@@ -192,6 +192,11 @@ fn parse_namespace(raw: &str) -> Vec<String> {
 
 /// Convert an `anyhow::Error` to an appropriate Iceberg JSON error response.
 fn err_to_response(err: anyhow::Error) -> Response {
+    if let Some(wire) = err.downcast_ref::<IcebergErrorResponse>() {
+        let status =
+            StatusCode::from_u16(wire.error.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (status, Json(wire)).into_response();
+    }
     let msg = err.to_string();
     if msg.starts_with("Bad request:") {
         return (
@@ -329,7 +334,9 @@ async fn drop_namespace(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(IcebergErrorResponse::not_found("Namespace not found")),
+            Json(IcebergErrorResponse::namespace_not_found(
+                "Namespace not found",
+            )),
         )
             .into_response(),
         Err(e) => err_to_response(e),

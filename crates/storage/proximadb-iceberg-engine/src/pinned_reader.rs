@@ -15,6 +15,7 @@ use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use proximadb_kernel::error::StorageError;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{IcebergObjectStoreBridge, PinnedIcebergSnapshot, SnapshotDeletionVector, read_err};
 
@@ -30,6 +31,7 @@ pub struct PinnedIcebergReader {
     schema: SchemaRef,
     fields: Vec<ProjectedField>,
     deletes: HashMap<Path, SnapshotDeletionVector>,
+    file_context: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +69,7 @@ impl PinnedIcebergReader {
         snapshot: PinnedIcebergSnapshot,
         schema: &Value,
         partition_specs: Option<&[Value]>,
+        table_root: &str,
     ) -> Result<Self, StorageError> {
         if schema["type"].as_str() != Some("struct") {
             return Err(read_err("pinned Iceberg schema", "expected a struct"));
@@ -123,13 +126,97 @@ impl PinnedIcebergReader {
             .iter()
             .map(|vector| (vector.data_file.clone(), vector.clone()))
             .collect();
+        // Only the single unpartitioned v3 profile has a reusable physical
+        // interpretation here. Include defaults and complete schema metadata.
+        let file_context = match partition_specs {
+            Some([spec])
+                if snapshot.format_version == 3
+                    && spec["fields"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                let bytes = serde_json::to_vec(&(table_root, schema, spec))
+                    .map_err(|e| read_err("pinned file schema", e))?;
+                Some(Sha256::digest(bytes).into())
+            }
+            _ => None,
+        };
         Ok(Self {
             bridge,
             snapshot,
             schema: Arc::new(Schema::new(arrow_fields)),
             fields,
             deletes,
+            file_context,
         })
+    }
+
+    pub(crate) fn has_file_context(&self) -> bool {
+        self.file_context.is_some()
+    }
+
+    pub(crate) fn file_proof(
+        &self,
+        index: usize,
+        projection: &[usize],
+        mut content: impl FnMut(&Path) -> Option<[u8; 32]>,
+    ) -> Result<[u8; 32], StorageError> {
+        let unavailable = || read_err("pinned file", "missing immutable object or schema proof");
+        let mut h = Sha256::new();
+        h.update(b"proximadb/pinned-file/v1");
+        h.update(self.snapshot.table_uuid.as_bytes());
+        h.update(self.file_context.ok_or_else(unavailable)?);
+        h.update((projection.len() as u64).to_be_bytes());
+        for &pos in projection {
+            h.update(
+                self.fields
+                    .get(pos)
+                    .ok_or_else(unavailable)?
+                    .id
+                    .to_be_bytes(),
+            );
+        }
+        let file = self
+            .snapshot
+            .plan
+            .files
+            .data_files
+            .get(index)
+            .ok_or_else(unavailable)?;
+        let vector = self.deletes.get(file);
+        h.update([u8::from(vector.is_some())]);
+        for path in std::iter::once(file).chain(vector.map(|v| &v.puffin_file)) {
+            let uri = self.bridge.object_uri(path.as_ref());
+            h.update((uri.len() as u64).to_be_bytes());
+            h.update(uri.as_bytes());
+            h.update(content(path).ok_or_else(unavailable)?);
+        }
+        if let Some(v) = vector {
+            for n in [
+                v.content_offset,
+                v.content_size_in_bytes,
+                v.puffin_file_size_in_bytes,
+                v.cardinality,
+            ] {
+                h.update(n.to_be_bytes());
+            }
+        }
+        Ok(h.finalize().into())
+    }
+
+    pub(crate) fn projection_indices(&self, ids: &[i32]) -> Result<Vec<usize>, StorageError> {
+        let positions: HashMap<_, _> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        ids.iter()
+            .map(|id| {
+                positions
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| read_err("split plan", "unknown projected field ID"))
+            })
+            .collect()
     }
 
     pub fn snapshot(&self) -> &PinnedIcebergSnapshot {
