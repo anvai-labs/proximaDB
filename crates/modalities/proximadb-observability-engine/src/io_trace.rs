@@ -2712,11 +2712,13 @@ mod tests {
     #[allow(clippy::type_complexity)] // test-only capture cell for the billing observer
     async fn billing_observer_receives_tenant_and_accumulated_compute_ms() {
         use std::sync::{Arc, Mutex};
-        let captured: Arc<Mutex<Option<(Option<String>, u64, u64)>>> = Arc::new(Mutex::new(None));
+        let captured: Arc<Mutex<Option<(Option<String>, Option<String>, u64, u64)>>> =
+            Arc::new(Mutex::new(None));
         let sink = captured.clone();
-        set_billing_observer(Some(Box::new(move |snap, tenant| {
+        set_billing_observer(Some(Box::new(move |snap, tenant, reason| {
             *sink.lock().unwrap_or_else(|p| p.into_inner()) = Some((
                 tenant.map(String::from),
+                reason.map(String::from),
                 snap.total_compute_ms(),
                 snap.bytes_read,
             ));
@@ -2734,7 +2736,7 @@ mod tests {
         let got = captured.lock().unwrap_or_else(|p| p.into_inner()).clone();
         assert_eq!(
             got,
-            Some((Some("acme".to_string()), 7, 100)),
+            Some((Some("acme".to_string()), None, 7, 100)),
             "billing observer must receive the tenant + summed compute_ms (4+3) + bytes_read from the same snapshot"
         );
     }

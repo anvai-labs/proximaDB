@@ -220,7 +220,7 @@ mod tests {
             .unwrap();
 
         static CAPTURED: Mutex<Option<IoTraceSnapshot>> = Mutex::new(None);
-        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant| {
+        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant, _operator_reason| {
             *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
         })));
 
@@ -255,7 +255,7 @@ mod tests {
             .unwrap();
 
         static CAPTURED: Mutex<Option<IoTraceSnapshot>> = Mutex::new(None);
-        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant| {
+        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant, _operator_reason| {
             *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
         })));
 
@@ -307,7 +307,7 @@ mod tests {
             .unwrap();
 
         static CAPTURED: Mutex<Option<IoTraceSnapshot>> = Mutex::new(None);
-        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant| {
+        io_trace::set_billing_observer(Some(Box::new(|snap, _tenant, _operator_reason| {
             *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
         })));
 
