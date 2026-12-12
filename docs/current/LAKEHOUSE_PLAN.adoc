@@ -169,6 +169,19 @@ supplies batches and membership proofs. It has no query cache or join policy.
 No SQL routing change. Compare against a full independent join including cold,
 warm, delete, compaction, budget and revocation controls before expanding scope.
 
+==== Local admission and shared builds
+
+The optional 01i host elects one producer per verified physical proof and
+entitlement scope. Each execution still opens its own 01g assignment. A
+producer scans using its own ticket only. The host reserves a maximum
+FJS1 payload per active caller and checks grants on delivery. The example
+accepts an optional payload budget. The bounded constructor rejects less
+than 4 + 40 times the group limit before opening a batch stream. Keep the
+ordinary 01h constructor available for local callers with their own budget.
+The native library does not own waiters, cache lifetime or output fencing.
+Charge Arrow buffers and the group map separately before enabling parallel
+scheduling in a service. Keep remote scheduling and recovery as open gates.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the

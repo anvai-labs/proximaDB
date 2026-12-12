@@ -5,6 +5,9 @@ use arrow_array::{Int64Array, RecordBatch};
 
 use crate::ExecutionError;
 
+const HEADER: &[u8; 4] = b"FJS1";
+const GROUP_BYTES: usize = 40;
+
 #[derive(Default)]
 struct Group {
     count: i64,
@@ -25,8 +28,17 @@ fn failure(message: &str) -> ExecutionError {
 
 impl FactGroups {
     pub fn new(limit: usize) -> Result<Self, ExecutionError> {
-        if limit == 0 || limit > (isize::MAX as usize - 4) / 40 {
+        Self::with_payload_budget(limit, usize::MAX)
+    }
+
+    /// Check the host's FJS1 reservation before accepting a batch. The host
+    /// separately admits Arrow, the group map and queued transport buffers.
+    pub fn with_payload_budget(limit: usize, bytes: usize) -> Result<Self, ExecutionError> {
+        if limit == 0 || limit > (isize::MAX as usize - HEADER.len()) / GROUP_BYTES {
             return Err(failure("invalid fact group limit"));
+        }
+        if HEADER.len() + limit * GROUP_BYTES > bytes {
+            return Err(failure("insufficient fact payload budget"));
         }
         Ok(Self {
             limit,
@@ -76,9 +88,9 @@ impl FactGroups {
         let groups = self.state.ok_or_else(|| failure("failed fact state"))?;
         let mut payload = Vec::new();
         payload
-            .try_reserve_exact(4 + 40 * groups.len())
+            .try_reserve_exact(HEADER.len() + GROUP_BYTES * groups.len())
             .map_err(|_| failure("fact payload allocation"))?;
-        payload.extend(b"FJS1");
+        payload.extend(HEADER);
         for (key, group) in groups {
             payload.extend(key.to_be_bytes());
             payload.extend(group.count.to_be_bytes());
@@ -94,6 +106,18 @@ mod tests {
     use super::FactGroups;
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use std::sync::Arc;
+
+    #[test]
+    fn wire_budget_covers_the_full_group_limit_before_consumption() {
+        assert!(FactGroups::with_payload_budget(2, 83).is_err());
+        assert!(FactGroups::with_payload_budget(usize::MAX, usize::MAX).is_err());
+        assert!(FactGroups::with_payload_budget(0, 4).is_err());
+        let mut state = FactGroups::with_payload_budget(2, 84).unwrap();
+        state
+            .push(&batch(vec![Some(-1), Some(3)], vec![None, Some(1)]))
+            .unwrap();
+        assert_eq!(state.finish().unwrap().len(), 84);
+    }
 
     fn batch(keys: Vec<Option<i64>>, values: Vec<Option<i64>>) -> RecordBatch {
         RecordBatch::try_from_iter([

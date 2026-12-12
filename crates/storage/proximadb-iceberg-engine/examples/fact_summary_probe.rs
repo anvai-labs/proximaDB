@@ -27,6 +27,7 @@ struct Build {
     ticket: String,
     proof: [u8; 32],
     limit: usize,
+    payload_budget: Option<usize>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -73,7 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if plan.file_proof(&ticket, resolve)? != build.proof {
             return Err("file membership changed".into());
         }
-        let mut state = FactGroups::new(build.limit)?;
+        let mut state = match build.payload_budget {
+            Some(bytes) => FactGroups::with_payload_budget(build.limit, bytes)?,
+            None => FactGroups::new(build.limit)?,
+        };
         let mut batches = plan.scan(&ticket, 2)?;
         while let Some(batch) = batches.try_next().await? {
             state.push(&batch)?;
