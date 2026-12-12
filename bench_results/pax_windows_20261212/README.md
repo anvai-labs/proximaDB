@@ -1,5 +1,7 @@
 # PAX read windows on SIFT
 
+See [workload decisions and cost model](WORKLOADS.md) for the resident shortlist, output-sensitive reranking and price sensitivity experiments.
+
 ## Decision
 
 Enable bounded growth as an experiment on pruned Arrow reads. Retain the existing defaults. Start with four concurrent physical reads and a byte ceiling derived from the surviving projection. Prefer adjacent reads for sparse reranking. A larger GET may save one request at the cost of fetching many unrelated vectors.

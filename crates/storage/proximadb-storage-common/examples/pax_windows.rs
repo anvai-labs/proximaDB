@@ -17,6 +17,9 @@ use std::{
     time::Instant,
 };
 
+#[path = "pax_windows/refine.rs"]
+mod refine;
+
 const DIM: usize = 128;
 const ROW: usize = DIM * 4;
 const N: usize = 100_000;
@@ -51,7 +54,9 @@ fn l2(a: &[f32], b: &[f32]) -> f32 {
 
 fn top(mut scores: Vec<(f32, usize)>, count: usize) -> Vec<usize> {
     let cmp = |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-    scores.select_nth_unstable_by(count, cmp);
+    if scores.len() > count {
+        scores.select_nth_unstable_by(count, cmp);
+    }
     scores.truncate(count);
     scores.sort_unstable_by(cmp);
     scores.into_iter().map(|(_, id)| id).collect()
@@ -64,6 +69,7 @@ async fn measure(
     ranges: &[Range<u64>],
     budget: u64,
     parallel: bool,
+    ready: Vec<(f32, usize)>,
 ) -> Result<(Vec<usize>, usize, u64)> {
     let plan = coalesce_ranges_budgeted(
         ranges,
@@ -102,7 +108,7 @@ async fn measure(
                 (distance, ranges[n].start as usize / ROW + j)
             })
     };
-    let scores = if parallel && bytes >= 8 * 1024 * 1024 {
+    let mut scores: Vec<_> = if parallel && bytes >= 8 * 1024 * 1024 {
         (0..ranges.len())
             .into_par_iter()
             .flat_map_iter(score_chunk)
@@ -110,6 +116,7 @@ async fn measure(
     } else {
         (0..ranges.len()).flat_map(score_chunk).collect()
     };
+    scores.extend(ready);
     Ok((top(scores, 10), buffers.len(), bytes))
 }
 
@@ -117,8 +124,28 @@ fn main() -> Result<()> {
     let root = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("supply SIFT directory"))?;
-    let base = load(&format!("{root}/sift_base.fvecs"), N)?;
-    let queries = load(&format!("{root}/sift_query.fvecs"), QUERIES)?;
+    let mut base = load(&format!("{root}/sift_base.fvecs"), N)?;
+    let mut queries = load(&format!("{root}/sift_query.fvecs"), QUERIES)?;
+    let workloads = std::env::args().any(|arg| arg == "--workloads");
+    // A distance-preserving change of basis stresses the residual model.
+    // Original SIFT components are integers and can be unusually easy for SQ8.
+    if std::env::args().any(|arg| arg == "--rotate") {
+        for row in base.iter_mut().chain(&mut queries) {
+            let mut stride = 1;
+            while stride < DIM {
+                for chunk in row.chunks_exact_mut(2 * stride) {
+                    let (a, b) = chunk.split_at_mut(stride);
+                    for (x, y) in a.iter_mut().zip(b) {
+                        (*x, *y) = (*x + *y, *x - *y);
+                    }
+                }
+                stride *= 2;
+            }
+            for x in row {
+                *x /= (DIM as f32).sqrt();
+            }
+        }
+    }
     let raw: Vec<_> = base
         .iter()
         .flatten()
@@ -130,13 +157,46 @@ fn main() -> Result<()> {
     let refs: Vec<_> = base.iter().map(|r| Some(r.as_slice())).collect();
     let (encoded, _) = encode_region(&refs, DIM as u32)?;
     let sq = Sq8Region::from_bytes(&encoded)?;
+    let residuals: Vec<_> = if workloads {
+        base.iter()
+            .enumerate()
+            .map(|(id, row)| refine::radius(row, &sq.decode_row(id).expect("present")))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let extra: Vec<refine::Residual<DIM>> = if workloads {
+        base.iter()
+            .enumerate()
+            .map(|(id, row)| {
+                let approx = sq.decode_row(id).expect("present");
+                refine::Residual::encode(
+                    row.as_slice().try_into().unwrap(),
+                    approx.as_slice().try_into().unwrap(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // One contiguous resident f32 cache for the warm upper bound.
+    let resident: Vec<_> = if workloads {
+        base.iter().flatten().copied().collect()
+    } else {
+        Vec::new()
+    };
     // A periodic selective predicate. Each group drops eight rows. Their
     // bytes may be fetched, but none may enter the distance calculation.
     let groups: Vec<_> = (0..N)
         .step_by(256)
         .map(|id| (id * ROW) as u64..((id + 248).min(N) * ROW) as u64)
         .collect();
-    println!("query,route,policy,gets,bytes,fetch_decode_us,hits_at_10");
+    let suffix = if workloads {
+        ",shortlist_us,fused_us,shortlist_changes"
+    } else {
+        ""
+    };
+    println!("query,route,policy,gets,bytes,fetch_decode_us,hits_at_10{suffix}");
     for (qid, q) in queries.iter().enumerate() {
         let exact: Vec<_> = base
             .iter()
@@ -150,6 +210,7 @@ fn main() -> Result<()> {
         );
         // Experimental lossy first pass drops the final 16 dimensions. This
         // is deliberately independent of the production RaBitQ cascade.
+        let shortlist_start = Instant::now();
         let shortlist = top(
             (0..N)
                 .map(|id| {
@@ -159,6 +220,102 @@ fn main() -> Result<()> {
                 .collect(),
             128,
         );
+        let shortlist_us = shortlist_start.elapsed().as_micros();
+        if workloads {
+            let fused_start = Instant::now();
+            let fused = top(
+                (0..N)
+                    .map(|id| {
+                        let codes = sq.row_codes(id).expect("present");
+                        let d = proximadb_codec::functions::sq8::l2_squared(
+                            &codes[..112],
+                            &q[..112],
+                            &sq.header.params,
+                        )
+                        .expect("width");
+                        (d, id)
+                    })
+                    .collect(),
+                128,
+            );
+            let fused_us = fused_start.elapsed().as_micros();
+            let changes = fused.iter().filter(|id| !shortlist.contains(id)).count();
+            let shortlist = fused;
+            let expected = top(
+                shortlist.iter().map(|&id| (l2(&base[id], q), id)).collect(),
+                10,
+            );
+            let mut cases = [
+                "full",
+                "scores",
+                "ids",
+                "fine_scores",
+                "fine_ids",
+                "resident",
+            ];
+            cases.rotate_left(qid % 6);
+            for case in cases {
+                let start = Instant::now();
+                if case == "resident" {
+                    let ranking = top(
+                        shortlist
+                            .iter()
+                            .map(|&id| {
+                                let row = &resident[id * DIM..(id + 1) * DIM];
+                                (l2(row, q), id)
+                            })
+                            .collect(),
+                        10,
+                    );
+                    let us = start.elapsed().as_micros();
+                    ensure!(ranking == expected, "resident ranking drift");
+                    let hits = ranking.iter().filter(|id| full.contains(id)).count();
+                    println!(
+                        "{qid},ann,{case},0,0,{us},{hits},{shortlist_us},{fused_us},{changes}"
+                    );
+                    continue;
+                }
+                let (ids, ready) = if case == "full" {
+                    (shortlist.clone(), vec![])
+                } else {
+                    let intervals: Vec<_> = shortlist
+                        .iter()
+                        .map(|&id| {
+                            let mut decoded = sq.decode_row(id).expect("present");
+                            let error = if case.starts_with("fine_") {
+                                extra[id].apply(decoded.as_mut_slice().try_into().unwrap());
+                                extra[id].error
+                            } else {
+                                residuals[id]
+                            };
+                            let (lo, hi) = refine::bounds(&decoded, q, error);
+                            (lo, hi, id)
+                        })
+                        .collect();
+                    refine::select(&intervals, 10, case.ends_with("ids"))
+                };
+                let ranges: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| (id * ROW) as u64..((id + 1) * ROW) as u64)
+                    .collect();
+                let (ranking, gets, bytes) = futures::executor::block_on(measure(
+                    &store,
+                    &key,
+                    q,
+                    &ranges,
+                    (ranges.len() * ROW / 4) as u64,
+                    false,
+                    ready,
+                ))?;
+                let us = start.elapsed().as_micros();
+                let hits = ranking.iter().filter(|id| full.contains(id)).count();
+                ensure!(ranking == expected, "bounds changed ordered results");
+                println!(
+                    "{qid},ann,{case},{gets},{bytes},{us},{hits},{shortlist_us},{fused_us},{changes}"
+                );
+            }
+            continue;
+        }
         let rerank: Vec<_> = shortlist
             .into_iter()
             .map(|id| (id * ROW) as u64..((id + 1) * ROW) as u64)
@@ -186,6 +343,7 @@ fn main() -> Result<()> {
                     ranges,
                     limit,
                     policy == "cpu_threshold",
+                    Vec::new(),
                 ))?;
                 let us = start.elapsed().as_micros();
                 ensure!(
