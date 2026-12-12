@@ -11,14 +11,13 @@ are the ones that would silently disarm the promotion gate:
     outside the aggregator gates nothing);
   * the aggregate's hard-gate condition missing a job's failure/cancelled
     conjunct;
-  * the advisory job (rust-coverage-ratchet) silently becoming required, or
-    losing its continue-on-error — both change promotion semantics in ways
-    that belong to TD-CI-8 Pilot 3, not a drive-by edit;
+  * a partial Rust coverage report omitting the root crate;
   * the context name drifting away from what branch protection requires.
 """
 
 from __future__ import annotations
 
+import shlex
 import unittest
 from pathlib import Path
 
@@ -53,6 +52,20 @@ class QaGateSummaryWiring(unittest.TestCase):
     def test_aggregate_job_exists_with_required_context_name(self):
         self.assertIsNotNone(self.summary, "qa-gate-summary job missing")
         self.assertEqual(self.summary["name"], REQUIRED_CONTEXT)
+
+    def test_rust_coverage_requires_root_crate(self):
+        steps = self.jobs["rust-coverage-ratchet"]["steps"]
+        commands = [
+            shlex.split(line, comments=True)
+            for step in steps
+            for line in step.get("run", "").replace("\\\n", " ").splitlines()
+            if line.strip().startswith("python3 scripts/coverage_ratchet.py check ")
+        ]
+        self.assertEqual(len(commands), 1)
+        args = commands[0]
+        self.assertIn("--require-components", args)
+        components = args[args.index("--require-components") + 1].split(",")
+        self.assertIn("rust:proximadb", components)
 
     def test_needs_covers_every_other_job(self):
         needs = set(self.summary["needs"])
