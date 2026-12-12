@@ -2165,6 +2165,37 @@ async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
 
     // --- Iceberg REST catalog as acme.
     let ice = "/iceberg/v1/namespaces";
+    for (method, suffix, expected) in [
+        (
+            reqwest::Method::GET,
+            "?parent=missing_ns",
+            "NoSuchNamespaceException",
+        ),
+        (
+            reqwest::Method::GET,
+            "/missing_ns",
+            "NoSuchNamespaceException",
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/missing_ns",
+            "NoSuchNamespaceException",
+        ),
+        (
+            reqwest::Method::GET,
+            "/default/tables/missing_table",
+            "NoSuchTableException",
+        ),
+    ] {
+        let (status, body) = rest
+            .call(Some(ACME), method, &format!("{ice}{suffix}"), None)
+            .await;
+        let wire: serde_json::Value = serde_json::from_str(&body).expect("Iceberg error envelope");
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(wire["error"]["code"], 404, "{body}");
+        assert_eq!(wire["error"]["type"], expected, "{body}");
+    }
+
     let (status, body) = rest.call(Some(ACME), reqwest::Method::GET, ice, None).await;
     if body.contains(GLOBEX) {
         failures.push(format!("iceberg namespaces as acme: {status} {body}"));

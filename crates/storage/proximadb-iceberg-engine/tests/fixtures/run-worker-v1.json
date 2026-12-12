@@ -1,0 +1,1 @@
+{"version":1,"kind":"iceberg_static_main","assignment_sha256":"eee95eeef69d1fb61f91dfd3fe7ff5e422858126efaa61d5c1ec60101369ddcf","alias":"orders","table_uuid":"ea230505-d856-4ebe-9f70-09f007f68e4c","snapshot_id":"9007199254740993","schema_id":2,"metadata_sha256":"d2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ead2ea","field_ids":[7]}

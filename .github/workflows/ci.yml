@@ -533,6 +533,7 @@ jobs:
               # ADR-097 D3 / TD-SEAM-1: the external Iceberg read-back gate runs in
               # this lane; the writer, the REST catalog and the gate itself feed it.
               - 'crates/storage/proximadb-iceberg-engine/**'
+              - 'crates/query/proximadb-execution-contracts/**'
               - 'crates/control/proximadb-catalog/src/iceberg_rest_service.rs'
               # Keep the wire test scheduled when only the router or mount changes.
               - 'src/network/rest/canonical/iceberg_rest_catalog.rs'
@@ -3077,6 +3078,10 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Check portable split inputs and native ownership without external hosts
+        run: |
+          cargo test --locked -p proximadb-execution-contracts
+          cargo test --locked -p proximadb-iceberg-engine --lib --test static_worker --example pinned_split_probe --example fact_summary_probe
       - name: Set up Python (Iceberg read-back readers)
         uses: actions/setup-python@v7
         with:
