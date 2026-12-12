@@ -196,8 +196,8 @@ class TestMultiTenantBedHarness(unittest.TestCase):
                 lambda *_: (404, "application/json", '{"error":"not found"}')
             ) as stub:
                 server = bed.OwnedServer(
-                    binary=fake_bin,
-                    config=cfg,
+                    binary=Path(os.path.relpath(fake_bin)),
+                    config=Path(os.path.relpath(cfg)),
                     server=stub.url,
                     log_path=root / "server.log",
                     metering_interval_secs=15,
@@ -496,6 +496,337 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             self.assertIsNone(server.process)
             self.assertIsNone(server.log_file)
             self.assertTrue(handle.closed)
+
+    def test_concurrency_propagates_worker_error_and_joins_peers(self) -> None:
+        stop = threading.Event()
+        joined = threading.Event()
+
+        def peer() -> None:
+            stop.wait(2)
+            joined.set()
+
+        def broken() -> None:
+            raise ValueError("bad trace")
+
+        with self.assertRaisesRegex(bed.BedError, "perf-b.*bad trace"):
+            bed.run_concurrent_workers({"peer": peer, "perf-b": broken}, stop, 1)
+        self.assertTrue(joined.is_set())
+        self.assertTrue(stop.is_set())
+
+    def test_concurrency_does_not_proceed_after_a_join_timeout(self) -> None:
+        stop = threading.Event()
+        finished = threading.Event()
+
+        def delayed() -> None:
+            stop.wait(2)
+            time.sleep(0.02)
+            finished.set()
+
+        with self.assertRaisesRegex(bed.BedError, "timed out.*ingest"):
+            bed.run_concurrent_workers({"ingest": delayed}, stop, 0, join_timeout=0)
+        self.assertTrue(finished.is_set())
+
+    def test_accrual_requires_both_ledger_boundaries(self) -> None:
+        records = [
+            {
+                "grant_id": "a",
+                "interval_start_unix_secs": 10,
+                "interval_end_unix_secs": 20,
+            },
+            {
+                "grant_id": "a",
+                "interval_start_unix_secs": 20,
+                "interval_end_unix_secs": 30,
+            },
+        ]
+        self.assertTrue(bed.contiguous_accrual(records, "a", 10, 30)["contiguous"])
+        self.assertFalse(bed.contiguous_accrual(records, "a", 10, 34)["contiguous"])
+        self.assertFalse(bed.contiguous_accrual(records, "a", 5, 30)["contiguous"])
+        self.assertIsNone(bed.contiguous_accrual([], "a", 10, 30)["contiguous"])
+
+    def test_live_run_requires_object_storage_before_data_or_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "unused"
+            for option in (
+                [],
+                ["--storage-url", "file:///tmp/invalid"],
+                ["--storage-url", "s3://"],
+                ["--storage-url", "unknown://b"],
+            ):
+                argv = ["bed", "--root", str(root), "--synthetic", *option]
+                with (
+                    self.subTest(option=option),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        bed, "resolve_dataset", side_effect=AssertionError
+                    ),
+                ):
+                    with self.assertRaisesRegex(SystemExit, "object store"):
+                        bed.main()
+            self.assertFalse(root.exists())
+
+    def test_dry_run_documents_placeholder_without_starting_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["bed", "--dry-run", "--root", tmp, "--synthetic"]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("builtins.print") as out,
+            ):
+                self.assertEqual(bed.main(), 0)
+            plan = json.loads(out.call_args_list[0].args[0])
+            self.assertEqual(plan["storage_url"], "s3://dry-run-placeholder")
+            self.assertTrue(plan["storage_placeholder"])
+
+    def test_default_dry_run_does_not_open_sift_files(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(sys, "argv", ["bed", "--dry-run", "--root", tmp]),
+            mock.patch.dict(os.environ, {"SIFT_DIR": ""}),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(bed.main(), 0)
+
+    def test_released_grant_requires_original_id_and_reason(self):
+        original = dict(
+            id="g", collection_id="c", tenant_id="a", bytes=40, created_unix_secs=1
+        )
+        released = dict(original, state="Released", release_reason="explicit")
+        stale = dict(released, id="stale")
+        ledger = {"grants": [stale, released]}
+        self.assertEqual(bed.released_grant(ledger, original, "explicit"), released)
+        self.assertIsNone(bed.released_grant({"grants": [stale]}, original, "explicit"))
+        with self.assertRaisesRegex(bed.BedError, "idle_reclaim"):
+            bed.released_grant(ledger, original, "idle_reclaim")
+        with self.assertRaisesRegex(bed.BedError, "changed tenant_id"):
+            bed.released_grant(ledger, dict(original, tenant_id="b"), "explicit")
+
+    def test_same_second_release_needs_no_accrual_object(self):
+        grant = dict(
+            id="g",
+            tenant_id="a",
+            bytes=40,
+            created_unix_secs=8,
+            last_interval_end_unix_secs=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = bed.accrual_receipt("s3://bench", grant, Path(tmp))
+            self.assertIs(receipt["contiguous"], True)
+            self.assertEqual(receipt["records"], 0)
+
+    def test_real_placement_can_verify_mirrored_usage_and_reject_short_tail(self):
+        grant = {
+            "id": "g",
+            "tenant_id": "a",
+            "created_unix_secs": 1,
+            "last_interval_end_unix_secs": 11,
+            "bytes": 40,
+        }
+        with tempfile.TemporaryDirectory(prefix="usage mirror ") as tmp:
+            root = Path(tmp)
+            usage = (
+                root / "data/a/_metering/reservations" / bed.POOL_ID / "usage-1-0.json"
+            )
+            usage.parent.mkdir(parents=True)
+            for end, expected in ((11, True), (10, False)):
+                usage.write_text(
+                    json.dumps(
+                        {
+                            "grant_id": "g",
+                            "tenant_id": "a",
+                            "pool_id": bed.POOL_ID,
+                            "schema_version": 1,
+                            "kind": "tier1_reservation_usage",
+                            "unit": "bytes",
+                            "producer_epoch": 1,
+                            "sequence": 0,
+                            "reserved_bytes": 40,
+                            "interval_start_unix_secs": 1,
+                            "interval_end_unix_secs": end,
+                        }
+                    )
+                )
+                receipt = bed.accrual_receipt("s3://bench", grant, root)
+                self.assertIs(receipt["contiguous"], expected)
+                self.assertEqual(receipt["evidence"], "local_mirror")
+
+    def test_mirror_requires_the_writer_schema_and_object_identity(self) -> None:
+        grant = {
+            "id": "g",
+            "tenant_id": "a",
+            "created_unix_secs": 10,
+            "last_interval_end_unix_secs": 30,
+            "bytes": 40,
+        }
+        first = {
+            "schema_version": 1,
+            "kind": "tier1_reservation_usage",
+            "tenant_id": "a",
+            "pool_id": bed.POOL_ID,
+            "grant_id": "g",
+            "reserved_bytes": 40,
+            "unit": "bytes",
+            "interval_start_unix_secs": 10,
+            "interval_end_unix_secs": 20,
+            "producer_epoch": 1,
+            "sequence": 0,
+        }
+        second = dict(
+            first, sequence=2, interval_start_unix_secs=20, interval_end_unix_secs=30
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "data/a/_metering/reservations" / bed.POOL_ID
+            folder.mkdir(parents=True)
+            (folder / "usage-1-0.json").write_text(json.dumps(first))
+            tail = folder / "usage-1-2.json"
+
+            def verified() -> bool:
+                return bed.accrual_receipt("s3://bench", grant, root)["contiguous"]
+
+            # The authority can also emit intervals for another grant.
+            tail.write_text(json.dumps(second))
+            self.assertTrue(verified())
+            for field, bad in [
+                ("sequence", 0),
+                ("sequence", 2.0),
+                ("producer_epoch", 2),
+                ("producer_epoch", True),
+                ("unit", "rows"),
+                ("kind", "ksu_storage_snapshot"),
+                ("schema_version", True),
+                ("schema_version", 2),
+                ("reserved_bytes", 40.0),
+                ("interval_start_unix_secs", 20.999),
+                ("interval_end_unix_secs", "30"),
+                ("interval_start_unix_secs", None),
+            ]:
+                with self.subTest(field=field, bad=bad):
+                    tail.write_text(json.dumps(dict(second, **{field: bad})))
+                    self.assertIs(verified(), False)
+            # An epoch change breaks evidence even when clock boundaries touch.
+            tail.unlink()
+            (folder / "usage-2-0.json").write_text(
+                json.dumps(dict(second, producer_epoch=2, sequence=0))
+            )
+            self.assertIs(verified(), False)
+
+    def test_accrual_receipt_checks_tenant_and_labels_remote(self) -> None:
+        grant = {
+            "id": "a",
+            "tenant_id": "sc6-perf-a",
+            "created_unix_secs": 10,
+            "last_interval_end_unix_secs": 30,
+            "bytes": 42,
+        }
+        remote = bed.accrual_receipt("s3://bench", grant)
+        self.assertIn("unchecked", remote)
+        self.assertEqual(remote["ledger_span"], [10, 30])
+        self.assertIsNone(remote["contiguous"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "data/sc6-perf-a/_metering/reservations" / bed.POOL_ID
+            directory.mkdir(parents=True)
+            usage = directory / "usage-1-0.json"
+            record = {
+                "grant_id": "a",
+                "tenant_id": "sc6-perf-a",
+                "pool_id": bed.POOL_ID,
+                "schema_version": 1,
+                "kind": "tier1_reservation_usage",
+                "unit": "bytes",
+                "producer_epoch": 1,
+                "sequence": 0,
+                "reserved_bytes": 42,
+                "interval_start_unix_secs": 10,
+                "interval_end_unix_secs": 30,
+            }
+            usage.write_text(json.dumps(record))
+            self.assertTrue(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+            record["tenant_id"] = "sc6-perf-b"
+            usage.write_text(json.dumps(record))
+            self.assertFalse(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+            usage.unlink()
+            self.assertFalse(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+
+    def test_resolve_dataset_sift_preserves_query_alignment_on_skipped_truth(
+        self,
+    ) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "sift_base.fvecs"
+            query = root / "sift_query.fvecs"
+            gt = root / "sift_groundtruth.ivecs"
+
+            def write_fvecs(path: Path, rows: list[list[float]]) -> None:
+                with path.open("wb") as out:
+                    for vec in rows:
+                        out.write(struct.pack("<i", len(vec)))
+                        out.write(struct.pack(f"<{len(vec)}f", *vec))
+
+            def write_ivecs(path: Path, rows: list[list[int]]) -> None:
+                with path.open("wb") as out:
+                    for ids in rows:
+                        out.write(struct.pack("<i", len(ids)))
+                        out.write(struct.pack(f"<{len(ids)}i", *ids))
+
+            # 3 slices of 4 rows (A=[0..3], B=[4..7], C=[8..11]) + 1 delta = 13.
+            write_fvecs(base, [[float(i), 0.0] for i in range(13)])
+            write_fvecs(
+                query,
+                [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [9.0, 0.0], [10.0, 0.0]],
+            )
+            # Query 0 has NO slice-A neighbor; queries 1 & 2 have v1 and v2.
+            write_ivecs(
+                gt,
+                [
+                    [5, 6, 7, 8],
+                    [1, 5, 6, 7],
+                    [2, 5, 6, 7],
+                    [9, 5, 6, 7],
+                    [10, 5, 6, 7],
+                ],
+            )
+
+            args = mock.MagicMock()
+            args.synthetic = False
+            args.sift_dir = root
+            args.base_path = None
+            args.query_path = None
+            args.groundtruth_path = None
+            args.queries = 3
+            args.top_k = 1
+            args.metering_interval_secs = 4
+            args.idle_wait_secs = 4
+
+            dataset = bed.resolve_dataset(
+                args, rows_per_tenant=4, delta_rows=1, dry_run=False
+            )
+            self.assertEqual(dataset["skipped_no_truth"]["A"], 1)
+            self.assertEqual(dataset["truth"]["A"], [set(), {"v1"}, {"v2"}])
+            # Keepalive queries come strictly after the measured query slice.
+            self.assertEqual(dataset["keepalive_queries"], [[9.0, 0.0], [10.0, 0.0]])
+
+            outcomes = [
+                bed.QueryOutcome(1.0, 0, 0, ["v0"], None),
+                bed.QueryOutcome(1.0, 0, 0, ["v1"], None),
+                bed.QueryOutcome(1.0, 0, 0, ["v2"], None),
+            ]
+            recall = bed.recall_for(outcomes, dataset["truth"]["A"])
+            self.assertEqual(recall["compared"], 2)
+            self.assertEqual(recall["hits"], 2)
+            self.assertEqual(recall["recall"], 1.0)
+
+            # One vector every two seconds, with no recycling into QueryCache.
+            for n in (4, 5):
+                args.queries = n
+                with self.assertRaisesRegex(bed.BedError, "keepalive"):
+                    bed.resolve_dataset(args, 4, 1, False)
+            args.queries = 3
+            write_fvecs(query, [[x, 0.0] for x in (0.0, 1.0, 2.0, 2.0, 3.0)])
+            with self.assertRaisesRegex(bed.BedError, "keepalive"):
+                bed.resolve_dataset(args, 4, 1, False)
 
 
 if __name__ == "__main__":

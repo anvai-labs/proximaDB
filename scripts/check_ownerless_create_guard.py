@@ -84,8 +84,8 @@ PRIMITIVES: dict[str, re.Pattern[str]] = {
     "CollectionService::create_collection_for_request": re.compile(
         r"\.\s*create_collection_for_request\s*\("
     ),
-    "CollectionService::create_collection_settled": re.compile(
-        r"\.\s*create_collection_settled\s*\("
+    "CollectionService::create_collection_inner": re.compile(
+        r"\.\s*create_collection_inner\s*\("
     ),
     "CollectionService::get_or_create_by_name": re.compile(r"\.\s*get_or_create_by_name\s*\("),
     "CollectionService::upsert_collection_catalog_asset": re.compile(
@@ -214,13 +214,13 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'self',
     ): ('stamped', 'records the named request tenant as owner'),
     (
-        'CollectionService::create_collection_settled',
+        'CollectionService::create_collection_inner',
         'src/services/collection/manager.rs',
         'create_collection_for_request',
         'self',
     ): ('stamped', 'the refusal and the stamping, with the context loaded for the request tenant'),
     (
-        'CollectionService::create_collection_settled',
+        'CollectionService::create_collection_inner',
         'src/services/collection/manager.rs',
         'create_collection_with_tenant_context',
         'self',
