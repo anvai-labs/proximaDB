@@ -568,27 +568,6 @@ impl<T> LiveFile<T> {
     }
 }
 
-#[test]
-fn data_sequence_requires_unambiguous_inheritance() {
-    let mut entry = LiveFile {
-        file: (),
-        added: true,
-        sequence: None,
-    };
-    assert_eq!(entry.data_sequence(3, true).unwrap(), 3);
-    assert!(entry.data_sequence(-1, false).is_err());
-    entry.added = false;
-    assert!(entry.data_sequence(3, true).is_err());
-    assert!(entry.data_sequence(3, false).is_err());
-    assert_eq!(entry.data_sequence(0, false).unwrap(), 0);
-    assert!(entry.data_sequence(0, true).is_err());
-    entry.sequence = Some(1);
-    assert_eq!(entry.data_sequence(3, false).unwrap(), 1);
-    assert!(entry.data_sequence(0, true).is_err());
-    entry.sequence = Some(-1);
-    assert!(entry.data_sequence(3, true).is_err());
-}
-
 // Avro resolution against the projected schema discards partition fields.
 // Inspect the original writer record before decoding either manifest kind.
 fn validate_unpartitioned(reader: &Reader<'_, &[u8]>, id: i32) -> Result<(), StorageError> {
@@ -615,18 +594,6 @@ fn validate_unpartitioned(reader: &Reader<'_, &[u8]>, id: i32) -> Result<(), Sto
         return Err(ser_err("manifest", "inconsistent partition header"));
     }
     Ok(())
-}
-
-#[test]
-fn hidden_partition_fields_fail_before_projection() {
-    let mut schema: serde_json::Value = serde_json::from_str(MANIFEST_SCHEMA_JSON).unwrap();
-    schema["fields"][4]["type"]["fields"][3]["type"]["fields"] =
-        serde_json::json!([{"name":"k","type":"long","field-id":1000}]);
-    let schema = Schema::parse_str(&schema.to_string()).unwrap();
-    let writer = Writer::new(&schema, Vec::new()).unwrap();
-    let bytes = writer.into_inner().unwrap();
-    assert!(read_data_entries(&bytes, None).is_ok());
-    assert!(read_data_entries(&bytes, Some(0)).is_err());
 }
 
 /// Read an Iceberg Avro data manifest containing Parquet files.
@@ -1197,6 +1164,39 @@ pub fn current_manifest_list(metadata_json: &str) -> Result<Option<String>, Stor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_sequence_requires_unambiguous_inheritance() {
+        let mut entry = LiveFile {
+            file: (),
+            added: true,
+            sequence: None,
+        };
+        assert_eq!(entry.data_sequence(3, true).unwrap(), 3);
+        assert!(entry.data_sequence(-1, false).is_err());
+        entry.added = false;
+        assert!(entry.data_sequence(3, true).is_err());
+        assert!(entry.data_sequence(3, false).is_err());
+        assert_eq!(entry.data_sequence(0, false).unwrap(), 0);
+        assert!(entry.data_sequence(0, true).is_err());
+        entry.sequence = Some(1);
+        assert_eq!(entry.data_sequence(3, false).unwrap(), 1);
+        assert!(entry.data_sequence(0, true).is_err());
+        entry.sequence = Some(-1);
+        assert!(entry.data_sequence(3, true).is_err());
+    }
+
+    #[test]
+    fn hidden_partition_fields_fail_before_projection() {
+        let mut schema: serde_json::Value = serde_json::from_str(MANIFEST_SCHEMA_JSON).unwrap();
+        schema["fields"][4]["type"]["fields"][3]["type"]["fields"] =
+            serde_json::json!([{"name":"k","type":"long","field-id":1000}]);
+        let schema = Schema::parse_str(&schema.to_string()).unwrap();
+        let writer = Writer::new(&schema, Vec::new()).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        assert!(read_data_entries(&bytes, None).is_ok());
+        assert!(read_data_entries(&bytes, Some(0)).is_err());
+    }
 
     fn files() -> Vec<DataFileMeta> {
         vec![
