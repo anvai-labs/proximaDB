@@ -303,8 +303,18 @@ concurrent ingest and resource bounds before a broad scale or pricing claim.
 HNSW remains AXIS but becomes a persisted hot projection after TD-PAXPREC-1: source/schema/
 precision stamp, load on match, apply delta when safe, otherwise background repair from PAX.
 The query remains correct during rebuild. Do not resurrect independent disk IVF posting storage.
-Optional external Parquet vectors preserve values under the agreed precision contract; codes
-remain PAX-only and extra copies require a measured cost justification.
+Optional external Parquet vectors preserve values under the agreed precision contract.
+Serving codes stay in PAX. ADR-099 permits explicit export of codes with model metadata
+when justified. External readers must still have a portable representation.
+
+=== Payload projection and external authority
+
+Follow link:../12-design/PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc#payload-projection[the payload contract].
+Apply the authorized read cut before reducing output columns. Select display fields
+independently, and preserve full properties wherever visibility or exact predicate
+evaluation needs them. For native collections publish a separate asynchronous
+projection. For externally managed tables derive an index only under a compatible
+pin and delta proof. TD-ICEPROJ-1 owns the two interoperability tests.
 
 == P6: proof and release boundaries
 

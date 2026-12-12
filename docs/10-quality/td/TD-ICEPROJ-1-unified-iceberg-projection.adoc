@@ -42,6 +42,24 @@ three modalities on one snapshot.
   (emulator, deterministic counts) + real-cloud latency when available: projection-vs-PAX ANN
   (recall floor + pinned latency target at ≤ 1.25× the PAX request count per query), CSR one-hop vs ORION answer-set parity, per-hop GET counts.
 
+== Two independent source contracts (2026-12-12)
+
+. Native export. Map only a certified cut to portable Parquet values. Check
+  stable IDs, field IDs, null versus absent, original precision, retained pins,
+  expired rows and deletes with an external reader. An unavailable export
+  cannot delay a native request. Retrying a lost publish reply must not duplicate
+  rows. Report byte amplification for full versus ID/vector-only snapshots.
+. External indexing (proposed). For a pgdatalake managed table, ingest a
+  pinned Iceberg snapshot and the compatible PostgreSQL-visible delta exactly
+  once, including tombstones. Check permissions at query time. Never store a
+  bare row number as durable identity. Rebuild or bypass on a file rewrite,
+  lost lineage, model change or unsupported delete. Compare with the source
+  before and after publication, compaction, rollback, rename and recreation.
+  A stale covering value cannot satisfy a stronger freshness request.
+. Keep the bake-off separate from the TD-OLAP-1 native scan. Compare IDs,
+  title-only and full-document results against the same authorized cut. Include
+  latency of all required lookups and the cost of refreshing projections.
+
 == Acceptance
 
 . A Spark/Trino/DuckDB (or pyiceberg) client reads vector bytes and CSR adjacency from the

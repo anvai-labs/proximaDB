@@ -70,6 +70,9 @@ use crate::datafusion::proxima_table_provider::EngineType;
 use crate::storage::formats::FileSplit;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
+mod text_projection;
+pub(super) use text_projection::TextProjectionCache;
+
 /// An env-read boolean gate, cached on first read, with a test-only override.
 ///
 /// `cargo test --lib` runs every unit test in ONE process, so a test that
@@ -192,6 +195,7 @@ pub struct PaxSplitReader {
     /// TD-OLAP-1 Test 2.3: Time range for predicate filtering (optional).
     /// When set, blocks are pruned if they don't overlap with [from_ns, to_ns].
     time_range: Option<(i64, i64)>,
+    pub(super) text_cache: Option<Arc<TextProjectionCache>>,
 }
 
 impl PaxSplitReader {
@@ -222,6 +226,7 @@ impl PaxSplitReader {
             prune_predicates,
             tenant_id,
             time_range,
+            text_cache: None,
         }
     }
 
@@ -313,7 +318,7 @@ impl PaxSplitReader {
             // Warm: the prefix + footer (or the tail-probe loop) are skipped
             // entirely — two dependent round trips removed from this read.
             return self
-                .load_ranged_with_index(path, (*cached).clone(), out_schema)
+                .load_ranged_with_index(split, (*cached).clone(), out_schema)
                 .await;
         }
 
@@ -327,7 +332,7 @@ impl PaxSplitReader {
         // admitted to the SegmentIndexCache: the directory is itself the
         // cache, and only object-derived metadata is cached as the object's.
         if let Some(index) = self.directory_index(split, len).await {
-            return self.load_ranged_with_index(path, index, out_schema).await;
+            return self.load_ranged_with_index(split, index, out_schema).await;
         }
 
         // TD-PAXRG-1: a v4 row-group segment DECLARES its index (the coalesced
@@ -388,7 +393,7 @@ impl PaxSplitReader {
             // Fall through to the shared prune + ranged-fetch stages with the
             // v4 index (boxed to keep the async-block sizing uniform).
             return self
-                .load_ranged_with_index(path, v4_index, out_schema)
+                .load_ranged_with_index(split, v4_index, out_schema)
                 .await;
         }
 
@@ -427,7 +432,7 @@ impl PaxSplitReader {
                 )
                 .await;
         }
-        self.load_ranged_with_index(path, index, out_schema).await
+        self.load_ranged_with_index(split, index, out_schema).await
     }
 
     /// TD-PAXMETA-1 (ADR-098 D2.4): the segment's [`SegmentIndex`] rebuilt from
@@ -481,10 +486,11 @@ impl PaxSplitReader {
     /// footer's block table rendered with per-RG zone summaries.
     async fn load_ranged_with_index(
         &self,
-        path: &str,
+        split: &FileSplit,
         index: SegmentIndex,
         out_schema: &SchemaRef,
     ) -> DFResult<Option<Vec<RecordBatch>>> {
+        let path = &split.file_path;
         // Stage A — prune against the index zone summary (canonical columns; v1
         // entries carry no zone ⇒ conservatively keep). No per-block GET.
         let mut stage_a: Vec<&BlockIndexEntry> = Vec::new();
@@ -529,23 +535,76 @@ impl PaxSplitReader {
         if kept.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        let projection = self.text_cache.as_ref().and_then(|cache| {
+            let [field] = out_schema.fields().as_ref() else {
+                return None;
+            };
+            if field.data_type() != &DataType::Utf8 {
+                return None;
+            }
+            let column = *self.name_to_col_id.get(field.name())?;
+            let key = TextProjectionCache::key(self.tenant_id.as_deref(), split, column);
+            Some((cache, key, column))
+        });
+        if let Some((cache, key, _)) = &projection
+            && let Some(batches) = cache
+                .read(key, &self.filesystem_factory, path, &kept, out_schema)
+                .await?
+        {
+            return Ok(Some(batches));
+        }
         let ranges: Vec<std::ops::Range<u64>> = kept
             .iter()
-            .map(|e| e.offset..e.offset + e.size as u64)
-            .collect();
+            .map(|e| {
+                e.offset
+                    .checked_add(u64::from(e.size))
+                    .map(|end| e.offset..end)
+                    .ok_or_else(|| DataFusionError::Execution("PAX block range overflow".into()))
+            })
+            .collect::<DFResult<_>>()?;
         let bufs = self
             .filesystem_factory
             .read_ranges_prefetch_resident(path, ranges)
             .await
             .map_err(|e| DataFusionError::Execution(format!("PAX ranged block read: {e}")))?;
+        if bufs.len() != kept.len() {
+            return Err(DataFusionError::Execution(
+                "PAX block range count mismatch".into(),
+            ));
+        }
+        let mut stripes = Vec::new();
         let mut batches = Vec::with_capacity(bufs.len());
-        for buf in &bufs {
+        for (buf, entry) in bufs.iter().zip(&kept) {
+            if buf.len() != entry.size as usize {
+                return Err(DataFusionError::Execution(
+                    "PAX block range length mismatch".into(),
+                ));
+            }
             let reader = PaxBlockReader::open(buf)
                 .map_err(|e| DataFusionError::Execution(format!("PAX ranged block open: {e}")))?;
+            if reader.header().block_size != entry.size {
+                return Err(DataFusionError::Execution(
+                    "PAX block size differs from its index entry".into(),
+                ));
+            }
+            if !self.in_scope(&reader)? {
+                continue;
+            }
             // Defence-in-depth: the index summary prunes on canonical columns only;
             // re-run the full prune on the decoded block (idempotent, cheap).
             if self.block_pruned(&reader) {
                 continue;
+            }
+            if let Some((_, _, column)) = &projection
+                && let Some(descriptor) = reader
+                    .verified_text_stripe(*column)
+                    .map_err(|e| DataFusionError::Execution(format!("PAX text descriptor: {e}")))?
+            {
+                stripes.push(text_projection::Stripe {
+                    offset: entry.offset,
+                    size: entry.size,
+                    descriptor,
+                });
             }
             let arrays: Vec<ArrayRef> = out_schema
                 .fields()
@@ -556,6 +615,11 @@ impl PaxSplitReader {
                 DataFusionError::Execution(format!("PAX ranged batch build failed: {e}"))
             })?;
             batches.push(batch);
+        }
+        if let Some((cache, key, _)) = projection
+            && stripes.len() == kept.len()
+        {
+            cache.remember(key, stripes).await;
         }
         Ok(Some(batches))
     }
@@ -632,19 +696,17 @@ impl PaxSplitReader {
     /// `PaxBlockReader::open(whole_file)` CRC-fails on them, so the segment
     /// scanner is mandatory (slice 1.5 fix to #706).
     fn decode_segment(&self, bytes: &[u8], out_schema: &SchemaRef) -> DFResult<Vec<RecordBatch>> {
-        // TD-OLAP-1 Test 2.3: Wire tenant/time predicates instead of default
-        let mut predicate = ScanPredicate::default();
-        if let Some(ref tenant_id) = self.tenant_id {
-            predicate = predicate.with_tenant(tenant_id);
-        }
-        if let Some((from_ns, to_ns)) = self.time_range {
-            predicate = predicate.with_time_range(from_ns, to_ns);
-        }
-
-        let mut scanner = PaxSegmentScanner::from_bytes(bytes.to_vec(), predicate)
-            .map_err(|e| DataFusionError::Execution(format!("PAX segment open failed: {e}")))?;
+        let mut scanner =
+            PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
+                .map_err(|e| DataFusionError::Execution(format!("PAX segment open failed: {e}")))?;
         let mut batches = Vec::new();
-        while let Some(reader) = scanner.next_block() {
+        while let Some(reader) = scanner
+            .try_next_block()
+            .map_err(|e| DataFusionError::Execution(format!("PAX block open failed: {e}")))?
+        {
+            if !self.in_scope(&reader)? {
+                continue;
+            }
             if self.block_pruned(&reader) {
                 trace!("PAX scan: block pruned by zone map");
                 continue;
@@ -659,6 +721,40 @@ impl PaxSplitReader {
             batches.push(batch);
         }
         Ok(batches)
+    }
+
+    // The catalog must authorize the immutable split set. A hash can exclude
+    // a block but cannot resolve mixed rows. Never cache or emit such a block
+    // for a scoped reader. Catalog-stamped segments may omit the tenant stripe.
+    fn in_scope(&self, reader: &PaxBlockReader<'_>) -> DFResult<bool> {
+        if self
+            .time_range
+            .is_some_and(|(from, to)| !reader.time_overlaps(from, to))
+        {
+            return Ok(false);
+        }
+        let Some(tenant) = self.tenant_id.as_deref() else {
+            return Ok(true);
+        };
+        if !reader.tenant_matches(proximadb_block_format::fnv1a_hash(tenant)) {
+            return Ok(false);
+        }
+        if reader.header().tenant_id_hash == 0 {
+            return Err(DataFusionError::Execution(
+                "PAX ambiguous tenant in scoped scan".into(),
+            ));
+        }
+        if let Some(ids) = reader
+            .decode_str_stripe_checked(proximadb_block_format::col_id::TENANT_ID)
+            .map_err(|e| DataFusionError::Execution(format!("PAX tenant stripe: {e}")))?
+            && (ids.len() != reader.row_count() as usize
+                || ids.iter().any(|id| id.as_deref() != Some(tenant)))
+        {
+            return Err(DataFusionError::Execution(
+                "PAX inconsistent tenant stripe".into(),
+            ));
+        }
+        Ok(true)
     }
 
     /// AND-semantics prune over any [`BlockZoneSource`] (a decoded [`PaxBlockReader`]

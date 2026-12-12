@@ -3,7 +3,7 @@
 = ADR-099: Unified Iceberg projection — the cold store is Iceberg, the hot formats stay PAX/PXCD and ORION adjacency
 :toc: left
 :toclevels: 2
-:last-updated: 2026-11-22
+:last-updated: 2026-12-12
 
 [cols="1,3"]
 |===
@@ -107,6 +107,26 @@ latency only on real cloud):
   layout's measured counts.
 * If a majority of modalities flip on that evidence, re-open this ADR (it would then be an
   Iceberg-primary decision with the custom-type costs priced in).
+
+=== Payload ownership and read cost (2026-12-12 clarification)
+
+For native collections keep identity, visibility, filter fields, original vectors
+when required, small display fields and body columns separately addressable in PAX.
+An external asset needs an immutable locator and its own access and retention
+policy. A request for titles must never wait for an exported Iceberg snapshot.
+
+For an existing externally owned Iceberg table the direction reverses. A proposed
+PAX search index is disposable and bound to the source table UUID, snapshot,
+schema and model. It cannot publish changes back or certify a different cut.
+A pgdatalake managed table additionally needs proof of the PostgreSQL-visible
+delta. Without proof, read from the authority or reject the requested freshness.
+This is a future integration independent of the native payload rollout.
+
+The SST winner path (`read_records_by_positions`) deduplicates and reads blocks.
+The ranged SQL adapter (`PaxSplitReader::load_ranged_with_index`) also reads
+surviving blocks before projecting Arrow fields. The
+link:../PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc#payload-projection[payload contract]
+starts with verified warm text columns. D5 still governs any format change.
 
 == Consequences
 

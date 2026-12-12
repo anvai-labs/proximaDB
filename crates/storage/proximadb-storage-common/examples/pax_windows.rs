@@ -132,6 +132,8 @@ fn main() -> Result<()> {
     let mut base = load(&format!("{root}/sift_base.fvecs"), rows)?;
     let mut queries = load(&format!("{root}/sift_query.fvecs"), QUERIES)?;
     let workloads = std::env::args().any(|arg| arg == "--workloads");
+    let sweep = std::env::args().any(|arg| arg == "--growth-sweep");
+    ensure!(!(sweep && workloads), "choose one experiment per run");
     // A distance-preserving change of basis stresses the residual model.
     // Original SIFT components are integers and can be unusually easy for SQ8.
     if std::env::args().any(|arg| arg == "--rotate") {
@@ -352,17 +354,25 @@ fn main() -> Result<()> {
         for (route, ranges, truth) in [("exact", &groups, &filtered), ("ann", &rerank, &full)] {
             let mut reference = None;
             let budget = ranges.iter().map(|r| r.end - r.start).sum::<u64>() / 4;
-            let mut policies = [
-                ("cpu_threshold", budget),
-                ("tight", budget / 16),
-                ("adjacent", 0),
-                (
-                    "budget",
-                    ranges.iter().map(|r| r.end - r.start).sum::<u64>() / 4,
-                ),
-                ("fixed", u64::MAX),
-            ];
-            policies.rotate_left(qid % 5);
+            let mut policies = if sweep {
+                // Fixed extra bytes per wave. Zero and uncapped bound the
+                // achievable request counts under the existing gap/span policy.
+                (0..=10)
+                    .rev()
+                    .map(|shift| ("growth", 1024_u64 << shift))
+                    .chain([("growth", 0), ("fixed", u64::MAX)])
+                    .collect::<Vec<_>>()
+            } else {
+                vec![
+                    ("cpu_threshold", budget),
+                    ("tight", budget / 16),
+                    ("adjacent", 0),
+                    ("budget", budget),
+                    ("fixed", u64::MAX),
+                ]
+            };
+            let arms = policies.len();
+            policies.rotate_left(qid % arms);
             for (policy, limit) in policies {
                 let start = Instant::now();
                 let (ids, gets, bytes) = futures::executor::block_on(measure(
@@ -381,7 +391,11 @@ fn main() -> Result<()> {
                 );
                 let hits = ids.iter().filter(|id| truth.contains(id)).count();
                 ensure!(route != "exact" || ids == *truth, "exact order drift");
-                println!("{qid},{route},{policy},{gets},{bytes},{us},{hits}");
+                if sweep {
+                    println!("{qid},{route},{limit},{gets},{bytes},{us},{hits}");
+                } else {
+                    println!("{qid},{route},{policy},{gets},{bytes},{us},{hits}");
+                }
             }
         }
     }
