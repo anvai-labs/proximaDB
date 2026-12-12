@@ -99,9 +99,118 @@ own reproduction. Space was recovered by deleting regenerable bed state (`local-
 `data/`) from the completed P5B run directories while preserving every artifact the evidence
 ledger cites; measured arms were re-run afterwards on a host with headroom.
 
-== Results
+== Results (2026-12-12 measured SIFT-1M arm — production `release-server` on MinIO)
 
-_Pending: the measured SIFT-1M arm. This section is filled from the arm's `result.json` with the
-worksheet columns (per-class GETs/q and bytes/q, reservation GB-month, warm fraction and its
-drift, tier mix at rest, retrieval and minimum-duration exposure) and carries its own n and
-provenance._
+The pending SIFT-1M multi-tenant soak arm ran end-to-end on a current `develop` + branch tree
+(`35f2f7ba5335c4bcfeaaaa18fb80c48efea13096`, built with the **production `release-server` profile**
+and `--features cloud-full`, eliminating the Nov 6 thin-LTO / binary-pin gap) against a fresh,
+verified-empty MinIO bucket (`sc6-2c-sift1m-20261212`, localhost `127.0.0.1:12100`). All five
+runbook Phase-2 gates **passed (`status: pass`, 0 gate failures, 0 errors across 110,202 total
+queries, 0 panics)**. Registered in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` as
+`tier1_sc6_2c_multi_tenant_soak_sift1m`.
+
+=== Additional defects caught by the 2026-12-12 scout runs (fixed in this PR)
+
+Before the measured arm, three 20k SIFT scout runs exposed and closed four further defects:
+
+. **SIFT in-slice ground-truth index shift (`scripts/bench/multi_tenant_bed.py`):** when a SIFT
+  query had no in-slice neighbor in global top-40, `resolve_dataset` incremented `skip` without
+  appending `set()`, shifting every subsequent query's truth index out of alignment in
+  `recall_for`. Fixed by appending `set()` (1-to-1 query-index alignment, regression-tested).
+. **Multi-tenant PERFORMANCE reservation/admission attributed to `"default"` (`src/services/collection/manager.rs`):**
+  on standard multi-tenant servers without a wired `TenantManager`, `create_collection_inner` passed
+  `tenant_context = None` into `check_performance_admission` (bypassing cross-tenant explicit
+  `storage_path` checks) and `Self::version_tenant(None)` (charging every tenant's reservation grant
+  and `_metering/reservations/` records to `"default"` instead of the requesting tenant). Fixed by
+  falling back to the request-stamped `enriched_config.owner` (matching `update_collection` /
+  `delete_collection`; verified live on MinIO with per-tenant `data/sc6-perf-a/` and
+  `data/sc6-perf-b/` metering prefixes and unit-tested).
+. **P0 concurrent-HTTP `tracing-subscriber` abort (`src/network/middleware/request_id.rs`):**
+  `request_id_middleware` held `let _guard = span.enter();` across `.await` (the sole production
+  `.enter()` in the codebase), corrupting the thread-local span stack under multi-threaded Tokio
+  task migration and aborting `release-server` (`panic = "abort"`) mid-concurrency. Fixed with
+  `.instrument(span)` (`tracing::Instrument`) and a multi-threaded Tokio regression test.
+. **Keepalive hit the 300 s `QueryCache` (`scripts/bench/multi_tenant_bed.py`):** repeating
+  `queries[0]` during `idle_reclaim` served from `QueryCache` without hitting `PersistentByteStore`,
+  allowing `perf-a` to age out alongside `perf-b`. Fixed by loading disjoint uncached
+  `keepalive_queries` from `sift_query.fvecs` after the measured query slice.
+
+=== Provenance & parameters (n=1, local MinIO S3 emulator)
+
+* **Window (UTC):** `2026-12-12T13:33:38Z` .. `2026-12-12T13:54:59Z` (21 min 21 s wall time)
+* **Tree / Binary:** commit `35f2f7ba5335c4bcfeaaaa18fb80c48efea13096` (`4b2d133a2` + PR fixes),
+  `cargo build --profile release-server --features cloud-full -p proximadb-server`,
+  SHA-256 `f3971a9a0a43f5bf2f2abc5080ce1cbb0372cc1f651ba577d11d8e8cb06803bc`
+* **Harness / Artifacts:** `multi_tenant_bed.py` SHA-256 `c017041d557123359a91288810e48253ffcf7ec13352b300f8c182b2b0ae4330`;
+  `result.json` SHA-256 `a42a3303ed14b119952d0355770b1e85e264eff818c8e352b3f684537e633833`;
+  `config.toml` SHA-256 `8ef4fb261f420baac15b020ce8634e368c91b19ed5d92723512cc674c69036ee`
+* **Host & Store:** Linux WSL2 x86_64, 16 vCPU, 125 GiB RAM (103 GiB available), 165 GiB free disk;
+  local MinIO S3 emulator on `127.0.0.1:12100`, fresh verified-empty bucket `sc6-2c-sift1m-20261212`
+  (emulator latency is reported-only, not real-cloud RTT)
+* **Bed shape:** SIFT-1M 128d (`rows_per_tenant = 300,000`, `delta_rows = 30,000`; `1,230,000`
+  vectors ingested across 4 collections / 3 tenants at 5,749–7,498 vec/s, zero retries);
+  `1,000` warm queries (`top_k = 10`, skipped-no-truth `A=6, B=0, C=0`); `120 s` concurrency window;
+  pool `sc6-shared` (`allocatable = 3.0 GiB = 3,221,225,472 B`, `default_grant = 1.0 GiB = 1,073,741,824 B`,
+  `overhead_factor = 0.1` -> `1,181,116,007 B` effective/grant, `idle_reclaim_secs = 600`,
+  `idle_reclaim_min_lifetime_secs = 540`, `metering_interval_secs = 15`, `warm_bandwidth_mib_per_s = 64`).
+
+=== Measured worksheet columns
+
+==== 1. `recall_parity_warm` (1,000 queries per collection)
+
+[cols="2,1,1,2,1,2,1",options="header"]
+|===
+| Tenant / Collection | Class | GETs/q | Bytes/q | Warm frac | p50 / p99 ms (MinIO) | Recall@10
+| `sc6-perf-a` / `perf-a` | PERFORMANCE | **0.000** (max 0) | **0 B** | 1.0000 | 32.85 / 69.68 | 0.9881 (9,164/9,274; 994 q)
+| `sc6-perf-a` / `bal-a` (parity) | BALANCED | 2.595 (max 4) | 8,102,271 B (7.73 MiB) | 0.0000 | 37.21 / 61.38 | 0.9882 (9,165/9,274; 994 q)
+| `sc6-perf-b` / `perf-b` | PERFORMANCE | **0.000** (max 0) | **0 B** | 1.0000 | 40.19 / 60.95 | 0.9898 (9,045/9,138; 1,000 q)
+| `sc6-bal` / `bal-c` | BALANCED | 3.634 (max 5) | 9,980,097 B (9.52 MiB) | 0.0000 | 49.98 / 72.84 | 0.9917 (8,647/8,719; 1,000 q)
+|===
+
+* **Cross-class parity (`perf-a` vs `bal-a`, 1,000 queries):** mean top-10 overlap **0.9962** (floor
+  0.95), exact top-10 set equality **97.9%**.
+* **Prometheus reconciliation (`recall_parity_warm`):** `6,229` GETs (`2,595 + 3,634`), `6,239`
+  requests, `18,082,368,319 B` read, `4,977` `proximadb_pax_resident_hits_total`; trace/counter
+  gate passed with zero contradictions.
+
+==== 2. `ready_pin` residency & shared-pool concurrency (`concurrent_shared_pool`, 120 s)
+
+* **`ready_pin` (before & after 30 s stability window):**
+  - `perf-a`: `state = ready` -> `ready`; `resident_bytes = 227,216,133` (`216.69 MiB`, `21.16%` of
+    1 GiB grant), `covered_bytes = 272,896,284` across 3 objects (generation `0x9ac3791405d88`).
+  - `perf-b`: `state = ready` -> `ready`; `resident_bytes = 227,440,866` (`216.90 MiB`, `21.18%` of
+    1 GiB grant), `covered_bytes = 273,121,818` across 4 objects (generation `0x12c88bc3832145`).
+* **Concurrent load (`120 s`, 4 query workers + 30k live delta ingest on `perf-b` at 5,477 vec/s):**
+  - **106,125 / 106,125 queries succeeded (`0` errors, `0` panics):**
+    `perf-a` `39,770` q (`0.000` GETs/q, `0 B/q`, `warm_fraction = 1.0000`, p50 `1.38` / p99 `58.20` ms);
+    `perf-b` `18,401` q (`0.000` GETs/q, `0.7 B/q` during live delta flush, `warm_fraction = 1.0000`, p50 `2.05` / p99 `93.21` ms);
+    `bal-a` `29,753` q (`0.094` GETs/q, `293.5 KB/q`, `warm_fraction = 0.9640`, p50 `1.68` / p99 `72.56` ms);
+    `bal-c` `18,201` q (`0.211` GETs/q, `582.5 KB/q`, `warm_fraction = 0.9420`, p50 `2.05` / p99 `94.26` ms).
+  - **No overcommit (SC-TE3):** `0 / 60` samples exceeded allocatable (`min = max = 2,362,232,014 B`,
+    utilization `73.33%`).
+  - **Over-admission drill (SC-TE4):** 3rd PERFORMANCE grant (`sc6-bal/perf-over`) refused (`HTTP 500`,
+    `TD-TIER-1 SC3: PERFORMANCE admission refused`), ledger unchanged (`2,362,232,014 B`).
+  - **Prometheus reconciliation (`concurrent_shared_pool`):** `6,627` GETs, `6,645` requests,
+    `19,335,753,711 B` read, `7,177` resident hits; trace/counter gate passed.
+
+==== 3. `idle_reclaim`, S3 durable billing contiguity, `drop_release`, and tier mix
+
+* **Idle reclaim & PR #2640 status verification:** `perf-a` stayed live via `77` disjoint uncached
+  keepalive queries (`0.000` GETs/q, `0 B/q`, p50 `30.90` / p99 `142.90` ms). `perf-b` grant
+  `6616de70-c511-48b3-91ea-17baaf30c222` was reclaimed at `idle_secs = 612` (`released_last_interval_end =
+  1797083662`), `re_admitted_after_extra_window = false`, and `GET /api/v2/collections/16` reported
+  `state = not_active` with `"performance reservation grant 6616de70-c511-48b3-91ea-17baaf30c222
+  was reclaimed after idle timeout (TD-TIER-1 SC4/SC6)..."` (no `"not implemented"` fallback).
+* **Durable reservation metering on S3 (verified directly from MinIO via `mc`, 0 gaps):**
+  - `data/sc6-perf-a/_metering/reservations/sc6-shared/`: `84` records, continuous span `1,258 s`
+    (`1797082435..1797083693`), `0` gaps, `0.349444 GiB-hours` reserved (`0.384389 GiB-hours` effective).
+  - `data/sc6-perf-b/_metering/reservations/sc6-shared/`: `82` records, continuous span `1,227 s`
+    (`1797082435..1797083662`, closing at the exact reclaim timestamp), `0` gaps, `0.340833 GiB-hours`
+    reserved (`0.374917 GiB-hours` effective).
+* **`drop_release` & recreate:** `bal-c` drop left ledger unchanged (`1,181,116,007 B`); `perf-a`
+  drop released exact grant (`0 B`); `perf-a2` recreate re-admitted cleanly (`1,181,116,007 B`);
+  final drop settled at `0 B` charged (`charging = []`).
+* **Tier mix at rest & retrieval/minimum-duration exposure:** all segments landed at account-default
+  `STANDARD` (`L0`/`L1`/`L2` PAX segments + `.pxcd` directories); no `default_access_tier` was armed
+  on this bed, so Cool/Cold retrieval and minimum-duration exposure remain tracked under SC5 and the
+  worksheet's cross-lever section rather than exercised here.

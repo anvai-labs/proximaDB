@@ -497,6 +497,74 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             self.assertIsNone(server.log_file)
             self.assertTrue(handle.closed)
 
+    def test_resolve_dataset_sift_preserves_query_alignment_on_skipped_truth(
+        self,
+    ) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "sift_base.fvecs"
+            query = root / "sift_query.fvecs"
+            gt = root / "sift_groundtruth.ivecs"
+
+            def write_fvecs(path: Path, rows: list[list[float]]) -> None:
+                with path.open("wb") as out:
+                    for vec in rows:
+                        out.write(struct.pack("<i", len(vec)))
+                        out.write(struct.pack(f"<{len(vec)}f", *vec))
+
+            def write_ivecs(path: Path, rows: list[list[int]]) -> None:
+                with path.open("wb") as out:
+                    for ids in rows:
+                        out.write(struct.pack("<i", len(ids)))
+                        out.write(struct.pack(f"<{len(ids)}i", *ids))
+
+            # 3 slices of 4 rows (A=[0..3], B=[4..7], C=[8..11]) + 1 delta = 13.
+            write_fvecs(base, [[float(i), 0.0] for i in range(13)])
+            write_fvecs(
+                query,
+                [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [9.0, 0.0], [10.0, 0.0]],
+            )
+            # Query 0 has NO slice-A neighbor; queries 1 & 2 have v1 and v2.
+            write_ivecs(
+                gt,
+                [
+                    [5, 6, 7, 8],
+                    [1, 5, 6, 7],
+                    [2, 5, 6, 7],
+                    [9, 5, 6, 7],
+                    [10, 5, 6, 7],
+                ],
+            )
+
+            args = mock.MagicMock()
+            args.synthetic = False
+            args.sift_dir = root
+            args.base_path = None
+            args.query_path = None
+            args.groundtruth_path = None
+            args.queries = 3
+            args.top_k = 1
+
+            dataset = bed.resolve_dataset(
+                args, rows_per_tenant=4, delta_rows=1, dry_run=False
+            )
+            self.assertEqual(dataset["skipped_no_truth"]["A"], 1)
+            self.assertEqual(dataset["truth"]["A"], [set(), {"v1"}, {"v2"}])
+            # Keepalive queries come strictly after the measured query slice.
+            self.assertEqual(dataset["keepalive_queries"], [[9.0, 0.0], [10.0, 0.0]])
+
+            outcomes = [
+                bed.QueryOutcome(1.0, 0, 0, ["v0"], None),
+                bed.QueryOutcome(1.0, 0, 0, ["v1"], None),
+                bed.QueryOutcome(1.0, 0, 0, ["v2"], None),
+            ]
+            recall = bed.recall_for(outcomes, dataset["truth"]["A"])
+            self.assertEqual(recall["compared"], 2)
+            self.assertEqual(recall["hits"], 2)
+            self.assertEqual(recall["recall"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
