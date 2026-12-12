@@ -42,6 +42,31 @@ const MISSING_DOCS: &str = "missing_docs";
 /// An object id no collection has.
 const MISSING_OBJECT_ID: &str = "987654321";
 
+/// A fresh TempDir does not isolate the process-wide WAL. On the next Tokio
+/// runtime a reused collection id can pick up the prior server's buffered rows
+/// or its closed manifest channel. Isolate the Flight write and restart tests
+/// while keeping both generations of the deliberate restart together.
+fn run_fixture_process(test: &str) -> bool {
+    const FIXTURE: &str = "TENANT_SCOPE_FIXTURE";
+    if std::env::var(FIXTURE).as_deref() == Ok(test) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test])
+        .env(FIXTURE, test)
+        .output()
+        .expect("start isolated tenant fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "{test} fixture exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
+
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
     let port = listener.local_addr().expect("local_addr").port();
@@ -2126,6 +2151,9 @@ async fn catalog_entries_introspection_and_lifecycle_are_tenant_scoped() {
 /// columns and rows across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped() {
+    if run_fixture_process("iceberg_catalog_alter_truncate_and_restart_are_tenant_scoped") {
+        return;
+    }
     let server = Server::start().await.expect("server start");
     let rest_for = |server: &Server| Rest {
         http: reqwest::Client::builder()
@@ -2755,6 +2783,9 @@ async fn flight_compact_collection_payload_carries_provenance() {
 /// target even while another tenant holds a collection of the same name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
+    if run_fixture_process("scoped_discovery_and_flight") {
+        return Ok(());
+    }
     use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, StringArray, types::Float32Type};
     use reqwest::{Method, StatusCode};
     use std::sync::Arc;
