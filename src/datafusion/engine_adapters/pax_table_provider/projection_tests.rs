@@ -282,7 +282,7 @@ async fn scoped_provider_rejects_mixed_blocks() {
     let _reset = ResetGate;
     let tmp = tempfile::tempdir().unwrap();
     let mut writer = PaxSegmentWriter::new(
-        &tmp.path().join("mixed.pax"),
+        tmp.path().join("mixed.pax"),
         BlockMode::Pax,
         BlockCompression::None,
         "docs",
