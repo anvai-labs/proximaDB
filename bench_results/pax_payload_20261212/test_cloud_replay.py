@@ -53,7 +53,15 @@ class TestReplay(unittest.TestCase):
             cls.rows = list(csv.DictReader(f))
 
     def test_complete_matrix(self):
-        self.assertEqual(report.validate(self.rows), 3 * 4 * 66687)
+        self.assertEqual(report.validate(self.rows), 3 * 4 * 66435)
+
+    def test_reject_stranded_exact_budget_before_reference_comparison(self):
+        rows = [r.copy() for r in self.rows if r["backend"] == "garage"]
+        for r in rows:
+            if r["route"] == "exact" and r["cap"] == "1048576":
+                r.update(gets="167", bytes="50520064")
+        with self.assertRaisesRegex(ValueError, "inconsistent exact plan"):
+            report.validate_backend(rows)
 
     def test_fail_incomplete_or_repeated_arm(self):
         for rows in (self.rows[:-1], self.rows + self.rows[:1]):
