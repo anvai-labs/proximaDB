@@ -1000,6 +1000,14 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
     eprintln!("✓ external Iceberg engines read both snapshots and rediscover the retained pin");
 }
 
+fn check_score_bag(actual: &serde_json::Value, expected: &[Option<i64>]) {
+    let mut scores: Vec<Option<i64>> = serde_json::from_value(actual.clone()).expect("score array");
+    let mut oracle = expected.to_vec();
+    scores.sort_unstable();
+    oracle.sort_unstable();
+    assert_eq!(scores, oracle, "consumer rows differ from pgwire");
+}
+
 /// The producer supplies an independently enrolled local table directory and
 /// pgwire row oracle. The external consumer owns its run records and reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1019,6 +1027,8 @@ async fn published_pins_replay_in_pgdatalake() {
     let client = connect_pg(&server).await;
     let state = TempDir::new().expect("consumer assignments");
     let table = "embedded_catalog_events";
+    let mut first_publication = None;
+    let mut pins = std::collections::HashSet::new();
     client
         .simple_query(&format!(
             "CREATE TABLE {table} (id INT PRIMARY KEY, score BIGINT)"
@@ -1071,10 +1081,42 @@ async fn published_pins_replay_in_pgdatalake() {
             "external reader: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        eprintln!(
-            "pgdatalake receipt {}",
-            String::from_utf8_lossy(&result.stdout)
-        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&result.stdout).expect("one pgdatalake JSON receipt");
+        let metadata = &load["metadata"];
+        let uuid = metadata["table-uuid"].as_str().expect("published UUID");
+        let pin = metadata["current-snapshot-id"]
+            .as_i64()
+            .expect("published pin")
+            .to_string();
+        assert!(pins.insert(pin.clone()), "expected a fresh pin");
+        assert_eq!(receipt["generation"], index + 1);
+        assert_eq!(receipt["uuid"], uuid);
+        assert_eq!(receipt["record"]["table_uuid"], uuid);
+        assert_eq!(receipt["record"]["snapshot_id"], pin);
+        check_score_bag(&receipt["pgwire_and_native_rows"], &rows);
+        if index == 0 {
+            assert_eq!(
+                receipt["missing_resource_errors"],
+                serde_json::json!(["NoSuchNamespaceException", "NoSuchTableException"])
+            );
+            assert!(matches!(
+                receipt["other_tenant_status"].as_u64(),
+                Some(403 | 404)
+            ));
+            first_publication = Some((uuid.to_owned(), pin, rows));
+        } else {
+            let (first_uuid, first_pin, first_rows) = first_publication.as_ref().unwrap();
+            assert_eq!(uuid, first_uuid);
+            if index == 1 {
+                check_score_bag(&receipt["retained_parent_rows"], first_rows);
+            } else {
+                assert_eq!(&receipt["expired_pin"], first_pin);
+                assert_eq!(receipt["damaged_head_status"], 500);
+                check_score_bag(&receipt["recovered_rows"], &rows);
+            }
+        }
+        eprintln!("pgdatalake receipt {receipt}");
     }
 }
 

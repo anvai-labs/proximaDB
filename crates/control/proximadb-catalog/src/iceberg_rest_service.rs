@@ -532,8 +532,8 @@ impl IcebergErrorResponse {
         Self {
             error: IcebergError {
                 message: message.into(),
-                error_type: "ServiceUnavailableException".to_string(),
-                code: 503,
+                error_type: "InternalServerError".to_string(),
+                code: 500,
                 stack: vec![],
             },
         }

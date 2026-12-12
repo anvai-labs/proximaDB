@@ -671,3 +671,12 @@ async fn load_table_serves_engine_published_metadata_verbatim() {
         .expect("a legacy Parquet layout can exist without an Iceberg head");
     assert_eq!(legacy_location, empty_location);
 }
+
+#[test]
+fn damaged_metadata_is_an_internal_error() {
+    use proximadb_catalog::iceberg_rest_service::IcebergErrorResponse;
+
+    let body = serde_json::to_value(IcebergErrorResponse::internal("damaged metadata")).unwrap();
+    assert_eq!(body["error"]["code"], 500);
+    assert_eq!(body["error"]["type"], "InternalServerError");
+}
