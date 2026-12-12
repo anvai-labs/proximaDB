@@ -39,7 +39,7 @@
 // Import from sibling submodules (now in parent mod.rs)
 // These are declared in the parent module's mod.rs
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::ReadContext;
 use proximadb_records::ProximaRecord;
@@ -1438,6 +1438,50 @@ impl VectorOperationsService {
             .await?
             .to_string();
 
+        let collection = self.get_or_load_collection(&collection_id).await?;
+        anyhow::ensure!(
+            collection.id == collection_id,
+            "collection changed before scan"
+        );
+        self.list_resolved_records(&collection, tenant_context)
+            .await
+    }
+
+    async fn exact_collection(
+        &self,
+        expected: &str,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<Arc<Collection>> {
+        if let Some(manager) = &self.tenant_manager {
+            let tenant = tenant_context.context("tenant context required for collection")?;
+            anyhow::ensure!(
+                manager.is_tenant_active(&tenant.tenant_id),
+                "inactive tenant"
+            );
+        }
+        self.collection_resolver()
+            .get_exact_collection(expected, tenant_context.map(|ctx| ctx.tenant_id.as_str()))
+            .await
+    }
+
+    /// Maintenance already resolved a specific collection. An id must not be
+    /// reinterpreted as a same-tenant numeric name before scanning records.
+    pub(crate) async fn list_all_records_by_id(
+        &self,
+        expected: &str,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<Vec<ProximaRecord>> {
+        let collection = self.exact_collection(expected, tenant_context).await?;
+        self.list_resolved_records(&collection, tenant_context)
+            .await
+    }
+
+    async fn list_resolved_records(
+        &self,
+        collection: &Collection,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<Vec<ProximaRecord>> {
+        let collection_id = collection.id.clone();
         // WAL/memtable (unflushed) + flushed storage. Storage is best-effort:
         // an engine that doesn't implement read_all_records returns empty.
         //
@@ -1453,7 +1497,6 @@ impl VectorOperationsService {
         // typed identity used by flush and point lookup. Manually composing
         // `base/{object_id}/data` here orphaned every account-rooted segment
         // from scans after a real flush.
-        let collection = self.get_or_load_collection(&collection_id).await?;
         let assignment = collection.storage_assignment.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "collection '{}' has no catalog storage assignment",
@@ -1465,7 +1508,10 @@ impl VectorOperationsService {
                 assignment,
                 &collection_id,
             );
-        let engine = self.get_engine_for_collection(&collection_id).await?;
+        let engine = self
+            .collection_resolver()
+            .engine_for_record(collection)
+            .await?;
         let storage_records = engine
             .read_all_records(&collection_id, Some(&storage_url))
             .await?;
@@ -1545,6 +1591,27 @@ impl VectorOperationsService {
             .await?
             .to_string();
 
+        self.delete_resolved_records(collection_id, record_ids, tenant_context)
+            .await
+    }
+
+    /// Discovery may only tombstone rows in the exact collection it scanned.
+    pub(crate) async fn delete_records_by_id(
+        &self,
+        expected: &str,
+        record_ids: Vec<String>,
+    ) -> Result<BatchOperationResult> {
+        let collection = self.exact_collection(expected, None).await?;
+        self.delete_resolved_records(collection.id.clone(), record_ids, None)
+            .await
+    }
+
+    async fn delete_resolved_records(
+        &self,
+        collection_id: String,
+        record_ids: Vec<String>,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
         if record_ids.is_empty() {
             return Ok(BatchOperationResult::success(
                 Vec::new(),
@@ -2102,7 +2169,7 @@ impl VectorOperationsService {
         if !self.axis_runtime_enabled {
             return Ok(false);
         }
-        let collection = self.get_or_load_collection(collection_id).await?;
+        let collection = self.exact_collection(collection_id, None).await?;
         if !collection_uses_axis_indexes(true, &collection) {
             return Ok(false);
         }
@@ -6088,6 +6155,75 @@ mod index_first_search_tests {
         ));
 
         Ok((service, temp_dir))
+    }
+
+    #[tokio::test]
+    async fn exact_maintenance_id_cannot_be_shadowed_or_rebound_after_drop() -> Result<()> {
+        let (service, _tmp) = create_test_service().await?;
+        let tenant = crate::storage::tenant::TenantContext::for_tenant_id("acme");
+        let other = crate::storage::tenant::TenantContext::for_tenant_id("globex");
+        let config = |name| crate::proto::proximadb_v1::CollectionConfig {
+            name,
+            dimension: 3,
+            ..Default::default()
+        };
+        let primary = service
+            .collection_port
+            .create_collection(config("docs".into()), Some("acme"))
+            .await?;
+        let shadow = service
+            .collection_port
+            .create_collection(config(format!("default.{}", primary.id)), Some("acme"))
+            .await?;
+        assert_ne!(primary.id, shadow.id);
+        // The ordinary tenant name API resolves the numeric name first.
+        assert_eq!(
+            service
+                .collection_port
+                .get_collection(&primary.id, Some("acme"))
+                .await?
+                .unwrap()
+                .id,
+            shadow.id
+        );
+        assert_eq!(
+            service
+                .exact_collection(&primary.id, Some(&tenant))
+                .await?
+                .id,
+            primary.id
+        );
+        assert!(
+            service
+                .exact_collection(&primary.id, Some(&other))
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .collection_port
+                .delete_collection("docs", Some("acme"))
+                .await?
+        );
+        assert!(
+            service
+                .list_all_records_by_id(&primary.id, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .delete_records_by_id(&primary.id, vec!["v1".into()])
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .exact_collection(&shadow.id, Some(&tenant))
+                .await
+                .is_ok()
+        );
+        Ok(())
     }
 
     fn cache_test_collection(

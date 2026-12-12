@@ -241,10 +241,8 @@ impl SnapshotPublishCoordinator {
         tenant: &str,
         collection_id: &str,
     ) -> Result<Option<CatalogProjection>> {
-        let (catalog, key) = self
-            .catalog_manager
-            .resolve_table_scoped_exact(name, Some(tenant))
-            .await?;
+        let catalog = self.catalog_manager.default_catalog().await?;
+        let key = proximadb_catalog::collection_keys::collection_key(name, tenant);
         if !catalog.table_exists(&key).await? {
             return Ok(None);
         }
@@ -428,6 +426,18 @@ mod tests {
             .unwrap();
         assert_eq!(projection.freshness_state, ProjectionFreshnessState::Fresh);
         assert!(coord.active_projection("20001").await?.is_none());
+        assert!(
+            coord
+                .active_projection_for_tenant("acme.default.orders", "acme", "10001")
+                .await?
+                .is_some()
+        );
+        assert!(
+            coord
+                .active_projection_for_tenant("acme.default.orders", "globex", "10001")
+                .await?
+                .is_none()
+        );
 
         // Reproduce a stale writer between reading the schema and publishing.
         let key = collection_key("orders", "acme");

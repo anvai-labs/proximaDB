@@ -199,8 +199,8 @@ mod tests {
         ("src/services/discovery/executor.rs", 1, "unit test"),
         (
             "src/services/snapshot/coordinator.rs",
-            3,
-            "background discovery resolves an exact collection id, plus two test calls",
+            4,
+            "background discovery by id, route health by tenant key and id, plus two test calls",
         ),
         (
             "src/storage/persistence/write_ahead_log/mod.rs",

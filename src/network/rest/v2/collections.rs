@@ -3679,7 +3679,7 @@ pub async fn post_collection_recluster_v2(
         let storage_tenant = crate::storage::tenant::TenantContext::from(&tenant);
         let records = state
             .vector_operations_service
-            .list_all_records_with_tenant_context(&internal_id, Some(&storage_tenant))
+            .list_all_records_by_id(&internal_id, Some(&storage_tenant))
             .await
             .map_err(|e| ApiError::Internal(format!("Failed to list records: {}", e)))?;
 
