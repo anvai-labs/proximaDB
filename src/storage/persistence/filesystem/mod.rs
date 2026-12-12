@@ -1489,31 +1489,36 @@ impl FilesystemFactory {
         //     directly, bypassing this method, so it cannot double-merge either;
         //   * the DataFusion PAX adapter is the one production caller, and it
         //     currently pays one billed GET per surviving block.
-        let plan =
-            proximadb_storage_filesystem_types::read_ranges_plan::coalesce_ranges_with_mapping(
-                &ranges,
-                Some(policy),
-            )?;
-        let mut buffers = Vec::with_capacity(plan.physical.len());
-        for physical in &plan.physical {
-            buffers.push(
-                fs.read_range(path, physical.start, physical.end - physical.start)
-                    .await?,
-            );
+        // A wave is one set of already-pruned extents for the same object.
+        // Keep legacy execution serial unless the operator opts into bounded
+        // growth. In particular, a missing or invalid budget must not opt in.
+        let budget = range_growth_budget(
+            std::env::var("PROXIMADB_FS_READ_RANGES_GROWTH_BYTES")
+                .ok()
+                .as_deref(),
+        );
+        // An encrypted ranged read can materialize the whole object. Use
+        // the backend's one-decryption batch path instead of parallel copies.
+        if budget.is_some() && self.config.global_options.encryption.is_some() {
+            if ranges.iter().any(|r| r.start > r.end) {
+                return Err(FilesystemError::InvalidOperation(
+                    "inverted byte range".into(),
+                ));
+            }
+            return fs.read_ranges(path, ranges).await;
         }
-        Ok(plan
-            .mapping
-            .iter()
-            .map(|slice| match slice.physical {
-                Some(idx) => {
-                    proximadb_storage_filesystem_types::read_ranges_plan::slice_from_physical(
-                        &buffers[idx],
-                        *slice,
-                    )
-                }
-                None => Vec::new(),
-            })
-            .collect())
+        let inflight = budget.map_or(1, |_| {
+            proximadb_storage_filesystem_types::read_ranges_prefetch_inflight(url)
+        });
+        proximadb_storage_filesystem_types::read_budgeted_ranges(
+            fs.as_ref(),
+            path,
+            &ranges,
+            policy,
+            budget.unwrap_or(u64::MAX),
+            inflight,
+        )
+        .await
     }
 
     /// Range-merging policy for `url`, or `None` to issue one request per range.
@@ -2194,11 +2199,26 @@ fn resolve_range_coalesce_policy(
     })
 }
 
+/// Only consulted when the existing gap gate has admitted a coalescing plan.
+fn range_growth_budget(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse().ok()
+}
+
 #[cfg(test)]
 mod range_coalesce_gate_tests {
     use super::resolve_range_coalesce_policy;
 
     const AZURE_MAX: u64 = 4 * 1024 * 1024;
+
+    #[test]
+    fn explicit_zero_growth_differs_from_an_absent_or_invalid_budget() {
+        use super::range_growth_budget;
+        assert_eq!(range_growth_budget(None), None);
+        assert_eq!(range_growth_budget(Some("malformed")), None);
+        assert_eq!(range_growth_budget(Some("-1")), None);
+        assert_eq!(range_growth_budget(Some("0")), Some(0));
+        assert_eq!(range_growth_budget(Some(" 8192 ")), Some(8192));
+    }
 
     /// Unset must be OFF, so an un-gated deployment issues exactly the requests
     /// it issues today.
