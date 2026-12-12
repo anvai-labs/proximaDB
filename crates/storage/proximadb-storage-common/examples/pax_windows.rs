@@ -128,6 +128,15 @@ fn main() -> Result<()> {
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("supply SIFT directory"))?;
     let million = std::env::args().any(|arg| arg == "--million");
+    let replay = std::env::args().any(|arg| arg == "--cloud-fixture");
+    ensure!(
+        !replay
+            || !std::env::args().any(|arg| matches!(
+                arg.as_str(),
+                "--million" | "--workloads" | "--growth-sweep" | "--rotate"
+            )),
+        "use --cloud-fixture alone for the 100k SIFT replay"
+    );
     let rows = if million { 1_000_000 } else { 100_000 };
     let mut base = load(&format!("{root}/sift_base.fvecs"), rows)?;
     let mut queries = load(&format!("{root}/sift_query.fvecs"), QUERIES)?;
@@ -159,6 +168,10 @@ fn main() -> Result<()> {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     let store = InMemory::new();
+    if replay {
+        std::fs::create_dir_all("target/pax-cloud")?;
+        std::fs::write("target/pax-cloud/vectors.f32", &raw)?;
+    }
     let key = Path::from("experiment/f32");
     futures::executor::block_on(store.put(&key, raw.into()))?;
     let refs: Vec<_> = base.iter().map(|r| Some(r.as_slice())).collect();
@@ -205,7 +218,9 @@ fn main() -> Result<()> {
     } else {
         ""
     };
-    println!("query,route,policy,gets,bytes,fetch_decode_us,hits_at_10{suffix}");
+    if !replay {
+        println!("query,route,policy,gets,bytes,fetch_decode_us,hits_at_10{suffix}");
+    }
     for (qid, q) in queries.iter().enumerate() {
         let exact: Vec<_> = base
             .iter()
@@ -230,6 +245,17 @@ fn main() -> Result<()> {
             128,
         );
         let shortlist_us = shortlist_start.elapsed().as_micros();
+        if replay {
+            println!(
+                "{}",
+                shortlist
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            continue;
+        }
         if workloads {
             let score = |id| {
                 let codes = sq.row_codes(id).expect("present");

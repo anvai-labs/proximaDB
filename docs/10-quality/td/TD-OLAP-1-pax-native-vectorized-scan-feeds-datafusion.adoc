@@ -33,6 +33,26 @@ bytes. Test eviction, scope separation, unsupported shapes and fallback. Reuse
 the existing filesystem accounting and tenant cache. Opt out by omitting the
 provider budget. Do not promote SST winner reads or change default routing here.
 
+=== Evidence and remaining gates
+
+The explicit provider now accepts an opt-in `with_text_projection_cache`
+budget. The link:../../../bench_results/pax_payload_20261212/CLOUD.md[local emulator replay]
+compares the full and projected reads at the same gap policy. With zero
+growth a warm title requires 1,915 bytes across 20 requests. The warm full
+control merges contiguous blocks into one 812,313-byte read. At 1 MiB growth
+the projected read also uses one request but transfers 771,147 bytes. The
+75% byte reduction is conditional on the read policy. It does not imply a
+latency win.
+
+Keep the cache opt-in. Before generalizing, compare a contiguous full read
+with a projection using the physical range count, selected bytes and observed
+latency for each store. Measure cold metadata validation separately. Replay
+sparse winner sets, dense filtered scans and adjacent narrow stripes against
+real providers with the same logical results and cost accounting before
+choosing defaults. The vector probes in the replay measure range delivery
+only. SST winner integration, governed SQL and pgdatalake snapshot validation
+remain separate gates.
+
 == History (shipped)
 
 * **Slice 1 (2026-07-06):** `src/datafusion/engine_adapters/pax_adapter.rs` `PaxSplitReader` (the 7th
