@@ -2799,6 +2799,22 @@ pub trait Catalog: Send + Sync {
         to: &TableIdentifier,
     ) -> anyhow::Result<()>;
 
+    /// Publish a projection onto the current schema only if the observed
+    /// table and backing collection are still present. Both checks and the
+    /// update must execute under the catalog's writer lock.
+    async fn publish_projection(
+        &self,
+        _identifier: &TableIdentifier,
+        _object_id: u64,
+        _collection_id: Option<&str>,
+        _projection: CatalogProjection,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "catalog '{}' does not support conditional projection updates",
+            self.name()
+        )
+    }
+
     /// Move and optionally update the same table in one catalog operation.
     /// A backend without this ability must not emulate it with two commits.
     async fn rename_table_with_schema(

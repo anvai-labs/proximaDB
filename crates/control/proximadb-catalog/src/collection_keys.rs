@@ -165,11 +165,22 @@ pub async fn misplaced_collection_entries(
     if !catalog.namespace_exists(&default_namespace).await? {
         tables.extend(catalog.list_tables(&default_namespace).await?);
     }
+    let mut claimed_ids = std::collections::HashMap::new();
     for at in tables {
         let schema = catalog.get_table(&at).await?;
         let Some(collection_id) = schema.properties.get(COLLECTION_ID_PROPERTY) else {
             continue;
         };
+        // Even two correctly scoped names are unsafe if they point at the
+        // same physical id. A crash between writing a new native name and
+        // deleting the old shadow can leave just such a pair.
+        if let Some(previous) = claimed_ids.insert(collection_id.clone(), at.clone())
+            && previous != at
+        {
+            anyhow::bail!(
+                "duplicate collection id {collection_id} at '{previous}' and '{at}'; reconcile the duplicate catalog rows before startup or migration"
+            );
+        }
         let Some(name) = schema.properties.get(COLLECTION_NAME_PROPERTY) else {
             // Review F7: a collection entry with no recorded name cannot be
             // keyed and is invisible to its owner — refuse boot, with a
@@ -558,6 +569,30 @@ mod tests {
 
     /// Review F5: a re-key is a move, not a schema change — the entry's
     /// recorded timestamps survive it.
+    #[tokio::test]
+    async fn duplicate_collection_ids_are_never_served_or_rekeyed() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let catalog = native_catalog(&tmp).await;
+        for tenant in ["acme", "globex"] {
+            let key = collection_key("docs", tenant);
+            write_entry(
+                &catalog,
+                &key,
+                "docs",
+                "71",
+                Some(&format!("tenant:{tenant}")),
+            )
+            .await;
+        }
+        let error = ensure_collection_entries_keyed(&catalog).await.unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate collection id 71"),
+            "{error}"
+        );
+        assert!(rekey_collection_entries(&catalog).await.is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rekey_preserves_the_recorded_timestamps() {
         let tmp = tempfile::tempdir().expect("tempdir");

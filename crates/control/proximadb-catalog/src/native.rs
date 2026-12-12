@@ -2350,6 +2350,27 @@ impl Catalog for NativeCatalog {
         Ok(meta.schema)
     }
 
+    async fn publish_projection(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: u64,
+        collection_id: Option<&str>,
+        projection: crate::CatalogProjection,
+    ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        let mut row = self.load_table(identifier).await?;
+        crate::schema::publish_projection_if_current(
+            &mut row.schema,
+            object_id,
+            collection_id,
+            projection,
+        )?;
+        self.save_table(&row).await?;
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+        Ok(())
+    }
+
     async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
         self.rename_table_with_schema(from, to, None).await
     }
@@ -2378,6 +2399,40 @@ impl Catalog for NativeCatalog {
             self.mint_table_identity(to, &mut schema);
             self.persist_identity_high_water().await?;
             moved.schema = schema;
+        }
+        if from.namespace != to.namespace
+            && moved.schema.stable_namespace_id.is_some()
+            && let Some(account) = self.get_namespace(&to.namespace).await?.account_id
+        {
+            // Native namespaces are recovered lazily on first row read.
+            // Seed the destination from an existing sibling before minting
+            // a logical namespace id. Physical paths stay in the layout.
+            let namespace_key = to.namespace.join(".");
+            if !self.namespace_registry.contains_key(&namespace_key) {
+                for sibling in self.list_tables(&to.namespace).await? {
+                    if self
+                        .load_table(&sibling)
+                        .await?
+                        .schema
+                        .stable_namespace_id
+                        .is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+            if let Some((_, namespace_id, _)) = self
+                .resolve_typed_triple(
+                    &account,
+                    &namespace_key,
+                    None,
+                    moved.schema.stable_collection_id,
+                )
+                .await?
+            {
+                moved.schema.stable_namespace_id = Some(namespace_id);
+                self.persist_identity_high_water().await?;
+            }
         }
         moved.schema.name = to.name.clone();
         moved.updated_at = proximadb_kernel::time::now_unix_ms();

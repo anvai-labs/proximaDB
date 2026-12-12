@@ -2416,6 +2416,28 @@ impl Catalog for SystemCatalog {
         self.require_table(identifier)
     }
 
+    async fn publish_projection(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: u64,
+        collection_id: Option<&str>,
+        projection: proximadb_catalog::CatalogProjection,
+    ) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let mut schema = self.require_table(identifier)?;
+        proximadb_catalog::schema::publish_projection_if_current(
+            &mut schema,
+            object_id,
+            collection_id,
+            projection,
+        )?;
+        self.commit_locked(CatalogDelta::UpsertTable {
+            identifier: identifier.clone(),
+            schema: Box::new(schema),
+        })
+        .await
+    }
+
     async fn confirm_pending_publication(&self) -> Result<()> {
         let Some(cfg) = &self.snapshot else {
             return Ok(());

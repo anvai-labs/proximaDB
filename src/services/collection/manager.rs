@@ -3977,17 +3977,35 @@ impl CollectionService {
             // Legacy adopted rows predate the marker and still have distinct
             // table and backing collection ids and no reserved oid column.
             const ADOPTED: &str = "collection.adopted_table";
-            if existing.properties.contains_key("collection.id")
+            let adopted = existing.properties.contains_key("collection.id")
                 && (existing.properties.contains_key(ADOPTED)
                     || (existing.object_id.is_some()
                         && existing.object_id != collection.id.parse().ok()
                         && !existing
                             .columns
                             .iter()
-                            .any(|col| col.id == 0 && col.name == "oid")))
-            {
+                            .any(|col| col.id == 0 && col.name == "oid")));
+            // A metadata-only update must not regenerate layouts or erase
+            // projections (including the discovery snapshot), primary-pod
+            // placement, and other metadata owned by the catalog.
+            let metadata_only = existing.properties.contains_key("collection.id")
+                && typed_identity.is_none()
+                && existing
+                    .properties
+                    .get("collection.config_json")
+                    .and_then(|json| serde_json::from_str::<CollectionConfig>(json).ok())
+                    .is_some_and(|mut old| {
+                        old.name.clone_from(&config.name);
+                        old.description.clone_from(&config.description);
+                        old.tags.clone_from(&config.tags);
+                        old.owner.clone_from(&config.owner);
+                        old == *config
+                    });
+            if adopted || metadata_only {
                 existing.properties.extend(schema.properties);
-                existing.properties.insert(ADOPTED.into(), "true".into());
+                if adopted {
+                    existing.properties.insert(ADOPTED.into(), "true".into());
+                }
                 existing.updated_at_ms = collection.updated_at;
                 return Self::replace_collection_schema(
                     catalog.as_ref(),
@@ -4834,83 +4852,119 @@ mod tests {
     async fn rejected_collection_rename_keeps_the_original_key_and_schema() -> Result<()> {
         use proximadb_catalog::collection_keys::{collection_key, ensure_collection_entries_keyed};
 
-        let service = crate::testing::collection_service_in_tempdir().await?;
-        let catalog = catalog_of(&service).await?;
-        let source = "ns1.old";
-        let target = "ns2.new";
-        let tenant = "acme";
-        for name in [source, "ns2.sibling"] {
-            let created = service
-                .create_collection_for_request(
-                    &collection_config(name),
-                    proximadb_tenant::RequestTenant::Named(tenant),
+        for native in [false, true] {
+            let service = if native {
+                crate::testing::collection_service_on_native_catalog().await?
+            } else {
+                crate::testing::collection_service_in_tempdir().await?
+            };
+            let catalog = catalog_of(&service).await?;
+            let source = "ns1.old";
+            let target = "ns2.new";
+            let tenant = "acme";
+            for name in [source, "ns2.sibling"] {
+                let created = service
+                    .create_collection_for_request(
+                        &collection_config(name),
+                        proximadb_tenant::RequestTenant::Named(tenant),
+                    )
+                    .await?;
+                assert!(created.success, "{created:?}");
+            }
+            let from = collection_key(source, tenant);
+            let to = collection_key(target, tenant);
+            let original = catalog.get_table(&from).await?;
+            catalog
+                .publish_projection(
+                    &from,
+                    original.object_id.context("object id")?,
+                    original.properties.get("collection.id").map(String::as_str),
+                    proximadb_catalog::CatalogProjection::rebuildable(
+                        "retained",
+                        proximadb_catalog::CatalogProjectionKind::VectorAnn,
+                        "primary",
+                    ),
                 )
                 .await?;
-            assert!(created.success, "{created:?}");
-        }
-        let from = collection_key(source, tenant);
-        let to = collection_key(target, tenant);
-        let original = catalog.get_table(&from).await?;
-        let invalid = CollectionConfig {
-            name: target.into(),
-            filterable_columns: vec![crate::proto::proximadb_v1::FilterableColumnSpec {
-                name: "embedding".into(),
+            let invalid = CollectionConfig {
+                name: target.into(),
+                filterable_columns: vec![crate::proto::proximadb_v1::FilterableColumnSpec {
+                    name: "embedding".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let error = service
-            .update_collection(source, Some(invalid))
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("Duplicate column name"),
-            "{error:#}"
-        );
-        assert!(!catalog.table_exists(&to).await?);
-        assert_eq!(
-            catalog.get_table(&from).await?.object_id,
-            original.object_id
-        );
-        ensure_collection_entries_keyed(catalog.as_ref()).await?;
+            };
+            let error = service
+                .update_collection(source, Some(invalid))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Duplicate column name"),
+                "{error:#}"
+            );
+            assert!(!catalog.table_exists(&to).await?);
+            assert_eq!(
+                catalog.get_table(&from).await?.object_id,
+                original.object_id
+            );
+            ensure_collection_entries_keyed(catalog.as_ref()).await?;
 
-        // A valid rename into the existing namespace must survive the next
-        // partial write and retain the physical layout's typed path.
-        let valid = CollectionConfig {
-            name: target.into(),
-            ..Default::default()
-        };
-        assert!(
-            service
-                .update_collection(source, Some(valid))
-                .await?
-                .success
-        );
-        let patch = CollectionConfig {
-            description: Some("renamed".into()),
-            ..Default::default()
-        };
-        assert!(
-            service
-                .update_collection(target, Some(patch))
-                .await?
-                .success
-        );
-        let updated = catalog.get_table(&to).await?;
-        assert!(!catalog.table_exists(&from).await?);
-        assert_eq!(updated.object_id, original.object_id);
-        assert_eq!(
-            serde_json::to_value(&updated.storage_layouts)?,
-            serde_json::to_value(&original.storage_layouts)?
-        );
-        assert_eq!(
-            updated.stable_namespace_id,
-            catalog
-                .get_table(&collection_key("ns2.sibling", tenant))
-                .await?
-                .stable_namespace_id
-        );
-        ensure_collection_entries_keyed(catalog.as_ref()).await?;
+            // A valid rename into the existing namespace must survive the next
+            // partial write and retain the physical layout's typed path.
+            let valid = CollectionConfig {
+                name: target.into(),
+                ..Default::default()
+            };
+            assert!(
+                service
+                    .update_collection(source, Some(valid))
+                    .await?
+                    .success
+            );
+            let patch = CollectionConfig {
+                description: Some("renamed".into()),
+                ..Default::default()
+            };
+            assert!(
+                service
+                    .update_collection(target, Some(patch))
+                    .await?
+                    .success
+            );
+            let catalog = if native {
+                let reopened = crate::catalog::CatalogManager::new();
+                reopened
+                    .create_native_catalog(
+                        "default",
+                        &format!("file://{}", service.temp_dir.path().display()),
+                    )
+                    .await?;
+                reopened.default_catalog().await?
+            } else {
+                catalog
+            };
+            let updated = catalog.get_table(&to).await?;
+            assert!(
+                updated
+                    .projections
+                    .iter()
+                    .any(|projection| projection.name == "retained")
+            );
+            assert!(!catalog.table_exists(&from).await?);
+            assert_eq!(updated.object_id, original.object_id);
+            assert_eq!(
+                serde_json::to_value(&updated.storage_layouts)?,
+                serde_json::to_value(&original.storage_layouts)?
+            );
+            assert_eq!(
+                updated.stable_namespace_id,
+                catalog
+                    .get_table(&collection_key("ns2.sibling", tenant))
+                    .await?
+                    .stable_namespace_id
+            );
+            ensure_collection_entries_keyed(catalog.as_ref()).await?;
+        }
         Ok(())
     }
 

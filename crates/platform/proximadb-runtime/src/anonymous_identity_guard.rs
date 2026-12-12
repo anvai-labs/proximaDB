@@ -106,11 +106,6 @@ mod tests {
             1,
             "resolve_table_scoped's own base resolution before tenant prefixing",
         ),
-        (
-            "src/catalog/index_location_resolver.rs",
-            1,
-            "storage path resolution for a collection id already resolved by its caller",
-        ),
         ("src/catalog/mod.rs", 5, "unit tests"),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
@@ -160,6 +155,11 @@ mod tests {
             5,
             "operator-only placement registry (internal)",
         ),
+        (
+            "src/catalog/index_location_resolver.rs",
+            1,
+            "AXIS looks up an exact collection id to resolve its physical index location",
+        ),
         ("src/database.rs", 1, "startup wiring"),
         (
             "src/network/rest/canonical/primary_pod.rs",
@@ -180,7 +180,7 @@ mod tests {
         ),
         (
             "src/services/collection/manager.rs",
-            23,
+            24,
             "collection writer/reader internals including rename between two owner-derived keys; a request-scoped read goes through \
              resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
              the at-rest pass reads every row to write its byte figure (no request reaches it); \

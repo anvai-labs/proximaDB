@@ -258,38 +258,40 @@ impl SnapshotPublishCoordinator {
             .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION))
     }
 
-    /// Find-or-create the discovery projection, apply `mutate`, and persist via
-    /// `Catalog::replace_table` (in place, no drop window — TD-CATREPLACE-1).
+    /// Publish only the discovery projection, conditional on the same table
+    /// and backing collection still owning this catalog key.
     async fn upsert_projection<F>(&self, collection_id: &str, mutate: F) -> Result<()>
     where
         F: FnOnce(&mut CatalogProjection),
     {
-        let (catalog, identifier, mut schema) = self
+        let (catalog, identifier, schema) = self
             .projection_table(collection_id)
             .await?
             .with_context(|| {
                 format!("collection '{collection_id}' is not registered in the catalog; cannot publish discovery snapshot")
             })?;
-        match schema
+        let mut projection = schema
             .projections
-            .iter_mut()
+            .into_iter()
             .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION)
-        {
-            Some(proj) => mutate(proj),
-            None => {
-                let mut proj = CatalogProjection::rebuildable(
+            .unwrap_or_else(|| {
+                CatalogProjection::rebuildable(
                     DISCOVERY_ACTIVE_PROJECTION,
                     CatalogProjectionKind::VectorAnn,
                     collection_id,
-                );
-                mutate(&mut proj);
-                schema.projections.push(proj);
-            }
-        }
-
-        // TD-CATREPLACE-1: replace in place — no drop window (the drop+create
-        // pattern this retires).
-        catalog.replace_table(&identifier, schema).await?;
+                )
+            });
+        mutate(&mut projection);
+        catalog
+            .publish_projection(
+                &identifier,
+                schema
+                    .object_id
+                    .context("discovery target lacks a stable object id")?,
+                schema.properties.get("collection.id").map(String::as_str),
+                projection,
+            )
+            .await?;
         Ok(())
     }
 }
@@ -426,6 +428,33 @@ mod tests {
             .unwrap();
         assert_eq!(projection.freshness_state, ProjectionFreshnessState::Fresh);
         assert!(coord.active_projection("20001").await?.is_none());
+
+        // Reproduce a stale writer between reading the schema and publishing.
+        let key = collection_key("orders", "acme");
+        let mut replacement = catalog.get_table(&key).await?;
+        catalog.drop_table(&key, false).await?;
+        assert!(
+            catalog
+                .publish_projection(&key, 10001, Some("10001"), projection.clone())
+                .await
+                .is_err()
+        );
+        assert!(!catalog.table_exists(&key).await?);
+        replacement.object_id = Some(30001);
+        replacement
+            .properties
+            .insert("collection.id".into(), "30001".into());
+        replacement.projections.clear();
+        catalog.create_table(&key, replacement).await?;
+        assert!(
+            catalog
+                .publish_projection(&key, 10001, Some("10001"), projection)
+                .await
+                .is_err()
+        );
+        let current = catalog.get_table(&key).await?;
+        assert_eq!(current.object_id, Some(30001));
+        assert!(current.projections.is_empty());
         Ok(())
     }
 
