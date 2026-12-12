@@ -4581,8 +4581,10 @@ mod td_collname_boot_check_tests {
     #[tokio::test]
     async fn offline_and_server_catalog_manager_resolve_object_store_urls() {
         let manager = SharedServices::new_catalog_manager().await;
-        let mut storage = crate::core::config::StorageConfig::default();
-        storage.metadata_url = "unconfigured://bucket/catalog".into();
+        let storage = crate::core::config::StorageConfig {
+            metadata_url: "unconfigured://bucket/catalog".into(),
+            ..Default::default()
+        };
         let error = SharedServices::register_default_catalog(&manager, &storage, None)
             .await
             .expect_err("unsupported object-store scheme");
