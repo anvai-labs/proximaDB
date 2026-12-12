@@ -1143,6 +1143,14 @@ impl SingleValueQuery {
         };
 
         // 1. FROM-less one-value queries (SHOW translation or driver session functions).
+        // An unquoted name is folded; a quoted one names exactly what it says.
+        let names = |ident: &Ident, name: &str| {
+            if ident.quote_style.is_some() {
+                ident.value == name
+            } else {
+                ident.value.eq_ignore_ascii_case(name)
+            }
+        };
         if select.from.is_empty() {
             if select.selection.is_some()
                 || distinct
@@ -1171,7 +1179,11 @@ impl SingleValueQuery {
             let Expr::Function(func) = expr else {
                 return None;
             };
-            if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+            if !matches!(func.parameters, FunctionArguments::None)
+                || func.over.is_some()
+                || func.filter.is_some()
+                || !func.within_group.is_empty()
+            {
                 return None;
             }
             let idents: Option<Vec<&Ident>> = func
@@ -1215,30 +1227,28 @@ impl SingleValueQuery {
                 {
                     let (qualified_pg_catalog, fn_ident) = match idents.as_slice() {
                         [name] => (false, *name),
-                        [schema, name] if schema.value.eq_ignore_ascii_case("pg_catalog") => {
-                            (true, *name)
-                        }
+                        [schema, name] if names(schema, "pg_catalog") => (true, *name),
                         _ => return None,
                     };
-                    if fn_ident.value.eq_ignore_ascii_case("version") {
+                    if names(fn_ident, "version") {
                         return Some((
                             Self::Version,
                             alias.unwrap_or_else(|| "version".to_string()),
                         ));
                     }
-                    if fn_ident.value.eq_ignore_ascii_case("current_schema") {
+                    if names(fn_ident, "current_schema") {
                         return Some((
                             Self::CurrentSchema,
                             alias.unwrap_or_else(|| "current_schema".to_string()),
                         ));
                     }
-                    if fn_ident.value.eq_ignore_ascii_case("current_database") {
+                    if names(fn_ident, "current_database") {
                         return Some((
                             Self::CurrentDatabase,
                             alias.unwrap_or_else(|| "current_database".to_string()),
                         ));
                     }
-                    if qualified_pg_catalog && fn_ident.value.eq_ignore_ascii_case("session_user") {
+                    if qualified_pg_catalog && names(fn_ident, "session_user") {
                         return Some((
                             Self::SessionUser,
                             alias.unwrap_or_else(|| "session_user".to_string()),
@@ -1272,14 +1282,6 @@ impl SingleValueQuery {
             })
             .collect();
         let table_parts = table_parts?;
-        // An unquoted name is folded; a quoted one names exactly what it says.
-        let names = |ident: &Ident, name: &str| {
-            if ident.quote_style.is_some() {
-                ident.value == name
-            } else {
-                ident.value.eq_ignore_ascii_case(name)
-            }
-        };
         let is_pg_settings = match table_parts.as_slice() {
             [tbl] => names(tbl, "pg_settings"),
             [schema, tbl] => names(schema, "pg_catalog") && names(tbl, "pg_settings"),
@@ -1288,21 +1290,27 @@ impl SingleValueQuery {
         if !is_pg_settings {
             return None;
         }
-        let allowed_qual = |q: &Ident| -> bool {
-            q.value.eq_ignore_ascii_case("pg_settings")
-                || table_alias
-                    .as_ref()
-                    .is_some_and(|a| q.value.eq_ignore_ascii_case(&a.name.value))
+        let folded = |id: &Ident| {
+            if id.quote_style.is_some() {
+                id.value.clone()
+            } else {
+                id.value.to_ascii_lowercase()
+            }
+        };
+        let allowed_qual = |q: &Ident| match table_alias {
+            Some(alias) => folded(q) == folded(&alias.name),
+            None => names(q, "pg_settings"),
         };
         let is_col = |e: &Expr, expected: &str| -> bool {
             match e {
-                Expr::Identifier(id) => id.value.eq_ignore_ascii_case(expected),
+                Expr::Identifier(id) => names(id, expected),
                 Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                    [q, col] => allowed_qual(q) && col.value.eq_ignore_ascii_case(expected),
+                    [q, col] => allowed_qual(q) && names(col, expected),
                     [s, q, col] => {
-                        s.value.eq_ignore_ascii_case("pg_catalog")
-                            && q.value.eq_ignore_ascii_case("pg_settings")
-                            && col.value.eq_ignore_ascii_case(expected)
+                        table_alias.is_none()
+                            && names(s, "pg_catalog")
+                            && names(q, "pg_settings")
+                            && names(col, expected)
                     }
                     _ => false,
                 },
@@ -1350,8 +1358,8 @@ impl SingleValueQuery {
                 } if matches!(
                     data_type,
                     sqlparser::ast::DataType::Text
-                        | sqlparser::ast::DataType::Varchar(_)
-                        | sqlparser::ast::DataType::CharacterVarying(_)
+                        | sqlparser::ast::DataType::Varchar(None)
+                        | sqlparser::ast::DataType::CharacterVarying(None)
                 ) || matches!(
                     data_type,
                     sqlparser::ast::DataType::Custom(name, modifiers)
@@ -1398,7 +1406,7 @@ impl SingleValueQuery {
         while matches!(sig.last(), Some(Token::SemiColon)) {
             sig.pop();
         }
-        let is_word = |tok: &Token, expected: &str| matches!(tok, Token::Word(w) if w.value.eq_ignore_ascii_case(expected));
+        let is_word = |tok: &Token, expected: &str| matches!(tok, Token::Word(w) if if w.quote_style.is_some() { w.value == expected } else { w.value.eq_ignore_ascii_case(expected) });
         if sig.len() < 6 {
             return None;
         }
@@ -1420,7 +1428,9 @@ impl SingleValueQuery {
         };
         match &sig[6..] {
             [] => Some((Self::SessionUser, "session_user".to_string())),
-            [Token::Word(w)] => Some((Self::SessionUser, fold_word(w))),
+            [Token::Word(w)] if w.quote_style.is_some() || w.keyword == Keyword::NoKeyword => {
+                Some((Self::SessionUser, fold_word(w)))
+            }
             [Token::Word(as_kw), Token::Word(w)]
                 if as_kw.quote_style.is_none() && as_kw.keyword == Keyword::AS =>
             {
@@ -3178,7 +3188,6 @@ impl PostgresProtocol {
                 Ok(t)
                     if t != to_translate
                         && !from_show
-                        && starts_as_select_or_with(&to_translate.to_ascii_uppercase())
                         && super::relational_pipeline::constant_selects_are_evaluated()
                         && super::relational_pipeline::is_from_less_select(&to_translate) =>
                 {
@@ -3213,11 +3222,18 @@ impl PostgresProtocol {
             // corrupted (mid-response writes), so we still stop
             // processing subsequent statements in this multi-
             // statement query.
+            // An ErrorResponse may be written successfully. PostgreSQL
+            // stops the current simple-query batch in that case too.
+            let errors_before = self.errors_sent;
             let exec_result =
                 std::panic::AssertUnwindSafe(self.execute_query(&translated, from_show))
                     .catch_unwind()
                     .await;
             match exec_result {
+                Ok(Ok(())) if self.errors_sent != errors_before => {
+                    self.transaction_fail_if_active().await;
+                    break;
+                }
                 Ok(Ok(())) => {}
                 // A FATAL (atomic commit outcome unknown) was already sent: end the
                 // connection instead of following it with an ERROR + ReadyForQuery
@@ -4092,6 +4108,7 @@ impl PostgresProtocol {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
         }
+        let original = query;
         let query = dispatchable_statement(query);
         // Every rule below that reads words reads them here, outside string
         // literals, quoted identifiers and comments. Both protocols refuse
@@ -4160,7 +4177,8 @@ impl PostgresProtocol {
         // below parses it (the one-value rule and the catalog shortcut read
         // the parse tree first); the pipeline would refuse it with the same
         // 54001. A Parse of it never gets this far.
-        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(query) {
+        if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(original)
+        {
             return self.send_relational_error(&message).await;
         }
 
@@ -5256,7 +5274,7 @@ impl PostgresProtocol {
             concat!("PROXIMADB", "_CATALOG"),
         ];
         NAMED.iter().any(|name| screened_upper.contains(name))
-            && super::relational_pipeline::is_read_with_from(query)
+            && super::relational_pipeline::is_catalog_read(query)
             && (crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
                 || screened_upper.contains("FROM PG_CATALOG")
                 || screened_upper.contains("FROM INFORMATION_SCHEMA"))
@@ -9189,10 +9207,17 @@ impl PostgresProtocol {
         // into a statement's text and, through the column name the engine
         // derived from the value, into a RowDescription, whose names are NUL-
         // terminated.
-        for (value, format) in param_values.iter().zip(&param_formats) {
-            let (0, Some(bytes)) = (format, value) else {
+        // Binary TEXT and VARCHAR use the same encoding as text-format values.
+        for (i, (value, format)) in param_values.iter().zip(&param_formats).enumerate() {
+            let Some(bytes) = value else { continue };
+            if *format != 0
+                && !matches!(
+                    stmt_param_types.get(i),
+                    Some(PgType::Text | PgType::Varchar)
+                )
+            {
                 continue;
-            };
+            }
             let bad = match std::str::from_utf8(bytes) {
                 Ok(text) => text.bytes().position(|b| b == 0),
                 Err(error) => Some(error.valid_up_to()),
@@ -9353,7 +9378,7 @@ impl PostgresProtocol {
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
-    /// literal of its type (`'41'::INTEGER`), and a NULL one `CAST(NULL AS
+    /// literal of its type (`CAST('41' AS INTEGER)`), and a NULL one `CAST(NULL AS
     /// INTEGER)`. The statement is planned at Parse with its parameters NULL of
     /// their types; bound the same way, the two plans have one type per column,
     /// and a client that decodes by the types Describe(statement) reported
@@ -10259,7 +10284,7 @@ impl PostgresProtocol {
 /// value (`None` = SQL NULL); present values are emitted as quoted, `''`-escaped
 /// string literals (implicit-cast in the SQL layer, matching the historical
 /// behavior). `casts[N-1]`, where it is a SQL type name, makes the value a
-/// literal of that type (`'41'::INTEGER`, `CAST(NULL AS INTEGER)`): a FROM-less
+/// literal of that type (`CAST('41' AS INTEGER)`, `CAST(NULL AS INTEGER)`): a FROM-less
 /// SELECT binds its parameters that way, so that the statement planned at Parse,
 /// where every parameter is NULL of its type, and the statement bound here have
 /// one type per column.
@@ -10308,24 +10333,24 @@ fn substitute_placeholders(
             continue;
         }
         out.push_str(&query[last..start]);
+        // Use the same cast syntax for typed values and NULLs. Otherwise
+        // Bind adds one operator per non-null argument to the Parse budget.
+        let cast = casts.get(num - 1).copied().flatten();
+        if cast.is_some() {
+            out.push_str("CAST(");
+        }
         match &rendered[num - 1] {
             Some(v) => {
                 out.push('\'');
                 out.push_str(&v.replace('\'', "''"));
                 out.push('\'');
-                if let Some(cast) = casts.get(num - 1).copied().flatten() {
-                    out.push_str("::");
-                    out.push_str(cast);
-                }
             }
-            None => match casts.get(num - 1).copied().flatten() {
-                Some(cast) => {
-                    out.push_str("CAST(NULL AS ");
-                    out.push_str(cast);
-                    out.push(')');
-                }
-                None => out.push_str("NULL"),
-            },
+            None => out.push_str("NULL"),
+        }
+        if let Some(ty) = cast {
+            out.push_str(" AS ");
+            out.push_str(ty);
+            out.push(')');
         }
         last = end;
     }

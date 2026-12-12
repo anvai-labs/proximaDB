@@ -235,11 +235,13 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   over the extended protocol Describe reports the columns Execute sends; a failure carries
   PostgreSQL's code (`22012` division by zero, `42883` undefined function, `42601` syntax
   error). One past the server's bounds — more than 256 operands in a set operation, 1,024
-  operators, or parentheses 256 deep — is refused with 54001 (`statement too complex`) before
-  anything walks it; `version()` in it is the server's compatibility string; a UNION ALL answers
+  operators, or more than 256 nested parentheses — is refused with 54001 (`statement too complex`) before
+  parsing. A SELECT with more than 1,664 targets returns 54001 before planning.
+  `version()` in it is the server's compatibility string; a UNION ALL answers
   its operands left to right; a parameterised one is named from its own text (`$1` is
   `?column?`); and over pgwire a text parameter with a NUL byte or bytes that are not UTF-8 is
-  refused at Bind with 22021. Pgwire preserves repeated result labels by position. SQL
+  refused at Bind with 22021. Pgwire preserves repeated implicit result labels by position.
+  The engine can reject duplicate explicit aliases. SQL
   surfaces that key rows by column name add `_2`, `_3` and so on to repeated labels,
   skipping names the query already uses. This keeps every projected value in the row.
   Pgwire keeps two answers of its own for the statements drivers send it, read from the

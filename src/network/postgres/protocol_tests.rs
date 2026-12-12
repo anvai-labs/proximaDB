@@ -2253,7 +2253,7 @@ fn a_token_is_located_after_newlines_and_wide_characters() {
     let cast = vec![Some("INTEGER")];
     assert_eq!(
         substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast),
-        "SELECT 'héllo wörld — ✓', '42'::INTEGER"
+        "SELECT 'héllo wörld — ✓', CAST('42' AS INTEGER)"
     );
     assert_eq!(
         substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]),
@@ -2523,6 +2523,13 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
         "SELECT session_user()",
         "SELECT pg_catalog.current_user",
         "SELECT id FROM pg_settings",
+        "SELECT pg_catalog.session_user() FROM",
+        "SELECT pg_catalog.session_user() WHERE",
+        "SELECT pg_catalog.session_user() UNION",
+        "SELECT version(1)()",
+        "SELECT setting FROM pg_settings WHERE name='max_index_keys'::varchar(1)",
+        "SELECT setting FROM pg_settings WHERE \"NAME\"='max_index_keys'",
+        "SELECT setting FROM pg_settings AS s WHERE pg_settings.name='max_index_keys'",
     ] {
         assert_eq!(SingleValueQuery::classify(sql, false), None, "{sql}");
         assert_eq!(SingleValueQuery::classify(sql, true), None, "{sql}");
@@ -2543,18 +2550,18 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     let int_cast = vec![Some("INTEGER")];
     assert_eq!(
         substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast),
-        "SELECT $$price $1$$, '42'::INTEGER"
+        "SELECT $$price $1$$, CAST('42' AS INTEGER)"
     );
     assert_eq!(
         substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast),
-        "SELECT E'it\\'s $1', '42'::INTEGER"
+        "SELECT E'it\\'s $1', CAST('42' AS INTEGER)"
     );
     assert_eq!(
         substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast),
-        "SELECT -- don't\n '42'::INTEGER"
+        "SELECT -- don't\n CAST('42' AS INTEGER)"
     );
     assert_eq!(
         substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast),
-        "SELECT '42'::INTEGER AS \"$1\""
+        "SELECT CAST('42' AS INTEGER) AS \"$1\""
     );
 }

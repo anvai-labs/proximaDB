@@ -3245,10 +3245,11 @@ async fn show_takes_a_settings_name_and_nothing_else() {
 
 /// Bind the unnamed statement to the unnamed portal with text-format
 /// parameters given as raw bytes (`bind` takes text).
-fn bind_bytes(params: &[&[u8]]) -> (u8, Vec<u8>) {
+fn bind_bytes(params: &[&[u8]], format: i16) -> (u8, Vec<u8>) {
     let mut body = cstr("");
     body.extend(cstr(""));
-    put_i16(&mut body, 0);
+    put_i16(&mut body, 1);
+    put_i16(&mut body, format);
     put_i16(&mut body, params.len() as i16);
     for param in params {
         put_i32(&mut body, param.len() as i32);
@@ -3275,6 +3276,7 @@ async fn a_from_less_select_past_the_bounds_is_refused_with_54001() {
     let mut failures = Vec::new();
     let statements = [
         format!("SELECT 1{}", " UNION SELECT 1".repeat(300)),
+        format!("{}SELECT abs(-1){}", "(".repeat(256), ")".repeat(256)),
         format!("SELECT 1{}", " + 1".repeat(1100)),
         format!("SELECT 'a'{}", " || 'a'".repeat(1100)),
         format!("{}SELECT 1{}", "(".repeat(300), ")".repeat(300)),
@@ -3581,21 +3583,23 @@ async fn a_parameterised_from_less_select_is_named_from_its_own_text() {
         failures.push(format!("SELECT $1::text: {}", show(&answer)));
     }
 
-    for (value, byte) in [(&b"a\x00b"[..], "0x00"), (&b"\xff\xfe"[..], "0xff")] {
-        let answer = ask!(
-            conn,
-            parse("SELECT $1::text", &[Type::TEXT]),
-            describe(b'S'),
-            bind_bytes(&[value]),
-            describe(b'P'),
-            execute()
-        );
-        let refused = Some((
-            "22021".to_string(),
-            format!("invalid byte sequence for encoding \"UTF8\": {byte}"),
-        ));
-        if answer.error != refused || answer.shapes.len() != 1 || !answer.rows.is_empty() {
-            failures.push(format!("text parameter {value:?}: {}", show(&answer)));
+    for format in [0, 1] {
+        for (value, byte) in [(&b"a\x00b"[..], "0x00"), (&b"\xff\xfe"[..], "0xff")] {
+            let answer = ask!(
+                conn,
+                parse("SELECT $1::text", &[Type::TEXT]),
+                describe(b'S'),
+                bind_bytes(&[value], format),
+                describe(b'P'),
+                execute()
+            );
+            let refused = Some((
+                "22021".to_string(),
+                format!("invalid byte sequence for encoding \"UTF8\": {byte}"),
+            ));
+            if answer.error != refused || answer.shapes.len() != 1 || !answer.rows.is_empty() {
+                failures.push(format!("text parameter {value:?}: {}", show(&answer)));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -3793,6 +3797,40 @@ async fn constant_projection_preserves_literals_during_translation() {
     let rows = extended(&client, sql, &[], &[]).await;
     assert_eq!(rows[0].get::<_, i32>(0), 5);
     assert_eq!(rows[0].get::<_, String>(1), "doc->>'name'");
+    let wrapped = format!("(/* keep this literal */ {sql})");
+    assert_eq!(simple_answer(&client, &wrapped).await.1, expected);
+    let rows = extended(&client, &wrapped, &[], &[]).await;
+    assert_eq!(rows[0].get::<_, i32>(0), 5);
+    assert_eq!(rows[0].get::<_, String>(1), "doc->>'name'");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_observes_postgres_target_list_width() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    let columns = (0..1664)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT {columns},1664");
+    let simple_result = simple(&client, &sql).await;
+    let extended_result = ask!(
+        conn,
+        parse(&sql, &[]),
+        describe(b'S'),
+        bind(&[], &[]),
+        execute()
+    );
+    for answer in [simple_result, extended_result] {
+        assert_eq!(answer.error.as_ref().map(|e| e.0.as_str()), Some("54001"));
+        assert!(answer.rows.is_empty());
+    }
+    // The second operand does not add to the width of the first.
+    let sql = format!("SELECT {columns} UNION ALL SELECT {columns}");
+    let (_, rows) = simple_answer(&client, &sql).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.len() == 1664));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3860,4 +3898,18 @@ async fn constant_projection_preserves_quoted_aliases_and_folds_unquoted_ones() 
         ["?column?", "?column?", "__proximadb_unnamed_0", "mixedcase"]
     );
     assert_eq!(rows[0][2].as_deref(), Some("2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_error_ends_the_simple_batch() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let messages = conn
+        .round_trip(&[(b'Q', cstr("SELECT 1/0; SELECT 2"))])
+        .await;
+    assert_eq!(
+        first_error(&messages).map(|e| e.0).as_deref(),
+        Some("22012")
+    );
+    assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
 }

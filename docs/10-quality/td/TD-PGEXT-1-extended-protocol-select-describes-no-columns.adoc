@@ -170,7 +170,7 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
 * Describe plans the statement at Parse. Describe(statement) precedes Bind, so there a `$N`
   parameter is planned as `CAST(NULL AS <type>)`, of the type the client declared or, left
   undeclared, of the inferred one (text, unless the statement casts it). Bind renders the value
-  as a literal of the same type (`'41'::INTEGER`), so the statement planned at Parse and the
+  as a literal of the same type (`CAST('41' AS INTEGER)`), so the statement planned at Parse and the
   one bound for Execute have one type per column, and a client that decodes by what
   Describe(statement) reported reads what Execute sent. Describe(portal) and the binary cell
   encoding take the names and types the statement was described with at Parse, once the bound
@@ -246,7 +246,8 @@ transport parity test (`tests/integration/query_facade/test_sql_transport_render
   isolation level (`show_is_read_by_its_tokens`).
 * A SELECT without FROM past the server's bounds — more than 256 operands in a set operation,
   more than 1,024 operators, or parentheses nested more than 256 deep — is refused with 54001
-  (`statement too complex`) before anything walks it. The parse tree of a long operator chain or
+  (`statement too complex`) before parsing. Each SELECT may have up to 1,664 targets.
+  The parser counts them per operand before planning and reports 54001 for wider projections. The parse tree of a long operator chain or
   set operation is as deep as the chain is long, and the relation check's walk and the engine's
   planner recurse once per level: `SELECT 1 UNION SELECT 1 …` with 2,000 operands, `SELECT 1 +
   1 + …` or `'a' || 'a' …` with 20,000 terms, `SELECT 1 WHERE (1 = 1) AND …` with 10,000 and

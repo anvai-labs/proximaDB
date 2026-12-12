@@ -182,7 +182,7 @@ fn typed_to_json(tv: &proximadb::proto::proximadb_v2::TypedValue) -> serde_json:
         // SQL NULL on the gRPC wire. `IsNull(false)` is not a value the gRPC
         // boundary accepts, so it still falls through and fails loudly.
         Some(TV::IsNull(true)) => serde_json::Value::Null,
-        None => serde_json::Value::Null,
+        None => panic!("gRPC cell has no value or explicit SQL NULL"),
         other => json!(format!("{other:?}")), // non-scalar: FAILS LOUDLY by design — extend this matcher before seeding non-scalar types
     }
 }
@@ -394,7 +394,9 @@ fn cells_of(row: &serde_json::Value, columns: &[&str]) -> Vec<String> {
     columns
         .iter()
         .map(|column| {
-            let cell = &row[*column];
+            let cell = row
+                .get(*column)
+                .unwrap_or_else(|| panic!("missing column {column} in {row}"));
             match cell {
                 serde_json::Value::Null => "<NULL>".to_string(),
                 serde_json::Value::String(text) => text.clone(),

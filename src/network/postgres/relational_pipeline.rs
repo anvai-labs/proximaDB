@@ -888,6 +888,9 @@ pub(super) fn is_constant_select(sql: &str) -> bool {
 /// The most operands a set operation of FROM-less SELECTs may have
 /// (`SELECT 1 UNION SELECT 2 …`).
 pub(super) const FROM_LESS_MAX_OPERANDS: usize = 256;
+/// PostgreSQL MaxTupleAttributeNumber. Count actual targets per operand
+/// rather than separators inside expressions or across a UNION.
+const FROM_LESS_MAX_COLUMNS: usize = 1664;
 /// The most operators a FROM-less SELECT may hold (`1 + 1 + …`, `a AND b
 /// AND …`): a chain of them is a tree as deep as it is long.
 pub(super) const FROM_LESS_MAX_OPERATORS: usize = 1024;
@@ -904,7 +907,7 @@ pub(super) const STATEMENT_TOO_COMPLEX: &str = "54001";
 pub(super) fn statement_too_complex_message() -> String {
     format!(
         "statement too complex: a SELECT without FROM may have at most \
-         {FROM_LESS_MAX_OPERANDS} operands in a set operation, \
+         {FROM_LESS_MAX_COLUMNS} columns per SELECT, {FROM_LESS_MAX_OPERANDS} operands in a set operation, \
          {FROM_LESS_MAX_OPERATORS} operators and {MAX_PARENTHESIS_NESTING} levels of \
          parentheses"
     )
@@ -963,6 +966,22 @@ pub(super) fn from_less_select(sql: &str) -> FromLessSelect {
         || !body_has_no_from(query.body.as_ref())
     {
         return FromLessSelect::No;
+    }
+    // Width is an AST property. Check it after the token depth guard
+    // and before planning, on both the Describe and Execute paths.
+    let mut pending = vec![query.body.as_ref()];
+    while let Some(body) = pending.pop() {
+        match body {
+            SetExpr::Select(select) if select.projection.len() > FROM_LESS_MAX_COLUMNS => {
+                return FromLessSelect::TooComplex;
+            }
+            SetExpr::Query(inner) => pending.push(inner.body.as_ref()),
+            SetExpr::SetOperation { left, right, .. } => {
+                pending.push(left.as_ref());
+                pending.push(right.as_ref());
+            }
+            _ => {}
+        }
     }
     if query_names_no_relation(query) {
         FromLessSelect::Evaluated
@@ -1131,7 +1150,13 @@ fn select_without_from_clause(tokens: &[sqlparser::tokenizer::Token]) -> bool {
         Token::Word(word) => Some(word.keyword),
         _ => None,
     });
-    if first != Some(Keyword::SELECT) {
+    // VALUES can lead a set operation whose remaining operands are SELECTs.
+    if first != Some(Keyword::SELECT)
+        && !(first == Some(Keyword::VALUES)
+            && tokens
+                .iter()
+                .any(|t| matches!(t, Token::Word(w) if w.keyword == Keyword::SELECT)))
+    {
         return false;
     }
     let mut depth = 0usize;
@@ -1378,12 +1403,47 @@ pub(crate) fn split_coded_error(message: &str) -> Option<(&str, &str)> {
 /// comparison ending in `FROM pg_catalog.version()` and a scalar subquery
 /// reading a catalog view both belong to the FROM-less dispatcher. A write
 /// behind a WITH is also parsed as a query, so check its body too.
-pub(super) fn is_read_with_from(sql: &str) -> bool {
+pub(super) fn is_catalog_read(sql: &str) -> bool {
+    // Match relation identifiers, not substrings in user tables or functions.
+    // A mixed user/catalog read must remain on the relational path.
+    #[derive(Default)]
+    struct CatalogRelations(bool);
+    impl sqlparser::ast::Visitor for CatalogRelations {
+        type Break = ();
+        fn pre_visit_relation(&mut self, table: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+            use sqlparser::ast::ObjectNamePart::Identifier;
+            let catalog = match table.0.as_slice() {
+                [Identifier(name)] => {
+                    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("pg_class")
+                }
+                [Identifier(schema), Identifier(_)] if schema.quote_style.is_none() => [
+                    "pg_catalog",
+                    "information_schema",
+                    "xcatalog",
+                    "proximadb_catalog",
+                ]
+                .iter()
+                .any(|s| schema.value.eq_ignore_ascii_case(s)),
+                _ => false,
+            };
+            if !catalog {
+                return ControlFlow::Break(());
+            }
+            self.0 = true;
+            ControlFlow::Continue(())
+        }
+    }
     let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
         return false;
     };
-    matches!(statements.as_slice(), [Statement::Query(query)]
-        if query_only_reads(query) && !body_has_no_from(&query.body))
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return false;
+    };
+    let mut relations = CatalogRelations::default();
+    query_only_reads(query)
+        && !body_has_no_from(&query.body)
+        && query.visit(&mut relations).is_continue()
+        && relations.0
 }
 
 fn query_only_reads(query: &SqlQuery) -> bool {
@@ -8363,14 +8423,25 @@ mod tests {
     /// read either.
     #[test]
     fn a_read_with_from_is_decided_by_its_parse_tree() {
+        for prefix in ["VALUES (1)", "(VALUES (1))"] {
+            let sql = format!("{prefix}{}", " UNION ALL SELECT 2".repeat(256));
+            assert_eq!(from_less_select(&sql), FromLessSelect::TooComplex);
+        }
         for sql in [
+            "SELECT * FROM pg_class",
+            "SELECT * FROM /* introspect */ pg_catalog.pg_class",
+            "SELECT * FROM information_schema.columns",
+            "SELECT * FROM xcatalog.tables",
+        ] {
+            assert!(is_catalog_read(sql), "{sql:?}");
+        }
+        for sql in [
+            "SELECT id FROM /* comment */ pg_catalog_backup",
+            "SELECT id FROM t WHERE id IS DISTINCT FROM pg_catalog.version()",
+            "SELECT * FROM pg_class, t",
             "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
             "SELECT 1 UNION SELECT id FROM t",
             "select * from t;",
-        ] {
-            assert!(is_read_with_from(sql), "{sql:?}");
-        }
-        for sql in [
             "SELECT 1",
             "WITH c AS (SELECT 1) SELECT 2",
             "SELECT 1 UNION VALUES (2)",
@@ -8386,7 +8457,7 @@ mod tests {
             "SELECT 1; SELECT 2",
             "",
         ] {
-            assert!(!is_read_with_from(sql), "{sql:?}");
+            assert!(!is_catalog_read(sql), "{sql:?}");
         }
     }
 
