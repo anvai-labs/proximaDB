@@ -288,16 +288,18 @@ fail-first tests and mutation probes:
 * **F3:** the WAL's `resolve_collection_meta_from_catalog` fast path (`resolve_table(name)`,
   the bare key) is gone; it matches by the collection's object id only. Callers (flush,
   auto-flush driver, recovery, path resolver) pass ids.
-* **F4:** `assign_owner_if_unattributed` moves the entry FIRST and stamps the owner second,
-  so a taken target leaves the source entry untouched instead of stranding a stamped,
-  misplaced entry `rekey-collections` refuses forever. Fails first: the taken-target test
-  asserts no owner is stamped and the catalog stays boot-clean.
+* **F4** Owner assignment and renames publish the new key and its matching metadata
+  together. A taken destination or an invalid replacement schema leaves the old key
+  untouched. Fresh creates use the catalog's create operation to prevent replacement
+  of the concurrent winner. Adopted SQL tables retain their relational schema on update.
 * **F5/F6** Both backends preserve the collection's timestamps and statistics during rename.
   SystemCatalog moves the row and statistics in one WAL batch, and a schema replacement
   commits one upsert. On a write, index or source deletion error, NativeCatalog reports
   failure and attempts to restore the original name, object file and index. If rollback
   itself fails, inspect both copies before retrying. Offline migration uses the same
-  filesystem resolver as server startup for object-store catalogs.
+  filesystem resolver as server startup for object-store catalogs. A missing config or
+  unreadable namespace index fails the command. Retrying after a failed remote publish
+  confirms the replayed catalog reached the object store even when no moves remain.
 * **F7:** the boot check no longer skips an entry that records a collection id but no
   `collection.name`: it refuses boot with a re-create remedy, and the re-key refuses it too
   (such an entry is invisible to its owner). Fail closed over skip.

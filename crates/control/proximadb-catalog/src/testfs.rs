@@ -17,17 +17,24 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub(crate) struct MemFs {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
-    fail_mutation: std::sync::Mutex<Option<String>>,
+    fail_io: std::sync::Mutex<Option<(String, bool)>>,
 }
 
 impl MemFs {
     pub(crate) fn fail_next_mutation(&self, path: String) {
-        *self.fail_mutation.lock().unwrap() = Some(path);
+        *self.fail_io.lock().unwrap() = Some((path, false));
     }
 
-    fn check_mutation(&self, path: &str) -> Result<(), FilesystemError> {
-        let mut failure = self.fail_mutation.lock().unwrap();
-        if failure.as_deref() == Some(path) {
+    pub(crate) fn fail_next_read(&self, path: String) {
+        *self.fail_io.lock().unwrap() = Some((path, true));
+    }
+
+    fn check_io(&self, path: &str, read: bool) -> Result<(), FilesystemError> {
+        let mut failure = self.fail_io.lock().unwrap();
+        if failure
+            .as_ref()
+            .is_some_and(|(p, r)| p == path && *r == read)
+        {
             *failure = None;
             return Err(FilesystemError::Network(format!(
                 "injected failure at {path}"
@@ -46,6 +53,7 @@ impl FileSystem for MemFs {
         "memfs"
     }
     async fn read(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
+        self.check_io(path, true)?;
         self.files
             .lock()
             .unwrap()
@@ -59,7 +67,7 @@ impl FileSystem for MemFs {
         data: &[u8],
         _options: Option<FileOptions>,
     ) -> proximadb_storage_filesystem_types::FsResult<()> {
-        self.check_mutation(path)?;
+        self.check_io(path, false)?;
         self.files
             .lock()
             .unwrap()
@@ -67,7 +75,7 @@ impl FileSystem for MemFs {
         Ok(())
     }
     async fn delete(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<()> {
-        self.check_mutation(path)?;
+        self.check_io(path, false)?;
         self.files.lock().unwrap().remove(path);
         Ok(())
     }

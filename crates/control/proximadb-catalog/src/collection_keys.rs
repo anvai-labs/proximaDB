@@ -262,6 +262,7 @@ pub async fn rekey_collection_entries(
         };
         move_collection_entry(catalog, &entry.at, to).await?;
     }
+    catalog.confirm_pending_publication().await?;
     Ok(misplaced)
 }
 
@@ -273,6 +274,16 @@ pub async fn move_collection_entry(
     from: &TableIdentifier,
     to: &TableIdentifier,
 ) -> anyhow::Result<()> {
+    move_collection_entry_with_schema(catalog, from, to, None).await
+}
+
+/// Publish a new key and the matching name or ownership metadata together.
+pub async fn move_collection_entry_with_schema(
+    catalog: &dyn Catalog,
+    from: &TableIdentifier,
+    to: &TableIdentifier,
+    replacement: Option<crate::CatalogTableSchema>,
+) -> anyhow::Result<()> {
     if !catalog.namespace_exists(&to.namespace).await? {
         let tenant = to.namespace.first().map(String::as_str);
         catalog
@@ -282,7 +293,9 @@ pub async fn move_collection_entry(
     // The production backends preserve the collection schema (including
     // timestamps) in the rename itself. A second replace can drop the only
     // surviving copy if the backend implements it as drop followed by create.
-    catalog.rename_table(from, to).await
+    catalog
+        .rename_table_with_schema(from, to, replacement)
+        .await
 }
 
 #[cfg(test)]

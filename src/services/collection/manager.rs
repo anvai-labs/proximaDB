@@ -646,7 +646,7 @@ impl CollectionService {
     pub fn with_catalog_manager(mut self, catalog_manager: Arc<CatalogManager>) -> Self {
         // Build the hot read cache over a catalog-manager-only inner source (no
         // `Arc` cycle back to this service). Usage is gated at read time on
-        // single-tenant mode + a name (non-UUID) key — see `collection()`.
+        // absence of a tenant manager + a name key — see `collection()`.
         let canonical: Arc<dyn crate::catalog::syscat_cache::CatalogMetadataSource> =
             Arc::new(CatalogAssetSource {
                 catalog_manager: catalog_manager.clone(),
@@ -847,6 +847,15 @@ impl CollectionService {
         if tenant != Self::DEFAULT_VERSION_TENANT {
             let _ = registry.bump(Self::DEFAULT_VERSION_TENANT, name).await;
         }
+        // A system name has exactly two spellings in the default namespace.
+        // Invalidate both even if the second tenant used the other spelling.
+        if let Some(alias) = name.strip_prefix("default.").filter(|s| !s.contains('.')) {
+            let _ = registry.bump(Self::DEFAULT_VERSION_TENANT, alias).await;
+        } else if !name.contains('.') {
+            let _ = registry
+                .bump(Self::DEFAULT_VERSION_TENANT, &format!("default.{name}"))
+                .await;
+        }
         version
     }
 
@@ -993,32 +1002,15 @@ impl CollectionService {
         // it to that tenant's key. A tenant that already holds the name keeps
         // its own collection; this one stays the default tenant's.
         let to = Self::collection_asset_identifier(&record)?;
-        // TD-COLLNAME-1 (review F4): move FIRST, stamp second. The move fails
-        // clean when the tenant created the name meanwhile, leaving the entry
-        // untouched under its old key (still unattributed — no misplaced
-        // state). Stamping before the move would record the new owner on an
-        // entry that then cannot move: misplaced at a key whose target is
-        // taken, which `rekey-collections` refuses forever.
-        if to != from {
-            if catalog.table_exists(&to).await? {
-                warn!(
-                    collection = %record.id,
-                    tenant = %tenant,
-                    "owner not assigned: the tenant already holds a collection named '{}'",
-                    name
-                );
-                return Ok(false);
-            }
-            proximadb_catalog::collection_keys::move_collection_entry(catalog.as_ref(), &from, &to)
-                .await
-                .context("Failed to move unattributed collection")?;
+        // Check for a taken key first, then publish the key and new owner
+        // together. The catalog rechecks the destination under its lock.
+        if to != from && catalog.table_exists(&to).await? {
+            warn!(collection = %record.id, tenant = %tenant,
+                "owner not assigned: the tenant already holds a collection named '{}'", name);
+            return Ok(false);
         }
-        // Stamp the owner at the key the entry now lives at. If this fails
-        // after the move, the entry sits at the tenant's key unattributed:
-        // still recoverable (`rekey-collections` moves it back to the default
-        // tenant's key), and the boot check refuses until then — fail closed.
         if !self
-            .write_owner_metadata_in_place(&record, &to)
+            .write_owner_metadata_in_place(&record, &from, &to)
             .await
             .context("Failed to record collection owner")?
         {
@@ -1036,6 +1028,7 @@ impl CollectionService {
         &self,
         record: &Collection,
         identifier: &crate::catalog::TableIdentifier,
+        to: &crate::catalog::TableIdentifier,
     ) -> Result<bool> {
         let (Some(catalog_manager), Some(config)) = (&self.catalog_manager, record.config.as_ref())
         else {
@@ -1079,7 +1072,7 @@ impl CollectionService {
         }
         // TD-CATREPLACE-1: replace in place — no drop window (this path used
         // the drop+create pattern this TD retires).
-        catalog.replace_table(identifier, schema).await?;
+        Self::replace_collection_schema(catalog.as_ref(), identifier, to, schema).await?;
         Ok(true)
     }
 
@@ -1113,12 +1106,10 @@ impl CollectionService {
         config.tags.push(marker.to_string());
         let name = config.name.clone();
         let identifier = Self::collection_asset_identifier(&record)?;
-        self.write_owner_metadata_in_place(&record, &identifier)
+        self.write_owner_metadata_in_place(&record, &identifier, &identifier)
             .await
             .context("Failed to record collection owner backfill outcome")?;
-        let _ = crate::catalog::CorpusVersionRegistry::global()
-            .bump(Self::DEFAULT_VERSION_TENANT, &name)
-            .await;
+        let _ = Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, &name).await;
         Ok(())
     }
 
@@ -1951,16 +1942,13 @@ impl CollectionService {
         // — idempotent, no double-mint). `None` when env OFF or no account → every
         // path is byte-identical legacy (mixed-read-safe per-collection).
         //
-        // The account string is derived from the tenant context inside
-        // `mint_collection_identity` (Phase 4 collapses tenant into
-        // account; see the helper for the rationale + the Phase 5 forward-note).
+        // Use the validated catalog key even when there is no tenant manager.
+        // The optional storage context need not contain the resolved owner.
         // ADR-0083 rev2 D3: the composite is ALWAYS minted (not env-gated) —
         // it is the sole collection identity. The PATH layout stays env-gated
         // (typed_paths_enabled), but the composite on StorageAssignment is
         // always Some so admission/flush/compaction can key on it.
-        let (uuid, typed_identity) = self
-            .mint_collection_identity(tenant_context, &enriched_config.name)
-            .await?;
+        let (uuid, typed_identity) = self.mint_collection_identity(&key).await?;
 
         // TD-TIER-1 SC3-2: a PERFORMANCE create acquires its reservation from
         // the default pool before any collection-KEYED durable side effect
@@ -2090,10 +2078,14 @@ impl CollectionService {
             }),
         };
 
-        if let Err(e) = self
-            .upsert_collection_catalog_asset(&proto_collection, typed_identity)
-            .await
-        {
+        // Serialize the final check and write with updates and owner stamps.
+        // This also covers concurrent attempts to adopt the same SQL table.
+        let created = {
+            let _rmw = COLLECTION_CONFIG_RMW.lock().await;
+            self.upsert_collection_catalog_asset(&proto_collection, typed_identity)
+                .await
+        };
+        if let Err(e) = created {
             compensate_reservation!();
             return Ok(CollectionServiceResponse::error(
                 format!("CATALOG_CREATE_FAILED: {}", e),
@@ -2174,9 +2166,8 @@ impl CollectionService {
                 read_collection_asset_for_tenant(catalog_manager, tenant, identifier).await
             }
             proximadb_tenant::CollectionScope::System => {
-                // The hot cache serves system lookups only where invalidation
-                // is provably coherent: single-tenant mode (every write bumps
-                // the `"default"` bucket, #435) AND a name. Neither today's
+                // All writes bump both system name spellings in the default
+                // bucket even without a tenant manager. Neither today's
                 // decimal object ids nor legacy UUIDs share the name-keyed
                 // version bumped by a config update.
                 if let Some(cache) = &self.syscat_cache
@@ -3313,17 +3304,7 @@ impl CollectionService {
         // key is an in-place update. A real move refuses a taken destination
         // and carries the old schema, identity and statistics with it.
         let from = Self::collection_asset_identifier(&previous_record)?;
-        let to = Self::collection_asset_identifier(&record)?;
-        if from != to
-            && let Some(manager) = &self.catalog_manager
-        {
-            let catalog = manager.default_catalog().await?;
-            proximadb_catalog::collection_keys::move_collection_entry(catalog.as_ref(), &from, &to)
-                .await
-                .context("Failed to move collection catalog asset")?;
-        }
-
-        self.upsert_collection_catalog_asset(&record, None)
+        self.write_collection_catalog_asset(&record, None, Some(&from))
             .await
             .context("Failed to update collection catalog metadata")?;
 
@@ -3439,15 +3420,11 @@ impl CollectionService {
             .as_ref()
             .map(|c| c.name.as_str())
             .unwrap_or(identifier);
-        let _ = crate::catalog::CorpusVersionRegistry::global()
-            .bump(Self::DEFAULT_VERSION_TENANT, new_name)
-            .await;
+        let _ = Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, new_name).await;
         if let Some(prev_name) = previous_record.config.as_ref().map(|c| c.name.as_str())
             && prev_name != new_name
         {
-            let _ = crate::catalog::CorpusVersionRegistry::global()
-                .bump(Self::DEFAULT_VERSION_TENANT, prev_name)
-                .await;
+            let _ = Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, prev_name).await;
         }
 
         // NIT6: recompute the status projection so the response carries the
@@ -3624,32 +3601,24 @@ impl CollectionService {
     /// re-issue them. A failed reservation refuses the create; it never falls
     /// back to the legacy storage path.
     ///
-    /// The account is the owning tenant (ADR-031 Phase 4 collapses tenant
-    /// into account; ADR-0083 rev2 D3 assigns "default" when there is no
-    /// tenant context, so the composite is always minted). The namespace key
-    /// is derived the same way `collection_table_identifier` scopes the
-    /// asset, so the pre-minted namespace u16 matches the schema's namespace.
+    /// Scope the allocator exactly as catalog write and restart do. The
+    /// account is the first level of the key and the namespace includes
+    /// that level. The storage context may be absent even for a named owner.
     ///
     /// A catalog that is no identity authority (federated/external) keeps the
     /// compatibility allocator; no catalog at all means no typed identity.
     async fn mint_collection_identity(
         &self,
-        tenant_context: Option<&crate::storage::tenant::TenantContext>,
-        collection_name: &str,
+        key: &crate::catalog::TableIdentifier,
     ) -> Result<(String, Option<CollectionIdentity>)> {
         let Some(catalog_manager) = self.catalog_manager.as_ref() else {
             return Ok((generate_numeric_collection_id(), None));
         };
-        let account = tenant_context
-            .map(|ctx| ctx.tenant_id.as_str())
-            .filter(|a| !a.is_empty())
-            .unwrap_or("default");
-        let parsed = crate::catalog::TableIdentifier::parse(collection_name);
-        let namespace_key = if parsed.namespace.is_empty() {
-            "default".to_string()
-        } else {
-            parsed.namespace.join(".")
-        };
+        let account = key
+            .namespace
+            .first()
+            .context("collection key has no tenant")?;
+        let namespace_key = key.namespace.join(".");
         let to_identity = |triple: (u32, u16, u32)| CollectionIdentity {
             account_id: triple.0,
             namespace_id: triple.1,
@@ -3874,6 +3843,36 @@ impl CollectionService {
         collection: &Collection,
         typed_identity: Option<CollectionIdentity>,
     ) -> Result<()> {
+        self.write_collection_catalog_asset(collection, typed_identity, None)
+            .await
+    }
+
+    async fn replace_collection_schema(
+        catalog: &dyn proximadb_catalog::Catalog,
+        from: &crate::catalog::TableIdentifier,
+        to: &crate::catalog::TableIdentifier,
+        schema: crate::catalog::CatalogTableSchema,
+    ) -> Result<()> {
+        if from == to {
+            catalog.replace_table(to, schema).await?;
+        } else {
+            proximadb_catalog::collection_keys::move_collection_entry_with_schema(
+                catalog,
+                from,
+                to,
+                Some(schema),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn write_collection_catalog_asset(
+        &self,
+        collection: &Collection,
+        typed_identity: Option<CollectionIdentity>,
+        previous: Option<&crate::catalog::TableIdentifier>,
+    ) -> Result<()> {
         let Some(catalog_manager) = &self.catalog_manager else {
             return Ok(());
         };
@@ -3885,9 +3884,10 @@ impl CollectionService {
         let catalog = catalog_manager.default_catalog().await?;
         // TD-COLLNAME-1: the entry is keyed by its owning tenant (namespace
         // level 0), so two tenants' collections of one name are two entries.
-        // Every op below (namespace_exists / create / table_exists / get /
-        // create_table) uses this one key.
+        // Read the original key on rename so a rejected schema cannot
+        // strand the old metadata under the new name.
         let identifier = Self::collection_asset_identifier(collection)?;
+        let source = previous.unwrap_or(&identifier);
 
         if !catalog.namespace_exists(&identifier.namespace).await? {
             // TD-CAT-2a (audit gap G6): record the owning tenant on the persisted
@@ -3938,8 +3938,13 @@ impl CollectionService {
         // silently drop the canonical schema.
         let mut preserved_canonical_schema: Option<String> = None;
         let mut preserved_canonical_columns: Vec<_> = Vec::new();
-        if catalog.table_exists(&identifier).await? {
-            let mut existing = catalog.get_table(&identifier).await?;
+        let exists = catalog.table_exists(source).await?;
+        anyhow::ensure!(
+            exists || previous.is_none(),
+            "source collection no longer exists"
+        );
+        if exists {
+            let mut existing = catalog.get_table(source).await?;
             if let Some(id) = existing.properties.get("collection.id") {
                 anyhow::ensure!(
                     id == &collection.id,
@@ -3954,6 +3959,42 @@ impl CollectionService {
                 schema.stable_collection_id = existing
                     .stable_collection_id
                     .or(schema.stable_collection_id);
+                for column in &mut schema.columns {
+                    if let Some(old) = existing.columns.iter().find(|c| c.name == column.name) {
+                        column.object_id = old.object_id;
+                    }
+                }
+                for index in &mut schema.indexes {
+                    if let Some(old) = existing.indexes.iter().find(|i| i.name == index.name) {
+                        index.object_id = old.object_id;
+                    }
+                }
+            }
+            // A pgwire table owns its relational schema. Once adopted it also
+            // carries collection provenance, so asset.kind alone cannot tell
+            // us it is safe to rebuild from the narrower collection config.
+            // Legacy adopted rows predate the marker and still have distinct
+            // table and backing collection ids and no reserved oid column.
+            const ADOPTED: &str = "collection.adopted_table";
+            if existing.properties.contains_key("collection.id")
+                && (existing.properties.contains_key(ADOPTED)
+                    || (existing.object_id.is_some()
+                        && existing.object_id != collection.id.parse().ok()
+                        && !existing
+                            .columns
+                            .iter()
+                            .any(|col| col.id == 0 && col.name == "oid")))
+            {
+                existing.properties.extend(schema.properties);
+                existing.properties.insert(ADOPTED.into(), "true".into());
+                existing.updated_at_ms = collection.updated_at;
+                return Self::replace_collection_schema(
+                    catalog.as_ref(),
+                    source,
+                    &identifier,
+                    existing,
+                )
+                .await;
             }
             preserved_canonical_schema = existing
                 .properties
@@ -4034,10 +4075,16 @@ impl CollectionService {
                     }
                 }
 
+                existing.properties.insert(ADOPTED.into(), "true".into());
                 // TD-GRPCCREATE-1 validates first; TD-CATREPLACE-1 replaces in
                 // place — no drop window in which the collection has no table.
-                catalog.replace_table(&identifier, existing).await?;
-                return Ok(());
+                return Self::replace_collection_schema(
+                    catalog.as_ref(),
+                    source,
+                    &identifier,
+                    existing,
+                )
+                .await;
             }
         }
         // TD-GRPCCREATE-1: the rebuilt reserved band can now hold a name the
@@ -4057,9 +4104,12 @@ impl CollectionService {
                 canonical,
             );
         }
-        // TD-GRPCCREATE-1 validates first (inside replace_table);
-        // TD-CATREPLACE-1 replaces in place — no drop window.
-        catalog.replace_table(&identifier, schema).await?;
+        if exists {
+            Self::replace_collection_schema(catalog.as_ref(), source, &identifier, schema).await?;
+        } else {
+            // A fresh create must never overwrite a concurrent winner.
+            catalog.create_table(&identifier, schema).await?;
+        }
         Ok(())
     }
 
@@ -4744,6 +4794,162 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn concurrent_collection_creates_do_not_replace_the_winner() -> Result<()> {
+        let service = crate::testing::collection_service_in_tempdir().await?;
+        let first = collection_config("create_race");
+        let second = CollectionConfig {
+            description: Some("second".to_owned()),
+            ..first.clone()
+        };
+        assert!(
+            service
+                .create_collection(&collection_config("preexisting"))
+                .await?
+                .success
+        );
+        let (a, b) = tokio::join!(
+            service.create_collection(&first),
+            service.create_collection(&second)
+        );
+        let (a, b) = (a?, b?);
+        assert_ne!(a.success, b.success, "exactly one create must succeed");
+        let winner = if a.success { a } else { b }
+            .collection
+            .context("created")?;
+        let stored = service
+            .collection(&first.name)
+            .await?
+            .context("persisted")?;
+        assert_eq!(winner.id, stored.id);
+        assert_eq!(
+            winner.config.unwrap().description,
+            stored.config.unwrap().description
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_collection_rename_keeps_the_original_key_and_schema() -> Result<()> {
+        use proximadb_catalog::collection_keys::{collection_key, ensure_collection_entries_keyed};
+
+        let service = crate::testing::collection_service_in_tempdir().await?;
+        let catalog = catalog_of(&service).await?;
+        let source = "ns1.old";
+        let target = "ns2.new";
+        let tenant = "acme";
+        for name in [source, "ns2.sibling"] {
+            let created = service
+                .create_collection_for_request(
+                    &collection_config(name),
+                    proximadb_tenant::RequestTenant::Named(tenant),
+                )
+                .await?;
+            assert!(created.success, "{created:?}");
+        }
+        let from = collection_key(source, tenant);
+        let to = collection_key(target, tenant);
+        let original = catalog.get_table(&from).await?;
+        let invalid = CollectionConfig {
+            name: target.into(),
+            filterable_columns: vec![crate::proto::proximadb_v1::FilterableColumnSpec {
+                name: "embedding".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let error = service
+            .update_collection(source, Some(invalid))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Duplicate column name"),
+            "{error:#}"
+        );
+        assert!(!catalog.table_exists(&to).await?);
+        assert_eq!(
+            catalog.get_table(&from).await?.object_id,
+            original.object_id
+        );
+        ensure_collection_entries_keyed(catalog.as_ref()).await?;
+
+        // A valid rename into the existing namespace must survive the next
+        // partial write and retain the physical layout's typed path.
+        let valid = CollectionConfig {
+            name: target.into(),
+            ..Default::default()
+        };
+        assert!(
+            service
+                .update_collection(source, Some(valid))
+                .await?
+                .success
+        );
+        let patch = CollectionConfig {
+            description: Some("renamed".into()),
+            ..Default::default()
+        };
+        assert!(
+            service
+                .update_collection(target, Some(patch))
+                .await?
+                .success
+        );
+        let updated = catalog.get_table(&to).await?;
+        assert!(!catalog.table_exists(&from).await?);
+        assert_eq!(updated.object_id, original.object_id);
+        assert_eq!(
+            serde_json::to_value(&updated.storage_layouts)?,
+            serde_json::to_value(&original.storage_layouts)?
+        );
+        assert_eq!(
+            updated.stable_namespace_id,
+            catalog
+                .get_table(&collection_key("ns2.sibling", tenant))
+                .await?
+                .stable_namespace_id
+        );
+        ensure_collection_entries_keyed(catalog.as_ref()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_namespace_identity_is_reused_after_restart() -> Result<()> {
+        use crate::services::system_catalog::SystemCatalog;
+        use proximadb_runtime::CollectionPort;
+        use proximadb_tenant::TenantDeploymentMode;
+
+        let dir = tempfile::tempdir()?;
+        let mut prior = None;
+        for names in [&["ns1.x", "ns2.y"][..], &["ns2.z"][..]] {
+            let manager = Arc::new(CatalogManager::new());
+            let catalog =
+                Arc::new(SystemCatalog::open("default", dir.path().join("catalog.wal")).await?);
+            manager.register(catalog.clone()).await?;
+            let service = CollectionService::new(StorageConfig::default())
+                .await?
+                .with_catalog_manager(manager)
+                .with_tenant_deployment_mode(TenantDeploymentMode::MultiTenant);
+            for &name in names {
+                CollectionPort::create_collection(&service, collection_config(name), Some("acme"))
+                    .await?;
+                let key = proximadb_catalog::collection_keys::collection_key(name, "acme");
+                let schema = catalog.get_table(&key).await?;
+                let id = schema.stable_namespace_id.context("typed namespace")?;
+                match name {
+                    "ns1.x" => prior = Some(id),
+                    "ns2.y" => {
+                        assert_ne!(prior, Some(id));
+                        prior = Some(id);
+                    }
+                    "ns2.z" => assert_eq!(prior, Some(id)),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The row a parsed `CREATE TABLE` wrote is adopted as the tenant's
     /// collection: the owner and its tags are carried onto that row.
     #[tokio::test]
@@ -4754,7 +4960,7 @@ mod tests {
         // What pgwire does for tenant acme: the DDL writes the row, then the
         // collection port creates the backing collection in the same scope.
         let statement = crate::query::sql_frontend::SqlFrontendParser::new()
-            .parse_ddl("CREATE TABLE adopt_me (id TEXT, embedding VECTOR(3))")?
+            .parse_ddl("CREATE TABLE adopt_me (id TEXT PRIMARY KEY, embedding VECTOR(3))")?
             .expect("a DDL statement");
         crate::services::DdlService::new(catalog_manager.clone())
             .execute_scoped(statement, Some("acme"))
@@ -4804,6 +5010,38 @@ mod tests {
                 .collection_for_tenant("adopt_me", Some("globex"))
                 .await?
                 .is_none()
+        );
+        <CollectionService as proximadb_runtime::CollectionPort>::update_collection(
+            &service,
+            "adopt_me",
+            CollectionConfig {
+                description: Some("updated SQL collection".into()),
+                ..Default::default()
+            },
+            Some("acme"),
+        )
+        .await?;
+        let updated = catalog.get_table(&identifier).await?;
+        assert_eq!(
+            serde_json::to_value(&updated.columns)?,
+            serde_json::to_value(&ddl_row.columns)?
+        );
+        assert_eq!(updated.primary_key, ddl_row.primary_key);
+        assert_eq!(
+            serde_json::to_value(&updated.storage_layouts)?,
+            serde_json::to_value(&adopted.storage_layouts)?
+        );
+        assert_eq!(updated.object_id, ddl_row.object_id);
+        let resolved = service
+            .collection_for_tenant("adopt_me", Some("acme"))
+            .await?
+            .context("updated collection")?;
+        assert_eq!(
+            resolved
+                .config
+                .as_ref()
+                .and_then(|cfg| cfg.description.as_deref()),
+            Some("updated SQL collection")
         );
         let adopted_collection_id = resolved.id.parse()?;
         assert_ne!(adopted.object_id, Some(adopted_collection_id));
@@ -6918,6 +7156,23 @@ mod tests {
                     .with_context(|| format!("create {name} for {tenant}"))?;
                 assert!(created.success, "{tenant} creates its own {name}");
                 ids.insert(tenant, created.collection.context("created")?.id);
+                if tenant == "acme" && name == "x" {
+                    // Prime the default-namespace alias while unambiguous.
+                    assert_eq!(
+                        service.resolve(System, "default.x").await?.unwrap().id,
+                        ids["acme"]
+                    );
+                }
+            }
+            if name == "x" {
+                assert!(
+                    service
+                        .resolve(System, "default.x")
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("2 tenants")
+                );
             }
             assert_ne!(ids["acme"], ids["globex"]);
 
@@ -7085,7 +7340,7 @@ mod tests {
     }
 
     /// TD-COLLNAME-1 review F4: `assign_owner_if_unattributed` moves the entry
-    /// FIRST and stamps the owner second, so a tenant that already holds the
+    /// and stamps the owner together, so a tenant that already holds the
     /// name leaves the source entry untouched (unattributed at its key). The
     /// old order stamped the new owner at the OLD key first and only then
     /// tried to move — a taken target stranded a stamped, misplaced entry the

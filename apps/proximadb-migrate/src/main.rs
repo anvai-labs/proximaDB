@@ -225,10 +225,13 @@ async fn main() -> Result<()> {
             to_version,
         } => run_rollback(&collection, to_version, &cli.config).await,
         Commands::RekeyCollections { dry_run } => {
-            let config = proximadb::core::ConfigLoader::load_with_defaults(
-                cli.config.to_string_lossy().as_ref(),
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
+            let path = cli
+                .config
+                .to_str()
+                .context("Config path is not valid UTF-8")?;
+            let config = proximadb::core::ConfigLoader::load_required(path)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
             for line in rekey_collections(&config, dry_run).await? {
                 info!("{line}");
             }

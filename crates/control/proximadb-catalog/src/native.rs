@@ -858,9 +858,10 @@ impl NativeCatalog {
             Ok(None) => {
                 debug!("No existing namespaces found at {rel}");
             }
-            Err(e) => {
-                warn!("Error loading namespaces: {}", e);
-            }
+            // Only NotFound (Ok(None)) is an empty catalog. Skipping an
+            // unavailable index would hide misplaced collections and let
+            // subsequent namespace writes overwrite the original index.
+            Err(e) => return Err(e.context("loading the native namespace index")),
         }
 
         Ok(())
@@ -2350,6 +2351,15 @@ impl Catalog for NativeCatalog {
     }
 
     async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
+        self.rename_table_with_schema(from, to, None).await
+    }
+
+    async fn rename_table_with_schema(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        replacement: Option<CatalogTableSchema>,
+    ) -> Result<()> {
         let _guard = self.table_lifecycle_lock.lock().await;
         let original = self.load_table(from).await?;
         if self.table_exists(to).await? {
@@ -2358,6 +2368,17 @@ impl Catalog for NativeCatalog {
 
         let mut moved = original.clone();
         moved.identifier = to.into();
+        if let Some(mut schema) = replacement {
+            anyhow::ensure!(
+                schema.object_id == original.schema.object_id,
+                "source table changed during rename"
+            );
+            crate::schema::normalize_identity(&mut schema);
+            validate_schema(&schema)?;
+            self.mint_table_identity(to, &mut schema);
+            self.persist_identity_high_water().await?;
+            moved.schema = schema;
+        }
         moved.schema.name = to.name.clone();
         moved.updated_at = proximadb_kernel::time::now_unix_ms();
 
@@ -4560,6 +4581,34 @@ mod tests {
             next > col_oid,
             "reload recovered the floor past the column oid: {next} > {col_oid}"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_read_error_does_not_open_an_empty_catalog() -> Result<()> {
+        let store = Arc::new(MemFs::default());
+        let open = || {
+            NativeCatalog::new_with_filesystem(
+                "test".into(),
+                NativeCatalogConfig {
+                    storage_url: "s3://test-bucket/catalog".into(),
+                    ..Default::default()
+                },
+                Arc::new(CatalogCache::new(64, 60)),
+                Some(store.clone()),
+            )
+        };
+        let cat = open().await?;
+        let ns = vec!["acme".to_string(), "private".to_string()];
+        cat.create_namespace(&ns, HashMap::new()).await?;
+        store.fail_next_read(cat.fs_url(&NativeCatalog::namespace_index_rel()));
+        drop(cat);
+        let error = open()
+            .await
+            .err()
+            .expect("unavailable index must fail open");
+        assert!(error.to_string().contains("namespace index"), "{error:#}");
+        assert!(open().await?.namespace_exists(&ns).await?);
+        Ok(())
     }
 
     /// Reopen the same store after a failure at each step of a collection

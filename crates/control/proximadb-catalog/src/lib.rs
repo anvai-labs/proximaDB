@@ -2799,6 +2799,30 @@ pub trait Catalog: Send + Sync {
         to: &TableIdentifier,
     ) -> anyhow::Result<()>;
 
+    /// Move and optionally update the same table in one catalog operation.
+    /// A backend without this ability must not emulate it with two commits.
+    async fn rename_table_with_schema(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        replacement: Option<CatalogTableSchema>,
+    ) -> anyhow::Result<()> {
+        if replacement.is_some() {
+            anyhow::bail!(
+                "catalog '{}' cannot update a schema during rename",
+                self.name()
+            );
+        }
+        self.rename_table(from, to).await
+    }
+
+    /// Finish any publication recovered from a previous maintenance run.
+    /// Only a catalog whose WAL is local staging for remote durability needs
+    /// this barrier before reporting a successful, possibly empty retry.
+    async fn confirm_pending_publication(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     // Schema evolution
     async fn evolve_schema(
         &self,
