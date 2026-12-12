@@ -196,7 +196,7 @@ needless_range_loop = "allow"
 
 [workspace.dependencies]
 anyhow = "1.0"
-# TLS implementation (unified with axum-server 0.7). Workspace-level so the
+# TLS implementation (unified with axum-server 0.9). Workspace-level so the
 # server binary can install the process-default CryptoProvider at boot
 # (rustls 0.23.46 panics on ambiguous provider features — #2032 follow-up).
 rustls = { version = "0.23" }
@@ -693,10 +693,10 @@ hkdf = "0.13"  # Key derivation function
 # TLS/mTLS certificate management
 rcgen = "0.12"                   # Certificate generation
 x509-parser = "0.18"             # Certificate parsing and validation
-rustls.workspace = true          # TLS implementation (unified with axum-server 0.7)
+rustls.workspace = true          # TLS implementation (unified with axum-server 0.9)
 rustls-pemfile = "2.0"           # PEM file parsing (CertificateDer/PrivateKeyDer)
 tokio-rustls = "0.26"            # Async TLS streams (rustls 0.23)
-axum-server = { version = "0.7", features = ["tls-rustls"] }  # Axum TLS support (hyper 1.0)
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }  # Axum TLS support (hyper 1.0)
 time = { version = "0.3", features = ["std"] }  # Time handling for certificates
 
 # Logging & Monitoring
