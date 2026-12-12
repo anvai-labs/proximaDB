@@ -67,7 +67,7 @@ CLASSES: dict[str, str] = {
 }
 
 # Primitive method -> regex that matches a call to it. The catalog crate's own
-# backends IMPLEMENT these methods; only its two caller-side services are
+# backends IMPLEMENT these methods; only its caller-side services are
 # scanned (see CATALOG_BACKEND_PREFIX).
 PRIMITIVES: dict[str, re.Pattern[str]] = {
     "Catalog::create_table": re.compile(r"\.\s*create_table\s*\("),
@@ -75,6 +75,7 @@ PRIMITIVES: dict[str, re.Pattern[str]] = {
     "Catalog::create_namespace_for_tenant": re.compile(
         r"\.\s*create_namespace_for_tenant\s*\("
     ),
+    "Catalog::publish_projection": re.compile(r"\.\s*publish_projection\s*\("),
     "Catalog::replace_table": re.compile(r"\.\s*replace_table\s*\("),
     "Catalog::create_index": re.compile(r"\.\s*create_index\s*\("),
     "CollectionService::create_collection": re.compile(r"\.\s*create_collection\s*\("),
@@ -91,6 +92,9 @@ PRIMITIVES: dict[str, re.Pattern[str]] = {
     "CollectionService::upsert_collection_catalog_asset": re.compile(
         r"\.\s*upsert_collection_catalog_asset\s*\("
     ),
+    "CollectionService::write_collection_catalog_asset": re.compile(
+        r"\.\s*write_collection_catalog_asset\s*\("
+    ),
     "DocumentService::ensure_or_create_collection": re.compile(
         r"\.\s*ensure_or_create_collection\s*\("
     ),
@@ -100,6 +104,7 @@ PRIMITIVES: dict[str, re.Pattern[str]] = {
 CATALOG_BACKEND_PREFIX = "crates/control/proximadb-catalog/src/"
 # Services that live in the catalog crate but CALL the primitives.
 CATALOG_CRATE_SERVICES = {
+    "crates/control/proximadb-catalog/src/collection_keys.rs",
     "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
     "crates/control/proximadb-catalog/src/model_registry_service.rs",
 }
@@ -112,17 +117,17 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     # --- `replace_table` creates a row when none exists; `create_index` is the
     # --- catalog's index writer. In scope since the review of #2600. ---
     (
-        'Catalog::replace_table',
+        'Catalog::create_table',
         'src/services/collection/manager.rs',
-        'upsert_collection_catalog_asset',
+        'write_collection_catalog_asset',
         'catalog',
-    ): ('stamped', "the new collection's row, or the DDL row it adopts: both carry the creating tenant's owner and tags"),
+    ): ('stamped', "fresh collection row with the creating tenant's owner and tags"),
     (
         'Catalog::replace_table',
         'src/services/collection/manager.rs',
-        'write_owner_metadata_in_place',
+        'replace_collection_schema',
         'catalog',
-    ): ('stamped', "the owner backfill: rewrites an existing collection's row with an owner; creates none"),
+    ): ('stamped', "an update, DDL adoption or owner backfill on an existing tenant-keyed row"),
     (
         'Catalog::replace_table',
         'src/services/collection/manager.rs',
@@ -136,7 +141,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'catalog',
     ): ('structural', "rewrites an existing external collection's row; bails unless the row exists; creates none"),
     (
-        'Catalog::replace_table',
+        'Catalog::publish_projection',
         'src/services/snapshot/coordinator.rs',
         'upsert_projection',
         'catalog',
@@ -238,7 +243,13 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'self',
     ): ('stamped', "rewrites an existing collection's row; its recorded owner is carried over, never changed"),
     (
-        'CollectionService::upsert_collection_catalog_asset',
+        'CollectionService::write_collection_catalog_asset',
+        'src/services/collection/manager.rs',
+        'upsert_collection_catalog_asset',
+        'self',
+    ): ('stamped', "carries the validated collection owner into the catalog writer"),
+    (
+        'CollectionService::write_collection_catalog_asset',
         'src/services/collection/manager.rs',
         'update_collection',
         'self',
@@ -251,8 +262,14 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     ): ('stamped', "rewrites an existing collection's row; its recorded owner is carried over, never changed"),
     (
         'Catalog::create_namespace_for_tenant',
+        'crates/control/proximadb-catalog/src/collection_keys.rs',
+        'move_collection_entry_with_schema',
+        'catalog',
+    ): ('stamped', "the destination namespace records the tenant from the validated collection key"),
+    (
+        'Catalog::create_namespace_for_tenant',
         'src/services/collection/manager.rs',
-        'upsert_collection_catalog_asset',
+        'write_collection_catalog_asset',
         'catalog',
     ): ('stamped', "the collection's namespace records the creating tenant"),
     (
