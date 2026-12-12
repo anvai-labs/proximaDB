@@ -8,6 +8,13 @@ use async_trait::async_trait;
 use proximadb_storage_filesystem_types::{FileOptions, FileSystem, FilesystemError};
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IoFault {
+    Read,
+    BeforeMutation,
+    AfterWrite,
+}
+
 // ── Injected object-store backend (TD-CAT-1) ────────────────────
 //
 // An in-memory `FileSystem` standing in for an object store (keyed by
@@ -17,23 +24,19 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub(crate) struct MemFs {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
-    fail_io: parking_lot::Mutex<Option<(String, bool)>>,
+    fail_io: parking_lot::Mutex<Option<(String, IoFault)>>,
 }
 
 impl MemFs {
-    pub(crate) fn fail_next_mutation(&self, path: String) {
-        *self.fail_io.lock() = Some((path, false));
+    pub(crate) fn fail_next_io(&self, path: String, fault: IoFault) {
+        *self.fail_io.lock() = Some((path, fault));
     }
 
-    pub(crate) fn fail_next_read(&self, path: String) {
-        *self.fail_io.lock() = Some((path, true));
-    }
-
-    fn check_io(&self, path: &str, read: bool) -> Result<(), FilesystemError> {
+    fn check_io(&self, path: &str, fault: IoFault) -> Result<(), FilesystemError> {
         let mut failure = self.fail_io.lock();
         if failure
             .as_ref()
-            .is_some_and(|(p, r)| p == path && *r == read)
+            .is_some_and(|(p, f)| p == path && *f == fault)
         {
             *failure = None;
             return Err(FilesystemError::Network(format!(
@@ -53,7 +56,7 @@ impl FileSystem for MemFs {
         "memfs"
     }
     async fn read(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
-        self.check_io(path, true)?;
+        self.check_io(path, IoFault::Read)?;
         self.files
             .lock()
             .unwrap()
@@ -67,15 +70,16 @@ impl FileSystem for MemFs {
         data: &[u8],
         _options: Option<FileOptions>,
     ) -> proximadb_storage_filesystem_types::FsResult<()> {
-        self.check_io(path, false)?;
+        self.check_io(path, IoFault::BeforeMutation)?;
         self.files
             .lock()
             .unwrap()
             .insert(path.to_string(), data.to_vec());
-        Ok(())
+        // An object store can commit the write and lose its acknowledgement.
+        self.check_io(path, IoFault::AfterWrite)
     }
     async fn delete(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<()> {
-        self.check_io(path, false)?;
+        self.check_io(path, IoFault::BeforeMutation)?;
         self.files.lock().unwrap().remove(path);
         Ok(())
     }

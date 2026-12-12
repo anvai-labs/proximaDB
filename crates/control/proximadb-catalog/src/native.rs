@@ -2439,13 +2439,14 @@ impl Catalog for NativeCatalog {
 
         // Publish the new authority before removing the old shadow. Even
         // save_table can fail part-way through a dual write.
-        let mut index_published = false;
+        let mut index_write_attempted = false;
         let result: Result<()> = async {
             self.save_table(&moved).await?;
             if let Some(oid) = moved.schema.object_id {
                 self.repoint_table_indexes(oid, from, to).await;
+                // A remote write can commit even if its acknowledgement is lost.
+                index_write_attempted = true;
                 self.save_object_index().await?;
-                index_published = true;
             }
             self.remove_rename_shadow(from).await
         }
@@ -2462,7 +2463,7 @@ impl Catalog for NativeCatalog {
             // surviving copy if restoration itself fails.
             let rollback: Result<()> = async {
                 self.save_table(&original).await?;
-                if index_published {
+                if index_write_attempted {
                     self.save_object_index().await?;
                 }
                 self.remove_rename_shadow(to).await
@@ -3671,7 +3672,7 @@ mod tests {
         }
     }
 
-    use crate::testfs::MemFs;
+    use crate::testfs::{IoFault, MemFs};
 
     /// TD-CAT-1: an injected object-store backend persists the catalog durably
     /// (proven by reading back through a FRESH catalog instance over the same
@@ -4655,7 +4656,10 @@ mod tests {
         let cat = open().await?;
         let ns = vec!["acme".to_string(), "private".to_string()];
         cat.create_namespace(&ns, HashMap::new()).await?;
-        store.fail_next_read(cat.fs_url(&NativeCatalog::namespace_index_rel()));
+        store.fail_next_io(
+            cat.fs_url(&NativeCatalog::namespace_index_rel()),
+            IoFault::Read,
+        );
         drop(cat);
         let error = open()
             .await
@@ -4673,7 +4677,15 @@ mod tests {
     async fn interrupted_collection_rekey_restores_authority_and_allows_retry() -> Result<()> {
         use crate::collection_keys::{collection_key, rekey_collection_entries};
 
-        for step in ["shadow", "authority", "index", "delete"] {
+        for (step, fault) in [
+            ("shadow", IoFault::BeforeMutation),
+            ("shadow", IoFault::AfterWrite),
+            ("authority", IoFault::BeforeMutation),
+            ("authority", IoFault::AfterWrite),
+            ("index", IoFault::BeforeMutation),
+            ("index", IoFault::AfterWrite),
+            ("delete", IoFault::BeforeMutation),
+        ] {
             let store = Arc::new(MemFs::default());
             let open = || {
                 NativeCatalog::new_with_filesystem(
@@ -4709,9 +4721,12 @@ mod tests {
                 "delete" => NativeCatalog::table_metadata_rel(&from),
                 _ => unreachable!(),
             };
-            store.fail_next_mutation(cat.fs_url(&fail_path));
+            store.fail_next_io(cat.fs_url(&fail_path), fault);
             let error = rekey_collection_entries(&cat).await.unwrap_err();
-            assert!(error.to_string().contains("rolled back"), "{step}: {error}");
+            assert!(
+                error.to_string().contains("rolled back"),
+                "{step} {fault:?}: {error}"
+            );
             assert_eq!(cat.get_table_by_object_id(oid).await?, Some(from.clone()));
             assert!(!cat.table_exists(&to).await?);
             drop(cat);
@@ -4723,7 +4738,8 @@ mod tests {
             assert_eq!(persisted.identifier.namespace, from.namespace);
             assert_eq!(
                 reopened.get_table_by_object_id(oid).await?,
-                Some(from.clone())
+                Some(from.clone()),
+                "{step} {fault:?}"
             );
             assert_eq!(reopened.get_table(&from).await?.object_id, Some(oid));
             assert!(!reopened.table_exists(&to).await?);
