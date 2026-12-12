@@ -1926,6 +1926,21 @@ pub(crate) mod constant_select {
         let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
             return None;
         };
+        // The generic parser accepts parametric functions from other
+        // dialects. DataFusion can silently discard their first argument
+        // list. Reject that syntax on both Describe and Execute, even when
+        // the call is nested inside a larger expression.
+        use sqlparser::ast::{Expr, FunctionArguments, visit_expressions};
+        use std::ops::ControlFlow;
+        let extra_arguments = visit_expressions(query.as_ref(), |expr| match expr {
+            Expr::Function(call) if !matches!(call.parameters, FunctionArguments::None) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if extra_arguments.is_break() {
+            return Some("syntax error at second function argument list".to_string());
+        }
         first_rejected(&query.body)
     }
 

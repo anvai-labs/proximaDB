@@ -3913,3 +3913,35 @@ async fn constant_projection_error_ends_the_simple_batch() {
     );
     assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn constant_projection_rejects_an_extra_argument_list_before_evaluation() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+    for sql in [
+        "SELECT version(1)()",
+        "SELECT version(1/0)()",
+        "SELECT abs(1)(-2)",
+        "SELECT 2 + abs(1)(-2)",
+    ] {
+        let extended = ask!(
+            conn,
+            parse(sql, &[]),
+            describe(b'S'),
+            bind(&[], &[]),
+            execute()
+        );
+        for answer in [simple(&client, sql).await, extended] {
+            assert_eq!(
+                answer.error.as_ref().map(|e| e.0.as_str()),
+                Some("42601"),
+                "{sql}: {}",
+                show(&answer)
+            );
+            assert!(answer.rows.is_empty());
+        }
+    }
+    let (_, rows) = simple_answer(&client, "SELECT abs(-2)").await;
+    assert_eq!(rows, vec![vec![Some("2".to_string())]]);
+}
