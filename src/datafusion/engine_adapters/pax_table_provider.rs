@@ -29,11 +29,14 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 
-use crate::datafusion::engine_adapters::pax_adapter::PaxSplitReader;
+use crate::datafusion::engine_adapters::pax_adapter::{PaxSplitReader, TextProjectionCache};
 use crate::datafusion::engine_adapters::pax_segment_locator::discover_pax_segments;
 use crate::datafusion::proxima_scan_exec::{ProximaScanExec, SplitReader};
 use crate::storage::formats::FileSplit;
 use crate::storage::persistence::filesystem::FilesystemFactory;
+
+#[cfg(test)]
+mod projection_tests;
 
 /// DataFusion table backed by PAX segment files (`.pax`). The PAX-native OLAP
 /// scan provider — the "make it live" step for TD-OLAP-1's PaxSplitReader.
@@ -48,6 +51,7 @@ pub struct PaxTableProvider {
     tenant_id: Option<String>,
     /// TD-OLAP-1 Test 2.3: Time range for predicate filtering (optional).
     time_range: Option<(i64, i64)>,
+    text_cache: Option<Arc<TextProjectionCache>>,
 }
 
 impl PaxTableProvider {
@@ -79,21 +83,37 @@ impl PaxTableProvider {
             collection_name,
             tenant_id,
             time_range,
+            text_cache: None,
         })
+    }
+
+    /// Enable verified, repeated single-text-column reads on immutable PAX
+    /// segments when `PROXIMADB_DF_PAX_RANGED` is enabled. Budget is per
+    /// provider in weighted bytes. Zero disables reuse. Use only with unique
+    /// object names per generation and one fixed visibility scope.
+    pub fn with_text_projection_cache(mut self, budget_bytes: u64) -> Self {
+        self.text_cache =
+            (budget_bytes > 0).then(|| Arc::new(TextProjectionCache::new(budget_bytes)));
+        self
     }
 
     /// Construct the `SplitReader` that decodes PAX segments → Arrow batches,
     /// seeded with the caller-resolved physical filters so `PaxSegmentScanner`
     /// can prune blocks off the decode path (TD-OLAP-1 Test 2.6).
     fn reader(&self, physical_filters: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn SplitReader> {
-        Arc::new(PaxSplitReader::new(
+        let eligible = physical_filters.is_empty() && self.time_range.is_none();
+        let mut reader = PaxSplitReader::new(
             self.schema.clone(),
             self.filesystem_factory.clone(),
             self.name_to_col_id.clone(),
             physical_filters,
             self.tenant_id.clone(),
             self.time_range,
-        ))
+        );
+        if eligible {
+            reader.text_cache = self.text_cache.clone();
+        }
+        Arc::new(reader)
     }
 }
 

@@ -15,6 +15,34 @@ The geometry-confounded cap pilot is link:../history/evidence/TIER1_SC0_RANGE_CA
 not completion of E1. SC1 policy and SC3 authority/create wiring have since landed;
 link:TRACKER.adoc[the tracker] identifies mutation, placement and residency residuals.
 
+== Projected reads and directory budgets
+
+Measure IDs, narrow text and complete rows separately at fixed visibility and
+quality. Charge cold verification, directory fills, checksum work, compressed
+and decoded bytes, transient memory, cache displacement, physical GETs and
+dependent waves. Separate scan, rerank and payload costs. A warm metadata hit
+does not establish a cold improvement.
+
+In the link:../../bench_results/pax_payload_20261212/README.md[20-block local probe],
+adjacent merging reduced the full read to one request while the narrow plan
+needed 20. Before any default rollout, compare full and projected plans after
+coalescing under the actual provider profile, including read waves, bytes and
+decode work. Test grouping frequently projected fields across adjacent blocks
+at compaction while keeping one authoritative payload. Reject a layout that
+improves narrow scans by regressing point lookups beyond the workload budget.
+
+PXCD v3 caps serialized `SegmentFilterFacts.prune_stats` per segment at 64 KiB.
+Overflow omits that aggregate table. Directory zone summaries survive. The
+block-local 32-byte text Bloom stays in the PAX block. Separate segment footer
+pruning statistics can use exact sets or their own limited Bloom representation.
+Compare a size-aware inline selection, a 256 KiB ceiling under a collection
+budget and independently fetchable overflow pages before changing that limit.
+Reserve mandatory metadata first. Never truncate a set to simulate absence.
+Keep the current limit during TD-OLAP-1. Same-region S3 Standard through a
+gateway endpoint models zero marginal transfer fees. Coalesce when saved GETs
+and waves justify added bandwidth, CPU and occupied memory. Price other routes
+independently.
+
 == Thought experiments that decide the contracts
 
 [cols="1,3,3,2",options="header"]

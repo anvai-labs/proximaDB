@@ -116,6 +116,10 @@ the one canonical record.
 | BM25 plus vector fusion through one seam, reachable from SQL.
 | TD-138, TD-139, TD-143, TD-062
 
+| Selective native payloads
+| First prove a warm text projection on the explicit ranged PAX SQL provider. Then add cold integrity metadata and multi-column winner reads with tenant, delete, WAL and ordering parity.
+| TD-OLAP-1, TD-USUB-6, TD-FPRUNE-1
+
 | Documents and graph as projections
 | JSON and graph queries over the canonical record; graph executor operators; `ExecuteHybridQuery` on v2.
 | TD-035 (TD-124 Resolved)
@@ -156,6 +160,10 @@ the one canonical record.
 | Storage layout
 | Background compaction runs live; point reads avoid scan-sized I/O; one cache and tier policy.
 | TD-114, TD-088, TD-118
+
+| PAX and open-table qualification
+| Compare identical IDs, titles and full documents with pinned Iceberg/Parquet. Prove external snapshot and managed-delta visibility separately. Apply ADR-099 D5 before a serving format change.
+| TD-ICEPROJ-1, TD-OLAP-4, TD-PAXMETA-1
 
 | Cost-based routing
 | `route_select` chooses a route from measured per-query cost, not only from a shape rule.
