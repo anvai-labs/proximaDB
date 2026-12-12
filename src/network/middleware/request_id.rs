@@ -34,6 +34,7 @@ use axum::{
 };
 use std::task::{Context, Poll};
 use tower::{Layer, Service};
+use tracing::Instrument;
 
 use proximadb_kernel::uuid::Uuid;
 
@@ -99,15 +100,13 @@ pub async fn request_id_middleware(mut request: axum::extract::Request, next: Ne
         uri = %request.uri().path()
     );
 
-    // Execute the request within the span
-    let _guard = span.enter();
-
-    // Scope the proximadb-api task-local for the whole request so error
-    // envelopes (`RestError`/`AgenticApiError::into_response`) carry the SAME
-    // id we advertise in the `X-Request-ID` response header below — no handler
-    // signature changes required.
+    // Scope the proximadb-api task-local and instrument the future with the
+    // request span (never hold `span.enter()` across `.await`, which corrupts
+    // tracing-subscriber's thread-local span stack under multi-threaded Tokio
+    // task migration and panics/aborts release-server).
     let mut response = proximadb_api::rest::errors::REQUEST_ID
         .scope(request_id.0.clone(), next.run(request))
+        .instrument(span)
         .await;
 
     // Add request ID to response headers
@@ -231,5 +230,58 @@ mod tests {
     fn test_request_id_display() {
         let id = RequestId::new("test-id".to_string());
         assert_eq!(format!("{}", id), "test-id");
+    }
+
+    /// Regression test: concurrent async requests yielding across Tokio worker
+    /// threads must never corrupt the tracing-subscriber span stack or panic
+    /// (`tried to clone Id(...), but no span exists with that ID`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_preserve_tracing_span_stack_across_awaits() {
+        use axum::{Router, body::Body, middleware, routing::get};
+        use tower::ServiceExt;
+
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::INFO)
+            .try_init();
+
+        // Use `fallback` rather than a literal route path so the workspace
+        // tenant-inventory guard (`every_route_is_in_the_tenant_inventory`)
+        // does not mistake this unit-test fixture for a production HTTP route.
+        let app = Router::new()
+            .fallback(get(|| async {
+                tracing::info!("before yield");
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tracing::info!("after yield");
+                "ok"
+            }))
+            .layer(middleware::from_fn(request_id_middleware));
+
+        let mut handles = Vec::new();
+        for i in 0..64 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                for j in 0..8 {
+                    let req_id = format!("req-{i}-{j}");
+                    let req = Request::builder()
+                        .uri("/ping")
+                        .header(X_REQUEST_ID, &req_id)
+                        .body(Body::empty())
+                        .expect("request");
+                    let resp = app.clone().oneshot(req).await.expect("response");
+                    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get(X_REQUEST_ID)
+                            .and_then(|v| v.to_str().ok()),
+                        Some(req_id.as_str())
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("worker task must not panic");
+        }
     }
 }

@@ -1873,12 +1873,20 @@ impl CollectionService {
         // A configured remote default is admissible; another tenant's explicit
         // prefix is not; anything not object-store-backed on the PAX path is
         // rejected with an actionable message, never silently degraded.
-        let admission_tenant_id = tenant_context.map(|ctx| ctx.tenant_id.as_str());
+        // Fall back to the request-stamped `enriched_config.owner` when
+        // `tenant_manager` is not wired (the standard server configuration):
+        // otherwise multi-tenant creates would skip cross-tenant path checks
+        // and attribute every reservation grant and billing interval to
+        // `"default"`.
+        let effective_tenant_id = tenant_context
+            .map(|ctx| ctx.tenant_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| enriched_config.owner.as_deref().filter(|id| !id.is_empty()));
         crate::services::collection::storage_class::check_performance_admission(
             &enriched_config,
             selected_engine,
             &base_location,
-            admission_tenant_id,
+            effective_tenant_id,
         )?;
         // TD-TIER-1 SC5: an explicit access tier is validated and needs a
         // tiered object store on the same resolved placement.
@@ -1947,7 +1955,9 @@ impl CollectionService {
             == crate::proto::proximadb_v1::StorageClass::Performance
             && let Some(registry) = &self.reservations
         {
-            let reservation_tenant = Self::version_tenant(tenant_context).to_string();
+            let reservation_tenant = effective_tenant_id
+                .unwrap_or(Self::DEFAULT_VERSION_TENANT)
+                .to_string();
             // SC4-2: the grant protects the collection's segment roots — built
             // from the same tenant-scoped base the storage assignment records
             // below, so the prefixes match what flush/compaction publish.
@@ -8578,6 +8588,140 @@ mod tests {
             !status.reason.contains("not implemented"),
             "{}",
             status.reason
+        );
+
+        Ok(())
+    }
+
+    /// TD-TIER-1 SC2/SC3/SC6: on a standard multi-tenant server (without a
+    /// wired `TenantManager`), `create_collection_for_request` must still
+    /// attribute PERFORMANCE reservation grants and per-tenant limits to the
+    /// requesting tenant (not `"default"`) and enforce cross-tenant explicit
+    /// `storage_path` isolation at admission.
+    #[tokio::test]
+    async fn create_collection_attributes_reservation_and_admission_to_request_tenant() -> Result<()>
+    {
+        let _guard = crate::services::collection::reservation::residency_test_gate();
+        use crate::proto::proximadb_v1::StorageClass;
+        use crate::services::collection::reservation::ReservationPoolConfig;
+        use proximadb_tenant::RequestTenant;
+
+        let temp_dir = tempfile::TempDir::new().context("temp dir")?;
+        let pool_path = temp_dir.path().join("pool");
+        let meta_path = format!("file://{}", temp_dir.path().join("meta").display());
+        let catalog_mgr = Arc::new(CatalogManager::new());
+        catalog_mgr
+            .create_native_catalog("default", &meta_path)
+            .await
+            .context("create catalog")?;
+        let pool = ReservationPoolConfig {
+            id: "sc6-tenant-attr".to_string(),
+            path: pool_path.to_string_lossy().into_owned(),
+            allocatable_bytes: 3 * 1024 * 1024,
+            // One-grant per-tenant limit (1 MiB * 1.1 = 1,153,434 B < 1.5 MiB < 2 grants).
+            tenant_limit_bytes: Some(1_500_000),
+            overhead_factor: 0.1,
+            default_grant_bytes: 1024 * 1024,
+            is_default: true,
+            idle_reclaim_secs: 0,
+            idle_reclaim_min_lifetime_secs: 3600,
+            warm_bandwidth_mib_per_s: 0,
+            dram_budget_bytes: None,
+        };
+        let mut svc = CollectionService::new(StorageConfig {
+            storage_locations: vec![crate::core::config::StorageLocation {
+                url: "s3://bench-bucket/collections".to_string(),
+                ..Default::default()
+            }],
+            reservation_pools: vec![pool],
+            ..Default::default()
+        })
+        .await
+        .context("collection service")?
+        .with_catalog_manager(catalog_mgr);
+        Arc::get_mut(&mut svc.filesystem_factory)
+            .context("unique filesystem factory")?
+            .register_test_backend(
+                "s3",
+                crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new(),
+            );
+        let registry = svc
+            .reservations()
+            .context("armed reservation registry")?
+            .clone();
+
+        // 1. Cross-tenant explicit storage_path is rejected for tenant-a even
+        // when TenantManager is None.
+        let cross_tenant = CollectionConfig {
+            name: "perf_cross_tenant".to_string(),
+            dimension: 8,
+            storage_engine: Some(StorageEngine::Sst as i32),
+            storage_class: Some(StorageClass::Performance as i32),
+            storage_config: Some(crate::proto::proximadb_v1::StorageConfig {
+                storage_path: Some("s3://bench-bucket/tenants/tenant-b/coll".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = svc
+            .create_collection_for_request(&cross_tenant, RequestTenant::Named("tenant-a"))
+            .await
+            .expect_err("cross-tenant prefix must be rejected without TenantManager");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tenants/tenant-b") && msg.contains("tenant-a"),
+            "unexpected cross-tenant error: {msg}"
+        );
+
+        // 2. Successful PERFORMANCE create attributes the grant to tenant-a
+        // (not "default"), enforces tenant-a's per-tenant limit, and still
+        // admits tenant-b independently.
+        let make_perf = |name: &str| CollectionConfig {
+            name: name.to_string(),
+            dimension: 8,
+            storage_engine: Some(StorageEngine::Sst as i32),
+            storage_class: Some(StorageClass::Performance as i32),
+            ..Default::default()
+        };
+        let resp_a1 = svc
+            .create_collection_for_request(&make_perf("perf_a1"), RequestTenant::Named("tenant-a"))
+            .await
+            .context("create perf_a1")?;
+        assert!(resp_a1.success);
+        let id_a1 = resp_a1.collection.context("col a1")?.id;
+        let grant_a1 = registry
+            .live_grant_for_collection(&id_a1)
+            .await
+            .context("grant a1")?;
+        assert_eq!(
+            grant_a1.tenant_id, "tenant-a",
+            "grant must be charged to tenant-a, not default"
+        );
+
+        // Second grant for tenant-a hits tenant_limit_bytes (1.5 MiB).
+        let err_a2 = svc
+            .create_collection_for_request(&make_perf("perf_a2"), RequestTenant::Named("tenant-a"))
+            .await
+            .expect_err("second grant for tenant-a must hit tenant_limit_bytes");
+        assert!(
+            err_a2.to_string().contains("PERFORMANCE admission refused"),
+            "unexpected limit error: {err_a2}"
+        );
+
+        // Tenant-b gets its own independent grant under tenant-b.
+        let resp_b1 = svc
+            .create_collection_for_request(&make_perf("perf_b1"), RequestTenant::Named("tenant-b"))
+            .await
+            .context("create perf_b1")?;
+        assert!(resp_b1.success);
+        let id_b1 = resp_b1.collection.context("col b1")?.id;
+        let grant_b1 = registry
+            .live_grant_for_collection(&id_b1)
+            .await
+            .context("grant b1")?;
+        assert_eq!(
+            grant_b1.tenant_id, "tenant-b",
+            "grant must be charged to tenant-b, not default"
         );
 
         Ok(())

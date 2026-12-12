@@ -537,6 +537,9 @@ def resolve_dataset(
             "dimension": dimension,
             "corpus": corpus,
             "queries": queries,
+            "keepalive_queries": synthetic_vectors(
+                args.synthetic_seed + 2, 256, dimension
+            ),
             "slices": slices,
             "truth": truth,
             "skipped_no_truth": skipped,
@@ -575,6 +578,14 @@ def resolve_dataset(
         )
     corpus = read_fvecs(base_path, 0, corpus_rows)
     queries = read_fvecs(query_path, 0, min(args.queries, total_queries))
+    # Disjoint uncached query vectors for idle_reclaim keepalive so keepalive
+    # misses the 300s QueryCache and exercises PersistentByteStore::note_group_hit.
+    keepalive_count = min(512, max(0, total_queries - len(queries)))
+    keepalive_queries = (
+        read_fvecs(query_path, len(queries), keepalive_count)
+        if keepalive_count > 0
+        else queries
+    )
     groundtruth = read_ivecs(truth_path, 0, len(queries))
     truth = {}
     skipped = {}
@@ -589,6 +600,9 @@ def resolve_dataset(
             if in_slice:
                 per_query.append(set(in_slice))
             else:
+                # Keep 1-to-1 query-index alignment with outcomes[index];
+                # recall_for skips empty truth sets.
+                per_query.append(set())
                 skip += 1
         truth[label] = per_query
         skipped[label] = skip
@@ -597,6 +611,7 @@ def resolve_dataset(
         "dimension": dimension,
         "corpus": corpus,
         "queries": queries,
+        "keepalive_queries": keepalive_queries,
         "slices": slices,
         "truth": truth,
         "skipped_no_truth": skipped,
@@ -2036,12 +2051,12 @@ def main() -> int:
             "idle_reclaim_secs": args.idle_reclaim_secs,
         }
 
-        # Keep sc6-perf-a's grant hot (read hits reset its idle clock) while
-        # the idle subject's collection receives NO traffic at all.
-        # Accepted-as-is residual (round-2 review): a keepalive served
-        # entirely from DRAM L1 does not tick the persistent-store clock, so
-        # the grant can still age out — loud-not-green, no action.
+        # Keep sc6-perf-a's grant hot (fresh uncached queries bypass the 300s
+        # QueryCache and hit PersistentByteStore::note_group_hit) while the
+        # idle subject's collection receives NO traffic at all.
         keepalive: list[QueryOutcome] = []
+        keepalive_queries = dataset.get("keepalive_queries") or dataset["queries"]
+        keepalive_idx = 0
         deadline = time.monotonic() + idle_wait
         reclaimed_at: dict | None = None
         while time.monotonic() < deadline:
@@ -2050,10 +2065,11 @@ def main() -> int:
                     server,
                     "sc6-perf-a",
                     collection_ids["sc6-perf-a"]["perf-a"],
-                    dataset["queries"][0],
+                    keepalive_queries[keepalive_idx % len(keepalive_queries)],
                     args.top_k,
                 )
             )
+            keepalive_idx += 1
             grant_now = any_grant_for(read_ledger(pool_dir), perf_b_id)
             if (
                 grant_now is not None
