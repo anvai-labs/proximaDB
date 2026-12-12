@@ -51,6 +51,31 @@ pub(crate) struct Request {
     pub kind: RequestKind,
     pub path: String,
     pub bytes: u64,
+    /// ADR-100. The owner visible to a connector at this exact I/O boundary.
+    /// A missing or bare (non-emitting) trace is deliberately distinguishable.
+    pub owner: Option<(String, String)>,
+}
+
+impl Request {
+    fn new(kind: RequestKind, path: &str, bytes: u64) -> Self {
+        let owner = crate::observability::io_trace::current_handle()
+            .filter(|trace| trace.is_billing_scope())
+            .map(|trace| {
+                let tenant = trace.tenant();
+                let (id, reason) = crate::metrics::consumption_metrics::provider_owner_labels(
+                    tenant.as_deref(),
+                    "",
+                    trace.operator_reason().unwrap_or("unscoped"),
+                );
+                (id.to_string(), reason.to_string())
+            });
+        Self {
+            kind,
+            path: path.to_string(),
+            bytes,
+            owner,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -124,11 +149,7 @@ impl TestObjectStore {
     }
 
     fn record(&self, kind: RequestKind, path: &str, bytes: u64) {
-        self.state().ledger.push(Request {
-            kind,
-            path: path.to_string(),
-            bytes,
-        });
+        self.state().ledger.push(Request::new(kind, path, bytes));
     }
 }
 
@@ -232,11 +253,9 @@ impl FileSystem for TestObjectStore {
             return Err(FilesystemError::AlreadyExists(path.to_string()));
         }
         state.objects.insert(path.to_string(), data.to_vec());
-        state.ledger.push(Request {
-            kind: RequestKind::Put,
-            path: path.to_string(),
-            bytes: data.len() as u64,
-        });
+        state
+            .ledger
+            .push(Request::new(RequestKind::Put, path, data.len() as u64));
         Ok(())
     }
 
@@ -247,11 +266,9 @@ impl FileSystem for TestObjectStore {
     async fn delete(&self, path: &str) -> FsResult<()> {
         let mut state = self.state();
         // The provider sees the request whether or not the key exists.
-        state.ledger.push(Request {
-            kind: RequestKind::Delete,
-            path: path.to_string(),
-            bytes: 0,
-        });
+        state
+            .ledger
+            .push(Request::new(RequestKind::Delete, path, 0));
         // A key, or every key under a prefix (what the coordinator's staging
         // cleanup deletes).
         let removed = state.objects.remove(path).is_some();
@@ -318,11 +335,7 @@ impl FileSystem for TestObjectStore {
                 url: key.clone(),
             });
         }
-        state.ledger.push(Request {
-            kind: RequestKind::List,
-            path: path.to_string(),
-            bytes: 0,
-        });
+        state.ledger.push(Request::new(RequestKind::List, path, 0));
         Ok(entries)
     }
 

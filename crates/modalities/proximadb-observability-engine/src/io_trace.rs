@@ -438,6 +438,8 @@ pub struct IoTrace {
     /// cache fair-sharing, and authorization joins. Unlike `tenant_id`, this
     /// stays numeric and is never derived from an alias.
     tenant_stable_id: Mutex<Option<u64>>,
+    /// Immutable operator attribution follows the handle across task boundaries.
+    operator_reason: Option<String>,
     /// ADR-100 D2/D3: the per-scope provider-request ledger (one entry per
     /// physical HTTP request the metered connector saw). Drained once, when an
     /// owner scope emits; recording into a drained ledger is refused so the
@@ -769,6 +771,11 @@ impl IoTrace {
     /// ADR-100 D3: whether this trace emits to billing (see `billing_scope`).
     pub fn is_billing_scope(&self) -> bool {
         self.billing_scope.load(Ordering::Relaxed)
+    }
+
+    /// Named operator owner, if this is an operator scope.
+    pub fn operator_reason(&self) -> Option<&str> {
+        self.operator_reason.as_deref()
     }
 
     /// ADR-100 D2: record one provider-request entry. `Err` when the trace has
@@ -2518,6 +2525,30 @@ where
     }
 }
 
+/// A dropped future skips the normal observer fan-out. Close its provider
+/// ledger anyway so completed attempts are emitted and captured handles go
+/// through the late-entry sink. Keep the handle even when the task-local has
+/// already been unbound.
+struct PendingProviderScope(Option<Arc<IoTrace>>);
+
+impl Drop for PendingProviderScope {
+    fn drop(&mut self) {
+        let Some(trace) = self.0.take() else {
+            return;
+        };
+        let (provider_requests, provider_bytes) = trace.close_provider_ledger();
+        if provider_requests.is_empty() && provider_bytes.is_empty() {
+            return;
+        }
+        let snap = IoTraceSnapshot {
+            provider_requests,
+            provider_bytes,
+            ..Default::default()
+        };
+        notify_billing_observer(&snap, trace.tenant().as_deref(), trace.operator_reason());
+    }
+}
+
 async fn instrument_inner<F>(
     tenant_id: Option<String>,
     tenant_stable_id: Option<u64>,
@@ -2529,9 +2560,12 @@ where
     F: std::future::Future,
 {
     let route = route.into();
-    let reason_for_emit = operator_reason.clone();
+    let trace = Arc::new(IoTrace {
+        operator_reason,
+        ..IoTrace::new()
+    });
     IO_TRACE
-        .scope(Arc::new(IoTrace::new()), async move {
+        .scope(trace.clone(), async move {
             // TD-TRACE-2: mint a stable per-query id at scope entry so the durable
             // trace sink can identify (and later join) every query's record. One
             // UUID + one lock set per query — negligible, and off any row loop.
@@ -2541,7 +2575,8 @@ where
             let _ = IO_TRACE.try_with(|t| t.set_tenant(tenant_id.clone()));
             let _ = IO_TRACE.try_with(|t| t.set_tenant_stable_id(tenant_stable_id));
 
-            let _ = IO_TRACE.try_with(|t| t.mark_billing_scope());
+            trace.mark_billing_scope();
+            let mut pending = PendingProviderScope(Some(trace.clone()));
             let out = future.await;
             // Still inside the scope: read and emit before the binding drops.
             // ADR-100 D3: the provider ledger is closed and drained into this
@@ -2550,6 +2585,7 @@ where
             if let Ok((mut snap, stamped_route, provider)) =
                 IO_TRACE.try_with(|t| (t.snapshot(), t.route(), t.close_provider_ledger()))
             {
+                pending.0 = None;
                 snap.provider_requests = provider.0;
                 snap.provider_bytes = provider.1;
                 snap.emit(tenant_id.as_deref(), &route);
@@ -2571,12 +2607,11 @@ where
                 // ADR-030 billing fan-out (always-on): emit the per-tenant
                 // consumption meters (KRU) from the same snapshot. Tenant + the
                 // per-engine compute_ms are both in hand here.
-                if !snap.is_empty() || !snap.provider_requests.is_empty() {
-                    notify_billing_observer(
-                        &snap,
-                        tenant_id.as_deref(),
-                        reason_for_emit.as_deref(),
-                    );
+                if !snap.is_empty()
+                    || !snap.provider_requests.is_empty()
+                    || !snap.provider_bytes.is_empty()
+                {
+                    notify_billing_observer(&snap, tenant_id.as_deref(), trace.operator_reason());
                 }
                 // TD-TRACE-2 durable trace sink (separate, default-OFF observer —
                 // billing above stays always-on/never-gated). Fires last; only

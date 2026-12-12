@@ -323,6 +323,7 @@ pub(crate) struct PaxStagingAttempt<'a> {
     coordinator: &'a UnifiedTransactionCoordinator,
     operation_id: &'a OperationId,
     staging_file_url: &'a str,
+    tenant_id: Option<String>,
 }
 
 impl Drop for PaxStagingAttempt<'_> {
@@ -338,8 +339,14 @@ impl Drop for PaxStagingAttempt<'_> {
         let filesystem = Arc::clone(&self.coordinator.filesystem);
         let url = self.staging_file_url.to_owned();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let tenant = self.tenant_id.take();
             runtime.spawn(async move {
-                if let Err(error) = filesystem.delete(&url).await
+                if let Err(error) = crate::observability::io_trace::with_collection_scope(
+                    tenant.as_deref(),
+                    "bg:staging_cleanup",
+                    filesystem.delete(&url),
+                )
+                .await
                     && !matches!(error, FilesystemError::NotFound(_))
                 {
                     warn!(%url, %error, "Failed to clean up an incomplete PAX staging object");
@@ -584,18 +591,8 @@ impl UnifiedTransactionCoordinator {
     }
 
     /// Finalize atomic operation - move from staging to final location
-    ///
-    /// ADR-100 D3 (PR-2): the staged commit is collection work; the operation
-    /// metadata carries a collection id but no owner, so until owners ride the
-    /// staged path this is scoped to the operator line as
-    /// `ownerless_collection` — recorded and alertable, never unscoped.
     pub async fn finalize_atomic_operation(&self, operation_id: &OperationId) -> Result<()> {
-        crate::observability::io_trace::instrument_operator(
-            "ownerless_collection",
-            "bg:staged_commit",
-            self.finalize_operation(operation_id, None),
-        )
-        .await
+        self.finalize_operation(operation_id, None).await
     }
 
     pub(crate) fn track_pax_staging<'a>(
@@ -607,6 +604,7 @@ impl UnifiedTransactionCoordinator {
             coordinator: self,
             operation_id,
             staging_file_url,
+            tenant_id: crate::observability::io_trace::current_tenant(),
         }
     }
 
@@ -627,6 +625,26 @@ impl UnifiedTransactionCoordinator {
     }
 
     async fn finalize_operation(
+        &self,
+        operation_id: &OperationId,
+        staged_pax: Option<(&str, Option<&std::path::Path>)>,
+    ) -> Result<()> {
+        // Keep a flush or compaction's known owner across either finalization
+        // path. Direct calls without an owner still need an emitting scope.
+        let work = self.finalize_scoped(operation_id, staged_pax);
+        if crate::observability::io_trace::current_handle().is_some_and(|trace| {
+            trace.is_billing_scope()
+                && (trace.tenant().is_some_and(|t| !t.is_empty())
+                    || trace.operator_reason().is_some())
+        }) {
+            work.await
+        } else {
+            crate::observability::io_trace::with_collection_scope(None, "bg:staged_commit", work)
+                .await
+        }
+    }
+
+    async fn finalize_scoped(
         &self,
         operation_id: &OperationId,
         staged_pax: Option<(&str, Option<&std::path::Path>)>,

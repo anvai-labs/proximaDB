@@ -918,17 +918,8 @@ pub fn install_billing_observer() {
             // family. A tenant scope bills its tenant; a tenant-less operator
             // scope (`instrument_operator`) emits `_operator` with its reason;
             // anything else is `_operator/unscoped`. Never `"default"`.
-            let labels = match (tenant_id, operator_reason) {
-                (Some(t), _) if !t.is_empty() => (t, ""),
-                (_, Some(reason)) => (
-                    proximadb_object_store::provider_meter::OPERATOR_TENANT,
-                    reason,
-                ),
-                _ => (
-                    proximadb_object_store::provider_meter::OPERATOR_TENANT,
-                    "unscoped",
-                ),
-            };
+            let labels =
+                provider_owner_labels(tenant_id, "", operator_reason.unwrap_or("unscoped"));
             for cell in &snap.provider_requests {
                 record_provider_requests(
                     labels,

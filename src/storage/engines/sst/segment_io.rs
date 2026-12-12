@@ -568,8 +568,15 @@ pub fn spawn_warm_object(fs: Arc<dyn FileSystem>, path: String) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let tenant = crate::observability::io_trace::current_tenant();
     runtime.spawn(async move {
-        if let Err(error) = warm_object(fs.as_ref(), &path, None).await {
+        if let Err(error) = crate::observability::io_trace::with_collection_scope(
+            tenant.as_deref(),
+            "bg:warm_object",
+            warm_object(fs.as_ref(), &path, None),
+        )
+        .await
+        {
             warn_rate_limited(&format!("post-publication residency for {path}: {error}"));
         }
     });

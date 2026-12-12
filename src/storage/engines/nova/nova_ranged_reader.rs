@@ -31,58 +31,84 @@ use crate::storage::engines::core::formats::columnar::columnar_query_engine::{
 /// Streaming batch size for the ranged read.
 const RANGED_BATCH_SIZE: usize = 1024;
 
-/// Build a scheme-qualified URL for `file_path`. NOVA file paths are either
-/// already-qualified (`file://…`, `s3://…`) or bare absolute local paths
-/// (tests, local deployments); the latter become `file://` URLs.
-/// ADR-100 PR-1 review r2: the full-read fallback triggered by a store
-/// CONSTRUCTION failure (not by a per-request head/open failure). Warned once
-/// per URL and counted, so the cost is visible without per-request spam.
-static FACTORY_FALLBACK_WARNED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// Keep a bounded set of recently warned endpoints. An unsupported
+/// deployment can generate a distinct URL for every segment it writes.
+const WARNING_ENDPOINTS: usize = 128;
 
-fn record_factory_fallback(url: &str, error: &impl std::fmt::Display) {
-    let mut warned = FACTORY_FALLBACK_WARNED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+fn first_warning(recent: &mut std::collections::VecDeque<u64>, url: &Url) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::hash::DefaultHasher::new();
+    (url.scheme(), url.host_str(), url.port()).hash(&mut key);
+    let key = key.finish();
+    if recent.contains(&key) {
+        return false;
+    }
+    if recent.len() == WARNING_ENDPOINTS {
+        recent.pop_front();
+    }
+    recent.push_back(key);
+    true
+}
+
+fn record_factory_fallback(url: &Url) {
+    static WARNED: std::sync::Mutex<std::collections::VecDeque<u64>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
     if let Some(counter) =
         crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref()
     {
         counter.with_label_values(&["store_build"]).inc();
     }
-    if warned.insert(url.to_string()) {
+    if first_warning(&mut WARNED.lock().unwrap_or_else(|p| p.into_inner()), url) {
         tracing::warn!(
-            url,
-            %error,
-            "NOVA ranged reader: metered factory refused this URL; falling back to FULL reads              for it (counted at proximadb_nova_ranged_factory_fallbacks_total)"
+            scheme = url.scheme(),
+            host = url.host_str(),
+            "NOVA ranged reader could not build a metered store, falling back to full reads"
         );
     }
 }
 
 #[cfg(test)]
 mod factory_fallback_tests {
-    use super::record_factory_fallback;
+    use super::*;
 
-    /// ADR-100 PR-1 review r2: a construction-failure fallback is counted (the
-    /// cost is a full read) and warned once per URL.
+    #[tokio::test]
+    async fn both_full_read_fallbacks_are_counted_but_footer_skip_is_not() {
+        let counter = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+            .as_ref()
+            .expect("registered fallback metric")
+            .with_label_values(&["store_build"]);
+        let before = counter.get();
+        let url = "unsupported-nova-test://b/x";
+        assert!(read_selected_row_groups(url, &[0]).await.unwrap().is_none());
+        assert!(read_version_keys(url).await.unwrap().is_none());
+        assert!(read_row_group_row_counts(url).await.unwrap().is_none());
+        assert_eq!(counter.get() - before, 2);
+    }
+
     #[test]
-    fn construction_failure_fallback_is_counted_and_warned_once_per_url() {
-        let before = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
-            .as_ref()
-            .map(|c| c.with_label_values(&["store_build"]).get())
-            .unwrap_or_default();
-        let err = "store build refused";
-        record_factory_fallback("s3express://b/x", &err);
-        record_factory_fallback("s3express://b/x", &err);
-        record_factory_fallback("s3express://other/y", &err);
-        let after = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
-            .as_ref()
-            .map(|c| c.with_label_values(&["store_build"]).get())
-            .unwrap_or_default();
-        assert_eq!(after - before, 3, "every fallback is counted");
+    fn warning_memory_is_bounded_and_shared_across_segment_paths() {
+        let mut recent = std::collections::VecDeque::new();
+        assert!(first_warning(
+            &mut recent,
+            &Url::parse("s3://b/first").unwrap()
+        ));
+        assert!(!first_warning(
+            &mut recent,
+            &Url::parse("s3://b/next").unwrap()
+        ));
+        for i in 0..WARNING_ENDPOINTS {
+            assert!(first_warning(
+                &mut recent,
+                &Url::parse(&format!("s3://b{i}/x")).unwrap()
+            ));
+        }
+        assert_eq!(recent.len(), WARNING_ENDPOINTS);
     }
 }
 
+/// Build a scheme-qualified URL for `file_path`. NOVA file paths are either
+/// already-qualified (`file://…`, `s3://…`) or bare absolute local paths
+/// (tests, local deployments); the latter become `file://` URLs.
 fn to_object_url(file_path: &str) -> Option<Url> {
     if file_path.contains("://") {
         Url::parse(file_path).ok()
@@ -110,13 +136,8 @@ pub(crate) async fn read_selected_row_groups(
     // (file:// + memory:// unmetered; cloud schemes metered).
     let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
-        Err(e) => {
-            // ADR-100 PR-1 review r2: a construction failure is per-URL and
-            // rare (today only an S3 Express zonal endpoint), so warn once per
-            // URL and count it — the cost is now a full-object read on a path
-            // planned for ranged reads. The head/open branches below stay
-            // `debug!`: they fire per request and would spam.
-            record_factory_fallback(url.as_str(), &e);
+        Err(_) => {
+            record_factory_fallback(&url);
             return Ok(None);
         }
     };
@@ -218,7 +239,10 @@ pub(crate) async fn read_version_keys(
     };
     let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            record_factory_fallback(&url);
+            return Ok(None);
+        }
     };
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,

@@ -254,7 +254,18 @@ async fn test_compaction_task_scheduling() {
         min_live_segments: None,
     };
 
-    assert!(manager.schedule_compaction(task).await.is_ok());
+    crate::observability::io_trace::with_collection_scope(
+        Some("compaction-owner"),
+        "bg:flush",
+        manager.schedule_compaction(task),
+    )
+    .await
+    .unwrap();
+    let queue = manager.task_queue.lock().await;
+    assert_eq!(
+        queue.front().unwrap().tenant_id.as_deref(),
+        Some("compaction-owner")
+    );
 }
 
 /// TD-COMPACT-6 (ADR-076 D1): the race fix moves the `active_compactions`
@@ -454,7 +465,7 @@ async fn sc5_adoption_never_moves_tiers_between_levels() {
     );
     let queued_tier = {
         let queue = manager.task_queue.lock().await;
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(
         queued_tier,
@@ -476,7 +487,7 @@ async fn sc5_adoption_never_moves_tiers_between_levels() {
     assert!(!manager2.schedule_compaction(incoming2).await.unwrap());
     let queued2 = {
         let queue = manager2.task_queue.lock().await;
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(
         queued2,
@@ -555,7 +566,7 @@ async fn sc5_dedup_decline_adopts_incoming_tier_on_the_queued_owner() {
     let queued_tier = {
         let queue = manager.task_queue.lock().await;
         assert_eq!(queue.len(), 1, "no second task was enqueued");
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(
         queued_tier,
@@ -602,7 +613,7 @@ async fn sc5_dedup_decline_adopts_tier_across_input_overlap() {
     let queued_tier = {
         let queue = manager.task_queue.lock().await;
         assert_eq!(queue.len(), 1);
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(queued_tier, Some(ObjectAccessTier::Cold));
 }
@@ -632,7 +643,7 @@ async fn sc5_dedup_decline_without_tier_leaves_a_resolved_tier_intact() {
     );
     let queued_tier = {
         let queue = manager.task_queue.lock().await;
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(queued_tier, Some(ObjectAccessTier::Cool));
 }
@@ -663,7 +674,7 @@ async fn sc5_dedup_decline_adopts_a_changed_tier_while_queued() {
     );
     let queued_tier = {
         let queue = manager.task_queue.lock().await;
-        queue.front().expect("owner task").access_tier
+        queue.front().expect("owner task").task.access_tier
     };
     assert_eq!(queued_tier, Some(ObjectAccessTier::Hot));
 }

@@ -179,8 +179,11 @@ mod tests {
     /// `_operator` with the named reason, not `unscoped`, and they are owned
     /// (they pass strict mode).
     #[tokio::test]
+    #[serial_test::serial(adr100_operator_line)]
     async fn an_operator_scope_emits_its_reason_not_unscoped() {
         install_billing_observer();
+        let before = count("_operator", "unscoped", "put", "2xx");
+        let owned = count("_operator", "wal_manifest_log", "put", "2xx");
         let fake = FakeProvider::new();
         let store = s3(&fake, Some(true));
         io_trace::instrument_operator("wal_manifest_log", "bg:wal_manifest", async {
@@ -190,16 +193,22 @@ mod tests {
                 .expect("operator-scoped put");
         })
         .await;
-        assert_eq!(count("_operator", "wal_manifest_log", "put", "2xx"), 1);
-        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+        assert_eq!(
+            count("_operator", "wal_manifest_log", "put", "2xx"),
+            owned + 1
+        );
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), before);
     }
 
     /// ADR-100 D3 (PR-2): `with_collection_scope` is the background-work owner
     /// scope (flush, compaction, GC use it). A tenant scopes to the tenant; a
     /// collection with no resolvable owner is `_operator/ownerless_collection`.
     #[tokio::test]
+    #[serial_test::serial(adr100_operator_line)]
     async fn with_collection_scope_owns_entries_for_tenant_and_ownerless_collections() {
         install_billing_observer();
+        let before = count("_operator", "unscoped", "put", "2xx");
+        let owned = count("_operator", "ownerless_collection", "put", "2xx");
         let fake = FakeProvider::new();
         let store = s3(&fake, Some(true));
         io_trace::with_collection_scope(Some("adr100-flush"), "bg:flush", async {
@@ -210,7 +219,7 @@ mod tests {
         })
         .await;
         assert_eq!(count("adr100-flush", "", "put", "2xx"), 1);
-        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), before);
 
         io_trace::with_collection_scope(None, "bg:flush", async {
             store
@@ -219,8 +228,11 @@ mod tests {
                 .expect("ownerless flush put");
         })
         .await;
-        assert_eq!(count("_operator", "ownerless_collection", "put", "2xx"), 1);
-        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+        assert_eq!(
+            count("_operator", "ownerless_collection", "put", "2xx"),
+            owned + 1
+        );
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), before);
 
         // An EMPTY tenant string is not an owner either.
         io_trace::with_collection_scope(Some(""), "bg:flush", async {
@@ -230,7 +242,10 @@ mod tests {
                 .expect("empty-tenant flush put");
         })
         .await;
-        assert_eq!(count("_operator", "ownerless_collection", "put", "2xx"), 2);
+        assert_eq!(
+            count("_operator", "ownerless_collection", "put", "2xx"),
+            owned + 2
+        );
     }
 
     #[tokio::test]
@@ -292,6 +307,36 @@ mod tests {
             0,
             "an on-time entry is not also counted late"
         );
+        assert_eq!(fake.received().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_scope_bills_completed_requests_and_closes_captured_handles() {
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = s3(&fake, Some(true));
+        let (signal, started) = tokio::sync::oneshot::channel();
+        let worker = store.clone();
+        let task = tokio::spawn(io_trace::with_collection_scope(
+            Some("adr100-cancel"),
+            "bg:flush",
+            async move {
+                worker
+                    .put(&Path::from("partial"), PutPayload::from_static(b"x"))
+                    .await
+                    .unwrap();
+                signal.send(io_trace::current_handle().unwrap()).unwrap();
+                std::future::pending::<()>().await;
+            },
+        ));
+        let trace = started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(count("adr100-cancel", "", "put", "2xx"), 1);
+        io_trace::scope_with_handle(trace, store.get(&Path::from("partial")))
+            .await
+            .unwrap();
+        assert_eq!(count("adr100-cancel", "late", "get", "2xx"), 1);
         assert_eq!(fake.received().len(), 2);
     }
 

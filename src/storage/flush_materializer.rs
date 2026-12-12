@@ -1732,6 +1732,10 @@ mod tests {
         );
 
         let failed_requests = store.requests();
+        let owner = Some(("test-tenant".to_string(), String::new()));
+        for request in &failed_requests {
+            assert_eq!(request.owner, owner, "{request:?}");
+        }
         let staged = failed_requests
             .iter()
             .find(|request| request.kind == RequestKind::Put && request.path.contains("/__flush/"))
@@ -1826,6 +1830,10 @@ mod tests {
         .expect("a batch was published");
 
         let requests = store.requests();
+        let owner = Some(("test-tenant".to_string(), String::new()));
+        for request in &requests {
+            assert_eq!(request.owner, owner, "{request:?}");
+        }
         let count = |kind: RequestKind| requests.iter().filter(|r| r.kind == kind).count();
         let ledger: Vec<String> = requests
             .iter()
