@@ -357,6 +357,18 @@ before/after numbers from one recorded workload (a measured trace, per co-design
   classification test green (it is a unit test on recorded request shapes).
 
 [[pr1-notes]]
+== Notes (2026-12-11, review of PR-1 round 2)
+
+The storage authority the factory compares against is a hand-written mirror of how
+`object_store` 0.14.2's builders resolve an endpoint (`parse_url` semantics, then the
+`build` endpoint match). Neither built store exposes its resolved endpoint publicly
+(`AmazonS3.client` and `MicrosoftAzure.client` are private; only the credentials are
+`pub`), so the mirror is the only in-crate option. The drift tripwire is the
+destination-comparison test suite: the fake-provider tests assert, per URL shape, that
+the requests the built store actually sends carry the authority the mirror computed
+(zero `_operator/auth` entries, the owner billed). An `object_store` upgrade that
+changes endpoint resolution turns one of those tests red.
+
 == Notes (2026-12-10, PR-1)
 
 What PR-1 built, and where it departs from or settles what the text above leaves open.

@@ -829,111 +829,126 @@ pub fn record_task_execution_time(tenant_id: Option<&str>, engine: &str, duratio
 /// feature gate; ADR-027 non-entanglement). Called once at startup, after the
 /// route-cost observer. Idempotent / replaceable in tests.
 pub fn install_billing_observer() {
-    crate::observability::io_trace::set_billing_observer(Some(Box::new(|snap, tenant_id| {
-        let t_id = tenant_id.unwrap_or("default");
-        // KRU (read-compute): per-(tenant, engine), straight from the engine-keyed
-        // compute_ms map — no extra attribution needed.
-        for (engine, ms) in &snap.compute_ms {
-            if *ms > 0 {
-                record_task_execution_time(tenant_id, engine, *ms as f64);
+    crate::observability::io_trace::set_billing_observer(Some(Box::new(
+        |snap: &crate::observability::io_trace::IoTraceSnapshot,
+         tenant_id: Option<&str>,
+         operator_reason: Option<&str>| {
+            let t_id = tenant_id.unwrap_or("default");
+            // KRU (read-compute): per-(tenant, engine), straight from the engine-keyed
+            // compute_ms map — no extra attribution needed.
+            for (engine, ms) in &snap.compute_ms {
+                if *ms > 0 {
+                    record_task_execution_time(tenant_id, engine, *ms as f64);
+                }
             }
-        }
-        // TD-IOTRACE-2: the physical object-store meters — the accurate per-query
-        // ranged-GET count + bytes (post-#1081 single-source io-trace). These are
-        // the billing input for the physical part of the two-part KRU rate
-        // (TD-IOTRACE-3). Neutral counts; AnvaiOps applies the $/rate-card.
-        if snap.range_gets > 0 {
-            OBJECT_STORE_GETS_TOTAL
-                .with_label_values(&[t_id])
-                .inc_by(snap.range_gets as f64);
-        }
-        if snap.bytes_read > 0 {
-            OBJECT_STORE_BYTES_READ_TOTAL
-                .with_label_values(&[t_id])
-                .inc_by(snap.bytes_read as f64);
-        }
-        // TD-PAXDIR-1 D7: request count (GET + LIST + HEAD) and, for vector
-        // queries, the query's sequential wave count.
-        let requests = snap.read_requests();
-        if requests > 0 {
-            OBJECT_STORE_REQUESTS_TOTAL
-                .with_label_values(&[t_id])
-                .inc_by(requests as f64);
-        }
-        if snap.list_ops > 0 {
-            OBJECT_STORE_LISTS_TOTAL
-                .with_label_values(&[t_id])
-                .inc_by(snap.list_ops as f64);
-        }
-        if !snap.vector_accesses.is_empty()
-            && let Some(waves) = snap.waves
-        {
-            crate::metrics::operational_metrics::PAX_QUERY_WAVES.observe(waves as f64);
-        }
-        // TD-RDSTRAT-8 PR-C1: persisted-IVF coarse-probe physical meters (neutral
-        // counts; AnvaiOps applies the $/rate-card). Region-A/B bytes are the
-        // tier-split physical read cost the probe paid.
-        for (counter, value) in [
-            (&*IVF_CELLS_TOTAL, snap.ivf_cells_total),
-            (&*IVF_CELLS_PROBED_TOTAL, snap.ivf_cells_probed),
-            (&*IVF_PROBED_ROWS_TOTAL, snap.ivf_probed_rows),
-            (&*IVF_REGION_A_BYTES_TOTAL, snap.ivf_region_a_bytes),
-            (&*IVF_REGION_B_BYTES_TOTAL, snap.ivf_region_b_bytes),
-            (&*IVF_FETCH_ROUNDS_TOTAL, snap.ivf_fetch_rounds),
-            (
-                &*IVF_WHOLE_REGION_FALLBACK_TOTAL,
-                snap.ivf_whole_region_fallback,
-            ),
-            // TD-RDSTRAT-12 §2: bounded-concurrent wave meters. Wave sites bridge
-            // the FS single-slot metrics into this scope additively (see
-            // `drain_and_forward_read_ranges_metrics` callers); the closure drain
-            // below is the catch-all for waves no site bridged.
-            (
-                &*READ_RANGES_FETCH_ROUNDS_TOTAL,
-                snap.read_ranges_fetch_rounds,
-            ),
-        ] {
-            if value > 0 {
-                counter.with_label_values(&[t_id]).inc_by(value as f64);
+            // TD-IOTRACE-2: the physical object-store meters — the accurate per-query
+            // ranged-GET count + bytes (post-#1081 single-source io-trace). These are
+            // the billing input for the physical part of the two-part KRU rate
+            // (TD-IOTRACE-3). Neutral counts; AnvaiOps applies the $/rate-card.
+            if snap.range_gets > 0 {
+                OBJECT_STORE_GETS_TOTAL
+                    .with_label_values(&[t_id])
+                    .inc_by(snap.range_gets as f64);
             }
-        }
-        // GaugeVec cannot join the CounterVec tuple above: set it separately and
-        // never clobber a previously-observed peak with 0.
-        if snap.read_ranges_max_inflight > 0 {
-            READ_RANGES_MAX_INFLIGHT
-                .with_label_values(&[t_id])
-                .set(snap.read_ranges_max_inflight as f64);
-        }
-        // Production caller for the FS→Prometheus drain (TD-RDSTRAT-12 §2): the
-        // FS single-slot metrics are `take()`-drained exactly once — either a
-        // wave site already forwarded them into this scope via
-        // `drain_and_forward_read_ranges_metrics` (which `take()`s first), or
-        // this catch-all emits them here. Mutually exclusive per metric
-        // instance by `take()` semantics.
-        drain_and_emit_read_ranges_metrics(t_id);
-        // ADR-100 D2: drain the trace's provider ledger into the provider
-        // family. An instrumented scope without a tenant is the operator line
-        // (`unscoped`), never `"default"`.
-        let labels = provider_owner_labels(tenant_id, "", "unscoped");
-        for cell in &snap.provider_requests {
-            record_provider_requests(
-                labels,
-                &cell.provider,
-                &cell.kind,
-                &cell.status,
-                cell.requests,
-            );
-        }
-        for cell in &snap.provider_bytes {
-            record_provider_bytes(
-                labels,
-                &cell.provider,
-                &cell.direction,
-                &cell.tier,
-                cell.bytes,
-            );
-        }
-    })));
+            if snap.bytes_read > 0 {
+                OBJECT_STORE_BYTES_READ_TOTAL
+                    .with_label_values(&[t_id])
+                    .inc_by(snap.bytes_read as f64);
+            }
+            // TD-PAXDIR-1 D7: request count (GET + LIST + HEAD) and, for vector
+            // queries, the query's sequential wave count.
+            let requests = snap.read_requests();
+            if requests > 0 {
+                OBJECT_STORE_REQUESTS_TOTAL
+                    .with_label_values(&[t_id])
+                    .inc_by(requests as f64);
+            }
+            if snap.list_ops > 0 {
+                OBJECT_STORE_LISTS_TOTAL
+                    .with_label_values(&[t_id])
+                    .inc_by(snap.list_ops as f64);
+            }
+            if !snap.vector_accesses.is_empty()
+                && let Some(waves) = snap.waves
+            {
+                crate::metrics::operational_metrics::PAX_QUERY_WAVES.observe(waves as f64);
+            }
+            // TD-RDSTRAT-8 PR-C1: persisted-IVF coarse-probe physical meters (neutral
+            // counts; AnvaiOps applies the $/rate-card). Region-A/B bytes are the
+            // tier-split physical read cost the probe paid.
+            for (counter, value) in [
+                (&*IVF_CELLS_TOTAL, snap.ivf_cells_total),
+                (&*IVF_CELLS_PROBED_TOTAL, snap.ivf_cells_probed),
+                (&*IVF_PROBED_ROWS_TOTAL, snap.ivf_probed_rows),
+                (&*IVF_REGION_A_BYTES_TOTAL, snap.ivf_region_a_bytes),
+                (&*IVF_REGION_B_BYTES_TOTAL, snap.ivf_region_b_bytes),
+                (&*IVF_FETCH_ROUNDS_TOTAL, snap.ivf_fetch_rounds),
+                (
+                    &*IVF_WHOLE_REGION_FALLBACK_TOTAL,
+                    snap.ivf_whole_region_fallback,
+                ),
+                // TD-RDSTRAT-12 §2: bounded-concurrent wave meters. Wave sites bridge
+                // the FS single-slot metrics into this scope additively (see
+                // `drain_and_forward_read_ranges_metrics` callers); the closure drain
+                // below is the catch-all for waves no site bridged.
+                (
+                    &*READ_RANGES_FETCH_ROUNDS_TOTAL,
+                    snap.read_ranges_fetch_rounds,
+                ),
+            ] {
+                if value > 0 {
+                    counter.with_label_values(&[t_id]).inc_by(value as f64);
+                }
+            }
+            // GaugeVec cannot join the CounterVec tuple above: set it separately and
+            // never clobber a previously-observed peak with 0.
+            if snap.read_ranges_max_inflight > 0 {
+                READ_RANGES_MAX_INFLIGHT
+                    .with_label_values(&[t_id])
+                    .set(snap.read_ranges_max_inflight as f64);
+            }
+            // Production caller for the FS→Prometheus drain (TD-RDSTRAT-12 §2): the
+            // FS single-slot metrics are `take()`-drained exactly once — either a
+            // wave site already forwarded them into this scope via
+            // `drain_and_forward_read_ranges_metrics` (which `take()`s first), or
+            // this catch-all emits them here. Mutually exclusive per metric
+            // instance by `take()` semantics.
+            drain_and_emit_read_ranges_metrics(t_id);
+            // ADR-100 D2/D3: drain the trace's provider ledger into the provider
+            // family. A tenant scope bills its tenant; a tenant-less operator
+            // scope (`instrument_operator`) emits `_operator` with its reason;
+            // anything else is `_operator/unscoped`. Never `"default"`.
+            let labels = match (tenant_id, operator_reason) {
+                (Some(t), _) if !t.is_empty() => (t, ""),
+                (_, Some(reason)) => (
+                    proximadb_object_store::provider_meter::OPERATOR_TENANT,
+                    reason,
+                ),
+                _ => (
+                    proximadb_object_store::provider_meter::OPERATOR_TENANT,
+                    "unscoped",
+                ),
+            };
+            for cell in &snap.provider_requests {
+                record_provider_requests(
+                    labels,
+                    &cell.provider,
+                    &cell.kind,
+                    &cell.status,
+                    cell.requests,
+                );
+            }
+            for cell in &snap.provider_bytes {
+                record_provider_bytes(
+                    labels,
+                    &cell.provider,
+                    &cell.direction,
+                    &cell.tier,
+                    cell.bytes,
+                );
+            }
+        },
+    )));
 }
 
 /// Record outgress bytes for one tenant — the single convergent **KOU** meter

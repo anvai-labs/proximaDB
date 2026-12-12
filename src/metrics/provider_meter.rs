@@ -174,6 +174,65 @@ mod tests {
         );
     }
 
+    /// ADR-100 D3 (PR-2): an operator owner scope (`instrument_operator`) is
+    /// the FIRST user of the trace's operator-reason field: its entries emit
+    /// `_operator` with the named reason, not `unscoped`, and they are owned
+    /// (they pass strict mode).
+    #[tokio::test]
+    async fn an_operator_scope_emits_its_reason_not_unscoped() {
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = s3(&fake, Some(true));
+        io_trace::instrument_operator("wal_manifest_log", "bg:wal_manifest", async {
+            store
+                .put(&Path::from("m"), PutPayload::from_static(b"x"))
+                .await
+                .expect("operator-scoped put");
+        })
+        .await;
+        assert_eq!(count("_operator", "wal_manifest_log", "put", "2xx"), 1);
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+    }
+
+    /// ADR-100 D3 (PR-2): `with_collection_scope` is the background-work owner
+    /// scope (flush, compaction, GC use it). A tenant scopes to the tenant; a
+    /// collection with no resolvable owner is `_operator/ownerless_collection`.
+    #[tokio::test]
+    async fn with_collection_scope_owns_entries_for_tenant_and_ownerless_collections() {
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = s3(&fake, Some(true));
+        io_trace::with_collection_scope(Some("adr100-flush"), "bg:flush", async {
+            store
+                .put(&Path::from("f1"), PutPayload::from_static(b"x"))
+                .await
+                .expect("owned flush put");
+        })
+        .await;
+        assert_eq!(count("adr100-flush", "", "put", "2xx"), 1);
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+
+        io_trace::with_collection_scope(None, "bg:flush", async {
+            store
+                .put(&Path::from("f2"), PutPayload::from_static(b"x"))
+                .await
+                .expect("ownerless flush put");
+        })
+        .await;
+        assert_eq!(count("_operator", "ownerless_collection", "put", "2xx"), 1);
+        assert_eq!(count("_operator", "unscoped", "put", "2xx"), 0);
+
+        // An EMPTY tenant string is not an owner either.
+        io_trace::with_collection_scope(Some(""), "bg:flush", async {
+            store
+                .put(&Path::from("f3"), PutPayload::from_static(b"x"))
+                .await
+                .expect("empty-tenant flush put");
+        })
+        .await;
+        assert_eq!(count("_operator", "ownerless_collection", "put", "2xx"), 2);
+    }
+
     #[tokio::test]
     #[serial_test::serial(adr100_operator_line)]
     async fn an_unscoped_or_bare_scope_request_is_operator_unscoped() {

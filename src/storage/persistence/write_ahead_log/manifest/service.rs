@@ -575,7 +575,18 @@ impl GlobalManifestService {
     /// `global_lsn` — TD-DELVEC-1 WI-5 P0 keys deletion-vector bits on this LSN so
     /// the DV generation shares the read side's `snapshot_lsn` number space
     /// (correct MVCC) and is recoverable.
-    pub async fn append_async(&self, mut entry: GlobalManifestEntry) -> Result<u64> {
+    /// ADR-100 D3 (PR-2): the shared WAL manifest log serves no collection —
+    /// its PUTs are operator work with a named reason.
+    pub async fn append_async(&self, entry: GlobalManifestEntry) -> Result<u64> {
+        crate::observability::io_trace::instrument_operator(
+            "wal_manifest_log",
+            "bg:wal_manifest",
+            self.append_async_inner(entry),
+        )
+        .await
+    }
+
+    async fn append_async_inner(&self, mut entry: GlobalManifestEntry) -> Result<u64> {
         // Allocate global LSN
         entry.global_lsn = self.lsn_allocator.allocate().await;
         let global_lsn = entry.global_lsn;
@@ -593,7 +604,17 @@ impl GlobalManifestService {
     }
 
     /// Append an entry synchronously (waits for disk write)
-    pub async fn append_sync(&self, mut entry: GlobalManifestEntry) -> Result<()> {
+    /// ADR-100 D3 (PR-2): operator scope, as [`Self::append_async`].
+    pub async fn append_sync(&self, entry: GlobalManifestEntry) -> Result<()> {
+        crate::observability::io_trace::instrument_operator(
+            "wal_manifest_log",
+            "bg:wal_manifest",
+            self.append_sync_inner(entry),
+        )
+        .await
+    }
+
+    async fn append_sync_inner(&self, mut entry: GlobalManifestEntry) -> Result<()> {
         // Allocate global LSN
         entry.global_lsn = self.lsn_allocator.allocate().await;
 
