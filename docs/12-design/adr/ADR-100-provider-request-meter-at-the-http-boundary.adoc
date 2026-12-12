@@ -1,0 +1,412 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= ADR-100: One provider-request meter at the HTTP boundary — every billed object-store request is one ledger entry, owned by a tenant or by the operator line
+:toc: left
+:toclevels: 2
+:last-updated: 2026-12-10
+
+[cols="1,3"]
+|===
+| Status | **Accepted (2026-12-10).** The owner decided the open questions ("continue as recommended"), recorded under <<decisions>>. No code yet.
+| Date | 2026-12-10
+| Deciders | Vijaykumar Singh
+| Implements | link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] fix steps 5 (count physical requests), 7 (retire the engine estimates), 8 (verify read accounting), 9 (close the bypass) and 10 (plumb the tenant). Step 6 (tier at rest and on read) is scoped only as far as the ledger field it needs.
+| Relates to | CODESIGN mandates #2/#3/#5 (`docs/12-design/CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc`); ADR-030 (unified hot-path trace/meter seam); ADR-036 (object storage = flat keys, per-object access tier); ADR-039 (adapter allow-list pattern, reused for the store factory); ADR-098 (metadata spine); CLAUDE.md #18/#19 (one spine, no parallel ledger)
+|===
+
+toc::[]
+
+[[decisions]]
+== Decisions (2026-12-10)
+
+The questions this record was filed with, as the owner decided them on 2026-12-10 ("continue as
+recommended"):
+
+. *Failed requests: every attempt is recorded with its status class* (2xx, 3xx, 4xx, 5xx,
+  transport error). Which classes are priced is the rate card's decision, outside this
+  repository; the OSS side emits neutral counts only (the convention stated at
+  `src/storage/flush_materializer.rs:752-755`).
+. *Retries: each attempt is its own entry*, because the provider sees each one.
+. *The GCS leaf backend* (`src/storage/persistence/filesystem/gcs_store.rs`: the
+  `google_cloud_storage` SDK, `:41`, `:263-293`, plus a raw `reqwest::Client` for the JSON metadata
+  plane, `:83-100`, so the HTTP seam does not reach it) *moves onto `object_store`'s
+  `GoogleCloudStorage`* (the second stack already builds one for `gs://` URLs through
+  `parse_url_opts`, `crates/storage/proximadb-object-store/src/lib.rs:126`), provided the
+  fake-gcs verification its module docs require (`gcs_store.rs:20-37`) still works. If it does not,
+  each of its methods is instrumented instead, and the PR states which of the two it did.
+. *The operator line* uses the reserved segment `_operator` (already refused as a user id by
+  `DrPathBuilder::validate_id`, `src/storage/trait_components/path_resolver.rs:1306`) as the
+  `tenant_id` label, with a separate `reason` label.
+. *A call with no owner at the boundary* is recorded as `_operator` with reason `unscoped`, never
+  failed. It is an error only under a test-only strict mode, and CI runs that mode.
+. *A read of another tenant's granted collection is paid by the reader* (the requesting trace's
+  tenant). The owner gave no explicit answer to this question; it was defaulted on the 2026-11-28
+  rule that cost goes to the tenant that caused it, and it can be reversed.
+. *The tier of a GET comes from the segment directory record* that TD-METERDIR-1 step 6 adds,
+  joined after the fact, not from response headers.
+
+== Context
+
+Develop `3024c6acb`. TD-METERDIR-1 (its "Premise check" and "Two defects in the read meters" sections) holds the full census; this
+section keeps only what the decision rests on.
+
+=== Two storage stacks and four ways around them
+
+. *The `FileSystem` stack.* `FilesystemFactory::get_filesystem`
+  (`src/storage/persistence/filesystem/mod.rs:725`) returns a leaf backend. The S3 and Azure
+  leaves build `object_store` clients with `AmazonS3Builder` (`aws_s3.rs:105-127`) and
+  `MicrosoftAzureBuilder` (`azure_blob.rs:140-175`); GCS uses its own SDK (decision 3). The
+  leaves record reads into the per-query trace through `record_physical_full_read`,
+  `record_physical_range_read` and `traced_request` (`filesystem/mod.rs:323-371`). Nothing on
+  this stack records a PUT or a DELETE for billing.
+. *The `ProximaObjectStore` stack.* `crates/storage/proximadb-object-store/src/lib.rs`. Stores
+  are built by `store_for_url` through `object_store::parse_url_opts` (`:110-128`), wrapped by
+  `from_url` (`:252`) or `new` (`:266`, any store built elsewhere). Only the GET methods record
+  (`get_with_meta` `:458-466`, `get_range` `:471-482`, `get_ranges` `:487-512` through the
+  process-wide `IoRecorder`, `:231-249`); `head` (`:518`), `list` (`:554`), `put_opts` (`:343`),
+  `put_if_absent` (`:416`) and `delete` (`:568`) record nothing.
+. *Bypasses.* `ProximaObjectStore::store()` (`:299`) and the free `store_for_url` hand out the
+  raw upstream store (TD-METERDIR-1 step 9); the DataFusion Parquet reader wraps that raw store
+  in `TracingObjectStore` (`src/datafusion/engine_adapters/object_store_parquet_reader.rs:159-166`);
+  and the NOVA ranged reader builds its own store with `object_store::parse_url` at three sites
+  (`src/storage/engines/nova/nova_ranged_reader.rs:65`, `:127`, `:170`), outside both stacks.
+
+=== What the read meters get wrong today (TD-METERDIR-1, "Two defects in the read meters")
+
+* `TracingObjectStore::get_ranges`
+  (`crates/modalities/proximadb-observability-engine/src/object_store_trace.rs:142`) and
+  `ProximaObjectStore::get_ranges` count requested ranges, not the coalesced physical GETs; the
+  latter says so (`lib.rs:497-505`).
+* S3 and Azure count one LIST per call; GCS counts one per page (`gcs_store.rs:181-188`).
+* The billing observer labels an untenanted trace `"default"`
+  (`src/metrics/consumption_metrics.rs:766`), which on a multi-tenant server is neither a tenant
+  nor a visible operator line.
+* Writes are engine estimates: `"flush_write"` (`src/storage/flush_materializer.rs:763`),
+  `"write_parquet"` (`src/services/record_store.rs:8116`), and the cold-store write bytes.
+
+=== The seam `object_store` already offers
+
+`object_store` 0.14.2 (the locked version, `Cargo.lock:5610-5611`) sends every provider request
+through an `HttpService::call` (`src/client/http/connection.rs:151-154` in the crate's own
+source), built by an `HttpConnector` (`:291-294`) that each cloud builder accepts:
+`AmazonS3Builder::with_http_connector` (`src/aws/builder.rs:1149`),
+`MicrosoftAzureBuilder::with_http_connector` (`src/azure/builder.rs:1041`),
+`GoogleCloudStorageBuilder::with_http_connector` (`src/gcp/builder.rs:543`). The default trait
+`get_ranges` coalesces and then calls `get_range` per merged range (`src/lib.rs:1079-1085`),
+retries happen inside the client, and LIST pagination and multipart parts are separate HTTP
+calls, so all of them pass through `call` once per physical request. Nothing in this repository
+calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
+
+== Decision
+
+=== D1. Where: the provider HTTP request, through one store factory
+
+. **The meter is an `HttpConnector`.** `MeteringHttpConnector` wraps the default reqwest
+  connector; its `HttpService::call` records one ledger entry per call, after the response
+  head arrives (or the transport fails), and returns the response unchanged. It lives in
+  `crates/storage/proximadb-object-store` (the crate already depends on the leaf
+  `proximadb-storage-filesystem-types`, which holds the recorder trait, `lib.rs:226-231`), and
+  records through an injected recorder exactly as `install_io_recorder` does today, so the
+  storage crate does not depend upward on `io_trace`.
+. **One factory builds every cloud store.** `proximadb_object_store::provider_store(url, opts)
+  -> (Arc<dyn ObjectStore>, Path)` builds the S3, Azure and GCS clients with the connector. It
+  replaces `parse_url_opts` in `store_for_url` (`lib.rs:126`), the leaf builders at
+  `aws_s3.rs:105` and `azure_blob.rs:140`, and the three NOVA
+  `parse_url` sites. (The `GoogleCloudStorageBuilder` at `lib.rs:1102` is inside a `#[cfg(test)]`
+  fake-gcs test; the guard skips `#[cfg(test)]` code and `tests/`.) `file://` and `memory://` have no provider and get no meter (local disk is a
+  volume cost inside compute, the 2026-11-28 answer 1).
+. **The bypass is closed structurally, not by routing callers.** Because the connector sits
+  inside the client, the `Arc<dyn ObjectStore>` that `store()`, `store_for_url` and
+  `inner_store()` hand out is already metered; a caller that goes around `ProximaObjectStore`'s
+  methods still crosses `call`. What has to be forbidden is *building* a cloud client anywhere
+  else. A guard script (the ADR-039 allow-list pattern) fails when `AmazonS3Builder`,
+  `MicrosoftAzureBuilder`, `GoogleCloudStorageBuilder`, `object_store::parse_url` or
+  `parse_url_opts` appears outside the factory file, and joins `make work-commit-check`.
+. **The GCS leaf backend** is the one path the connector cannot see (decision 3); until it is
+  moved or instrumented it is listed as an exception in the guard and in this record.
+
+Rejected placements are under <<alternatives>>.
+
+=== D2. What one ledger entry is
+
+One `HttpService::call` is one entry:
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| `provider` | `s3`, `azure`, `gcs` (from the factory; `object_store`'s `ObjectBackendKind` detection, `lib.rs:254`, is reused)
+| `kind` | Classified from method, query string and headers: `get`, `get_range` (a `Range` header), `head`, `put`, `put_conditional` (`If-None-Match` / `If-Match`), `copy` (`x-amz-copy-source` / `x-ms-copy-source`), `multipart_create`, `multipart_part` (S3 `partNumber`+`uploadId`; Azure `comp=block`), `multipart_complete` (S3 `POST ?uploadId`; Azure `comp=blocklist`), `multipart_abort`, `credential` (D2a), `delete`, `delete_bulk` (S3 `POST ?delete`; Azure batch), `list_page` (S3 `list-type=2`, Azure `comp=list`, GCS objects list), `other`. An unrecognised shape is `other`: counted, never dropped, and itself counted so a new `object_store` version's request shapes show up in a test, not on a bill.
+| `status` | `2xx` / `3xx` / `4xx` / `5xx` / `transport` (decision 1)
+| `bytes_out` | request body length (PUT, part)
+| `bytes_in` | response `Content-Length` when present; otherwise the body length counted as it streams
+| `tier` | on PUT/copy, from the `x-amz-storage-class` / `x-ms-access-tier` header the canonical `ObjectAccessTier` mapping already sets (ADR-036); empty otherwise (decision 7)
+| `owner` | `Tenant(id)` or `Operator(reason)` (D3); emitted as the `tenant_id` label (`_operator` for the operator line) plus a `reason` label, empty for a tenant
+|===
+
+**D2a. Credential requests are never billed to a tenant.** The builders hand the same connector
+to their credential clients, so those requests cross `HttpService::call` too: AWS instance
+metadata, task-role and web-identity/STS providers (`object_store` 0.14.2
+`src/aws/builder.rs:1212`, `:1224`, `:1239`, `:1254`, `:1277`), Azure Entra/managed-identity token
+providers (`src/azure/builder.rs:1070`, `:1151`, `:1186`, `:1220`), and GCS OAuth token providers
+(`src/gcp/builder.rs:608-625`). A fixed list of credential hosts would not be reliable, because
+every credential endpoint can be overridden: AWS `aws_metadata_endpoint`
+(`src/aws/builder.rs:325-329`), `aws_container_credentials_full_uri` (any host, `:348-351`; the
+container default is `169.254.170.2`) and `aws_endpoint_url_sts` (`:392-397`, `:541`); Azure
+`authority_host` (`src/azure/builder.rs:270-272`), `msi_endpoint`/`IDENTITY_ENDPOINT` (`:44`,
+`:167`) and `fabric_token_service_url` (`:193`); GCS `GCE_METADATA_HOST`/`ROOT`/`IP`
+(`src/gcp/credential.rs:427-446`). `store_for_url` forwards every environment variable to
+`parse_url_opts` (`crates/storage/proximadb-object-store/src/lib.rs:124-126`), so those overrides
+reach the builders. The connector therefore classifies *by exclusion*: the factory knows the
+storage endpoint it built the client for (the bucket or account host, or the configured
+endpoint), and any request to a different authority (scheme, host and port) is kind `credential`.
+Those entries are recorded on the operator line with reason `auth`, whatever trace is active: a token refresh is triggered by
+whichever tenant's request happens to find the token expired, and is not that tenant's cost.
+
+Consequences for the two read-meter defects: a multi-range read is counted as the GETs actually
+sent after coalescing, and a LIST is counted per page on every provider, by construction. Both
+existing multi-range recorders and the GCS per-page recorder are then removed (D4), not kept
+beside the new count.
+
+**Where entries go: the existing trace, not a new ledger.** Each entry increments counters on
+the `IoTrace` that owns it (`crates/modalities/proximadb-observability-engine/src/io_trace.rs:168`),
+extended with per-`(provider, kind, status)` request counts and byte totals. The billing observer
+(`install_billing_observer`, `consumption_metrics.rs:764`) emits them as a family that PR-1 adds
+(it does not exist on develop, whose per-tenant families are
+`proximadb_object_store_{ops,requests,gets,lists,bytes_read,write_bytes_by_tier}_total`):
+`proximadb_object_store_provider_requests_total{tenant_id, reason, provider, kind, status}` plus
+`…_provider_bytes_total{tenant_id, reason, provider, direction, tier}`. A metered request never
+carries an empty tenant: today's helpers map an empty tenant to `"default"`
+(`consumption_metrics.rs:668-672`), and the new family does not. An entry without a tenant is
+`_operator` with a reason. The route cost model reads the
+same snapshot (`io_trace.rs:2214-2222`), so cost-model requests and billed requests cannot
+diverge. This family is an in-memory Prometheus counter and resets when the process restarts. The
+durable metering writer (`src/metrics/metering_writer.rs:198`; module scope at `:4-30`, called
+from `src/database.rs:442-457`) persists only KSU snapshots and reservations today, not request
+counters. Whether, and how, the new family is persisted is checked and decided in PR-1. That
+includes the `_operator` rows: per-tenant system paths refuse `_operator` as a tenant
+(`DrPathBuilder::validate_id`, `src/storage/trait_components/path_resolver.rs:1306`), so those
+rows would go under `DrPathBuilder::operator_subprefix` (`:1388`).
+
+=== D3. How the owner arrives: the existing task-local trace
+
+. **Task-local, not a parameter.** `object_store`'s API carries no per-request context to
+  `HttpService::call`, so an explicit `TenantContext` parameter cannot reach the boundary without
+  forking `object_store`. The owner is read from the task-local `IO_TRACE`
+  (`io_trace.rs:72-86`) through `current_handle()` (`:2135`). `TenantContext` stays explicit at
+  every service seam and is converted into a trace scope at the point where work starts. The
+  default reqwest connector runs `call` on the caller's task; `SpawnedReqwestConnector` (which
+  moves requests to another runtime) is not used in this repository and is refused by the
+  factory.
+. **Request paths** are already scoped at the surfaces by `instrument_with_stable_tenant`
+  (`io_trace.rs:2326`), which stamps the tenant on the trace (`:736-760`).
+. **Spawned readers** that hold a captured handle — `TracingObjectStore` (`object_store_trace.rs:49`,
+  captured at `:59`) and `ProximaScanExec` (`src/datafusion/proxima_scan_exec.rs`, which already
+  rebinds) — rebind it with `scope_with_handle` (`io_trace.rs:2288-2293`) around each inner call,
+  so the connector sees the owning trace. `TracingObjectStore` stops counting GETs itself; it
+  becomes a scope rebinder only.
+. **Spawns inside `object_store`.** `WriteMultipart::put_part` spawns each part upload onto a
+  `JoinSet` (`object_store` 0.14.2 `src/upload.rs:215-217`), so a part's HTTP call runs on a task
+  without the caller's task-local. The factory therefore wraps each cloud store in a thin
+  `ObjectStore` decorator whose only job is ownership: `put_multipart_opts` captures
+  `current_handle()` and returns a `MultipartUpload` wrapper whose `put_part`, `complete` and
+  `abort` futures are wrapped in `scope_with_handle(captured, …)`, so the scope travels inside the
+  spawned future. The decorator counts nothing. It must not change how the store is detected:
+  `ObjectBackendKind::detect` matches the Display with `contains` (`lib.rs:51-62`) and is
+  unaffected, but `detect_conditional_replace_with` (`lib.rs:187-199`) matches an anchored
+  `starts_with` after `strip_transparent_wrappers` (`lib.rs:146-160`) removes only `LimitStore(` and
+  `ThrottledStore(`, and an unknown wrapper reads as "no conditional replace". Left alone, the
+  decorator would quietly turn S3, Azure and GCS catalog commits into create-only. So the
+  decorator's Display is `MeterOwnerStore(<inner>)` and `strip_transparent_wrappers` strips that
+  prefix too. No other spawn on a request path was found in
+  `object_store`'s non-test sources (grep of `spawn` in `upload.rs`, `buffered.rs`,
+  `client/`, `aws/`, `azure/`); our own `tokio::spawn` of storage I/O without a scope is what the
+  strict mode below catches.
+. **Emission: when the counts reach billing.** Billing is emitted only when
+  `instrument_with_stable_tenant` ends: it snapshots the trace and calls the billing observer
+  inside the scope (`io_trace.rs:2340-2373`); `scope()` and `scope_with_handle` (`:2276-2293`)
+  never emit. Three rules follow:
+  ** *Owner scopes emit.* Background work is wrapped in `instrument_with_stable_tenant` itself,
+     never in a bare `scope()`. The trace gains an operator-reason field, stamped at entry the way
+     the tenant is (`set_tenant`, `:736-747`), so an operator scope emits `_operator` with its
+     reason. No second scope primitive is added.
+  ** *The process-level sink.* An entry with no trace at all (`unscoped`, `auth`) is recorded by
+     the connector's injected recorder straight into the same metric family the billing observer
+     writes: the new family (PR-1), `proximadb_object_store_provider_requests_total` /
+     `…_provider_bytes_total` in `src/metrics/consumption_metrics.rs`, with
+     `tenant_id="_operator"` and its reason. That family is the counter family billing reads (its
+     persistence is decided in PR-1, D2); an `IoTrace` is only a per-scope accumulator that
+     drains into it at the end of the scope. Both paths increment the same counters, so there is still one
+     ledger.
+  ** *Late entries.* An entry can arrive after its trace was emitted: a request issued through a
+     captured handle after the owning `instrument` returned, or response-body bytes still
+     streaming. The trace is marked closed when it emits. Recording into a closed trace sends
+     the entry to the process-level sink, labelled with the trace's tenant (or operator reason)
+     and `reason="late"`, so it is neither lost nor counted twice. A streamed GET is recorded at
+     its response head (request count, `bytes_out`, and `bytes_in` from the response
+     `Content-Length`, per the D2 table); only a response WITHOUT a `Content-Length` has its
+     `bytes_in` counted as the body is read, and bytes read after the close follow the late path.
+. **Background work** opens an owner scope (above) where it starts, with an explicit owner and a
+  route label `bg:<kind>`: flush (`flush_materializer.rs`, which already holds `plan.tenant_id`, `:762`),
+  compaction and `retire_compaction_input`, the directory publish
+  (`refresh_directory_after_flush`, `refresh_centroid_directory`), the staged commit
+  (`finalize_atomic_operation`), and metadata GC. A collection's work is owned by the collection's
+  owner; a collection with no owner is `Operator("ownerless_collection")`. Work that serves no
+  collection (the catalog root commit, the shared WAL manifest log, the event log, the metering
+  writer's own PUTs) runs in an operator scope with a named reason. A directory publish that
+  cannot resolve its tenant is skipped with a warning (TD-METERDIR-1 step 10), not run untenanted.
+. **Fail-closed rule.** Surfaces already refuse a request with no tenant (TD-METERDIR-1 step 14,
+  #2600). At the boundary, a call with no trace is `Operator("unscoped")`: recorded, never
+  failed (2026-11-28 answer 6). The operator line replaces the `"default"` fallback in the
+  billing observer. A test-only strict mode (a `PROXIMADB_METER_*` gate, tier *test-only*; its
+  name and row land in `docs/12-design/ENV_GATE_REGISTRY.adoc` with PR-1) makes an unscoped call
+  return an error, and the storage-touching integration lanes run with it on, so a missing scope
+  is a red test rather than an operator-line drift. The production alert is the owner's: operator
+  share above 2% of requests over 15 minutes.
+. **Feature gating.** The meter and the billing observer are billing class: always on, never
+  behind the perf `io-trace` feature (ADR-027 non-entanglement, restated at `io_trace.rs:2219-2222`).
+
+=== D4. Retiring the estimates and verifying reads (steps 7 and 8)
+
+Order, each step its own PR (D5), each gated by a test that sees the change:
+
+. **Shadow.** The connector records the new families while every existing counter is unchanged.
+  Test: the fake-provider suite below.
+. **Reads switch (step 8).** `requests_total`, `gets_total`, `lists_total` and bytes read are fed
+  from the connector's entries. Then remove the counting (not the timing) in
+  `record_physical_full_read` / `record_physical_range_read` / `traced_request`
+  (`filesystem/mod.rs:323-371`; the `record_request(started)` wave timing stays, it is cost-model
+  input), `IoTraceObjectStoreRecorder::record_batched_ranges` (`:395`), the GET counting in
+  `TracingObjectStore`, and the GCS per-page recording. Test: query paths with an active and a
+  captured trace, a 3-page LIST and a coalesced multi-range read produce ledger counts equal to
+  the requests the fake provider received; two tenants' overlapping queries with the discovery
+  cache on each own only their requests.
+. **Writes switch (step 7).** Remove `"flush_write"`, `"write_parquet"` and the cold-store
+  write-byte estimates; `record_object_store_write_bytes_by_tier` (`consumption_metrics.rs:868`)
+  is fed from PUT entries with their tier. Test: one flush on the fake provider bills each PUT,
+  HEAD, GET, copy and DELETE it issued exactly once, to the collection's owner, and the old
+  operation labels no longer appear.
+
+**Test fixtures.** `CountingStore`/`IoLedger` (`src/testing.rs:401-500`) are an `ObjectStore`
+implementation; they sit below the client, so they never see an HTTP call and remain the
+*logical* oracle for per-commit cost tests. `tests/counting_filesystem.rs` stays the
+`FileSystem`-wrapper test. The meter needs a new in-process fake provider: an `HttpService`
+that answers S3- and Azure-shaped requests (configurable page size, injected 5xx for retries),
+records what it received, and is plugged in through the same connector, so every test compares
+the ledger with the requests the fake actually served. A real-protocol check rides the existing
+Azurite job (`ci.yml:2937`, `object-store-restart-recovery`).
+
+=== D5. Phased PR plan
+
+[cols="1,3,4", options="header"]
+|===
+| PR | Content | Acceptance
+
+| **PR-1 (the seam, lands first)**
+| `provider_store` factory; `MeteringHttpConnector` with classification; shadow counters on `IoTrace` and the new metric families; operator line with reasons; test-only strict gate and its registry row; the builder guard in `work-commit-check`.
+| Fake-provider tests per `kind` (a 3-page LIST = 3 entries; a coalesced `get_ranges` = the GETs sent; a multipart upload = create + N parts + complete; a retried 503 = 2 entries); an unscoped call is `_operator/unscoped`, and an error under strict mode; a credential refresh through a *custom* token endpoint (an overridden metadata or authority host on a different authority from the fake storage endpoint, which expires the token mid-test) produces a `credential` entry on `_operator/auth` and no tenant entry; a late entry (a request issued through a captured handle after its `instrument` returned) is counted exactly once, under that tenant with `reason="late"`; `supports_conditional_replace()` and `backend()` return the same values for factory-built S3, Azure and GCS stores as for the unwrapped stores; the guard goes red on a builder added outside the factory (observed, then removed); the server binary builds with `--features aws,azure,gcp`.
+
+| PR-2
+| Background scopes: flush, compaction and input retirement, directory publish, staged commit, metadata GC; operator scopes for catalog root, WAL manifest log, event log, metering writes.
+| Under strict mode, the storage integration lanes pass with zero unscoped calls; a flush on the fake provider has every entry owned by the collection's tenant; an ownerless collection's flush lands on `_operator/ownerless_collection`.
+
+| PR-3
+| Captured-handle rebinding in `TracingObjectStore` and `ProximaScanExec`; `TracingObjectStore` stops counting.
+| Two tenants, overlapping queries, discovery cache on: each trace holds only its own requests (negative control: without the rebinding the test fails).
+
+| PR-4 (step 8)
+| Billing read counters fed from the ledger; read recorders retired as listed in D4.
+| Ledger equals the fake provider's received requests for: active trace, captured trace, 3-page LIST, coalesced multi-range read. `gets_total` and `requests_total` agree with each other by definition.
+
+| PR-5 (step 7)
+| Engine write estimates removed; tier-labelled write bytes fed from PUT entries.
+| One flush bills each request once; a test fails if `"flush_write"` or `"write_parquet"` is emitted again.
+
+| PR-6
+| GCS leaf backend per decision 3.
+| The guard's GCS exception is removed; the fake-provider suite covers a GCS-shaped LIST.
+|===
+
+PR-1 changes no bill. PR-4 and PR-5 change bills and need the owner's sign-off on the
+before/after numbers from one recorded workload (a measured trace, per co-design mandate #2).
+
+[[alternatives]]
+== Alternatives considered
+
+* **An `ObjectStore` decorator around every store.** Sees one logical call, not the physical
+  requests: LIST pages are inside the stream, coalescing happens inside the inner store's
+  `get_ranges`, retries and multipart parts are inside the client. It would have to re-implement
+  `object_store`'s request planning to count them. Rejected.
+* **Recording in each method of both stacks (today's shape, completed).** Two stacks, plus the
+  raw-store and NOVA bypasses, each needing every method instrumented and kept instrumented;
+  the current defects are this shape's drift. Rejected.
+* **An explicit `TenantContext` argument down to the request.** Cannot reach `HttpService::call`
+  without forking `object_store`, and would touch every storage signature. Rejected for the
+  boundary; kept at the service seams.
+* **A separate metering ledger beside `IoTrace`.** A second count of the same requests would
+  diverge from the cost model's (CLAUDE.md #18/#19). Rejected.
+
+== Consequences
+
+* Every cloud request is metered whether or not the code that issued it knew about metering; new
+  code cannot add an unmetered client without tripping the guard.
+* Billed counts change meaning (requests sent, including retries and pages), so dashboards that
+  compare old and new families must be relabelled at PR-4/PR-5.
+* The meter costs one classification and a few atomic increments per HTTP request, against a
+  network round trip.
+* A provider's request shapes are now a dependency: an `object_store` upgrade must keep the
+  classification test green (it is a unit test on recorded request shapes).
+
+[[pr1-notes]]
+== Notes (2026-12-10, PR-1)
+
+What PR-1 built, and where it departs from or settles what the text above leaves open.
+
+. *Persistence of the new family: not in PR-1; PR-4 does it.* `src/metrics/metering_writer.rs`
+  persists only the hourly KSU snapshot and reservation intervals; no request counter
+  (`requests_total`, `gets_total`, `lists_total`) is persisted today either. The new family is a
+  shadow in PR-1 (no bill reads it), so persisting it now would write a durable record nobody
+  prices, and its record shape would have to be revised when PR-4 makes it the read meter.
+  PR-4 adds the durable rows: per-tenant rows under each tenant's `_metering` prefix, and the
+  `_operator` rows under `DrPathBuilder::operator_subprefix`, at the writer's hourly cadence
+  (deltas of the counter family per period). Until then the family is Prometheus-only and
+  resets on restart, like every other request counter.
+. *`bytes_in` of a streamed GET.* D2's table (response `Content-Length` when present, otherwise
+  the body counted as it streams) and D3's late-entries rule ("its `bytes_in` count as the body
+  is read") disagreed; D3 is corrected (2026-12-11) to match the table. PR-1 implements the
+  table: `bytes_in` is taken at the response head from `Content-Length`; only a response without
+  one is counted as it streams, recorded once when the body ends or is dropped (late if the
+  trace has emitted). A HEAD response's `Content-Length` describes the object, so a HEAD records
+  `bytes_in = 0`. *Known upper bound:* when a `Content-Length` is present but the body is cut
+  short (truncated read, dropped stream), the head value is recorded, which over-counts `bytes_in`
+  by the unread remainder (request counts are exact). PR-4 closes it, because that is the PR that
+  starts pricing `bytes_in`; until then the family is shadow and no bill reads it.
+. *A bare `scope()` owns nothing.* Only a trace opened by `instrument_with_stable_tenant` (which
+  emits to billing) can own an entry; the sink's `capture()` returns no owner for a bare
+  `scope()` trace, so its requests are `_operator/unscoped` and count against strict mode. This
+  is the rule D3 states ("background work is wrapped in `instrument_with_stable_tenant` itself,
+  never in a bare `scope()`") applied at the boundary.
+. *The trace's operator-reason field moves to PR-2.* PR-1's operator reasons (`unscoped`, `auth`,
+  `late`) are set by the connector and the sink; an operator scope (`bg:` work with a named
+  reason) is PR-2's first user, so the field lands there.
+. *The cloud builders are always compiled.* `proximadb-object-store` now enables
+  `object_store`'s `aws`, `azure` and `gcp` features unconditionally, so the meter is never
+  behind a feature gate (billing class). With DEFAULT features the server build gains no code:
+  the root graph already enabled all three through `delta_kernel`. A `--no-default-features`
+  graph is different — it now carries the three cloud builders through this crate alone, so its
+  object_store dependency grows. The crate's `aws`/`azure`/`gcp` features remain as aliases.
+. *NOVA now forwards the environment.* The three NOVA sites called `object_store::parse_url`
+  (no options); they now call `store_for_url`, which forwards the process environment like every
+  other cloud store. For `file://` paths nothing changes. *Behaviour change:* a store URL the
+  factory cannot meter now fails at store construction where `parse_url` accepted it — today
+  that is exactly one shape, an S3 Express zonal endpoint (`aws_s3_express`), which the metered
+  factory refuses (NOVA's readers treat a construction failure as their full-read fallback, so
+  reads still succeed, unmetered and on the fallback path).
+. *GCS through the factory.* `gs://` URLs built by `store_for_url` are metered (PR-1). The GCS
+  leaf `FileSystem` backend is not (decision 3 / PR-6); the guard lists it as a known unmetered
+  path and fails when that file disappears so PR-6 removes the entry. A `gcs_base_url` carried
+  inside a service-account key file is not visible to the factory; such a store's data requests
+  would classify as `credential` (operator over-count, never a tenant over-charge).
+. *The strict gate* is `PROXIMADB_METER_STRICT_UNSCOPED` (tier test-only). It is read by the
+  factory, once per store build, in production code; it is never set in production. CI runs the
+  object-store crate's suite twice, once with it on. The crate's suite ran in no gating lane
+  before this PR; both runs are new steps.

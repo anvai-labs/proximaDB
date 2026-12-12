@@ -473,6 +473,11 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Unified Iceberg projection — vectors as binary columns, graph as CSR adjacency lists; Iceberg-primary alternative recorded as rejected, with per-modality bake-off criteria
 | Accepted (owner decision 2026-11-22)
 | The 2026-11-21/22 Iceberg-primary thought experiments: the metadata-layer wins Iceberg is credited for are already built (SPINE-3/4, ADR-042, #2549), the ANN read path is where a pivot would pay, and graph needs no custom types (list adjacency = CSR). Decision: Iceberg is the cold store and interop seam; PAX/PXCD and ORION stay hot; one DataFusion plan joins all three projections on one snapshot; the pivot stays answerable by TD-ICEPROJ-1's measured bake-off.
+| link:ADR-100-provider-request-meter-at-the-http-boundary.adoc[ADR-100]
+| One provider-request meter at the HTTP boundary — every billed object-store request is one ledger entry, owned by a tenant or by the operator line
+| Accepted (2026-12-10)
+| TD-METERDIR-1 steps 5-10: the meter is an `object_store` `HttpConnector` installed by one store factory (a guard forbids building cloud clients elsewhere, which closes the `store()`/`store_for_url`/NOVA bypasses structurally); one ledger entry per physical HTTP request (pages, coalesced ranges, multipart parts, retries) recorded into the existing `IoTrace`, owner read from the task-local trace, background work opens owner scopes, unscoped calls go to a visible `_operator` line and fail only under a test-only strict mode; engine write estimates and the duplicate read recorders retire behind it in a six-PR plan. Credential requests go to `_operator/auth`; late entries go to the process sink. Owner decisions recorded 2026-12-10 (the reader pays for a granted cross-tenant read, defaulted and reversible).
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)

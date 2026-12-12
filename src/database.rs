@@ -271,6 +271,10 @@ impl ProximaDB {
         proximadb_object_store::install_io_recorder(std::sync::Arc::new(
             crate::storage::persistence::filesystem::IoTraceObjectStoreRecorder,
         ));
+        // ADR-100 D1/D3: every cloud store built by the factory meters each
+        // provider HTTP request and resolves this sink at use time; ownership
+        // comes from the task-local trace. Recording only (PR-1 changes no bill).
+        crate::metrics::provider_meter::install_provider_meter_sink();
         // Warm the cost model from persisted cells so the measured routing
         // history survives restarts (behavior unchanged while override is off).
         crate::query::route_cost_model::load_persisted_cost_model(&config.server.data_dir);

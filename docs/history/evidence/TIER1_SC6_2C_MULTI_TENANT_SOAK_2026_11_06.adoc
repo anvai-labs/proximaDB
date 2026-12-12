@@ -1,0 +1,107 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-TIER-1 SC6 2c: multi-tenant soak bed — first execution, harness shakeout and measurement posture
+
+**Date:** 2026-11-06 · **Branch:** `bench/sc6-2c-evidence`; runs executed from the bench worktree `bench-sc6-soak2c` anchored at `bb5cbad08` off develop `09ab830be` · **Binary:** sha256 `42526e82655b362f…`, built `cargo build --release --features cloud-full -p proximadb-server` · **TD:** link:../../10-quality/td/TD-TIER-1-collection-storage-policy-and-residency.adoc[TD-TIER-1] SC6 · **Worksheet:** link:../../current/TIER1_SC6_COST_WORKSHEET.adoc[TIER1_SC6_COST_WORKSHEET]
+
+== Build profile (read this before comparing any latency figure)
+
+The binary is the **thin-LTO `--release`** profile (`lto = "thin"`, `codegen-units = 6`,
+unstripped), chosen deliberately for turnaround. The **production** profile is
+`release-server` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, stripped). The
+object-store dimension columns — GETs, requests, bytes, resident hits — are insensitive to this
+choice; any latency figure is not, and is labelled accordingly wherever it appears.
+
+**The pin excludes later develop merges.** The measured binary is pinned at tree `09ab830be`;
+develop had moved 331 commits past it at the 2026-11-10 branch point (`c0610df0a`; 485 commits at
+`origin/develop` `b454babd9`), including read-path-adjacent changes the binary does not contain:
+`sst/search/mod.rs` (#2439, header-centroid prune recall guard), `core/search/merge.rs` (#2449,
+OEDIR sidecar retirement), `sst_io_layer.rs` (#2451 dead-code wave), and — most materially for
+the residency columns — the survivor-range-cache and warming rework (`+619/-102` lines in
+`survivor_range_cache.rs` and `+289/-100` lines in `warming.rs`, TD-CACHE-11 stable-id manifest
+replay). The columns below describe the PINNED tree; re-measure before flipping any default these
+numbers gate, and treat any warming-behavior delta between this evidence and current develop as
+expected until re-run.
+
+== Measurement posture: the gated columns are request/byte quantities, not latency
+
+The harness states its own contract and this run holds to it: *latency is reported, never
+gated*; per-query GETs/bytes come from `search_plan_trace` and are gated against the same
+Prometheus counters, so a trace/counter contradiction or a trace-less sweep fails the run.
+Gated: `proximadb_object_store_gets_total`, `proximadb_object_store_bytes_read_total`,
+`proximadb_object_store_requests_total`, `proximadb_pax_resident_hits_total`, recall (0.975
+floor) and cross-class parity (0.95 floor). The prior SC6 arms missed the 50 ms cold-p50 gate
+**identically** (57.3 / 56.9 ms) — the signature of a host/RTT floor rather than a design
+difference, which is why the attributable levers are request counts, bytes and GB-month.
+
+Per-run MinIO buckets are mandatory: a reused bucket carries prior objects (the default
+`sc6-multi-tenant-bed` had accumulated 400) and any GETs/bytes column measured against a dirty
+bucket is contaminated. Every arm in this campaign gets its own bucket, verified empty.
+
+== Harness shakeout: ten blocking defects, found by executing the bed for the first time
+
+`scripts/bench/multi_tenant_bed.py` had never been run end-to-end. Each defect below was a hard
+stop, in this order; items 1–9 are fixed in `scripts/bench/multi_tenant_bed.py` in this PR, while
+item 10 is an operational default-knob constraint handled via CLI flags (or a two-step
+`--skip-ingest` invocation).
+
+. **No `[security]` stanza** in the generated config — the server refuses to load
+  ("missing field `enabled` in `security`"). Fixed by adapting the shipped `config/config.toml`
+  `[security]` schema (with security and API-key authentication enabled for the four bed tenants).
+. **`multi_tenant` requires a security coordinator** (`validate_listener_security`), so
+  `security.enabled = true` is mandatory for this bed, not optional.
+. **pgwire refuses trust auth under a coordinator** (TD-PGWIRE-AUTH-1 boot gate) — the bed is
+  REST-only, so `[api] enable_pgwire = false`.
+. **Bare `X-Tenant-ID` is rejected** once a coordinator exists; the bed now defines one
+  tenant-bound API key per tenant.
+. **The credential scheme matters:** `parse_authorization` maps `Bearer <x>` to a JWT, so an API
+  key must be sent as `API-Key <x>`. Sent as Bearer it yields 401/403 with a *valid* key.
+. **`/health/live` is unusable as a liveness probe here** — filed as
+  link:../../10-quality/td/TD-PROBE-1-liveness-probe-unreachable-under-multi-tenant.adoc[TD-PROBE-1],
+  a server defect with k8s impact. The bed probes an authenticated data route instead.
+. **`/metrics/prometheus` scrapes were unauthenticated** and 401 once authentication is on.
+. **A failed liveness wait leaked the server**, blocking the next run via held ports and the
+  data `access.lock`.
+. **`wait_settled` gated on `record_count`**, which its own docstring calls best-effort context
+  the write path does not maintain (#1527). The server reports `Some(0)` forever, so
+  `settled && 0 >= expected_rows` was **always false**: every run burned the full 1200 s settle
+  timeout and failed, independent of data or host. The discriminator was `mc ls --recursive`
+  showing the collection's L0 PAX segments already published while the counter read 0.
+. **`ready_pin` was structurally unreachable with the bed's own defaults.** The idle clock
+  advances only on store **read** hits (`note_group_hit`); `ready_pin` is the first phase, so no
+  read has occurred and `last_use` falls back to the grant's creation time. With the bed's
+  `idle_reclaim_secs = 120` / min-lifetime 60 — both shorter than its own ingest — the sweep
+  reclaimed both PERFORMANCE grants mid-ingest ("TD-TIER-1 SC6 S2: idle grant reclaimed", 2:18
+  after start) and the gate then polled a grantless collection for 600 s. The CLI defaults remain
+  `--idle-reclaim-secs 120` / `--idle-reclaim-min-lifetime-secs 60`, so callers running a long
+  ingest must pass a reclaim window longer than ingest (or build the bed with
+  `--idle-reclaim-secs 0` and execute the short-TTL idle arm via `--skip-ingest --prior-result`).
+
+=== Severity of defect 10, stated precisely
+
+This is a **bed** defect, not a product one: production defaults are `idle_reclaim_secs = 0`
+(never reclaim) with a 3600 s minimum-lifetime floor, so no deployment reclaims a loading
+collection's grant by default. Two product observations do follow, recorded at their true size
+on the TD-TIER-1 SC4 row: a write-only workload reads as idle (latent at defaults, material only
+for a pool that opts into a TTL shorter than its bulk load), and — the more useful one — after a
+reclaim the status surface reverts to the base projection and reports *"performance residency
+coverage is not implemented (TD-TIER-1 SC4)"*, which misleads an operator debugging a lost
+guarantee: the feature is implemented and the grant was released.
+
+== Host condition that invalidated one run
+
+A run was lost to `XMinioStorageFull` ("storage backend has reached its minimum free drive
+threshold") at 101 GiB free: the server could not publish objects, and the reservation ledger was
+observed zero-length in the same window. The ledger's write path is atomic (tmp → `sync_all` →
+rename → directory fsync), so the empty file is downstream of the exhausted filesystem, not a
+durability defect — no claim is made here about whether ENOSPC can zero it, which would need its
+own reproduction. Space was recovered by deleting regenerable bed state (`local-disk-cache/`,
+`data/`) from the completed P5B run directories while preserving every artifact the evidence
+ledger cites; measured arms were re-run afterwards on a host with headroom.
+
+== Results
+
+_Pending: the measured SIFT-1M arm. This section is filled from the arm's `result.json` with the
+worksheet columns (per-class GETs/q and bytes/q, reservation GB-month, warm fraction and its
+drift, tier mix at rest, retrieval and minimum-duration exposure) and carries its own n and
+provenance._

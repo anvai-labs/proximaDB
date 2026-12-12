@@ -1,0 +1,44 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-SPLIT-1: the simple-protocol statement splitter splits inside dollar quotes and comments
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-10).** Found by reading; not run.
+| Priority | **MEDIUM.** Valid PostgreSQL text is cut into fragments, so a statement fails or, worse, the fragment after the cut runs as its own statement.
+| Component | `split_sql_statements` in `src/network/postgres/protocol.rs`
+| Relates to | link:TD-PGWIRE-LITPRED-1-numeric-literal-predicate-read-as-column.adoc[TD-PGWIRE-LITPRED-1] (same file); PR #2617 is open on pgwire files, so the fix should land after it
+|===
+
+== Finding (develop `3024c6acb`)
+
+`split_sql_statements` (`src/network/postgres/protocol.rs:3247-3293`) splits a simple-protocol
+`Query` message on top-level `;`. It tracks only single quotes (with `''` escapes) and double
+quotes (`:3255-3285`). It does not recognise:
+
+* **dollar-quoted strings** (`$$…$$`, `$tag$…$tag$`): `SELECT $$a;b$$` becomes `SELECT $$a` and
+  `b$$`;
+* **comments**: a `;` after `--` on a line or inside `/* … */` splits, and a `'` inside a comment
+  flips the quote state for the rest of the message;
+* **`E'…'` escape strings**: `E'it\'s; x'` — the backslash-escaped quote ends the literal early by
+  this scanner's rules.
+
+Callers: the transaction-statement check (`:2472`) and the multi-statement loop (`:2560`).
+
+== Fix
+
+Replace the hand scanner with a tokenizer that already knows PostgreSQL lexical rules. The
+`sqlparser` tokenizer with its PostgreSQL dialect is the candidate (it has dollar-quoted and
+escaped-string token kinds; confirm comments and `E''` with the tests below before relying on it);
+split on its top-level `SemiColon` tokens and slice the original text by token spans (so the
+statement text sent onward is byte-identical). Do not add a second scanner beside
+`split_sql_words_respecting_quotes` (`src/query/sql_frontend/parser.rs:4126`); check whether that
+one has the same gaps and move both onto the tokenizer.
+
+== Tests
+
+`split_sql_statements` unit cases, each also run end to end over the simple protocol:
+`SELECT $$a;b$$` (one statement, returns `a;b`), `SELECT $x$a;b$x$`, `SELECT 1; -- ; comment`,
+`SELECT 1 /* ; ' */; SELECT 2` (two statements), `SELECT E'a\'; b'` (one statement), and the
+existing `''` case.

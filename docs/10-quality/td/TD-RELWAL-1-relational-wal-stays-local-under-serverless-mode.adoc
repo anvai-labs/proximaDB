@@ -1,0 +1,51 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RELWAL-1: the relational WAL stays on local disk under `object_store_serverless`, so acknowledged SQL writes are lost with an ephemeral data_dir
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-10).** The gap is recorded in two places but owned by no fix: TD-METERDIR-1 step 13 ("Moving the relational WAL to the object store is not part of this step") and the boot warning. This TD owns the fix.
+| Priority | **HIGH.** Measured in the review of 2026-11-30 (TD-METERDIR-1 step 13 note): with a `file://` stand-in for the store, after the data volume was replaced, `SELECT count(*)` on a table of three rows returned 0.
+| Component | `src/network/shared_services.rs` (the canonical WAL appender path); `apps/proximadb-server/src/writer_epoch.rs` (`decide_wal_boot`); `src/services/canonical_wal.rs`
+| Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D3 (declared durability mode), ADR-063 D3/D4 (serverless WAL on the object store), ADR-095 (the canonical WAL is the transaction log of record under atomic commit)
+| Relates to | link:TD-SPINE-5-declared-durability-mode.adoc[TD-SPINE-5] (the mode itself), link:TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] step 13, link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (relational spill/tiering), TD-PGOLTP-2 (durable-volume reattach), TD-WAL-2 (one WAL spine)
+|===
+
+== Finding (develop `3024c6acb`)
+
+* The relational (canonical) WAL path is fixed under `data_dir`:
+  `cfg.server.data_dir.join("pgwire").join("canonical-records.wal")`
+  (`src/network/shared_services.rs:2066-2070`). No durability mode changes it.
+* `decide_wal_boot` (`apps/proximadb-server/src/writer_epoch.rs:435-472`) refuses a declared
+  `object_store_serverless` mode only when an explicit local WAL root is set. With object-store
+  data and no such root it boots with one warning (`:461-472`): "Acknowledged writes to SQL and
+  document tables are lost when the compute is replaced unless data_dir is on durable storage."
+* So the mode's name promises object-store durability, which holds for the vector WAL only.
+  Under ADR-095 atomic commit the canonical WAL is the transaction log of record
+  (`shared_services.rs:2071-2073`), so the loss is of acknowledged commits.
+
+== Options (decision needed; not decided here)
+
+. **Refuse instead of warn.** A declared `object_store_serverless` mode with object-store data
+  and a `data_dir` the server cannot show is durable refuses to start, unless an explicit
+  override is set. Smallest change; makes the serverless mode unusable for SQL tables on a
+  launch type without a volume, which is the case the mode exists for.
+. **Put the relational WAL on the object store under that mode**, as ADR-063 D3/D4 already
+  specify for the vector WAL: one object per group-commit batch under the tenant prefix
+  (`DrPathBuilder`), put-if-absent, LIST replay. This is the TD-WAL-2 direction (one WAL spine,
+  no private relational WAL). Cost: one PUT per group-commit batch (TD-METERDIR-1 answer 1
+  prices this; how batches per second scale with SQL load is not measured).
+. **Both, in order:** refuse now (option 1), then lift the refusal when option 2 lands.
+
+Recommendation for the owner: option 3, because the warning today lets a deployment run in a
+mode that loses commits, and option 2 is a multi-PR change tied to TD-WAL-2.
+
+== Tests
+
+* Boot decision unit test: declared `object_store_serverless`, object-store data, no durable
+  `data_dir` ⇒ refused (option 1), with the override ⇒ one warning.
+* The 2026-11-30 measurement as an e2e (server binary): insert three rows over pgwire, replace
+  `data_dir`, restart, `SELECT count(*)` returns 3 once option 2 lands; until then the e2e
+  asserts the refusal.
+* The new e2e target goes into a CI lane in the same PR (see TD-LANECOV-1).

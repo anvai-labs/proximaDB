@@ -1,0 +1,64 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SMTP-1: alert email passes `host:port` to lettre's `relay`, which takes a bare host
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-10).** Found by reading; not reproduced against a server.
+| Priority | **MEDIUM.** By the reading below, email alert delivery cannot connect for any configuration, so an alert routed only to email is not delivered. How the caller reports the returned error was not traced.
+| Component | `crates/modalities/proximadb-observability-engine/src/alerting/notifications.rs` (`send_email`)
+| Relates to | #2632 (lettre 0.11.26 for RUSTSEC-2026-0665..0669; the dependency bump did not touch this call)
+|===
+
+== Finding
+
+`send_email` builds `let smtp_addr = format!("{}:{}", config.smtp_server, config.smtp_port);`
+and calls `SmtpTransport::relay(&smtp_addr)`
+(`crates/modalities/proximadb-observability-engine/src/alerting/notifications.rs:274-280`,
+develop `3024c6acb`).
+
+`relay` in lettre 0.11.26 (`src/transport/smtp/transport.rs:90-96` in the crate's own source)
+takes a host name, not an address:
+
+----
+pub fn relay(relay: &str) -> Result<SmtpTransportBuilder, Error> {
+    let tls_parameters = TlsParameters::new(relay.into())?;
+    Ok(Self::builder_dangerous(relay)
+        .port(SUBMISSIONS_PORT)
+        .tls(Tls::Wrapper(tls_parameters)))
+}
+----
+
+So, read from the code:
+
+* The server name becomes `smtp.example.com:587`, which is not a resolvable host name; the
+  connection target is that string with port 465 (`SUBMISSIONS_PORT`,
+  `src/transport/smtp/mod.rs:237`).
+* The TLS name used to verify the certificate is the same `host:port` string, which no
+  certificate matches.
+* The configured `smtp_port` (`notifications.rs:376`) is never applied, and the transport is
+  always implicit TLS (`Tls::Wrapper`), so a STARTTLS submission server on 587 is not
+  supported even with a bare host.
+
+The only test, `test_smtp_notification` (`notifications.rs:459-460`), is `#[ignore]` and
+needs a real SMTP account, so nothing in CI exercises this path.
+
+== Fix
+
+. Pass the bare host and set the port: `SmtpTransport::relay(&config.smtp_server)?.port(config.smtp_port)`
+  for implicit TLS (465), `SmtpTransport::starttls_relay(&config.smtp_server)?.port(config.smtp_port)`
+  for STARTTLS (587), chosen by an explicit `tls` field on `EmailConfig` (`implicit` |
+  `starttls`; default by port: 465 ⇒ implicit, otherwise STARTTLS). `builder_dangerous` (no
+  TLS) only behind an explicit `tls = "none"` for local relays, never as a fallback.
+. Build one transport per send, not one per recipient (the current loop at
+  `notifications.rs:262-293` builds a new one for each recipient).
+
+== Tests
+
+* A unit test with a fake SMTP listener on `127.0.0.1:<ephemeral>` (plain, `tls = "none"`)
+  that accepts `EHLO`/`MAIL`/`RCPT`/`DATA` and records the envelope: the alert is delivered
+  to every recipient on the configured port. Negative control: the same test against the
+  current `relay(format!(host:port))` call fails to connect.
+* A builder test asserting the configured port and TLS mode reach the transport for each of
+  `implicit`, `starttls` and `none`.

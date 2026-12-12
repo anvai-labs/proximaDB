@@ -629,7 +629,8 @@ jobs:
           if python3 -c "import json,sys; d=json.load(open('docs/_internal/roadmap/COVERAGE_BASELINE.json')); sys.exit(0 if any(k.startswith('rust:') for k in d) else 1)"; then
             python3 scripts/coverage_ratchet.py check \
               --baseline docs/_internal/roadmap/COVERAGE_BASELINE.json \
-              --current /tmp/rust-current.json
+              --current /tmp/rust-current.json \
+              --require-components rust:proximadb
           else
             echo "::warning::no rust baseline yet — emitting current as artifact to seed it"
             cp /tmp/rust-current.json rust-coverage-seed.json

@@ -36,3 +36,27 @@ Add a pgwire e2e test over a plain and a vector-profile table covering the liter
 Then trace the lowering for the failing shapes and fix it: a literal operand must lower to a
 constant, never a column reference. Keep the server error specific (`42703` for a genuinely
 missing column, not `XX000`).
+
+== Site located (2026-12-10, by reading develop `3024c6acb`; not run)
+
+The legacy single-table reader's predicate parser always takes the left operand as the column.
+`extract_select_where_predicates` (`src/network/postgres/protocol.rs:4671-4695`) splits the
+`WHERE` text on `AND` and calls `parse_select_predicate` (`:4790-4853`) per part. Every branch
+there (`IS [NOT] NULL`, `[NOT] LIKE`, `[NOT] IN` and the comparison at `:4846-4852`) builds
+`column_name: Self::predicate_column_name(left)?` and `literal: Self::strip_sql_literal(right)`.
+`predicate_column_name` (`:4856`) calls `clean_identifier` (`:5279-5302`), which knows double
+quotes and backticks but not single quotes, so `'x'` survives as a column named `'x'`.
+
+That covers the shapes listed under "Not yet known": `WHERE 1 = 1` (column `1`), `WHERE 'x' <> col`
+(column `'x'`, literal `col`), `WHERE 1 = id` (column `1`, literal `id`). The error text recorded
+above (`Column '1' does not exist`) matches this path. The OR-folding path
+(`try_fold_or_as_in`, `:4756`, comparison split at `:4769`) has the same left-is-column shape.
+
+Fix direction, added: in `parse_select_predicate`, classify each operand as literal (number,
+`'…'` string, `TRUE`/`FALSE`/`NULL`) or identifier before building the predicate; when the left
+operand is a literal and the right an identifier, swap them and mirror the operator (`<` ↔ `>`,
+`<=` ↔ `>=`); when both are literals, evaluate the constant and either drop the predicate (true)
+or return no rows (false); when neither side is a single identifier, return `None`, which the
+caller already treats as "fall back to a full scan" (the comment at `:4677-4679`; whether every
+caller then applies the predicate itself must be checked before relying on it). A string literal on the left must never become a column
+name. PR #2617 is open on pgwire files; land this after it.

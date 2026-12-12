@@ -71,7 +71,32 @@ impl RangePlan {
 
     /// Bytes fetched but not requested — the price paid for fewer requests.
     pub fn overread_bytes(&self) -> u64 {
-        self.physical_bytes().saturating_sub(self.logical_bytes())
+        // Aliasing inputs must not earn credit against a gap. Count the
+        // union within each physical GET, including repeated inputs once.
+        let mut spans: Vec<_> = self
+            .mapping
+            .iter()
+            .filter_map(|slice| {
+                Some((
+                    slice.physical?,
+                    slice.offset,
+                    slice.offset.saturating_add(slice.len),
+                ))
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut covered = 0_u64;
+        let mut previous = None;
+        let mut end = 0;
+        for (index, lo, hi) in spans {
+            if previous != Some(index) {
+                previous = Some(index);
+                end = 0;
+            }
+            covered = covered.saturating_add(hi.saturating_sub(end.max(lo)) as u64);
+            end = end.max(hi);
+        }
+        self.physical_bytes().saturating_sub(covered)
     }
 }
 
@@ -87,6 +112,17 @@ impl RangePlan {
 pub fn coalesce_ranges_with_mapping(
     ranges: &[Range<u64>],
     policy: Option<RangeCoalescePolicy>,
+) -> FsResult<RangePlan> {
+    coalesce_ranges_budgeted(ranges, policy, u64::MAX)
+}
+
+/// Grow each window only towards already selected extents. A shared budget
+/// bounds all gap bytes across the wave, in addition to the per-gap and
+/// per-request limits. No speculative suffix is fetched past the last extent.
+pub fn coalesce_ranges_budgeted(
+    ranges: &[Range<u64>],
+    policy: Option<RangeCoalescePolicy>,
+    mut remaining_gap_bytes: u64,
 ) -> FsResult<RangePlan> {
     for range in ranges {
         if range.end < range.start {
@@ -112,34 +148,39 @@ pub fn coalesce_ranges_with_mapping(
         .collect();
     ordered.sort_by_key(|(_, r)| (r.start, r.end));
 
-    let mut physical: Vec<Range<u64>> = Vec::new();
-    // Parallel to `physical`: which input indices each physical read serves.
-    let mut members: Vec<Vec<usize>> = Vec::new();
-
-    for (input_idx, range) in ordered {
-        let merged = match (physical.last_mut(), members.last_mut()) {
-            (Some(last), Some(last_members)) => {
-                // `saturating_sub`: overlapping ranges have a zero gap, not a
-                // negative one.
-                let gap = range.start.saturating_sub(last.end);
-                let span = range.end.max(last.end).saturating_sub(last.start);
-                if gap <= policy.max_gap_bytes && span <= policy.max_merged_bytes {
-                    last.end = last.end.max(range.end);
-                    last_members.push(input_idx);
-                    true
-                } else {
-                    false
+    // Every bridged gap can save one GET. Reserve scarce bytes for the
+    // cheapest gaps first. Ties follow file order. This is only an admission
+    // threshold: the actual span and remaining bytes are checked on every
+    // merge, even when overlaps or oversized ranges split a window.
+    let mut cutoff = (policy.max_gap_bytes, u64::MAX);
+    if remaining_gap_bytes < u64::MAX {
+        let mut gaps = Vec::new();
+        let mut previous_extent: Option<(u64, u64)> = None;
+        for (_, r) in &ordered {
+            if let Some((left, previous)) = previous_extent {
+                let gap = r.start.saturating_sub(previous);
+                if gap > 0 && gap <= policy.max_gap_bytes && r.end - left <= policy.max_merged_bytes
+                {
+                    gaps.push((gap, r.start));
                 }
             }
-            _ => false,
-        };
-        if !merged {
-            physical.push(range.clone());
-            members.push(vec![input_idx]);
+            if previous_extent.is_none_or(|(_, end)| r.end >= end) {
+                previous_extent = Some((r.start, r.end));
+            }
+        }
+        gaps.sort_unstable();
+        cutoff = (0, u64::MAX);
+        let mut available = remaining_gap_bytes;
+        for (gap, offset) in gaps {
+            if gap > available {
+                break;
+            }
+            available -= gap;
+            cutoff = (gap, offset);
         }
     }
 
-    // Rebuild the mapping in INPUT order.
+    let mut physical: Vec<Range<u64>> = Vec::new();
     let mut mapping = vec![
         PlanSlice {
             physical: None,
@@ -148,18 +189,32 @@ pub fn coalesce_ranges_with_mapping(
         };
         ranges.len()
     ];
-    for (physical_idx, member_indices) in members.iter().enumerate() {
-        let base = physical[physical_idx].start;
-        for &input_idx in member_indices {
-            let range = &ranges[input_idx];
-            mapping[input_idx] = PlanSlice {
-                physical: Some(physical_idx),
-                offset: (range.start - base) as usize,
-                len: (range.end - range.start) as usize,
-            };
+    // Extending a window never changes its base, so the input mapping can
+    // be filled immediately without one extra allocation per physical GET.
+    for (input_idx, range) in ordered {
+        let merge = physical.last_mut().is_some_and(|last| {
+            let gap = range.start.saturating_sub(last.end);
+            let end = range.end.max(last.end);
+            if (gap, range.start) > cutoff
+                || gap > remaining_gap_bytes
+                || end - last.start > policy.max_merged_bytes
+            {
+                return false;
+            }
+            remaining_gap_bytes -= gap;
+            last.end = end;
+            true
+        });
+        if !merge {
+            physical.push(range.clone());
         }
+        let index = physical.len() - 1;
+        mapping[input_idx] = PlanSlice {
+            physical: Some(index),
+            offset: (range.start - physical[index].start) as usize,
+            len: (range.end - range.start) as usize,
+        };
     }
-
     Ok(RangePlan { physical, mapping })
 }
 
@@ -213,6 +268,50 @@ mod tests {
             max_gap_bytes: gap,
             max_merged_bytes: max,
         })
+    }
+
+    #[test]
+    fn repeated_ranges_cannot_hide_bystander_bytes() {
+        let plan = coalesce_ranges_with_mapping(&[0..64, 0..64, 32..64, 80..96], policy(16, 256))
+            .expect("plan");
+        assert_eq!(plan.overread_bytes(), 16);
+    }
+
+    #[test]
+    fn an_impossible_merge_does_not_spend_the_gap_budget() {
+        let ranges = [0..8, 9..10, 12..13];
+        let plan = coalesce_ranges_budgeted(&ranges, policy(2, 8), 2).expect("plan");
+        assert_eq!(plan.physical, [0..8, 9..13]);
+    }
+
+    #[test]
+    fn a_large_early_gap_cannot_consume_the_budget_for_many_small_gaps() {
+        let ranges = [0..4, 16..20, 24..28, 32..36, 40..44];
+        let plan = coalesce_ranges_budgeted(&ranges, policy(12, 128), 12).expect("plan");
+        assert_eq!(plan.physical, [0..4, 16..44]);
+        assert_eq!(plan.overread_bytes(), 12);
+    }
+
+    #[test]
+    fn budgeted_growth_preserves_positions_and_limits_total_gaps() {
+        let requests = [112..144, 0..32, 0..32, 48..80, 160..160, 160..192];
+        let plan = coalesce_ranges_budgeted(&requests, policy(32, 128), 32).expect("plan");
+        assert_eq!(plan.physical, [0..80, 112..192]);
+        assert_eq!(plan.overread_bytes(), 32);
+        let object: Vec<u8> = (0..192).collect();
+        for (request, slice) in requests.iter().zip(plan.mapping) {
+            let bytes = slice
+                .physical
+                .map(|i| {
+                    let span = &plan.physical[i];
+                    slice_from_physical(&object[span.start as usize..span.end as usize], slice)
+                })
+                .unwrap_or_default();
+            assert_eq!(bytes, object[request.start as usize..request.end as usize]);
+        }
+        let no_extra = coalesce_ranges_budgeted(&requests, policy(32, 128), 0).expect("plan");
+        assert_eq!(no_extra.physical.len(), 4);
+        assert_eq!(no_extra.overread_bytes(), 0);
     }
 
     #[test]

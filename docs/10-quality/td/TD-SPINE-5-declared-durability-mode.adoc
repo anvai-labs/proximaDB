@@ -214,3 +214,15 @@ one of these two modes; when its durability-boundary spec lands
 ** `wal_fsync_crash_recovery`: **not in any CI lane.** No workflow, script
    or Makefile target names it. Evidence for this suite is local runs only
    (R1).
+
+== Notes (2026-12-10)
+
+* *Correction.* The Evidence bullet above says `wal_fsync_crash_recovery` is "not in any CI
+  lane". That is no longer true: `.github/workflows/ci.yml:2606-2614` runs
+  `cargo test -p proximadb-server --test wal_fsync_crash_recovery -- --include-ignored --test-threads=1`
+  ("it ran in no lane before 2026-12-02"). R1's wiring is in place (verified by reading
+  `ci.yml` on develop `3024c6acb`); its acceptance, a CI run id in which the step ran and
+  passed, is not cited yet.
+* *Relational WAL.* A declared `object_store_serverless` mode still leaves the relational WAL
+  (`{data_dir}/pgwire/canonical-records.wal`) on local disk and only warns. The fix is owned by
+  link:TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[TD-RELWAL-1].
