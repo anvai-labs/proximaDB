@@ -181,6 +181,9 @@ struct CatalogInner {
     /// SystemCatalog equivalent of NativeCatalog's account_registry and is the
     /// single policy-lookup key authority for normal server deployments.
     account_ids: HashMap<String, u32>,
+    // Local-only visibility mask, guarded by the same lock as the registry.
+    // The remote root is the acknowledgment point. Never serialize this set.
+    pending_accounts: HashSet<String>,
     /// Namespaces keyed by their `levels` path.
     namespaces: HashMap<Vec<String>, CatalogNamespace>,
     /// Tables keyed by full identifier. `Arc` so reads clone a pointer, not the
@@ -379,6 +382,13 @@ impl CatalogInner {
         self.statistics.extend(shard.statistics);
         let entry = self.account_ns_high_water.entry(shard.account).or_insert(0);
         *entry = (*entry).max(account_ns);
+    }
+
+    fn apply_staged(&mut self, delta: CatalogDelta, remote: bool) {
+        if remote && let CatalogDelta::UpsertAccount { account, .. } = &delta {
+            self.pending_accounts.insert(account.clone());
+        }
+        self.apply(delta);
     }
 
     fn apply(&mut self, delta: CatalogDelta) {
@@ -659,7 +669,7 @@ impl SystemCatalogState {
                 {
                     continue;
                 }
-                inner.apply(delta);
+                inner.apply_staged(delta, remote_staging);
                 inner.applied_seq = entry.sequence_number;
             }
         }
@@ -669,12 +679,32 @@ impl SystemCatalogState {
     /// Apply a single decoded delta at the given WAL sequence number (used by the
     /// writer after a durable append). Skipped if already applied.
     pub fn apply_committed(&self, sequence_number: u64, delta: CatalogDelta) {
+        self.apply_staged(sequence_number, delta, false);
+    }
+
+    pub(super) fn apply_staged(&self, sequence_number: u64, delta: CatalogDelta, remote: bool) {
         let mut inner = self.inner.write();
         if sequence_number <= inner.applied_seq {
             return;
         }
-        inner.apply(delta);
+        inner.apply_staged(delta, remote);
         inner.applied_seq = sequence_number;
+    }
+
+    pub(super) fn published_account_id(&self, account: &str) -> Option<u32> {
+        let inner = self.inner.read();
+        if inner.pending_accounts.contains(account) {
+            return None;
+        }
+        inner.account_ids.get(account).copied()
+    }
+
+    pub(super) fn has_pending_accounts(&self) -> bool {
+        !self.inner.read().pending_accounts.is_empty()
+    }
+
+    pub(super) fn confirm_accounts(&self) {
+        self.inner.write().pending_accounts.clear();
     }
 
     // --- read API (pure-RAM, zero syscalls) ---
@@ -977,6 +1007,7 @@ impl SystemCatalogState {
         }
         Ok(CatalogInner {
             account_ids: snapshot.account_ids,
+            pending_accounts: HashSet::new(),
             namespaces: snapshot.namespaces,
             tables,
             ns_children,
@@ -1202,6 +1233,7 @@ impl SystemCatalogState {
             .collect::<Result<Vec<_>>>()?;
         let mut inner = self.inner.write();
         inner.account_ids = root.account_ids;
+        inner.pending_accounts.clear();
         inner
             .ids_high_water
             .merge_max(root.ids_high_water.unwrap_or_default());
