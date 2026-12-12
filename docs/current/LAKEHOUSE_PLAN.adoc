@@ -345,6 +345,61 @@ Only propose a scheduler replacement after a profile demonstrates that these con
 be implemented efficiently within the existing boundary. Keep broad scan/aggregate paths as
 negative controls and select them when indexing or scattered hydration costs more.
 
+=== Published join aggregates before remote exchange
+
+Proposed experiment under the existing native execution gates.
+Use the public pgdatalake 01k execution decision for conformance cases.
+Keep the adapter optional. The reader owns immutable task interpretation
+and delete positions. The executor owns typed operators and runtime
+reservations. The host owns selection, live grants, placement and any
+conditional output commit. Keep those responsibilities outside catalog
+discovery. Ordinary SQL and the native search experiments remain independent.
+
+[cols="1,3",options="header"]
+|===
+| Reuse first | Qualification gap
+| Existing relational plan
+| Compare an ordinary join and a maintained fact aggregate on the same
+authorized pins. For a small authorized dimension, test multiplicity
+lookup at the scan and local reduction before moving any fact rows.
+For changing dimensions test reuse of complete per-file states. Decline
+unproved arithmetic, visibility or placement before output.
+| DataFusion runtime
+| At the Cargo pin 7e7ae72, inspect memory reservations, disk limits,
+spillable repartition and partial aggregation bypass on the selected plan.
+Verify actual reservations and scratch writes under pressure. Charge
+native maps, decoded buffers, retained allocations and transport outside
+the pool where necessary. Keep consumer drain capacity. A pool limit
+alone cannot establish peak process memory.
+| Existing distributed adapter
+| The outer shuffle module re-exports the query crate. The callbacks in
+`src/query/distributed/coordinator.rs` simulate sends, count records,
+receive no peer data and return original results. The query crate can
+suppress receive failures. Exclude this path from distributed qualification
+until real transfer, byte accounting, backpressure, cancellation and
+failure propagation pass. This observation is specific to that adapter.
+| Storage and recovery
+| Keep WAL-backed record spill separate from disposable query scratch and
+durable stage outputs. Bound scratch before writing and charge orphaned
+bytes until reclaimed. A partial aggregate must be discarded on failure
+unless durable per-unit completion proves selective replay safe.
+|===
+
+For one job, validate the complete expected inventory, each reply's
+producer, binding, epoch, attempt, split, length, integrity, typed state
+and EOF before accepting its contribution. Stage privately. Recheck
+authority on delivery. Test missing, duplicate and stale replies plus
+worker loss after a partial fold. Verify the host recovers one winner.
+
+Compare serial, alternating and weighted file assignment on real skewed
+Parquet with independent full SQL. Keep total budgets fixed and distinguish
+file imbalance from key skew. Report request and reply bytes separately
+from storage traffic, plus spill, peak memory, latency and replay work.
+Only if redistribution remains material, evaluate DataFusion Distributed
+and Ballista for compatibility with the pinned runtime and host fencing
+before writing another transport. Neither is a dependency of this proposal.
+Multi-machine claims require peer traffic and failure tests on separate hosts.
+
 === Experiments before promotion
 
 [cols="1,3,4",options="header"]
