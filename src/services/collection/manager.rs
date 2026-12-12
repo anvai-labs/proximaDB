@@ -4175,7 +4175,7 @@ impl CollectionService {
         let Some(catalog_manager) = &self.catalog_manager else {
             return Ok(Vec::new());
         };
-        read_collections_from_catalog(catalog_manager).await
+        read_collections_from_catalog(catalog_manager, CollectionScan::Listing).await
     }
 }
 
@@ -4287,7 +4287,8 @@ pub(in crate::services) async fn read_collection_asset(
     catalog_manager: &CatalogManager,
     identifier: &str,
 ) -> Result<Option<Collection>> {
-    let collections = read_collections_from_catalog(catalog_manager).await?;
+    let collections =
+        read_collections_from_catalog(catalog_manager, CollectionScan::Resolution).await?;
     if let Some(collection) = collections.iter().find(|c| c.id == identifier) {
         return Ok(Some(collection.clone()));
     }
@@ -4319,35 +4320,50 @@ async fn read_collection_asset_for_tenant(
     identifier: &str,
 ) -> Result<Option<Collection>> {
     let tenant = proximadb_tenant::resolve_request_tenant(Some(tenant));
-    let catalog = match catalog_manager.default_catalog().await {
-        Ok(catalog) => catalog,
-        Err(_) => return Ok(None),
-    };
+    let catalog = catalog_manager.default_catalog().await?;
     let key = proximadb_catalog::collection_keys::collection_key(identifier, &tenant);
-    if catalog.table_exists(&key).await.unwrap_or(false) {
+    if catalog.table_exists(&key).await? {
         let schema = catalog.get_table(&key).await?;
-        match crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-            &key, &schema,
-        ) {
-            Ok(Some(collection))
-                if proximadb_tenant::collection_visible_to(&collection, Some(&tenant)) =>
-            {
-                return Ok(Some(collection));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::error!(table = ?key, %error, "unreadable collection catalog entry; skipped");
-            }
+        if let Some(collection) =
+            crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+                &key, &schema,
+            )?
+            && proximadb_tenant::collection_visible_to(&collection, Some(&tenant))
+        {
+            return Ok(Some(collection));
         }
     }
     // Not a name this tenant holds: an id, resolved only to its own collection.
-    Ok(read_collections_from_catalog(catalog_manager)
-        .await?
-        .into_iter()
-        .find(|collection| {
-            collection.id == identifier
-                && proximadb_tenant::collection_visible_to(collection, Some(&tenant))
-        }))
+    Ok(
+        read_collections_from_catalog(catalog_manager, CollectionScan::Resolution)
+            .await?
+            .into_iter()
+            .find(|collection| {
+                collection.id == identifier
+                    && proximadb_tenant::collection_visible_to(collection, Some(&tenant))
+            }),
+    )
+}
+
+/// Listings can still show readable entries during a partial failure. A
+/// lookup must establish uniqueness before its result can drive a mutation.
+#[derive(Clone, Copy)]
+enum CollectionScan {
+    Listing,
+    Resolution,
+}
+
+impl CollectionScan {
+    fn read<T>(self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if matches!(self, Self::Listing) => {
+                tracing::warn!(%error, "incomplete collection listing");
+                Ok(None)
+            }
+            Err(error) => Err(error.context("incomplete catalog during collection resolution")),
+        }
+    }
 }
 
 /// List every collection asset across namespaces (the expensive 1+N+M path the
@@ -4355,15 +4371,14 @@ async fn read_collection_asset_for_tenant(
 /// [`read_collection_asset`].
 async fn read_collections_from_catalog(
     catalog_manager: &CatalogManager,
+    scan: CollectionScan,
 ) -> Result<Vec<Collection>> {
-    let catalog = match catalog_manager.default_catalog().await {
-        Ok(catalog) => catalog,
-        Err(_) => return Ok(Vec::new()),
+    let Some(catalog) = scan.read(catalog_manager.default_catalog().await)? else {
+        return Ok(Vec::new());
     };
 
-    let mut namespaces: Vec<Vec<String>> = catalog
-        .list_namespaces(None)
-        .await
+    let mut namespaces: Vec<Vec<String>> = scan
+        .read(catalog.list_namespaces(None).await)?
         .unwrap_or_default()
         .into_iter()
         .map(|namespace| namespace.levels)
@@ -4374,29 +4389,20 @@ async fn read_collections_from_catalog(
 
     let mut collections: Vec<Collection> = Vec::new();
     for namespace in namespaces {
-        let table_ids = match catalog.list_tables(&namespace).await {
-            Ok(table_ids) => table_ids,
-            Err(_) => continue,
+        let Some(table_ids) = scan.read(catalog.list_tables(&namespace).await)? else {
+            continue;
         };
-
         for table_id in table_ids {
-            let schema = match catalog.get_table(&table_id).await {
-                Ok(schema) => schema,
-                Err(_) => continue,
+            let Some(schema) = scan.read(catalog.get_table(&table_id).await)? else {
+                continue;
             };
-            // One unreadable entry never takes down the listing (or startup).
-            let collection =
-                match crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+            let decoded =
+                crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
                     &table_id, &schema,
-                ) {
-                    Ok(Some(collection)) => collection,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        tracing::error!(table = ?table_id, %error, "unreadable collection catalog entry; skipped");
-                        continue;
-                    }
-                };
-            collections.push(collection);
+                );
+            if let Some(collection) = scan.read(decoded)?.flatten() {
+                collections.push(collection);
+            }
         }
     }
 
@@ -4409,6 +4415,9 @@ async fn read_collections_from_catalog(
             .entry(collection.id.clone())
             .or_default()
             .insert(proximadb_tenant::effective_owner(collection));
+    }
+    if matches!(scan, CollectionScan::Resolution) && owners.len() != collections.len() {
+        anyhow::bail!("duplicate collection id during collection resolution");
     }
     let mut seen_ids = HashSet::new();
     collections.retain(|collection| {
@@ -7272,6 +7281,27 @@ mod tests {
                 }
             }
             if name == "x" {
+                // Force a listing error for one holder. A partial scan must
+                // never turn an ambiguous system delete into a unique match.
+                let dir = temp_dir.path().join("metadata/tables/globex/default");
+                let saved = temp_dir.path().join("saved");
+                std::fs::rename(&dir, &saved)?;
+                std::fs::write(&dir, b"not a directory")?;
+                let deletion = service.delete_collection(name).await;
+                std::fs::remove_file(&dir)?;
+                std::fs::rename(&saved, &dir)?;
+                let error = deletion.expect_err("incomplete catalog must block deletion");
+                assert!(error.to_string().contains("incomplete catalog"), "{error}");
+
+                // A failed table read must also reach the caller. Ordinary
+                // best-effort listing still exposes the two readable rows.
+                let bad_row = dir.join("broken.json");
+                std::fs::write(&bad_row, b"{")?;
+                assert_eq!(service.list_collections().await?.len(), 2);
+                let result = service.get_native_proto(name).await;
+                std::fs::remove_file(&bad_row)?;
+                let error = result.expect_err("unreadable row must block resolution");
+                assert!(error.to_string().contains("incomplete catalog"), "{error}");
                 assert!(
                     service
                         .resolve(System, "default.x")
