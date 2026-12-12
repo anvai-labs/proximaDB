@@ -391,9 +391,11 @@ async fn clickbench_ledger() {
     let mut records: Vec<QueryRecord> = Vec::new();
 
     // Capture the per-query I/O trace the server emits at each statement's scope close.
-    io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-        CAPTURE.lock().expect("capture lock").push(snap.clone());
-    })));
+    io_trace::set_billing_observer(Some(Box::new(
+        |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+            CAPTURE.lock().expect("capture lock").push(snap.clone());
+        },
+    )));
 
     // ProximaDB (DataFusion route).
     // Optional per-query wall budget (`CLICKBENCH_QUERY_TIMEOUT_MS`, unset/0 =
@@ -549,9 +551,11 @@ async fn clickbench_ledger() {
             QueryExecutionContext, execute_sql_with_backend,
         };
         use proximadb::query::table_write_plan::ComputeBackend;
-        io_trace::set_billing_observer(Some(Box::new(|snap: &IoTraceSnapshot, _tenant| {
-            CAPTURE.lock().expect("capture lock").push(snap.clone());
-        })));
+        io_trace::set_billing_observer(Some(Box::new(
+            |snap: &IoTraceSnapshot, _tenant: Option<&str>, _reason: Option<&str>| {
+                CAPTURE.lock().expect("capture lock").push(snap.clone());
+            },
+        )));
         for (id, sql) in &queries {
             CAPTURE.lock().expect("capture lock").clear();
             // DuckDbLocalEngine registers `CREATE VIEW hits AS SELECT * FROM

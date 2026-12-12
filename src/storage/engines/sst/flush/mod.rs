@@ -1061,7 +1061,8 @@ impl SstEngine {
     async fn refresh_directory_after_flush(&self, final_file_path: &str) {
         use crate::storage::engines::sst::centroid_directory_publisher::{
             centroid_directory_write_enabled, directory_at_flush_timeout,
-            directory_at_flush_write_enabled, publish_centroid_directory_bounded,
+            directory_at_flush_write_enabled, publication_has_owner,
+            publish_centroid_directory_bounded,
         };
         // The flush hook obeys the same master write kill-switch as the
         // compaction publish (`refresh_centroid_directory`).
@@ -1071,6 +1072,9 @@ impl SstEngine {
         let Some((dir_url, _)) = final_file_path.rsplit_once('/') else {
             return;
         };
+        if !publication_has_owner(dir_url) {
+            return;
+        }
         let Ok(fs) = self.filesystem().get_filesystem(dir_url) else {
             tracing::warn!(
                 dir = dir_url,
@@ -3149,6 +3153,33 @@ mod tests {
         assert!(rg_layout_enabled());
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ownerless_flush_skips_publication_before_listing() {
+        use crate::observability::io_trace::with_collection_scope;
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
+        let store = TestObjectStore::new();
+        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
+        fs.register_test_backend("s3", store.clone());
+        let engine = SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(fs),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap();
+        let publish = || engine.refresh_directory_after_flush("s3://bucket/segments/test.pax");
+        with_collection_scope(None, "bg:flush", publish()).await;
+        assert!(store.requests().is_empty(), "no owner, no directory I/O");
+        with_collection_scope(Some("pax-flush"), "bg:flush", publish()).await;
+        assert!(
+            store.requests().iter().any(|r| r.kind == RequestKind::List
+                && r.owner == Some(("pax-flush".into(), String::new())))
+        );
+    }
+
     /// TD-PAXMETA-1 (ADR-098 D2): `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`
     /// (default ON, kill switch). Killed (`=0`) a PAX flush publishes NO
     /// directory object; with the gate UNSET (the shipped default) the
@@ -3245,6 +3276,13 @@ mod tests {
                     .await
                     .unwrap()
             }
+        };
+        let flush = |seed| {
+            crate::observability::io_trace::with_collection_scope(
+                Some("pax-flush"),
+                "bg:flush",
+                flush(seed),
+            )
         };
         let directories = || {
             std::fs::read_dir(&storage_url)

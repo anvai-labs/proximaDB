@@ -166,6 +166,10 @@ impl UnifiedStorageFormat for SstEngine {
                 );
             }
         };
+        let tenant_id = params
+            .collection_config
+            .as_ref()
+            .and_then(proximadb_tenant::tenant_id_of);
         let collection_id = params.get_collection_id()?;
         let collection_object_id = params.get_collection_object_id()?;
         let collection_dir = params.get_data_dir()?;
@@ -259,8 +263,10 @@ impl UnifiedStorageFormat for SstEngine {
             let timeout = std::time::Duration::from_millis(
                 params.timeout_ms.unwrap_or(full_config.full_timeout_ms),
             );
-            let summary = compaction
-                .compact_collection_full(
+            let summary = crate::observability::io_trace::with_collection_scope(
+                tenant_id.as_deref(),
+                "bg:compaction_plan",
+                compaction.compact_collection_full(
                     collection_object_id,
                     std::path::Path::new(&collection_dir),
                     precision_hint,
@@ -270,8 +276,9 @@ impl UnifiedStorageFormat for SstEngine {
                     timeout,
                     rg_tags,
                     params.full_target_segments,
-                )
-                .await;
+                ),
+            )
+            .await;
             // TD-COMPACT-15: one observation per FULL request — the first
             // place pass outcomes are counted, and EVERY outcome counts.
             // Recording only on the `Ok` path (the call used `?`) meant a
@@ -362,8 +369,10 @@ impl UnifiedStorageFormat for SstEngine {
             });
         }
 
-        let enqueued = compaction
-            .enqueue_due_compaction(
+        let enqueued = crate::observability::io_trace::with_collection_scope(
+            tenant_id.as_deref(),
+            "bg:compaction_plan",
+            compaction.enqueue_due_compaction(
                 collection_object_id,
                 crate::core::stable_id::CollectionIdentity::default(),
                 std::path::Path::new(&collection_dir),
@@ -373,8 +382,9 @@ impl UnifiedStorageFormat for SstEngine {
                 vector_quant,
                 access_tier,
                 rg_tags,
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         if enqueued && params.synchronous {
             let timeout = std::time::Duration::from_millis(params.timeout_ms.unwrap_or(1_200_000));

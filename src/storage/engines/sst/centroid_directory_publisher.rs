@@ -58,6 +58,22 @@ proximadb_config::env_kill_switch! {
     pub fn centroid_directory_write_enabled() { gate: "PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY", default: true }
 }
 
+/// ADR-100 D3: an ownerless collection still flushes and compacts, but its
+/// optional directory must not incur even the initial LIST. Check before
+/// resolving a filesystem for either publication hook.
+pub(super) fn publication_has_owner(dir_url: &str) -> bool {
+    if crate::observability::io_trace::current_handle().is_some_and(|trace| {
+        trace.is_billing_scope() && trace.tenant().is_some_and(|id| !id.is_empty())
+    }) {
+        return true;
+    }
+    tracing::warn!(
+        dir = dir_url,
+        "skipping PAX directory publication without a tenant"
+    );
+    false
+}
+
 // TD-PAXDIR-1 D6 WRITE gate: publishes add decode keys for the segments they
 // load (two more ranged reads each) and write the v2 format. Default ON
 // since D8; off, the directory is the D1 format, byte for byte.

@@ -545,8 +545,40 @@ async fn materialize_collection_with_coordinator(
     .await
 }
 
+/// ADR-100 D3 (PR-2): the flush is background work owned by the collection's
+/// tenant — every provider request it issues is billed to that tenant. A
+/// collection whose plan carries no tenant is `Operator("ownerless_collection")`
+/// (operator line, alertable), never unscoped.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_collection_with_coordinator_mode(
+    coordinator: &FlushExecutionCoordinator,
+    write_buffer: &Arc<WALBehaviorWrapper>,
+    plan: &CollectionFlushPlan,
+    fence: Option<&Arc<dyn StorageWriteFence>>,
+    fallback_engine: Option<Arc<dyn UnifiedStorageFormat>>,
+    free_wal: bool,
+    axis_index_manager: AxisFlushArg<'_>,
+    collection_admission: CollectionAdmission,
+) -> Result<Option<CollectionFlushOutcome>> {
+    crate::observability::io_trace::with_collection_scope(
+        plan.tenant_id.as_deref(),
+        "bg:flush",
+        materialize_collection_scoped(
+            coordinator,
+            write_buffer,
+            plan,
+            fence,
+            fallback_engine,
+            free_wal,
+            axis_index_manager,
+            collection_admission,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn materialize_collection_scoped(
     coordinator: &FlushExecutionCoordinator,
     write_buffer: &Arc<WALBehaviorWrapper>,
     plan: &CollectionFlushPlan,
@@ -1700,6 +1732,10 @@ mod tests {
         );
 
         let failed_requests = store.requests();
+        let owner = Some(("test-tenant".to_string(), String::new()));
+        for request in &failed_requests {
+            assert_eq!(request.owner, owner, "{request:?}");
+        }
         let staged = failed_requests
             .iter()
             .find(|request| request.kind == RequestKind::Put && request.path.contains("/__flush/"))
@@ -1794,6 +1830,10 @@ mod tests {
         .expect("a batch was published");
 
         let requests = store.requests();
+        let owner = Some(("test-tenant".to_string(), String::new()));
+        for request in &requests {
+            assert_eq!(request.owner, owner, "{request:?}");
+        }
         let count = |kind: RequestKind| requests.iter().filter(|r| r.kind == kind).count();
         let ledger: Vec<String> = requests
             .iter()
