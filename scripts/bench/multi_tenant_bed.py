@@ -58,6 +58,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -483,10 +486,22 @@ def brute_force_truth(
     for query in queries:
         scored = sorted(
             range(len(corpus)),
-            key=lambda row: sum((a - b) * (a - b) for a, b in zip(query, corpus[row])),
+            key=lambda row: sum(
+                (a - b) * (a - b) for a, b in zip(query, corpus[row], strict=True)
+            ),
         )
         truth.append(scored[:top_k])
     return truth
+
+
+def idle_schedule(args: argparse.Namespace) -> tuple[int, float]:
+    """Size the holdout for the full observation window at the fastest poll rate."""
+    idle_wait = args.idle_wait_secs or (
+        args.idle_reclaim_secs + 6 * args.metering_interval_secs + 30
+    )
+    if idle_wait <= 0:
+        raise BedError("idle wait must be positive")
+    return idle_wait, max(POLL_SECONDS, args.metering_interval_secs / 2)
 
 
 def resolve_dataset(
@@ -505,6 +520,8 @@ def resolve_dataset(
         "C": (2 * rows_per_tenant, rows_per_tenant),
     }
     corpus_rows = 3 * rows_per_tenant + delta_rows
+    idle_wait, poll_interval = idle_schedule(args)
+    keepalive_count = math.ceil(idle_wait / poll_interval)
 
     if args.synthetic and dry_run:
         return {
@@ -538,7 +555,7 @@ def resolve_dataset(
             "corpus": corpus,
             "queries": queries,
             "keepalive_queries": synthetic_vectors(
-                args.synthetic_seed + 2, 256, dimension
+                args.synthetic_seed + 2, keepalive_count, dimension
             ),
             "slices": slices,
             "truth": truth,
@@ -576,16 +593,27 @@ def resolve_dataset(
             f"corpus too small: {corpus_rows} rows needed (3 slices + delta), "
             f"{total_base} available"
         )
-    corpus = read_fvecs(base_path, 0, corpus_rows)
     queries = read_fvecs(query_path, 0, min(args.queries, total_queries))
-    # Disjoint uncached query vectors for idle_reclaim keepalive so keepalive
-    # misses the 300s QueryCache and exercises PersistentByteStore::note_group_hit.
-    keepalive_count = min(512, max(0, total_queries - len(queries)))
-    keepalive_queries = (
-        read_fvecs(query_path, len(queries), keepalive_count)
-        if keepalive_count > 0
-        else queries
-    )
+    # Distinct rows can carry identical vectors. Reserve enough distinct vectors
+    # to avoid reusing a QueryCache key even if reclaim takes the full window.
+    seen = set(map(tuple, queries))
+    keepalive_queries = []
+    for start in range(len(queries), total_queries, 512):
+        for vector in read_fvecs(query_path, start, min(512, total_queries - start)):
+            key = tuple(vector)
+            if key not in seen:
+                seen.add(key)
+                keepalive_queries.append(vector)
+                if len(keepalive_queries) == keepalive_count:
+                    break
+        if len(keepalive_queries) == keepalive_count:
+            break
+    if len(keepalive_queries) < keepalive_count:
+        raise BedError(
+            f"idle keepalive needs {keepalive_count} unused distinct SIFT queries, "
+            f"found {len(keepalive_queries)}. Reduce --queries or supply more query rows."
+        )
+    corpus = read_fvecs(base_path, 0, corpus_rows)
     groundtruth = read_ivecs(truth_path, 0, len(queries))
     truth = {}
     skipped = {}
@@ -615,7 +643,10 @@ def resolve_dataset(
         "slices": slices,
         "truth": truth,
         "skipped_no_truth": skipped,
-        "note": "SIFT corpus; truth is the global ground truth filtered to the slice",
+        "note": (
+            f"SIFT partial truth: up to {args.top_k} in-slice neighbors from "
+            f"the first {args.top_k * 4} global ranks. Recall uses available IDs."
+        ),
     }
 
 
@@ -1144,7 +1175,7 @@ def parity_for(granted: list[QueryOutcome], balanced: list[QueryOutcome]) -> dic
     overlaps: list[float] = []
     exact = 0
     compared = 0
-    for a, b in zip(granted, balanced):
+    for a, b in zip(granted, balanced, strict=True):
         if a.error is not None or b.error is not None:
             continue
         compared += 1
@@ -1254,7 +1285,7 @@ def wait_settled(
     )
 
 
-def usage_records(storage_root: Path | None, pool_id: str) -> list[dict]:
+def usage_records(storage_root: Path, pool_id: str) -> list[dict]:
     """Read the durable reservation-usage records (file:// beds). The server
     writes them PER TENANT via DrPathBuilder —
     ``<storage_root>/data/{tenant_id}/_metering/reservations/{pool}/
@@ -1263,8 +1294,6 @@ def usage_records(storage_root: Path | None, pool_id: str) -> list[dict]:
     so the glob spans every tenant directory. Each record is one accrual
     interval; the dedup identity (tenant, pool, producer_epoch, sequence) is
     embedded in the object name."""
-    if storage_root is None:
-        return []
     records = []
     for path in sorted(
         storage_root.glob(f"data/*/_metering/reservations/{pool_id}/usage-*.json")
@@ -1274,11 +1303,14 @@ def usage_records(storage_root: Path | None, pool_id: str) -> list[dict]:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, dict):
+            payload["storage_tenant"] = path.relative_to(storage_root).parts[1]
             records.append(payload)
     return records
 
 
-def contiguous_accrual(records: list[dict], grant_id: str) -> dict:
+def contiguous_accrual(
+    records: list[dict], grant_id: str, created: int, released: int
+) -> dict:
     """Idle-accrual evidence: this grant's intervals tile its live lifetime
     without gaps or overlaps (coalesced-interval semantics). Absent records
     are disclosed as None, not failed."""
@@ -1294,15 +1326,80 @@ def contiguous_accrual(records: list[dict], grant_id: str) -> dict:
         return {"records": 0, "contiguous": None}
     gaps = sum(
         1
-        for (_start_a, end_a), (start_b, _end_b) in zip(mine, mine[1:])
+        for (_start_a, end_a), (start_b, _end_b) in zip(mine, mine[1:], strict=False)
         if start_b != end_a
     )
     return {
         "records": len(mine),
         "span": [mine[0][0], mine[-1][1]],
         "gaps": gaps,
-        "contiguous": gaps == 0,
+        "contiguous": (
+            gaps == 0
+            and mine[0][0] == created
+            and mine[-1][1] == released
+            and all(start < end for start, end in mine)
+        ),
     }
+
+
+def accrual_receipt(storage_url: str, grant: dict) -> dict:
+    """Compare a released grant against durable intervals when locally readable."""
+    created = int(grant["created_unix_secs"])
+    released = int(grant["last_interval_end_unix_secs"])
+    receipt = {
+        "grant_id": grant["id"],
+        "tenant_id": grant["tenant_id"],
+        "ledger_span": [created, released],
+    }
+    if not storage_url.startswith("file://"):
+        return {
+            **receipt,
+            "contiguous": None,
+            "records": None,
+            "unchecked": "remote usage records require separate verification",
+        }
+    root = Path(storage_url.removeprefix("file://"))
+    records = [
+        record
+        for record in usage_records(root, POOL_ID)
+        if record.get("grant_id") == grant["id"]
+    ]
+    coverage = contiguous_accrual(records, grant["id"], created, released)
+    if not records or any(
+        record.get("tenant_id") != grant["tenant_id"]
+        or record["storage_tenant"] != grant["tenant_id"]
+        or record.get("pool_id") != POOL_ID
+        or record.get("reserved_bytes") != grant["bytes"]
+        for record in records
+    ):
+        coverage["contiguous"] = False
+    return {**receipt, **coverage}
+
+
+def run_concurrent_workers(
+    workers: dict[str, Callable[[], None]],
+    stop: threading.Event,
+    duration: float,
+    join_timeout: float = API_TIMEOUT_SECONDS,
+) -> None:
+    """Surface worker failures and join all workers before reading phase results."""
+    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+        try:
+            futures = {pool.submit(worker): name for name, worker in workers.items()}
+            wait(futures, timeout=duration, return_when=FIRST_EXCEPTION)
+        finally:
+            stop.set()
+        _, pending = wait(futures, timeout=join_timeout)
+        if pending:
+            names = ", ".join(sorted(futures[future] for future in pending))
+            raise BedError(f"concurrent_shared_pool: timed out joining {names}")
+        for future, name in futures.items():
+            try:
+                future.result()
+            except Exception as error:
+                raise BedError(
+                    f"concurrent_shared_pool: {name} failed: {error}"
+                ) from error
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
@@ -1510,9 +1607,7 @@ def main() -> int:
 
     rows_per_tenant = args.rows_per_tenant or (2_500 if args.synthetic else 20_000)
     delta_rows = args.delta_rows or max(1, rows_per_tenant // 10)
-    idle_wait = args.idle_wait_secs or (
-        args.idle_reclaim_secs + 6 * args.metering_interval_secs + 30
-    )
+    idle_wait, poll_interval = idle_schedule(args)
 
     dataset = resolve_dataset(args, rows_per_tenant, delta_rows, args.dry_run)
 
@@ -1619,10 +1714,10 @@ def main() -> int:
         "collection_ids": {},
         "gates_note": (
             "latency is reported, never gated (inherited SC6 caveat: both arms "
-            "miss the 50ms cold-p50 gate identically); per-query GETs/bytes "
-            "come from search_plan_trace (debug:true), gated against the same "
-            "Prometheus counters as the sift1m harness (a trace/counter "
-            "contradiction or trace-less sweep fails the run)"
+            "miss the 50ms cold-p50 gate identically). GETs, bytes and warm "
+            "fractions come from search_plan_trace. A sweep without traces, "
+            "or with positive Prometheus GETs and zero traced GETs, fails. "
+            "Only file:// beds check durable usage records for the original grants."
         ),
     }
 
@@ -1824,14 +1919,10 @@ def main() -> int:
         # ── Phase: concurrent_shared_pool (SC-TE3) ──────────────────────────
         stop_flag = threading.Event()
         ledger_samples: list[dict] = []
-        sampler_errors: list[str] = []
 
         def ledger_sampler() -> None:
             while not stop_flag.is_set():
-                try:
-                    ledger_samples.append(snapshot_ledger("concurrency sample"))
-                except Exception as error:  # recorded, not raised
-                    sampler_errors.append(repr(error))
+                ledger_samples.append(snapshot_ledger("concurrency sample"))
                 stop_flag.wait(POLL_SECONDS)
 
         def query_worker(tenant: str, name: str) -> None:
@@ -1855,45 +1946,27 @@ def main() -> int:
             if args.skip_ingest:
                 return  # bed reuse must not add rows to a settled fixture
             start, count = dataset["slices"]["B"]
-            try:
-                stats = ingest_slice(
-                    server,
-                    PERF_TENANT_IDLE_SUBJECT,
-                    collection_ids[PERF_TENANT_IDLE_SUBJECT]["perf-b"],
-                    corpus,
-                    start + count,
-                    delta_rows,
-                    args.batch_size,
-                    "perf-b delta (concurrency)",
-                )
-                with lock:
-                    result["ingest"]["perf-b-delta"] = stats
-            except Exception as error:  # recorded as a gate failure
-                with lock:
-                    failures.append(f"concurrent ingest failed: {error!r}")
-
-        sampler = threading.Thread(target=ledger_sampler, daemon=True)
-        workers = [
-            threading.Thread(target=query_worker, args=(tenant, name), daemon=True)
-            for tenant, name in (
-                ("sc6-perf-a", "perf-a"),
-                ("sc6-perf-a", "bal-a"),
-                ("sc6-perf-b", "perf-b"),
-                ("sc6-bal", "bal-c"),
+            result["ingest"]["perf-b-delta"] = ingest_slice(
+                server,
+                PERF_TENANT_IDLE_SUBJECT,
+                collection_ids[PERF_TENANT_IDLE_SUBJECT]["perf-b"],
+                corpus,
+                start + count,
+                delta_rows,
+                args.batch_size,
+                "perf-b delta (concurrency)",
             )
-        ]
+
+        workers = {
+            name: partial(query_worker, tenant, name)
+            for tenant, name, _storage_class, _slice in BED
+        }
         prom_conc_before = scrape(server)
-        sampler.start()
-        for worker in workers:
-            worker.start()
-        ingest_thread = threading.Thread(target=delta_ingest_worker, daemon=True)
-        ingest_thread.start()
-        time.sleep(args.duration_secs)
-        stop_flag.set()
-        for worker in workers:
-            worker.join(timeout=API_TIMEOUT_SECONDS)
-        ingest_thread.join(timeout=API_TIMEOUT_SECONDS)
-        sampler.join(timeout=10)
+        run_concurrent_workers(
+            {"ledger": ledger_sampler, **workers, "ingest": delta_ingest_worker},
+            stop_flag,
+            args.duration_secs,
+        )
         prom_conc_after = scrape(server)
         result["phases"]["concurrent_shared_pool_prometheus"] = {
             name: metric_delta(prom_conc_before, prom_conc_after, name)
@@ -1934,11 +2007,14 @@ def main() -> int:
         }
         failures.extend(conc_problems)
 
-        if sampler_errors:
-            failures.append(
-                f"ledger sampler failed {len(sampler_errors)} times: "
-                f"{sampler_errors[0]}"
-            )
+        if not ledger_samples:
+            failures.append("concurrent_shared_pool: no ledger samples")
+        for tenant, name, _storage_class, _slice in BED:
+            outcomes = outcome_log[(tenant, name, "concurrent_shared_pool")]
+            if not any(outcome.error is None for outcome in outcomes):
+                failures.append(
+                    f"concurrent_shared_pool: {name} had no successful queries"
+                )
         overcommits = [
             sample
             for sample in ledger_samples
@@ -2051,25 +2127,23 @@ def main() -> int:
             "idle_reclaim_secs": args.idle_reclaim_secs,
         }
 
-        # Keep sc6-perf-a's grant hot (fresh uncached queries bypass the 300s
-        # QueryCache and hit PersistentByteStore::note_group_hit) while the
-        # idle subject's collection receives NO traffic at all.
+        # Avoid measured QueryCache keys. An L1 hit may still bypass the
+        # persistent store, so check that the control grant survives to drop.
         keepalive: list[QueryOutcome] = []
-        keepalive_queries = dataset.get("keepalive_queries") or dataset["queries"]
-        keepalive_idx = 0
         deadline = time.monotonic() + idle_wait
         reclaimed_at: dict | None = None
-        while time.monotonic() < deadline:
+        for vector in dataset["keepalive_queries"]:
+            if time.monotonic() >= deadline:
+                break
             keepalive.append(
                 search_once(
                     server,
                     "sc6-perf-a",
                     collection_ids["sc6-perf-a"]["perf-a"],
-                    keepalive_queries[keepalive_idx % len(keepalive_queries)],
+                    vector,
                     args.top_k,
                 )
             )
-            keepalive_idx += 1
             grant_now = any_grant_for(read_ledger(pool_dir), perf_b_id)
             if (
                 grant_now is not None
@@ -2077,8 +2151,10 @@ def main() -> int:
             ):
                 reclaimed_at = grant_now
                 break
-            time.sleep(max(POLL_SECONDS, args.metering_interval_secs / 2))
+            time.sleep(poll_interval)
         record_outcomes("sc6-perf-a", "perf-a", "idle_reclaim_keepalive", keepalive)
+        if not keepalive or any(outcome.error is not None for outcome in keepalive):
+            failures.append("idle_reclaim: missing or failed perf-a keepalive")
 
         if reclaimed_at is None:
             failures.append(
@@ -2121,46 +2197,23 @@ def main() -> int:
                     "idle_reclaim: grant auto re-admitted without a storage-class "
                     "update or recreate (must follow the normal admission path)"
                 )
-            # Durable accrual evidence. On a file:// bed a grant that lived
-            # several metering ticks MUST have written usage records — zero
-            # records there means the accrual evidence path itself is broken
-            # (e.g. the writer is disabled or the path moved), which would
-            # otherwise gate as a silent null every time.
-            storage_root = (
-                Path(storage_url.removeprefix("file://"))
-                if storage_url.startswith("file://")
-                else None
-            )
-            accrual = contiguous_accrual(
-                usage_records(storage_root, POOL_ID), str(grant_b.get("id"))
-            )
+            accrual = accrual_receipt(storage_url, reclaimed_at)
             result["ledger"]["idle_phase"]["accrual_records"] = accrual
             if accrual["contiguous"] is False:
                 failures.append(
-                    f"idle_reclaim: accrual intervals not contiguous ({accrual})"
+                    f"idle_reclaim: usage disagrees with ledger ({accrual})"
                 )
-            if storage_root is not None and accrual["records"] == 0:
-                created = int(grant_b.get("created_unix_secs") or 0)
-                lifetime_ticks = (
-                    (tail - created) / args.metering_interval_secs
-                    if created and tail > created
-                    else 0
-                )
-                if lifetime_ticks >= 3:
-                    failures.append(
-                        "idle_reclaim: no durable usage records for grant "
-                        f"{grant_b.get('id')} on a file:// bed despite living "
-                        f"~{lifetime_ticks:.0f} metering ticks — the accrual "
-                        "evidence path is broken (expected records under "
-                        f"{storage_root}/data/*/_metering/reservations/{POOL_ID}/)"
-                    )
 
         # ── Phase: drop_release ─────────────────────────────────────────────
-        pre_drop = snapshot_ledger("before drop phase")
+        before_drop = read_ledger(pool_dir)
+        pre_drop = ledger_view(before_drop, args.overhead_factor, "before drop phase")
+        perf_a_id = collection_ids["sc6-perf-a"]["perf-a"]
+        if live_grant_for(before_drop, "sc6-perf-a", perf_a_id) is None:
+            failures.append("idle_reclaim: perf-a control grant missing before drop")
 
         # Balanced drop: never touches the ledger (no grant exists).
         bal_c_id = collection_ids["sc6-bal"]["bal-c"]
-        if live_grant_for(pre_drop, "sc6-bal", bal_c_id) is not None:
+        if live_grant_for(before_drop, "sc6-bal", bal_c_id) is not None:
             failures.append(
                 "drop_release: balanced collection unexpectedly holds a grant"
             )
@@ -2174,7 +2227,6 @@ def main() -> int:
 
         # Granted drop: releases exactly its effective bytes (release runs in a
         # detached task — poll for the terminal state).
-        perf_a_id = collection_ids["sc6-perf-a"]["perf-a"]
         delete_collection(server, "sc6-perf-a", perf_a_id)
         deadline = time.monotonic() + 60
         released_a: dict | None = None
@@ -2258,6 +2310,17 @@ def main() -> int:
                 f"{final_ledger['charged_effective']} still charging "
                 f"({final_ledger['charging']!r})"
             )
+
+        # Release parks the final interval until the next metering tick.
+        # Give the writer a full cadence before stopping the owned server.
+        if released_a is not None:
+            time.sleep(args.metering_interval_secs + POLL_SECONDS)
+            accrual = accrual_receipt(storage_url, released_a)
+            result["ledger"]["drop_phase"]["accrual_records"] = accrual
+            if accrual["contiguous"] is False:
+                failures.append(
+                    f"drop_release: usage disagrees with ledger ({accrual})"
+                )
 
         # ── Per-tenant gauge roll-up ────────────────────────────────────────
         for (tenant, name, phase), outcomes in sorted(outcome_log.items()):

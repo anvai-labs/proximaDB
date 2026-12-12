@@ -237,51 +237,62 @@ mod tests {
     /// (`tried to clone Id(...), but no span exists with that ID`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_requests_preserve_tracing_span_stack_across_awaits() {
-        use axum::{Router, body::Body, middleware, routing::get};
+        use axum::{Extension, Router, body::Body, middleware, routing::get};
         use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
 
-        let _ = tracing_subscriber::fmt()
+        // A process-wide subscriber installed by an unrelated test may filter
+        // out INFO. Scope our subscriber to each worker's polls instead.
+        let subscriber = tracing_subscriber::fmt()
             .with_writer(std::io::sink)
             .with_max_level(tracing::Level::INFO)
-            .try_init();
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
 
         // Use `fallback` rather than a literal route path so the workspace
         // tenant-inventory guard (`every_route_is_in_the_tenant_inventory`)
         // does not mistake this unit-test fixture for a production HTTP route.
         let app = Router::new()
-            .fallback(get(|| async {
+            .fallback(get(|Extension(id): Extension<RequestId>| async move {
+                let span = tracing::Span::current().id().expect("active request span");
+                assert_eq!(proximadb_api::rest::errors::REQUEST_ID.get(), id.0);
                 tracing::info!("before yield");
                 tokio::task::yield_now().await;
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 tracing::info!("after yield");
+                assert_eq!(tracing::Span::current().id(), Some(span));
+                assert_eq!(proximadb_api::rest::errors::REQUEST_ID.get(), id.0);
                 "ok"
             }))
             .layer(middleware::from_fn(request_id_middleware));
 
-        let mut handles = Vec::new();
+        let mut workers = tokio::task::JoinSet::new();
         for i in 0..64 {
             let app = app.clone();
-            handles.push(tokio::spawn(async move {
-                for j in 0..8 {
-                    let req_id = format!("req-{i}-{j}");
-                    let req = Request::builder()
-                        .uri("/ping")
-                        .header(X_REQUEST_ID, &req_id)
-                        .body(Body::empty())
-                        .expect("request");
-                    let resp = app.clone().oneshot(req).await.expect("response");
-                    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-                    assert_eq!(
-                        resp.headers()
-                            .get(X_REQUEST_ID)
-                            .and_then(|v| v.to_str().ok()),
-                        Some(req_id.as_str())
-                    );
+            workers.spawn(
+                async move {
+                    for j in 0..8 {
+                        let req_id = format!("req-{i}-{j}");
+                        let req = Request::builder()
+                            .uri("/ping")
+                            .header(X_REQUEST_ID, &req_id)
+                            .body(Body::empty())
+                            .expect("request");
+                        let resp = app.clone().oneshot(req).await.expect("response");
+                        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                        assert_eq!(
+                            resp.headers()
+                                .get(X_REQUEST_ID)
+                                .and_then(|v| v.to_str().ok()),
+                            Some(req_id.as_str())
+                        );
+                    }
                 }
-            }));
+                .with_subscriber(dispatch.clone()),
+            );
         }
-        for handle in handles {
-            handle.await.expect("worker task must not panic");
+        while let Some(worker) = workers.join_next().await {
+            worker.expect("worker task must not panic");
         }
     }
 }

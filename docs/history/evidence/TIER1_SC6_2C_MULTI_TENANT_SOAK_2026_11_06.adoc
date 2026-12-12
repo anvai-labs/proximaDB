@@ -23,14 +23,13 @@ replay). The columns below describe the PINNED tree; re-measure before flipping 
 numbers gate, and treat any warming-behavior delta between this evidence and current develop as
 expected until re-run.
 
-== Measurement posture: the gated columns are request/byte quantities, not latency
+== Measurement scope
 
-The harness states its own contract and this run holds to it: *latency is reported, never
-gated*; per-query GETs/bytes come from `search_plan_trace` and are gated against the same
-Prometheus counters, so a trace/counter contradiction or a trace-less sweep fails the run.
-Gated: `proximadb_object_store_gets_total`, `proximadb_object_store_bytes_read_total`,
-`proximadb_object_store_requests_total`, `proximadb_pax_resident_hits_total`, recall (0.975
-floor) and cross-class parity (0.95 floor). The prior SC6 arms missed the 50 ms cold-p50 gate
+The harness reports latency and object-store counters. Its trace check fails a sweep with no
+traces or a positive Prometheus GET delta and zero summed trace GETs. It does not enforce
+numerical agreement on bytes, requests, resident hits or GETs. The granted collections'
+recall floor is 0.975 and the cross-class parity floor is 0.95.
+The prior SC6 arms missed the 50 ms cold-p50 gate
 **identically** (57.3 / 56.9 ms) — the signature of a host/RTT floor rather than a design
 difference, which is why the attributable levers are request counts, bytes and GB-month.
 
@@ -101,12 +100,14 @@ ledger cites; measured arms were re-run afterwards on a host with headroom.
 
 == Results (2026-12-12 measured SIFT-1M arm — production `release-server` on MinIO)
 
-The pending SIFT-1M multi-tenant soak arm ran end-to-end on a current `develop` + branch tree
+The SIFT-1M multi-tenant soak arm ran on a pinned tree
 (`35f2f7ba5335c4bcfeaaaa18fb80c48efea13096`, built with the **production `release-server` profile**
 and `--features cloud-full`, eliminating the Nov 6 thin-LTO / binary-pin gap) against a fresh,
-verified-empty MinIO bucket (`sc6-2c-sift1m-20261212`, localhost `127.0.0.1:12100`). All five
-runbook Phase-2 gates **passed (`status: pass`, 0 gate failures, 0 errors across 110,202 total
-queries, 0 panics)**. Registered in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` as
+verified-empty MinIO bucket (`sc6-2c-sift1m-20261212`, localhost `127.0.0.1:12100`).
+The pinned harness recorded `status: pass` and zero errors across 110,202 queries.
+**End-to-end durable metering remains unproven.** The harness skipped remote interval
+verification and the reported `perf-a` records end four seconds before release. The measurements
+below predate the follow-up review fixes. Registered in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` as
 `tier1_sc6_2c_multi_tenant_soak_sift1m`.
 
 === Additional defects caught by the 2026-12-12 scout runs (fixed in this PR)
@@ -122,9 +123,8 @@ Before the measured arm, three 20k SIFT scout runs exposed and closed four furth
   `tenant_context = None` into `check_performance_admission` (bypassing cross-tenant explicit
   `storage_path` checks) and `Self::version_tenant(None)` (charging every tenant's reservation grant
   and `_metering/reservations/` records to `"default"` instead of the requesting tenant). Fixed by
-  falling back to the request-stamped `enriched_config.owner` (matching `update_collection` /
-  `delete_collection`; verified live on MinIO with per-tenant `data/sc6-perf-a/` and
-  `data/sc6-perf-b/` metering prefixes and unit-tested).
+  falling back to the request-stamped owner in the measured binary. The follow-up carries the
+  request tenant directly, since a caller can supply owner metadata even for an unnamed request.
 . **P0 concurrent-HTTP `tracing-subscriber` abort (`src/network/middleware/request_id.rs`):**
   `request_id_middleware` held `let _guard = span.enter();` across `.await` (the sole production
   `.enter()` in the codebase), corrupting the thread-local span stack under multi-threaded Tokio
@@ -144,11 +144,14 @@ Before the measured arm, three 20k SIFT scout runs exposed and closed four furth
 * **Harness / Artifacts:** `multi_tenant_bed.py` SHA-256 `c017041d557123359a91288810e48253ffcf7ec13352b300f8c182b2b0ae4330`;
   `result.json` SHA-256 `a42a3303ed14b119952d0355770b1e85e264eff818c8e352b3f684537e633833`;
   `config.toml` SHA-256 `8ef4fb261f420baac15b020ce8634e368c91b19ed5d92723512cc674c69036ee`
+  and final `pool/reservations.json` SHA-256 `783e702de0d5cd131bde8ed0e919db4bef37af5bca68073f999e8daa8e0f74ca`.
 * **Host & Store:** Linux WSL2 x86_64, 16 vCPU, 125 GiB RAM (103 GiB available), 165 GiB free disk;
   local MinIO S3 emulator on `127.0.0.1:12100`, fresh verified-empty bucket `sc6-2c-sift1m-20261212`
   (emulator latency is reported-only, not real-cloud RTT)
-* **Bed shape:** SIFT-1M 128d (`rows_per_tenant = 300,000`, `delta_rows = 30,000`; `1,230,000`
-  vectors ingested across 4 collections / 3 tenants at 5,749–7,498 vec/s, zero retries);
+* **Bed shape:** SIFT-1M 128d with 300,000 rows per collection and 30,000 additional writes to
+  `perf-b`. The 1,230,000 writes across four collections and three tenants use 900,000 distinct
+  source rows. The parity pair shares slice A and the delta reuses the first 30,000 rows of
+  slice C. Initial ingest ranged from 5,749 to 7,498 vec/s with zero retries.
   `1,000` warm queries (`top_k = 10`, skipped-no-truth `A=6, B=0, C=0`); `120 s` concurrency window;
   pool `sc6-shared` (`allocatable = 3.0 GiB = 3,221,225,472 B`, `default_grant = 1.0 GiB = 1,073,741,824 B`,
   `overhead_factor = 0.1` -> `1,181,116,007 B` effective/grant, `idle_reclaim_secs = 600`,
@@ -158,9 +161,15 @@ Before the measured arm, three 20k SIFT scout runs exposed and closed four furth
 
 ==== 1. `recall_parity_warm` (1,000 queries per collection)
 
+The harness filters the first 40 global neighbors to each slice and keeps at most ten IDs.
+It divides total hits by the number of available IDs, skipping empty sets. Slices A, B and C
+had fewer than ten IDs for 221, 301 and 391 queries respectively. This is a partial-truth
+estimate. Exact in-slice recall@10 would require complete local truth. Warm fraction here
+counts successful queries with zero traced GETs, independent of byte residency.
+
 [cols="2,1,1,2,1,2,1",options="header"]
 |===
-| Tenant / Collection | Class | GETs/q | Bytes/q | Warm frac | p50 / p99 ms (MinIO) | Recall@10
+| Tenant / Collection | Class | GETs/q | Bytes/q | Zero-GET share | p50 / p99 ms (MinIO) | Partial-truth recall
 | `sc6-perf-a` / `perf-a` | PERFORMANCE | **0.000** (max 0) | **0 B** | 1.0000 | 32.85 / 69.68 | 0.9881 (9,164/9,274; 994 q)
 | `sc6-perf-a` / `bal-a` (parity) | BALANCED | 2.595 (max 4) | 8,102,271 B (7.73 MiB) | 0.0000 | 37.21 / 61.38 | 0.9882 (9,165/9,274; 994 q)
 | `sc6-perf-b` / `perf-b` | PERFORMANCE | **0.000** (max 0) | **0 B** | 1.0000 | 40.19 / 60.95 | 0.9898 (9,045/9,138; 1,000 q)
@@ -195,18 +204,27 @@ Before the measured arm, three 20k SIFT scout runs exposed and closed four furth
 
 ==== 3. `idle_reclaim`, S3 durable billing contiguity, `drop_release`, and tier mix
 
-* **Idle reclaim & PR #2640 status verification:** `perf-a` stayed live via `77` disjoint uncached
+* **Idle reclaim & PR #2640 status verification:** `perf-a` stayed live during `77` distinct
   keepalive queries (`0.000` GETs/q, `0 B/q`, p50 `30.90` / p99 `142.90` ms). `perf-b` grant
   `6616de70-c511-48b3-91ea-17baaf30c222` was reclaimed at `idle_secs = 612` (`released_last_interval_end =
   1797083662`), `re_admitted_after_extra_window = false`, and `GET /api/v2/collections/16` reported
   `state = not_active` with `"performance reservation grant 6616de70-c511-48b3-91ea-17baaf30c222
   was reclaimed after idle timeout (TD-TIER-1 SC4/SC6)..."` (no `"not implemented"` fallback).
-* **Durable reservation metering on S3 (verified directly from MinIO via `mc`, 0 gaps):**
+* **Reported MinIO observations.** The manual `mc` inspection reported contiguous intervals
+  within the following spans. The harness read no remote records and wrote
+  `ledger.idle_phase.accrual_records = {"contiguous": null, "records": 0}` in `result.json`.
   - `data/sc6-perf-a/_metering/reservations/sc6-shared/`: `84` records, continuous span `1,258 s`
     (`1797082435..1797083693`), `0` gaps, `0.349444 GiB-hours` reserved (`0.384389 GiB-hours` effective).
   - `data/sc6-perf-b/_metering/reservations/sc6-shared/`: `82` records, continuous span `1,227 s`
     (`1797082435..1797083662`, closing at the exact reclaim timestamp), `0` gaps, `0.340833 GiB-hours`
     reserved (`0.374917 GiB-hours` effective).
+* **Missing release interval.** The final `pool/reservations.json` records `perf-a` grant
+  `d005bff6-7465-4d0d-8ee5-0fe20722f9e4` through `1797083697`, a 1,262 s lifetime.
+  The reported durable span omits the final four seconds. The ledger allocated 167 intervals
+  (`producer_epoch = 1`, `next_sequence = 167`, numbering from zero) against 166 reported
+  records. Release queues the tail for the next metering tick. The run ended two seconds
+  after release, before that tick. A repeat must wait for the drain and compare saved
+  per-grant records to both ledger endpoints before claiming complete accrual.
 * **`drop_release` & recreate:** `bal-c` drop left ledger unchanged (`1,181,116,007 B`); `perf-a`
   drop released exact grant (`0 B`); `perf-a2` recreate re-admitted cleanly (`1,181,116,007 B`);
   final drop settled at `0 B` charged (`charging = []`).

@@ -497,6 +497,86 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             self.assertIsNone(server.log_file)
             self.assertTrue(handle.closed)
 
+    def test_concurrency_propagates_worker_error_and_joins_peers(self) -> None:
+        stop = threading.Event()
+        joined = threading.Event()
+
+        def peer() -> None:
+            stop.wait(2)
+            joined.set()
+
+        def broken() -> None:
+            raise ValueError("bad trace")
+
+        with self.assertRaisesRegex(bed.BedError, "perf-b.*bad trace"):
+            bed.run_concurrent_workers({"peer": peer, "perf-b": broken}, stop, 1)
+        self.assertTrue(joined.is_set())
+        self.assertTrue(stop.is_set())
+
+    def test_concurrency_does_not_proceed_after_a_join_timeout(self) -> None:
+        stop = threading.Event()
+        finished = threading.Event()
+
+        def delayed() -> None:
+            stop.wait(2)
+            time.sleep(0.02)
+            finished.set()
+
+        with self.assertRaisesRegex(bed.BedError, "timed out.*ingest"):
+            bed.run_concurrent_workers({"ingest": delayed}, stop, 0, join_timeout=0)
+        self.assertTrue(finished.is_set())
+
+    def test_accrual_requires_both_ledger_boundaries(self) -> None:
+        records = [
+            {
+                "grant_id": "a",
+                "interval_start_unix_secs": 10,
+                "interval_end_unix_secs": 20,
+            },
+            {
+                "grant_id": "a",
+                "interval_start_unix_secs": 20,
+                "interval_end_unix_secs": 30,
+            },
+        ]
+        self.assertTrue(bed.contiguous_accrual(records, "a", 10, 30)["contiguous"])
+        self.assertFalse(bed.contiguous_accrual(records, "a", 10, 34)["contiguous"])
+        self.assertFalse(bed.contiguous_accrual(records, "a", 5, 30)["contiguous"])
+        self.assertIsNone(bed.contiguous_accrual([], "a", 10, 30)["contiguous"])
+
+    def test_accrual_receipt_checks_tenant_and_labels_remote(self) -> None:
+        grant = {
+            "id": "a",
+            "tenant_id": "sc6-perf-a",
+            "created_unix_secs": 10,
+            "last_interval_end_unix_secs": 30,
+            "bytes": 42,
+        }
+        remote = bed.accrual_receipt("s3://bench", grant)
+        self.assertIn("unchecked", remote)
+        self.assertEqual(remote["ledger_span"], [10, 30])
+        self.assertIsNone(remote["contiguous"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "data/sc6-perf-a/_metering/reservations" / bed.POOL_ID
+            directory.mkdir(parents=True)
+            usage = directory / "usage-1-0.json"
+            record = {
+                "grant_id": "a",
+                "tenant_id": "sc6-perf-a",
+                "pool_id": bed.POOL_ID,
+                "reserved_bytes": 42,
+                "interval_start_unix_secs": 10,
+                "interval_end_unix_secs": 30,
+            }
+            usage.write_text(json.dumps(record))
+            self.assertTrue(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+            record["tenant_id"] = "sc6-perf-b"
+            usage.write_text(json.dumps(record))
+            self.assertFalse(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+            usage.unlink()
+            self.assertFalse(bed.accrual_receipt(root.as_uri(), grant)["contiguous"])
+
     def test_resolve_dataset_sift_preserves_query_alignment_on_skipped_truth(
         self,
     ) -> None:
@@ -546,6 +626,8 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             args.groundtruth_path = None
             args.queries = 3
             args.top_k = 1
+            args.metering_interval_secs = 4
+            args.idle_wait_secs = 4
 
             dataset = bed.resolve_dataset(
                 args, rows_per_tenant=4, delta_rows=1, dry_run=False
@@ -564,6 +646,16 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             self.assertEqual(recall["compared"], 2)
             self.assertEqual(recall["hits"], 2)
             self.assertEqual(recall["recall"], 1.0)
+
+            # One vector every two seconds, with no recycling into QueryCache.
+            for n in (4, 5):
+                args.queries = n
+                with self.assertRaisesRegex(bed.BedError, "keepalive"):
+                    bed.resolve_dataset(args, 4, 1, False)
+            args.queries = 3
+            write_fvecs(query, [[x, 0.0] for x in (0.0, 1.0, 2.0, 2.0, 3.0)])
+            with self.assertRaisesRegex(bed.BedError, "keepalive"):
+                bed.resolve_dataset(args, 4, 1, False)
 
 
 if __name__ == "__main__":
