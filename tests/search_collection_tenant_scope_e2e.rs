@@ -2,8 +2,8 @@
 //!
 //! One in-process server, two tenants (`acme`, `globex`) plus requests with
 //! no tenant signal (the default tenant). Each tenant owns a collection with a
-//! distinct name and disjoint records (collection names are unique across the
-//! deployment). On every search / read surface:
+//! distinct name and disjoint records. A separate fixture reuses a name across
+//! tenants for discovery and Flight. On every search / read surface:
 //!
 //! * a tenant searching its OWN collection is served;
 //! * a tenant addressing ANOTHER tenant's collection — by name, by object id,
@@ -2749,4 +2749,98 @@ async fn flight_compact_collection_payload_carries_provenance() {
         payload["duration_ms"].is_u64(),
         "duration_ms reported: {payload}"
     );
+}
+
+/// Names and ids must reach the same job registry entry and Flight storage
+/// target even while another tenant holds a collection of the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
+    use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, StringArray, types::Float32Type};
+    use reqwest::{Method, StatusCode};
+    use std::sync::Arc;
+
+    let server = Server::start().await?;
+    let rest = Rest {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()?,
+        base: format!("http://127.0.0.1:{}", server.rest_port),
+    };
+    let name = "shared_orders";
+    let id = rest.create(Some(ACME), name).await;
+    let sibling = rest.create(Some(GLOBEX), name).await;
+    assert_ne!(id, sibling);
+
+    let jobs = format!("/api/v2/collections/{name}/discovery-jobs");
+    let (status, body) = rest
+        .call(
+            Some(ACME),
+            Method::POST,
+            &jobs,
+            Some(json!({"kind":"re_embed"})),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let job: Value = serde_json::from_str(&body)?;
+    assert_eq!(job["job"]["collection_id"], id);
+    let job_id = job["job"]["job_id"].as_str().expect("job id");
+    for (tenant, count) in [(ACME, 1), (GLOBEX, 0)] {
+        let (status, body) = rest.call(Some(tenant), Method::GET, &jobs, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Value = serde_json::from_str(&body)?;
+        assert_eq!(list["jobs"].as_array().unwrap().len(), count, "{body}");
+    }
+    let (status, body) = rest
+        .call(Some(GLOBEX), Method::GET, &format!("{jobs}/{job_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let by_id = format!("/api/v2/collections/{id}/discovery-jobs/{job_id}");
+    let (status, body) = rest.call(Some(ACME), Method::GET, &by_id, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let channel = tonic::transport::Endpoint::from_shared(format!(
+        "http://127.0.0.1:{}",
+        server.flight_port
+    ))?
+    .connect()
+    .await?;
+    let mut flight = FlightServiceClient::new(channel);
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        [Some(vector().into_iter().map(Some))],
+        DIM as i32,
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(StringArray::from(vec!["row"])) as ArrayRef),
+        ("vector", Arc::new(vectors) as ArrayRef),
+    ])?;
+    let mut frames = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch])?;
+    frames[0].flight_descriptor = Some(arrow_flight::FlightDescriptor::new_cmd(
+        serde_json::to_vec(&json!({"collection_id": name, "trigger_compaction": true}))?,
+    ));
+    let put = flight
+        .do_put(with_tenant(futures::stream::iter(frames), ACME))
+        .await?;
+    assert!(put.into_inner().message().await?.is_some());
+
+    // Stage a valid IPC file in the directory the Flight exporter uses.
+    let dir = server.tmp.as_ref().unwrap().path().join(&id).join("data");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("sample.arrow");
+    let mut writer =
+        arrow_ipc::writer::FileWriter::try_new(std::fs::File::create(&file)?, &batch.schema())?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    for (tenant, target) in [(ACME, name), (GLOBEX, name), (GLOBEX, id.as_str())] {
+        let ticket = Ticket::new(serde_json::to_vec(&json!({
+            "type": "arrow_file", "collection_id": target, "file_path": file
+        }))?);
+        let response = flight.do_get(with_tenant(ticket, tenant)).await;
+        if tenant == ACME {
+            assert!(response?.into_inner().message().await?.is_some());
+        } else {
+            assert_eq!(response.unwrap_err().code(), tonic::Code::NotFound);
+        }
+    }
+    Ok(())
 }

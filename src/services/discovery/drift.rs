@@ -22,24 +22,24 @@
 //! between this collection's flushes — a low-traffic tenant in a busy system
 //! would over-recluster. A per-collection record count is immune to that. The
 //! high-water mark (an LSN cutoff) only advances when *this* collection flushes,
-//! so a quiet collection never drifts. Considered by name (discovery keys
-//! jobs/pins by name); records counted by internal id (the WAL manifest keys
-//! entries by uuid) — the catalog list supplies the name->id mapping.
+//! so a quiet collection never drifts. The WAL, job registry and discovery
+//! passes all key by collection object id, even for same-named collections.
 //!
 //! Coalescing (in `DiscoveryTrigger`) prevents a sustained drift from flooding
 //! the registry; a completed recluster advances the baseline. AutoML will later
 //! subsume this as the cost-aware scheduler.
 //!
-//! Scope: watches collections that already have discovery history (the registry
-//! keys off existing jobs). Recluster is currently non-mutating (it computes
+//! Scope: catalog collections plus collections with discovery history.
+//! Recluster is currently non-mutating (it computes
 //! cluster-quality metrics + republishes freshness), so an on-by-default watcher
 //! is safe even if it fires more often than ideal.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::job::DiscoveryJob;
 use super::service::DiscoveryService;
@@ -97,10 +97,9 @@ pub struct DriftWatcher {
     service: Arc<DiscoveryService>,
     coordinator: Arc<SnapshotPublishCoordinator>,
     threshold_writes: u64,
-    /// Source of all collection names, swept even before a collection has any
+    /// Source of all collection ids, swept even before a collection has any
     /// discovery history (closes the bootstrap gap). `None` => history-only.
     /// Collections with no / too-few indexed vectors simply no-op in the pass.
-    /// Names (not ids) — the discovery pipeline keys jobs/pins by name.
     collection_source: Option<Arc<dyn proximadb_runtime::CollectionPort>>,
 }
 
@@ -118,7 +117,7 @@ impl DriftWatcher {
         }
     }
 
-    /// Attach a collection source so the watcher sweeps every collection by name
+    /// Attach a collection source so the watcher sweeps every collection by id
     /// — not just those with prior discovery history. This is what makes the
     /// loop autonomous for brand-new collections (no operator seed needed).
     pub fn with_collection_source(
@@ -129,18 +128,12 @@ impl DriftWatcher {
         self
     }
 
-    /// One sweep. Considers the union of (a) collections with discovery history
-    /// and (b) every collection in the catalog (so a never-reclustered
-    /// collection is picked up automatically). Each is considered by **name**
-    /// (the discovery pipeline keys jobs/pins by name) but its write volume is
-    /// read by **internal id** (the WAL manifest keys entries by object id) — hence
-    /// the (name, id) pairing. Returns the number of signals emitted (coalesced
-    /// considerations don't count).
+    /// One sweep over history and the catalog, including collections
+    /// that have never been reclustered. Count only newly scheduled jobs.
     pub async fn tick(&self) -> usize {
-        let by_name = self.sweep_targets().await;
         let mut emitted = 0;
-        for (name, internal_id) in by_name {
-            if self.consider(&name, &internal_id).await.is_some() {
+        for id in self.sweep_targets().await {
+            if self.consider(&id).await.is_some() {
                 emitted += 1;
             }
         }
@@ -150,90 +143,35 @@ impl DriftWatcher {
         emitted
     }
 
-    /// The `name -> internal id` pairs one sweep considers. The id is used
-    /// solely for the per-collection write-volume lookup; the catalog list is
-    /// the authoritative source of the name->id mapping (proto `Collection`
-    /// carries both).
-    ///
-    /// The watcher is a background *system* caller sweeping every tenant's
-    /// collections, so it must use the explicit internal listing. The
-    /// request-scoped `list_collections(None)` is tenant-denied (no tenant =>
-    /// empty listing, since 076592ba1); calling it here left only the
-    /// history-only fallback below (name-as-id), whose manifest lookup is
-    /// always 0 — so the watcher never signalled.
-    async fn sweep_targets(&self) -> std::collections::HashMap<String, String> {
-        let mut by_name: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        // The internal listing spans ALL tenants, but the discovery pipeline
-        // (baseline, signal, job, executor pin) is keyed by collection NAME and
-        // is not tenant-aware. A name owned by more than one collection (two
-        // tenants' `orders`) cannot be attributed safely: one tenant's writes
-        // would trigger a recluster pinned to the other's collection. Such names
-        // are skipped (warned), never guessed (TD-DISCOVERY-TENANT-1).
-        let mut ambiguous: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    /// This is a system sweep across all tenants. Use the internal listing
+    /// and keep each collection's id intact through scheduling. Legacy
+    /// name-only history has no WAL identity and cannot contribute writes.
+    async fn sweep_targets(&self) -> HashSet<String> {
+        let mut ids: HashSet<_> = self.service.registry().collections().into_iter().collect();
         if let Some(source) = &self.collection_source {
             match source.list_collections_internal().await {
-                Ok(cols) => {
-                    for c in cols {
-                        let Some(name) = c.config.as_ref().map(|cfg| cfg.name.clone()) else {
-                            continue;
-                        };
-                        match by_name.get(&name) {
-                            Some(existing) if *existing != c.id => {
-                                ambiguous.insert(name);
-                            }
-                            Some(_) => {}
-                            None => {
-                                by_name.insert(name, c.id);
-                            }
-                        }
-                    }
-                }
+                Ok(cols) => ids.extend(cols.into_iter().map(|c| c.id)),
                 Err(err) => debug!("DriftWatcher: collection listing failed: {err:#}"),
             }
         }
-        for name in &ambiguous {
-            by_name.remove(name);
-        }
-        if !ambiguous.is_empty() {
-            warn!(
-                "DriftWatcher: skipping {} collection name(s) owned by more than one tenant \
-                 (discovery is name-keyed; TD-DISCOVERY-TENANT-1): {:?}",
-                ambiguous.len(),
-                ambiguous
-            );
-        }
-        // History-only collections may not be in the catalog list; fall back to
-        // name-as-id (the manifest lookup then returns 0 — no spurious signal).
-        // An ambiguous name is never re-added under a guessed id.
-        for c in self.service.registry().collections() {
-            if !ambiguous.contains(&c) {
-                by_name.entry(c.clone()).or_insert_with(|| c.clone());
-            }
-        }
-        by_name
+        ids
     }
 
-    /// Consider one collection: sum the records written to *this* collection
-    /// since its recluster baseline (manifest entries keyed by `internal_id`,
-    /// baseline keyed by `name`), signal if that count crosses the threshold. A
+    /// Count writes past this collection's last completed recluster. A
     /// missing manifest / unknown id yields 0 writes (no spurious signal).
-    async fn consider(&self, name: &str, internal_id: &str) -> Option<DiscoveryJob> {
-        // Baseline is the per-collection write high-water-mark (an LSN cutoff)
-        // captured at the last recluster; `None` => never reclustered => count
-        // all of this collection's writes as drift.
-        let baseline = self.service.last_reclustered_lsn(name).unwrap_or(0);
+    async fn consider(&self, collection_id: &str) -> Option<DiscoveryJob> {
+        let baseline = self
+            .service
+            .last_reclustered_lsn(collection_id)
+            .unwrap_or(0);
         let writes_since = self
             .coordinator
-            .collection_writes_since(internal_id, baseline)
+            .collection_writes_since(collection_id, baseline)
             .await;
-        self.consider_with_writes(name, writes_since)
+        self.consider_with_writes(collection_id, writes_since)
     }
 
-    /// Testable decision core: decide using an explicit per-collection write
-    /// count (no manifest needed). `collection_id` is the user-facing **name**
-    /// (`on_signal` keys by name). Returns the enqueued job, or `None` if within
-    /// threshold or coalesced against an in-flight recluster.
+    /// Decide using an explicit per-collection write count (no manifest needed).
     fn consider_with_writes(&self, collection_id: &str, writes_since: u64) -> Option<DiscoveryJob> {
         if drift_exceeds(writes_since, self.threshold_writes) {
             self.service
@@ -344,7 +282,7 @@ mod tests {
         // `consider` reads the manifest (absent here) -> 0 writes -> no signal,
         // even for a never-reclustered collection. Proves the safe degradation.
         let (w, _r) = watcher().await;
-        assert!(w.consider("c1", "c1-id").await.is_none());
+        assert!(w.consider("c1-id").await.is_none());
     }
 
     #[tokio::test]
@@ -475,13 +413,10 @@ mod tests {
         }
     }
 
-    /// The watcher is a system caller: it must pair each catalog collection's
-    /// name with its internal id via the INTERNAL listing. Regression for the
-    /// tenant-denied `list_collections(None)` call, which yielded no catalog
-    /// collections, so the manifest was looked up by name and drift was
-    /// always 0 (the `discovery_drift_watcher_e2e` failure).
+    /// A tenantless request listing would return nothing, leaving the
+    /// watcher unable to pick up a new collection.
     #[tokio::test]
-    async fn sweep_targets_pair_catalog_names_with_internal_ids() {
+    async fn sweep_targets_include_internal_catalog_ids() {
         let coordinator = Arc::new(SnapshotPublishCoordinator::new(Arc::new(
             CatalogManager::new(),
         )));
@@ -491,25 +426,14 @@ mod tests {
         ));
         let w = DriftWatcher::new(service, coordinator, 10)
             .with_collection_source(Arc::new(TenantScopedPort::orders()));
-        let targets = w.sweep_targets().await;
-        assert_eq!(
-            targets.get("orders").map(String::as_str),
-            Some("7"),
-            "catalog name must map to the internal id the WAL manifest keys by"
-        );
+        assert_eq!(w.sweep_targets().await, HashSet::from(["7".to_string()]));
 
-        // Negative control: without a collection source, only history-only
-        // collections (name-as-id) are swept — `orders` is absent.
         let (bare, _r) = watcher().await;
         assert!(bare.sweep_targets().await.is_empty());
     }
 
-    /// Two tenants own a collection named `orders` (internal ids 7 and 9). The
-    /// name-keyed discovery pipeline cannot attribute drift to either safely,
-    /// so the name is skipped, never resolved to whichever id listed first; a
-    /// uniquely named collection is still swept (#2511 review).
     #[tokio::test]
-    async fn sweep_targets_skip_names_shared_across_tenants() {
+    async fn same_named_collections_have_independent_drift_jobs() {
         let coordinator = Arc::new(SnapshotPublishCoordinator::new(Arc::new(
             CatalogManager::new(),
         )));
@@ -522,10 +446,15 @@ mod tests {
         };
         let w = DriftWatcher::new(service, coordinator, 10).with_collection_source(Arc::new(port));
         let targets = w.sweep_targets().await;
-        assert!(
-            !targets.contains_key("orders"),
-            "an ambiguous cross-tenant name must not be swept: {targets:?}"
+        assert_eq!(
+            targets,
+            HashSet::from(["7".into(), "9".into(), "11".into()])
         );
-        assert_eq!(targets.get("invoices").map(String::as_str), Some("11"));
+        for id in ["7", "9"] {
+            let job = w.consider_with_writes(id, 12).expect("independent job");
+            assert_eq!(job.collection_id, id);
+            assert!(w.consider_with_writes(id, 12).is_none());
+        }
+        assert_eq!(w.sweep_targets().await, targets);
     }
 }

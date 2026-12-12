@@ -1008,6 +1008,7 @@ impl ProximaFlightService {
     async fn handle_arrow_file_export(
         &self,
         file_ticket: ArrowFileTicket,
+        tenant: &str,
     ) -> Result<Vec<arrow_array::RecordBatch>> {
         info!(
             collection_id = %file_ticket.collection_id,
@@ -1016,7 +1017,7 @@ impl ProximaFlightService {
 
         let collection = self
             .collection_service
-            .collection(&file_ticket.collection_id)
+            .collection_for_tenant(&file_ticket.collection_id, Some(tenant))
             .await?
             .with_context(|| format!("Collection not found: {}", file_ticket.collection_id))?;
 
@@ -1028,10 +1029,8 @@ impl ProximaFlightService {
     /// so the action payload carries provenance — segment counts, passes,
     /// stop reason and measured bytes — instead of a bare success flag.
     /// Compact an ALREADY-RESOLVED collection (TD-COLLNAME-1 review round 2):
-    /// the caller resolves in its tenant (or, for the tenantless DoPut path,
-    /// system-wide where a two-holder name fails closed) and passes the
-    /// record — re-resolving the caller's identifier here would answer a
-    /// same-named sibling's entry.
+    /// DoPut and explicit actions pass the record resolved in the request
+    /// tenant so compaction uses the same identity as the write.
     async fn trigger_collection_compaction(
         &self,
         collection: crate::proto::proximadb_v1::Collection,
@@ -1650,7 +1649,7 @@ impl FlightService for ProximaFlightService {
             // Stream Arrow file contents
             let collection_id = file_ticket.collection_id.clone();
             let batches = self
-                .handle_arrow_file_export(file_ticket)
+                .handle_arrow_file_export(file_ticket, &auth_context.tenant_id)
                 .await
                 .map_err(|error| {
                     warn!(%collection_id, %error, "Arrow file export rejected");
@@ -1871,7 +1870,7 @@ impl FlightService for ProximaFlightService {
             );
             let compaction_target = self
                 .collection_service
-                .collection(&write_target)
+                .collection_for_tenant(&write_target, Some(&auth_context.tenant_id))
                 .await
                 .map_err(|e| TonicStatus::internal(format!("Compaction failed: {}", e)))?
                 .ok_or_else(|| {

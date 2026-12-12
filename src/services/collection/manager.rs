@@ -4244,7 +4244,7 @@ const SYSCAT_CACHE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 /// `CollectionService` method and the hot-cache's inner source **without a
 /// self-referential `Arc` cycle** (the cache must not hold the service that
 /// holds the cache).
-async fn read_collection_asset(
+pub(in crate::services) async fn read_collection_asset(
     catalog_manager: &CatalogManager,
     identifier: &str,
 ) -> Result<Option<Collection>> {

@@ -42,7 +42,7 @@ pub enum DiscoveryJobStatus {
 pub struct DiscoveryJob {
     /// Stable job identifier (`dj_<uuid>`), never reused.
     pub job_id: String,
-    /// Target collection (logical name).
+    /// Canonical collection id shared by the registry, WAL and catalog.
     pub collection_id: String,
     /// Refinement kind.
     pub kind: DiscoveryJobKind,
