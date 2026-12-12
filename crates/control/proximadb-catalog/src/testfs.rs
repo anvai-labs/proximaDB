@@ -17,20 +17,20 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub(crate) struct MemFs {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
-    fail_io: std::sync::Mutex<Option<(String, bool)>>,
+    fail_io: parking_lot::Mutex<Option<(String, bool)>>,
 }
 
 impl MemFs {
     pub(crate) fn fail_next_mutation(&self, path: String) {
-        *self.fail_io.lock().unwrap() = Some((path, false));
+        *self.fail_io.lock() = Some((path, false));
     }
 
     pub(crate) fn fail_next_read(&self, path: String) {
-        *self.fail_io.lock().unwrap() = Some((path, true));
+        *self.fail_io.lock() = Some((path, true));
     }
 
     fn check_io(&self, path: &str, read: bool) -> Result<(), FilesystemError> {
-        let mut failure = self.fail_io.lock().unwrap();
+        let mut failure = self.fail_io.lock();
         if failure
             .as_ref()
             .is_some_and(|(p, r)| p == path && *r == read)
