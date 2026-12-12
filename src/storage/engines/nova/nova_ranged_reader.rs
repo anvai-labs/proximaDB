@@ -31,6 +31,81 @@ use crate::storage::engines::core::formats::columnar::columnar_query_engine::{
 /// Streaming batch size for the ranged read.
 const RANGED_BATCH_SIZE: usize = 1024;
 
+/// Keep a bounded set of recently warned endpoints. An unsupported
+/// deployment can generate a distinct URL for every segment it writes.
+const WARNING_ENDPOINTS: usize = 128;
+
+fn first_warning(recent: &mut std::collections::VecDeque<u64>, url: &Url) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::hash::DefaultHasher::new();
+    (url.scheme(), url.host_str(), url.port()).hash(&mut key);
+    let key = key.finish();
+    if recent.contains(&key) {
+        return false;
+    }
+    if recent.len() == WARNING_ENDPOINTS {
+        recent.pop_front();
+    }
+    recent.push_back(key);
+    true
+}
+
+fn record_factory_fallback(url: &Url) {
+    static WARNED: std::sync::Mutex<std::collections::VecDeque<u64>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    if let Some(counter) =
+        crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref()
+    {
+        counter.with_label_values(&["store_build"]).inc();
+    }
+    if first_warning(&mut WARNED.lock().unwrap_or_else(|p| p.into_inner()), url) {
+        tracing::warn!(
+            scheme = url.scheme(),
+            host = url.host_str(),
+            "NOVA ranged reader could not build a metered store, falling back to full reads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod factory_fallback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn both_full_read_fallbacks_are_counted_but_footer_skip_is_not() {
+        let counter = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+            .as_ref()
+            .expect("registered fallback metric")
+            .with_label_values(&["store_build"]);
+        let before = counter.get();
+        let url = "unsupported-nova-test://b/x";
+        assert!(read_selected_row_groups(url, &[0]).await.unwrap().is_none());
+        assert!(read_version_keys(url).await.unwrap().is_none());
+        assert!(read_row_group_row_counts(url).await.unwrap().is_none());
+        assert_eq!(counter.get() - before, 2);
+    }
+
+    #[test]
+    fn warning_memory_is_bounded_and_shared_across_segment_paths() {
+        let mut recent = std::collections::VecDeque::new();
+        assert!(first_warning(
+            &mut recent,
+            &Url::parse("s3://b/first").unwrap()
+        ));
+        assert!(!first_warning(
+            &mut recent,
+            &Url::parse("s3://b/next").unwrap()
+        ));
+        for i in 0..WARNING_ENDPOINTS {
+            assert!(first_warning(
+                &mut recent,
+                &Url::parse(&format!("s3://b{i}/x")).unwrap()
+            ));
+        }
+        assert_eq!(recent.len(), WARNING_ENDPOINTS);
+    }
+}
+
 /// Build a scheme-qualified URL for `file_path`. NOVA file paths are either
 /// already-qualified (`file://…`, `s3://…`) or bare absolute local paths
 /// (tests, local deployments); the latter become `file://` URLs.
@@ -61,10 +136,8 @@ pub(crate) async fn read_selected_row_groups(
     // (file:// + memory:// unmetered; cloud schemes metered).
     let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
-        Err(e) => {
-            tracing::debug!(
-                "NOVA ranged reader: store_for_url({url}) failed, full-read fallback: {e}"
-            );
+        Err(_) => {
+            record_factory_fallback(&url);
             return Ok(None);
         }
     };
@@ -166,7 +239,10 @@ pub(crate) async fn read_version_keys(
     };
     let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            record_factory_fallback(&url);
+            return Ok(None);
+        }
     };
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,

@@ -3786,10 +3786,21 @@ impl DmlService {
         //     `metadata_prefix` only (DrPathBuilder-derived), clock-free, and
         //     best effort: a failure here never fails the publication.
         if !proximadb_iceberg_engine::retention::metadata_gc_disabled() {
-            match bridge
-                .gc_iceberg_metadata(&metadata_prefix, version, retained)
-                .await
-            {
+            // Use the namespace owner or the explicit tenant used to resolve
+            // this publication even when no request trace is bound.
+            let caller = crate::observability::io_trace::current_tenant();
+            let gc_tenant = ns_meta
+                .as_ref()
+                .and_then(|ns| ns.tenant_id.as_deref())
+                .or(scope_tenant)
+                .or(caller.as_deref());
+            let gc_work = bridge.gc_iceberg_metadata(&metadata_prefix, version, retained);
+            let gc_fut = crate::observability::io_trace::with_collection_scope(
+                gc_tenant,
+                "bg:metadata_gc",
+                gc_work,
+            );
+            match gc_fut.await {
                 Ok(report) => {
                     if let Some(reason) = &report.skipped {
                         debug!(table = %table_name, version, "MATERIALIZE metadata GC skipped: {reason}");

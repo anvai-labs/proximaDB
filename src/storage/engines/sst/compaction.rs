@@ -145,6 +145,13 @@ impl CompactionMemTrace {
     }
 }
 
+/// Carry the collection owner across the worker queue. A captured query
+/// handle may already be closed by the time a worker starts.
+struct QueuedCompaction {
+    task: SstCompactionTask,
+    tenant_id: Option<String>,
+}
+
 /// Compaction task to be processed by background workers
 #[derive(Debug, Clone)]
 pub struct SstCompactionTask {
@@ -511,7 +518,7 @@ fn output_level_of(output_file: &Path) -> u32 {
 /// Manages background compaction of SST files
 pub struct Compaction {
     config: SstConfig,
-    task_queue: Arc<Mutex<VecDeque<SstCompactionTask>>>,
+    task_queue: Arc<Mutex<VecDeque<QueuedCompaction>>>,
     task_notify: Arc<Notify>,
     /// Background worker join handles. Interior-mutable so `start_workers` can
     /// run via the `self: &Arc<Self>` receiver (workers reuse this persistent
@@ -1032,10 +1039,16 @@ impl Compaction {
         // Insert task in priority order
         let insert_pos = queue
             .iter()
-            .position(|existing_task| existing_task.priority < task.priority)
+            .position(|existing_task| existing_task.task.priority < task.priority)
             .unwrap_or(queue.len()); // Insert at end if no lower priority task found
 
-        queue.insert(insert_pos, task);
+        queue.insert(
+            insert_pos,
+            QueuedCompaction {
+                task,
+                tenant_id: crate::observability::io_trace::current_tenant(),
+            },
+        );
         crate::metrics::operational_metrics::COMPACTION_QUEUE_DEPTH.inc();
         drop(queue);
         self.task_notify.notify_one();
@@ -1083,7 +1096,7 @@ impl Compaction {
         let mut adopted_output_keys: Vec<String> = Vec::new();
         {
             let mut queue = self.task_queue.lock().await;
-            for queued in queue.iter_mut() {
+            for QueuedCompaction { task: queued, .. } in queue.iter_mut() {
                 let same_output = queued.output_file == incoming.output_file;
                 let shares_input = queued
                     .input_files
@@ -1926,7 +1939,7 @@ impl Compaction {
     /// rather than constructing a cold `temp_manager` per task.
     async fn worker_loop(
         worker_id: usize,
-        task_queue: Arc<Mutex<VecDeque<SstCompactionTask>>>,
+        task_queue: Arc<Mutex<VecDeque<QueuedCompaction>>>,
         task_notify: Arc<Notify>,
         shutdown_signal: Arc<AtomicBool>,
         stats: Arc<RwLock<SstCompactionStats>>,
@@ -1953,7 +1966,7 @@ impl Compaction {
                 queue.pop_front()
             };
 
-            if let Some(task) = task {
+            if let Some(QueuedCompaction { task, tenant_id }) = task {
                 crate::metrics::operational_metrics::COMPACTION_QUEUE_DEPTH.dec();
                 debug!(
                     "Worker {} processing compaction for level {} with {} files -> {}",
@@ -2029,68 +2042,72 @@ impl Compaction {
                 // hung on the worker. `perform_compaction` only reads through
                 // the Arc-shared reader/compactor/factory, so concurrent
                 // invocation across workers + flush is safe.
-                let (succeeded, journal_outcome) = match compaction
-                    .perform_compaction_with_plan(&task, resource_plan)
+                let (succeeded, journal_outcome) =
+                    match crate::observability::io_trace::with_collection_scope(
+                        tenant_id.as_deref(),
+                        "bg:compaction",
+                        compaction.perform_compaction_with_plan(&task, resource_plan),
+                    )
                     .await
-                {
-                    // Declined: inputs untouched, already counted + warned in
-                    // `record_compaction_declined`. No follow-up: the level
-                    // geometry did not change, so re-evaluating would only
-                    // re-decline in a loop.
-                    Ok(CompactionOutcome::Declined(reason)) => {
-                        debug!(
-                            collection_object_id = task.collection_object_id,
-                            reason = reason.label(),
-                            "Compaction declined for level {}",
-                            task.level
-                        );
-                        (false, Some(PassOutcome::Declined(reason.label())))
-                    }
-                    Ok(CompactionOutcome::Completed(compaction_stats)) => {
-                        info!(
-                            "Compaction completed for level {} in {}ms: {} files merged -> {}",
-                            task.level,
-                            start_time.elapsed().as_millis(),
-                            compaction_stats.files_merged,
-                            task.output_file.display()
-                        );
-
-                        // Update statistics
-                        {
-                            let mut stats_guard = stats.write().await;
-                            stats_guard.total_compactions += 1;
-                            stats_guard.bytes_written += compaction_stats.bytes_written;
-                            stats_guard.bytes_read += compaction_stats.bytes_read;
-                            stats_guard.files_merged += compaction_stats.files_merged;
-                            stats_guard.last_compaction_time = Some(Utc::now());
-
-                            // Update average compaction time
-                            let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                            if stats_guard.total_compactions == 1 {
-                                stats_guard.avg_compaction_time_ms = elapsed_ms;
-                            } else {
-                                stats_guard.avg_compaction_time_ms =
-                                    (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
-                            }
+                    {
+                        // Declined: inputs untouched, already counted + warned in
+                        // `record_compaction_declined`. No follow-up: the level
+                        // geometry did not change, so re-evaluating would only
+                        // re-decline in a loop.
+                        Ok(CompactionOutcome::Declined(reason)) => {
+                            debug!(
+                                collection_object_id = task.collection_object_id,
+                                reason = reason.label(),
+                                "Compaction declined for level {}",
+                                task.level
+                            );
+                            (false, Some(PassOutcome::Declined(reason.label())))
                         }
-                        (
-                            true,
-                            Some(PassOutcome::Completed {
-                                bytes_read: compaction_stats.bytes_read,
-                                bytes_written: compaction_stats.bytes_written,
-                            }),
-                        )
-                    }
-                    Err(e) => {
-                        error!(
-                            "Compaction failed for level {} -> {}: {}",
-                            task.level,
-                            task.output_file.display(),
-                            e
-                        );
-                        (false, Some(PassOutcome::Failed(e.to_string())))
-                    }
-                };
+                        Ok(CompactionOutcome::Completed(compaction_stats)) => {
+                            info!(
+                                "Compaction completed for level {} in {}ms: {} files merged -> {}",
+                                task.level,
+                                start_time.elapsed().as_millis(),
+                                compaction_stats.files_merged,
+                                task.output_file.display()
+                            );
+
+                            // Update statistics
+                            {
+                                let mut stats_guard = stats.write().await;
+                                stats_guard.total_compactions += 1;
+                                stats_guard.bytes_written += compaction_stats.bytes_written;
+                                stats_guard.bytes_read += compaction_stats.bytes_read;
+                                stats_guard.files_merged += compaction_stats.files_merged;
+                                stats_guard.last_compaction_time = Some(Utc::now());
+
+                                // Update average compaction time
+                                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                                if stats_guard.total_compactions == 1 {
+                                    stats_guard.avg_compaction_time_ms = elapsed_ms;
+                                } else {
+                                    stats_guard.avg_compaction_time_ms =
+                                        (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
+                                }
+                            }
+                            (
+                                true,
+                                Some(PassOutcome::Completed {
+                                    bytes_read: compaction_stats.bytes_read,
+                                    bytes_written: compaction_stats.bytes_written,
+                                }),
+                            )
+                        }
+                        Err(e) => {
+                            error!(
+                                "Compaction failed for level {} -> {}: {}",
+                                task.level,
+                                task.output_file.display(),
+                                e
+                            );
+                            (false, Some(PassOutcome::Failed(e.to_string())))
+                        }
+                    };
                 if let Some(outcome) = journal_outcome {
                     let mut journal = compaction.pass_outcomes.write().await;
                     if journal.len() >= 64 {
@@ -2131,149 +2148,161 @@ impl Compaction {
                 // a future flush that may never arrive after ingest settles.
                 // Schedule before releasing the current active marker, keeping
                 // the quiescence barrier closed across the hand-off.
-                let mut scheduled_follow_up_level = None;
-                let follow_up_threshold = training_follow_up_threshold(
-                    training_guard_active,
-                    task.level,
-                    &task.output_file,
-                );
-                if succeeded
-                    && !shutdown_signal.load(Ordering::SeqCst)
-                    && let Some(collection_dir) = task.output_file.parent()
-                {
-                    match compaction
-                        .check_compaction_needed(
-                            task.collection_object_id,
-                            collection_dir,
-                            follow_up_threshold,
-                            task.precision_hint,
-                        )
-                        .await
+                let schedule_follow_up = async {
+                    let mut scheduled_follow_up_level = None;
+                    let follow_up_threshold = training_follow_up_threshold(
+                        training_guard_active,
+                        task.level,
+                        &task.output_file,
+                    );
+                    if succeeded
+                        && !shutdown_signal.load(Ordering::SeqCst)
+                        && let Some(collection_dir) = task.output_file.parent()
                     {
-                        Ok(Some(mut follow_up)) => {
-                            // TD-PAXRG-1 / TD-READFID-2 review: the follow-up
-                            // carries the ORIGINAL task's collection intent (rg
-                            // layout, base quant, identity, …) — it must not
-                            // drift between compaction rounds.
-                            follow_up.inherit_collection_intent(&task);
-                            let follow_up_level = follow_up.level;
-                            // A pinned floor bounds the follow-up instead of
-                            // suppressing it: the chain (and its training
-                            // promotion) still runs, but can never merge
-                            // below the operator's stop point.
-                            // Only an L0 follow-up in the training chain is
-                            // a promotion: `training_follow_up_threshold` is
-                            // Some for EVERY follow-up after an L0-sourced
-                            // .pax pass, so on its own it would let the floor
-                            // schedule a single-input rewrite of an already
-                            // trained L1+ segment — pure write amplification
-                            // (#2418 review round 12).
-                            let promotes = follow_up_threshold.is_some() && follow_up.level == 0;
-                            let keep = match follow_up.min_live_segments {
-                                None => true,
-                                Some(floor) => match compaction
-                                    .bound_follow_up_to_floor(
-                                        &mut follow_up,
-                                        collection_dir,
-                                        floor,
-                                        promotes,
-                                    )
-                                    .await
-                                {
-                                    Ok(keep) => keep,
-                                    // A transient LIST failure must not drop the
-                                    // promotion round 11 exists to keep. Without
-                                    // the live count, the only safe follow-up is
-                                    // one that cannot reduce it: a single-input
-                                    // rewrite. `narrow_to_promotion_candidate`
-                                    // sets `input_bytes` to the chosen file's
-                                    // REAL size (the old over-estimate claim is
-                                    // stale, #2418 review round 16).
-                                    Err(error) if promotes => {
-                                        // Same picker as the normal path (an
-                                        // untrained input worth training, with
-                                        // its real size), which needs only
-                                        // per-file reads (#2418 review round 15).
-                                        let keep = compaction
-                                            .narrow_to_promotion_candidate(&mut follow_up)
-                                            .await;
-                                        warn!(
-                                            collection_object_id = task.collection_object_id,
-                                            promoting = keep,
-                                            "Compaction follow-up floor check failed; promotion falls back to a single-input rewrite of an untrained segment when one exists: {error}"
-                                        );
-                                        keep
-                                    }
-                                    Err(first_err) => {
-                                        // One retry: a transient object-store
-                                        // blip on the floor LIST permanently
-                                        // dropped a FLOOR-LEGAL merge on a
-                                        // settled bed, where nothing re-drives
-                                        // it (#2418 review round 17).
-                                        let retried = compaction
-                                            .bound_follow_up_to_floor(
-                                                &mut follow_up,
-                                                collection_dir,
-                                                floor,
-                                                promotes,
-                                            )
-                                            .await;
-                                        match retried {
-                                            Ok(keep) => keep,
-                                            Err(second_err) => {
-                                                warn!(
-                                                    collection_object_id = task.collection_object_id,
-                                                    first = %first_err,
-                                                    second = %second_err,
-                                                    "Compaction follow-up floor check failed twice; not scheduling a plain merge"
-                                                );
-                                                false
+                        match compaction
+                            .check_compaction_needed(
+                                task.collection_object_id,
+                                collection_dir,
+                                follow_up_threshold,
+                                task.precision_hint,
+                            )
+                            .await
+                        {
+                            Ok(Some(mut follow_up)) => {
+                                // TD-PAXRG-1 / TD-READFID-2 review: the follow-up
+                                // carries the ORIGINAL task's collection intent (rg
+                                // layout, base quant, identity, …) — it must not
+                                // drift between compaction rounds.
+                                follow_up.inherit_collection_intent(&task);
+                                let follow_up_level = follow_up.level;
+                                // A pinned floor bounds the follow-up instead of
+                                // suppressing it: the chain (and its training
+                                // promotion) still runs, but can never merge
+                                // below the operator's stop point.
+                                // Only an L0 follow-up in the training chain is
+                                // a promotion: `training_follow_up_threshold` is
+                                // Some for EVERY follow-up after an L0-sourced
+                                // .pax pass, so on its own it would let the floor
+                                // schedule a single-input rewrite of an already
+                                // trained L1+ segment — pure write amplification
+                                // (#2418 review round 12).
+                                let promotes =
+                                    follow_up_threshold.is_some() && follow_up.level == 0;
+                                let keep = match follow_up.min_live_segments {
+                                    None => true,
+                                    Some(floor) => match compaction
+                                        .bound_follow_up_to_floor(
+                                            &mut follow_up,
+                                            collection_dir,
+                                            floor,
+                                            promotes,
+                                        )
+                                        .await
+                                    {
+                                        Ok(keep) => keep,
+                                        // A transient LIST failure must not drop the
+                                        // promotion round 11 exists to keep. Without
+                                        // the live count, the only safe follow-up is
+                                        // one that cannot reduce it: a single-input
+                                        // rewrite. `narrow_to_promotion_candidate`
+                                        // sets `input_bytes` to the chosen file's
+                                        // REAL size (the old over-estimate claim is
+                                        // stale, #2418 review round 16).
+                                        Err(error) if promotes => {
+                                            // Same picker as the normal path (an
+                                            // untrained input worth training, with
+                                            // its real size), which needs only
+                                            // per-file reads (#2418 review round 15).
+                                            let keep = compaction
+                                                .narrow_to_promotion_candidate(&mut follow_up)
+                                                .await;
+                                            warn!(
+                                                collection_object_id = task.collection_object_id,
+                                                promoting = keep,
+                                                "Compaction follow-up floor check failed; promotion falls back to a single-input rewrite of an untrained segment when one exists: {error}"
+                                            );
+                                            keep
+                                        }
+                                        Err(first_err) => {
+                                            // One retry: a transient object-store
+                                            // blip on the floor LIST permanently
+                                            // dropped a FLOOR-LEGAL merge on a
+                                            // settled bed, where nothing re-drives
+                                            // it (#2418 review round 17).
+                                            let retried = compaction
+                                                .bound_follow_up_to_floor(
+                                                    &mut follow_up,
+                                                    collection_dir,
+                                                    floor,
+                                                    promotes,
+                                                )
+                                                .await;
+                                            match retried {
+                                                Ok(keep) => keep,
+                                                Err(second_err) => {
+                                                    warn!(
+                                                        collection_object_id = task.collection_object_id,
+                                                        first = %first_err,
+                                                        second = %second_err,
+                                                        "Compaction follow-up floor check failed twice; not scheduling a plain merge"
+                                                    );
+                                                    false
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            };
-                            if keep {
-                                match compaction.schedule_compaction(follow_up).await {
-                                    Ok(true) => {
-                                        scheduled_follow_up_level = Some(follow_up_level);
-                                        info!(
+                                    },
+                                };
+                                if keep {
+                                    match compaction.schedule_compaction(follow_up).await {
+                                        Ok(true) => {
+                                            scheduled_follow_up_level = Some(follow_up_level);
+                                            info!(
+                                                collection_object_id = task.collection_object_id,
+                                                layout_promotion_chain =
+                                                    follow_up_threshold.is_some(),
+                                                "Compaction follow-up morsel enqueued after level {}",
+                                                task.level
+                                            );
+                                        }
+                                        Ok(false) => {
+                                            // Another active task owns this work. Keep
+                                            // the training guard when that owner is an
+                                            // L0 morsel so it inherits threshold one.
+                                            scheduled_follow_up_level = Some(follow_up_level);
+                                            debug!(
+                                                collection_object_id = task.collection_object_id,
+                                                "Compaction follow-up already owned by another morsel"
+                                            );
+                                        }
+                                        Err(error) => warn!(
                                             collection_object_id = task.collection_object_id,
-                                            layout_promotion_chain = follow_up_threshold.is_some(),
-                                            "Compaction follow-up morsel enqueued after level {}",
-                                            task.level
-                                        );
+                                            "Compaction follow-up enqueue failed: {error}"
+                                        ),
                                     }
-                                    Ok(false) => {
-                                        // Another active task owns this work. Keep
-                                        // the training guard when that owner is an
-                                        // L0 morsel so it inherits threshold one.
-                                        scheduled_follow_up_level = Some(follow_up_level);
-                                        debug!(
-                                            collection_object_id = task.collection_object_id,
-                                            "Compaction follow-up already owned by another morsel"
-                                        );
-                                    }
-                                    Err(error) => warn!(
+                                } else {
+                                    debug!(
                                         collection_object_id = task.collection_object_id,
-                                        "Compaction follow-up enqueue failed: {error}"
-                                    ),
+                                        floor = follow_up.min_live_segments,
+                                        "Compaction follow-up skipped: at the pinned live-segment floor"
+                                    );
                                 }
-                            } else {
-                                debug!(
-                                    collection_object_id = task.collection_object_id,
-                                    floor = follow_up.min_live_segments,
-                                    "Compaction follow-up skipped: at the pinned live-segment floor"
-                                );
                             }
+                            Ok(None) => {}
+                            Err(error) => warn!(
+                                collection_object_id = task.collection_object_id,
+                                "Compaction follow-up discovery failed: {error}"
+                            ),
                         }
-                        Ok(None) => {}
-                        Err(error) => warn!(
-                            collection_object_id = task.collection_object_id,
-                            "Compaction follow-up discovery failed: {error}"
-                        ),
                     }
-                }
+                    scheduled_follow_up_level
+                };
+                let scheduled_follow_up_level =
+                    crate::observability::io_trace::with_collection_scope(
+                        tenant_id.as_deref(),
+                        "bg:compaction_follow_up",
+                        schedule_follow_up,
+                    )
+                    .await;
 
                 // TD-COMPACT-6 D1: release the enqueue-time active marker and the
                 // per-collection training guard so the flush path can re-arm.
@@ -2582,7 +2611,7 @@ impl Compaction {
     /// compaction.
     async fn refresh_centroid_directory(&self, output: &Path) {
         use super::centroid_directory_publisher::{
-            centroid_directory_write_enabled, publish_centroid_directory,
+            centroid_directory_write_enabled, publication_has_owner, publish_centroid_directory,
         };
         if !centroid_directory_write_enabled() {
             return;
@@ -2591,6 +2620,9 @@ impl Compaction {
             return;
         };
         let dir_url = dir.to_string_lossy();
+        if !publication_has_owner(&dir_url) {
+            return;
+        }
         let fs = match self.filesystem_factory.get_filesystem(&dir_url) {
             Ok(fs) => fs,
             Err(error) => {
@@ -2625,7 +2657,15 @@ impl Compaction {
             return;
         }
         for dir in retirement_ledger::known_collection_dirs() {
-            let _ = self.drain_pending_for_dir(Path::new(&dir)).await;
+            // A sweep spans unrelated collections, including pre-restart
+            // obligations with no owner in the durable sidecar. Never bill
+            // these to the task that happened to trigger the sweep.
+            let _ = crate::observability::io_trace::with_collection_scope(
+                None,
+                "bg:retirement_sweep",
+                self.drain_pending_for_dir(Path::new(&dir)),
+            )
+            .await;
         }
     }
 

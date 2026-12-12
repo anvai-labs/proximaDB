@@ -967,7 +967,7 @@ impl QueryFacadeAdapter {
         {
             return match outcome {
                 Ok(result) => Ok(pipeline_result_to_sql_result(result)),
-                Err(msg) => Err(anyhow!("Relational query execution failed: {msg}")),
+                Err(message) => Err(relational_failure(&message)),
             };
         }
 
@@ -994,6 +994,18 @@ impl QueryFacadeAdapter {
         };
 
         Ok(shape_sql_records(records))
+    }
+}
+
+/// A failure of the relational pipeline, for a caller that reports it as
+/// its own: an engine failure the pipeline classified carries its SQLSTATE in
+/// front of its message (`relational_pipeline::coded_error`); name both.
+pub(crate) fn relational_failure(message: &str) -> anyhow::Error {
+    match crate::network::postgres::relational_pipeline::split_coded_error(message) {
+        Some((code, message)) => {
+            anyhow!("Relational query execution failed: {message} (SQLSTATE {code})")
+        }
+        None => anyhow!("Relational query execution failed: {message}"),
     }
 }
 
@@ -1088,17 +1100,38 @@ pub async fn try_sql_write_dispatch(
     Ok(None)
 }
 
+/// The SQL facade's consumers key cells by name. Preserve the first
+/// occurrence of every label and skip suffixes already used by the query.
+/// Pgwire reads the positional result directly and keeps repeated labels.
+fn distinct_column_names<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    let reserved: HashSet<_> = names.clone().collect();
+    let mut counts = HashMap::new();
+    names
+        .map(|name| {
+            let count = counts.entry(name).or_insert(0usize);
+            *count += 1;
+            if *count == 1 {
+                return name.to_string();
+            }
+            loop {
+                let candidate = format!("{name}_{count}");
+                if !reserved.contains(candidate.as_str()) {
+                    return candidate;
+                }
+                *count += 1;
+            }
+        })
+        .collect()
+}
+
 /// Preserve a relational-pipeline result as typed SQL output. No wire-format
 /// conversion occurs at this application seam.
 fn pipeline_result_to_sql_result(
     result: crate::query::execution::ExecutionPipelineResult,
 ) -> proximadb_runtime::SqlExecutionResult {
-    let columns: Vec<String> = result
-        .schema
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    let columns = distinct_column_names(result.schema.columns.iter().map(|c| c.name.as_str()));
     let column_types = result
         .schema
         .columns

@@ -9,6 +9,9 @@ use proximadb_data_model::{ProximaType, ProximaValue};
 use proximadb_records::{ProximaRecord, ProximaTreeNode};
 use proximadb_storage_common::pax_block::PaxSegmentWriter;
 
+#[cfg(feature = "cloud-full")]
+mod cloud_replay_tests;
+
 struct ResetGate;
 impl Drop for ResetGate {
     fn drop(&mut self) {
@@ -56,19 +59,9 @@ async fn measure(table: &PaxTableProvider, projection: &[usize]) -> (Vec<RecordB
     .await
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn verified_payload_projection() {
-    let _reset = ResetGate;
-    crate::services::record_store::init_segment_caches(
-        proximadb_cache::CacheBudget::new(8 << 20, 4 << 20),
-        None,
-    );
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().to_str().unwrap();
-    let path = tmp.path().join("payload.pax");
+fn write_payload(path: &std::path::Path) {
     let mut writer = PaxSegmentWriter::new(
-        &path,
+        path,
         BlockMode::Pax,
         BlockCompression::Lz4,
         "docs",
@@ -113,6 +106,20 @@ async fn verified_payload_projection() {
         writer.add_record(&record).unwrap();
     }
     writer.finish().unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn verified_payload_projection() {
+    let _reset = ResetGate;
+    crate::services::record_store::init_segment_caches(
+        proximadb_cache::CacheBudget::new(8 << 20, 4 << 20),
+        None,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_str().unwrap();
+    let path = tmp.path().join("payload.pax");
+    write_payload(&path);
     set_pax_ranged_gate_for_tests(Some(false));
     let table = provider(base, "t")
         .await
@@ -275,7 +282,7 @@ async fn scoped_provider_rejects_mixed_blocks() {
     let _reset = ResetGate;
     let tmp = tempfile::tempdir().unwrap();
     let mut writer = PaxSegmentWriter::new(
-        &tmp.path().join("mixed.pax"),
+        tmp.path().join("mixed.pax"),
         BlockMode::Pax,
         BlockCompression::None,
         "docs",

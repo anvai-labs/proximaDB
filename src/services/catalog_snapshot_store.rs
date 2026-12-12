@@ -566,12 +566,12 @@ impl ObjectStoreSnapshotStore {
         }
     }
 
-    async fn best_effort_prune_shard(&self, account: &str, committed_version: u64) {
+    async fn best_effort_prune_shard(&self, account: &str, pinned_version: u64) {
         let Some((keep_k, min_age)) = self.retention_params() else {
             return;
         };
         let stride = keep_k.max(2) as u64;
-        if committed_version < stride || !committed_version.is_multiple_of(stride) {
+        if pinned_version < stride || !pinned_version.is_multiple_of(stride) {
             return;
         }
         let committer = match self.shard_committer(account) {
@@ -587,7 +587,7 @@ impl ObjectStoreSnapshotStore {
             }
         };
         if let Err(e) = committer
-            .prune_retention_if_versioned(keep_k, min_age)
+            .prune_retention_at_pin(pinned_version, keep_k, min_age)
             .await
         {
             tracing::warn!(
@@ -833,11 +833,10 @@ impl CatalogSnapshotStore for ObjectStoreSnapshotStore {
                     // committed root's shard index actually pins that account at
                     // or above `shard_version`.
                     for (account, shard_version) in shards_to_prune {
-                        if shard_index
-                            .get(&account)
-                            .is_some_and(|&pinned| pinned >= shard_version)
+                        if let Some(&pinned) = shard_index.get(&account)
+                            && pinned >= shard_version
                         {
-                            self.best_effort_prune_shard(&account, shard_version).await;
+                            self.best_effort_prune_shard(&account, pinned).await;
                         }
                     }
                 }
@@ -1723,6 +1722,79 @@ mod tests {
         );
         assert_eq!(store.read_root().await?.expect("root").version, 29);
         assert_eq!(store.read_shard("acme").await?.expect("shard").version, 29);
+        Ok(())
+    }
+
+    /// A second publisher can advance a shard without winning the root CAS.
+    /// Its unreferenced versions must not consume the published retention slots.
+    #[tokio::test]
+    async fn pmhead_pruning_respects_root_pin_with_unpublished_successors() -> Result<()> {
+        use crate::services::system_catalog::SystemCatalog;
+        use crate::services::system_catalog_state::{CatalogDelta, SystemCatalogState};
+        use proximadb_catalog::{Catalog, CatalogNamespace};
+        use std::sync::Arc;
+
+        let backing = ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_conditional_replace(true);
+        let open_store = || {
+            ObjectStoreSnapshotStore::new(
+                backing.clone(),
+                "memory:///",
+                DrPathBuilder::system_catalog_manifests_subprefix(),
+            )
+            .with_versioned_head(true)
+            .with_retention(2, std::time::Duration::ZERO)
+        };
+        let a = open_store();
+        let b = open_store();
+        let state = SystemCatalogState::new();
+        let empty = state.to_shard_bytes("acme")?;
+        let levels = vec!["acme".to_string(), "sales".to_string()];
+        state.apply_committed(
+            1,
+            CatalogDelta::UpsertNamespace {
+                namespace: Box::new(CatalogNamespace::new(levels.clone()).with_tenant("acme")),
+            },
+        );
+
+        // A prepares v2, then B prepares v3 and v4 without publishing a root.
+        for version in 0..=4 {
+            let writer = if version <= 2 { &a } else { &b };
+            let payload = if version == 2 {
+                state.to_shard_bytes("acme")?
+            } else {
+                empty.clone()
+            };
+            let ShardCommit::Committed(versions) = writer
+                .commit_shards(1, &[("acme".to_string(), payload)])
+                .await?
+            else {
+                panic!("shard commit {version} must land");
+            };
+            assert_eq!(versions["acme"], version);
+        }
+        let shard = a.shard_committer("acme")?;
+        assert_eq!(shard.latest_version().await?, Some(4));
+        assert!(shard.is_versioned_head());
+        let root = state.to_root_bytes(&std::collections::BTreeMap::from([("acme".into(), 2)]))?;
+        assert!(published(a.commit_root(1, None, &root).await?));
+
+        let dir = tempfile::tempdir()?;
+        let reopened = Arc::new(open_store());
+        let follower = SystemCatalog::open_follower(
+            "default",
+            dir.path().join("follower.wal"),
+            reopened.clone(),
+        )
+        .await?;
+        assert!(follower.namespace_exists(&levels).await?);
+        assert!(matches!(
+            shard.read_fenced(0).await,
+            Err(proximadb_kernel::error::StorageError::NotFound(_))
+        ));
+        for version in 1..=4 {
+            reopened.read_shard_version("acme", version).await?;
+        }
         Ok(())
     }
 

@@ -171,6 +171,13 @@ pub struct GlobalManifestService {
     worker_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
+/// The manifest serves all collections. Scope each physical operation where
+/// it runs, including writes performed by the independent batching task.
+async fn manifest_io<F: std::future::Future>(work: F) -> F::Output {
+    crate::observability::io_trace::instrument_operator("wal_manifest_log", "bg:wal_manifest", work)
+        .await
+}
+
 impl GlobalManifestService {
     /// Create a new global manifest service
     pub async fn new(
@@ -195,7 +202,7 @@ impl GlobalManifestService {
         });
 
         // Load existing manifest from disk
-        service.load_from_disk().await?;
+        manifest_io(service.load_from_disk()).await?;
 
         // Start background worker
         service.start_background_worker(append_rx).await;
@@ -340,6 +347,10 @@ impl GlobalManifestService {
     /// - Parallel writes possible (different LSN ranges)
     /// - Clean deletion of old segments after checkpoint
     async fn write_to_staging(&self, new_entries: &[GlobalManifestEntry]) -> Result<()> {
+        manifest_io(self.write_segment(new_entries)).await
+    }
+
+    async fn write_segment(&self, new_entries: &[GlobalManifestEntry]) -> Result<()> {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
 
         // Sequential LSN-based file naming (works for all storage types)
@@ -875,7 +886,7 @@ impl GlobalManifestService {
         drop(entries);
 
         // Save checkpoint to disk
-        self.save_checkpoint(&checkpoint).await?;
+        manifest_io(self.save_checkpoint(&checkpoint)).await?;
 
         // Update in-memory checkpoint
         *self.latest_checkpoint.write().await = Some(checkpoint.clone());
@@ -931,11 +942,12 @@ impl GlobalManifestService {
         drop(entries);
 
         if removed_count > 0 {
-            self.rewrite_manifest().await?;
-
-            // Cloud storage: Delete old manifest segment files
-            self.cleanup_old_manifest_segments(checkpoint.safe_to_delete_before_lsn)
-                .await?;
+            manifest_io(async {
+                self.rewrite_manifest().await?;
+                self.cleanup_old_manifest_segments(checkpoint.safe_to_delete_before_lsn)
+                    .await
+            })
+            .await?;
 
             info!("🧹 Cleaned up {} checkpointed WAL entries", removed_count);
         }
@@ -1301,6 +1313,51 @@ mod barrier_tests {
             vector_count: 1,
             status: WalEntryStatus::Active,
             checkpoint_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_io_belongs_to_the_operator_in_the_worker_and_in_a_flush() {
+        use crate::storage::persistence::filesystem::test_object_store::{
+            RequestKind, TestObjectStore,
+        };
+
+        let store = TestObjectStore::new();
+        let mut fs = FilesystemFactory::create(FilesystemConfig::default())
+            .await
+            .unwrap();
+        fs.register_test_backend("s3", store.clone());
+        let url = "s3://manifest-meter-tests/wal";
+        let service = service_for(&Arc::new(fs), url).await;
+        crate::observability::io_trace::with_collection_scope(
+            Some("wal-caller"),
+            "bg:flush",
+            async {
+                service.append_async(active_entry("a", url)).await.unwrap();
+                service.drain_pending().await;
+                service.append_sync(active_entry("b", url)).await.unwrap();
+                service.mark_flushed(&["a".to_string()]).await.unwrap();
+                service.create_checkpoint().await.unwrap();
+                store.fail_next_write();
+                service
+                    .append_sync(active_entry("c", url))
+                    .await
+                    .expect_err("injected failure");
+            },
+        )
+        .await;
+        let requests = store.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::Put)
+                .count(),
+            4
+        );
+        assert!(requests.iter().any(|r| r.kind == RequestKind::FailedUpload));
+        let operator = Some(("_operator".to_string(), "wal_manifest_log".to_string()));
+        for request in requests {
+            assert_eq!(request.owner, operator, "{request:?}");
         }
     }
 

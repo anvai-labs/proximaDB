@@ -5,6 +5,10 @@ The vector sweep uses SIFT1M. These checks establish local read volume and
 metadata coverage. They cannot establish provider latency,
 request charges, competitive performance or recall.
 
+The [three-store replay](CLOUD.md) repeats the title, ANN candidate and
+dense exact reads against local Garage, Azurite and fake-gcs-server. It
+compares returned data, server request counts and local timing separately.
+
 ## Parquet capabilities
 
 Run with PyArrow 20.0.0 and DuckDB 1.4.4. With no arguments the script creates
@@ -133,7 +137,10 @@ dimensions of SQ8 followed by f32 reranking. It measures reranking I/O only.
 * For the periodic exact predicate, each eliminated read costs 4,096 extra
 bytes. Under the 1 MiB ceiling, prefer zero below that weight and 1 MiB
 above it. The uncapped control consolidates even more requests. At one
-million rows this gives 489 reads versus 3,683 at 1 MiB and 3,907 at zero.
+million rows this gives 489 reads versus 3,651 at 1 MiB and 3,907 at zero.
+At 100,000 rows those counts are 49, 135 and 391. The
+[dense budget accounting](CLOUD.md#dense-budget-accounting) explains the
+change from 3,683 and 167 reads at 1 MiB on the earlier planner.
 * For ANN at one million original rows, 512 KiB to 1 MiB saves 20 requests
 over 32 queries for 1,176,576 extra bytes. That step breaks even at
 58,828.8 bytes per request. A lower weight may favor a much smaller budget.

@@ -31,6 +31,14 @@ decode work. Test grouping frequently projected fields across adjacent blocks
 at compaction while keeping one authoritative payload. Reject a layout that
 improves narrow scans by regressing point lookups beyond the workload budget.
 
+For sorted disjoint extents with equal positive gaps, charge only gaps
+bridged by the final windows. Under the same 1 MiB growth budget the
+link:../../bench_results/pax_payload_20261212/CLOUD.md[dense exact probe] saves a further 32 GETs
+at the cost of 128 KiB. Keep the per-request span, per-gap ceiling and
+concurrency limits independent. Irregular gaps still use the cheapest
+eligible gaps first. Evaluate fragmented filtered ANN plans against a
+partition oracle before extending this rule or raising the default budget.
+
 PXCD v3 caps serialized `SegmentFilterFacts.prune_stats` per segment at 64 KiB.
 Overflow omits that aggregate table. Directory zone summaries survive. The
 block-local 32-byte text Bloom stays in the PAX block. Separate segment footer

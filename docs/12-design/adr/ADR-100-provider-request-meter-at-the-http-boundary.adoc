@@ -357,6 +357,18 @@ before/after numbers from one recorded workload (a measured trace, per co-design
   classification test green (it is a unit test on recorded request shapes).
 
 [[pr1-notes]]
+== Notes (2026-12-11, review of PR-1 round 2)
+
+The storage authority the factory compares against is a hand-written mirror of how
+`object_store` 0.14.2's builders resolve an endpoint (`parse_url` semantics, then the
+`build` endpoint match). Neither built store exposes its resolved endpoint publicly
+(`AmazonS3.client` and `MicrosoftAzure.client` are private; only the credentials are
+`pub`), so the mirror is the only in-crate option. The drift tripwire is the
+destination-comparison test suite: the fake-provider tests assert, per URL shape, that
+the requests the built store actually sends carry the authority the mirror computed
+(zero `_operator/auth` entries, the owner billed). An `object_store` upgrade that
+changes endpoint resolution turns one of those tests red.
+
 == Notes (2026-12-10, PR-1)
 
 What PR-1 built, and where it departs from or settles what the text above leaves open.
@@ -410,3 +422,21 @@ What PR-1 built, and where it departs from or settles what the text above leaves
   factory, once per store build, in production code; it is never set in production. CI runs the
   object-store crate's suite twice, once with it on. The crate's suite ran in no gating lane
   before this PR; both runs are new steps.
+
+== PR-2 implementation scope (2026-12-12)
+
+Background scopes attribute provider requests during the shadow phase. The existing
+read and compute counters stay on the enclosing query until it finishes.
+Cancelling a child preserves completed measurements on the query. Cancelling the
+query drops its legacy bill, while completed provider requests still count.
+Detached background work does not create a legacy bill. Recovery resolves each
+flush owner by catalog collection ID in the worker, including per-file replay.
+Both PAX directory refresh hooks warn and skip publication before the first LIST
+when the collection has no tenant.
+
+Catalog root commits and the AXIS event log still need dedicated operator scopes.
+Collection WAL discovery, reads and deletions outside the recovery flush still
+need owner propagation. The cross-collection retirement sweep uses the operator
+line because its durable sidecar lacks an owner. Resolving those owners and
+validating all storage integration lanes in strict mode remain open. The read
+and write billing switches remain separate steps under D4.

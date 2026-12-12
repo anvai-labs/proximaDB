@@ -2465,6 +2465,9 @@ mod access_tier_publish_tests {
             async fn write(&self, path: &str, _data: &[u8], options: Option<FileOptions>) -> FsResult<()> {
                 let tier = options.as_ref().and_then(FileOptions::access_tier);
                 self.record(format!("write {path} tier={tier:?}"));
+                if let Some(tenant) = crate::observability::io_trace::current_tenant() {
+                    self.record(format!("owner {tenant}"));
+                }
                 Ok(())
             }
             fn supports_bounded_local_file_write(&self) -> bool {
@@ -2760,11 +2763,18 @@ mod access_tier_publish_tests {
         coordinator
             .set_operation_access_tier(&operation.operation_id, Some(ObjectAccessTier::Cold))
             .expect("tier");
-        coordinator
-            .finalize_atomic_operation(&operation.operation_id)
-            .await
-            .expect("finalize");
+        crate::observability::io_trace::with_collection_scope(
+            Some("staged-owner"),
+            "bg:compaction",
+            coordinator.finalize_atomic_operation(&operation.operation_id),
+        )
+        .await
+        .expect("finalize");
         let calls = fs.calls();
+        assert!(
+            calls.iter().any(|call| call == "owner staged-owner"),
+            "{calls:?}"
+        );
         let published = format!("write {}/L1.pax tier=Some(Cold)", operation.final_url);
         assert!(calls.contains(&published), "{published} not in {calls:?}");
         assert!(
