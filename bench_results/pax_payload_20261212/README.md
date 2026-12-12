@@ -1,7 +1,8 @@
 # PAX payload projection and Parquet metadata probes
 
-Run from the repository root. All fixtures are synthetic. These checks establish
-local read volume and metadata coverage. They cannot establish provider latency,
+Run from the repository root. The title, Bloom and Parquet fixtures are synthetic.
+The vector sweep uses SIFT1M. These checks establish local read volume and
+metadata coverage. They cannot establish provider latency,
 request charges, competitive performance or recall.
 
 ## Parquet capabilities
@@ -100,3 +101,71 @@ this fixture, ignoring CPU, concurrency and latency. For request-sensitive
 storage, compare the two coalesced plans before choosing. Keep the provider
 opt-in. Evaluate a contiguous run of frequently selected text stripes across
 blocks on compacted segments before changing the layout.
+
+## Growth sweep
+
+The [frontier CSV](frontier.csv) reports totals for each workload. Divide by
+the query count for means. Growth is the budget for otherwise unrequested
+bytes across the whole wave. The maximum gap is 64 KiB. Each physical span
+is at most 1 MiB. The unlimited control relaxes only the wave budget.
+
+For each route, minimize `bytes + w × range_reads`. Here `w` is the cost of a
+request expressed as equivalent bytes of transfer and processing. Calibrate
+it per backend. Weights below are sensitivity examples. No provider price
+or latency is assumed. The last CSV column gives the weight at which the
+configuration becomes cheapest among tested policies, rounded to 0.001 bytes.
+At a crossing either policy is optimal. Empty entries never win outright,
+duplicate another policy or tie only at a crossing. The comparison excludes
+cache residency, concurrency, memory pressure and tail latency.
+
+* For the title fixture, halve the budget from 1 MiB to 1 KiB and add zero.
+Bisect intervals where read counts change down to a single byte. This uses
+the monotonicity of the fixture, where all selected ranges fit a single span.
+The first merge costs 29,038 bytes. A 769,232-byte budget reaches one read
+and transfers 771,147 bytes. No larger budget helps here. The final merge
+is worth doing once a request costs at least 41,242 byte equivalents.
+* Vector arms use the same grid with zero and unlimited controls. Run the
+first 32 queries at 100,000 and 1,000,000 SIFT rows, each with original
+coordinates and with a distance-preserving rotation. The in-memory object
+store serves physical ranges. Every arm checks identical top-ten order
+within its route. The ANN proxy uses 128 candidates selected from 112
+dimensions of SQ8 followed by f32 reranking. It measures reranking I/O only.
+* For the periodic exact predicate, each eliminated read costs 4,096 extra
+bytes. Under the 1 MiB ceiling, prefer zero below that weight and 1 MiB
+above it. The uncapped control consolidates even more requests. At one
+million rows this gives 489 reads versus 3,683 at 1 MiB and 3,907 at zero.
+* For ANN at one million original rows, 512 KiB to 1 MiB saves 20 requests
+over 32 queries for 1,176,576 extra bytes. That step breaks even at
+58,828.8 bytes per request. A lower weight may favor a much smaller budget.
+
+### Reproduce the frontier
+
+Use Python 3.10 or newer and SIFT fvecs files under `$HOME/sift1m`. This uses the same
+loader and shortlist as the [window experiment](../pax_windows_20261212/README.md).
+The comparison uses counts and bytes. The recorded microsecond field
+is excluded. Optimizing only the example with `cargo rustc` is sufficient
+for this check.
+
+```sh
+set -e
+bench=bench_results/pax_payload_20261212
+mkdir -p target
+cargo test --locked -p proximadb --lib --no-run --message-format=json >target/projection-build.json
+exe=$(python3 -c 'import json,sys
+for line in sys.stdin:
+    obj = json.loads(line)
+    if obj.get("executable") and obj["target"]["name"] == "proximadb" and obj["profile"]["test"]:
+        print(obj["executable"])' <target/projection-build.json)
+test -x "$exe"
+cargo build --release --locked -p proximadb-storage-common --example pax_windows
+run_sweep() {
+    target/release/examples/pax_windows "$HOME/sift1m" --growth-sweep "$@"
+}
+run_sweep >target/growth-sift.csv
+run_sweep --rotate >target/growth-rotate.csv
+run_sweep --million >target/growth-million.csv
+run_sweep --million --rotate >target/growth-million-rotate.csv
+python3 -B "$bench/growth.py" --projection "$exe" --vectors target/growth-sift.csv target/growth-rotate.csv target/growth-million.csv target/growth-million-rotate.csv --output target/frontier.csv
+diff -u "$bench/frontier.csv" target/frontier.csv
+(cd "$bench" && python3 -B -m unittest test_growth)
+```
