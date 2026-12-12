@@ -522,9 +522,21 @@ class TestMultiTenantBedHarness(unittest.TestCase):
 
             # 3 slices of 4 rows (A=[0..3], B=[4..7], C=[8..11]) + 1 delta = 13.
             write_fvecs(base, [[float(i), 0.0] for i in range(13)])
-            write_fvecs(query, [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
+            write_fvecs(
+                query,
+                [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [9.0, 0.0], [10.0, 0.0]],
+            )
             # Query 0 has NO slice-A neighbor; queries 1 & 2 have v1 and v2.
-            write_ivecs(gt, [[5, 6, 7, 8], [1, 5, 6, 7], [2, 5, 6, 7]])
+            write_ivecs(
+                gt,
+                [
+                    [5, 6, 7, 8],
+                    [1, 5, 6, 7],
+                    [2, 5, 6, 7],
+                    [9, 5, 6, 7],
+                    [10, 5, 6, 7],
+                ],
+            )
 
             args = mock.MagicMock()
             args.synthetic = False
@@ -540,6 +552,8 @@ class TestMultiTenantBedHarness(unittest.TestCase):
             )
             self.assertEqual(dataset["skipped_no_truth"]["A"], 1)
             self.assertEqual(dataset["truth"]["A"], [set(), {"v1"}, {"v2"}])
+            # Keepalive queries come strictly after the measured query slice.
+            self.assertEqual(dataset["keepalive_queries"], [[9.0, 0.0], [10.0, 0.0]])
 
             outcomes = [
                 bed.QueryOutcome(1.0, 0, 0, ["v0"], None),
