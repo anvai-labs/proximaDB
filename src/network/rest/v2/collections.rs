@@ -2745,9 +2745,9 @@ pub async fn get_collection_route_health_v2(
         None => RecallProbeLiveState::Unwired,
     };
 
-    let pin_state = state.pin_registry.get(&collection_id);
+    let pin_state = state.pin_registry.get(&collection.id);
 
-    let collection_id_for_discovery = collection_id.clone();
+    let canonical_id = collection.id;
     let mut health = build_route_health_with_live_state(
         collection_id,
         engine_str,
@@ -2764,14 +2764,12 @@ pub async fn get_collection_route_health_v2(
     // manager is reached via the same global the recall-tune endpoint uses).
     health.suspension = match crate::storage::engines::sst::core::get_sst_axis_manager() {
         Some(axis) => {
-            let suspended = axis.is_suspended(&collection_id_for_discovery).await;
+            let suspended = axis.is_suspended(&canonical_id).await;
             SuspensionHealth {
                 observable: true,
                 suspended,
-                in_memory_index: axis.has_ivf_index(&collection_id_for_discovery).await,
-                resumable_from_disk: axis
-                    .has_persisted_ivf_index(&collection_id_for_discovery)
-                    .await,
+                in_memory_index: axis.has_ivf_index(&canonical_id).await,
+                resumable_from_disk: axis.has_persisted_ivf_index(&canonical_id).await,
                 notes: if suspended {
                     "index evicted to free memory; warm-loads from disk on next query"
                 } else {
@@ -2789,10 +2787,7 @@ pub async fn get_collection_route_health_v2(
     #[cfg(feature = "axis")]
     {
         health.cold_serving = match crate::storage::engines::sst::core::get_sst_axis_manager() {
-            Some(axis) => match axis
-                .ivf_cold_serving_status(&collection_id_for_discovery)
-                .await
-            {
+            Some(axis) => match axis.ivf_cold_serving_status(&canonical_id).await {
                 Some((state_str, fetched, total)) => {
                     use crate::index::axis::IvfServingState;
                     let state = match state_str.as_str() {
@@ -2899,14 +2894,14 @@ pub async fn get_collection_route_health_v2(
                 algorithm: active_algorithm_for(&config),
             };
             crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-                &collection_id_for_discovery,
+                &canonical_id,
                 kind,
             );
         } else {
             // No recall_target tag → emit the unwired one-hot so the
             // gauge still surfaces this collection's state on dashboards.
             crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-                &collection_id_for_discovery,
+                &canonical_id,
                 "unwired",
             );
         }
@@ -2917,7 +2912,7 @@ pub async fn get_collection_route_health_v2(
     health.discovery = match &state.discovery_service {
         Some(svc) => match svc
             .coordinator()
-            .active_projection(&collection_id_for_discovery)
+            .active_projection_for_tenant(&config.name, &tenant.tenant_id, &canonical_id)
             .await
         {
             Ok(Some(projection)) => DiscoveryHealth::wired(
@@ -3189,7 +3184,7 @@ pub async fn post_collection_recall_tune_v2(
         projected_recall_at_clamped_ef: projected,
         algorithm: active_algorithm_for(&config),
     };
-    crate::metrics::recall_drift_metrics::record_recall_drift_observation(&collection_id, kind_str);
+    crate::metrics::recall_drift_metrics::record_recall_drift_observation(&collection.id, kind_str);
 
     // No drift → confirm + exit.
     if matches!(
@@ -3292,19 +3287,19 @@ pub async fn post_collection_recall_tune_v2(
                 }
             };
             axis_manager
-                .apply_ivf_nprobe_hot_swap(&collection_id, target_nprobe)
+                .apply_ivf_nprobe_hot_swap(&collection.id, target_nprobe)
                 .await
                 .map_err(|e| ApiError::Internal(format!("IVF hot-swap failed: {}", e)))?
         }
         _ => axis_manager
-            .apply_hnsw_ef_hot_swap(&collection_id, drift.current_params.ef_search)
+            .apply_hnsw_ef_hot_swap(&collection.id, drift.current_params.ef_search)
             .await
             .map_err(|e| ApiError::Internal(format!("HNSW hot-swap failed: {}", e)))?,
     };
 
     let (action, applied_changes) = if let Some(applied) = outcome.get("Applied") {
         crate::metrics::recall_drift_metrics::record_recall_drift_hot_swap_applied(
-            &collection_id,
+            &collection.id,
             crate::metrics::recall_drift_metrics::HOT_SWAP_TRIGGER_OPERATOR,
         );
         let changes: Vec<crate::index::axis::management::HotSwapEfChange> =
@@ -3564,7 +3559,7 @@ pub async fn post_collection_resume_v2(
         ));
     }
     require_recall_admin(user_context.as_ref().map(|e| &e.0), "resume")?;
-    ensure_collection_exists(&state, &collection_id, &tenant).await?;
+    let collection = ensure_collection_exists(&state, &collection_id, &tenant).await?;
 
     let Some(axis) = crate::storage::engines::sst::core::get_sst_axis_manager() else {
         return Err(ApiError::NotImplemented(
@@ -3572,7 +3567,7 @@ pub async fn post_collection_resume_v2(
         ));
     };
     let resumed = axis
-        .resume_collection(&collection_id)
+        .resume_collection(&collection.id)
         .await
         .map_err(|e| ApiError::Internal(format!("resume '{collection_id}': {e:#}")))?;
     info!(
@@ -3678,16 +3673,13 @@ pub async fn post_collection_recluster_v2(
             }));
         };
 
-        // (2) Read every record. Resolves the user-facing name to the
-        // canonical internal id (same as the discovery recluster pass).
-        let vector_ops = &state.vector_operations_service;
-        let internal_id = vector_ops
-            .resolve_collection_object_id(&collection_id)
-            .await
-            .map_err(|e| ApiError::NotFound(e.to_string()))?
-            .to_string();
-        let records = vector_ops
-            .list_all_records_with_tenant_context(internal_id.as_str(), None)
+        // Read and rebuild the exact collection the tenant resolved. A
+        // system-wide lookup of the URL name is ambiguous across tenants.
+        let internal_id = collection.id;
+        let storage_tenant = crate::storage::tenant::TenantContext::from(&tenant);
+        let records = state
+            .vector_operations_service
+            .list_all_records_with_tenant_context(&internal_id, Some(&storage_tenant))
             .await
             .map_err(|e| ApiError::Internal(format!("Failed to list records: {}", e)))?;
 
@@ -3821,10 +3813,7 @@ pub async fn post_collection_recluster_v2(
         // current advised params). Reflect that on the gauge so
         // dashboards / alerts clear immediately rather than waiting
         // for the next route-health GET or sweep tick.
-        crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-            &collection_id,
-            "none",
-        );
+        crate::metrics::recall_drift_metrics::record_recall_drift_observation(&internal_id, "none");
 
         let reason = sized
             .as_ref()

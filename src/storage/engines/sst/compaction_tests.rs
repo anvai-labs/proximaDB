@@ -9,11 +9,8 @@ use crate::storage::engines::sst::{
 };
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 use serial_test::serial;
-use std::collections::HashMap as StdHashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-use crate::testing::InMemoryTestCatalog;
 
 /// Keep expiration from masking a missed invalidation. These tests run in
 /// separate nextest processes, as required for process-global storage state.

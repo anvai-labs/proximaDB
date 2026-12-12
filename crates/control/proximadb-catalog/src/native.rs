@@ -1226,20 +1226,24 @@ impl NativeCatalog {
         self.save_object_index().await
     }
 
-    /// Repoint a table's identity across a rename (oid is stable), then persist.
-    async fn index_rename_table(
-        &self,
-        oid: u64,
-        from: &TableIdentifier,
-        to: &TableIdentifier,
-    ) -> Result<()> {
-        {
-            let mut by_name = self.object_name_index.write().await;
-            by_name.remove(&from.to_fqn());
-            by_name.insert(to.to_fqn(), oid);
+    /// Repoint both in-memory indexes together. The caller persists the
+    /// change, or reverses it under the table lifecycle lock on failure.
+    async fn repoint_table_indexes(&self, oid: u64, from: &TableIdentifier, to: &TableIdentifier) {
+        let mut by_name = self.object_name_index.write().await;
+        let mut by_id = self.object_id_index.write().await;
+        by_name.remove(&from.to_fqn());
+        by_name.insert(to.to_fqn(), oid);
+        by_id.insert(oid, to.clone());
+    }
+
+    /// An oid-only table has no name shadow to remove. A failed delete of
+    /// an existing shadow, however, leaves a second entry in list_tables.
+    async fn remove_rename_shadow(&self, id: &TableIdentifier) -> Result<()> {
+        let path = Self::table_metadata_rel(id);
+        if !self.io_remove_file(&path).await && self.io_exists(&path).await? {
+            return Err(anyhow!("could not remove table metadata at '{path}'"));
         }
-        self.object_id_index.write().await.insert(oid, to.clone());
-        self.save_object_index().await
+        Ok(())
     }
 
     // ── Relative path helpers ──────────────────────────────────────────────
@@ -2347,53 +2351,53 @@ impl Catalog for NativeCatalog {
 
     async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
         let _guard = self.table_lifecycle_lock.lock().await;
-        // Load existing table
-        let mut meta = self.load_table(from).await?;
-
-        // Check destination doesn't exist
+        let original = self.load_table(from).await?;
         if self.table_exists(to).await? {
             return Err(anyhow!("Table '{}' already exists", to));
         }
 
-        // Update metadata
-        meta.identifier = to.into();
-        meta.schema.name = to.name.clone();
-        meta.updated_at = proximadb_kernel::time::now_unix_ms();
+        let mut moved = original.clone();
+        moved.identifier = to.into();
+        moved.schema.name = to.name.clone();
+        moved.updated_at = proximadb_kernel::time::now_unix_ms();
 
-        // Save to new location
-        self.save_table(&meta).await?;
-
-        // ADR-031 O1 + TD-181 P1: object_id is preserved across rename
-        // (metadata-only); repoint the reverse + forward index to the new
-        // identifier and persist. The new copy is already on disk (authority).
-        //
-        // TD-COLLNAME-1 review F6: the steps after the save are CHECKED — a
-        // failed index repoint (or an unremovable old copy) would leave a
-        // duplicate entry that a later re-key refuses forever, so it rolls
-        // the new copy back and reports the error instead of reporting a
-        // move that only half happened.
-        if let Some(oid) = meta.schema.object_id
-            && let Err(e) = self.index_rename_table(oid, from, to).await
-        {
-            self.io_remove_file(&Self::table_metadata_rel(to)).await;
+        // Publish the new authority before removing the old shadow. Even
+        // save_table can fail part-way through a dual write.
+        let mut index_published = false;
+        let result: Result<()> = async {
+            self.save_table(&moved).await?;
+            if let Some(oid) = moved.schema.object_id {
+                self.repoint_table_indexes(oid, from, to).await;
+                self.save_object_index().await?;
+                index_published = true;
+            }
+            self.remove_rename_shadow(from).await
+        }
+        .await;
+        if let Err(error) = result {
+            if let Some(oid) = original.schema.object_id {
+                self.repoint_table_indexes(oid, to, from).await;
+            }
             self.tables.write().await.remove(&to.to_fqn());
             self.cache.invalidate_table_in_catalog(&self.name, to);
-            return Err(anyhow!(
-                "rename '{from}' -> '{to}' failed while repointing the object-id                  index; the new copy was rolled back and the table remains at                  '{from}': {e}"
-            ));
-        }
 
-        // Delete old location (best-effort; the new copy is already persisted).
-        let old_removed = self.io_remove_file(&Self::table_metadata_rel(from)).await;
-        if !old_removed {
-            // The new copy and the index are in place, so reads are correct;
-            // the stale old file only means a later recovery scan could see
-            // the table twice. Surface it rather than fail the move.
-            tracing::warn!(
-                from = %from,
-                to = %to,
-                "rename: the old table copy could not be removed; the catalog                  serves the new key and the stale copy at the old key should                  be cleaned up manually"
-            );
+            // Restore the original self-describing oid authority as well as
+            // its shadow before deleting the destination. Never discard the
+            // surviving copy if restoration itself fails.
+            let rollback: Result<()> = async {
+                self.save_table(&original).await?;
+                if index_published {
+                    self.save_object_index().await?;
+                }
+                self.remove_rename_shadow(to).await
+            }
+            .await;
+            if let Err(restore) = rollback {
+                return Err(anyhow!(
+                    "rename '{from}' -> '{to}' failed: {error:#}; rollback failed: {restore:#}"
+                ));
+            }
+            return Err(anyhow!("rename '{from}' -> '{to}' rolled back: {error:#}"));
         }
 
         // Update in-memory cache
@@ -4556,6 +4560,79 @@ mod tests {
             next > col_oid,
             "reload recovered the floor past the column oid: {next} > {col_oid}"
         );
+    }
+
+    /// Reopen the same store after a failure at each step of a collection
+    /// move. Both index directions and the oid authority must still agree
+    /// with the old name, and the operator must be able to retry.
+    #[tokio::test]
+    async fn interrupted_collection_rekey_restores_authority_and_allows_retry() -> Result<()> {
+        use crate::collection_keys::{collection_key, rekey_collection_entries};
+
+        for step in ["shadow", "authority", "index", "delete"] {
+            let store = Arc::new(MemFs::default());
+            let open = || {
+                NativeCatalog::new_with_filesystem(
+                    "test".into(),
+                    NativeCatalogConfig {
+                        storage_url: "s3://test-bucket/catalog".into(),
+                        ..Default::default()
+                    },
+                    Arc::new(CatalogCache::new(64, 60)),
+                    Some(store.clone()),
+                )
+            };
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(true);
+            let from = collection_key("docs", "default");
+            let to = collection_key("docs", "acme");
+            cat.create_namespace(&from.namespace, HashMap::new())
+                .await?;
+            let mut schema = schema_with_id_col("docs");
+            for (property, value) in [
+                ("collection.name", "docs"),
+                ("collection.id", "123"),
+                ("tags", "tenant:acme"),
+            ] {
+                schema.properties.insert(property.into(), value.into());
+            }
+            let oid = cat.create_table(&from, schema).await?.object_id.unwrap();
+            let authority = NativeCatalog::object_file_rel(oid);
+            let fail_path = match step {
+                "shadow" => NativeCatalog::table_metadata_rel(&to),
+                "authority" => authority.clone(),
+                "index" => NativeCatalog::object_index_rel(),
+                "delete" => NativeCatalog::table_metadata_rel(&from),
+                _ => unreachable!(),
+            };
+            store.fail_next_mutation(cat.fs_url(&fail_path));
+            let error = rekey_collection_entries(&cat).await.unwrap_err();
+            assert!(error.to_string().contains("rolled back"), "{step}: {error}");
+            assert_eq!(cat.get_table_by_object_id(oid).await?, Some(from.clone()));
+            assert!(!cat.table_exists(&to).await?);
+            drop(cat);
+
+            let reopened = open().await?;
+            reopened.set_oid_paths_for_test(true);
+            let bytes = reopened.io_read_opt(&authority).await?.unwrap();
+            let persisted: TableMetadata = serde_json::from_slice(&bytes)?;
+            assert_eq!(persisted.identifier.namespace, from.namespace);
+            assert_eq!(
+                reopened.get_table_by_object_id(oid).await?,
+                Some(from.clone())
+            );
+            assert_eq!(reopened.get_table(&from).await?.object_id, Some(oid));
+            assert!(!reopened.table_exists(&to).await?);
+            assert_eq!(rekey_collection_entries(&reopened).await?.len(), 1);
+            assert_eq!(
+                reopened.get_table_by_object_id(oid).await?,
+                Some(to.clone())
+            );
+            assert_eq!(reopened.get_table(&to).await?.object_id, Some(oid));
+            assert!(!reopened.table_exists(&from).await?);
+            assert!(rekey_collection_entries(&reopened).await?.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]

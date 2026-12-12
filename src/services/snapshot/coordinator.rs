@@ -193,6 +193,31 @@ impl SnapshotPublishCoordinator {
             .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION))
     }
 
+    /// Route-health must only expose projection metadata for the exact
+    /// catalog row resolved by the request, even if a name was reused.
+    pub async fn active_projection_for_tenant(
+        &self,
+        name: &str,
+        tenant: &str,
+        collection_id: &str,
+    ) -> Result<Option<CatalogProjection>> {
+        let (catalog, key) = self
+            .catalog_manager
+            .resolve_table_scoped_exact(name, Some(tenant))
+            .await?;
+        if !catalog.table_exists(&key).await? {
+            return Ok(None);
+        }
+        let schema = catalog.get_table(&key).await?;
+        if schema.properties.get("collection.id").map(String::as_str) != Some(collection_id) {
+            return Ok(None);
+        }
+        Ok(schema
+            .projections
+            .into_iter()
+            .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION))
+    }
+
     /// Find-or-create the discovery projection, apply `mutate`, and persist via
     /// `Catalog::replace_table` (in place, no drop window — TD-CATREPLACE-1).
     async fn upsert_projection<F>(&self, collection_id: &str, mutate: F) -> Result<()>

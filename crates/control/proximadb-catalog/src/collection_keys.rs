@@ -62,6 +62,16 @@ pub fn collection_key(name: &str, tenant: &str) -> TableIdentifier {
     scope_to_tenant(collection_name_identifier(name), tenant)
 }
 
+/// A tenant id must fit in one level of the dot-separated catalog key.
+/// Enforce the same restriction at write time and during startup inspection.
+pub fn validate_collection_tenant(tenant: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !tenant.contains('.'),
+        "collection tenant id '{tenant}' contains a dot (TD-TENANTID-1)"
+    );
+    Ok(())
+}
+
 /// The tenant an owner record places a collection under: its recorded tenant,
 /// the default tenant when none is recorded, `None` when the record names
 /// several (such a collection is resolvable by no tenant and has no key).
@@ -153,12 +163,7 @@ pub async fn misplaced_collection_entries(
     let mut tables = catalog.list_all_tables_in_scope(None).await?;
     let default_namespace = vec!["default".to_string()];
     if !catalog.namespace_exists(&default_namespace).await? {
-        tables.extend(
-            catalog
-                .list_tables(&default_namespace)
-                .await
-                .unwrap_or_default(),
-        );
+        tables.extend(catalog.list_tables(&default_namespace).await?);
     }
     for at in tables {
         let schema = catalog.get_table(&at).await?;
@@ -185,7 +190,7 @@ pub async fn misplaced_collection_entries(
         // another tenant's namespaced key on the string-keyed backends;
         // refuse with a remedy instead of silently keying into the wrong
         // tenant.
-        if owner_tenant(&owner).is_some_and(|tenant| tenant.contains('.')) {
+        if owner_tenant(&owner).is_some_and(|tenant| validate_collection_tenant(tenant).is_err()) {
             misplaced.push(MisplacedCollectionEntry {
                 at,
                 belongs_at: None,
@@ -274,30 +279,10 @@ pub async fn move_collection_entry(
             .create_namespace_for_tenant(&to.namespace, Default::default(), tenant)
             .await?;
     }
-    // A rename is a move, not a schema change: keep the entry's recorded
-    // timestamps (review F5). Backends that stamp `updated_at_ms` on rename
-    // get them restored with one in-place write; a backend that fails the
-    // restore still completes the move (the timestamps are bookkeeping).
-    let timestamps = match catalog.get_table(from).await {
-        Ok(schema) => Some((schema.created_at_ms, schema.updated_at_ms)),
-        Err(_) => None,
-    };
-    catalog.rename_table(from, to).await?;
-    if let Some((created_at_ms, updated_at_ms)) = timestamps
-        && let Ok(mut schema) = catalog.get_table(to).await
-        && (schema.created_at_ms != created_at_ms || schema.updated_at_ms != updated_at_ms)
-    {
-        schema.created_at_ms = created_at_ms;
-        schema.updated_at_ms = updated_at_ms;
-        if let Err(e) = catalog.replace_table(to, schema).await {
-            tracing::warn!(
-                table = %to,
-                error = %e,
-                "re-key: could not restore the entry's original timestamps"
-            );
-        }
-    }
-    Ok(())
+    // The production backends preserve the collection schema (including
+    // timestamps) in the rename itself. A second replace can drop the only
+    // surviving copy if the backend implements it as drop followed by create.
+    catalog.rename_table(from, to).await
 }
 
 #[cfg(test)]

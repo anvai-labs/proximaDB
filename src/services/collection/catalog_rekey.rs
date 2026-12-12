@@ -7,6 +7,7 @@
 //! (an entry written before the rule). This opens the catalog exactly as the
 //! server does and moves those entries; the server must be stopped.
 
+use crate::network::shared_services::SharedServices;
 use anyhow::Result;
 use proximadb_catalog::collection_keys::{
     MisplacedCollectionEntry, misplaced_collection_entries, rekey_collection_entries,
@@ -19,13 +20,9 @@ pub async fn rekey_collection_catalog(
     config: &crate::core::config::Config,
     dry_run: bool,
 ) -> Result<Vec<MisplacedCollectionEntry>> {
-    let catalog_manager = crate::catalog::CatalogManager::new();
-    crate::network::shared_services::SharedServices::register_default_catalog(
-        &catalog_manager,
-        &config.storage,
-        Some(config),
-    )
-    .await?;
+    let catalog_manager = SharedServices::new_catalog_manager().await;
+    SharedServices::register_default_catalog(&catalog_manager, &config.storage, Some(config))
+        .await?;
     let catalog = catalog_manager.default_catalog().await?;
     if dry_run {
         misplaced_collection_entries(catalog.as_ref()).await

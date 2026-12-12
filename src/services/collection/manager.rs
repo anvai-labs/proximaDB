@@ -791,6 +791,15 @@ impl CollectionService {
                 owner
             )
         })?;
+        proximadb_catalog::collection_keys::validate_collection_tenant(tenant)?;
+        anyhow::ensure!(
+            proximadb_tenant::collection_entry_owner(
+                config.owner.as_deref(),
+                Some(&config.tags.join(",")),
+            ) == owner,
+            "owner signals for collection '{}' do not survive tag serialization",
+            config.name
+        );
         Ok(proximadb_catalog::collection_keys::collection_key(
             &config.name,
             tenant,
@@ -1000,24 +1009,9 @@ impl CollectionService {
                 );
                 return Ok(false);
             }
-            if let Err(e) = proximadb_catalog::collection_keys::move_collection_entry(
-                catalog.as_ref(),
-                &from,
-                &to,
-            )
-            .await
-            {
-                // The rename is atomic and failed, so nothing moved; the entry
-                // keeps its old key and stays unattributed. Not an error: the
-                // backfill simply does not claim this collection.
-                warn!(
-                    collection = %record.id,
-                    tenant = %tenant,
-                    error = %e,
-                    "owner not assigned: the name was taken while the entry was being moved"
-                );
-                return Ok(false);
-            }
+            proximadb_catalog::collection_keys::move_collection_entry(catalog.as_ref(), &from, &to)
+                .await
+                .context("Failed to move unattributed collection")?;
         }
         // Stamp the owner at the key the entry now lives at. If this fails
         // after the move, the entry sits at the tenant's key unattributed:
@@ -1250,8 +1244,7 @@ impl CollectionService {
                 )
                 .await;
         }
-        // The name-keyed cache is also keyed by id and by the name the caller
-        // used; invalidate every key the deleted collection can be read by.
+        // Invalidate every key consumers may use for the deleted collection.
         if response.success {
             let tenant = Self::version_tenant(tenant_context);
             let mut keys = vec![target.id.clone()];
@@ -1843,19 +1836,24 @@ impl CollectionService {
         // TD-COLLNAME-1: a name is unique within its owning tenant only. The
         // same tenant holding it is a conflict; another tenant's collection of
         // that name is invisible here and does not stand in the way.
-        let owner = proximadb_tenant::collection_owner(&Collection {
+        // Use the same owner and tag checks as updates and backfill before
+        // allocating storage or minting a catalog id.
+        let key = match Self::collection_asset_identifier(&Collection {
             config: Some(enriched_config.clone()),
             ..Default::default()
-        });
-        let Some(owner_tenant) = proximadb_catalog::collection_keys::owner_tenant(&owner) else {
-            return Ok(CollectionServiceResponse::error(
-                format!(
-                    "INVALID_OWNER: collection '{}' records conflicting owners",
-                    config.name
-                ),
-                start_time.elapsed().as_micros() as i64,
-            ));
+        }) {
+            Ok(key) => key,
+            Err(error) => {
+                return Ok(CollectionServiceResponse::error(
+                    format!("INVALID_OWNER: {error}"),
+                    start_time.elapsed().as_micros() as i64,
+                ));
+            }
         };
+        let owner_tenant = key
+            .namespace
+            .first()
+            .context("collection key has no tenant")?;
         if self
             .resolve(
                 proximadb_tenant::CollectionScope::Tenant(owner_tenant),
@@ -2178,11 +2176,12 @@ impl CollectionService {
             proximadb_tenant::CollectionScope::System => {
                 // The hot cache serves system lookups only where invalidation
                 // is provably coherent: single-tenant mode (every write bumps
-                // the `"default"` bucket, #435) AND a NAME key (not a UUID): a
-                // UUID lookup is keyed in a version space the name-keyed write
-                // bump never touches. Otherwise read directly.
+                // the `"default"` bucket, #435) AND a name. Neither today's
+                // decimal object ids nor legacy UUIDs share the name-keyed
+                // version bumped by a config update.
                 if let Some(cache) = &self.syscat_cache
                     && self.tenant_manager.is_none()
+                    && identifier.parse::<u64>().is_err()
                     && uuid::Uuid::parse_str(identifier).is_err()
                 {
                     return cache
@@ -2893,8 +2892,7 @@ impl CollectionService {
     }
 
     /// After a row write is durable, invalidate every corpus-version-keyed view
-    /// of it: by name (what plan caches and the hot cache key on) and by id (the
-    /// hot cache also serves an id-keyed read in single-tenant mode).
+    /// of it, including name-keyed and object-id-keyed consumers.
     async fn bump_data_size_row_version(tenant: Option<&str>, name: &str, collection_id: &str) {
         let tenant = tenant
             .filter(|tenant| !tenant.is_empty())
@@ -2976,8 +2974,9 @@ impl CollectionService {
         // the recorded owner carried over below is the current one.
         let _rmw = COLLECTION_CONFIG_RMW.lock().await;
 
-        // Get current record (supports both names and UUIDs) through xCatalog first.
-        let mut record = match self.collection(identifier).await? {
+        // A read-modify-write always starts with the latest durable config,
+        // even for an alias without its own cache invalidation stamp.
+        let mut record = match self.get_native_proto(identifier).await? {
             Some(record) => record,
             None => {
                 return Ok(CollectionServiceResponse {
@@ -3310,15 +3309,18 @@ impl CollectionService {
         // Update timestamp
         record.updated_at = chrono::Utc::now().timestamp_millis();
 
-        if previous_record
-            .config
-            .as_ref()
-            .zip(record.config.as_ref())
-            .is_some_and(|(previous, current)| previous.name != current.name)
+        // Validate both keys before touching the source. An alias of the same
+        // key is an in-place update. A real move refuses a taken destination
+        // and carries the old schema, identity and statistics with it.
+        let from = Self::collection_asset_identifier(&previous_record)?;
+        let to = Self::collection_asset_identifier(&record)?;
+        if from != to
+            && let Some(manager) = &self.catalog_manager
         {
-            self.drop_collection_catalog_asset(&previous_record)
+            let catalog = manager.default_catalog().await?;
+            proximadb_catalog::collection_keys::move_collection_entry(catalog.as_ref(), &from, &to)
                 .await
-                .context("Failed to remove previous collection catalog asset")?;
+                .context("Failed to move collection catalog asset")?;
         }
 
         self.upsert_collection_catalog_asset(&record, None)
@@ -3938,6 +3940,21 @@ impl CollectionService {
         let mut preserved_canonical_columns: Vec<_> = Vec::new();
         if catalog.table_exists(&identifier).await? {
             let mut existing = catalog.get_table(&identifier).await?;
+            if let Some(id) = existing.properties.get("collection.id") {
+                anyhow::ensure!(
+                    id == &collection.id,
+                    "collection '{}' already exists with a different id",
+                    config.name
+                );
+                // A partial update must not mint a new identity. Imported rows
+                // can have a different object id than their collection id.
+                schema.object_id = existing.object_id.or(schema.object_id);
+                schema.stable_namespace_id =
+                    existing.stable_namespace_id.or(schema.stable_namespace_id);
+                schema.stable_collection_id = existing
+                    .stable_collection_id
+                    .or(schema.stable_collection_id);
+            }
             preserved_canonical_schema = existing
                 .properties
                 .get(crate::storage::metadata::collection_mapping::CANONICAL_SCHEMA_PROPERTY)
@@ -4002,18 +4019,19 @@ impl CollectionService {
                             .properties
                             .insert("tags".to_string(), config.tags.join(","));
                     }
-                    (
-                        proximadb_tenant::CollectionOwner::Tenant(tenant),
-                        proximadb_tenant::CollectionOwner::Tenant(recorded_tenant),
-                    ) if tenant == recorded_tenant => {}
-                    (proximadb_tenant::CollectionOwner::Tenant(tenant), _) => {
-                        anyhow::bail!(
-                            "table '{}' already belongs to another tenant; it cannot become a \
-                             collection for tenant '{tenant}'",
+                    _ => {
+                        // An unscoped create belongs to the default tenant.
+                        // Adopting another owner's SQL row at that key would
+                        // produce an entry that the next startup refuses.
+                        let tenant = proximadb_catalog::collection_keys::owner_tenant(&creating);
+                        anyhow::ensure!(
+                            tenant.is_some()
+                                && tenant
+                                    == proximadb_catalog::collection_keys::owner_tenant(&recorded),
+                            "table '{}' already belongs to another tenant; it cannot become a collection for this tenant",
                             config.name
                         );
                     }
-                    _ => {}
                 }
 
                 // TD-GRPCCREATE-1 validates first; TD-CATREPLACE-1 replaces in
@@ -4880,8 +4898,8 @@ mod tests {
                 .is_err()
         );
 
-        // Without a mode, a request that learned no tenant still adopts a row
-        // and leaves a recorded owner alone: as before this change.
+        // An unscoped request must not turn another tenant's SQL row into
+        // a collection under the default key, even on a single-tenant server.
         let (single, single_catalog_manager, _temp_dir) = catalog_service(None).await?;
         let catalog = single_catalog_manager.default_catalog().await?;
         let unscoped = TableIdentifier::new(vec!["default".to_string()], "plain_me");
@@ -4906,20 +4924,18 @@ mod tests {
             )
             .await?;
         catalog.create_table(&unscoped, owned_row).await?;
-        single
+        let refused = single
             .create_collection(&collection_config("plain_me"))
             .await?;
-        let adopted = catalog.get_table(&unscoped).await?;
+        assert!(!refused.success);
+        let row = catalog.get_table(&unscoped).await?;
+        assert!(!row.properties.contains_key("collection.id"));
         assert_eq!(
-            adopted.properties.get("asset.kind").map(String::as_str),
-            Some("collection"),
-            "the row was adopted"
+            row.properties.get("owner").map(String::as_str),
+            Some("acme")
         );
-        assert_eq!(
-            adopted.properties.get("owner").map(String::as_str),
-            Some("acme"),
-            "and its recorded owner was left alone for a request that learned none"
-        );
+        proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref())
+            .await?;
         Ok(())
     }
 
@@ -6985,6 +7001,63 @@ mod tests {
                 ids.insert(tenant, created.collection.expect("created").id);
             }
 
+            // Exercise two partial writes while the name is ambiguous. Prime
+            // the system lookup by numeric id before either write.
+            let acme_id = &ids["acme"];
+            assert!(acme_id.parse::<u64>().is_ok());
+            service
+                .resolve(System, acme_id)
+                .await?
+                .context("acme by id")?;
+            for patch in [
+                CollectionConfig {
+                    description: Some("first change".into()),
+                    ..Default::default()
+                },
+                CollectionConfig {
+                    dimension: 16,
+                    ..Default::default()
+                },
+            ] {
+                let updated =
+                    CollectionPort::update_collection(&service, name, patch, Some("acme")).await?;
+                assert_eq!(&updated.id, acme_id);
+            }
+            for (scope, key) in [(Tenant("acme"), name), (System, acme_id.as_str())] {
+                let updated = service
+                    .resolve(scope, key)
+                    .await?
+                    .and_then(|c| c.config)
+                    .context("updated")?;
+                assert_eq!(updated.description.as_deref(), Some("first change"));
+                assert_eq!(updated.dimension, 16);
+            }
+            let sibling = service
+                .resolve(Tenant("globex"), name)
+                .await?
+                .and_then(|c| c.config)
+                .context("sibling")?;
+            assert_eq!(sibling.dimension, 8);
+            assert_ne!(sibling.description.as_deref(), Some("first change"));
+
+            let collision = CollectionConfig {
+                name: "x".into(),
+                ..Default::default()
+            };
+            assert!(
+                CollectionPort::update_collection(&service, name, collision, Some("acme"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                service.resolve(Tenant("acme"), name).await?.unwrap().id,
+                *acme_id
+            );
+            assert_ne!(
+                service.resolve(Tenant("acme"), "x").await?.unwrap().id,
+                *acme_id
+            );
+
             // Delete by name: globex deletes its own; acme's survives.
             let ctx = service.request_tenant_context(Some("globex"))?;
             let deleted = service
@@ -6998,16 +7071,6 @@ mod tests {
             assert!(
                 service.resolve(Tenant("acme"), name).await?.is_some(),
                 "acme's {name} survives globex's delete"
-            );
-
-            // Update by name through the port: acme updates its own.
-            CollectionPort::update_collection(&service, name, config(name, "acme"), Some("acme"))
-                .await
-                .expect("acme updates its own collection by name");
-            let updated = service.resolve(Tenant("acme"), name).await?;
-            assert_eq!(
-                updated.and_then(|c| c.config).map(|c| c.dimension),
-                Some(config(name, "acme").dimension),
             );
 
             // Deleting by ID is unchanged: acme deletes its own by id.
@@ -7058,6 +7121,27 @@ mod tests {
         unattributed.tags.clear();
         let created = service.create_collection(&unattributed).await?;
         assert!(created.success, "default creates adopt_me");
+
+        // A dotted owner would collide with a nested namespace and make
+        // the next boot refuse. Both creation and backfill must reject it.
+        let invalid = service.create_collection(&config("invalid", "a.b")).await?;
+        assert!(!invalid.success);
+        assert!(
+            invalid
+                .error_code
+                .as_deref()
+                .is_some_and(|error| error.contains("TD-TENANTID-1"))
+        );
+        let invalid = service
+            .assign_owner_if_unattributed("adopt_me", "a.b")
+            .await
+            .unwrap_err();
+        assert!(invalid.to_string().contains("TD-TENANTID-1"));
+        assert!(
+            !catalog
+                .namespace_exists(&["a.b".into(), "default".into()])
+                .await?
+        );
 
         // The tenant already holds that name.
         let taken = service

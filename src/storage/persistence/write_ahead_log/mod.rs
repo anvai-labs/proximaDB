@@ -1043,12 +1043,8 @@ pub async fn set_global_catalog(catalog: Arc<crate::catalog::CatalogManager>) {
     tracing::info!("✅ Global catalog set for WAL/recovery collection resolution");
 }
 
-/// Resolve a collection (by id or name) to its proto `Collection` via the
-/// catalog, or `None` if no catalog is wired / the collection is absent. The
-/// catalog asset carries the full collection shape (config, storage assignment,
-/// stats), so this faithfully replaces a legacy `provider.get_collection()`
-/// lookup. Resolves by FQN first, then scans by collection id/name (collections
-/// are catalog tables keyed by name, with the id carried as an asset property).
+/// Resolve a collection by object id from the catalog. Callers with a
+/// name must resolve it in their request tenant first.
 pub(crate) async fn resolve_collection_from_catalog(
     collection_id: &str,
 ) -> Option<crate::proto::proximadb_v1::Collection> {
@@ -3923,9 +3919,7 @@ mod optimization_validation_tests {
 
 #[cfg(test)]
 mod td_collname_meta_resolution_tests {
-    use super::{resolve_collection_meta_by_id_from_catalog, resolve_collection_meta_from_catalog};
-    use crate::storage::persistence::write_ahead_log::set_global_catalog;
-    use std::sync::Arc;
+    use super::collection_meta_by_id;
 
     /// TD-COLLNAME-1 review F3: `resolve_collection_meta_from_catalog` matches
     /// by the collection's object id only. A NAME must not resolve through the
@@ -3936,7 +3930,7 @@ mod td_collname_meta_resolution_tests {
     #[tokio::test]
     async fn meta_resolution_matches_by_id_only() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(crate::catalog::CatalogManager::new());
+        let manager = crate::catalog::CatalogManager::new();
         manager
             .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
             .await
@@ -4009,22 +4003,19 @@ mod td_collname_meta_resolution_tests {
             catalog.create_table(&key, schema).await.expect("table");
         }
 
-        unsafe { crate::storage::persistence::write_ahead_log::reset_global_wal_state_for_tests() };
-        set_global_catalog(manager).await;
-
         // By NAME: nothing resolves — names are per-tenant and this resolver
         // is id-only.
         assert!(
-            resolve_collection_meta_from_catalog("x").await.is_none(),
+            collection_meta_by_id(catalog.as_ref(), "x").await.is_none(),
             "a bare name must not resolve any tenant's entry"
         );
 
         // By ID: each tenant's own entry.
-        let default_meta = resolve_collection_meta_by_id_from_catalog("101")
+        let default_meta = collection_meta_by_id(catalog.as_ref(), "101")
             .await
             .expect("the default tenant's x resolves by id");
         assert_eq!(default_meta.collection.id, "101");
-        let acme_meta = resolve_collection_meta_by_id_from_catalog("102")
+        let acme_meta = collection_meta_by_id(catalog.as_ref(), "102")
             .await
             .expect("acme's x resolves by id");
         assert_eq!(acme_meta.collection.id, "102");
@@ -4036,13 +4027,6 @@ mod td_collname_meta_resolution_tests {
                 .map(|c| c.name.as_str()),
             Some("x")
         );
-        // The unified entry point agrees with the by-id one.
-        let via_entry = resolve_collection_meta_from_catalog("102")
-            .await
-            .expect("entry point is id-only");
-        assert_eq!(via_entry.collection.id, "102");
-
-        unsafe { crate::storage::persistence::write_ahead_log::reset_global_wal_state_for_tests() };
     }
 }
 

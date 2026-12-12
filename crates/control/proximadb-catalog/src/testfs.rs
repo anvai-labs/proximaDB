@@ -17,6 +17,24 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub(crate) struct MemFs {
     files: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    fail_mutation: std::sync::Mutex<Option<String>>,
+}
+
+impl MemFs {
+    pub(crate) fn fail_next_mutation(&self, path: String) {
+        *self.fail_mutation.lock().unwrap() = Some(path);
+    }
+
+    fn check_mutation(&self, path: &str) -> Result<(), FilesystemError> {
+        let mut failure = self.fail_mutation.lock().unwrap();
+        if failure.as_deref() == Some(path) {
+            *failure = None;
+            return Err(FilesystemError::Network(format!(
+                "injected failure at {path}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -41,6 +59,7 @@ impl FileSystem for MemFs {
         data: &[u8],
         _options: Option<FileOptions>,
     ) -> proximadb_storage_filesystem_types::FsResult<()> {
+        self.check_mutation(path)?;
         self.files
             .lock()
             .unwrap()
@@ -48,6 +67,7 @@ impl FileSystem for MemFs {
         Ok(())
     }
     async fn delete(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<()> {
+        self.check_mutation(path)?;
         self.files.lock().unwrap().remove(path);
         Ok(())
     }

@@ -658,6 +658,56 @@ async fn multi_tenant_taken_collection_name_is_a_conflict_e2e() {
     let (status, _) = get(DEFAULT, collection.clone()).await;
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
 
+    // A tenant may pin its own collection by name. The same URL must not
+    // let a sibling read or clear that state, even through a registry list.
+    let pin = format!("/api/v2/collections/{collection}/pin");
+    let (status, body) = rest(
+        &server,
+        reqwest::Method::PATCH,
+        &pin,
+        Some(api_key(ACME)),
+        Some(serde_json::json!({"pinned": true, "target": "nvme_ssd"})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["collection_id"], ids[0]);
+    let (status, body) = rest(
+        &server,
+        reqwest::Method::PATCH,
+        &pin,
+        Some(api_key(GLOBEX)),
+        Some(serde_json::json!({"pinned": false})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["was_pinned"], false);
+    for (tenant, expected) in [(ACME, "pinned"), (GLOBEX, "unpinned")] {
+        let (status, body) = rest(
+            &server,
+            reqwest::Method::GET,
+            &pin,
+            Some(api_key(tenant)),
+            None,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["status"], expected);
+        let (status, body) = rest(
+            &server,
+            reqwest::Method::GET,
+            "/api/v2/collections/pinning",
+            Some(api_key(tenant)),
+            None,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("pin list");
+        assert_eq!(
+            items.iter().any(|item| item["collection_id"] == ids[0]),
+            tenant == ACME
+        );
+    }
+
     // A pgwire-created table is listed for its tenant over REST, and only it.
     let table = server.unique_name("pg_listed");
     let acme = connect_as(&server, ACME).await.expect("connect as acme");

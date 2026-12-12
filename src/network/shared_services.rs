@@ -820,9 +820,6 @@ impl SharedServices {
         Self::open_abac_stores(opt_config).map(|s| Self::build_enforcer_from_stores(&s))
     }
 
-    /// Open the server's default catalog backend into `catalog_manager` (when
-    /// none is registered yet) and designate it the default. Shared by the
-    /// server boot and `proximadb-migrate`, so both open the same catalog.
     /// TD-COLLNAME-1: collection names are unique per tenant and every
     /// collection's catalog entry is keyed by its owning tenant. An entry
     /// written under another key would be invisible to its owner (there is
@@ -839,6 +836,23 @@ impl SharedServices {
         proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref()).await
     }
 
+    /// The server and offline maintenance commands must resolve the same
+    /// object-store catalogs, including the native fallback backend.
+    pub(crate) async fn new_catalog_manager() -> crate::catalog::CatalogManager {
+        let catalog_manager = crate::catalog::CatalogManager::new();
+        // Inject the object-store filesystem resolver (root half of the
+        // CatalogFilesystemResolver port-inversion). Lazily creates a
+        // FilesystemFactory only if an s3://gs://az:// catalog URL is used;
+        // local `file://` setups never touch it.
+        catalog_manager
+            .set_filesystem_resolver(Arc::new(crate::catalog::LazyFilesystemResolver::new()))
+            .await;
+        catalog_manager
+    }
+
+    /// Open the server's default catalog backend into `catalog_manager` (when
+    /// none is registered yet) and designate it the default. Shared by the
+    /// server boot and `proximadb-migrate`, so both open the same catalog.
     pub async fn register_default_catalog(
         catalog_manager: &crate::catalog::CatalogManager,
         storage_config: &crate::core::config::StorageConfig,
@@ -1109,7 +1123,7 @@ impl SharedServices {
             });
         }
 
-        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+        let catalog_manager = Arc::new(Self::new_catalog_manager().await);
         // TD-METERDIR-1 step 14: resolve the server's request-tenant mode once
         // and publish it where every path that creates a collection or a
         // catalog row reads it — the catalog manager they already hold, and the
@@ -1133,14 +1147,6 @@ impl SharedServices {
                 catalog_manager.clone(),
             ),
         );
-        // Inject the object-store filesystem resolver (root half of the
-        // CatalogFilesystemResolver port-inversion). Lazily creates a
-        // FilesystemFactory only if an s3://gs://az:// catalog URL is used;
-        // local `file://` setups never touch it.
-        catalog_manager
-            .set_filesystem_resolver(Arc::new(crate::catalog::LazyFilesystemResolver::new()))
-            .await;
-
         Self::register_default_catalog(&catalog_manager, storage_config, opt_config).await?;
         Self::ensure_collection_entries_keyed_at_boot(&catalog_manager).await?;
 
@@ -4569,6 +4575,22 @@ mod warehouse_root_tests {
 #[cfg(test)]
 mod td_collname_boot_check_tests {
     use super::*;
+
+    // Exercise the native fallback without a live cloud account. A missing
+    // resolver errors before the backend gets to inspect the scheme.
+    #[tokio::test]
+    async fn offline_and_server_catalog_manager_resolve_object_store_urls() {
+        let manager = SharedServices::new_catalog_manager().await;
+        let mut storage = crate::core::config::StorageConfig::default();
+        storage.metadata_url = "unconfigured://bucket/catalog".into();
+        let error = SharedServices::register_default_catalog(&manager, &storage, None)
+            .await
+            .expect_err("unsupported object-store scheme");
+        assert!(
+            format!("{error:#}").contains("no filesystem backend for catalog url"),
+            "{error:#}"
+        );
+    }
 
     /// TD-COLLNAME-1 review F11: the boot check fails closed. A catalog that
     /// cannot be opened is a boot failure, not a skipped check; a catalog with

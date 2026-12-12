@@ -921,6 +921,7 @@ impl CatalogManager {
         let (catalog, id) = self.resolve_table(fqn).await?;
         let id = match tenant {
             Some(tenant) if !tenant.is_empty() => {
+                crate::collection_keys::validate_collection_tenant(tenant)?;
                 crate::collection_keys::scope_to_tenant(id, tenant)
             }
             _ => id,
@@ -1067,6 +1068,18 @@ mod tests {
         catalog.create_table(&bare, entry("x")).await?;
 
         let own = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], "x");
+        assert!(
+            manager
+                .resolve_table_scoped("x", Some("a.b"))
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .resolve_table_scoped_exact("x", Some("a.b"))
+                .await
+                .is_err()
+        );
         let (_, resolved) = manager.resolve_table_scoped("x", Some("acme")).await?;
         assert_eq!(
             resolved, own,

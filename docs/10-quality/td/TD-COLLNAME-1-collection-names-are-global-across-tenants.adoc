@@ -268,8 +268,10 @@ fail-first tests and mutation probes:
   maintenance surfaces: Arrow Flight `flush_collection` / `flush_and_compact` /
   `compact_collection` and `trigger_collection_compaction`, and REST v2 `suspend` / `resume`
   had the identical scoped-check-then-act-on-the-raw-name shape and now act on the resolved
-  record. Statistics, route-health, recall-tune, recluster and compaction already acted on
-  the resolved id. The tenantless surfaces that remain live until PR-2 (listed in the
+  record. Follow-up review also corrected the AXIS state reads in route-health, recall-tune
+  hot swaps and recluster. The record scan for recluster carries the request tenant.
+  Decimal collection ids and legacy UUIDs bypass the name cache, and partial updates
+  read the current catalog row under the write lock. The tenantless surfaces that remain live until PR-2 (listed in the
   resolver census): Arrow Flight DoPut's post-write compaction, the embedded binding,
   `get_collection_internal` callers (search, federated execution, semantic analysis, vector
   ops resolver), and SQL lowering.
@@ -290,16 +292,19 @@ fail-first tests and mutation probes:
   so a taken target leaves the source entry untouched instead of stranding a stamped,
   misplaced entry `rekey-collections` refuses forever. Fails first: the taken-target test
   asserts no owner is stamped and the catalog stays boot-clean.
-* **F5/F6:** a re-key preserves the entry's recorded timestamps (`move_collection_entry`
-  restores what a backend's rename stamped); `NativeCatalog::rename_table` checks the
-  post-save steps — a failed index repoint rolls the new copy back and errors, an
-  unremovable old copy is reported as a warning (partial-move state is visible).
+* **F5/F6** Both backends preserve the collection's timestamps and statistics during rename.
+  SystemCatalog moves the row and statistics in one WAL batch, and a schema replacement
+  commits one upsert. On a write, index or source deletion error, NativeCatalog reports
+  failure and attempts to restore the original name, object file and index. If rollback
+  itself fails, inspect both copies before retrying. Offline migration uses the same
+  filesystem resolver as server startup for object-store catalogs.
 * **F7:** the boot check no longer skips an entry that records a collection id but no
   `collection.name`: it refuses boot with a re-create remedy, and the re-key refuses it too
   (such an entry is invisible to its owner). Fail closed over skip.
 * **F8 / TD-TENANTID-1:** an entry owned by a tenant id containing a dot collides with
-  another tenant's namespaced key on the string-keyed backends; the boot check and the
-  re-key refuse it with the TD-TENANTID-1 remedy instead of keying into the wrong tenant.
+  another tenant's namespaced key on the string-keyed backends. Creation, owner backfill
+  and scoped SQL resolution reject dotted owners. The boot check and migration report
+  TD-TENANTID-1 for existing entries.
 * **F9:** `proximadb-migrate` builds the root crate with `default-features = false`
   (measured: `cargo check` passes without the defaults; binary shrinks).
 * **F10/F11/F12:** the storage CI lane now tracks `collection_keys.rs`; the boot check
@@ -312,8 +317,8 @@ Costs and records:
 * **System-scope name lookups now scan the whole catalog** (id match, then a name match that
   errors when two tenants hold the name). This is fail-closed, not fast; PR-2 moves the
   remaining system callers to ids.
-* The **anonymous-identity allow-list** grew (manager 21→22, shared_services 2→3, plus the
-  offline `catalog_rekey.rs` 1) — these are the boot-time default-tenant reads.
+* The **anonymous-identity allow-list** records the boot and offline catalog reads,
+  the owner-scoped moves and the additional tests.
 * A **WAL written before this change replays its entries at the old key**; the next boot
   then refuses on the misplaced entry until `rekey-collections` runs. Expected (no read
   fallback); the command is idempotent and offline.

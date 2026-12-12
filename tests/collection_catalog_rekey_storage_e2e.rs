@@ -119,6 +119,19 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
         .as_str()
         .expect("collection id")
         .to_string();
+    // Make the re-key exercise a real persisted segment, including the
+    // storage assignment and typed identity needed to find it after restart.
+    let vector = json!([0.25, -0.5, 0.75, 1.0]);
+    let (status, body) = call(
+        port,
+        reqwest::Method::POST,
+        &format!("/api/v2/collections/{NAME}/records/batch"),
+        Some(json!({"records": [{"id": "before-move", "vector": vector}]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["inserted_count"], 1, "{body}");
+    db.force_flush_collection(&id).await?;
     db.shutdown().await?;
     drop(db);
 
@@ -180,6 +193,16 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["collection_id"].as_str(), Some(id.as_str()));
+    let (status, body) = call(
+        port,
+        reqwest::Method::GET,
+        &format!("/api/v2/collections/{NAME}/records/before-move?include_vector=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], "before-move");
+    assert_eq!(body["vector"], vector);
     db.shutdown().await?;
     Ok(())
 }
