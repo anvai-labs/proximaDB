@@ -90,6 +90,42 @@ Pinned pyiceberg/DuckDB versions must support each exercised v3 feature; unsuppo
 stay gated and visible in the support matrix. Spark/Trino certification is a later expansion,
 not a reason to silently emit v2 from a new v3-first table.
 
+=== Restartable pinned Iceberg splits (TD-119)
+
+The existing DataFusion binding owns in-process file indices. An index alone is
+ambiguous on a newly opened reader. For a restartable static export, the host
+first verifies the committed run, enrolled table root, main snapshot, ordered
+field IDs and effective tenant grant. Give the engine the verified assignment
+digest, input alias, UUID, snapshot, schema ID, stored metadata digest and
+ordered projection. Retain the complete immutable file graph for the run.
+The host supplies a scoped store and a live grant/cancellation check.
+
+The engine checks the stored metadata and selected identity before manifest
+planning. The initial profile requires the current main snapshot and a
+single schema. Refuse ambiguous snapshots, conflicting main references and
+snapshot schema drift. Retained ancestors and evolution need separate tests.
+Compute one deterministic plan over the ordered data paths and their
+deletion vector descriptors. Divide whole files into balanced contiguous ranges.
+A versioned split ticket binds the plan, assignment, projection, effective split
+count and ordinal. The worker reopens the same input and verifies the ticket
+before reading data. Tickets contain no credentials and confer no authority.
+The scheduler authenticates dispatch and assigns each ordinal once per attempt.
+
+Exercise nulls, duplicate values, projection by field ID, zero-column row
+counts, changed inventory, grant loss and cancellation during delivery. Discard
+uncommitted output on failure and retry the same split from the beginning.
+The host owns commit arbitration. Keep the existing SQL path and catalog
+publication protocol unchanged. Remote scheduling, transport interruption
+and durable output publication each need independent qualification.
+
+Run `cargo test --locked -p proximadb-iceberg-engine` for the in-process controls.
+Build the optional trusted local worker with
+`cargo build --locked -p proximadb-iceberg-engine --example pinned_split_probe`.
+The companion pgdatalake fixture `src/test/lakehouse/fixtures/proxima_split_probe.py`
+takes the binary path, verifies a SQLite assignment with the embedded wheel,
+and restarts a worker after an uncommitted batch. Only use the example on
+a private fixture directory. It deliberately accepts already checked input.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the

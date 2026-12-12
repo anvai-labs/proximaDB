@@ -1144,3 +1144,283 @@ async fn pinned_reader_projects_field_ids_and_applies_physical_deletes() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn pinned_split_reopens_one_committed_projection_and_discards_partial_output() {
+    use crate::StaticRunInput;
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use futures::{StreamExt, TryStreamExt};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let b = bridge().with_root_url("memory://warehouse");
+    let table = Path::from("t");
+    let a = Path::from("t/data/a.parquet");
+    let c = Path::from("t/data/c.parquet");
+    let field = Field::new("original", DataType::Int64, true)
+        .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_owned())]);
+    let schema = Arc::new(Schema::new(vec![field]));
+    for (path, rows) in [
+        (&a, vec![Some(10), Some(11), None, Some(20)]),
+        (&c, vec![Some(20), Some(30)]),
+    ] {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(rows))]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        b.store.put(path, Bytes::from(bytes)).await.unwrap();
+    }
+    let dv = b
+        .write_deletion_vectors(
+            &Path::from("t/data/filter.puffin"),
+            &[(a.clone(), &deletes(&[1]))],
+        )
+        .await
+        .unwrap();
+    let version = publish(&b, &[a, c], &dv, None, 7).await.unwrap();
+    let committer = metadata::MetadataCommitter::new(b.store.clone(), META);
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&committer.read_metadata(version).await.unwrap()).unwrap();
+    doc["table-uuid"] = serde_json::json!("eeff0011-2233-4455-6677-8899aabbccdd");
+    doc["location"] = serde_json::json!(b.object_uri("t"));
+    let key = Path::from("t/metadata/export.metadata.json");
+    let uri = b.object_uri(key.as_ref());
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let input = StaticRunInput {
+        assignment_sha256: [3; 32],
+        alias: "orders",
+        table_uuid: doc["table-uuid"].as_str().unwrap().parse().unwrap(),
+        snapshot_id: 7,
+        schema_id: doc["current-schema-id"].as_i64().unwrap() as i32,
+        metadata_sha256: Sha256::digest(&bytes).into(),
+        field_ids: &[1],
+    };
+    b.store.put(&key, Bytes::from(bytes)).await.unwrap();
+    let reader = b
+        .open_pinned_iceberg_reader(&table, &uri, None)
+        .await
+        .unwrap();
+    let scores = |batches: &[RecordBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = reader
+        .scan(None, 8)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(scores(&all), [Some(10), None, Some(20), Some(20), Some(30)]);
+
+    let variant = Path::from("t/metadata/ambiguous.metadata.json");
+    let variant_uri = b.object_uri(variant.as_ref());
+    let mut evolved = doc.clone();
+    let mut after = doc["schemas"][0].clone();
+    after["schema-id"] = serde_json::json!(1);
+    after["fields"][0]["name"] = serde_json::json!("renamed");
+    evolved["schemas"].as_array_mut().unwrap().push(after);
+    evolved["current-schema-id"] = serde_json::json!(1);
+    evolved["snapshots"][0]["schema-id"] = serde_json::json!(0);
+    let mut duplicate_snapshot = doc.clone();
+    duplicate_snapshot["snapshots"]
+        .as_array_mut()
+        .unwrap()
+        .push(doc["snapshots"][0].clone());
+    let mut duplicate_schema = doc.clone();
+    duplicate_schema["schemas"]
+        .as_array_mut()
+        .unwrap()
+        .push(doc["schemas"][0].clone());
+    let mut bad_schema = doc.clone();
+    bad_schema["snapshots"][0]["schema-id"] = serde_json::json!(99);
+    let mut bad_main = doc.clone();
+    bad_main["refs"]["main"]["snapshot-id"] = serde_json::json!(999);
+    for candidate in [
+        evolved,
+        duplicate_snapshot,
+        duplicate_schema,
+        bad_schema,
+        bad_main,
+    ] {
+        let bytes = serde_json::to_vec(&candidate).unwrap();
+        let different = StaticRunInput {
+            metadata_sha256: Sha256::digest(&bytes).into(),
+            schema_id: candidate["current-schema-id"].as_i64().unwrap() as i32,
+            ..input
+        };
+        b.store.put(&variant, Bytes::from(bytes)).await.unwrap();
+        assert!(
+            b.open_assigned_splits(&table, &variant_uri, &different, 2, || Ok(()))
+                .await
+                .is_err()
+        );
+    }
+
+    let mut inventory = reader.snapshot().plan.files.clone();
+    let fingerprint = |files: &crate::IcebergSnapshotFiles| {
+        crate::pinned_splits::fingerprint(&input, &uri, files, 2)
+    };
+    let original = fingerprint(&inventory);
+    inventory.data_files.reverse();
+    assert_ne!(original, fingerprint(&inventory));
+    inventory.data_files.reverse();
+    inventory.deletion_vectors[0].content_offset += 1;
+    assert_ne!(original, fingerprint(&inventory));
+
+    assert!(
+        b.open_assigned_splits(&table, &uri, &input, 2, || Err(invalid("denied")))
+            .await
+            .is_err()
+    );
+    assert!(
+        b.open_assigned_splits(&table, &uri, &input, 0, || Ok(()))
+            .await
+            .is_err()
+    );
+    let active = Arc::new(AtomicBool::new(true));
+    let grant = active.clone();
+    let plan = b
+        .open_assigned_splits(&table, &uri, &input, 9, move || {
+            if grant.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(invalid("revoked"))
+            }
+        })
+        .await
+        .unwrap();
+    let tickets = plan.tickets().collect::<Vec<_>>();
+    assert_eq!(tickets.len(), 2);
+    let mut first = plan.scan(&tickets[0], 1).unwrap();
+    let staged = first.try_next().await.unwrap().unwrap();
+    active.store(false, Ordering::SeqCst);
+    assert!(
+        first
+            .try_next()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("revoked")
+    );
+    assert!(first.next().await.is_none());
+    assert!(plan.scan(&tickets[1], 1).is_err());
+    drop(first);
+    drop(plan);
+    assert_eq!(scores(&[staged]), [Some(10)]);
+
+    let reopened = b
+        .open_assigned_splits(&table, &uri, &input, 2, || Ok(()))
+        .await
+        .unwrap();
+    let encoded = serde_json::to_vec(&tickets).unwrap();
+    let recovered: Vec<crate::PinnedSplit> = serde_json::from_slice(&encoded).unwrap();
+    let regrouped = b
+        .open_assigned_splits(&table, &uri, &input, 1, || Ok(()))
+        .await
+        .unwrap();
+    assert!(regrouped.scan(&tickets[0], 1).is_err());
+    assert!(reopened.scan(&tickets[0], 0).is_err());
+    let mut cancelled = reopened.scan(&recovered[0], 1).unwrap();
+    assert_eq!(
+        scores(&[cancelled.try_next().await.unwrap().unwrap()]),
+        [Some(10)]
+    );
+    drop(cancelled);
+    let mut output = Vec::new();
+    for ticket in &recovered {
+        output.extend(
+            reopened
+                .scan(ticket, 2)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(scores(&output), scores(&all));
+    let mut changed = serde_json::to_value(&tickets[0]).unwrap();
+    changed["ordinal"] = serde_json::json!(1);
+    assert!(
+        reopened
+            .scan(&serde_json::from_value(changed).unwrap(), 1)
+            .is_err()
+    );
+    for different in [
+        StaticRunInput {
+            snapshot_id: 8,
+            ..input
+        },
+        StaticRunInput {
+            schema_id: input.schema_id + 1,
+            ..input
+        },
+        StaticRunInput {
+            table_uuid: uuid::Uuid::nil(),
+            ..input
+        },
+        StaticRunInput {
+            metadata_sha256: [4; 32],
+            ..input
+        },
+        StaticRunInput {
+            field_ids: &[99],
+            ..input
+        },
+    ] {
+        assert!(
+            b.open_assigned_splits(&table, &uri, &different, 2, || Ok(()))
+                .await
+                .is_err()
+        );
+    }
+    for different in [
+        StaticRunInput {
+            assignment_sha256: [4; 32],
+            ..input
+        },
+        StaticRunInput {
+            alias: "returns",
+            ..input
+        },
+        StaticRunInput {
+            field_ids: &[],
+            ..input
+        },
+    ] {
+        let other = b
+            .open_assigned_splits(&table, &uri, &different, 2, || Ok(()))
+            .await
+            .unwrap();
+        assert!(other.scan(&tickets[0], 1).is_err());
+    }
+    let count = StaticRunInput {
+        field_ids: &[],
+        ..input
+    };
+    let count_plan = b
+        .open_assigned_splits(&table, &uri, &count, 1, || Ok(()))
+        .await
+        .unwrap();
+    let rows = count_plan
+        .scan(&count_plan.tickets().next().unwrap(), 2)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(rows.iter().all(|batch| batch.num_columns() == 0));
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+}

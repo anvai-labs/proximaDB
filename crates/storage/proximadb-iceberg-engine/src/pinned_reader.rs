@@ -132,6 +132,23 @@ impl PinnedIcebergReader {
         })
     }
 
+    pub(crate) fn projection_indices(&self, ids: &[i32]) -> Result<Vec<usize>, StorageError> {
+        let positions: HashMap<_, _> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        ids.iter()
+            .map(|id| {
+                positions
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| read_err("split plan", "unknown projected field ID"))
+            })
+            .collect()
+    }
+
     pub fn snapshot(&self) -> &PinnedIcebergSnapshot {
         &self.snapshot
     }

@@ -82,6 +82,7 @@ struct ProducerMetadata {
     format_version: u8,
     current_snapshot_id: i64,
     snapshots: Vec<ProducerSnapshot>,
+    refs: Option<serde_json::Value>,
     #[serde(default)]
     properties: std::collections::HashMap<String, String>,
     current_schema_id: Option<i32>,
@@ -92,6 +93,7 @@ struct ProducerMetadata {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct ProducerSnapshot {
+    schema_id: Option<serde_json::Value>,
     snapshot_id: i64,
     manifest_list: Option<String>,
     key_id: Option<String>,
@@ -119,6 +121,7 @@ impl IcebergObjectStoreBridge {
                 authorized_table_prefix,
                 metadata_uri,
                 expected_delta_version,
+                None,
             )
             .await?;
         Ok(snapshot)
@@ -132,11 +135,28 @@ impl IcebergObjectStoreBridge {
         metadata_uri: &str,
         expected_delta_version: Option<u64>,
     ) -> Result<crate::PinnedIcebergReader, StorageError> {
+        self.open_reader_for_input(
+            authorized_table_prefix,
+            metadata_uri,
+            expected_delta_version,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_reader_for_input(
+        &self,
+        authorized_table_prefix: &Path,
+        metadata_uri: &str,
+        expected_delta_version: Option<u64>,
+        expected: Option<&crate::StaticRunInput<'_>>,
+    ) -> Result<crate::PinnedIcebergReader, StorageError> {
         let (snapshot, metadata) = self
             .load_pinned_iceberg_snapshot(
                 authorized_table_prefix,
                 metadata_uri,
                 expected_delta_version,
+                expected,
             )
             .await?;
         let id = metadata.current_schema_id.map(i64::from);
@@ -160,6 +180,7 @@ impl IcebergObjectStoreBridge {
         authorized_table_prefix: &Path,
         metadata_uri: &str,
         expected_delta_version: Option<u64>,
+        expected: Option<&crate::StaticRunInput<'_>>,
     ) -> Result<(PinnedIcebergSnapshot, ProducerMetadata), StorageError> {
         if !self
             .root_url
@@ -197,6 +218,13 @@ impl IcebergObjectStoreBridge {
             })
         };
         let bytes = self.store.get(&resolve(metadata_uri)?).await?;
+        if let Some(input) = expected {
+            use sha2::{Digest, Sha256};
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            if digest != input.metadata_sha256 {
+                return Err(invalid("stored metadata differs from run"));
+            }
+        }
         let json = std::str::from_utf8(&bytes).map_err(|e| read_err("metadata utf8", e))?;
         let meta: ProducerMetadata =
             serde_json::from_str(json).map_err(|e| read_err("producer metadata", e))?;
@@ -207,6 +235,13 @@ impl IcebergObjectStoreBridge {
         }
         let table_uuid = uuid::Uuid::parse_str(&meta.table_uuid)
             .map_err(|e| read_err("producer table UUID", e))?;
+        if let Some(input) = expected
+            && (input.table_uuid != table_uuid
+                || input.snapshot_id != meta.current_snapshot_id
+                || Some(input.schema_id) != meta.current_schema_id)
+        {
+            return Err(invalid("table, snapshot or schema differs from run"));
+        }
         if !matches!(meta.format_version, 2 | 3) {
             return Err(invalid(format!(
                 "unsupported Iceberg format v{}",
@@ -232,6 +267,38 @@ impl IcebergObjectStoreBridge {
             .iter()
             .find(|s| s.snapshot_id == snapshot_id)
             .ok_or_else(|| invalid(format!("current snapshot {snapshot_id} is absent")))?;
+        if let Some(input) = expected {
+            // Static split v1 admits one schema only. A metadata-only schema
+            // edit can leave the snapshot on an older schema.
+            let schemas = meta.schemas.as_deref().unwrap_or_default();
+            let schema_id = Some(i64::from(input.schema_id));
+            if schemas.len() != 1
+                || schemas[0]["schema-id"].as_i64() != schema_id
+                || snapshot
+                    .schema_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_i64() != schema_id)
+                || meta
+                    .snapshots
+                    .iter()
+                    .filter(|s| s.snapshot_id == snapshot_id)
+                    .count()
+                    != 1
+            {
+                return Err(invalid(
+                    "assigned reads require an unambiguous snapshot and one matching schema",
+                ));
+            }
+            if let Some(refs) = meta.refs.as_ref()
+                && (!refs.is_object()
+                    || refs.get("main").is_some_and(|main| {
+                        main["type"] != "branch"
+                            || main["snapshot-id"].as_i64() != Some(snapshot_id)
+                    }))
+            {
+                return Err(invalid("main branch differs from assigned snapshot"));
+            }
+        }
         if snapshot.key_id.is_some() {
             return Err(invalid("encrypted Iceberg manifests are unsupported"));
         }

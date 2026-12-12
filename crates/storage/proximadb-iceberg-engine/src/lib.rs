@@ -98,6 +98,8 @@ mod metadata_gc;
 pub use metadata_gc::{MetadataGcPlan, TipEvidence, below_tip_evidence, plan_metadata_gc};
 mod pinned_reader;
 pub use pinned_reader::PinnedIcebergReader;
+mod pinned_splits;
+pub use pinned_splits::{PinnedSplit, PinnedSplitPlan, StaticRunInput};
 pub mod retention;
 mod snapshot_deletes;
 mod snapshot_history;
