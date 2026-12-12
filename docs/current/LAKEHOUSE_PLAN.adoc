@@ -182,6 +182,27 @@ The native library does not own waiters, cache lifetime or output fencing.
 Charge Arrow buffers and the group map separately before enabling parallel
 scheduling in a service. Keep remote scheduling and recovery as open gates.
 
+==== Typed projection template and supervised local worker
+
+The 01j experiment allows one execution-layer template slot per worker.
+The shape binds producer and entitlement scope, table UUID, schema ID,
+ordered key and measure IDs, and the projected Arrow schema. Derive column
+positions by field ID. Reject incompatible inputs, including drift between
+binding and consumption. Allocate a fresh bounded FJS1 accumulator every
+time. Report a hit only for exact shape equality. This optimization covers
+one fixed operator. Every input reopens metadata and verifies its own ticket
+and proof before binding.
+
+The optional example's --session mode reads framed build requests through
+inherited streams. A local supervisor provides the root and a fixed list of
+approved descriptor digests and scopes independently. Keep grants valid for
+the session and close the channel on withdrawal, timeout, invalid frame or
+incomplete output. No listener or transport protocol enters the engine.
+The host owns admission, failure recovery and final publication. The
+loopback comparison measures application traffic and process high water
+marks. Qualifying multi-machine operation still requires authenticated
+transport, a durable ownership authority, spill and fault injection.
+
 === V3 activation ladder (TD-USUB-10 slice 3)
 
 Published DV readers, v3 new-table policy/upgrade, lineage proof, oid-position mapping and the

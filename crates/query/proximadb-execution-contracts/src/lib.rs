@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fact_groups;
+pub mod fact_template;
 
 use std::sync::Arc;
 
