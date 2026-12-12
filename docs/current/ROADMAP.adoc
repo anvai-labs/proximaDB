@@ -117,7 +117,7 @@ the one canonical record.
 | TD-138, TD-139, TD-143, TD-062
 
 | Selective native payloads
-| First prove a warm text projection on the explicit ranged PAX SQL provider. Then add cold integrity metadata and multi-column winner reads with tenant, delete, WAL and ordering parity.
+| Qualify the opt-in warm text projection on real object stores against a contiguous full read. Use measured request and byte costs for sparse and dense workloads. Add cold integrity metadata and multi-column winner reads with tenant, delete, WAL and ordering parity.
 | TD-OLAP-1, TD-USUB-6, TD-FPRUNE-1
 
 | Documents and graph as projections

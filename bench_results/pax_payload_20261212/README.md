@@ -5,6 +5,10 @@ The vector sweep uses SIFT1M. These checks establish local read volume and
 metadata coverage. They cannot establish provider latency,
 request charges, competitive performance or recall.
 
+The [three-store replay](CLOUD.md) repeats the title, ANN candidate and
+dense exact reads against local Garage, Azurite and fake-gcs-server. It
+compares returned data, server request counts and local timing separately.
+
 ## Parquet capabilities
 
 Run with PyArrow 20.0.0 and DuckDB 1.4.4. With no arguments the script creates
