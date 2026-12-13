@@ -117,7 +117,9 @@ stated otherwise. Ordered input is supplied free. The skew case uses a
 The ALL variants improved in both run orders on all eight inputs. Across
 all operations, 26 of 32 medians fell. The six increases were DISTINCT
 on unordered, left-only shuffled and late right inversion inputs. The
-largest increase was INTERSECT DISTINCT with only the left shuffled,
-49.84 ms versus 44.84 ms. Building ordered runs and then switching to
-hashing can cost more than hashing from the start. These results do not
-establish an optimal transition threshold or a hosted speedup.
+largest percentage increase was INTERSECT DISTINCT with only the left
+shuffled, from 44.84 to 49.84 ms (+11.15%). For that same input EXCEPT
+DISTINCT had the largest absolute increase, from 64.97 to 71.00 ms
+(+6.03 ms). Building ordered runs and then switching to hashing can cost
+more than hashing from the start. These results do not establish an
+optimal transition threshold or a hosted speedup.
