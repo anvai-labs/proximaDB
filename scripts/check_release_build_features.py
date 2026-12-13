@@ -68,6 +68,7 @@ TIMED_WORKFLOWS = RELEASE_WORKFLOWS + (
     ".github/workflows/infrastructure-deploy.yml",
     ".github/workflows/layering-check.yml",
     ".github/workflows/mirror-ci-images.yml",
+    ".github/workflows/native-reader.yml",
     ".github/workflows/objstore-nightly.yml",
     ".github/workflows/public-overflow-runner-smoke.yml",
     ".github/workflows/release-python.yml",
