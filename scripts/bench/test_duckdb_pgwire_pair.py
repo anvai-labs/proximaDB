@@ -5,6 +5,35 @@ from duckdb_pgwire_pair import parse, queries, validate
 
 
 class PairTest(unittest.TestCase):
+    def test_second_px_port_must_not_point_at_pg_without_a_fixture(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+
+        from duckdb_pgwire_pair import main
+
+        args = [
+            "pair",
+            "--pg-port",
+            "5432",
+            "--px-port",
+            "5433",
+            "--px-second-port",
+            "5432",
+            "--pg-setup",
+            "pg",
+            "--px-setup",
+            "px",
+        ]
+        errors = StringIO()
+        with (
+            patch("sys.argv", args),
+            redirect_stderr(errors),
+            self.assertRaises(SystemExit),
+        ):
+            main()
+        self.assertIn("distinct", errors.getvalue())
+
     def test_measure_header_and_all_output(self):
         out = "Time: 2.1 ms\nBEGIN_PROBES\nQ0\n102\nTime: 11 ms\nQ1\n-1\nTime: 3.2 ms\n"
         got = parse(out, 2)

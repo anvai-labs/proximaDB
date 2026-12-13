@@ -541,3 +541,52 @@ async fn unquoted_output_alias_is_lowercase() {
         .unwrap();
     assert_eq!(r.schema.columns[0].name, "renamed");
 }
+
+#[tokio::test]
+async fn check_projected_dates_before_expressions() {
+    let session = PinnedSession::default();
+    for (day, accepted) in [
+        (None, true),
+        (Some(-719_162), true),
+        (Some(2_932_896), true),
+        (Some(-719_163), false),
+        (Some(2_932_897), false),
+        (Some(i32::MAX), false),
+    ] {
+        let dates = arrow_array::Date32Array::from(vec![day]);
+        let batch =
+            RecordBatch::try_from_iter([("d", Arc::new(dates) as arrow_array::ArrayRef)]).unwrap();
+        let out = session
+            .execute(
+                "SELECT year(d) FROM t",
+                "public",
+                Default::default(),
+                vec![("t".into(), Arc::new(Fixture(batch)))],
+                Default::default(),
+            )
+            .await;
+        assert_eq!(out.is_ok(), accepted, "date {day:?}");
+    }
+}
+
+#[tokio::test]
+async fn reject_nul_in_text_result() {
+    let session = PinnedSession::default();
+    for (expr, accepted) in [
+        ("chr(65)||chr(0)||chr(66)", false),
+        ("NULL::VARCHAR", true),
+        ("'abc'", true),
+    ] {
+        let sql = format!("SELECT {expr} FROM t LIMIT 1");
+        let out = session
+            .execute(
+                &sql,
+                "public",
+                Default::default(),
+                input(1),
+                Default::default(),
+            )
+            .await;
+        assert_eq!(out.is_ok(), accepted, "{expr}");
+    }
+}

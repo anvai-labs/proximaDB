@@ -224,6 +224,38 @@ pub(crate) fn eligible_sql(sql: &str) -> bool {
     !sql.contains('"')
 }
 
+// DuckDB has special dates and a broader calendar. Check projected
+// dates before SQL can turn them into an otherwise valid scalar result.
+fn validate_dates(batch: &arrow_array::RecordBatch) -> anyhow::Result<()> {
+    for column in batch.columns() {
+        if let Some(days) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
+            anyhow::ensure!(
+                days.iter()
+                    .flatten()
+                    .all(|v| (-719_162..=2_932_896).contains(&v)),
+                "unsupported pinned DuckDB date"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_result(batch: &arrow_array::RecordBatch) -> anyhow::Result<()> {
+    validate_dates(batch)?;
+    for column in batch.columns() {
+        let values = column.as_any();
+        let nul = if let Some(text) = values.downcast_ref::<arrow_array::StringArray>() {
+            text.iter().flatten().any(|s| s.contains('\0'))
+        } else if let Some(text) = values.downcast_ref::<arrow_array::LargeStringArray>() {
+            text.iter().flatten().any(|s| s.contains('\0'))
+        } else {
+            false
+        };
+        anyhow::ensure!(!nul, "embedded NUL in pinned DuckDB text result");
+    }
+    Ok(())
+}
+
 fn validate(sources: &Sources) -> anyhow::Result<()> {
     for (name, source) in sources {
         for id in std::iter::once(name).chain(source.schema().fields().iter().map(|f| f.name())) {
@@ -374,21 +406,10 @@ impl Instance {
                 }
                 .into());
             }
-            // Reject infinite and non-ISO dates instead of emitting raw
-            // day counts under a pgwire DATE descriptor (0001 to 9999 CE).
-            for column in batch.columns() {
-                if let Some(days) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
-                    anyhow::ensure!(
-                        days.iter()
-                            .take(take)
-                            .flatten()
-                            .all(|v| (-719_162..=2_932_896).contains(&v)),
-                        "unsupported pinned DuckDB date"
-                    );
-                }
-            }
             let at = Instant::now();
-            rows.extend(record_batch_to_rows(&batch.slice(0, take)));
+            let result = batch.slice(0, take);
+            validate_result(&result)?;
+            rows.extend(record_batch_to_rows(&result));
             conversion += at.elapsed();
             if req.controls.row_limit_mode == RowLimitMode::Truncate
                 && req.controls.max_rows == Some(rows.len())

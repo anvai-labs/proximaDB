@@ -230,8 +230,11 @@ def main():
         "--px-second-port", type=int, help="second empty catalog for the crossover"
     )
     args = parser.parse_args()
-    if args.pg_port == args.px_port:
-        parser.error("two distinct loopback ports required")
+    ports = [args.pg_port, args.px_port]
+    if args.px_second_port is not None:
+        ports.append(args.px_second_port)
+    if len(set(ports)) != len(ports) or any(not 1 <= port <= 65535 for port in ports):
+        parser.error("distinct valid loopback ports required")
     psql = shutil.which("psql")
     if not psql:
         parser.error("psql required")
@@ -241,10 +244,7 @@ def main():
     }
     pins = {}
     if args.fixture:
-        if not args.px_second_port or args.px_second_port in (
-            args.px_port,
-            args.pg_port,
-        ):
+        if args.px_second_port is None:
             parser.error(
                 "--fixture requires a distinct --px-second-port with a fresh catalog"
             )

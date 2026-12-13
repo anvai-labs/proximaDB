@@ -153,7 +153,9 @@ impl VTab for Scan {
         }
         let batch = reader.batch.as_ref().ok_or("missing source batch")?;
         let len = cursor.capacity.min(batch.num_rows() - reader.offset);
-        record_batch_to_duckdb_data_chunk(&batch.slice(reader.offset, len), out)?;
+        let slice = batch.slice(reader.offset, len);
+        super::validate_dates(&slice)?;
+        record_batch_to_duckdb_data_chunk(&slice, out)?;
         reader.offset += len;
         if reader.offset == batch.num_rows() {
             reader.batch = None;
