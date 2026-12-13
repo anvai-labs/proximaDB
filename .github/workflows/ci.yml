@@ -1022,7 +1022,8 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_dup_ratchet.py'
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          # The later release guards rely on Python 3.12 f-string syntax.
+          python-version: "3.12"
       - name: Install YAML parser for QA workflow assertions
         run: python3 -m pip install PyYAML==6.0.3
       - name: Test promotion coverage evidence and required QA jobs
