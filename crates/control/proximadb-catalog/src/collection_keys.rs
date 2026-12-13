@@ -492,6 +492,40 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn duplicate_vacant_target_is_rejected_before_any_move() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let catalog = native_catalog(&tmp).await;
+        let sources = [(id(&["default"], "a"), "51"), (id(&["default"], "b"), "52")];
+        let target = collection_key("x", "acme");
+        for (source, collection_id) in &sources {
+            write_entry(&catalog, source, "x", collection_id, Some("tenant:acme")).await;
+        }
+
+        // Either move alone is valid. The collision exists only in the plan.
+        assert!(!catalog.table_exists(&target).await?);
+        let preview = plan_collection_rekey(&catalog)
+            .await
+            .expect_err("duplicate");
+        let apply = rekey_collection_entries(&catalog)
+            .await
+            .expect_err("duplicate");
+        assert!(preview.to_string().contains("already taken"));
+        assert_eq!(preview.to_string(), apply.to_string());
+        assert!(!catalog.table_exists(&target).await?);
+        for (source, collection_id) in sources {
+            let schema = catalog.get_table(&source).await?;
+            assert_eq!(
+                schema
+                    .properties
+                    .get(COLLECTION_ID_PROPERTY)
+                    .map(String::as_str),
+                Some(collection_id)
+            );
+        }
+        Ok(())
+    }
+
     /// An entry whose owner record is conflicting cannot be placed: the re-key
     /// refuses and moves nothing.
     #[tokio::test]

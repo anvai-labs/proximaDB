@@ -118,6 +118,48 @@ class NormalizeRust(unittest.TestCase):
         self.assertEqual(out["rust:proximadb-storage"], 80.0)
         self.assertEqual(out["rust:proximadb-server"], 80.0)
 
+    def test_bad_line_counts_cannot_hide_in_a_valid_crate_total(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for covered, count in (
+                (True, True), (False, 1), (0, True), (-1, -1), (-1, 5),
+                (3, 2), (1, 0), (0.5, 1), (1, "1"), (None, 3),
+            ):
+                with self.subTest(covered=covered, count=count):
+                    doc = llvm_cov_doc([
+                        (str(root / "src/lib.rs"), 50, 100),
+                        (str(root / "src/other.rs"), covered, count),
+                    ])
+                    path = write_json(tmp=d, name="cov.json", doc=doc)
+                    with self.assertRaises(ratchet.MalformedReport):
+                        ratchet.normalize_rust(path, root)
+
+    def test_malformed_files_cannot_disappear_from_a_valid_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            name = str(root / "src/other.rs")
+            for block in (
+                None, {"files": {}}, {"files": [None]},
+                {"files": [{"filename": name, "summary": None}]},
+                {"files": [{"filename": name, "summary": {"lines": {"count": 2}}}]},
+            ):
+                with self.subTest(block=block):
+                    doc = llvm_cov_doc([(str(root / "src/lib.rs"), 3, 4)])
+                    doc["data"].append(block)
+                    path = write_json(tmp=d, name="cov.json", doc=doc)
+                    with self.assertRaises(ratchet.MalformedReport):
+                        ratchet.normalize_rust(path, root)
+
+    def test_zero_executable_lines_do_not_change_the_crate_total(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            doc = llvm_cov_doc([
+                (str(root / "src/lib.rs"), 3, 4),
+                (str(root / "src/empty.rs"), 0, 0),
+            ])
+            path = write_json(tmp=d, name="cov.json", doc=doc)
+            self.assertEqual(ratchet.normalize_rust(path, root), {"rust:proximadb": 75.0})
+
     def test_absolute_checkout_prefix_does_not_become_a_crate(self):
         # llvm-cov emits absolute paths under the checkout; after making them
         # repo-relative the checkout dir (…/proximaDB/) must not be mistaken

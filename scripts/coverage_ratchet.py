@@ -99,17 +99,30 @@ def normalize_rust(path: Path, workspace_root: Path = Path(".")) -> dict[str, fl
     agg: dict[str, list[int]] = {}  # crate -> [covered, total]
     total_files = 0
     for block in blocks:
-        for f in block.get("files", []):
-            name = f.get("filename", "")
-            lines = f.get("summary", {}).get("lines", {})
-            covered = int(lines.get("covered", 0))
-            total = int(lines.get("count", 0))
+        files = block.get("files") if isinstance(block, dict) else None
+        if not isinstance(files, list):
+            raise MalformedReport(f"{path}: invalid llvm-cov files block")
+        for f in files:
+            name = f.get("filename") if isinstance(f, dict) else None
+            if not isinstance(name, str) or not name:
+                raise MalformedReport(f"{path}: invalid llvm-cov filename")
             rel = _relative(name, workspace_root)
             if rel is None:
                 continue  # outside the workspace: not any component's line
             total_files += 1
             crate = _crate_of(rel)
-            if crate is None or total == 0:
+            if crate is None:
+                continue
+            # Validate each file before summing. Invalid counts can cancel
+            # each other out or produce an apparently valid percentage.
+            summary = f.get("summary")
+            lines = summary.get("lines") if isinstance(summary, dict) else None
+            if not isinstance(lines, dict):
+                raise MalformedReport(f"{path}: missing line summary for {rel}")
+            covered, total = lines.get("covered"), lines.get("count")
+            if type(covered) is not int or type(total) is not int or not 0 <= covered <= total:
+                raise MalformedReport(f"{path}: invalid line counts for {rel}")
+            if total == 0:
                 continue
             slot = agg.setdefault(crate, [0, 0])
             slot[0] += covered
