@@ -1,0 +1,86 @@
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
+use pgdatalake_core::published_reader::VisibleReadError;
+use proximadb_anvai_reader::AnvaiReaderScan;
+use proximadb_execution_contracts::ExecutionOperator;
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+fn expected() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "score",
+        DataType::Int64,
+        true,
+    )]))
+}
+
+#[test]
+fn empty_projection_and_unbounded_retention_fail_before_io() {
+    for (schema, q, b) in [
+        (expected(), 0, 1024),
+        (expected(), 1, 0),
+        (Arc::new(Schema::empty()), 1, 1024),
+    ] {
+        assert!(AnvaiReaderScan::new(schema, q, b, |_| unreachable!()).is_err());
+    }
+}
+#[test]
+fn no_demand_no_open_and_no_second_attempt() {
+    let (tx, rx) = mpsc::channel();
+    let op = AnvaiReaderScan::new(expected(), 1, 1024, move |_| {
+        tx.send(()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
+    drop(cursor);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(block_on(op.execute(stream::empty().boxed())).is_err());
+}
+#[test]
+fn only_source_and_grant_errors_are_terminal_and_redacted() {
+    let op = AnvaiReaderScan::new(expected(), 1, 1024, |_| {
+        Err(VisibleReadError::PermissionDenied(
+            "detail-to-redact".into(),
+        ))
+    })
+    .unwrap();
+    block_on(async {
+        let prior =
+            stream::once(async { Ok(arrow_array::RecordBatch::new_empty(expected())) }).boxed();
+        assert!(op.execute(prior).await.is_err());
+        let mut cursor = op.execute(stream::empty().boxed()).await.unwrap();
+        let err = cursor.try_next().await.unwrap_err().to_string();
+        assert!(!err.contains("detail-to-redact"));
+        assert!(cursor.next().await.is_none());
+    });
+}
+#[test]
+fn drop_interrupts_a_pending_pull() {
+    let (tx, rx) = mpsc::channel();
+    let (done, join) = mpsc::channel();
+    let op = AnvaiReaderScan::new(expected(), 1, 1024, move |host| {
+        let token = host.limits().cancellation;
+        tx.send(()).unwrap();
+        for _ in 0..5000 {
+            if token.is_cancelled() {
+                done.send(()).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
+    block_on(async {
+        assert!(futures::poll!(cursor.next()).is_pending());
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(cursor);
+    join.recv_timeout(Duration::from_secs(6)).unwrap();
+}
