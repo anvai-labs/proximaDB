@@ -67,6 +67,15 @@ class QaGateSummaryWiring(unittest.TestCase):
         components = args[args.index("--require-components") + 1].split(",")
         self.assertIn("rust:proximadb", components)
 
+    def test_coverage_comparison_is_an_unconditional_step(self):
+        steps = self.jobs["rust-coverage-ratchet"]["steps"]
+        comparisons = [s for s in steps if "coverage_ratchet.py check" in s.get("run", "")]
+        self.assertEqual(len(comparisons), 1)
+        step = comparisons[0]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        self.assertTrue(step["run"].strip().startswith("python3 scripts/coverage_ratchet.py check "))
+
     def test_needs_covers_every_other_job(self):
         needs = set(self.summary["needs"])
         self.assertEqual(

@@ -158,6 +158,30 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
             .await?;
     }
 
+    // Preview opens the same recovery-capable WAL as apply. Neither may
+    // touch the local metadata root or object-store WAL while the server owns it.
+    #[cfg(unix)]
+    {
+        use proximadb_runtime_common::{AccessMode, FileLockSet};
+        let mut remote = config(&tmp);
+        remote.storage.metadata_url = "memory:///catalog".into();
+        for (offline, root) in [
+            (config(&tmp), tmp.path().join("metadata")),
+            (remote, tmp.path().to_owned()),
+        ] {
+            let _lease = FileLockSet::acquire([root], AccessMode::Exclusive)?;
+            for dry_run in [true, false] {
+                let error =
+                    proximadb::services::collection::catalog_rekey::rekey_collection_catalog(
+                        &offline, dry_run,
+                    )
+                    .await
+                    .expect_err("an owned catalog cannot be migrated");
+                assert!(error.to_string().contains("lock catalog root"), "{error}");
+            }
+        }
+    }
+
     // A dry run lists it and moves nothing.
     let planned = proximadb::services::collection::catalog_rekey::rekey_collection_catalog(
         &config(&tmp),

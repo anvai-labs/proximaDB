@@ -625,23 +625,19 @@ jobs:
           cargo llvm-cov nextest --lib --no-report -p proximadb
           cargo llvm-cov report --json --output-path /tmp/llvm-cov.json
           python3 scripts/coverage_ratchet.py normalize --rust /tmp/llvm-cov.json -o /tmp/rust-current.json
-          # Seed the baseline if absent (first run), else ratchet-check.
-          if python3 -c "import json,sys; d=json.load(open('docs/_internal/roadmap/COVERAGE_BASELINE.json')); sys.exit(0 if any(k.startswith('rust:') for k in d) else 1)"; then
-            python3 scripts/coverage_ratchet.py check \
-              --baseline docs/_internal/roadmap/COVERAGE_BASELINE.json \
-              --current /tmp/rust-current.json \
-              --require-components rust:proximadb
-          else
-            echo "::warning::no rust baseline yet — emitting current as artifact to seed it"
-            cp /tmp/rust-current.json rust-coverage-seed.json
-          fi
+      - name: Require a measured root crate against the committed baseline
+        run: >-
+          python3 scripts/coverage_ratchet.py check
+          --baseline docs/_internal/roadmap/COVERAGE_BASELINE.json
+          --current /tmp/rust-current.json
+          --require-components rust:proximadb
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: rust-coverage
           path: |
             /tmp/llvm-cov.json
-            rust-coverage-seed.json
+            /tmp/rust-current.json
           if-no-files-found: ignore
 
   # ============================================================================

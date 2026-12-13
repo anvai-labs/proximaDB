@@ -170,19 +170,22 @@ def normalize_sdk(path: Path) -> dict[str, float]:
     pct = totals.get("percent_covered")
     covered = totals.get("covered_lines")
     missing = totals.get("missing_lines")
+    statements = totals.get("num_statements")
+    counts = (statements, covered, missing)
+    if any(n is not None and (type(n) is not int or n < 0) for n in counts):
+        raise MalformedReport(f"{path}: invalid coverage counts")
+    total = covered + missing if covered is not None and missing is not None else None
+    if statements == 0 or total == 0:
+        raise MalformedReport(f"{path}: zero coverage denominator — no measurable lines")
     if pct is None:
-        if covered is None or missing is None:
+        if total is None:
             raise MalformedReport(
                 f"{path}: coverage totals carry neither percent_covered nor "
                 "covered_lines/missing_lines"
             )
-        total = int(covered) + int(missing)
-        if total == 0:
-            raise MalformedReport(
-                f"{path}: zero coverage denominator — no measurable lines were "
-                "executed; this report is not evidence of coverage"
-            )
-        pct = _pct(int(covered), total)
+        pct = _pct(covered, total)
+    if type(pct) not in (int, float) or not 0 <= pct <= 100:
+        raise MalformedReport(f"{path}: invalid coverage percentage")
     return {"sdk:proximadb-python": round(float(pct), 2)}
 
 
@@ -194,7 +197,7 @@ def _load_map(path: Path, what: str) -> dict[str, float]:
     except OSError as e:
         raise MalformedReport(f"{path}: {what} unreadable ({e})") from e
     if not isinstance(doc, dict) or not all(
-        isinstance(v, (int, float)) for v in doc.values()
+        type(v) in (int, float) and 0 <= v <= 100 for v in doc.values()
     ):
         raise MalformedReport(f"{path}: {what} must be a {{component: pct}} object")
     return doc
@@ -237,6 +240,10 @@ def cmd_check(args) -> int:
         return 2
 
     required = [c.strip() for c in (args.require_components or "").split(",") if c.strip()]
+    unseeded = sorted(set(required) - set(baseline))
+    if unseeded:
+        print(f"coverage check: required component(s) absent from baseline: {unseeded}")
+        return 1
     regressions, new_below, missing_required = [], [], []
     missing = sorted(set(baseline) - set(current))
     warnings = []

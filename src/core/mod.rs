@@ -36,6 +36,8 @@ pub mod config;
 /// Configuration loading from files and environment
 pub mod config_loader;
 
+pub mod data_dir;
+
 /// Dynamic configuration reloading for production deployments
 pub mod config_reloader;
 
