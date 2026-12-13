@@ -113,6 +113,11 @@ enum Commands {
         #[arg(short, long)]
         data_dir: Option<PathBuf>,
 
+        /// Confirm one legacy pgwire backing pair by collection id and SQL
+        /// table object id. Repeat per verified pair. SystemCatalog only.
+        #[arg(long, value_name = "COLLECTION_ID:TABLE_OID")]
+        adopt_pgwire: Vec<String>,
+
         /// Validate and list moves without renaming entries. Normal catalog
         /// startup can initialize storage or update catalog metadata.
         #[arg(long)]
@@ -229,7 +234,11 @@ async fn main() -> Result<()> {
             collection,
             to_version,
         } => run_rollback(&collection, to_version, &cli.config).await,
-        Commands::RekeyCollections { data_dir, dry_run } => {
+        Commands::RekeyCollections {
+            data_dir,
+            dry_run,
+            adopt_pgwire,
+        } => {
             let path = cli
                 .config
                 .to_str()
@@ -238,7 +247,7 @@ async fn main() -> Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
             proximadb::core::data_dir::apply_data_dir_override(&mut config, data_dir.as_deref());
-            for line in rekey_collections(&config, dry_run).await? {
+            for line in rekey_collections(&config, dry_run, &adopt_pgwire).await? {
                 info!("{line}");
             }
             Ok(())
@@ -252,14 +261,36 @@ async fn main() -> Result<()> {
 async fn rekey_collections(
     config: &proximadb::core::config::Config,
     dry_run: bool,
+    adopt_pgwire: &[String],
 ) -> Result<Vec<String>> {
+    let mut approvals = std::collections::HashMap::new();
+    for pair in adopt_pgwire {
+        let (id, oid) = pair
+            .split_once(':')
+            .context("expected COLLECTION_ID:TABLE_OID")?;
+        let collection = id.parse::<u64>().context("invalid collection id")?;
+        let table = oid.parse::<u64>().context("invalid table object id")?;
+        anyhow::ensure!(
+            collection != 0 && table != 0 && collection != table,
+            "expected two distinct positive ids"
+        );
+        anyhow::ensure!(
+            approvals.insert(collection.to_string(), table).is_none(),
+            "duplicate pgwire approval for {id}"
+        );
+    }
     let entries =
-        proximadb::services::collection::catalog_rekey::rekey_collection_catalog(config, dry_run)
-            .await?;
+        proximadb::services::collection::catalog_rekey::rekey_collection_catalog_with_pgwire(
+            config, dry_run, &approvals,
+        )
+        .await?;
     let verb = if dry_run { "would move" } else { "moved" };
     let mut lines: Vec<String> = entries
         .iter()
-        .map(|entry| format!("{verb}: {entry}"))
+        .map(|entry| match approvals.get(&entry.collection_id) {
+            Some(oid) => format!("{verb}: {entry} (adopt into SQL table {oid})"),
+            None => format!("{verb}: {entry}"),
+        })
         .collect();
     lines.push(format!(
         "{} collection entr{} {verb}",
