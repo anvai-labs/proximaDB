@@ -1924,9 +1924,13 @@ impl ExecNode for HashJoinExec {
                 .map(|(l_idx, _r)| l[*l_idx].clone())
                 .collect();
             let key = GroupKey::from_values(&key_vals)?;
+            // GROUP BY and set operators group NULLs. For an equijoin,
+            // any NULL component prevents a TRUE match. Keep build-side
+            // NULL rows in the table for the RIGHT/FULL unmatched drain.
             let matches = self
                 .build_table
                 .as_ref()
+                .filter(|_| !key_vals.iter().any(|v| matches!(v, ProximaValue::Null)))
                 .and_then(|t| t.get(&key))
                 .cloned()
                 .unwrap_or_default();
@@ -3526,6 +3530,59 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         assert_right_join_rows(&collect(&mut *exec).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_schema_null_keys_are_unmatched_on_both_sides() {
+        let input = || {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value: ProximaValue::Null,
+                    ty: ProximaType::Int64,
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new(
+                    "k",
+                    ProximaType::Int64,
+                    true,
+                )]),
+            })
+        };
+        let key = |ordinal| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })
+        };
+        let f = VecReaderFactory::new();
+        for (kind, expected) in [
+            (JoinKind::Full, 2),
+            (JoinKind::Inner, 0),
+            (JoinKind::Semi, 0),
+            (JoinKind::Anti, 1),
+            (JoinKind::Left, 1),
+            (JoinKind::Right, 1),
+        ] {
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(),
+                    right: input(),
+                    kind,
+                    strategy,
+                    on: Some(Expr::bin(BinaryOp::Eq, key(0), key(1))),
+                };
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                assert_eq!(rows.len(), expected, "{kind:?} {strategy:?}");
+            }
+        }
     }
 
     #[tokio::test]

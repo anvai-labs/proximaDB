@@ -1130,6 +1130,42 @@ fn walked_to_operators(walked: Walked) -> (Vec<Box<dyn ExecutionOperator>>, Opti
     (operators, limit)
 }
 
+/// Pipeline projections select Arrow arrays by ordinal. Restore the
+/// planner's aliases and nullability without dropping field metadata.
+fn join_input_fields(
+    input: &Walked,
+    planned: &RelationalSchema,
+) -> Result<Vec<Arc<Field>>, ExecutionError> {
+    // Limits are applied after pipeline execution. A join runs two
+    // operator chains directly and cannot apply a child limit there.
+    if input.limit.is_some() || input.cur_schema.fields().len() != planned.columns.len() {
+        return Err(ExecutionError::NotImplemented(
+            "native join requires an unlimited input with the planned width".into(),
+        ));
+    }
+    input
+        .cur_schema
+        .fields()
+        .iter()
+        .zip(&planned.columns)
+        .map(|(field, column)| {
+            if field.data_type() != &proxima_type_to_arrow(&column.ty) {
+                return Err(ExecutionError::NotImplemented(
+                    "native join input type differs from its planned type".into(),
+                ));
+            }
+            let mut field = field.clone();
+            if field.name() != &column.name {
+                Arc::make_mut(&mut field).set_name(column.name.clone());
+            }
+            if field.is_nullable() != column.nullable {
+                Arc::make_mut(&mut field).set_nullable(column.nullable);
+            }
+            Ok(field)
+        })
+        .collect()
+}
+
 /// Lower a `PhysicalPlan::Join` into a two-pipeline `LoweredPipeline` (build +
 /// probe) using the #779 `HashJoinBuildOperator`/`HashJoinProbeOperator`.
 fn lower_join(
@@ -1167,7 +1203,9 @@ fn lower_join(
 
     // Equi-key extraction: ON is an AND-conjunction of `col = col` in
     // concatenated left++right schema space (left: 0..L-1, right: L..L+R-1).
-    let left_width = left.output_schema().columns.len();
+    let left_planned = left.output_schema();
+    let right_planned = right.output_schema();
+    let left_width = left_planned.columns.len();
     let equi_keys = on
         .as_ref()
         .and_then(|e| extract_equi_keys(e, left_width))
@@ -1178,9 +1216,24 @@ fn lower_join(
         ));
     }
 
+    // The native hash kernel compares encoded bytes. Implicit coercions
+    // (e.g. INT32 = INT64) require the relational executor.
+    for &(l, r) in &equi_keys {
+        match (left_planned.columns.get(l), right_planned.columns.get(r)) {
+            (Some(a), Some(b)) if a.ty == b.ty => {}
+            _ => {
+                return Err(ExecutionError::NotImplemented(
+                    "native join requires matching bound key types".into(),
+                ));
+            }
+        }
+    }
+
     // Walk both subtrees.
     let left_walked = walk(left, scan_ctx)?;
     let right_walked = walk(right, scan_ctx)?;
+    let left_fields = join_input_fields(&left_walked, &left_planned)?;
+    let right_fields = join_input_fields(&right_walked, &right_planned)?;
     let left_schema = left_walked.cur_schema.clone();
     let right_schema = right_walked.cur_schema.clone();
     let (left_ops, _) = walked_to_operators(left_walked);
@@ -1202,8 +1255,8 @@ fn lower_join(
         },
     };
     let out_fields = kind.output_columns(
-        left_schema.fields().to_vec(),
-        || right_schema.fields().to_vec(),
+        left_fields,
+        || right_fields,
         |field| Arc::make_mut(field).set_nullable(true),
     );
     let output_columns = (0..left_schema.fields().len())
@@ -1411,18 +1464,17 @@ fn walk_inner(plan: &PhysicalPlan, scan_ctx: Option<&ScanCtx>) -> Result<Walked,
         PhysicalPlan::Filter { input, predicate } => {
             let mut w = walk(input, scan_ctx)?;
             let p = PhysExpr::lower(predicate)?;
-            // Fuse into a trailing FilterProject (AND-merge the predicate), else push.
-            let fuse = matches!(w.ops.last(), Some(OpSpec::FilterProject { .. }));
-            if fuse {
-                if let Some(OpSpec::FilterProject {
-                    predicate: pred, ..
-                }) = w.ops.last_mut()
-                {
-                    *pred = Some(match pred.take() {
-                        Some(existing) => PhysExpr::And(Box::new(existing), Box::new(p)),
-                        None => p,
-                    });
-                }
+            // A predicate above a projection uses the projected ordinals.
+            // FilterProject evaluates its predicate before changing ordinals.
+            if let Some(OpSpec::FilterProject {
+                predicate: pred,
+                projection: None,
+            }) = w.ops.last_mut()
+            {
+                *pred = Some(match pred.take() {
+                    Some(existing) => PhysExpr::And(Box::new(existing), Box::new(p)),
+                    None => p,
+                });
             } else {
                 w.ops.push(OpSpec::FilterProject {
                     predicate: Some(p),
@@ -2602,6 +2654,50 @@ mod tests {
         );
     }
 
+    async fn check_join_filter_after_projection(mut plan: PhysicalPlan) {
+        use proximadb_relational_algebra::JoinKind;
+        use proximadb_relational_types::{ColumnInfo, ColumnRef};
+
+        // The join's right keys are [2, 3, 4]. Only left key 1 should survive
+        // the filter, so the LEFT JOIN must return exactly (1, NULL).
+        let PhysicalPlan::Join { left, kind, .. } = &mut plan else {
+            unreachable!()
+        };
+        *kind = JoinKind::Left;
+        let key = |ordinal| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty: ProximaType::Int64,
+                nullable: false,
+            })
+        };
+        let literal = |v| Expr::literal(ProximaValue::Int64(v));
+        let values = PhysicalPlan::Values {
+            output_schema: RelationalSchema::new(vec![
+                ColumnInfo::new("other", ProximaType::Int64, false),
+                ColumnInfo::new("k", ProximaType::Int64, false),
+            ]),
+            rows: vec![vec![literal(1), literal(0)], vec![literal(9), literal(1)]],
+        };
+        **left = PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Project {
+                input: Box::new(values),
+                outputs: vec![NamedExpr::new("k", key(1))],
+            }),
+            predicate: Expr::bin(BinaryOp::Eq, key(0), literal(1)),
+        };
+        let lowered = lower_physical(&plan, None).unwrap();
+        let batches = execute_pipeline(&lowered).await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let batch = batches.iter().find(|b| b.num_rows() == 1).unwrap();
+        assert_eq!(
+            cell_value(batch.column(0).as_ref(), 0).unwrap(),
+            ProximaValue::Int64(1)
+        );
+        assert!(batch.column(1).is_null(0));
+    }
+
     #[tokio::test]
     async fn join_routes_through_lower_physical() {
         use proximadb_relational_algebra::{JoinKind, JoinSide, JoinStrategy};
@@ -2705,6 +2801,8 @@ mod tests {
             "expected matched pairs (2,2) + (3,3), got {pairs:?}"
         );
 
+        check_join_filter_after_projection(plan.clone()).await;
+
         // Both input keys are required. Only a padded side can emit NULL.
         for build_side in [JoinSide::Right, JoinSide::Left] {
             for (join, padded) in [
@@ -2735,6 +2833,83 @@ mod tests {
                 }
             }
         }
+        check_join_inputs(plan).await;
+    }
+
+    async fn check_join_inputs(mut plan: PhysicalPlan) {
+        use proximadb_relational_algebra::{JoinKind, JoinSide, JoinStrategy, NamedExpr};
+        let PhysicalPlan::Join { kind, strategy, .. } = &mut plan else {
+            unreachable!()
+        };
+        *kind = JoinKind::Left;
+        *strategy = JoinStrategy::Hash {
+            build_side: JoinSide::Right,
+        };
+        for limit_left in [true, false] {
+            let mut limited = plan.clone();
+            let PhysicalPlan::Join { left, right, .. } = &mut limited else {
+                unreachable!()
+            };
+            let side = if limit_left { left } else { right };
+            **side = PhysicalPlan::Limit {
+                input: side.clone(),
+                offset: 0,
+                limit: Some(1),
+            };
+            assert!(matches!(
+                lower_physical(&limited, None),
+                Err(ExecutionError::NotImplemented(_))
+            ));
+        }
+        let mut mixed = plan.clone();
+        let PhysicalPlan::Join {
+            left,
+            on: Some(Expr::BinaryOp { left: key, .. }),
+            ..
+        } = &mut mixed
+        else {
+            unreachable!()
+        };
+        **left = PhysicalPlan::Values {
+            output_schema: RelationalSchema::new(vec![
+                proximadb_relational_types::ColumnInfo::new("k", ProximaType::Int32, false),
+            ]),
+            rows: vec![vec![Expr::Literal {
+                value: ProximaValue::Int32(2),
+                ty: ProximaType::Int32,
+            }]],
+        };
+        let Expr::Column(col) = key.as_mut() else {
+            unreachable!()
+        };
+        col.ty = ProximaType::Int32;
+        assert!(matches!(
+            lower_physical(&mixed, None),
+            Err(ExecutionError::NotImplemented(_))
+        ));
+
+        let PhysicalPlan::Join {
+            left,
+            on: Some(Expr::BinaryOp { left: key, .. }),
+            ..
+        } = &mut plan
+        else {
+            unreachable!()
+        };
+        **left = PhysicalPlan::Project {
+            input: left.clone(),
+            outputs: vec![NamedExpr::new("left_alias", *key.clone())],
+        };
+        let Expr::Column(col) = key.as_mut() else {
+            unreachable!()
+        };
+        col.name = "left_alias".to_owned();
+        let lowered = lower_physical(&plan, None).unwrap();
+        let batches = execute_pipeline(&lowered).await.unwrap();
+        assert_eq!(
+            batches[0].schema(),
+            relational_schema_to_arrow(&plan.output_schema())
+        );
     }
 
     // --- PAX Scan through lower_physical (Phase 2.5 wiring) ---
