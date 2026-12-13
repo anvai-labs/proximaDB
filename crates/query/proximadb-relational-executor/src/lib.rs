@@ -427,7 +427,9 @@ fn build_executor_inner<F: ReaderFactory>(
         } => {
             let l = build_executor(*left, factory, ctx)?;
             let r = build_executor(*right, factory, ctx)?;
-            Box::new(SetOpExec::new(l, r, op, all))
+            let mut set = SetOpExec::new(l, r, op, all);
+            set.cancel = ctx.cancellation_flag.clone();
+            Box::new(set)
         }
     };
     let _ = (DistinctStrategy::Hash, SortStrategy::InMemory); // silence "imported but only matched in path"
@@ -1200,8 +1202,14 @@ impl ExecNode for UnionExec {
 // SetOpExec (INTERSECT / EXCEPT)
 // =========================================================================
 
-/// Binary set operation. Materialises the RIGHT input as a per-row-key count
-/// map at `open`, then streams the LEFT input deciding emission per row. Output
+mod set_counts;
+use set_counts::RightCounts;
+
+#[cfg(test)]
+mod set_tests;
+
+/// Binary set operation. Counts right keys in runs or a hash index at
+/// `open`, then streams the left input consuming matches per row. Output
 /// schema = left's. Set membership uses the same full-row [`GroupKey`] as
 /// `DISTINCT`/`UNION`, so the same nested-type limitation applies.
 ///
@@ -1217,11 +1225,10 @@ pub struct SetOpExec {
     all: bool,
     schema: RelationalSchema,
     /// Per-key occurrence count on the right (built at `open`).
-    right_counts: HashMap<GroupKey, u64>,
-    /// Distinct cases: keys already emitted (emit each at most once).
+    right_counts: RightCounts,
+    /// Only EXCEPT DISTINCT needs to remember absent keys.
     emitted: HashSet<GroupKey>,
-    /// ALL (multiset) cases: how many left rows of each key we've seen so far.
-    left_seen: HashMap<GroupKey, u64>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SetOpExec {
@@ -1233,10 +1240,46 @@ impl SetOpExec {
             op,
             all,
             schema,
-            right_counts: HashMap::new(),
+            right_counts: RightCounts::default(),
             emitted: HashSet::new(),
-            left_seen: HashMap::new(),
+            cancel: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.right_counts = RightCounts::default();
+        self.emitted = HashSet::new();
+    }
+
+    async fn build_right(&mut self) -> Result<RightCounts, ExecError> {
+        let mut counts = RightCounts::default();
+        while let Some(row) = self.right.next_row().await? {
+            counts
+                .insert(GroupKey::from_row(&row)?, self.cancel.as_deref())
+                .await?;
+        }
+        Ok(counts)
+    }
+
+    async fn emit(&mut self, key: GroupKey) -> Result<bool, ExecError> {
+        let remaining = self
+            .right_counts
+            .find(&key, self.cancel.as_deref())
+            .await?
+            .filter(|n| **n > 0);
+        Ok(match (self.op, self.all, remaining) {
+            (SetOpKind::Intersect, false, Some(n)) => {
+                *n = 0;
+                true
+            }
+            (SetOpKind::Except, false, None) => self.emitted.insert(key),
+            (_, false, _) => false,
+            (op, true, Some(n)) => {
+                *n -= 1;
+                op == SetOpKind::Intersect
+            }
+            (op, true, None) => op == SetOpKind::Except,
+        })
     }
 }
 
@@ -1247,52 +1290,36 @@ impl ExecNode for SetOpExec {
     }
 
     async fn open(&mut self) -> Result<(), ExecError> {
-        self.right_counts.clear();
-        self.emitted.clear();
-        self.left_seen.clear();
-        // Drain the RIGHT input into a per-key count map, then close it.
+        self.reset();
         self.right.open().await?;
-        while let Some(row) = self.right.next_row().await? {
-            let key = GroupKey::from_row(&row)?;
-            *self.right_counts.entry(key).or_insert(0) += 1;
-        }
-        let _ = self.right.close().await;
-        // Stream the LEFT input.
-        self.left.open().await
+        let built = self.build_right().await;
+        let closed = self.right.close().await;
+        let counts = built?;
+        closed?;
+        self.left.open().await?;
+        self.right_counts = counts;
+        Ok(())
     }
 
     async fn next_row(&mut self) -> Result<Option<RelationalRow>, ExecError> {
+        // A dropped probe may have consumed the final left row before the
+        // conversion yielded. Keep the interruption visible even at EOF.
+        if matches!(self.right_counts, RightCounts::Interrupted) {
+            return Err(ExecError::Cancelled);
+        }
         loop {
             let Some(row) = self.left.next_row().await? else {
                 return Ok(None);
             };
-            let key = GroupKey::from_row(&row)?;
-            let right_count = self.right_counts.get(&key).copied().unwrap_or(0);
-            let emit = match (self.op, self.all) {
-                // Distinct: emit each qualifying key at most once.
-                (SetOpKind::Intersect, false) => right_count > 0 && self.emitted.insert(key),
-                (SetOpKind::Except, false) => right_count == 0 && self.emitted.insert(key),
-                // Multiset: count left occurrences and compare against the right count.
-                (SetOpKind::Intersect, true) => {
-                    let c = self.left_seen.entry(key).or_insert(0);
-                    *c += 1;
-                    *c <= right_count // emit up to min(left, right)
-                }
-                (SetOpKind::Except, true) => {
-                    let c = self.left_seen.entry(key).or_insert(0);
-                    *c += 1;
-                    *c > right_count // suppress the first `right_count`, emit the rest
-                }
-            };
-            if emit {
+            if self.emit(GroupKey::from_row(&row)?).await? {
                 return Ok(Some(row));
             }
         }
     }
 
     async fn close(&mut self) -> Result<(), ExecError> {
-        let _ = self.left.close().await;
-        Ok(())
+        self.reset();
+        self.left.close().await
     }
 }
 
@@ -2516,10 +2543,12 @@ fn numeric_to_f64(v: &ProximaValue) -> Result<f64, ExecError> {
 /// bit pattern so NaN == NaN (acceptable for grouping); nested
 /// types (Json, Array, Map, Struct, vectors) error out — MVP
 /// declines to define group equality for them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+// Internal run ordering must agree with grouping equality, including float
+// bits and time units. Never use this for ORDER BY or scalar comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct GroupKey(Vec<KeyComponent>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum KeyComponent {
     Null,
     Boolean(bool),
