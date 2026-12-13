@@ -3601,6 +3601,42 @@ mod tests {
             e.open().await.unwrap();
             assert_eq!(collect(&mut *e).await.unwrap().len(), expected);
         }
+        // A float in a separate conjunct can force scalar evaluation.
+        // It must not change the precision of the integer pair.
+        let pair = |a, b, av, bv| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::literal(av), Expr::literal(bv)]],
+                output_schema: RelationalSchema::new(vec![
+                    ColumnInfo::new("k", a, false),
+                    ColumnInfo::new("v", b, false),
+                ]),
+            })
+        };
+        let mixed = Expr::bin(
+            BinaryOp::And,
+            Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(2, T::UInt64)),
+            Expr::bin(BinaryOp::Eq, col(1, T::Int32), col(3, T::Float64)),
+        );
+        let picked =
+            proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&mixed));
+        for strategy in [picked, strategy] {
+            for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+                let plan = PhysicalPlan::Join {
+                    left: pair(T::Int64, T::Int32, V::Int64(1_i64 << 53), V::Int32(1)),
+                    right: pair(T::UInt64, T::Float64, V::UInt64(right), V::Float64(1.0)),
+                    on: Some(mixed.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?}"
+                );
+            }
+        }
         for (ty, left, right, expected) in [
             (T::Int64, V::Int64(0), 0.0, 1),
             (T::Int64, V::Int64(1), 1.0, 1),

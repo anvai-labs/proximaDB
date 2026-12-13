@@ -1130,15 +1130,46 @@ fn walked_to_operators(walked: Walked) -> (Vec<Box<dyn ExecutionOperator>>, Opti
     (operators, limit)
 }
 
+/// Arrow comparisons impose a total order on floats. A signed zero or NaN
+/// can therefore change filter membership before the scalar-equivalent join.
+/// Restrict the opt-in path to proven comparisons, including nested filters.
+fn join_filter_supported(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } => true,
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr,
+        }
+        | Expr::IsNull { expr, .. } => join_filter_supported(expr),
+        Expr::BinaryOp { op, left, right } => {
+            let compatible = if op.is_comparison() {
+                let ty = left.result_type();
+                ty == right.result_type()
+                    && !matches!(
+                        ty,
+                        ProximaType::Float16 | ProximaType::Float32 | ProximaType::Float64
+                    )
+            } else {
+                op.is_logical()
+            };
+            compatible && join_filter_supported(left) && join_filter_supported(right)
+        }
+        _ => false,
+    }
+}
+
 /// PAX zone maps only narrow the block set. A join must not consume
 /// unverified rows when a lookup, pushed filter or scan cap is required.
+/// Keep aggregate inputs on the row path while grouped extrema use f64.
 fn check_join_source(mut input: &PhysicalPlan) -> Result<(), ExecutionError> {
     use proximadb_relational_planner::ScanAccess;
     loop {
         match input {
-            PhysicalPlan::Filter { input: child, .. }
-            | PhysicalPlan::Project { input: child, .. }
-            | PhysicalPlan::Aggregate { input: child, .. } => input = child,
+            PhysicalPlan::Filter {
+                input: child,
+                predicate,
+            } if join_filter_supported(predicate) => input = child,
+            PhysicalPlan::Project { input: child, .. } => input = child,
             PhysicalPlan::Values { .. }
             | PhysicalPlan::Scan {
                 predicate: None,
@@ -1959,6 +1990,51 @@ mod tests {
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
     use futures::StreamExt;
+
+    #[test]
+    fn join_declines_inexact_filter_and_aggregate_inputs() {
+        use proximadb_relational_algebra::NamedAggregate;
+        use proximadb_relational_planner::AggregateStrategy;
+        use proximadb_relational_types::ColumnInfo;
+        let input = |ty: ProximaType, values: Vec<ProximaValue>| {
+            Box::new(PhysicalPlan::Values {
+                rows: values.into_iter().map(|v| vec![Expr::literal(v)]).collect(),
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new("k", ty, false)]),
+            })
+        };
+        let source = input(ProximaType::Float64, vec![ProximaValue::Float64(-0.0)]);
+        let col = Expr::column(source.output_schema().resolve_column("k").unwrap());
+        for op in [BinaryOp::Eq, BinaryOp::NotEq, BinaryOp::Lt] {
+            let cmp = Expr::bin(op, col.clone(), Expr::literal(ProximaValue::Float64(0.0)));
+            for predicate in [cmp.clone(), Expr::unary(UnaryOp::Not, cmp)] {
+                let filtered = PhysicalPlan::Filter {
+                    input: source.clone(),
+                    predicate,
+                };
+                assert!(matches!(
+                    check_join_source(&filtered),
+                    Err(ExecutionError::NotImplemented(_))
+                ));
+            }
+        }
+        let k = 1_i64 << 53;
+        let source = input(
+            ProximaType::Int64,
+            vec![ProximaValue::Int64(k + 1), ProximaValue::Int64(k)],
+        );
+        let arg = Expr::column(source.output_schema().resolve_column("k").unwrap());
+        let grouped = PhysicalPlan::Aggregate {
+            input: source,
+            group_by: vec![],
+            aggregates: vec![NamedAggregate::new("min_k", AggregateExpr::Min { arg })],
+            having: None,
+            strategy: AggregateStrategy::Hash,
+        };
+        assert!(matches!(
+            check_join_source(&grouped),
+            Err(ExecutionError::NotImplemented(_))
+        ));
+    }
 
     #[test]
     fn aggregate_numeric_conversion_preserves_rejected_types() {
