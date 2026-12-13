@@ -110,7 +110,7 @@ async fn failure_releases_source_and_limits_apply() {
 #[tokio::test]
 async fn identity_namespace_and_connection_scope() {
     let session = PinnedSession::default();
-    let mut owner = OwnedPortIdentity::default();
+    let mut owner = proximadb_runtime::PortIdentity::for_tenant("tenant-a").into_owned();
     owner.subject = Some("sam".into());
     let run = |owner, ns| {
         session.execute(
@@ -130,8 +130,13 @@ async fn identity_namespace_and_connection_scope() {
     run(owner.clone(), "public").await.unwrap();
     let second = slot();
     assert!(!Arc::ptr_eq(&first, &second));
-    run(owner, "other").await.unwrap();
-    assert!(!Arc::ptr_eq(&second, &slot()));
+    let mut other = proximadb_runtime::PortIdentity::for_tenant("tenant-b").into_owned();
+    other.subject = owner.subject.clone();
+    run(other.clone(), "public").await.unwrap();
+    let third = slot();
+    assert!(!Arc::ptr_eq(&second, &third));
+    run(other, "other").await.unwrap();
+    assert!(!Arc::ptr_eq(&third, &slot()));
 }
 
 #[tokio::test]
