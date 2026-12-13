@@ -9,6 +9,8 @@ pub mod datafusion_bridge;
 pub mod datafusion_engine;
 #[cfg(feature = "duckdb")]
 pub mod duckdb_engine;
+#[cfg(feature = "duckdb")]
+pub(crate) mod duckdb_pinned;
 pub mod engine;
 
 pub mod executor;

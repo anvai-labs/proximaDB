@@ -1,0 +1,118 @@
+= Pinned Iceberg execution with DuckDB over pgwire
+
+== Objective
+
+Separate SQL execution from session setup, catalog work and storage. Test whether a retained DuckDB instance with a fresh connection per request can consume the same authorized Arrow scans as DataFusion. Keep ADR-059's default unchanged. This is a controlled qualification mode for trusted benchmark SQL only.
+
+== Contract
+
+. Scope reuse to one physical pgwire connection, one complete port identity and namespace. Recreate the database on scope changes. Never pool a catalog across users.
+. Apply the existing external table admission, case, namespace, mixed-source and policy checks first. Keep prepared queries on the existing Describe-compatible path. Bind each referenced table to its current inventory on every request. Bound parallel catalog work. Do not register URLs, credentials, unsigned extensions or cached views.
+. Present just the bound sources to the executor through a private, request-scoped table function. Deliver projected Arrow batches lazily. Read the projected columns after source visibility, preserve zero-column row counts and handle repeat scans independently. Reject unsupported inputs. Check cancellation and output limits. Drop the statement connection and all source references on every exit.
+. An attempted DuckDB query must return a DuckDB result or error. Do not retry on a different engine and report it as a DuckDB success. Attribute bind, instance creation, view registration, SQL, result conversion and client wall time separately. Do not infer object requests from latency.
+
+== Comparison protocol
+
+Use distinct valid loopback ports for PostgreSQL and each supplied ProximaDB endpoint.
+Omit the second ProximaDB port only when reusing a preconfigured server without fixture creation.
+
+Use identical immutable metadata URIs and snapshot IDs, one unmodified SQL stream, one psql build, loopback TCP, the same client flags, session count, fetch mode, null format, result serialization, threads and memory targets. Collect planning and data access as part of client-visible latency. Record session setup separately and include it in end-to-end wall. Isolate engine startup from client wall on both sides. Count all attempts and compare the entire result. Report request one and subsequent requests separately. Counterbalance run order for diagnostic probes. Preserve single-pass SF1 artifacts. Reject rankings when SQL, answers, source selection, cache state, transport or timing definitions differ. Full-suite reruns need a new measurement window.
+
+Compare three questions independently.
+
+* Retain the same DuckDB library, Iceberg reader, credentials, SQL and inputs while varying instance, connection and view lifetime. This isolates lifetime costs within one reader.
+* Compare PostgreSQL with pg_duckdb to ProximaDB with DuckDB over pgwire. This measures the whole service path. Report any reader, authorization, resource or extension differences.
+* Compare ProximaDB executors over the same pinned Arrow reader. Keep the native executor unscored when it cannot lower or bind a query.
+
+Promotion requires strict values, ordering, typed empty results, prepared and cancellation parity, policy isolation, concurrency and memory measurements, comparable I/O traces and an independent review.
+
+== Why isolate the reader and instance?
+
+https://github.com/duckdb/pg_duckdb/releases/tag/v1.2.2[pg_duckdb 1.2.2 embeds DuckDB 2.0.1].
+Its https://github.com/duckdb/pg_duckdb/blob/v1.2.2/src/pgduckdb_duckdb.cpp#L349-L399[backend connection manager]
+retains an instance. DuckDB documents https://duckdb.org/docs/2.0/guides/performance/how_to_tune_workloads[instance-wide caching and connection reuse].
+A https://duckdb.org/docs/2.0/sql/statements/create_view[view stores a query].
+Counting view registrations cannot establish how many Parquet bytes or metadata objects were fetched.
+Cached extensions on disk can still incur load and verification time.
+Do not turn off validation or signature verification to remove that cost.
+
+[listing]
+....
+PostgreSQL session                      ProximaDB simple-query session
+  pg_duckdb custom scan                   resolve tenant and catalog
+    retained DuckDB                       enforce external read policy
+      signed Iceberg extension            bind pinned inventories (up to 4)
+        pinned metadata                   retained DuckDB, new connection
+          Parquet / object cache            temporary views / px_bound_scan
+                                            projected Arrow batches
+                                              pinned Iceberg Parquet reader
+                    same immutable objects
+....
+
+The PostgreSQL extension reads Iceberg itself. The experimental ProximaDB route delegates storage to the same source as the DataFusion floor.
+This avoids authorizing a provider and then asking DuckDB to resolve the same table independently.
+Each scan has its own cursor. DuckDB's https://duckdb.org/docs/2.0/clients/c/table_functions[projection indices] map directly to requested source fields.
+Empty projections retain row count. The reader owns field IDs and delete visibility.
+The bridge validates schemas and slices batches to the DuckDB vector capacity before writing vectors.
+A dedicated worker polls the stream with the originating query trace.
+Only a weak request reference enters the instance catalog.
+The result stream uses fallible fetches and converts each batch into the existing typed pgwire rows.
+
+== Running a matched diagnostic
+
+Use two clean, disposable ProximaDB catalogs with identical configuration and one disposable PostgreSQL 18 server with pg_duckdb installed.
+Build ProximaDB with features `aws,duckdb`.
+Set `PROXIMADB_DUCKDB_PINNED_BENCH=1` only on those trusted local servers.
+Use the same restricted storage root under `PROXIMADB_EXTERNAL_TABLE_ROOTS` and the same S3-compatible service and region on both paths.
+Enable the `proximadb::duckdb_pinned` INFO tracing target. Keep the production result cache off.
+The existing `PROXIMADB_DUCKDB_ROUTE` setting controls a different, local Parquet path.
+
+The existing `scripts/bench/build_open_table_tpc_fixture.py` creates local file-backed Iceberg tables.
+For that control, use an absolute path without spaces, mount the same directory read-only at the same location for both servers and authorize only its Iceberg root.
+For S3, publish the Iceberg tables through PyIceberg to a new prefix. Configure its catalog with the test S3 endpoint, region and a warehouse URI inside that prefix.
+Pass the final S3 table URI as the location to `create_table` before appending batches.
+Use the same manifest structure with `iceberg.location`, `iceberg.metadata_location` and `iceberg.snapshot_id` from the committed table.
+Copying only metadata leaves nested manifest and data URIs pointing at the original location.
+Keep local and object-store results separate.
+Read each metadata document independently and verify its current snapshot matches the manifest. Require immutability for the whole experiment.
+The script derives both table definitions from that one manifest. ProximaDB pins the metadata document, PostgreSQL also specifies the declared snapshot ID.
+The generated identifiers and field types are intentionally constrained to this fixture.
+Use a trusted private PostgreSQL setup file with `SET duckdb.force_execution=true`, eight threads, an 8 GB memory target and zero temporary disk budget, signed httpfs, avro and iceberg extensions and a scoped ephemeral storage credential.
+The ProximaDB setup file may be empty when provisioned at startup. Supply local passwords via `PG_BENCH_PASSWORD` and `PX_BENCH_PASSWORD` when necessary.
+Never publish the setup files. The fixture option needs PyArrow.
+
+[source,bash]
+----
+python3 scripts/bench/duckdb_pgwire_pair.py \
+  --fixture "$FIXTURE/manifest.json" \
+  --pg-port "$PG_PORT" --pg-setup "$PG_SETUP" \
+  --px-port "$PX_FIRST" --px-second-port "$PX_SECOND" --px-setup "$PX_SETUP" \
+  > target/pair.json
+----
+
+One psql process per session executes twelve diagnostic statements in a fixed order, alternating a fact scan with a four-table join for each of six disjoint modulo predicates.
+The PostgreSQL, ProximaDB, ProximaDB, PostgreSQL order balances a linear order effect. It cannot reset OS or object caches.
+Run the entry point without `--fixture` only when setup files independently provision the same inputs on every connection.
+Each probe returns exactly one signed integer. Compare all twelve ordered values in all four sessions. These probes are separate from TPC-DS templates.
+
+`setup_sql_ms` sums setup statement timings. `query_ms` measures the probes with psql timing.
+`client_wall_ms` covers starting psql through process exit, including setup and all result delivery.
+`other_client_ms` is the residual including connection, client overhead and timer rounding. Server startup is outside this interval.
+Keep setup errors, timeouts, unexpected rows and mismatches with failed status. Discard rankings for incomplete runs.
+The harness always sets `rankable=false`. Comparing results cannot prove backend selection.
+Check every matching PostgreSQL plan for DuckDBScan in a separate preflight session. Verify thread, memory and spill settings on the same session configuration.
+Require twelve DuckDbCompat completions per ProximaDB session, the first without reuse and eleven with reuse. Keep the raw client timings and independent route evidence together.
+Use separate untimed checks for plan inspection to avoid warming only one measured session.
+
+`setup_us` covers resolution and inventory binding. `instance_us`, `views_us`, `prepare_us`,
+`execute_us` and `convert_us` are successive phases of completed requests. Execution includes source waits and excludes measured conversion.
+The enclosing `compute_ms` trace covers the entire executor attempt, including queueing and teardown. Never add it to its component timings.
+The measurement excludes pre-executor storage setup from compute. SQL timing includes both.
+
+== Limits and next gates
+
+* Two active qualification workers per process, eight DuckDB threads and an 8 GB DuckDB memory target per retained instance. Idle connections retain their own instance. Spilling, external access, autoload and installation are disabled. These limits do not bound the whole process or Arrow buffers. Use a single client at a time. Materialized results are limited to 100,000 rows and any smaller request limit. Decimal precision and scale are retained internally. The existing pgwire mapping for decimals uses text. The scalar probes exercise BIGINT only.
+The route rejects HUGEINT, UHUGEINT, UUID, aliases and unsupported logical outputs before Arrow export. Use explicit casts to a supported type only after checking the range. SQL dates must fall in years 0001 through 9999. Check projected dates before evaluating expressions and returned dates before row conversion. Reject embedded NUL in returned text to avoid client truncation. A latched cancellation repeats until the worker drains, including during statement submission.
+* Only simple unquoted pgwire reads of bound Iceberg tables enter the experiment. The existing policy gates still apply. Quoted text, prepared queries, Delta, NDJSON and non-pgwire calls stay on the floor. An unsupported input or result type on the attempted route fails closed. The flag requires trusted, isolated clients. It does not make arbitrary SQL safe for shared tenancy.
+* The reader polls up to sixteen independent files per active scan with one cursor per file. Each stream owns its progress and is dropped when the query stops. Without ORDER BY the arrival order can vary. The reader projects columns and does not push DuckDB filters into the source. Measure projected bytes, manifest requests, partition statistics, spill, CPU and memory before changing the concurrency cap or adding a validated manifest cache. Identity, table UUID, metadata version, snapshot, schema and policy generation must participate in any future binding cache.
+* The server paths differ in Iceberg reader, optimizer integration and credential handling. This measures service behavior, not an intrinsic PostgreSQL or language advantage. Add independent object-request counters, controlled cold and warm trials, typed ordered checks and a fresh single-pass suite before deciding on promotion.

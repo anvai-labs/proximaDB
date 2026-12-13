@@ -9,6 +9,10 @@ temperature it records wall latency and the per-query I/O trace snapshot
 (TD-158: `bytes_read`, `range_gets`, footer hits, per-engine `compute_ms`)
 into a versioned JSON ledger artifact. ProximaDB latency and bytes-scanned on the TPC workloads are measured by this harness per query on both routes.
 
+For matched PostgreSQL and ProximaDB diagnostics see the
+link:DUCKDB_PINNED_QUALIFICATION.adoc[pinned DuckDB comparison].
+Keep its synthetic probes separate from this workload ledger.
+
 == How to run
 
 [source,bash]

@@ -2748,7 +2748,7 @@ pub(crate) mod constant_select {
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
+pub(super) fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
     let columns: Vec<ColumnInfo> = arrow_schema
         .fields()
         .iter()
@@ -2764,7 +2764,7 @@ fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> Relational
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<RelationalRow> {
+pub(super) fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<RelationalRow> {
     let ncols = batch.num_columns();
     let mut rows: Vec<RelationalRow> = Vec::with_capacity(batch.num_rows());
     for r in 0..batch.num_rows() {

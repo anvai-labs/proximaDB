@@ -107,3 +107,10 @@ Measured through the REAL pgwire route (step-2 wiring), SF 0.01 full-suite + SF 
 * Residual observation: a set of CTE-shaped TPC-DS queries (q1, q9, q14a, q23a, q24a, q33, …)
   execute correctly but carry NO route stamp — they are served by a pre-router path, so the cost
   model never sees them. Worth a follow-up when CTE lowering lands on the shared route.
+
+== Pinned Iceberg qualification
+
+A distinct default-off experiment uses a session-owned DuckDB instance with a fresh request connection over already bound Arrow sources.
+Direct object-store credentials and URLs stay outside DuckDB. Scope, test boundaries and the decision gate are in the
+link:../../10-quality/DUCKDB_PINNED_QUALIFICATION.adoc[qualification protocol].
+This does not change the Parquet router or promote an engine.

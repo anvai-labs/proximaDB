@@ -13,6 +13,11 @@
 | Relates to | ADR-040 (accuracy harness — the correctness counterpart), TD-158 (per-query I/O trace), ADR-030 (trace/meter seam)
 |===
 
+== Pinned pgwire comparison
+
+Follow the link:../DUCKDB_PINNED_QUALIFICATION.adoc[paired protocol] for the diagnostic.
+Close the reader comparison only with verified route and snapshot evidence, strict results, object counters and separate setup and end-to-end timing.
+
 == Next evidence
 
 . Use a writable output path outside the worktree for the ledger and partial sidecar. Verify
