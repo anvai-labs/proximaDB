@@ -54,4 +54,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --lib --test controls
-      - run: python tests/fixture.py
+      - name: Check pinned local and catalog fixtures, including spill
+        run: |
+          mkdir -p target/spill
+          TMPDIR="$PWD/target/spill" python tests/fixture.py --catalog-cache

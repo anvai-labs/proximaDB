@@ -1,5 +1,6 @@
 """Generate the upstream reader's exact Iceberg fixture for native pipeline tests."""
 
+import argparse
 import json
 import os
 import runpy
@@ -36,7 +37,11 @@ def pinned_checkout():
     )
 
 
-root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pinned_checkout()
+parser = argparse.ArgumentParser()
+parser.add_argument("source", nargs="?", type=Path)
+parser.add_argument("--catalog-cache", action="store_true")
+args = parser.parse_args()
+root = args.source.resolve() if args.source else pinned_checkout()
 producer = root / "src/test/lakehouse/fixtures"
 fixture = runpy.run_path(producer / "local-run-arrow-check.py")
 vector = json.loads(
@@ -72,3 +77,9 @@ with tempfile.TemporaryDirectory(dir="target") as directory:
         check=True,
         env=dict(os.environ, NATIVE_READER_FIXTURE=str(table)),
     )
+
+# Exercise the catalog adapter against the very same Iceberg generator
+# and dependency pin as the local directory fixture.
+if args.catalog_cache:
+    for script, flags in [("cache_loopback.py", []), ("cache_identity.py", ["--tiers"])]:
+        subprocess.run([sys.executable, Path(__file__).with_name(script), root, *flags], check=True)

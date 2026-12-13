@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 2c0981d52627d2b9259daf7b0b173ec1d7fc88c5. It builds
+pins pgdatalake-core at 8986bce8cc959d59bbd67d0ae888ebf49b780230. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -126,3 +126,47 @@ the requested ticket numbers. The ticket drill expects this clustering.
 Do not use its reduction assertion on arbitrarily rewritten SF1 data.
 The paired comparison measures requests. It does not establish an elapsed
 time, cost or hosted S3 performance guarantee.
+
+## Optional catalog range reuse
+
+The host can create one bounded `reader::ReaderCache::new(memory_bytes, disk_bytes)`
+for a single authorization domain and pass `scan.with_catalog_cache(&cache)`
+to each new operator in that domain. Keep the owner alive across scans. Do
+not share it across principals. Each fresh scan still verifies the assignment,
+grant, snapshot, deletes and storage access. The optional handle is passed
+only to the REST/S3 catalog path. Linux directory scans are unchanged.
+
+Run `python3 tests/cache_loopback.py /path/to/pgdatalake` with the same
+checkout used by Cargo. It runs the metered catalog adapter on a disposable
+loopback fixture with a 1 MiB memory budget and no spill. Two independent
+warm scans must each validate both Parquet data files with one conditional
+byte apiece. The denied attempt must make zero storage requests.
+
+Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
+isolation across 28 operators using the same cache. Two synthetic S3
+origins serve the same manifest and paths, with equal-size Parquet files
+and different projected values under one shared ETag. The fixture also
+changes the catalog endpoint, authority, binding ID or grant generation
+one at a time while keeping the data identical. It checks cold and warm
+requests per object, grant refusal,
+conditional failure on an equal-size replacement, an HTTP 206 response
+with an unexpected validator, provider refusal and independent recovery
+of the affected file.
+
+For the CI profile run `python3 tests/fixture.py --catalog-cache` on
+Linux with a disk-backed TMPDIR and at least 1 GiB of free headroom.
+The test locates the exact Cargo checkout. In addition to the memory
+pass, four A/B/A/B opens with a 6 KiB resident limit and no spill must
+all start cold. Repeat the 28 opens with 6 KiB resident plus 1 MiB disk.
+Identical paths from different storage endpoints must retain their own
+values across eviction and promotion. Only the file whose conditional
+read failed should need refilling. Failure of this check can also mean
+the temporary filesystem declined disk admission.
+
+The cache key belongs to the pinned reader. Do not key a second cache
+by block number, file basename, query ID or local plan ID here. A new
+operator supplies the current enrollment, catalog route, grant and
+storage connection. The reader binds them to the pinned table, schema,
+snapshot, manifest witness and complete object key before validating
+the generation and looking up a byte range. A warm hit still contacts
+storage. Active Arrow batch and queue limits remain per operator.

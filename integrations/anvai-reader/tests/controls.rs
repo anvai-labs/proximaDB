@@ -27,12 +27,14 @@ fn empty_projection_and_unbounded_retention_fail_before_io() {
 }
 #[test]
 fn no_demand_no_open_and_no_second_attempt() {
+    let cache = pgdatalake_core::ReaderCache::new(1 << 20, 0);
     let (tx, rx) = mpsc::channel();
     let op = AnvaiReaderScan::new(expected(), 1, 1024, move |_| {
         tx.send(()).unwrap();
         Ok(())
     })
-    .unwrap();
+    .unwrap()
+    .with_catalog_cache(&cache);
     let cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
     drop(cursor);
     assert_eq!(
