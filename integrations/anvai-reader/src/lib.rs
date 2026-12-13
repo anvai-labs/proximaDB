@@ -1,0 +1,260 @@
+//! A demand-driven source for a native ProximaDB pipeline over one enrolled
+//! pgdatalake run. The host owns the assignment, grant and provider route.
+//! Only the embedded reader can supply batches. No SQL or credentials are
+//! accepted from an untrusted request here.
+#![forbid(unsafe_code)]
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use futures::{StreamExt, channel::oneshot, stream};
+pub use pgdatalake_core as reader;
+use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperator};
+use reader::published_reader::{
+    ReadCancellation, StorageCredentials, VisibleReadError,
+    catalog_run::CatalogRunBinding,
+    run::{RecordedRun, RunAccess},
+    run::{RunReadLimits, RunStream},
+};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+
+type Answer = Result<Option<RecordBatch>, ExecutionError>;
+type Reply = oneshot::Sender<Answer>;
+type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send>;
+fn failed() -> ExecutionError {
+    ExecutionError::Execution("published reader declined or stopped".into())
+}
+
+/// One physical scan per admitted run. Build a fresh source for a rescan.
+/// Each stream has at most one pending pull. The host limits active scans.
+pub struct AnvaiReaderScan {
+    schema: SchemaRef,
+    outstanding: usize,
+    bytes: usize,
+    open: Mutex<Option<Open>>,
+}
+impl fmt::Debug for AnvaiReaderScan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnvaiReaderScan").finish_non_exhaustive()
+    }
+}
+impl AnvaiReaderScan {
+    /// The trusted host calls NativeRun::local or NativeRun::catalog on a
+    /// blocking worker. Derive the full schema from the verified enrollment,
+    /// including field metadata. Empty scans have no batches to cross-check.
+    pub fn new(
+        schema: SchemaRef,
+        max_outstanding_batches: usize,
+        max_retained_bytes: usize,
+        open: impl FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send + 'static,
+    ) -> Result<Self, ExecutionError> {
+        if schema.fields().is_empty() || max_outstanding_batches == 0 || max_retained_bytes == 0 {
+            return Err(ExecutionError::Schema(
+                "require a nonempty projection and positive retention limits".into(),
+            ));
+        }
+        Ok(Self {
+            schema,
+            outstanding: max_outstanding_batches,
+            bytes: max_retained_bytes,
+            open: Mutex::new(Some(Box::new(open))),
+        })
+    }
+}
+
+/// Restricted interface to the blocking reader. The callback cannot inject
+/// arbitrary batches. Retained Arrow buffers carry the reader's reservation.
+pub struct NativeRun {
+    schema: SchemaRef,
+    limits: RunReadLimits,
+    requests: mpsc::Receiver<Reply>,
+    reply: Option<Reply>,
+    served: bool,
+    drained: bool,
+}
+impl NativeRun {
+    pub fn limits(&self) -> RunReadLimits {
+        RunReadLimits {
+            max_outstanding_batches: self.limits.max_outstanding_batches,
+            max_retained_bytes: self.limits.max_retained_bytes,
+            cancellation: self.limits.cancellation.clone(),
+        }
+    }
+    /// Run one direct, host-enrolled REST/S3 input. The host supplies a
+    /// metered published table, scoped credentials and a live grant check.
+    pub fn catalog(
+        &mut self,
+        binding: &CatalogRunBinding<'_>,
+        assignment: RecordedRun<'_>,
+        credentials: StorageCredentials,
+        mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
+    ) -> Result<(), VisibleReadError> {
+        self.begin()?;
+        let mut reader = binding.open(assignment, credentials, self.limits(), |_| grant())?;
+        self.serve(&mut reader)
+    }
+
+    /// Open a trusted directory only after checking the run and grant.
+    #[cfg(target_os = "linux")]
+    pub fn local(
+        &mut self,
+        enrollment: &reader::published_reader::run::RunEnrollment<'_>,
+        assignment: RecordedRun<'_>,
+        metadata_uri: &str,
+        metadata_sha256: &str,
+        grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
+        acquire: impl FnOnce() -> Result<
+            reader::published_reader::local_run::LocalPublishedTable,
+            VisibleReadError,
+        >,
+    ) -> Result<(), VisibleReadError> {
+        self.begin()?;
+        let mut reader = reader::published_reader::local_run::LocalRunBinding::open_with_table(
+            enrollment,
+            assignment,
+            metadata_uri,
+            metadata_sha256,
+            self.limits(),
+            grant,
+            acquire,
+        )?;
+        self.serve(&mut reader)
+    }
+
+    // Consume this attempt even when the initial binding or grant fails.
+    // A retry must go through a new admission before any provider work.
+    fn begin(&mut self) -> Result<(), VisibleReadError> {
+        if std::mem::replace(&mut self.served, true) {
+            return Err(VisibleReadError::Unsupported(
+                "only one published run per source".into(),
+            ));
+        }
+        self.check_demand()
+    }
+
+    fn check_demand(&self) -> Result<(), VisibleReadError> {
+        if self.reply.as_ref().is_none_or(Reply::is_canceled)
+            || self.limits.cancellation.is_cancelled()
+        {
+            return Err(Self::interrupted());
+        }
+        Ok(())
+    }
+
+    fn interrupted() -> VisibleReadError {
+        VisibleReadError::Unavailable("published scan interrupted".into())
+    }
+
+    fn serve(&mut self, source: &mut RunStream<'_>) -> Result<(), VisibleReadError> {
+        loop {
+            self.check_demand()?;
+            // RunStream checks the live grant before and after each pull.
+            // Release our copy of the retained batch before waiting for demand.
+            {
+                let Some(retained) = source.next_batch()? else {
+                    self.check_demand()?;
+                    self.drained = true;
+                    return Ok(());
+                };
+                let reply = self.reply.take().ok_or_else(Self::interrupted)?;
+                let batch = retained.record_batch();
+                if batch.schema() != self.schema {
+                    let _ = reply.send(Err(ExecutionError::Schema(
+                        "published projection changed".into(),
+                    )));
+                    return Err(VisibleReadError::BindingChanged(
+                        "published projection changed".into(),
+                    ));
+                }
+                if self.limits.cancellation.is_cancelled()
+                    || reply.send(Ok(Some(batch.clone()))).is_err()
+                {
+                    return Err(Self::interrupted());
+                }
+            }
+            self.reply = self.requests.recv().ok();
+        }
+    }
+}
+struct Pulls {
+    start: Option<Box<dyn FnOnce() -> Result<(), ExecutionError> + Send>>,
+    sender: mpsc::SyncSender<Reply>,
+    cancel: ReadCancellation,
+}
+impl Drop for Pulls {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+#[async_trait]
+impl ExecutionOperator for AnvaiReaderScan {
+    fn output_schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+    async fn execute(&self, mut input: BatchStream) -> Result<BatchStream, ExecutionError> {
+        if let Some(value) = input.next().await {
+            value?;
+            return Err(ExecutionError::Execution("reader must be a source".into()));
+        }
+        let open = self
+            .open
+            .lock()
+            .map_err(|_| failed())?
+            .take()
+            .ok_or_else(failed)?;
+        let (sender, requests) = mpsc::sync_channel(1);
+        let cancel = ReadCancellation::default();
+        let mut run = NativeRun {
+            schema: self.output_schema(),
+            requests,
+            reply: None,
+            served: false,
+            drained: false,
+            limits: RunReadLimits {
+                max_outstanding_batches: self.outstanding,
+                max_retained_bytes: self.bytes,
+                cancellation: cancel.clone(),
+            },
+        };
+        let start = Box::new(move || {
+            thread::Builder::new()
+                .name("anvai-reader".into())
+                .spawn(move || {
+                    run.reply = run.requests.recv().ok();
+                    if run.reply.is_none() || run.limits.cancellation.is_cancelled() {
+                        return;
+                    }
+                    // Keep provider errors and routes out of operator diagnostics.
+                    let succeeded = open(&mut run).is_ok()
+                        && run.drained
+                        && !run.limits.cancellation.is_cancelled();
+                    if let Some(reply) = run.reply.take() {
+                        let _ = reply.send(if succeeded { Ok(None) } else { Err(failed()) });
+                    }
+                })
+                .map_err(|_| failed())?;
+            Ok(())
+        });
+        let output = stream::try_unfold(
+            Pulls {
+                sender,
+                cancel,
+                start: Some(start),
+            },
+            |mut state| async move {
+                if let Some(start) = state.start.take() {
+                    start()?;
+                }
+                let (tx, rx) = oneshot::channel();
+                state.sender.try_send(tx).map_err(|_| failed())?;
+                let batch = rx.await.map_err(|_| failed())??;
+                Ok(batch.map(|b| (b, state)))
+            },
+        );
+        Ok(output.fuse().boxed())
+    }
+}

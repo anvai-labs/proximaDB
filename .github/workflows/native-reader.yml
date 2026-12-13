@@ -1,0 +1,45 @@
+name: Native Iceberg reader
+
+# The optional adapter has its own lockfile and is outside the server workspace.
+on:
+  pull_request:
+    paths:
+      - 'integrations/anvai-reader/**'
+      - 'crates/query/proximadb-execution-contracts/**'
+      - '.github/workflows/native-reader.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'rust-toolchain*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-reader-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  local-reader:
+    name: Native reader controls and published Iceberg fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: integrations/anvai-reader
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pyarrow==20.0.0 avro-python3==1.10.2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --test controls
+      - run: python tests/fixture.py

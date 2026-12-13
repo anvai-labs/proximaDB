@@ -1,0 +1,272 @@
+#![cfg(target_os = "linux")]
+use arrow_array::Int64Array;
+use arrow_schema::{DataType, Field, Schema};
+use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
+use pgdatalake_core::{
+    catalog::run_input::{RunRecord, RunRequest},
+    published_reader::{
+        VisibleReadError,
+        local_run::LocalPublishedTable,
+        run::{RecordedRun, RunAccess, RunEnrollment},
+    },
+};
+use proximadb_anvai_reader::AnvaiReaderScan;
+use proximadb_execution_contracts::Pipeline;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(serde::Deserialize)]
+struct Fixture {
+    request: String,
+    record: String,
+    metadata_uri: String,
+    metadata_sha256: String,
+    table_uuid: uuid::Uuid,
+    published_root: String,
+    expected: Vec<Option<i64>>,
+}
+fn native(
+    permit: Arc<AtomicBool>,
+    wrong_schema: bool,
+    changed_generation: bool,
+    fail_close: bool,
+    slots: usize,
+    finished: Option<std::sync::mpsc::Sender<bool>>,
+) -> (Pipeline, Vec<Option<i64>>) {
+    let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
+    let cfg: Fixture =
+        serde_json::from_slice(&std::fs::read(dir.join("enrollment.json")).unwrap()).unwrap();
+    let field = Field::new(
+        if wrong_schema { "old_score" } else { "score" },
+        DataType::Int64,
+        true,
+    )
+    .with_metadata(std::collections::HashMap::from([(
+        "PARQUET:field_id".to_owned(),
+        "7".to_owned(),
+    )]));
+    let expected = cfg.expected;
+    let operator = AnvaiReaderScan::new(
+        Arc::new(Schema::new(vec![field])),
+        slots,
+        1 << 20,
+        move |sink| {
+            let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
+            let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
+            let grants = std::cell::Cell::new(0);
+            let opens = std::cell::Cell::new(0);
+            let mut read = || {
+                sink.local(
+                    &RunEnrollment {
+                        installation: "trial",
+                        authority: "warehouse",
+                        profile: "linux-local",
+                        binding_id: "orders",
+                        generation: 1,
+                        reference: "main",
+                        table_uuid: cfg.table_uuid,
+                    },
+                    RecordedRun {
+                        request: &request,
+                        record: &record,
+                        run_id: "job",
+                        alias: "orders",
+                    },
+                    &cfg.metadata_uri,
+                    &cfg.metadata_sha256,
+                    || {
+                        grants.set(grants.get() + 1);
+                        if permit.load(Ordering::Acquire) {
+                            Ok(RunAccess::Direct {
+                                generation: if changed_generation { 2 } else { 1 },
+                            })
+                        } else {
+                            Err(VisibleReadError::PermissionDenied("test revoked".into()))
+                        }
+                    },
+                    || {
+                        opens.set(opens.get() + 1);
+                        LocalPublishedTable::new(
+                            std::fs::File::open(&dir).unwrap(),
+                            cfg.published_root.clone(),
+                        )
+                    },
+                )
+            };
+            let result = read();
+            if let Some(done) = finished {
+                let _ = done.send(result.is_ok());
+                let previous = (grants.get(), opens.get());
+                assert!(read().is_err());
+                assert_eq!(previous, (grants.get(), opens.get()));
+                let _ = done.send(true);
+            }
+            result?;
+            if fail_close {
+                return Err(VisibleReadError::PermissionDenied("final check".into()));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    (Pipeline::new(vec![Box::new(operator)]), expected)
+}
+#[test]
+#[ignore = "run python3 tests/fixture.py <pgdatalake-checkout>"]
+fn native_pipeline_applies_iceberg_projection_and_deletes() {
+    let (pipe, mut expected) = native(
+        Arc::new(AtomicBool::new(true)),
+        false,
+        false,
+        false,
+        8,
+        None,
+    );
+    let mut rows = vec![];
+    block_on(async {
+        let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+        while let Some(b) = out.try_next().await.unwrap() {
+            rows.extend(
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter(),
+            );
+        }
+    });
+    rows.sort();
+    expected.sort();
+    assert!(!rows.is_empty());
+    assert_eq!(rows, expected);
+    println!("eligible score rows {rows:?}");
+}
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn native_pipeline_checks_live_grant_per_pull_and_discards_on_loss() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let (pipe, _) = native(flag.clone(), false, false, false, 8, None);
+    block_on(async {
+        let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+        assert!(out.try_next().await.unwrap().is_some());
+        flag.store(false, Ordering::Release);
+        assert!(out.try_next().await.is_err());
+        assert!(out.next().await.is_none());
+    })
+}
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn native_pipeline_rejects_schema_and_generation_changes() {
+    block_on(async {
+        for (schema, generation) in [(true, false), (false, true)] {
+            let (pipe, _) = native(
+                Arc::new(AtomicBool::new(true)),
+                schema,
+                generation,
+                false,
+                8,
+                None,
+            );
+            let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+            let reason = out.try_next().await.unwrap_err();
+            assert_eq!(
+                matches!(
+                    reason,
+                    proximadb_execution_contracts::ExecutionError::Schema(_)
+                ),
+                schema
+            );
+            assert!(out.next().await.is_none());
+        }
+    });
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn host_failure_after_last_batch_never_reports_success() {
+    let (pipe, _) = native(Arc::new(AtomicBool::new(true)), false, false, true, 8, None);
+    block_on(async {
+        let out = pipe.execute(stream::empty().boxed()).await.unwrap();
+        assert!(out.try_collect::<Vec<_>>().await.is_err());
+    });
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn retained_column_keeps_the_readers_slot_and_release_allows_next_pull() {
+    for retain in [true, false] {
+        let (pipe, _) = native(
+            Arc::new(AtomicBool::new(true)),
+            false,
+            false,
+            false,
+            1,
+            None,
+        );
+        block_on(async {
+            let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+            let held = out.try_next().await.unwrap().unwrap().column(0).clone();
+            if retain {
+                assert!(out.try_next().await.is_err());
+                assert!(!held.is_empty());
+            } else {
+                drop(held);
+                assert!(out.try_next().await.unwrap().is_some());
+            }
+        });
+    }
+}
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn idle_worker_exits_on_cursor_drop() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (pipe, _) = native(
+        Arc::new(AtomicBool::new(true)),
+        false,
+        false,
+        false,
+        1,
+        Some(tx),
+    );
+    block_on(async {
+        let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+        assert!(out.try_next().await.unwrap().is_some());
+        drop(out);
+    });
+    assert!(!rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn host_sees_schema_failure_and_cannot_reopen_before_or_after_eof() {
+    for wrong in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pipe, _) = native(
+            Arc::new(AtomicBool::new(true)),
+            wrong,
+            false,
+            false,
+            8,
+            Some(tx),
+        );
+        let result = block_on(async {
+            pipe.execute(stream::empty().boxed())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            !wrong
+        );
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        assert_eq!(result.is_err(), wrong);
+    }
+}
