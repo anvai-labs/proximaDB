@@ -4,6 +4,8 @@
 //! accepted from an untrusted request here.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod inventory;
 mod pruning;
 
 use arrow_array::RecordBatch;

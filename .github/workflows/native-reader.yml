@@ -6,6 +6,8 @@ on:
     paths:
       - 'integrations/anvai-reader/**'
       - 'crates/query/proximadb-execution-contracts/**'
+      - 'crates/query/proximadb-relational-algebra/src/lib.rs'
+      - 'crates/query/proximadb-relational-planner/src/lib.rs'
       - 'crates/foundation/proximadb-data-model/**'
       - 'crates/foundation/proximadb-interner/**'
       - 'crates/foundation/proximadb-kernel/**'

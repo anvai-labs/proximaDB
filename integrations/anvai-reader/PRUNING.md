@@ -228,3 +228,137 @@ late-materialization costs. For vectors, compute filtered recall@k and
 top-k completeness against exact search under the same pin. The scalar
 evidence does not establish vector recall, end-to-end SQL latency or cloud
 price parity.
+
+## Query vocabulary and legal filter movement
+
+A comparison is only one part of a query. Before looking for evidence in
+a file, determine which relation supplies each input, which rows can be
+removed and which values, errors, cardinalities and duplicates are
+observable. A predicate may reach the scan only when it is a necessary
+condition for retaining an input row. The caller supplies that proof.
+The native reader adapter does not rewrite the operator tree.
+
+### Inventory checked against Rust declarations
+
+The inventory test parses the four source modules with a development-only
+dependency. Each row below covers the named enum's top-level variants.
+A change to these lists requires review. This checks names, not the
+semantics of fields, operators, functions or SQL syntax. A declared
+variant is neither a promise of SQL support nor permission to prune.
+
+| Host enum | Declared variants |
+| --- | --- |
+| LogicalNode | Scan, Filter, Project, Join, Aggregate, Sort, Limit, Distinct, AssertMaxOneRow, Union, SetOp, Values, CteBind, CteRef |
+| PhysicalPlan | Scan, Filter, Project, Join, Aggregate, Sort, Limit, Distinct, AssertMaxOneRow, Union, SetOp, Values |
+| ScanAccess | FullScan, PkLookup, PkLookupBatch, SecondaryLookup |
+| JoinKind | Inner, Left, Right, Full, Cross, Semi, Anti, AntiNullAware |
+| SetOpKind | Intersect, Except |
+| AggregateExpr | Count, Sum, Avg, Min, Max, StringAgg, Custom |
+| AlgebraExpr | Pure, Sub |
+| SubqueryExpr | Scalar, Exists, In |
+| Expr | Column, Literal, Cast, BinaryOp, UnaryOp, IsNull, Between, In, Like, Case, Coalesce, NullIf, FuncCall |
+| BinaryOp | Plus, Minus, Mul, Div, Mod, Eq, NotEq, Lt, LtEq, Gt, GtEq, And, Or, Concat |
+| UnaryOp | Neg, Not |
+| ProximaType | Boolean, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64, Decimal, String, Symbol, Binary, Date, Time, Timestamp, TimestampTz, Interval, Duration, Uuid, ULID, Json, Jsonb, Array, Map, Struct, DenseVector, SparseVector, BinaryVector, Point, GeographyPoint, Null |
+| ProximaValue | Boolean, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64, Decimal, String, Symbol, Binary, Date, Time, Timestamp, TimestampTz, Uuid, ULID, Json, Jsonb, Array, Map, Struct, DenseVector, SparseVector, BinaryVector, Null |
+| TimeUnit | Second, Millisecond, Microsecond, Nanosecond |
+| VectorElement | Float16, BFloat16, Float32, Float64, Int8 |
+
+Interval, Duration, Point and GeographyPoint are declared types with
+no same-named scalar value variant here. A wire mapping is insufficient
+to infer a scalar representation. Likewise, arbitrary functions, custom
+aggregates, parameter bindings and nested element types are open families.
+Require explicit capabilities for equality, duplicate equivalence,
+hashing, ordering, grouping, casts, aggregation and physical decoding.
+Never derive one capability from the existence of another.
+
+### Relational boundary decisions
+
+These are preconditions for a planner rule. They do not enable additional
+rules. Assume deterministic, total expressions with equivalent evaluation
+and no barrier, masking or policy changes. Rebind ordinals after each
+projection and compare against stable identities. Preserve required errors
+and three-valued behavior throughout.
+
+| Operation | Candidate transformation | Counterexample or required gate |
+| --- | --- | --- |
+| Selection, projection, rename | Compose necessary filters and substitute a direct alias by lineage | An expression, ambiguous name or lossy cast needs its own proof. Keep filter, delete, grouping and ordering keys live. |
+| Arithmetic, unary negation, CAST, CASE, COALESCE, NULLIF and functions | Invert a proven monotone mapping in its exact domain, rounding outward | Overflow, division by zero, different evaluation of a branch, volatility and non-injective casts can change results or errors |
+| Inner and cross join | Push single-input restrictions. Rebind right-side ordinals. For an equijoin only, transfer compatible key restrictions when justified | Mixed expressions, incompatible equality, casts or correlated inputs stay above |
+| Left or right outer join | WHERE on the preserved side may move down. An ON term on the null-supplying side may restrict that input | Filtering the preserved input by its ON condition loses unmatched rows. Pushing a nullable-side WHERE alone can invent matches. A null-rejecting conversion to inner join needs a separate proof. |
+| Full outer join | Keep both sides until the join or prove a legal reduction first | Both sides can emit unmatched rows. Mark both outputs nullable. |
+| Semi, anti and NULL-aware anti | Output only the left schema. A left WHERE condition may move. A definitive miss can discard a semi candidate | A miss can **qualify** an anti row. NOT IN also depends on an empty right side and UNKNOWN comparisons. Do not replace it with ordinary anti join. |
+| Grouping and HAVING | A necessary predicate on grouping keys may move when every relevant grouping set contains them | COUNT(*) counts rows, COUNT(x) excludes nulls. Preserve DISTINCT, aggregate FILTER, ordered inputs and the single group of an empty global aggregate. A HAVING SUM condition cannot remove individual inputs. |
+| DISTINCT and set operators | Distribute a deterministic filter on the common output domain into correctly rebound branches when equivalent on duplicate classes | Do not project away duplicate keys before duplicate elimination. Respect ALL multiplicities and common-type coercions on both sides. |
+| Sort, limit, offset and ties | A plain order may survive a legal restriction. A local top-k can only propose candidates for a global merge with a compatible total order | Never move a later filter below a row cap. OFFSET requires earlier rows. WITH TIES can cross partitions. Physical file ordering alone proves no global SQL order. |
+| Windows, ranking, frames and QUALIFY-like filters | A condition retaining whole partitions for every involved window can be considered | Removing rows within a partition changes ranks, peers or frames. No window variant in the listed plan enums. |
+| Scalar or correlated subquery, lateral expansion, EXISTS, ANY and ALL | Preserve correlation scope, multiplicity, empty-input identities and null behavior | A scalar subquery must still fail on multiple rows. Do not filter below AssertMaxOneRow. Relational division needs its universal quantifier, including the empty divisor. |
+| Shared CTE, recursion, VALUES and unnest | Restrict one consumer independently or prove a condition covers every consumer | A single consumer's filter cannot constrain a shared producer. Preserve recursive fixed points, row expansion, ordinality and outer null extension. |
+
+See PostgreSQL's [join and grouping rules](https://www.postgresql.org/docs/current/queries-table-expressions.html),
+[row and array comparisons](https://www.postgresql.org/docs/current/functions-comparisons.html),
+[subquery expressions](https://www.postgresql.org/docs/current/functions-subquery.html)
+and [SELECT evaluation](https://www.postgresql.org/docs/current/sql-select.html).
+These are semantic oracles for comparison tests. They do not imply feature
+parity with PostgreSQL.
+
+### Local and parallel set operations
+
+The [relational executor](../../crates/query/proximadb-relational-executor/src/lib.rs)
+already concatenates UNION ALL, tracks distinct UNION keys in a hash set
+and counts right-hand keys while streaming the left side for INTERSECT
+and EXCEPT. The native Arrow lowering currently declines Union and SetOp.
+The [shuffle implementation](../../crates/query/proximadb-query/src/distributed/shuffle.rs)
+is a separate component. Its existence does not establish partitioning,
+transport or retry guarantees for this relational plan.
+
+Use the common, coerced **entire output row** as the default group key.
+Set duplicate comparison groups corresponding NULLs together. Join equality
+and WHERE use different truth rules. A shorter partition key is legal if
+equal full rows always have the same owner. A shorter comparison key alone
+cannot establish duplicate equality. Treat MINUS as the EXCEPT concept
+where the dialect provides that alias. Do not infer parser support.
+
+| Operation for one key appearing L and R times | DISTINCT output count | ALL output count |
+| --- | ---: | ---: |
+| UNION | 1 if L + R > 0 | L + R |
+| INTERSECT | 1 if L > 0 and R > 0 | min(L, R) |
+| EXCEPT | 1 if L > 0 and R = 0 | max(L − R, 0) |
+
+1. **Concatenate** independent UNION ALL inputs. Preserve duplicate rows.
+   Apply required ordering or limits at the appropriate global boundary.
+2. **Merge sorted runs** when both inputs share an order whose equality
+   classes match SQL duplicate comparison. Advance two cursors. Consume
+   entire equal runs, including runs crossing batches, and apply the
+   count table. Handle unmatched tails. Two already sorted inputs cost
+   O(n + m) comparisons and bounded state for the key and counters.
+   A k-way union can use a heap. Account for sorting and spill if
+   compatible order is absent.
+3. **Hash and count** for unsorted data fitting the budget. Preaggregate
+   counts per side when duplicates make this cheaper. Partition or spill
+   when needed. A dense, bounded integer domain may justify a bitmap plus
+   a NULL slot for DISTINCT. ALL needs counts. A Bloom miss can avoid
+   a lookup but cannot certify equality or determine multiplicity.
+4. **Exchange by key** only if independent workers could see the same
+   duplicate class. Reuse compatible partitioning, otherwise repartition
+   both sides to matching owners or gather for a single final reduce.
+   Range partitions must keep equal runs together or reconcile boundaries.
+   A hash exchange need not preserve order. Merge ordered streams or
+   re-sort locally before using two cursors. Balance skew by reducing
+   per-side counts first. Never subtract counts locally before a global
+   EXCEPT ALL reduction. A left occurrence on one worker and a matching
+   right occurrence on another already falsify that shortcut.
+5. **Prove equivalence** of comparison, hash, range partitioning and
+   duplicate grouping per admitted type. Current row keys use float bits,
+   decimal strings and tagged time units. Signed zero, NaN payloads,
+   equivalent decimal spellings, time units and collations need explicit
+   qualification. Unsupported nested or vector keys stay outside this
+   strategy. An unproven comparator must not select a merge plan.
+
+Require bounded queues, cancellation, spill accounting and exactly-once
+contribution of each input partition on retries before distributed rollout.
+For validation compare both orders of EXCEPT, empty sides, repeated NULLs,
+skew, mixed integer widths, cross-batch runs and shuffled partitions to
+[PostgreSQL set semantics](https://www.postgresql.org/docs/current/queries-union.html).
+Do not interpret pruning a page bitmap as performing SQL duplicate
+elimination. Physical positions are distinct even for identical values.
