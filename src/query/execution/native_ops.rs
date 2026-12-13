@@ -1186,26 +1186,54 @@ fn lower_join(
     let (left_ops, _) = walked_to_operators(left_walked);
     let (right_ops, _) = walked_to_operators(right_walked);
 
-    // Build/probe assignment from `build_side`.
-    let (build_ops, probe_ops, build_key_ords, probe_key_ords, build_schema, probe_schema) =
-        match build_side {
-            JoinSide::Right => (
-                right_ops,
-                left_ops,
-                equi_keys.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
-                equi_keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
-                right_schema.clone(),
-                left_schema.clone(),
-            ),
-            JoinSide::Left => (
-                left_ops,
-                right_ops,
-                equi_keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
-                equi_keys.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
-                left_schema.clone(),
-                right_schema.clone(),
-            ),
-        };
+    // The hash kernel names its probe side "left". Keep output columns
+    // in logical order even when the build side is the left input.
+    let probe_kind = match build_side {
+        JoinSide::Right => *kind,
+        JoinSide::Left => match kind {
+            JoinKind::Left => JoinKind::Right,
+            JoinKind::Right => JoinKind::Left,
+            JoinKind::Inner | JoinKind::Full => *kind,
+            _ => {
+                return Err(ExecutionError::NotImplemented(
+                    "native hash join requires the left input as probe for this join kind".into(),
+                ));
+            }
+        },
+    };
+    let out_fields = kind.output_columns(
+        left_schema.fields().to_vec(),
+        || right_schema.fields().to_vec(),
+        |field| Arc::make_mut(field).set_nullable(true),
+    );
+    let output_columns = (0..left_schema.fields().len())
+        .map(|i| match build_side {
+            JoinSide::Right => JoinColumn::Probe(i),
+            JoinSide::Left => JoinColumn::Build(i),
+        })
+        .chain((0..right_schema.fields().len()).map(|i| match build_side {
+            JoinSide::Right => JoinColumn::Build(i),
+            JoinSide::Left => JoinColumn::Probe(i),
+        }))
+        .take(out_fields.len())
+        .collect();
+    let output_schema = Arc::new(arrow::datatypes::Schema::new(out_fields));
+    let (build_ops, probe_ops, build_key_ords, probe_key_ords, build_schema) = match build_side {
+        JoinSide::Right => (
+            right_ops,
+            left_ops,
+            equi_keys.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            equi_keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            right_schema,
+        ),
+        JoinSide::Left => (
+            left_ops,
+            right_ops,
+            equi_keys.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            equi_keys.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            left_schema,
+        ),
+    };
 
     let table_slot = Arc::new(OnceLock::new());
 
@@ -1220,30 +1248,13 @@ fn lower_join(
     let build_pipeline = Pipeline::new(build_operators);
 
     // Probe pipeline: subtree ops + HashJoinProbeOperator.
-    let probe_ncols = probe_schema.fields().len();
-    let build_ncols = build_schema.fields().len();
-    let output_columns: Vec<JoinColumn> = match kind {
-        JoinKind::Semi | JoinKind::Anti => (0..probe_ncols).map(JoinColumn::Probe).collect(),
-        _ => (0..probe_ncols)
-            .map(JoinColumn::Probe)
-            .chain((0..build_ncols).map(JoinColumn::Build))
-            .collect(),
-    };
-
-    // Output schema: [probe fields, build fields] (probe-only for Semi/Anti).
-    let mut out_fields: Vec<_> = probe_schema.fields().iter().cloned().collect();
-    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-        out_fields.extend(build_schema.fields().iter().cloned());
-    }
-    let output_schema = Arc::new(arrow::datatypes::Schema::new(out_fields));
-
     let mut probe_operators = probe_ops;
     probe_operators.push(Box::new(HashJoinProbeOperator {
         table_slot: table_slot.clone(),
         probe_keys: probe_key_ords,
         output_columns,
-        kind: *kind,
-        output_schema: output_schema.clone(),
+        kind: probe_kind,
+        output_schema,
     }));
     let probe_pipeline = Pipeline::new(probe_operators);
 
@@ -2600,7 +2611,7 @@ mod tests {
         // SAFETY: test-only; nextest process isolation ensures no concurrent access.
         unsafe { std::env::set_var("PROXIMADB_NATIVE_JOIN", "1") };
 
-        let schema = RelationalSchema::new(vec![ColumnInfo::new("k", ProximaType::Int64, true)]);
+        let schema = RelationalSchema::new(vec![ColumnInfo::new("k", ProximaType::Int64, false)]);
 
         // Left table: k = [1, 2, 3]
         let left = PhysicalPlan::Values {
@@ -2647,16 +2658,16 @@ mod tests {
                 name: "k".to_string(),
                 ordinal: 0,
                 ty: ProximaType::Int64,
-                nullable: true,
+                nullable: false,
             })),
             right: Box::new(Expr::Column(ColumnRef {
                 name: "k".to_string(),
                 ordinal: 1, // left_width(1) + 0
                 ty: ProximaType::Int64,
-                nullable: true,
+                nullable: false,
             })),
         };
-        let plan = PhysicalPlan::Join {
+        let mut plan = PhysicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
             kind: JoinKind::Inner,
@@ -2693,6 +2704,37 @@ mod tests {
             pairs.contains(&(2, 2)) && pairs.contains(&(3, 3)),
             "expected matched pairs (2,2) + (3,3), got {pairs:?}"
         );
+
+        // Both input keys are required. Only a padded side can emit NULL.
+        for build_side in [JoinSide::Right, JoinSide::Left] {
+            for (join, padded) in [
+                (JoinKind::Left, [0, 1]),
+                (JoinKind::Right, [1, 0]),
+                (JoinKind::Full, [1, 1]),
+            ] {
+                let PhysicalPlan::Join { kind, strategy, .. } = &mut plan else {
+                    unreachable!()
+                };
+                *kind = join;
+                *strategy = JoinStrategy::Hash { build_side };
+                let lowered = lower_physical(&plan, None).unwrap();
+                let batches = execute_pipeline(&lowered).await.unwrap();
+                for (index, nulls) in padded.into_iter().enumerate() {
+                    assert_eq!(
+                        batches
+                            .iter()
+                            .map(|b| b.column(index).null_count())
+                            .sum::<usize>(),
+                        nulls
+                    );
+                    assert!(
+                        batches
+                            .iter()
+                            .all(|b| b.schema().field(index).is_nullable() == (nulls > 0))
+                    );
+                }
+            }
+        }
     }
 
     // --- PAX Scan through lower_physical (Phase 2.5 wiring) ---

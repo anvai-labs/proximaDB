@@ -1528,7 +1528,7 @@ impl NestedLoopJoinExec {
         kind: JoinKind,
         on: Option<Expr>,
     ) -> Self {
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         Self {
             left,
             right,
@@ -1652,8 +1652,7 @@ impl ExecNode for NestedLoopJoinExec {
             // AntiNullAware (NOT IN): SQL three-valued semantics. Emit the left row
             // iff the ON is FALSE for EVERY right row; any TRUE (match) or
             // NULL/UNKNOWN (probe key NULL, or a build key NULL → `x = c` is NULL)
-            // excludes it. So `x NOT IN (S)` is empty when S has any NULL, and a NULL
-            // `x` is never emitted.
+            // excludes it. An empty right side admits even a NULL probe.
             if matches!(self.kind, JoinKind::AntiNullAware) {
                 let buf = self.right_buf.as_ref().expect("buf");
                 let mut excluded = false;
@@ -1743,22 +1742,6 @@ impl ExecNode for NestedLoopJoinExec {
     }
 }
 
-fn build_join_schema(
-    left: &RelationalSchema,
-    right: &RelationalSchema,
-    kind: JoinKind,
-) -> RelationalSchema {
-    if matches!(
-        kind,
-        JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-    ) {
-        return left.clone();
-    }
-    let mut cols = left.columns.clone();
-    cols.extend(right.columns.clone());
-    RelationalSchema::new(cols)
-}
-
 // =========================================================================
 // HashJoinExec
 // =========================================================================
@@ -1809,7 +1792,7 @@ impl HashJoinExec {
                 "AntiNullAware join must use NestedLoop, not Hash".into(),
             ));
         }
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         let left_width = left.schema().len();
         let eq_pairs = match &on {
             Some(p) => decompose_equi_join(p, left_width).ok_or_else(|| {
@@ -3392,7 +3375,7 @@ mod tests {
         out
     }
 
-    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<i64> {
+    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<Option<i64>> {
         let int_schema =
             || RelationalSchema::new(vec![ColumnInfo::new("v", ProximaType::Int64, true)]);
         let to_rows = |vals: &[Option<i64>]| -> Vec<RelationalRow> {
@@ -3426,13 +3409,16 @@ mod tests {
             on: Some(Expr::bin(BinaryOp::Eq, col(0), col(1))),
             strategy: JoinStrategy::NestedLoop,
         };
+        assert_eq!(plan.output_schema(), int_schema());
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+        assert_eq!(exec.schema(), &int_schema());
         exec.open().await.unwrap();
         let rows = collect(&mut *exec).await.unwrap();
-        let mut out: Vec<i64> = rows
+        let mut out: Vec<Option<i64>> = rows
             .iter()
             .map(|r| match &r[0] {
-                ProximaValue::Int64(v) => *v,
+                ProximaValue::Int64(v) => Some(*v),
+                ProximaValue::Null => None,
                 other => panic!("expected Int64, got {other:?}"),
             })
             .collect();
@@ -3446,21 +3432,24 @@ mod tests {
         // basic: {1,2,3} NOT IN {2} → {1,3}
         assert_eq!(
             run_not_in(&[Some(1), Some(2), Some(3)], &[Some(2)]).await,
-            vec![1, 3]
+            vec![Some(1), Some(3)]
         );
         // S contains a NULL → the predicate is UNKNOWN for every x → EMPTY.
         assert_eq!(
             run_not_in(&[Some(1), Some(2)], &[None]).await,
-            Vec::<i64>::new()
+            Vec::<Option<i64>>::new()
         );
-        // a NULL x is never emitted; the non-null rows behave normally.
+        // A NULL probe is excluded by a nonempty input.
         // {NULL,1,3} NOT IN {3} → {1}
         assert_eq!(
             run_not_in(&[None, Some(1), Some(3)], &[Some(3)]).await,
-            vec![1]
+            vec![Some(1)]
         );
-        // NOT IN an empty set → all (non-null) left rows. {1,2} NOT IN {} → {1,2}
-        assert_eq!(run_not_in(&[Some(1), Some(2)], &[]).await, vec![1, 2]);
+        // NOT IN an empty relation admits every left row, including NULL.
+        assert_eq!(
+            run_not_in(&[None, Some(1), Some(2)], &[]).await,
+            vec![None, Some(1), Some(2)]
+        );
     }
 
     #[tokio::test]
@@ -3537,6 +3526,37 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         assert_right_join_rows(&collect(&mut *exec).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_schema_covers_every_emitted_null() {
+        for strategy in [
+            JoinStrategy::NestedLoop,
+            JoinStrategy::Hash {
+                build_side: proximadb_relational_algebra::JoinSide::Right,
+            },
+        ] {
+            for kind in [JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+                let f = VecReaderFactory::new();
+                let plan = users_orders_join(kind, orders_with_unmatched(), strategy, &f);
+                let expected = plan.output_schema();
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                assert_eq!(exec.schema(), &expected);
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                let mut seen = false;
+                for row in rows {
+                    assert_eq!(row.len(), expected.len());
+                    for (v, c) in row.iter().zip(&expected.columns) {
+                        if matches!(v, ProximaValue::Null) {
+                            assert!(c.nullable, "{kind:?} {strategy:?} column {}", c.name);
+                            seen = true;
+                        }
+                    }
+                }
+                assert!(seen);
+            }
+        }
     }
 
     #[tokio::test]

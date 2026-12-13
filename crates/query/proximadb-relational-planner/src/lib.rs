@@ -246,14 +246,7 @@ impl PhysicalPlan {
             ),
             PhysicalPlan::Join {
                 left, right, kind, ..
-            } => {
-                let mut cols = left.output_schema().columns;
-                if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-                    return RelationalSchema::new(cols);
-                }
-                cols.extend(right.output_schema().columns);
-                RelationalSchema::new(cols)
-            }
+            } => kind.output_schema(left.output_schema(), || right.output_schema()),
             PhysicalPlan::Aggregate {
                 group_by,
                 aggregates,
@@ -2735,6 +2728,64 @@ mod tests {
         match physical {
             PhysicalPlan::Scan { access, .. } => assert_eq!(access, ScanAccess::FullScan),
             _ => panic!(),
+        }
+    }
+
+    fn check_join_schema(kind: JoinKind) {
+        let plan = LogicalNode::Join {
+            left: Box::new(users_scan()),
+            right: Box::new(orders_scan()),
+            kind,
+            on: (kind != JoinKind::Cross).then(|| {
+                Expr::bin(
+                    BinaryOp::Eq,
+                    col_at(0, "id", ProximaType::Int64),
+                    col_at(4, "user_id", ProximaType::Int64),
+                )
+            }),
+            strategy: JoinStrategy::Auto,
+        };
+        let expected = plan.output_schema();
+        let flags = match kind {
+            JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware => vec![false, true, true],
+            JoinKind::Inner | JoinKind::Cross => vec![false, true, true, false, false, false],
+            JoinKind::Left => vec![false, true, true, true, true, true],
+            JoinKind::Right => vec![true, true, true, false, false, false],
+            JoinKind::Full => vec![true; 6],
+        };
+        assert_eq!(
+            expected
+                .columns
+                .iter()
+                .map(|c| c.nullable)
+                .collect::<Vec<_>>(),
+            flags,
+            "{kind:?}"
+        );
+        assert_eq!(
+            lower_to_physical(plan).output_schema(),
+            expected,
+            "{kind:?}"
+        );
+    }
+
+    #[test]
+    fn join_schema_left_only_matches_algebra() {
+        for kind in [JoinKind::Semi, JoinKind::Anti, JoinKind::AntiNullAware] {
+            check_join_schema(kind);
+        }
+    }
+
+    #[test]
+    fn join_schema_both_sides_matches_algebra() {
+        for kind in [
+            JoinKind::Inner,
+            JoinKind::Cross,
+            JoinKind::Left,
+            JoinKind::Right,
+            JoinKind::Full,
+        ] {
+            check_join_schema(kind);
         }
     }
 
