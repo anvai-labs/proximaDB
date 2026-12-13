@@ -488,7 +488,9 @@ fn arrow_schema_to_relational(schema: &arrow::datatypes::Schema) -> RelationalSc
     RelationalSchema::new(columns)
 }
 
-fn arrow_type_to_proxima(dt: &arrow::datatypes::DataType) -> proximadb_data_model::ProximaType {
+pub(super) fn arrow_type_to_proxima(
+    dt: &arrow::datatypes::DataType,
+) -> proximadb_data_model::ProximaType {
     use arrow::datatypes::DataType as D;
     use proximadb_data_model::ProximaType;
     match dt {

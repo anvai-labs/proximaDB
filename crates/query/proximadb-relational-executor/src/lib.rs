@@ -353,7 +353,17 @@ fn build_executor_inner<F: ReaderFactory>(
             let l = build_executor(*left, factory, ctx)?;
             let r = build_executor(*right, factory, ctx)?;
             match strategy {
-                JoinStrategy::Hash { .. } => Box::new(HashJoinExec::new(l, r, kind, on)?),
+                // Recheck externally supplied hash plans too. Mixed
+                // integer widths share an exact key. Other mixed numeric
+                // pairs require the expression evaluator.
+                JoinStrategy::Hash { .. }
+                    if matches!(
+                        proximadb_relational_planner::pick_join_strategy(kind, on.as_ref()),
+                        JoinStrategy::Hash { .. }
+                    ) =>
+                {
+                    Box::new(HashJoinExec::new(l, r, kind, on)?)
+                }
                 _ => Box::new(NestedLoopJoinExec::new(l, r, kind, on)),
             }
         }
@@ -1528,7 +1538,7 @@ impl NestedLoopJoinExec {
         kind: JoinKind,
         on: Option<Expr>,
     ) -> Self {
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         Self {
             left,
             right,
@@ -1652,8 +1662,7 @@ impl ExecNode for NestedLoopJoinExec {
             // AntiNullAware (NOT IN): SQL three-valued semantics. Emit the left row
             // iff the ON is FALSE for EVERY right row; any TRUE (match) or
             // NULL/UNKNOWN (probe key NULL, or a build key NULL → `x = c` is NULL)
-            // excludes it. So `x NOT IN (S)` is empty when S has any NULL, and a NULL
-            // `x` is never emitted.
+            // excludes it. An empty right side admits even a NULL probe.
             if matches!(self.kind, JoinKind::AntiNullAware) {
                 let buf = self.right_buf.as_ref().expect("buf");
                 let mut excluded = false;
@@ -1743,22 +1752,6 @@ impl ExecNode for NestedLoopJoinExec {
     }
 }
 
-fn build_join_schema(
-    left: &RelationalSchema,
-    right: &RelationalSchema,
-    kind: JoinKind,
-) -> RelationalSchema {
-    if matches!(
-        kind,
-        JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-    ) {
-        return left.clone();
-    }
-    let mut cols = left.columns.clone();
-    cols.extend(right.columns.clone());
-    RelationalSchema::new(cols)
-}
-
 // =========================================================================
 // HashJoinExec
 // =========================================================================
@@ -1809,7 +1802,7 @@ impl HashJoinExec {
                 "AntiNullAware join must use NestedLoop, not Hash".into(),
             ));
         }
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         let left_width = left.schema().len();
         let eq_pairs = match &on {
             Some(p) => decompose_equi_join(p, left_width).ok_or_else(|| {
@@ -1848,7 +1841,7 @@ impl HashJoinExec {
                 .iter()
                 .map(|(_l, r_idx)| r[*r_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
             table.entry(key).or_default().push(r);
         }
         self.build_table = Some(table);
@@ -1940,10 +1933,14 @@ impl ExecNode for HashJoinExec {
                 .iter()
                 .map(|(l_idx, _r)| l[*l_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
+            // GROUP BY and set operators group NULLs. For an equijoin,
+            // any NULL component prevents a TRUE match. Keep build-side
+            // NULL rows in the table for the RIGHT/FULL unmatched drain.
             let matches = self
                 .build_table
                 .as_ref()
+                .filter(|_| key.can_match_join())
                 .and_then(|t| t.get(&key))
                 .cloned()
                 .unwrap_or_default();
@@ -2545,6 +2542,28 @@ enum KeyComponent {
 }
 
 impl GroupKey {
+    // Join equality follows the scalar evaluator. Keep grouping and
+    // duplicate elimination independent of these comparison rules.
+    fn from_join_values(values: &[ProximaValue]) -> Result<Self, ExecError> {
+        let mut key = Self::from_values(values)?;
+        for component in &mut key.0 {
+            if let KeyComponent::Float(bits) = component
+                && *bits == (-0.0_f64).to_bits()
+            {
+                *bits = 0;
+            }
+        }
+        Ok(key)
+    }
+
+    fn can_match_join(&self) -> bool {
+        self.0.iter().all(|k| match k {
+            KeyComponent::Null => false,
+            KeyComponent::Float(bits) => !f64::from_bits(*bits).is_nan(),
+            _ => true,
+        })
+    }
+
     fn from_row(row: &RelationalRow) -> Result<Self, ExecError> {
         Self::from_values(row.as_slice())
     }
@@ -3392,7 +3411,7 @@ mod tests {
         out
     }
 
-    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<i64> {
+    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<Option<i64>> {
         let int_schema =
             || RelationalSchema::new(vec![ColumnInfo::new("v", ProximaType::Int64, true)]);
         let to_rows = |vals: &[Option<i64>]| -> Vec<RelationalRow> {
@@ -3426,13 +3445,16 @@ mod tests {
             on: Some(Expr::bin(BinaryOp::Eq, col(0), col(1))),
             strategy: JoinStrategy::NestedLoop,
         };
+        assert_eq!(plan.output_schema(), int_schema());
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+        assert_eq!(exec.schema(), &int_schema());
         exec.open().await.unwrap();
         let rows = collect(&mut *exec).await.unwrap();
-        let mut out: Vec<i64> = rows
+        let mut out: Vec<Option<i64>> = rows
             .iter()
             .map(|r| match &r[0] {
-                ProximaValue::Int64(v) => *v,
+                ProximaValue::Int64(v) => Some(*v),
+                ProximaValue::Null => None,
                 other => panic!("expected Int64, got {other:?}"),
             })
             .collect();
@@ -3446,21 +3468,24 @@ mod tests {
         // basic: {1,2,3} NOT IN {2} → {1,3}
         assert_eq!(
             run_not_in(&[Some(1), Some(2), Some(3)], &[Some(2)]).await,
-            vec![1, 3]
+            vec![Some(1), Some(3)]
         );
         // S contains a NULL → the predicate is UNKNOWN for every x → EMPTY.
         assert_eq!(
             run_not_in(&[Some(1), Some(2)], &[None]).await,
-            Vec::<i64>::new()
+            Vec::<Option<i64>>::new()
         );
-        // a NULL x is never emitted; the non-null rows behave normally.
+        // A NULL probe is excluded by a nonempty input.
         // {NULL,1,3} NOT IN {3} → {1}
         assert_eq!(
             run_not_in(&[None, Some(1), Some(3)], &[Some(3)]).await,
-            vec![1]
+            vec![Some(1)]
         );
-        // NOT IN an empty set → all (non-null) left rows. {1,2} NOT IN {} → {1,2}
-        assert_eq!(run_not_in(&[Some(1), Some(2)], &[]).await, vec![1, 2]);
+        // NOT IN an empty relation admits every left row, including NULL.
+        assert_eq!(
+            run_not_in(&[None, Some(1), Some(2)], &[]).await,
+            vec![None, Some(1), Some(2)]
+        );
     }
 
     #[tokio::test]
@@ -3537,6 +3562,194 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         assert_right_join_rows(&collect(&mut *exec).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_schema_hash_respects_numeric_equality() {
+        use ProximaType as T;
+        use ProximaValue as V;
+        let f = VecReaderFactory::new();
+        let input = |ty: &T, value| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value,
+                    ty: ty.clone(),
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new("k", ty.clone(), false)]),
+            })
+        };
+        let col = |ordinal, ty| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty,
+                nullable: false,
+            })
+        };
+        let on = Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(1, T::UInt64));
+        let strategy = proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&on));
+        assert!(matches!(strategy, JoinStrategy::Hash { .. }));
+        for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+            let plan = PhysicalPlan::Join {
+                left: input(&T::Int64, V::Int64(1_i64 << 53)),
+                right: input(&T::UInt64, V::UInt64(right)),
+                on: Some(on.clone()),
+                kind: JoinKind::Inner,
+                strategy,
+            };
+            let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+            e.open().await.unwrap();
+            assert_eq!(collect(&mut *e).await.unwrap().len(), expected);
+        }
+        // A float in a separate conjunct can force scalar evaluation.
+        // It must not change the precision of the integer pair.
+        let pair = |a, b, av, bv| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::literal(av), Expr::literal(bv)]],
+                output_schema: RelationalSchema::new(vec![
+                    ColumnInfo::new("k", a, false),
+                    ColumnInfo::new("v", b, false),
+                ]),
+            })
+        };
+        let mixed = Expr::bin(
+            BinaryOp::And,
+            Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(2, T::UInt64)),
+            Expr::bin(BinaryOp::Eq, col(1, T::Int32), col(3, T::Float64)),
+        );
+        let picked =
+            proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&mixed));
+        for strategy in [picked, strategy] {
+            for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+                let plan = PhysicalPlan::Join {
+                    left: pair(T::Int64, T::Int32, V::Int64(1_i64 << 53), V::Int32(1)),
+                    right: pair(T::UInt64, T::Float64, V::UInt64(right), V::Float64(1.0)),
+                    on: Some(mixed.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?}"
+                );
+            }
+        }
+        for (ty, left, right, expected) in [
+            (T::Int64, V::Int64(0), 0.0, 1),
+            (T::Int64, V::Int64(1), 1.0, 1),
+            (T::Float64, V::Float64(-0.0), 0.0, 1),
+            (T::Float64, V::Float64(f64::NAN), f64::NAN, 0),
+        ] {
+            let on = Expr::bin(BinaryOp::Eq, col(0, ty.clone()), col(1, T::Float64));
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(&ty, left.clone()),
+                    right: input(&T::Float64, V::Float64(right)),
+                    on: Some(on.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?} {left:?} {right}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn join_schema_null_keys_are_unmatched_on_both_sides() {
+        let input = || {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value: ProximaValue::Null,
+                    ty: ProximaType::Int64,
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new(
+                    "k",
+                    ProximaType::Int64,
+                    true,
+                )]),
+            })
+        };
+        let key = |ordinal| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })
+        };
+        let f = VecReaderFactory::new();
+        for (kind, expected) in [
+            (JoinKind::Full, 2),
+            (JoinKind::Inner, 0),
+            (JoinKind::Semi, 0),
+            (JoinKind::Anti, 1),
+            (JoinKind::Left, 1),
+            (JoinKind::Right, 1),
+        ] {
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(),
+                    right: input(),
+                    kind,
+                    strategy,
+                    on: Some(Expr::bin(BinaryOp::Eq, key(0), key(1))),
+                };
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                assert_eq!(rows.len(), expected, "{kind:?} {strategy:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn join_schema_covers_every_emitted_null() {
+        for strategy in [
+            JoinStrategy::NestedLoop,
+            JoinStrategy::Hash {
+                build_side: proximadb_relational_algebra::JoinSide::Right,
+            },
+        ] {
+            for kind in [JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+                let f = VecReaderFactory::new();
+                let plan = users_orders_join(kind, orders_with_unmatched(), strategy, &f);
+                let expected = plan.output_schema();
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                assert_eq!(exec.schema(), &expected);
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                let mut seen = false;
+                for row in rows {
+                    assert_eq!(row.len(), expected.len());
+                    for (v, c) in row.iter().zip(&expected.columns) {
+                        if matches!(v, ProximaValue::Null) {
+                            assert!(c.nullable, "{kind:?} {strategy:?} column {}", c.name);
+                            seen = true;
+                        }
+                    }
+                }
+                assert!(seen);
+            }
+        }
     }
 
     #[tokio::test]

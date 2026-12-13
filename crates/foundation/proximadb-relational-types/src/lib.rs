@@ -1058,6 +1058,27 @@ fn eval_arithmetic(
     }
 }
 
+/// Preserve exact equality and ordering across signed and unsigned widths.
+/// Row hash joins encode the same domain as i128. Widening via f64 instead
+/// would merge adjacent keys above 2^53 when a plan falls back to scalar ON.
+fn compare_integers(l: &ProximaValue, r: &ProximaValue) -> Option<std::cmp::Ordering> {
+    fn integer(value: &ProximaValue) -> Option<i128> {
+        use ProximaValue::*;
+        Some(match value {
+            Int8(n) => i128::from(*n),
+            Int16(n) => i128::from(*n),
+            Int32(n) => i128::from(*n),
+            Int64(n) => i128::from(*n),
+            UInt8(n) => i128::from(*n),
+            UInt16(n) => i128::from(*n),
+            UInt32(n) => i128::from(*n),
+            UInt64(n) => i128::from(*n),
+            _ => return None,
+        })
+    }
+    Some(integer(l)?.cmp(&integer(r)?))
+}
+
 /// SQL equality. `NULL = NULL` returns NULL — but `values_equal` is
 /// only called when neither side is NULL (the caller handles NULL
 /// before invoking this). Internal helper.
@@ -1093,11 +1114,10 @@ fn values_equal(l: &ProximaValue, r: &ProximaValue) -> Result<bool, ExprError> {
             if lc.is_some() || rc.is_some() {
                 return values_equal(lc.as_ref().unwrap_or(l), rc.as_ref().unwrap_or(r));
             }
-            // Mixed numeric types: widen both sides to f64 and
-            // compare. SQL standard: integer-vs-floating-point
-            // and integer-vs-integer comparisons must succeed.
-            // (Precision loss for very large i64 values is the
-            // documented Phase 3 follow-up.)
+            if let Some(order) = compare_integers(l, r) {
+                return Ok(order.is_eq());
+            }
+            // A floating operand still uses the existing f64 promotion.
             if let (Some(lf), Some(rf)) = (l.as_numeric_f64(), r.as_numeric_f64()) {
                 return Ok(lf == rf);
             }
@@ -1140,8 +1160,10 @@ fn compare_ord(l: &ProximaValue, r: &ProximaValue) -> Result<std::cmp::Ordering,
             if lc.is_some() || rc.is_some() {
                 return compare_ord(lc.as_ref().unwrap_or(l), rc.as_ref().unwrap_or(r));
             }
-            // Mixed numeric types: widen to f64 and compare.
-            // Mirrors `values_equal`'s widening path.
+            if let Some(order) = compare_integers(l, r) {
+                return Ok(order);
+            }
+            // Mirror the floating promotion used by `values_equal`.
             if let (Some(lf), Some(rf)) = (l.as_numeric_f64(), r.as_numeric_f64()) {
                 return Ok(lf.partial_cmp(&rf).unwrap_or(std::cmp::Ordering::Equal));
             }
@@ -1610,6 +1632,23 @@ mod tests {
     }
 
     // --- Comparison ------------------------------------------------------
+
+    #[test]
+    fn mixed_integer_comparisons_do_not_round_to_float() {
+        use ProximaValue::*;
+        use std::cmp::Ordering::{Equal, Less};
+        for (a, b, expected) in [
+            (Int64(1_i64 << 53), UInt64((1_u64 << 53) + 1), Less),
+            (Int64(i64::MAX), UInt64(1_u64 << 63), Less),
+            (Int8(-1), UInt64(u64::MAX), Less),
+            (UInt32(u32::MAX), Int64(i64::from(u32::MAX)), Equal),
+        ] {
+            assert_eq!(values_equal(&a, &b).unwrap(), expected == Equal);
+            assert_eq!(values_equal(&b, &a).unwrap(), expected == Equal);
+            assert_eq!(compare_ord(&a, &b).unwrap(), expected);
+            assert_eq!(compare_ord(&b, &a).unwrap(), expected.reverse());
+        }
+    }
 
     #[test]
     fn equality_returns_null_when_either_side_null() {
