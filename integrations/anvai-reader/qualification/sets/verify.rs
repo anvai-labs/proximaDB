@@ -178,6 +178,8 @@ fn main() {
         let mut b = rows(args.next().unwrap());
         let expected = rows(args.next().unwrap());
         assert_eq!(sorted(parallel::reduce(&a, &b, op, 4).0), expected);
+        assert_eq!(sorted(hash(&a, &b, op)), expected);
+        assert_eq!(sorted(probe(&a, &b, op)), expected);
         a.sort_unstable();
         b.sort_unstable();
         let ranges = parallel::ranges(&a, &b, op, 4).0;
@@ -188,7 +190,5 @@ fn main() {
         }
         assert_eq!(merge(&a, &b, op), expected);
         assert_eq!(sorted(partitioned(&a, &b, op)), expected);
-        assert_eq!(sorted(hash(&a, &b, op)), expected);
-        assert_eq!(sorted(probe(&a, &b, op)), expected);
     }
 }

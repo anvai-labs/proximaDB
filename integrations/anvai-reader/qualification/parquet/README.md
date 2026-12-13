@@ -63,7 +63,8 @@ for layout, values in (("input", table), ("by_quantity", table.sort_by([("ss_qua
         )
 ```
 
-Use `i` from 0 through 10 in the same order as the original scan.
+Number the original scan tasks from 0 through 10 in ascending
+`file.file_path` order before writing any layouts.
 Check lengths and hashes first. Different writer versions, Arrow schema
 metadata or file enumeration can change bytes and offsets.
 
