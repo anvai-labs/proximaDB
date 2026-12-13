@@ -38,7 +38,10 @@ unchanged. No deployment setting redirects existing queries to this package.
 4. Treat errors and cancellations as failed attempts. Discard uncommitted
    results even if earlier batches were valid. Commit results only after
    successful EOF and host-level arbitration. Create a fresh operator with
-   a new authorization check for every retry. Zero-column projections are
+   a new authorization check for every retry. Each callback may open once,
+   even when that attempt fails. A second open is rejected before checking
+   grants or acquiring a provider. Schema mismatches and disconnected
+   consumers return errors to the host. Zero-column projections are
    declined because their Arrow clones cannot carry the retention charge.
 
 The two runnable host examples are [Linux directory](tests/published.rs)
@@ -47,8 +50,9 @@ dependency as `proximadb_anvai_reader::reader`.
 
 ## Reproduce
 
-Run inside this directory. Use a checkout of the pinned pgdatalake tree
-and Python with pyarrow and avro. The catalog drill additionally needs
+Run inside this directory. The Linux fixture uses the pgdatalake checkout
+resolved by Cargo and Python with pyarrow and avro. The native reader CI
+workflow runs the controls and Linux fixture for adapter and contract changes. The catalog drill additionally needs
 boto3, pyiceberg and the local SF1 Garage fixture. Supply its approved
 test credentials through the parent process. Never put credentials into
 the input record or the fixture JSON.
@@ -57,7 +61,7 @@ the input record or the fixture JSON.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --test controls
-python3 tests/fixture.py "$PGDATALAKE"
+python3 tests/fixture.py
 python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT"
 ```
 

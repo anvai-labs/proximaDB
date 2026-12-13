@@ -36,7 +36,7 @@ fn native(
     changed_generation: bool,
     fail_close: bool,
     slots: usize,
-    finished: Option<std::sync::mpsc::Sender<()>>,
+    finished: Option<std::sync::mpsc::Sender<bool>>,
 ) -> (Pipeline, Vec<Option<i64>>) {
     let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
     let cfg: Fixture =
@@ -58,43 +58,55 @@ fn native(
         move |sink| {
             let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
             let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
-            sink.local(
-                &RunEnrollment {
-                    installation: "trial",
-                    authority: "warehouse",
-                    profile: "linux-local",
-                    binding_id: "orders",
-                    generation: 1,
-                    reference: "main",
-                    table_uuid: cfg.table_uuid,
-                },
-                RecordedRun {
-                    request: &request,
-                    record: &record,
-                    run_id: "job",
-                    alias: "orders",
-                },
-                &cfg.metadata_uri,
-                &cfg.metadata_sha256,
-                || {
-                    if permit.load(Ordering::Acquire) {
-                        Ok(RunAccess::Direct {
-                            generation: if changed_generation { 2 } else { 1 },
-                        })
-                    } else {
-                        Err(VisibleReadError::PermissionDenied("test revoked".into()))
-                    }
-                },
-                || {
-                    LocalPublishedTable::new(
-                        std::fs::File::open(&dir).unwrap(),
-                        cfg.published_root.clone(),
-                    )
-                },
-            )?;
+            let grants = std::cell::Cell::new(0);
+            let opens = std::cell::Cell::new(0);
+            let mut read = || {
+                sink.local(
+                    &RunEnrollment {
+                        installation: "trial",
+                        authority: "warehouse",
+                        profile: "linux-local",
+                        binding_id: "orders",
+                        generation: 1,
+                        reference: "main",
+                        table_uuid: cfg.table_uuid,
+                    },
+                    RecordedRun {
+                        request: &request,
+                        record: &record,
+                        run_id: "job",
+                        alias: "orders",
+                    },
+                    &cfg.metadata_uri,
+                    &cfg.metadata_sha256,
+                    || {
+                        grants.set(grants.get() + 1);
+                        if permit.load(Ordering::Acquire) {
+                            Ok(RunAccess::Direct {
+                                generation: if changed_generation { 2 } else { 1 },
+                            })
+                        } else {
+                            Err(VisibleReadError::PermissionDenied("test revoked".into()))
+                        }
+                    },
+                    || {
+                        opens.set(opens.get() + 1);
+                        LocalPublishedTable::new(
+                            std::fs::File::open(&dir).unwrap(),
+                            cfg.published_root.clone(),
+                        )
+                    },
+                )
+            };
+            let result = read();
             if let Some(done) = finished {
-                let _ = done.send(());
+                let _ = done.send(result.is_ok());
+                let previous = (grants.get(), opens.get());
+                assert!(read().is_err());
+                assert_eq!(previous, (grants.get(), opens.get()));
+                let _ = done.send(true);
             }
+            result?;
             if fail_close {
                 return Err(VisibleReadError::PermissionDenied("final check".into()));
             }
@@ -226,5 +238,35 @@ fn idle_worker_exits_on_cursor_drop() {
         assert!(out.try_next().await.unwrap().is_some());
         drop(out);
     });
-    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(!rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn host_sees_schema_failure_and_cannot_reopen_before_or_after_eof() {
+    for wrong in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pipe, _) = native(
+            Arc::new(AtomicBool::new(true)),
+            wrong,
+            false,
+            false,
+            8,
+            Some(tx),
+        );
+        let result = block_on(async {
+            pipe.execute(stream::empty().boxed())
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            !wrong
+        );
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        assert_eq!(result.is_err(), wrong);
+    }
 }

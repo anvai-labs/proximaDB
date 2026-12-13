@@ -93,6 +93,7 @@ impl NativeRun {
         credentials: StorageCredentials,
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
+        self.begin()?;
         let mut reader = binding.open(assignment, credentials, self.limits(), |_| grant())?;
         self.serve(&mut reader)
     }
@@ -111,6 +112,7 @@ impl NativeRun {
             VisibleReadError,
         >,
     ) -> Result<(), VisibleReadError> {
+        self.begin()?;
         let mut reader = reader::published_reader::local_run::LocalRunBinding::open_with_table(
             enrollment,
             assignment,
@@ -123,39 +125,59 @@ impl NativeRun {
         self.serve(&mut reader)
     }
 
-    fn serve(&mut self, source: &mut RunStream<'_>) -> Result<(), VisibleReadError> {
+    // Consume this attempt even when the initial binding or grant fails.
+    // A retry must go through a new admission before any provider work.
+    fn begin(&mut self) -> Result<(), VisibleReadError> {
         if std::mem::replace(&mut self.served, true) {
             return Err(VisibleReadError::Unsupported(
                 "only one published run per source".into(),
             ));
         }
-        while self.reply.is_some() && !self.limits.cancellation.is_cancelled() {
+        self.check_demand()
+    }
+
+    fn check_demand(&self) -> Result<(), VisibleReadError> {
+        if self.reply.as_ref().is_none_or(Reply::is_canceled)
+            || self.limits.cancellation.is_cancelled()
+        {
+            return Err(Self::interrupted());
+        }
+        Ok(())
+    }
+
+    fn interrupted() -> VisibleReadError {
+        VisibleReadError::Unavailable("published scan interrupted".into())
+    }
+
+    fn serve(&mut self, source: &mut RunStream<'_>) -> Result<(), VisibleReadError> {
+        loop {
+            self.check_demand()?;
             // RunStream checks the live grant before and after each pull.
             // Release our copy of the retained batch before waiting for demand.
             {
                 let Some(retained) = source.next_batch()? else {
+                    self.check_demand()?;
                     self.drained = true;
-                    break;
+                    return Ok(());
                 };
-                let Some(reply) = self.reply.take() else {
-                    break;
-                };
+                let reply = self.reply.take().ok_or_else(Self::interrupted)?;
                 let batch = retained.record_batch();
                 if batch.schema() != self.schema {
                     let _ = reply.send(Err(ExecutionError::Schema(
                         "published projection changed".into(),
                     )));
-                    break;
+                    return Err(VisibleReadError::BindingChanged(
+                        "published projection changed".into(),
+                    ));
                 }
                 if self.limits.cancellation.is_cancelled()
                     || reply.send(Ok(Some(batch.clone()))).is_err()
                 {
-                    break;
+                    return Err(Self::interrupted());
                 }
             }
             self.reply = self.requests.recv().ok();
         }
-        Ok(())
     }
 }
 struct Pulls {

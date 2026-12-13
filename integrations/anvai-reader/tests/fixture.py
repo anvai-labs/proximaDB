@@ -8,7 +8,35 @@ import sys
 import tempfile
 from pathlib import Path
 
-root = Path(sys.argv[1]).resolve()
+
+def pinned_checkout():
+    """Use the same checkout Cargo built, including its fixture generator."""
+    meta = json.loads(
+        subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                "x86_64-unknown-linux-gnu",
+            ]
+        )
+    )
+    (manifest,) = (
+        Path(pkg["manifest_path"])
+        for pkg in meta["packages"]
+        if pkg["name"] == "pgdatalake-core"
+    )
+    return next(
+        parent
+        for parent in manifest.parents
+        if (parent / "src/test/lakehouse/fixtures/local-run-arrow-check.py").is_file()
+    )
+
+
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pinned_checkout()
 producer = root / "src/test/lakehouse/fixtures"
 fixture = runpy.run_path(producer / "local-run-arrow-check.py")
 vector = json.loads(
