@@ -52,6 +52,9 @@ dependency as `proximadb_anvai_reader::reader`.
 
 ## Bound scan predicates
 
+See the [evidence and fallback design](PRUNING.md) for operator coverage,
+qualification results and experimental strategies.
+
 For an authorized physical scan with an exact filter, the host can call
 `scan.with_scan_filter(predicate)` before installing the source. Use the
 bound expression for that input in its transport order and retain exactly
