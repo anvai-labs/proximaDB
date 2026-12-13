@@ -48,17 +48,52 @@ struct Request {
 #[derive(Default)]
 struct Stop {
     stopped: AtomicBool,
+    #[cfg(test)]
+    interrupts: std::sync::atomic::AtomicUsize,
     handle: Mutex<Option<Arc<duckdb::InterruptHandle>>>,
 }
 
 struct CancelOnDrop(Arc<Stop>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.stopped.store(true, Ordering::Release);
-        if let Ok(handle) = self.0.handle.lock()
+        self.0.interrupt();
+    }
+}
+
+impl Stop {
+    fn interrupt(&self) {
+        self.stopped.store(true, Ordering::Release);
+        #[cfg(test)]
+        self.interrupts.fetch_add(1, Ordering::AcqRel);
+        if let Ok(handle) = self.handle.lock()
             && let Some(handle) = handle.as_ref()
         {
             handle.interrupt();
+        }
+    }
+}
+
+// DuckDB may clear an earlier interrupt when it submits a prepared
+// statement. Keep the stop latched and signal on every tick until the worker
+// releases its request, including if the caller drops the waiting future.
+async fn wait_for_worker<T>(
+    mut task: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+    stop: Arc<Stop>,
+    controls: ExecutionControls,
+) -> anyhow::Result<T> {
+    let mut pulse = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        tokio::select! {
+            outcome=&mut task=>{
+                if stop.stopped.load(Ordering::Acquire){return Err(ExecutionError::Cancelled.into());}
+                controls.check_cancelled()?;
+                return outcome?;
+            }
+            _=pulse.tick()=>{
+                if stop.stopped.load(Ordering::Acquire)||controls.check_cancelled().is_err(){
+                    stop.interrupt();
+                }
+            }
         }
     }
 }
@@ -111,13 +146,13 @@ impl PinnedSession {
     ) -> anyhow::Result<ExecutionPipelineResult> {
         controls.check_cancelled()?;
         let stop = Arc::new(Stop::default());
-        let guard = CancelOnDrop(stop.clone());
+        let _guard = CancelOnDrop(stop.clone());
         let request = Arc::new(Request {
             sources,
             controls: controls.clone(),
             trace: io_trace::current_handle(),
             runtime: tokio::runtime::Handle::current(),
-            stop,
+            stop: stop.clone(),
         });
         let sql = sql.to_owned();
         let namespace = namespace.to_owned();
@@ -126,7 +161,7 @@ impl PinnedSession {
         // Keep the synchronous consumer off that pool even at capacity one.
         static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let permit = worker_permit(&WORKERS, &controls).await?;
-        let (tx, mut task) = tokio::sync::oneshot::channel();
+        let (tx, task) = tokio::sync::oneshot::channel();
         let work = move || -> anyhow::Result<ExecutionPipelineResult> {
             request.check()?;
             validate(&request.sources)?;
@@ -147,6 +182,7 @@ impl PinnedSession {
                     .enable_autoload_extension(false)?
                     .with("autoinstall_known_extensions", "false")?
                     .with("allow_persistent_secrets", "false")?
+                    .with("preserve_identifier_case", "lowercase")?
                     .with("max_temp_directory_size", "0B")?;
                 let db = Connection::open_in_memory_with_flags(config)?;
                 let slot = scan::Slot::default();
@@ -178,22 +214,7 @@ impl PinnedSession {
                 let _permit = permit;
                 let _ = tx.send(work());
             })?;
-        let mut pulse = tokio::time::interval(Duration::from_millis(20));
-        loop {
-            tokio::select! {
-                outcome=&mut task=>{
-                    controls.check_cancelled()?;
-                    return outcome?;
-                },
-                _ = pulse.tick() => {
-                    if let Err(error) = controls.check_cancelled() {
-                        drop(guard);
-                        let _ = task.await;
-                        return Err(error.into());
-                    }
-                },
-            }
-        }
+        tokio::spawn(wait_for_worker(task, stop, controls)).await?
     }
 }
 
@@ -278,7 +299,33 @@ impl Instance {
         if let Some(trace) = &req.trace {
             trace.record_plan_ms((prepared - registered).as_millis() as u64);
         }
+        req.check()?;
+        // Arrow alone loses type information. In particular UHUGEINT may
+        // arrive as signed Decimal128, and UUID may arrive as plain text.
+        use duckdb::core::LogicalTypeId as T;
+        for index in 0..stmt.column_count() {
+            let ty = stmt.column_logical_type(index);
+            anyhow::ensure!(
+                ty.get_alias().is_none()
+                    && matches!(
+                        ty.id(),
+                        T::Boolean
+                            | T::Tinyint
+                            | T::Smallint
+                            | T::Integer
+                            | T::Bigint
+                            | T::Float
+                            | T::Double
+                            | T::Varchar
+                            | T::Date
+                            | T::Decimal
+                    ),
+                "unsupported pinned DuckDB logical type"
+            );
+        }
+        req.check()?;
         let stream = stmt.stream_arrow(duckdb::params![])?;
+        req.check()?;
         let output = stream.get_schema();
         // The common conversion also supports display-only fallbacks. This
         // experiment requires a lossless pgwire type, including empty results.
@@ -326,6 +373,19 @@ impl Instance {
                     actual: 100_001,
                 }
                 .into());
+            }
+            // Reject infinite and non-ISO dates instead of emitting raw
+            // day counts under a pgwire DATE descriptor (0001 to 9999 CE).
+            for column in batch.columns() {
+                if let Some(days) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
+                    anyhow::ensure!(
+                        days.iter()
+                            .take(take)
+                            .flatten()
+                            .all(|v| (-719_162..=2_932_896).contains(&v)),
+                        "unsupported pinned DuckDB date"
+                    );
+                }
             }
             let at = Instant::now();
             rows.extend(record_batch_to_rows(&batch.slice(0, take)));

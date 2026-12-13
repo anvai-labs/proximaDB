@@ -447,3 +447,92 @@ async fn split_fanout_is_bounded_and_reads_each_file_once() {
     assert!((2..=16).contains(&stats.peak.load(Ordering::SeqCst)));
     assert_eq!(stats.active.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn cancellation_survives_a_lost_interrupt_and_drains_the_worker() {
+    // Model an engine clearing its interrupt flag during submission. The
+    // first interrupt is lost. Only a subsequent interrupt releases the job.
+    let stop = Arc::new(Stop::default());
+    let flag = Arc::new(AtomicBool::new(true));
+    let controls = ExecutionControls {
+        cancellation_flag: Some(flag.clone()),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(wait_for_worker(rx, stop.clone(), controls));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !stop.stopped.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        flag.store(false, Ordering::Release);
+        while stop.interrupts.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !waiter.is_finished(),
+        "cancellation must await worker cleanup"
+    );
+    tx.send(Ok(())).unwrap();
+    let error = waiter.await.unwrap().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ExecutionError>(),
+        Some(ExecutionError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn reject_lossy_logical_output_before_arrow_conversion() {
+    let session = PinnedSession::default();
+    for value in [
+        "CAST('340282366920938463463374607431768211455' AS UHUGEINT)",
+        "CAST('170141183460469231731687303715884105727' AS HUGEINT)",
+        "CAST('00000000-0000-0000-0000-000000000001' AS UUID)",
+    ] {
+        for clause in ["LIMIT 1", "WHERE false"] {
+            let sql = format!("SELECT {value} FROM t {clause}");
+            let out = session
+                .execute(
+                    &sql,
+                    "public",
+                    Default::default(),
+                    input(1),
+                    Default::default(),
+                )
+                .await;
+            assert!(out.is_err(), "unexpected success for {sql}");
+        }
+    }
+    for day in ["infinity", "-infinity"] {
+        let sql = format!("SELECT DATE '{day}' FROM t LIMIT 1");
+        assert!(
+            session
+                .execute(
+                    &sql,
+                    "public",
+                    Default::default(),
+                    input(1),
+                    Default::default()
+                )
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unquoted_output_alias_is_lowercase() {
+    let r = PinnedSession::default()
+        .execute(
+            "SELECT x AS Renamed FROM t LIMIT 1",
+            "public",
+            Default::default(),
+            input(2),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.schema.columns[0].name, "renamed");
+}
