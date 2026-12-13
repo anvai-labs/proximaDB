@@ -1,0 +1,17 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-3: PAX cascade selective striped read + chooser — atomic slice plan (caps + thresholds)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] / TD-RDSTRAT-6 (2026-07-15, #1024).** The canonical coalesced Region-A scan + survivor-range rerank subsumes the striped read's GET reduction; the selective striped route, chooser wiring, measurement harness and parity gate were retired. Do not implement the former batching/default flip. Scale successor: TD-RDSTRAT-8.
+| Component | PAX RaBitQ cascade (`search/`, `segment_format.rs`); `proximadb-storage-common` `ranged_segment.rs`; `coalesce_strategy.rs`
+| Relates to | link:../../../12-design/adr/ADR-057-pax-cascade-selective-striped-read-and-chooser.adoc[ADR-057]; link:TD-RDSTRAT-2-chooser-serves-retired-reader.adoc[TD-RDSTRAT-2]; link:../TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc[TD-RDSTRAT-6]; link:../TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]
+|===
+
+== History
+
+Shipped before supersession: ADR-057 accepted + S1a planner + S1b ranged-rerank primitive (#827), ranged RaBitQ cascade primitives `BlockLayout` + `RangedSegmentReader::rabitq_search` parity-verified (#885), selective striped read wired default-OFF (#888), and the cost-driven whole-vs-striped chooser in observe mode (#898). The ranged-rerank substrate is consumed by ADR-062/065.
+*Headline evidence that motivated ADR-062:* on the live cascade's per-query trace with the real RaBitQ candidate set, striped reads would cut cold-object bytes **72.1% (N=8k) / 73.4% (N=20k)** (5.18 MB whole-segment vs 1.38 MB striped at N=20k), versus the pure-plan bracket of 40.7–83.7% — measured trace beats plan arithmetic.
+*Residual (no ticket):* `RangedSegmentReader::rabitq_search` remains in `proximadb-storage-common` with only an in-file test caller, retained dormant pending a focused removal PR.

@@ -4,6 +4,11 @@
 **Last Updated**: 2026-05-01  
 **Purpose**: Document all feature flags, their purposes, and production readiness criteria
 
+> **2026-12-08.** The features this page named `sql_frontend`, `graph-first-sks`,
+> `unified-facade-routing` and `rocksdb` were removed from the root `Cargo.toml` (#2624):
+> the first three were empty, and nothing stood behind the RocksDB name. The root
+> `Cargo.toml` `[features]` table is the authoritative list.
+
 ## Overview
 
 ProximaDB uses feature flags to control compilation of different components, optimize binary size, and separate stable from experimental functionality. This document provides a comprehensive reference for all available feature flags.
@@ -14,9 +19,10 @@ ProximaDB uses feature flags to control compilation of different components, opt
 
 These features are enabled by default and represent the core ProximaDB functionality:
 
-- **`sql_frontend`** - SQL query parsing and execution engine
-- **`graph-first-sks`** - Graph-first architecture with ORION-backed entity store
-- **`unified-facade-routing`** - Unified query facade for consistent execution
+- The SQL query frontend, the graph-first entity store and the unified query facade are
+  always compiled. They carried the feature names `sql_frontend`, `graph-first-sks` and
+  `unified-facade-routing` until 2026-12-08; those names were empty and were removed
+  (#2624).
 
 **Production Status**: ✅ Production Ready  
 **Test Coverage**: 80%+  
@@ -53,7 +59,7 @@ cargo build --features tenant_access
 **Test Coverage**: 30-50%  
 **Backward Compatibility**: NOT guaranteed  
 **Known Issues**:
-- SWIFT/RAPTOR: Archived research engines, superseded by SST/VIPER
+- SWIFT/RAPTOR: Archived research engines, superseded by SST/NOVA
 
 **How to Enable**:
 ```bash
@@ -87,11 +93,13 @@ cargo build --features standalone
 
 Optional storage backend integrations:
 
-- **`rocksdb`** - RocksDB metadata backend (alternative to built-in)
 - **`aws`** - AWS S3 cloud storage support
 - **`azure`** - Azure Blob Storage support
 - **`gcp`** - Google Cloud Storage support
 - **`cloud-full`** - All cloud backends (AWS + Azure + GCP)
+
+(The `rocksdb` entry that was here named a metadata backend that did not exist: the
+feature only pulled the dependency in, and both were removed on 2026-12-08, #2624.)
 
 **Production Status**: ✅ Production Ready  
 **Test Coverage**: 75-85%  
@@ -106,9 +114,6 @@ cargo build --features gcp
 
 # All cloud backends
 cargo build --features cloud-full
-
-# RocksDB backend
-cargo build --features rocksdb
 ```
 
 ### 6. Network and Integration Features
@@ -214,7 +219,8 @@ Features must meet the following criteria to be considered "Production Ready":
 
 **Development/Testing**:
 ```bash
-cargo build --features sql_frontend,graph-first-sks,unified-facade-routing
+# The default features
+cargo build
 ```
 
 **Production Single-Node**:

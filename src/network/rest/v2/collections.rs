@@ -110,7 +110,8 @@ fn collection_op_error(op: &str, collection_id: &str, e: anyhow::Error) -> ApiEr
 /// Map a collection-create error: a name collision reads as 409
 /// AlreadyExists, anything else a 500 with context.
 fn collection_create_error(collection_name: &str, e: impl std::fmt::Display) -> ApiError {
-    if e.to_string().contains("already exists") {
+    let message = e.to_string();
+    if message.contains("already exists") || message.contains("COLLECTION_EXISTS") {
         ApiError::AlreadyExists(format!("Collection '{collection_name}' already exists"))
     } else {
         ApiError::Internal(format!("Failed to create collection: {e}"))
@@ -776,14 +777,14 @@ async fn create_collection_v2_checked(
 
     // Validate engine if specified
     let engine = request.engine.as_deref().unwrap_or("auto");
-    // "viper" deliberately excluded (TD-VIPER-1 S2 / ADR-093): it's no
-    // longer selectable for new collections. Reject it here with a proper
+    // "viper" deliberately excluded (TD-VIPER-1 / ADR-093): the engine was
+    // removed at S3 and is no longer selectable. Reject it here with a proper
     // 400 rather than letting it fall through to CollectionService's
     // generic 500 (ApiError::Internal) three layers down.
     let valid_engines = ["auto", "sst", "helix", "swift", "nova", "raptor", "tst"];
     if !valid_engines.contains(&engine) {
         let hint = if engine == "viper" {
-            " (VIPER is deprecated, ADR-093 — use sst/nova/helix instead)"
+            " (VIPER was removed, ADR-093 — use sst/nova/helix instead)"
         } else {
             ""
         };
@@ -2744,9 +2745,9 @@ pub async fn get_collection_route_health_v2(
         None => RecallProbeLiveState::Unwired,
     };
 
-    let pin_state = state.pin_registry.get(&collection_id);
+    let pin_state = state.pin_registry.get(&collection.id);
 
-    let collection_id_for_discovery = collection_id.clone();
+    let canonical_id = collection.id;
     let mut health = build_route_health_with_live_state(
         collection_id,
         engine_str,
@@ -2763,14 +2764,12 @@ pub async fn get_collection_route_health_v2(
     // manager is reached via the same global the recall-tune endpoint uses).
     health.suspension = match crate::storage::engines::sst::core::get_sst_axis_manager() {
         Some(axis) => {
-            let suspended = axis.is_suspended(&collection_id_for_discovery).await;
+            let suspended = axis.is_suspended(&canonical_id).await;
             SuspensionHealth {
                 observable: true,
                 suspended,
-                in_memory_index: axis.has_ivf_index(&collection_id_for_discovery).await,
-                resumable_from_disk: axis
-                    .has_persisted_ivf_index(&collection_id_for_discovery)
-                    .await,
+                in_memory_index: axis.has_ivf_index(&canonical_id).await,
+                resumable_from_disk: axis.has_persisted_ivf_index(&canonical_id).await,
                 notes: if suspended {
                     "index evicted to free memory; warm-loads from disk on next query"
                 } else {
@@ -2788,10 +2787,7 @@ pub async fn get_collection_route_health_v2(
     #[cfg(feature = "axis")]
     {
         health.cold_serving = match crate::storage::engines::sst::core::get_sst_axis_manager() {
-            Some(axis) => match axis
-                .ivf_cold_serving_status(&collection_id_for_discovery)
-                .await
-            {
+            Some(axis) => match axis.ivf_cold_serving_status(&canonical_id).await {
                 Some((state_str, fetched, total)) => {
                     use crate::index::axis::IvfServingState;
                     let state = match state_str.as_str() {
@@ -2898,14 +2894,14 @@ pub async fn get_collection_route_health_v2(
                 algorithm: active_algorithm_for(&config),
             };
             crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-                &collection_id_for_discovery,
+                &canonical_id,
                 kind,
             );
         } else {
             // No recall_target tag → emit the unwired one-hot so the
             // gauge still surfaces this collection's state on dashboards.
             crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-                &collection_id_for_discovery,
+                &canonical_id,
                 "unwired",
             );
         }
@@ -2916,7 +2912,7 @@ pub async fn get_collection_route_health_v2(
     health.discovery = match &state.discovery_service {
         Some(svc) => match svc
             .coordinator()
-            .active_projection(&collection_id_for_discovery)
+            .active_projection_for_tenant(&config.name, &tenant.tenant_id, &canonical_id)
             .await
         {
             Ok(Some(projection)) => DiscoveryHealth::wired(
@@ -3188,7 +3184,7 @@ pub async fn post_collection_recall_tune_v2(
         projected_recall_at_clamped_ef: projected,
         algorithm: active_algorithm_for(&config),
     };
-    crate::metrics::recall_drift_metrics::record_recall_drift_observation(&collection_id, kind_str);
+    crate::metrics::recall_drift_metrics::record_recall_drift_observation(&collection.id, kind_str);
 
     // No drift → confirm + exit.
     if matches!(
@@ -3291,19 +3287,19 @@ pub async fn post_collection_recall_tune_v2(
                 }
             };
             axis_manager
-                .apply_ivf_nprobe_hot_swap(&collection_id, target_nprobe)
+                .apply_ivf_nprobe_hot_swap(&collection.id, target_nprobe)
                 .await
                 .map_err(|e| ApiError::Internal(format!("IVF hot-swap failed: {}", e)))?
         }
         _ => axis_manager
-            .apply_hnsw_ef_hot_swap(&collection_id, drift.current_params.ef_search)
+            .apply_hnsw_ef_hot_swap(&collection.id, drift.current_params.ef_search)
             .await
             .map_err(|e| ApiError::Internal(format!("HNSW hot-swap failed: {}", e)))?,
     };
 
     let (action, applied_changes) = if let Some(applied) = outcome.get("Applied") {
         crate::metrics::recall_drift_metrics::record_recall_drift_hot_swap_applied(
-            &collection_id,
+            &collection.id,
             crate::metrics::recall_drift_metrics::HOT_SWAP_TRIGGER_OPERATOR,
         );
         let changes: Vec<crate::index::axis::management::HotSwapEfChange> =
@@ -3402,14 +3398,18 @@ pub struct ResumeResponse {
     pub in_memory_index: bool,
 }
 
-/// 404 a missing collection (tenant-scoped) before mutating index state.
+/// Resolve a collection (tenant-scoped) or 404. TD-COLLNAME-1 review round 2:
+/// callers act on the returned record — a name from the URL must not be
+/// re-resolved system-wide after the scoped check.
 async fn ensure_collection_exists(
     state: &AppState,
     collection_id: &str,
     tenant: &TenantContext,
-) -> ApiResult<()> {
-    get_collection_for_tenant(state, collection_id, tenant).await?;
-    Ok(())
+) -> ApiResult<crate::proto::proximadb_v1::Collection> {
+    let resp = get_collection_for_tenant(state, collection_id, tenant).await?;
+    resp.collection
+        .filter(|collection| !collection.id.is_empty())
+        .ok_or_else(|| ApiError::CollectionNotFound(collection_id.to_string()))
 }
 
 // `PATCH /api/v2/collections/{id}/properties` was REMOVED (#2419 review
@@ -3523,7 +3523,10 @@ pub async fn post_collection_suspend_v2(
         ));
     }
     require_recall_admin(user_context.as_ref().map(|e| &e.0), "suspend")?;
-    ensure_collection_exists(&state, &collection_id, &tenant).await?;
+    // The index state is keyed by the collection's canonical id (TD-COLLNAME-1
+    // review round 2): suspend the record the tenant resolved, not the raw
+    // URL-path identifier.
+    let collection = ensure_collection_exists(&state, &collection_id, &tenant).await?;
 
     let Some(axis) = crate::storage::engines::sst::core::get_sst_axis_manager() else {
         return Err(ApiError::NotImplemented(
@@ -3531,7 +3534,7 @@ pub async fn post_collection_suspend_v2(
                 .to_string(),
         ));
     };
-    axis.suspend_collection(&collection_id)
+    axis.suspend_collection(&collection.id)
         .await
         .map_err(|e| ApiError::Internal(format!("suspend '{collection_id}': {e:#}")))?;
     info!("V2 API: suspended collection '{}'", collection_id);
@@ -3556,7 +3559,7 @@ pub async fn post_collection_resume_v2(
         ));
     }
     require_recall_admin(user_context.as_ref().map(|e| &e.0), "resume")?;
-    ensure_collection_exists(&state, &collection_id, &tenant).await?;
+    let collection = ensure_collection_exists(&state, &collection_id, &tenant).await?;
 
     let Some(axis) = crate::storage::engines::sst::core::get_sst_axis_manager() else {
         return Err(ApiError::NotImplemented(
@@ -3564,7 +3567,7 @@ pub async fn post_collection_resume_v2(
         ));
     };
     let resumed = axis
-        .resume_collection(&collection_id)
+        .resume_collection(&collection.id)
         .await
         .map_err(|e| ApiError::Internal(format!("resume '{collection_id}': {e:#}")))?;
     info!(
@@ -3670,16 +3673,13 @@ pub async fn post_collection_recluster_v2(
             }));
         };
 
-        // (2) Read every record. Resolves the user-facing name to the
-        // canonical internal id (same as the discovery recluster pass).
-        let vector_ops = &state.vector_operations_service;
-        let internal_id = vector_ops
-            .resolve_collection_object_id(&collection_id)
-            .await
-            .map_err(|e| ApiError::NotFound(e.to_string()))?
-            .to_string();
-        let records = vector_ops
-            .list_all_records_with_tenant_context(internal_id.as_str(), None)
+        // Read and rebuild the exact collection the tenant resolved. A
+        // system-wide lookup of the URL name is ambiguous across tenants.
+        let internal_id = collection.id;
+        let storage_tenant = crate::storage::tenant::TenantContext::from(&tenant);
+        let records = state
+            .vector_operations_service
+            .list_all_records_by_id(&internal_id, Some(&storage_tenant))
             .await
             .map_err(|e| ApiError::Internal(format!("Failed to list records: {}", e)))?;
 
@@ -3813,10 +3813,7 @@ pub async fn post_collection_recluster_v2(
         // current advised params). Reflect that on the gauge so
         // dashboards / alerts clear immediately rather than waiting
         // for the next route-health GET or sweep tick.
-        crate::metrics::recall_drift_metrics::record_recall_drift_observation(
-            &collection_id,
-            "none",
-        );
+        crate::metrics::recall_drift_metrics::record_recall_drift_observation(&internal_id, "none");
 
         let reason = sized
             .as_ref()
@@ -3950,6 +3947,24 @@ mod tests {
                 assert!(message.contains("symbols"));
             }
             other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    /// The error the collection port returns for a taken name (the path a
+    /// REST create takes) is a 409.
+    #[test]
+    fn create_collection_port_error_for_a_taken_name_is_a_conflict() {
+        // Only the code: the mapper must recognise it without the wording.
+        let port_error = anyhow::anyhow!(
+            "create_collection returned no collection: error_code=Some(\"COLLECTION_EXISTS\")"
+        );
+        match collection_create_error("symbols", port_error) {
+            ApiError::AlreadyExists(message) => assert!(message.contains("symbols")),
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        match collection_create_error("symbols", "catalog write failed") {
+            ApiError::Internal(_) => {}
+            other => panic!("expected Internal, got {other:?}"),
         }
     }
 
@@ -4240,7 +4255,7 @@ mod tests {
     fn route_health_object_economy_is_retired_for_every_engine() {
         // TD-OEDIRWM-1: no engine produces or reads the directory, so the
         // route is not applicable anywhere — including SST.
-        for engine in ["sst", "viper"] {
+        for engine in ["sst", "nova"] {
             let h = build_route_health(
                 "c".to_string(),
                 engine.to_string(),
@@ -5313,7 +5328,7 @@ mod tests {
         for (engine, distance) in [
             ("sst", "cosine"),
             ("helix", "euclidean"),
-            ("viper", "dot_product"),
+            ("nova", "dot_product"),
             ("auto", "cosine"),
         ] {
             let h = build_route_health(

@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use proximadb_iceberg_engine::manifest::{CommitOutcome, LegacyEncoding, ManifestCommitter};
 use proximadb_object_store::ProximaObjectStore;
+use proximadb_storage_common::storage_path::strip_segment_prefix;
 pub use proximadb_storage_ports::{EpochGrant, EpochStore, WriterClaim};
 
 fn writer_epoch_gauge() -> prometheus::IntGauge {
@@ -41,6 +42,39 @@ pub fn set_writer_epoch_gauge(epoch: u64) {
     WRITER_EPOCH.set(i64::try_from(epoch).unwrap_or(i64::MAX));
 }
 
+/// Root segment of the writer-epoch control log under the control URL.
+pub const CONTROL_ROOT: &str = "_control";
+
+/// Leaf of the control log below `{CONTROL_ROOT}/{deployment_id}`.
+const WRITER_LOG_LEAF: &str = "writer";
+
+/// Prefix of one deployment's writer-epoch log, relative to the control URL:
+/// `_control/{deployment_id}/writer`. The one composer of that prefix; the
+/// manifest committer appends `/v{version:020}.manifest` (and, in the
+/// versioned-head format, its `_publication.*` and `_history/` objects)
+/// below it.
+pub fn control_log_prefix(deployment_id: &str) -> String {
+    format!("{CONTROL_ROOT}/{deployment_id}/{WRITER_LOG_LEAF}")
+}
+
+/// `true` when `key`, taken relative to the control URL, lies under
+/// `_control/` on a segment boundary — the inverse of the root segment every
+/// control-log key starts with. The log records which host owns the durable
+/// WAL volume; it is the server's own and names no tenant (TD-METERDIR-1
+/// step 12).
+pub fn is_control_log_key(key: &str) -> bool {
+    strip_segment_prefix(key, CONTROL_ROOT).is_some()
+}
+
+/// The deployment a control-log key names, and what follows its id:
+/// `_control/{deployment_id}[/{rest}]`. `None` off the control root, for a
+/// bare deployment id with nothing below it, and for an empty segment.
+pub fn parse_control_log_key(key: &str) -> Option<(&str, &str)> {
+    let below = strip_segment_prefix(key, CONTROL_ROOT)?;
+    let (deployment_id, rest) = below.split_once('/').unwrap_or((below, ""));
+    (!deployment_id.is_empty() && !rest.is_empty()).then_some((deployment_id, rest))
+}
+
 /// Writer-epoch log over a [`ProximaObjectStore`].
 pub struct ObjectStoreEpochStore {
     committer: ManifestCommitter,
@@ -59,7 +93,7 @@ impl ObjectStoreEpochStore {
     }
 
     pub fn new(store: ProximaObjectStore, deployment_id: &str) -> Self {
-        let committer = ManifestCommitter::new(store, format!("_control/{deployment_id}/writer"))
+        let committer = ManifestCommitter::new(store, control_log_prefix(deployment_id))
             // `commit_fenced` requires the generation-prefixed encoding; the
             // default (`Plain`) rejects every fenced write.
             .with_legacy_encoding(LegacyEncoding::GenerationPrefixed);
@@ -257,5 +291,38 @@ mod tests {
         let b = store.acquire_next(&claim("b")).await?;
         assert_eq!((a.epoch, b.epoch), (1, 2));
         Ok(())
+    }
+
+    /// TD-METERDIR-1 step 12: the control-log prefix the store opens reads
+    /// back through the inverse, and nothing outside `_control/` matches.
+    #[test]
+    fn control_log_keys_read_back_and_name_no_tenant() {
+        assert_eq!(control_log_prefix("dep-7"), "_control/dep-7/writer");
+        // A slot as the manifest committer names it below the prefix.
+        let slot = format!(
+            "{}/v00000000000000000001.manifest",
+            control_log_prefix("dep-7")
+        );
+        assert!(is_control_log_key(&slot));
+        assert_eq!(
+            parse_control_log_key(&slot),
+            Some(("dep-7", "writer/v00000000000000000001.manifest"))
+        );
+        assert_eq!(parse_control_log_key("_control/dep-7"), None);
+        assert_eq!(parse_control_log_key("_control"), None);
+        for no in [
+            "",
+            "_controlx/dep-7/writer/v00000000000000000001.manifest",
+            "_contro/dep-7/x",
+            "control/dep-7/x",
+            "_operator/_control/dep-7/x",
+            "data/_control/dep-7/x",
+        ] {
+            assert!(!is_control_log_key(no), "{no:?}");
+        }
+        // The bare root counts as under the prefix, as `_syscat` does.
+        assert!(is_control_log_key("_control"));
+        assert!(is_control_log_key("_control/dep-7"));
+        assert!(is_control_log_key("_control/dep-7/_publication.head"));
     }
 }

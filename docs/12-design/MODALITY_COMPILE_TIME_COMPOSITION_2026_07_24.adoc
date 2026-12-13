@@ -21,9 +21,9 @@ decision) + one TD per modality (the work).
 
 .The `default` story — stated once, referenced everywhere
 ****
-Today's `default` (Cargo.toml `[features]`) is a **curated list** — `sql_frontend`,
-`graph-first-sks`, `unified-facade-routing`, `canonical-document-store`, `datafusion-integration`,
-`otlp-metering` — that already **excludes** `experimental-ledger`, `onnx`, `experimental-turboquant`,
+Today's `default` (Cargo.toml `[features]`) is a **curated list** — `canonical-document-store`, `datafusion-integration`,
+`otlp-metering`, `axis` (until 2026-12-08 it also named `sql_frontend`, `graph-first-sks`
+and `unified-facade-routing`, three empty features removed in #2624) — that already **excludes** `experimental-ledger`, `onnx`, `experimental-turboquant`,
 `experimental-engines`, `cluster`, and every cloud SDK. The migration touches it exactly one way:
 
 * **Already-gated surfaces** (`experimental-ledger`→`modality-ledger`, `onnx`→`support-onnx`,

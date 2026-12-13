@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared engine-core ops + formats hoisted out of the root crate (root-crate decomposition, engines extraction). Occupants: simd_decode ops + hermetic proximablocks sub-leaves."
 
 [lib]
@@ -49,8 +48,8 @@ bytemuck = { version = "1.14", features = ["derive"] }
 arrow-schema.workspace = true
 arrow.workspace = true
 arrow-array.workspace = true
-arrow-buffer = { version = "59", default-features = false }
-arrow-select = { version = "59", default-features = false }
+arrow-buffer = { version = "60.1.0", default-features = false }
+arrow-select = { version = "60.1.0", default-features = false }
 memmap2 = "0.9"
 parquet.workspace = true
 bytes = "1.5"

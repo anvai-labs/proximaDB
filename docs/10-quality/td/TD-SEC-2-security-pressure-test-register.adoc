@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: §A five inert controls armed (#1536) and §B per-tenant enforcement posture with an Audit ramp (#1537) shipped; open: every §C finding (C1 tamper-evident audit ledger designed-not-built; C2 register).**
 | Component | `src/security/` (`auth_service.rs`, `advanced_features`), `src/audit/`, `src/security/rls/abac_adapter.rs`
-| Relates to | link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: "Six `System` bypasses", predicate-store partitioning, `FieldMask`, durable epochs are canonical there as L2.2/L2.3/L2.5), link:TD-RATE-1-inert-request-rate-limiting.adoc[TD-RATE-1] (REST request limiter, shipped), link:TD-AUTHZ-2-xcatalog-relational-object-id-empty.adoc[TD-AUTHZ-2] (same defect class)
+| Relates to | link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: "Six `System` bypasses", predicate-store partitioning, `FieldMask`, durable epochs are canonical there as L2.2/L2.3/L2.5), link:archive/TD-RATE-1-inert-request-rate-limiting.adoc[TD-RATE-1] (REST request limiter, shipped), link:archive/TD-AUTHZ-2-xcatalog-relational-object-id-empty.adoc[TD-AUTHZ-2] (same defect class)
 |===
 
 == History (shipped)

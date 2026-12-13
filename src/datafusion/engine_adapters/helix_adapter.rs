@@ -53,6 +53,7 @@
 
 #![allow(dead_code)] // forward-scaffolding fields pending wiring
 
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -77,7 +78,10 @@ use crate::datafusion::proxima_table_provider::{
 use crate::storage::formats::{CacheStatus, FileSplit, SpatialBounds, SplitType, StorageTier};
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
-use super::common::vector_collection_schema;
+use super::common::{
+    current_time_ns, project_schema, records_to_vector_batches, resolve_newest_live_records,
+    vector_collection_schema,
+};
 
 // ============================================================================
 // HELIX Table Provider
@@ -191,14 +195,19 @@ impl HelixTableProvider {
             Err(e) => return Err(DataFusionError::External(Box::new(e))),
         };
 
+        let base = self.base_path.trim_end_matches('/');
         let mut files = Vec::new();
         for entry in entries {
-            // Only process .helix files
-            if !entry.name.ends_with(".helix") {
+            // Process published `.helix` and `.pax` segment files (skip staging files).
+            let is_segment = entry.name.ends_with(".helix") || entry.name.ends_with(".pax");
+            if !is_segment
+                || !crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(&self.base_path, &entry)
+            {
                 continue;
             }
 
-            let file_path = format!("{}/{}", self.base_path, entry.name);
+            let file_path = format!("{base}/{}", entry.name);
             let size_bytes = entry.metadata.size;
 
             // Parse level from filename (format: L{level}_{timestamp}_{hash}.helix)
@@ -207,7 +216,7 @@ impl HelixTableProvider {
             // Estimate vector count based on file size
             let vector_size = self.info.dimension * 4; // f32 = 4 bytes
             let record_overhead = 128; // ID, metadata, timestamps
-            let bytes_per_record = vector_size + record_overhead;
+            let bytes_per_record = (vector_size + record_overhead).max(1);
             let vector_count = size_bytes / bytes_per_record as u64;
 
             // Estimate block count (HELIX uses ProximaBlocks)
@@ -326,21 +335,18 @@ impl HelixTableProvider {
 
                 splits.push(split);
             } else {
-                // Fallback to block-based split if no Hilbert range
-                for block_id in 0..file.block_count {
-                    let offset = (block_id * 64 * 1024) as u64;
-                    let length = (64 * 1024) as u64;
-                    let records_per_block = file.vector_count / file.block_count.max(1) as u64;
-
-                    let split = FileSplit::new_block(
-                        file.path.clone(),
-                        block_id as u32,
-                        offset,
-                        length,
-                        records_per_block,
-                    );
-                    splits.push(split);
-                }
+                // Fallback when no Hilbert range is attached: emit ONE
+                // segment-level split per file (never synthetic per-block slices
+                // that would duplicate rows on decode).
+                let split = FileSplit::new_block(
+                    file.path.clone(),
+                    0,
+                    0,
+                    file.size_bytes,
+                    file.vector_count,
+                )
+                .with_object_size(file.size_bytes);
+                splits.push(split);
             }
         }
 
@@ -368,21 +374,45 @@ impl TableProvider for HelixTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        // Discover files and generate splits
-        let files = self.discover_files().await?;
-        let splits = self.generate_splits_from_files(&files, filters).await?;
+        // Validate projection indices upfront even when the collection has no segments.
+        let _ = project_schema(&self.schema, projection)?;
 
-        // Create split reader (engine-specific part) and build the plan
-        let reader = Arc::new(HelixSplitReader::new(
-            self.schema.clone(),
-            self.filesystem_factory.clone(),
-            self.info.dimension,
-            self.hilbert_order,
-        ));
+        // Discover all published segment files and execute a single collection-wide
+        // MVCC-merged split so newer tombstones/updates in one segment always
+        // supersede older copies in other segments (Core Directives #16a/#16d).
+        let files = self.discover_files().await?;
+        let (splits, reader) = if files.is_empty() {
+            (
+                Vec::new(),
+                Arc::new(HelixSplitReader::new(
+                    self.schema.clone(),
+                    self.filesystem_factory.clone(),
+                    self.info.dimension,
+                    self.hilbert_order,
+                )),
+            )
+        } else {
+            let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+            let total_vectors: u64 = files.iter().map(|f| f.vector_count).sum();
+            let file_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+            let merged_split =
+                FileSplit::new_block(self.base_path.clone(), 0, 0, total_bytes, total_vectors)
+                    .with_object_size(total_bytes);
+            (
+                vec![merged_split],
+                Arc::new(HelixSplitReader::for_collection_files(
+                    self.schema.clone(),
+                    self.filesystem_factory.clone(),
+                    self.info.dimension,
+                    self.hilbert_order,
+                    file_paths,
+                )),
+            )
+        };
 
         super::build_scan_exec(
             self.schema.clone(),
@@ -454,10 +484,14 @@ pub struct HelixSplitReader {
     dimension: usize,
     /// Hilbert curve order
     hilbert_order: u8,
+    /// When set, `read_split` decodes all listed segments and resolves MVCC
+    /// newest-version-per-`oid` across the entire collection before dead-record
+    /// filtering. When `None`, reads only `split.file_path` (still MVCC-merged).
+    collection_files: Option<Vec<String>>,
 }
 
 impl HelixSplitReader {
-    /// Create a new HELIX split reader.
+    /// Create a new HELIX split reader for single-split reads.
     pub fn new(
         schema: SchemaRef,
         filesystem_factory: Arc<FilesystemFactory>,
@@ -469,6 +503,25 @@ impl HelixSplitReader {
             filesystem_factory,
             dimension,
             hilbert_order,
+            collection_files: None,
+        }
+    }
+
+    /// Create a HELIX split reader that merges MVCC versions across all `files`
+    /// in the collection before applying dead-record filtering.
+    pub fn for_collection_files(
+        schema: SchemaRef,
+        filesystem_factory: Arc<FilesystemFactory>,
+        dimension: usize,
+        hilbert_order: u8,
+        files: Vec<String>,
+    ) -> Self {
+        Self {
+            schema,
+            filesystem_factory,
+            dimension,
+            hilbert_order,
+            collection_files: Some(files),
         }
     }
 }
@@ -495,14 +548,61 @@ impl SplitReader for HelixSplitReader {
             split.statistics.row_count
         );
 
-        // Create stream that will read from the HELIX file
-        let stream = HelixBlockStream::new(
-            self.schema.clone(),
-            split.clone(),
-            projection.map(|p| p.to_vec()),
+        let output_schema = project_schema(&self.schema, projection)?;
+
+        let paths: Vec<&str> = match &self.collection_files {
+            Some(files) => files.iter().map(String::as_str).collect(),
+            None => vec![split.file_path.as_str()],
+        };
+
+        let mut all_records = Vec::new();
+        for path in paths {
+            let bytes = self
+                .filesystem_factory
+                .read_resident(path)
+                .await
+                .map_err(|e| {
+                    DataFusionError::Execution(format!("HELIX split read of '{path}' failed: {e}"))
+                })?;
+
+            let records = if path.ends_with(".pax")
+                || crate::storage::engines::sst::segment_format::SegmentFormat::detect(&bytes)
+                    == crate::storage::engines::sst::segment_format::SegmentFormat::Pax
+            {
+                crate::storage::engines::sst::segment_format::read_segment_records(
+                    &bytes,
+                    &[],
+                    &[],
+                    None,
+                )
+                .map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "HELIX PAX segment decode of '{path}' failed: {e}"
+                    ))
+                })?
+            } else {
+                crate::storage::engines::helix::readers::decode_helix_sstable_records(&bytes)
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "HELIX segment decode of '{path}' failed: {e}"
+                        ))
+                    })?
+            };
+            all_records.extend(records);
+        }
+
+        let now_ns = current_time_ns();
+        let live_records = resolve_newest_live_records(all_records, now_ns);
+        let batches = records_to_vector_batches(
+            &live_records,
+            &self.schema,
+            self.dimension,
+            projection,
             batch_size,
-            self.filesystem_factory.clone(),
-        );
+            now_ns,
+        )?;
+
+        let stream = HelixBlockStream::from_batches(output_schema, split.clone(), batches);
 
         Ok(Box::pin(stream))
     }
@@ -528,53 +628,24 @@ impl SplitReader for HelixSplitReader {
 // HELIX Block Stream
 // ============================================================================
 
-/// RecordBatch stream for reading HELIX blocks.
-///
-/// Reads Hilbert-ordered blocks and yields RecordBatches.
+/// RecordBatch stream for reading decoded HELIX segment batches.
 pub struct HelixBlockStream {
     /// Output schema (after projection)
     schema: SchemaRef,
     /// Split being read
     split: FileSplit,
-    /// Column projection
-    projection: Option<Vec<usize>>,
-    /// Target batch size
-    batch_size: usize,
-    /// Filesystem factory
-    filesystem_factory: Arc<FilesystemFactory>,
-    /// Whether the stream has finished
-    finished: bool,
+    /// Pending decoded batches to yield
+    batches: VecDeque<RecordBatch>,
     /// Records yielded so far
     records_yielded: u64,
 }
 
 impl HelixBlockStream {
-    fn new(
-        schema: SchemaRef,
-        split: FileSplit,
-        projection: Option<Vec<usize>>,
-        batch_size: usize,
-        filesystem_factory: Arc<FilesystemFactory>,
-    ) -> Self {
-        // Apply projection to schema
-        let output_schema = if let Some(ref proj) = projection {
-            let fields: Vec<_> = proj
-                .iter()
-                .filter_map(|&i| schema.fields().get(i))
-                .map(|f| f.as_ref().clone())
-                .collect();
-            Arc::new(arrow_schema::Schema::new(fields))
-        } else {
-            schema
-        };
-
+    fn from_batches(schema: SchemaRef, split: FileSplit, batches: VecDeque<RecordBatch>) -> Self {
         Self {
-            schema: output_schema,
+            schema,
             split,
-            projection,
-            batch_size,
-            filesystem_factory,
-            finished: false,
+            batches,
             records_yielded: 0,
         }
     }
@@ -584,25 +655,10 @@ impl Stream for HelixBlockStream {
     type Item = DFResult<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
-            return Poll::Ready(None);
+        if let Some(batch) = self.batches.pop_front() {
+            self.records_yielded += batch.num_rows() as u64;
+            return Poll::Ready(Some(Ok(batch)));
         }
-
-        // For this implementation, we mark as finished after first poll
-        // A real implementation would read from the HELIX file and return batches
-        //
-        // The actual HELIX reading logic would:
-        // 1. Open the HELIX file using filesystem_factory
-        // 2. Read the unified header to get block metadata
-        // 3. Seek to blocks within the Hilbert range
-        // 4. Decode ProximaBlock format with Hilbert keys
-        // 5. Convert to Arrow RecordBatch
-        // 6. Apply projection if specified
-        //
-        // This would be implemented using the existing HELIX reader code in:
-        // src/storage/engines/impls/helix/readers/
-
-        self.finished = true;
 
         trace!(
             "HELIX: Stream finished for split {} (yielded {} records)",
@@ -733,5 +789,237 @@ mod tests {
         } else {
             panic!("Expected Hilbert bounds");
         }
+    }
+
+    #[tokio::test]
+    async fn helix_table_provider_reads_real_rows_from_flushed_helix_segment() {
+        use crate::storage::engines::core::formats::proximablocks::{
+            BlockCompressionConfig, ProximaDataBlock,
+        };
+        use arrow_array::{Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_rec = |oid: &str, vec: Vec<f32>, valid_to_ns: Option<i64>| {
+            let dim = vec.len() as u32;
+            ProximaRecord {
+                oid: oid.to_string(),
+                tenant_id: "t1".to_string(),
+                created_at_ns: 10,
+                updated_at_ns: 20,
+                valid_to_ns,
+                record_version: 3,
+                embeddings: vec![EmbeddingCell::new_fp32("default", "dense", dim, vec)],
+                ..Default::default()
+            }
+        };
+
+        let block = ProximaDataBlock::new(
+            vec![
+                make_rec("h1", vec![1.0, 0.0, 0.0, 0.0], None),
+                make_rec("h2", vec![0.0, 1.0, 0.0, 0.0], None),
+                // Tombstone must be filtered out on read.
+                make_rec("h3_dead", vec![0.0, 0.0, 1.0, 0.0], Some(0)),
+            ],
+            BlockCompressionConfig::default(),
+        );
+
+        let block_bytes = block.serialize().unwrap();
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&crate::storage::engines::constants::HELIX_MAGIC);
+        file_bytes.extend_from_slice(&1u32.to_le_bytes()); // format version (4 bytes; magic + version = 8 bytes)
+        file_bytes.extend_from_slice(&1u32.to_le_bytes()); // num_blocks = 1
+        file_bytes.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
+        file_bytes.extend_from_slice(&block_bytes);
+        std::fs::write(tmp.path().join("L0_0001_abc.helix"), &file_bytes).unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("hvecs".to_string(), 4, EngineType::Helix)
+            .with_base_path(tmp.path().display().to_string());
+        let provider = Arc::new(HelixTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("hvecs", provider).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM hvecs ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                ids.push(col.value(i).to_string());
+            }
+        }
+        assert_eq!(ids, vec!["h1".to_string(), "h2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn helix_table_provider_fails_explicitly_on_corrupt_segment() {
+        use datafusion::prelude::SessionContext;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("L0_bad.helix"), b"short").unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("bad_helix".to_string(), 4, EngineType::Helix);
+        let provider = Arc::new(HelixTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("bad_helix", provider).unwrap();
+        let res = ctx
+            .sql("SELECT id FROM bad_helix")
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(
+            res.is_err(),
+            "corrupt HELIX segment must fail explicitly, never return 0 rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn helix_table_provider_rejects_bad_magic_zero_block_file() {
+        use datafusion::prelude::SessionContext;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // 12-byte zeroed file with num_blocks == 0 and invalid magic must fail explicitly.
+        std::fs::write(tmp.path().join("L0_zeroed.helix"), &[0u8; 12]).unwrap();
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("zeroed_helix".to_string(), 4, EngineType::Helix);
+        let provider = Arc::new(HelixTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("zeroed_helix", provider).unwrap();
+        let res = ctx
+            .sql("SELECT id FROM zeroed_helix")
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(
+            res.is_err(),
+            "bad-magic >=12-byte HELIX file with num_blocks=0 must fail explicitly, never return 0 rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn helix_table_provider_cross_segment_mvcc_suppresses_tombstone_and_deduplicates_updates()
+    {
+        use crate::storage::engines::core::formats::proximablocks::{
+            BlockCompressionConfig, ProximaDataBlock,
+        };
+        use arrow_array::{Array, Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_rec = |oid: &str,
+                        vec: Vec<f32>,
+                        version: u64,
+                        updated_at_ns: i64,
+                        valid_to_ns: Option<i64>| {
+            let dim = vec.len() as u32;
+            ProximaRecord {
+                oid: oid.to_string(),
+                tenant_id: "t1".to_string(),
+                created_at_ns: 10,
+                updated_at_ns,
+                valid_to_ns,
+                record_version: version,
+                embeddings: vec![EmbeddingCell::new_fp32("default", "dense", dim, vec)],
+                ..Default::default()
+            }
+        };
+        let write_helix_file = |name: &str, records: Vec<ProximaRecord>| {
+            let block = ProximaDataBlock::new(records, BlockCompressionConfig::default());
+            let block_bytes = block.serialize().unwrap();
+            let mut file_bytes = Vec::new();
+            file_bytes.extend_from_slice(&crate::storage::engines::constants::HELIX_MAGIC);
+            file_bytes.extend_from_slice(&2u32.to_le_bytes());
+            file_bytes.extend_from_slice(&1u32.to_le_bytes());
+            file_bytes.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
+            file_bytes.extend_from_slice(&block_bytes);
+            std::fs::write(tmp.path().join(name), &file_bytes).unwrap();
+        };
+
+        // Older L1 segment: h1 live @ ver 1, h2 live @ ver 1.
+        write_helix_file(
+            "L1_0001_old.helix",
+            vec![
+                make_rec("h1", vec![1.0, 0.0, 0.0, 0.0], 1, 100, None),
+                make_rec("h2", vec![0.0, 1.0, 0.0, 0.0], 1, 100, None),
+            ],
+        );
+        // Newer L0 segment: h1 tombstoned @ ver 2, h2 updated @ ver 2.
+        write_helix_file(
+            "L0_0002_new.helix",
+            vec![
+                make_rec("h1", vec![1.0, 0.0, 0.0, 0.0], 2, 200, Some(0)),
+                make_rec("h2", vec![0.0, 0.0, 1.0, 0.0], 2, 200, None),
+            ],
+        );
+
+        let fs_factory = Arc::new(FilesystemFactory::create_default().await.unwrap());
+        let info = CollectionInfo::new("hvecs_mvcc".to_string(), 4, EngineType::Helix)
+            .with_base_path(tmp.path().display().to_string());
+        let provider = Arc::new(HelixTableProvider::new(
+            info,
+            tmp.path().display().to_string(),
+            fs_factory,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("hvecs_mvcc", provider).unwrap();
+        let batches = ctx
+            .sql("SELECT id, version FROM hvecs_mvcc ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let vers = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..ids.len() {
+                rows.push((ids.value(i).to_string(), vers.value(i)));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![("h2".to_string(), 2)],
+            "h1 must be suppressed by its newer tombstone and h2 must appear once at version 2"
+        );
     }
 }

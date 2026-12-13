@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use proximadb_catalog::{CatalogProjection, CatalogProjectionKind, ProjectionFreshnessState};
+use proximadb_catalog::{
+    Catalog, CatalogProjection, CatalogProjectionKind, CatalogTableSchema,
+    ProjectionFreshnessState, TableIdentifier,
+};
 
 use crate::catalog::CatalogManager;
 
@@ -16,7 +19,7 @@ pub const DISCOVERY_ACTIVE_PROJECTION: &str = "discovery_active";
 /// snapshot while serving continues on live data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotPin {
-    /// Collection (logical name) this pin belongs to.
+    /// Canonical collection id for the WAL, refinement and publication.
     pub collection_id: String,
     /// Lowest global LSN included in the pinned range.
     pub from_lsn: u64,
@@ -177,62 +180,116 @@ impl SnapshotPublishCoordinator {
         .await
     }
 
+    /// Resolve an object id to its current catalog row. A missing id must
+    /// never fall back to a table with that decimal name. Older callers may
+    /// still supply a name, which must identify a single collection globally.
+    async fn projection_table(
+        &self,
+        target: &str,
+    ) -> Result<Option<(Arc<dyn Catalog>, TableIdentifier, CatalogTableSchema)>> {
+        let id = match target.parse::<u64>() {
+            Ok(id) => Some(id),
+            Err(_) => crate::services::collection::manager::read_collection_asset(
+                &self.catalog_manager,
+                target,
+            )
+            .await?
+            .map(|collection| collection.id.parse::<u64>())
+            .transpose()?,
+        };
+        let (catalog, key) = if let Some(id) = id {
+            let catalog = self.catalog_manager.default_catalog().await?;
+            let Some(key) = catalog.get_table_by_collection_id(id).await? else {
+                return Ok(None);
+            };
+            (catalog, key)
+        } else {
+            // Standalone snapshots may also pin plain catalog tables.
+            self.catalog_manager.resolve_table(target).await?
+        };
+        if !catalog.table_exists(&key).await? {
+            return Ok(None);
+        }
+        let schema = catalog.get_table(&key).await?;
+        // A concurrent drop/recreate may have reused the key. A plain table
+        // lookup must likewise never select a collection.
+        if schema.properties.get("collection.id") != id.map(|id| id.to_string()).as_ref() {
+            return Ok(None);
+        }
+        Ok(Some((catalog, key, schema)))
+    }
+
     /// Read the current discovery projection (for EXPLAIN / route-health).
     pub async fn active_projection(
         &self,
         collection_id: &str,
     ) -> Result<Option<CatalogProjection>> {
-        let (catalog, identifier) = self.catalog_manager.resolve_table(collection_id).await?;
-        if !catalog.table_exists(&identifier).await? {
+        let Some((_, _, schema)) = self.projection_table(collection_id).await? else {
             return Ok(None);
-        }
-        let schema = catalog.get_table(&identifier).await?;
+        };
         Ok(schema
             .projections
             .into_iter()
             .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION))
     }
 
-    /// Find-or-create the discovery projection, apply `mutate`, and persist via
-    /// `Catalog::replace_table` (in place, no drop window — TD-CATREPLACE-1).
+    /// Route-health must only expose projection metadata for the exact
+    /// catalog row resolved by the request, even if a name was reused.
+    pub async fn active_projection_for_tenant(
+        &self,
+        name: &str,
+        tenant: &str,
+        collection_id: &str,
+    ) -> Result<Option<CatalogProjection>> {
+        let catalog = self.catalog_manager.default_catalog().await?;
+        let key = proximadb_catalog::collection_keys::collection_key(name, tenant);
+        if !catalog.table_exists(&key).await? {
+            return Ok(None);
+        }
+        let schema = catalog.get_table(&key).await?;
+        if schema.properties.get("collection.id").map(String::as_str) != Some(collection_id) {
+            return Ok(None);
+        }
+        Ok(schema
+            .projections
+            .into_iter()
+            .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION))
+    }
+
+    /// Publish only the discovery projection, conditional on the same table
+    /// and backing collection still owning this catalog key.
     async fn upsert_projection<F>(&self, collection_id: &str, mutate: F) -> Result<()>
     where
         F: FnOnce(&mut CatalogProjection),
     {
-        let (catalog, identifier) = self
-            .catalog_manager
-            .resolve_table(collection_id)
-            .await
-            .with_context(|| format!("resolve catalog table for collection '{collection_id}'"))?;
-
-        if !catalog.table_exists(&identifier).await? {
-            anyhow::bail!(
-                "collection '{collection_id}' is not registered in the catalog; \
-                 cannot publish discovery snapshot"
-            );
-        }
-
-        let mut schema = catalog.get_table(&identifier).await?;
-        match schema
+        let (catalog, identifier, schema) = self
+            .projection_table(collection_id)
+            .await?
+            .with_context(|| {
+                format!("collection '{collection_id}' is not registered in the catalog; cannot publish discovery snapshot")
+            })?;
+        let mut projection = schema
             .projections
-            .iter_mut()
+            .into_iter()
             .find(|p| p.name == DISCOVERY_ACTIVE_PROJECTION)
-        {
-            Some(proj) => mutate(proj),
-            None => {
-                let mut proj = CatalogProjection::rebuildable(
+            .unwrap_or_else(|| {
+                CatalogProjection::rebuildable(
                     DISCOVERY_ACTIVE_PROJECTION,
                     CatalogProjectionKind::VectorAnn,
                     collection_id,
-                );
-                mutate(&mut proj);
-                schema.projections.push(proj);
-            }
-        }
-
-        // TD-CATREPLACE-1: replace in place — no drop window (the drop+create
-        // pattern this retires).
-        catalog.replace_table(&identifier, schema).await?;
+                )
+            });
+        mutate(&mut projection);
+        catalog
+            .publish_projection(
+                &identifier,
+                schema
+                    .object_id
+                    .context("discovery target lacks a stable object id")?,
+                schema.properties.get("collection.id").map(String::as_str),
+                projection,
+            )
+            .await?;
         Ok(())
     }
 }
@@ -329,6 +386,86 @@ mod tests {
             proj.freshness_state,
             ProjectionFreshnessState::RebuildRequired
         );
+    }
+
+    #[tokio::test]
+    async fn same_named_collections_publish_by_id_only() -> anyhow::Result<()> {
+        use crate::proto::proximadb_v1::{Collection, CollectionConfig};
+        use crate::storage::metadata::collection_mapping::catalog_schema_from_collection;
+        use proximadb_catalog::collection_keys::collection_key;
+
+        let coord = coordinator_with_table("plain").await;
+        let catalog = coord.catalog_manager.default_catalog().await?;
+        for (tenant, id) in [("acme", 10001), ("globex", 20001)] {
+            let key = collection_key("orders", tenant);
+            catalog
+                .create_namespace(&key.namespace, Default::default())
+                .await?;
+            let mut schema = catalog_schema_from_collection(&Collection {
+                id: id.to_string(),
+                config: Some(CollectionConfig {
+                    name: "orders".to_string(),
+                    dimension: 4,
+                    tags: vec![format!("tenant:{tenant}")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })?;
+            schema.object_id = Some(id);
+            catalog.create_table(&key, schema).await?;
+        }
+
+        let ambiguous = coord.pin("orders").await?;
+        assert!(coord.begin_publish(&ambiguous).await.is_err());
+        let pin = coord.pin("10001").await?;
+        coord.begin_publish(&pin).await?;
+        coord.commit_publish(&pin).await?;
+        let projection = coord
+            .active_projection_for_tenant("orders", "acme", "10001")
+            .await?
+            .unwrap();
+        assert_eq!(projection.freshness_state, ProjectionFreshnessState::Fresh);
+        assert!(coord.active_projection("20001").await?.is_none());
+        assert!(
+            coord
+                .active_projection_for_tenant("acme.default.orders", "acme", "10001")
+                .await?
+                .is_some()
+        );
+        assert!(
+            coord
+                .active_projection_for_tenant("acme.default.orders", "globex", "10001")
+                .await?
+                .is_none()
+        );
+
+        // Reproduce a stale writer between reading the schema and publishing.
+        let key = collection_key("orders", "acme");
+        let mut replacement = catalog.get_table(&key).await?;
+        catalog.drop_table(&key, false).await?;
+        assert!(
+            catalog
+                .publish_projection(&key, 10001, Some("10001"), projection.clone())
+                .await
+                .is_err()
+        );
+        assert!(!catalog.table_exists(&key).await?);
+        replacement.object_id = Some(30001);
+        replacement
+            .properties
+            .insert("collection.id".into(), "30001".into());
+        replacement.projections.clear();
+        catalog.create_table(&key, replacement).await?;
+        assert!(
+            catalog
+                .publish_projection(&key, 10001, Some("10001"), projection)
+                .await
+                .is_err()
+        );
+        let current = catalog.get_table(&key).await?;
+        assert_eq!(current.object_id, Some(30001));
+        assert!(current.projections.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

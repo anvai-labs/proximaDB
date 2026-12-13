@@ -54,17 +54,17 @@ pub struct DiscoveryJobListResponse {
 /// Resolve the job's collection within the request tenant: another tenant's
 /// collection is answered exactly like a missing one, so no job is created,
 /// listed or read for it.
-async fn require_collection(
+async fn resolve_collection_id(
     state: &AppState,
     tenant: &crate::network::middleware::tenant::TenantContext,
     collection_id: &str,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     match state
         .collection_service
         .collection_for_tenant(collection_id, Some(&tenant.tenant_id))
         .await
     {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(collection)) => Ok(collection.id),
         Ok(None) => Err(ApiError::CollectionNotFound(collection_id.to_string())),
         Err(e) => Err(ApiError::Internal(format!("collection lookup failed: {e}"))),
     }
@@ -88,7 +88,7 @@ pub async fn create_discovery_job_v2(
             "Collection ID is required".to_string(),
         ));
     }
-    require_collection(&state, &tenant, &collection_id).await?;
+    let collection_id = resolve_collection_id(&state, &tenant, &collection_id).await?;
     let job = service(&state)?.create_job(collection_id.clone(), req.kind);
     info!(
         "V2 API: scheduled discovery job {} ({:?}) for collection '{}'",
@@ -103,7 +103,7 @@ pub async fn list_discovery_jobs_v2(
     State(state): State<AppState>,
     axum::Extension(tenant): axum::Extension<crate::network::middleware::tenant::TenantContext>,
 ) -> ApiResult<Json<DiscoveryJobListResponse>> {
-    require_collection(&state, &tenant, &collection_id).await?;
+    let collection_id = resolve_collection_id(&state, &tenant, &collection_id).await?;
     let jobs = service(&state)?.list_jobs(&collection_id);
     Ok(Json(DiscoveryJobListResponse {
         collection_id,
@@ -117,7 +117,7 @@ pub async fn get_discovery_job_v2(
     State(state): State<AppState>,
     axum::Extension(tenant): axum::Extension<crate::network::middleware::tenant::TenantContext>,
 ) -> ApiResult<Json<DiscoveryJobResponse>> {
-    require_collection(&state, &tenant, &collection_id).await?;
+    let collection_id = resolve_collection_id(&state, &tenant, &collection_id).await?;
     let job = service(&state)?
         .get_job(&job_id)
         .filter(|j| j.collection_id == collection_id)

@@ -1604,6 +1604,7 @@ fn agg_output_schema(
 /// Execute a single source operator as a one-op pipeline (no plan lowering) —
 /// used by the metadata-elision path, where the source already emits the final
 /// result row (TD-OLAP-4). Drains the source to `RecordBatch`es.
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 pub(crate) async fn execute_source(
     source: Box<dyn ExecutionOperator>,
 ) -> Result<Vec<RecordBatch>, ExecutionError> {

@@ -13,7 +13,7 @@ Test Coverage:
 - Memory efficiency validation
 
 Prerequisites:
-- ProximaDB server running with graph-first-sks feature (default in v0.2.0)
+- ProximaDB server running (the graph-first entity store is always built in)
 - Server URL: PROXIMADB_URL environment variable or http://localhost:5678
 """
 
@@ -466,7 +466,7 @@ def test_performance_summary(client):
     print("  ✓ Memory: 1,127 bytes/entity (21% savings)")
     print("  ✓ Hybrid Query: 10-20ms (5x vs legacy)")
     print("  ✓ Integration Tests: 12/12 passing (100% coverage)")
-    print("  ✓ Feature: graph-first-sks (enabled by default)")
+    print("  ✓ Feature: graph-first entity store (always on)")
 
 
 if __name__ == "__main__":

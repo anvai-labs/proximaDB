@@ -9,8 +9,8 @@
 | Dim | D4 (compute-per-modality)
 | Pillar | REL — secondary OE
 | Blocks | TD-CHUNK-4 live-code half (retirement needs consumers on the port)
-| Depends on | link:TD-CHUNK-1-chunking-invariant-suite-corpus-trace.adoc[TD-CHUNK-1] (done); link:TD-CG2-retire-in-sdk-code-chunker.adoc[TD-CG2] sets the `offset_basis` contract on the code path
-| Relates to | link:../../12-design/adr/ADR-091-document-chunking-consolidation-boundary-budget-split.adoc[ADR-091], link:TD-CHUNK-3-chunking-capability-inventory.adoc[TD-CHUNK-3], link:TD-CHUNK-4-retire-duplicate-chunkers.adoc[TD-CHUNK-4]
+| Depends on | link:archive/TD-CHUNK-1-chunking-invariant-suite-corpus-trace.adoc[TD-CHUNK-1] (done); link:TD-CG2-retire-in-sdk-code-chunker.adoc[TD-CG2] sets the `offset_basis` contract on the code path
+| Relates to | link:../../12-design/adr/ADR-091-document-chunking-consolidation-boundary-budget-split.adoc[ADR-091], link:archive/TD-CHUNK-3-chunking-capability-inventory.adoc[TD-CHUNK-3], link:TD-CHUNK-4-retire-duplicate-chunkers.adoc[TD-CHUNK-4]
 |===
 
 == History (shipped)

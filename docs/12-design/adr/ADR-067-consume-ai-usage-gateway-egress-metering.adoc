@@ -14,7 +14,7 @@
 dependency. Embedding egress shipped in #1105/#1106 with real provider usage and a default-inert
 local event struct; generation egress shipped in #1114 using `sandhi-core` parsers, with the crates.io
 pin in #1122. Transport consolidation is evidence-gated and remains deferred. The embedding wiring is
-closed in link:../../10-quality/td/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1].
+closed in link:../../10-quality/td/archive/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1].
 
 == Context
 
@@ -117,6 +117,6 @@ is untouched.
 `OSS_ENTERPRISE_BOUNDARY_2026_06_17.adoc` (governing spec),
 link:ADR-060-commercial-rust-crate-extension-seam-open-core.adoc[ADR-060] (commercial→OSS
 seam + direction), ADR-027/030 (unified trace+meter),
-link:../../10-quality/td/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (the wiring),
+link:../../10-quality/td/archive/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (the wiring),
 AnvaiOps ADR-0047 (authoritative homing + wire contract), AnvaiOps ADR-0020 D6 (embedding
 metering stays server-side), Victor ADR-018 / FEP-0020 (sibling consumer + public spec).

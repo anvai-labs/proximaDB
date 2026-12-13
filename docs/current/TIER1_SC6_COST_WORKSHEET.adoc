@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-TIER-1 SC6 groundwork: comparison and cost worksheet
-// status-as-of: 2026-10-31
+// status-as-of: 2026-12-12
 
 [cols="1,3",options="header"]
 |===
@@ -61,6 +61,27 @@ a ~16x request-cost reduction, list-price structure. Tier mix remains unfilled. 
 50 ms cold-p50 gate identically (57.3/56.9 ms, local conditions) — disclosed in the
 evidence doc.
 
+== Measured — SC6 2c multi-tenant soak (2026-12-12, SIFT-1M, MinIO, `release-server`)
+
+link:../history/evidence/TIER1_SC6_2C_MULTI_TENANT_SOAK_2026_11_06.adoc[Evidence] · ledger
+`tier1_sc6_2c_multi_tenant_soak_sift1m` · 3 tenants, 4 collections (`300k` rows/collection + `30k`
+live delta = `1.23M` writes), 1,000 warm queries per collection, 120 s concurrency, n=1 on local
+MinIO (`release-server` + `cloud-full`). End-to-end durable metering remains open.
+
+[cols="2,2,2",options="header"]
+|===
+| Column | Balanced (`bal-a` / `bal-c`) | Granted PERFORMANCE (`perf-a` / `perf-b`)
+| Warm GETs/q (payload, 1,000 q) | 2.595 / 3.634 | **0.000 / 0.000**
+| Warm bytes/q (1,000 q) | 8.10 MB / 9.98 MB | **0 B / 0 B**
+| Warm p50 / p99 (MinIO emulator) | 37.21 / 61.38 ms · 49.98 / 72.84 ms | 32.85 / 69.68 ms · 40.19 / 60.95 ms
+| Zero-GET query fraction | 0.0000 / 0.0000 | **1.0000 / 1.0000** (216.7 / 216.9 MiB resident of 1 GiB grant, 21.2% util)
+| Partial-truth recall (up to 10 in-slice IDs from global top 40) | 0.9882 / 0.9917 | 0.9881 / 0.9898 (`perf-a` vs `bal-a` parity 0.9962, 97.9% exact)
+| Concurrency (120 s, 106,125 q) | 0.094 / 0.211 GETs/q | **0.000 / 0.000 GETs/q** (0/60 overcommit samples; 3rd grant refused)
+| Idle reclaim & reported S3 intervals | n/a | `perf-b` reclaimed at 612 s (`not_active`, 82 records / 1,227 s / 0.3408 GiB-h). `perf-a` spans 1,258 of 1,262 s (84 records / 0.3494 GiB-h), leaving the final 4 s unverified.
+| Drop / recreate residue | ledger unchanged | `0 B` charged after final drop
+| Tier mix at rest | `STANDARD` (unconfigured) | `STANDARD` (Cool/Cold not armed on this bed)
+|===
+
 == Worksheet columns the SC6 release runs must fill
 
 [cols="1,3",options="header"]
@@ -71,9 +92,56 @@ evidence doc.
 | Reservation GB-month per collection | SC3 ledger: Σ charged-effective bytes × hours (the metering writer already accrues intervals); utilization = resident / reserved
 | Warm fraction (resident / total segment bytes) | status: covered_bytes vs the segment inventory; drift over the soak
 | Tier mix at rest | SC5: objects published per access tier (desired tier from the collection config; observed tier from provider inventory where supported)
-| Retrieval + minimum-duration exposure | SC5 residuals: L0/L1 churn at cold tiers pays minimums — quantify from the tier mix and segment lifetimes before enabling cold tiers on churny collections
+| Retrieval + minimum-duration exposure | SC5 residuals: L0/L1 churn at cold tiers pays minimums — quantify from the tier mix and segment lifetimes before enabling cold tiers on churny collections. **Two interactions are now identified and neither is caught by any existing gate (see "Cross-lever exposure" below).**
 | Pool limits | declared reservation-pool capacity and per-tenant limits (config), not measured
 |===
+
+== Cross-lever exposure (retrieval and minimum-duration), 2026-11-06
+
+Cool/Cold buy GB-month at rest but bill **per-GB retrieval even same-region**, and charge a
+**minimum duration** per object (30 d Cool / S3 STANDARD_IA, 90 d Cold / GLACIER_IR). Two
+levers therefore convert a colder placement into real money, and each one passes its own gate
+while the pair is unpriced — the gates are independent, so nothing evaluates the interaction.
+
+**1. Read-byte amplification against colder bytes.** The default-OFF adaptive-range estimator
+trades GETs for bytes. Per the evidence ledger (`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`),
+the byte cost is strongly **scale-dependent** and must not be quoted as a single number:
+
+[cols="1,2,2,2",options="header"]
+|===
+| Scale | wire GET/query | bytes/query | Ledger entry
+| 1M | 10.077 -> 7.647 (-24.11%), recall@10 0.9800 held | **+18.04%** | `pax_adaptive_range_estimator_bigann1m`
+| 3.3M | 33.360 -> 25.258 (-24.29%) | **+6.73%** (85.21 -> 90.95 MiB/q in link:../10-quality/td/TD-SEARCH-3-per-operation-read-coalescing.adoc[TD-SEARCH-3]; summarized as "within bounds" in `BENCHMARK_EVIDENCE.toml`) | `pax_adaptive_range_estimator_bigann3m3_10m`
+| 10M | 52.903 -> 42.232 (-20.17%) | **+1.64%** | `pax_adaptive_range_estimator_bigann3m3_10m`
+|===
+
+The byte amplification drops monotonically from +18.04% (1M) to +6.73% (3.3M) to +1.64% (10M) —
+roughly an order of magnitude smaller at 10M, the scale real collections live at. Two further
+facts belong with any use of these numbers: the estimator is **default-OFF**, and although the 1M
+arm (+18.04%) passed every predeclared paired promotion gate (`pax_adaptive_range_estimator_bigann1m`),
+overall default-ON promotion remains blocked because the **3.3M single-concurrency arm reproducibly
+FAILED** the 1.10 peak-RSS gate (1.10209, repeat 1.10229, `pax_adaptive_range_estimator_bigann3m3_10m`)
+— while the concurrency-4 arm clears it (1.07957 at 3.3M / 1.06375 at 10M,
+`pax_adaptive_range_concurrency_bigann3m3_10m`) — and paired cache-tier evidence is still pending.
+The +18.04% figure therefore describes a default-OFF feature that has not yet passed its overall
+promotion gate.
+
+**2. `COMPACT TABLE ... FULL` retires cold bytes early.** TD-TIER-1 deliberately keeps L0 and
+staging at the account default because short-lived objects at a cold tier pay the minimum
+duration for data that is deleted within minutes. Operator-triggered FULL consolidation
+(shipped #2418; `full_target_segments = 1`) rewrites **all** bytes into one target and retires
+the previously-Cool L2+ segments, so a FULL on a cold collection pays Cool/Cold minimum-duration
+charges on objects that no longer exist. The L0 rule does not cover this path, and the exposure
+scales with how much of the collection was already cold.
+
+**The decision variable** is therefore not GB-month or read bytes alone, but:
+
+  GB-month saved - retrieval charged at the measured read-byte rate
+                 - minimum-duration charges on objects retired before their tier's floor
+
+A cold collection can satisfy the tier gate and the estimator gate separately and still be
+net-negative. Any default-on proposal for either lever on cold collections needs this combined
+number, not two passing gates.
 
 == Competitor normalization (structure only)
 

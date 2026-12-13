@@ -1,0 +1,39 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-CACHE-12: process-wide SST metadata caches have no per-tenant fairness or byte bound
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Priority | MEDIUM. One tenant with many collections can evict every other tenant's listings and footer facts; the eviction policies are arbitrary or all-at-once, and one map is unbounded.
+| Component | `src/storage/engines/sst/search/mod.rs` (segment listing cache, bound `MAX_CACHED_SEGMENT_LISTINGS = 1024` at :90, eviction at :3469 and :3498; `PAX_FOOTER_FACTS` cleared wholesale at 100,000 entries, :512 and :675); `src/storage/engines/sst/centroid_directory_reader.rs` (directory cache bounded by entry count, not bytes, `MAX_CACHED_DIRECTORIES = 1024` at :240, eviction at :353; `newest_listed` map unbounded at :262)
+| Relates to | TD-CACHE-3 (hot-tier per-tenant enforcement), TD-CAT-5 (catalog cache eviction), ADR-036
+| Found | 2026-12-04, non-functional audit of develop `c675efc1c` (batch 4); verified by reading the code, not measured
+|===
+
+== Observation
+
+* The segment-listing cache is one process-wide map keyed by directory; past 1,024 entries it
+  prunes expired entries and then evicts an arbitrary one. No tenant share.
+* `PAX_FOOTER_FACTS` is cleared entirely when it reaches 100,000 entries, so every tenant's
+  next query re-reads footers at once (a synchronized cold herd).
+* The centroid-directory cache counts entries, not bytes: an entry is "a few KB to a few MB"
+  (its own comment), so 1,024 entries range from a few MB to a few GB.
+* `newest_listed` in the centroid-directory reader grows with every collection directory ever
+  listed and is only shrunk by explicit removal.
+
+== Impact (estimated, not measured)
+
+Cross-tenant interference on cache hit rate (each miss is an object-store round trip), a
+worst-case multi-GB centroid cache, and an unbounded map in a long-running pod.
+
+== Acceptance criteria
+
+1. Each cache is byte-weighted and bounded, with LRU (or ring-sampled, as TD-CAT-5) eviction
+   instead of arbitrary or wholesale clearing.
+2. Entries carry the tenant, and a per-tenant share (or the TD-CACHE-3 reserve model) stops
+   one tenant evicting another below its share; hit/miss/evict are metered per tenant.
+3. `newest_listed` is bounded.
+4. A test with two tenants shows the second tenant's hit rate unaffected by the first
+   tenant's collection count.

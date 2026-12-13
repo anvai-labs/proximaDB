@@ -12,7 +12,7 @@
 | Priority | P0 — object-store GET count dominates retrieval COGS and cold latency.
 | Component | `proximadb-cache` (`PersistentArcBytesL2`); SST `segment_format`, `survivor_range_cache`, flush, compaction, config, metrics.
 | Design | ADR-085; ADR-080; TD-SEARCH-3.
-| Relates to | link:TD-IOTRACE-4-persistent-l2-cache-counters-not-in-trace.adoc[TD-IOTRACE-4], link:TD-CACHE-8-hot-tier-value-diverse-queries.adoc[TD-CACHE-8], TD-COMPACT-11 (ledger `compaction_local_spill_cache_3m3` measures this tier at 3.3M: 4.98 GET/query first-after-write, 1.17 after restart with disk warm, 48.69 object-cold)
+| Relates to | link:archive/TD-IOTRACE-4-persistent-l2-cache-counters-not-in-trace.adoc[TD-IOTRACE-4], link:TD-CACHE-8-hot-tier-value-diverse-queries.adoc[TD-CACHE-8], TD-COMPACT-11 (ledger `compaction_local_spill_cache_3m3` measures this tier at 3.3M: 4.98 GET/query first-after-write, 1.17 after restart with disk warm, 48.69 object-cold)
 |===
 
 == History (shipped)

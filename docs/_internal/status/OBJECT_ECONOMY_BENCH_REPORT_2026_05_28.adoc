@@ -191,7 +191,7 @@ does today.
 
 == Cross-links
 
-* link:../../12-design/VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[Vector
+* link:../../history/planning/VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[Vector
   Object-Economy Route HLD/LLD — 2026-05-27]
 * link:../../SUPPORTED_SURFACE.adoc[`docs/SUPPORTED_SURFACE.adoc`] — Object-economy entry (Beta)
 * link:./MVP_RELEASE_READINESS_RECONCILIATION_2026_05_28.adoc[MVP Release Readiness

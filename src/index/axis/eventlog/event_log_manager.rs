@@ -13,7 +13,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-use super::event_log::{EventLogQueue, ExtractionMode, IndexEvent, IndexEventBuilder};
+use super::event_log::{
+    EventLogQueue, ExtractionMode, IndexEvent, IndexEventBuilder, event_log_queue_url,
+};
 use crate::core::types::StorageEngineType;
 use crate::proto::proximadb_v1::Collection;
 use crate::storage::persistence::filesystem::FilesystemFactory;
@@ -266,10 +268,10 @@ impl EventLogManager {
     fn get_queue_url(&self, collection: &Arc<Collection>) -> String {
         // Use collection's storage assignment if available
         if let Some(storage_assignment) = &collection.storage_assignment {
-            format!("{}/queue", storage_assignment.base_location)
+            event_log_queue_url(&storage_assignment.base_location)
         } else {
             // Fall back to default
-            format!("{}/queue", self.config.base_storage_url)
+            event_log_queue_url(&self.config.base_storage_url)
         }
     }
 

@@ -88,11 +88,14 @@ impl ExternalCollectionRegistry {
         self.collections.get(id).map(|e| e.clone())
     }
 
-    /// Look up a record by its logical collection name.
-    pub fn get_by_name(&self, name: &str) -> Option<ExternalCollection> {
+    /// Look up a record by its logical collection name within `tenant`
+    /// (the resolved request tenant, `default` for the default tenant).
+    /// Names are unique per tenant, not across tenants, so a lookup without
+    /// a tenant could return another tenant's record.
+    pub fn get_by_name(&self, name: &str, tenant: &str) -> Option<ExternalCollection> {
         self.collections
             .iter()
-            .find(|e| e.value().spec.name == name)
+            .find(|e| e.value().spec.name == name && e.value().visible_to(tenant))
             .map(|e| e.value().clone())
     }
 
@@ -148,7 +151,13 @@ mod tests {
         let ec = sample("docs");
         reg.upsert(ec.clone());
         assert_eq!(reg.get(&ec.id).unwrap().spec.name, "docs");
-        assert_eq!(reg.get_by_name("docs").unwrap().id, ec.id);
+        assert_eq!(
+            reg.get_by_name("docs", proximadb_tenant::DEFAULT_TENANT)
+                .unwrap()
+                .id,
+            ec.id
+        );
+        assert!(reg.get_by_name("docs", "other_tenant").is_none());
         assert!(reg.get("missing").is_none());
     }
 

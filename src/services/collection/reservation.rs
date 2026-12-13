@@ -572,20 +572,26 @@ impl ReservationRegistry {
                     continue;
                 }
                 match authority
-                    .release(&grant.tenant_id, &grant.collection_id, now_unix_secs)
+                    .release_with_reason_inner(
+                        &grant.tenant_id,
+                        &grant.collection_id,
+                        now_unix_secs,
+                        GrantReleaseReason::IdleReclaim,
+                    )
                     .await
                 {
-                    Ok(closed) => {
+                    Ok((closed, Some(released))) => {
                         self.park_intervals(closed);
-                        proximadb_cache::unregister_protection_group(&grant.id);
+                        proximadb_cache::unregister_protection_group(&released.id);
                         tracing::info!(
                             pool = %config.id,
-                            grant = %grant.id,
+                            grant = %released.id,
                             idle_secs = idle,
                             "TD-TIER-1 SC6 S2: idle grant reclaimed                              (re-admission follows the normal path)"
                         );
-                        reclaimed.push(grant);
+                        reclaimed.push(released);
                     }
+                    Ok((_, None)) => {}
                     Err(error) => tracing::warn!(
                         "TD-TIER-1 SC6 S2: idle reclaim failed for {}: {error}",
                         grant.id
@@ -661,6 +667,39 @@ impl ReservationRegistry {
             }
         }
         None
+    }
+
+    /// TD-TIER-1 SC4/SC6: the most recently released grant for a collection id
+    /// across configured pools (bounded by each pool's retained released tail).
+    /// Status reads only — lets collection GET distinguish an idle-reclaimed or
+    /// released grant from an unconfigured pool.
+    pub async fn latest_released_grant_for_collection(&self, collection_id: &str) -> Option<Grant> {
+        let mut best: Option<Grant> = None;
+        for (_, authority) in self.pools.values() {
+            if let Some(candidate) = authority
+                .latest_released_grant_by_collection(collection_id)
+                .await
+            {
+                let replace = match &best {
+                    None => true,
+                    Some(current) => {
+                        (
+                            candidate.last_interval_end_unix_secs,
+                            candidate.created_unix_secs,
+                            candidate.id.as_str(),
+                        ) > (
+                            current.last_interval_end_unix_secs,
+                            current.created_unix_secs,
+                            current.id.as_str(),
+                        )
+                    }
+                };
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best
     }
 
     /// One metering tick: drain parked release-tails plus each pool's accrued
@@ -816,6 +855,18 @@ impl GrantState {
     }
 }
 
+/// Why a reservation grant transitioned to [`GrantState::Released`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantReleaseReason {
+    /// Released explicitly by collection drop, class downgrade, or create
+    /// compensation.
+    Explicit,
+    /// Reclaimed automatically by the idle-reclaim sweep
+    /// (`ReservationRegistry::reclaim_idle_grants`).
+    IdleReclaim,
+}
+
 /// One admitted reservation, durably recorded in the pool ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
@@ -838,6 +889,10 @@ pub struct Grant {
     /// readable (those grants simply protect nothing until re-admitted).
     #[serde(default)]
     pub residency_prefixes: Vec<String>,
+    /// TD-TIER-1 SC4/SC6: why a released grant left live capacity. `None` for
+    /// live grants and legacy ledger entries decoded without this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<GrantReleaseReason>,
 }
 
 /// A computed usage interval ready for the durable metering sink. The dedup
@@ -1152,9 +1207,40 @@ impl ReservationAuthority {
         collection_id: &str,
         now_unix_secs: i64,
     ) -> Result<Vec<ReservationUsageInterval>, ReservationError> {
+        self.release_with_reason(
+            tenant_id,
+            collection_id,
+            now_unix_secs,
+            GrantReleaseReason::Explicit,
+        )
+        .await
+    }
+
+    /// Release a grant and durably record why it left live capacity (explicit
+    /// release vs idle-reclaim sweep) for truthful status projection.
+    pub async fn release_with_reason(
+        &self,
+        tenant_id: &str,
+        collection_id: &str,
+        now_unix_secs: i64,
+        reason: GrantReleaseReason,
+    ) -> Result<Vec<ReservationUsageInterval>, ReservationError> {
+        let (closed, _) = self
+            .release_with_reason_inner(tenant_id, collection_id, now_unix_secs, reason)
+            .await?;
+        Ok(closed)
+    }
+
+    async fn release_with_reason_inner(
+        &self,
+        tenant_id: &str,
+        collection_id: &str,
+        now_unix_secs: i64,
+        reason: GrantReleaseReason,
+    ) -> Result<(Vec<ReservationUsageInterval>, Option<Grant>), ReservationError> {
         let mut guard = self.inner.ledger.lock().await;
         let Some(live) = live_grant(&guard, tenant_id, collection_id).cloned() else {
-            return Ok(Vec::new()); // released or never existed: idempotent
+            return Ok((Vec::new(), None)); // released or never existed: idempotent
         };
         let mut prospective = (*guard).clone();
         let mut closed = Vec::new();
@@ -1176,10 +1262,12 @@ impl ReservationAuthority {
         }
         grant.state = GrantState::Releasing;
         grant.state = GrantState::Released;
+        grant.release_reason = Some(reason);
+        let committed = grant.clone();
         prune_released(&mut prospective);
         persist_ledger(&self.inner.dir, &prospective).await?;
         *guard = prospective;
-        Ok(closed)
+        Ok((closed, Some(committed)))
     }
 
     /// Advance accrual checkpoints and return the intervals closed by
@@ -1221,6 +1309,19 @@ impl ReservationAuthority {
             .iter()
             .find(|g| g.collection_id == collection_id && g.state.charges_capacity())
             .cloned()
+    }
+
+    /// The most recently released grant for a collection id under any tenant
+    /// (status reads after reclaim/release).
+    pub async fn latest_released_grant_by_collection(&self, collection_id: &str) -> Option<Grant> {
+        let guard = self.inner.ledger.lock().await;
+        guard
+            .grants
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.collection_id == collection_id && !g.state.charges_capacity())
+            .max_by_key(|(idx, g)| (g.last_interval_end_unix_secs, *idx))
+            .map(|(_, g)| g.clone())
     }
 
     /// The live grant for an identity, if any (release bookkeeping).
@@ -1365,6 +1466,7 @@ impl ReservationAuthority {
             created_unix_secs: now,
             last_interval_end_unix_secs: now,
             residency_prefixes: prefixes.to_vec(),
+            release_reason: None,
         };
         prospective.grants.push(grant.clone());
         persist_ledger(&self.inner.dir, &prospective).await?;
@@ -1646,18 +1748,28 @@ fn live_grant<'a>(ledger: &'a Ledger, tenant_id: &str, collection_id: &str) -> O
 /// history lives in the metering sink; the ledger stays bounded so each
 /// mutation's rewrite stays cheap (review S6).
 fn prune_released(ledger: &mut Ledger) {
-    let mut released: Vec<usize> = ledger
+    let mut released: Vec<(i64, usize)> = ledger
         .grants
         .iter()
         .enumerate()
         .filter(|(_, g)| !g.state.charges_capacity())
-        .map(|(i, _)| i)
+        .map(|(i, g)| (g.last_interval_end_unix_secs, i))
         .collect();
     if released.len() <= MAX_RETAINED_RELEASED {
         return;
     }
-    released.drain(..released.len() - MAX_RETAINED_RELEASED);
-    for i in released.into_iter().rev() {
+    // Retain the MAX_RETAINED_RELEASED most recently released grants; drop the
+    // oldest overflow (removing in descending index order so earlier indices
+    // stay valid).
+    released.sort_unstable();
+    let drop_count = released.len() - MAX_RETAINED_RELEASED;
+    let mut to_remove: Vec<usize> = released
+        .into_iter()
+        .take(drop_count)
+        .map(|(_, idx)| idx)
+        .collect();
+    to_remove.sort_unstable();
+    for i in to_remove.into_iter().rev() {
         ledger.grants.remove(i);
     }
 }
@@ -3003,29 +3115,228 @@ mod tests {
         assert!(validate_pool_configs(&[cfg, distinct]).is_ok());
     }
 
-    // Released grants are bounded in the ledger (S6): MAX_RETAINED_RELEASED
-    // survives, older ones are pruned at open.
+    // Released grants are bounded in the ledger (S6): the newest
+    // MAX_RETAINED_RELEASED survive and older ones are pruned.
     #[tokio::test]
     async fn released_grants_are_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = pool(&dir);
         cfg.allocatable_bytes = 1 << 30;
         let auth = ReservationAuthority::open(cfg.clone()).await.unwrap();
+        let t0 = 1_700_000_000i64;
+        // Also hold a long-lived grant created first (index 0) and released
+        // last, proving pruning orders by release recency rather than vector
+        // index alone.
+        let _ = auth.reserve("t1", "c-long-lived", 64, t0).await.unwrap();
         for i in 0..(MAX_RETAINED_RELEASED + 8) {
-            let _ = auth
-                .reserve("t1", &format!("c{i}"), 64, current_unix_secs())
-                .await
-                .unwrap();
-            auth.release("t1", &format!("c{i}"), current_unix_secs() + 1)
-                .await
-                .unwrap();
+            let ts = t0 + 10 + (i as i64) * 2;
+            let _ = auth.reserve("t1", &format!("c{i}"), 64, ts).await.unwrap();
+            auth.release("t1", &format!("c{i}"), ts + 1).await.unwrap();
         }
+        let final_ts = t0 + 10 + ((MAX_RETAINED_RELEASED + 8) as i64) * 2 + 10;
+        auth.release("t1", "c-long-lived", final_ts).await.unwrap();
         drop(auth);
         let reopened = ReservationAuthority::open(cfg).await.unwrap();
-        let retained = reopened.grants_snapshot().await.len();
+        let retained = reopened.grants_snapshot().await;
+        assert_eq!(
+            retained.len(),
+            MAX_RETAINED_RELEASED,
+            "released tail must retain the newest {MAX_RETAINED_RELEASED} grants, got {}",
+            retained.len()
+        );
+        let ids: std::collections::HashSet<&str> =
+            retained.iter().map(|g| g.collection_id.as_str()).collect();
         assert!(
-            retained <= MAX_RETAINED_RELEASED,
-            "released tail bounded to {MAX_RETAINED_RELEASED}, got {retained}"
+            ids.contains("c-long-lived"),
+            "most recently released long-lived grant must survive pruning"
+        );
+        for i in 0..9 {
+            assert!(
+                !ids.contains(format!("c{i}").as_str()),
+                "oldest released grant c{i} should have been pruned"
+            );
+        }
+        for i in 9..(MAX_RETAINED_RELEASED + 8) {
+            assert!(
+                ids.contains(format!("c{i}").as_str()),
+                "recent released grant c{i} should have survived pruning"
+            );
+        }
+    }
+
+    /// Mixed-read safety (Mandate #8) + release-reason durability: idle
+    /// reclaim persists `release_reason = idle_reclaim` across reopen, explicit
+    /// release persists `explicit`, live grants omit the field, and legacy
+    /// ledger JSON without `release_reason` decodes cleanly as `None`.
+    #[tokio::test]
+    async fn release_reason_persists_and_legacy_ledger_decodes_cleanly() {
+        let _guard = budget_cell_gate();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = pool(&dir);
+        cfg.allocatable_bytes = 1 << 30;
+        cfg.default_grant_bytes = 1024;
+        cfg.idle_reclaim_secs = 60;
+        cfg.idle_reclaim_min_lifetime_secs = 30;
+        cfg.is_default = true;
+        let t0 = 1_700_000_000i64;
+
+        let registry = ReservationRegistry::open_from_config(std::slice::from_ref(&cfg))
+            .await
+            .unwrap()
+            .expect("registry");
+        let g_idle = registry
+            .reserve_for_performance("t1", "c-idle", t0, &[], None)
+            .await
+            .unwrap();
+        let g_explicit = registry
+            .reserve_for_performance("t1", "c-explicit", t0 + 100, &[], None)
+            .await
+            .unwrap();
+        let g_live = registry
+            .reserve_for_performance("t1", "c-live", t0 + 100, &[], None)
+            .await
+            .unwrap();
+
+        // Live grants carry release_reason: None (and omit the field in JSON).
+        assert_eq!(g_live.release_reason, None);
+        let live_json = serde_json::to_string(&g_live).unwrap();
+        assert!(!live_json.contains("release_reason"), "{live_json}");
+
+        let reclaimed = registry.reclaim_idle_grants(t0 + 120).await;
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, g_idle.id);
+        assert_eq!(reclaimed[0].state, GrantState::Released);
+        assert_eq!(
+            reclaimed[0].release_reason,
+            Some(GrantReleaseReason::IdleReclaim)
+        );
+
+        registry
+            .release_for_collection("t1", "c-explicit", t0 + 125)
+            .await;
+        drop(registry);
+
+        // Reopen from disk and verify durable release_reason + lookup.
+        let reopened = ReservationRegistry::open_from_config(std::slice::from_ref(&cfg))
+            .await
+            .unwrap()
+            .expect("reopened");
+        let idle_after = reopened
+            .latest_released_grant_for_collection("c-idle")
+            .await
+            .expect("reclaimed grant retained");
+        assert_eq!(idle_after.id, g_idle.id);
+        assert_eq!(
+            idle_after.release_reason,
+            Some(GrantReleaseReason::IdleReclaim)
+        );
+        let explicit_after = reopened
+            .latest_released_grant_for_collection("c-explicit")
+            .await
+            .expect("explicit grant retained");
+        assert_eq!(explicit_after.id, g_explicit.id);
+        assert_eq!(
+            explicit_after.release_reason,
+            Some(GrantReleaseReason::Explicit)
+        );
+        assert!(
+            reopened
+                .latest_released_grant_for_collection("c-live")
+                .await
+                .is_none()
+        );
+        assert!(
+            reopened
+                .latest_released_grant_for_collection("c-never")
+                .await
+                .is_none()
+        );
+
+        // Legacy Grant JSON without `release_reason` decodes cleanly as None.
+        let legacy_json = r#"{
+            "id": "legacy-grant",
+            "tenant_id": "t1",
+            "collection_id": "c-legacy",
+            "bytes": 1024,
+            "state": "Released",
+            "created_unix_secs": 100,
+            "last_interval_end_unix_secs": 200
+        }"#;
+        let decoded: Grant = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.id, "legacy-grant");
+        assert_eq!(decoded.release_reason, None);
+    }
+
+    /// Repeated admit -> reclaim -> re-admit -> explicit release (including
+    /// same-second index tie-breaking) and cross-pool released-grant selection
+    /// both return the newest released grant deterministically.
+    #[tokio::test]
+    async fn latest_released_grant_prefers_newest_across_re_admissions_and_pools() {
+        let _guard = budget_cell_gate();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let mut pool_a = pool_config(&dir_a, "pool-a", 1024);
+        pool_a.is_default = true;
+        pool_a.idle_reclaim_secs = 60;
+        pool_a.idle_reclaim_min_lifetime_secs = 30;
+        let mut pool_b = pool_config(&dir_b, "pool-b", 1024);
+        pool_b.idle_reclaim_secs = 60;
+        pool_b.idle_reclaim_min_lifetime_secs = 30;
+        let configs = [pool_a, pool_b];
+
+        let registry = ReservationRegistry::open_from_config(&configs)
+            .await
+            .unwrap()
+            .expect("registry");
+        let t0 = 1_700_000_000i64;
+
+        // 1. Same pool: admit -> idle-reclaim at t0 + 120, then re-admit and
+        // explicitly release in the SAME second (t0 + 120) -> explicit wins
+        // via higher ledger index tie-break.
+        let g1 = registry
+            .reserve_for_performance("t1", "c-repeat", t0, &[], Some("pool-a"))
+            .await
+            .unwrap();
+        let reclaimed = registry.reclaim_idle_grants(t0 + 120).await;
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, g1.id);
+
+        let g2 = registry
+            .reserve_for_performance("t1", "c-repeat", t0 + 120, &[], Some("pool-a"))
+            .await
+            .unwrap();
+        registry
+            .release_for_collection("t1", "c-repeat", t0 + 120)
+            .await;
+
+        let latest_same_pool = registry
+            .latest_released_grant_for_collection("c-repeat")
+            .await
+            .expect("latest released grant in pool-a");
+        assert_eq!(latest_same_pool.id, g2.id);
+        assert_eq!(
+            latest_same_pool.release_reason,
+            Some(GrantReleaseReason::Explicit)
+        );
+
+        // 2. Cross-pool: re-admit into pool-b later and idle-reclaim at
+        // t0 + 300 -> pool-b's newer grant wins over pool-a's earlier releases.
+        let g3 = registry
+            .reserve_for_performance("t1", "c-repeat", t0 + 180, &[], Some("pool-b"))
+            .await
+            .unwrap();
+        let reclaimed_b = registry.reclaim_idle_grants(t0 + 300).await;
+        assert_eq!(reclaimed_b.len(), 1);
+        assert_eq!(reclaimed_b[0].id, g3.id);
+
+        let latest_cross_pool = registry
+            .latest_released_grant_for_collection("c-repeat")
+            .await
+            .expect("latest released grant across pools");
+        assert_eq!(latest_cross_pool.id, g3.id);
+        assert_eq!(
+            latest_cross_pool.release_reason,
+            Some(GrantReleaseReason::IdleReclaim)
         );
     }
 
@@ -3637,12 +3948,15 @@ mod tests {
 
         static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-        pub struct Guard(std::sync::MutexGuard<'static, ()>, String);
+        pub struct Guard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            name: String,
+        }
 
         impl Drop for Guard {
             fn drop(&mut self) {
                 // SAFETY: test-only; the mutex proves no parallel reader.
-                unsafe { std::env::remove_var(&self.1) };
+                unsafe { std::env::remove_var(&self.name) };
             }
         }
 
@@ -3650,7 +3964,10 @@ mod tests {
             let guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             // SAFETY: test-only; the mutex proves no parallel reader.
             unsafe { std::env::set_var(name, value) };
-            Guard(guard, name.to_string())
+            Guard {
+                _lock: guard,
+                name: name.to_owned(),
+            }
         }
     }
 }

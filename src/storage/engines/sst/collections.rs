@@ -102,7 +102,9 @@ impl SstEngine {
         match fs.list(&storage_url).await {
             Ok(entries) => {
                 for entry in entries {
-                    if !entry.metadata.is_directory {
+                    if crate::storage::common::compaction_orchestrator::StagingDetector
+                        .is_published_entry(&storage_url, &entry)
+                    {
                         files.push(entry.url);
                     }
                 }

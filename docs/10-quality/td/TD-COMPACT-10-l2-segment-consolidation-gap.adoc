@@ -12,7 +12,7 @@
 | Priority | **P0** — GETs/query = 205 at 1M made retrieval COGS ($141/M) exceed the rate-card price ($50/M) → negative margin.
 | Component | `src/storage/common/compaction_utils.rs` (level scaling); `src/core/config.rs` (`CompactionConfig`).
 | Evidence | 2026-07-29 SIFT1M benchmark: 9 segments (3 L0 + 1 L1 + 5 L2), 205 GETs/query cold, recall 0.978.
-| Relates to | link:../../12-design/adr/ADR-080-vector-search-compaction-tuning.adoc[ADR-080], link:../../12-design/adr/ADR-076-async-compaction-admission-control.adoc[ADR-076], link:TD-COMPACT-1-slow-recluster-compaction.adoc[TD-COMPACT-1], link:TD-COMPACT-3-flight-compact-action-is-noop-stub.adoc[TD-COMPACT-3] (explicit compaction), link:TD-COMPACT-6-async-compaction.adoc[TD-COMPACT-6], TD-SEARCH-3
+| Relates to | link:../../12-design/adr/ADR-080-vector-search-compaction-tuning.adoc[ADR-080], link:../../12-design/adr/ADR-076-async-compaction-admission-control.adoc[ADR-076], link:TD-COMPACT-1-slow-recluster-compaction.adoc[TD-COMPACT-1], link:TD-COMPACT-3-flight-compact-action-is-noop-stub.adoc[TD-COMPACT-3] (explicit compaction), link:archive/TD-COMPACT-6-async-compaction.adoc[TD-COMPACT-6], TD-SEARCH-3
 |===
 
 == History (shipped)

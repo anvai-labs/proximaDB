@@ -27,6 +27,18 @@
 //! rebuilds its header, Region A0, Region-A header and ANN footer from the
 //! directory on an invariants-cache miss, so its first read is its probed
 //! cells ([`DirectoryChoice::decode_invariants`]).
+//!
+//! ADR-042 / TD-PAXMETA-1 (filtered queries, [`plan_filtered_segments`]): a
+//! FILTERED query on a segment whose v3 entry matches the listing's `(size,
+//! ETag)` binding evaluates the entry's per-block prune statistics in RAM. A
+//! segment none of whose blocks can match is skipped with zero reads; a
+//! surviving segment's Stage F takes its block table, shred field map and
+//! surviving blocks from the entry (no header or footer read) and fetches only
+//! the surviving blocks, and its cascade and rehydration take their metadata
+//! from the decode key exactly as a D6-planned segment does. Gates: both read
+//! gates above, and `PROXIMADB_PAX_READ_BLOCK_PRUNE_STATS_DISABLE` (unset ⇒
+//! on; truthy ⇒ filtered queries never use the directory, the pre-ADR-042
+//! path).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -67,6 +79,22 @@ pub(crate) struct DirectoryChoice {
     /// offset), handed to this query's rehydration so the rows cost one wave.
     /// Lives as long as the query's choice; rehydration takes what it uses.
     blocks: Mutex<HashMap<u64, Arc<[u8]>>>,
+    /// ADR-042: set on a FILTERED query's choice (whose `cells` are empty and
+    /// unused — the filtered coarse probe ranks its own A0).
+    filtered: Option<FilteredSegmentPlan>,
+}
+
+/// ADR-042 / TD-PAXMETA-1: one segment's part of a filtered query planned on
+/// the directory's per-block prune statistics.
+#[derive(Debug)]
+pub(crate) struct FilteredSegmentPlan {
+    /// The footer Stage F needs, rebuilt from the decode key (block table,
+    /// shred field map, prune stats). Never the segment's own footer.
+    pub(crate) footer: proximadb_storage_common::segment_layout::SegmentFooterIndex,
+    /// The segment carries Region E, which the directory does not describe.
+    pub(crate) has_filter_region: bool,
+    /// Blocks the prune stats keep (every block when the entry has none).
+    pub(crate) candidate_blocks: Vec<usize>,
 }
 
 impl DirectoryChoice {
@@ -77,13 +105,16 @@ impl DirectoryChoice {
     /// to the invariants cache.
     pub(crate) fn decode_invariants(&self) -> Option<SegmentInvariants> {
         let (dir, idx) = self.decode.as_ref()?;
-        match dir.segment_decode(*idx) {
+        // An uncovered keyed entry (ADR-042 filtered plans only) has no A0:
+        // its header and footer come from the key, Region A is read as usual.
+        match dir.segment_metadata_decode(*idx) {
             Ok(d) => Some(SegmentInvariants {
                 header_bytes: d.header_prefix,
                 region_bytes: None,
                 footer_bytes: d.ann_footer,
-                a0_bytes: Some(Arc::from(d.a0)),
-                rabitq_header_bytes: Some(Arc::from(d.rabitq_header)),
+                a0_bytes: (!d.a0.is_empty()).then(|| Arc::from(d.a0)),
+                rabitq_header_bytes: (!d.rabitq_header.is_empty())
+                    .then(|| Arc::from(d.rabitq_header)),
             }),
             Err(error) => {
                 tracing::debug!(%error, "decode key unusable; reading segment metadata");
@@ -102,6 +133,105 @@ impl DirectoryChoice {
     pub(crate) fn take_block(&self, offset: u64) -> Option<Arc<[u8]>> {
         lock(&self.blocks).remove(&offset)
     }
+
+    /// ADR-042: the filtered plan, when this is a filtered query's choice.
+    pub(crate) fn filtered(&self) -> Option<&FilteredSegmentPlan> {
+        self.filtered.as_ref()
+    }
+
+    /// Whether the query scans this segment at all: an unfiltered choice
+    /// with no selected cell, or a filtered one with no surviving block, is
+    /// skipped with zero reads.
+    pub(crate) fn keeps_segment(&self) -> bool {
+        match &self.filtered {
+            Some(plan) => !plan.candidate_blocks.is_empty(),
+            None => !self.cells.is_empty(),
+        }
+    }
+}
+
+/// Outcome of [`plan_filtered_segments`] for the query-scoped I/O trace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FilteredPlanCounts {
+    /// Segments planned on the directory (entry valid and carrying facts).
+    pub(crate) segments_planned: u64,
+    /// Planned segments skipped because no block can match.
+    pub(crate) segments_pruned: u64,
+    /// Blocks of planned segments, and those the prune stats dropped.
+    pub(crate) blocks_total: u64,
+    pub(crate) blocks_pruned: u64,
+}
+
+/// ADR-042 / TD-PAXMETA-1: plan a FILTERED query on the directory. Every
+/// discovered segment whose entry carries a v3 decode key matching the
+/// listing's `(size, ETag)` binding gets a choice: the blocks its prune
+/// statistics keep for `filter` (all blocks when the entry has no stats), and
+/// — when the segment is larger than the cold prefix read, as for D6 — its
+/// decode key for the cascade's metadata. Segments absent from the map keep
+/// the per-segment path (stale, missing, v2 or unkeyed entries).
+pub(crate) fn plan_filtered_segments<'a>(
+    dir: &Arc<PaxCentroidDirectory>,
+    files: impl IntoIterator<Item = (&'a str, Option<u64>, Option<&'a str>)>,
+    filter: &proximadb_filter_expression::FilterExpression,
+) -> (HashMap<String, Arc<DirectoryChoice>>, FilteredPlanCounts) {
+    let by_name = dir.segment_indices_by_name();
+    let mut counts = FilteredPlanCounts::default();
+    let mut out = HashMap::new();
+    for (url, size, etag) in files {
+        let Some(&idx) = by_name.get(object_name(url)) else {
+            continue;
+        };
+        let entry = &dir.segments[idx];
+        if !entry.key_matches_listing(size, etag) {
+            continue;
+        }
+        let Some(key) = entry.decode_key.as_ref() else {
+            continue;
+        };
+        let footer = match key.filtered_footer() {
+            Ok(Some(footer)) => footer,
+            Ok(None) => continue, // a v2 key: no facts
+            Err(error) => {
+                tracing::debug!(%error, url, "filter facts unusable; per-segment path");
+                continue;
+            }
+        };
+        let has_filter_region = key
+            .filter_facts
+            .as_ref()
+            .is_some_and(|facts| facts.has_filter_region);
+        let candidate_blocks: Vec<usize> = (0..footer.blocks.len())
+            .filter(|&b| {
+                footer
+                    .block_prune_stats
+                    .as_ref()
+                    .is_none_or(|stats| stats.block_may_match(b, filter))
+            })
+            .collect();
+        counts.segments_planned += 1;
+        counts.blocks_total += footer.blocks.len() as u64;
+        counts.blocks_pruned += (footer.blocks.len() - candidate_blocks.len()) as u64;
+        if candidate_blocks.is_empty() {
+            counts.segments_pruned += 1;
+        }
+        let decode = size
+            .is_some_and(|size| !prefix_read_covers_segment(size))
+            .then(|| (Arc::clone(dir), idx));
+        out.insert(
+            url.to_owned(),
+            Arc::new(DirectoryChoice {
+                cells: Arc::from(Vec::new()),
+                decode,
+                blocks: Mutex::default(),
+                filtered: Some(FilteredSegmentPlan {
+                    footer,
+                    has_filter_region,
+                    candidate_blocks,
+                }),
+            }),
+        );
+    }
+    (out, counts)
 }
 
 /// Collection directories whose parsed centroid directory stays cached. Each
@@ -119,9 +249,18 @@ struct ListedObject {
     size: u64,
 }
 
-/// Newest directory object per collection data directory, as last listed.
-fn newest_listed() -> &'static Mutex<HashMap<String, ListedObject>> {
-    static MAP: OnceLock<Mutex<HashMap<String, ListedObject>>> = OnceLock::new();
+/// A collection's directory objects as last listed: the newest (the cache
+/// identity) and every listed generation, newest first (the fallback order
+/// when the newest is corrupt or unreadable).
+#[derive(Debug, Clone)]
+struct Listed {
+    newest: ListedObject,
+    generations: Vec<(u64, String)>,
+}
+
+/// Directory objects per collection data directory, as last listed.
+fn newest_listed() -> &'static Mutex<HashMap<String, Listed>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Listed>>> = OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 
@@ -148,16 +287,21 @@ fn dir_key(dir_url: &str) -> String {
 /// Called by discovery with the entries it already listed. A listing with no
 /// directory forgets the collection's cached one too.
 pub(crate) fn note_listing(dir_url: &str, entries: &[DirEntry]) {
-    let newest = directory_objects_newest_first(entries)
-        .first()
-        .map(|(_, entry)| ListedObject {
+    let objects = directory_objects_newest_first(dir_url, entries);
+    let newest = objects.first().map(|(_, entry)| Listed {
+        newest: ListedObject {
             url: entry.url.clone(),
             size: entry.metadata.size,
-        });
+        },
+        generations: objects
+            .iter()
+            .map(|(generation, entry)| (*generation, entry.url.clone()))
+            .collect(),
+    });
     let key = dir_key(dir_url);
     match newest {
-        Some(object) => {
-            lock(newest_listed()).insert(key, object);
+        Some(listed) => {
+            lock(newest_listed()).insert(key, listed);
         }
         None => {
             lock(newest_listed()).remove(&key);
@@ -166,39 +310,45 @@ pub(crate) fn note_listing(dir_url: &str, entries: &[DirEntry]) {
     }
 }
 
-/// The newest listed directory for `dir_url`, loading it on first use of its
-/// generation. `None` when none is listed or it fails to read or parse (the
-/// query then runs per segment).
+/// The newest VALID listed directory for `dir_url`, loading it on first use
+/// of the newest listed generation. A corrupt or unreadable newest generation
+/// falls back to the next listed one, as the publisher's base load does
+/// (post-#2535 review L3). The fallback is cached against the newest object
+/// (so a corrupt one is not re-read per query) only when every newer object
+/// was read and found invalid; after a read ERROR it is served uncached, so
+/// the next query retries (#2581 review LOW-1). Every entry is still
+/// validated against the listing by its consumers. `None` when none is
+/// listed or none is valid (the query then runs per segment).
 pub(crate) async fn load_directory(
     fs: &dyn FileSystem,
     dir_url: &str,
 ) -> Option<Arc<PaxCentroidDirectory>> {
     let key = dir_key(dir_url);
-    let object = lock(newest_listed()).get(&key).cloned()?;
+    let listed = lock(newest_listed()).get(&key).cloned()?;
+    let object = listed.newest;
     if let Some((cached, dir)) = lock(loaded()).get(&key)
         && *cached == object
     {
         return Some(Arc::clone(dir));
     }
-    let url = &object.url;
     // TD-TIER-1 SC4-5: a resident directory object costs no GET.
-    let bytes =
-        match crate::storage::engines::sst::segment_io::ResidentRangeRead::read_resident(fs, url)
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::debug!(%url, %error, "centroid directory unreadable; per-segment path");
-                return None;
-            }
-        };
-    let dir = match PaxCentroidDirectory::parse(&bytes) {
-        Ok(dir) => Arc::new(dir),
-        Err(error) => {
-            tracing::warn!(%url, %error, "corrupt centroid directory; per-segment path");
-            return None;
-        }
+    let (dir, skipped_unreadable) =
+        crate::storage::engines::sst::centroid_directory_publisher::first_valid_directory_noting_read_errors(
+            fs,
+            &listed.generations,
+            true,
+        )
+        .await;
+    let Some(dir) = dir.map(Arc::new) else {
+        tracing::debug!(url = %object.url, "no valid centroid directory; per-segment path");
+        return None;
     };
+    if skipped_unreadable {
+        // #2581 review LOW-1: a newer generation failed to READ (possibly
+        // transiently): serve the fallback but do not cache it against the
+        // newest object, so the next query retries the newest.
+        return Some(dir);
+    }
     let mut cache = lock(loaded());
     if cache.len() >= MAX_CACHED_DIRECTORIES
         && !cache.contains_key(&key)
@@ -297,6 +447,7 @@ pub(crate) fn plan_segments<'a>(
                             cells,
                             decode,
                             blocks: Mutex::default(),
+                            filtered: None,
                         }),
                     )
                 })
@@ -406,5 +557,162 @@ mod tests {
         // A listing without any directory forgets it.
         note_listing(&dir_url, &[]);
         assert!(load_directory(&fs, &dir_url).await.is_none());
+    }
+
+    /// Post-#2535 review L3: a corrupt (truncated) newest generation falls
+    /// back to the newest VALID listed one, as the publisher's base load
+    /// does, instead of disabling the directory; the fallback is cached
+    /// against the newest object (no re-read of the bad one per query), and
+    /// its entries still bind to the listing's size.
+    #[tokio::test]
+    #[serial]
+    async fn a_corrupt_newest_generation_falls_back_to_the_newest_valid_one() {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe {
+            std::env::set_var("PROXIMADB_PAX_COALESCED_RABITQ", "1");
+            std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "1");
+            std::env::set_var("PROXIMADB_IVF_K", "4");
+            std::env::set_var("PROXIMADB_PAX_WRITE_DIRECTORY_DECODE_KEYS", "1");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+        let dir_url = tmp.path().to_string_lossy().to_string();
+        let write =
+            crate::storage::engines::sst::centroid_directory_publisher::tests::write_segment;
+        write(tmp.path(), "a.pax", 0);
+        assert_eq!(
+            publish_centroid_directory(&fs, &dir_url).await.unwrap(),
+            Some(1)
+        );
+        write(tmp.path(), "b.pax", 7);
+        assert_eq!(
+            publish_centroid_directory(&fs, &dir_url).await.unwrap(),
+            Some(2)
+        );
+        let newest = tmp
+            .path()
+            .join(proximadb_storage_common::centroid_directory::object_name(2));
+        let bytes = std::fs::read(&newest).unwrap();
+        std::fs::write(&newest, &bytes[..bytes.len() / 2]).unwrap();
+
+        note_listing(&dir_url, &fs.list(&dir_url).await.unwrap());
+        let dir = load_directory(&fs, &dir_url)
+            .await
+            .expect("falls back to the valid older generation");
+        assert_eq!(dir.generation, 1);
+        let by_name = dir.segment_indices_by_name();
+        assert!(!by_name.contains_key("b.pax"), "gen 1 predates b.pax");
+        let a = &dir.segments[by_name["a.pax"]];
+        let size = std::fs::metadata(tmp.path().join("a.pax")).unwrap().len();
+        assert!(
+            a.key_matches_listing(Some(size), None),
+            "a live, unchanged entry"
+        );
+        assert!(
+            !a.key_matches_listing(Some(size + 1), None),
+            "entries still bind to the listed size"
+        );
+        let again = load_directory(&fs, &dir_url).await.unwrap();
+        assert!(Arc::ptr_eq(&dir, &again), "the fallback is cached");
+    }
+
+    /// Fails the first `fail` whole-object reads of `target` (a transient
+    /// object-store error); everything else is the local backend.
+    #[derive(Debug)]
+    struct FlakyReadFs {
+        inner: Arc<LocalFileSystem>,
+        target: String,
+        fail: std::sync::atomic::AtomicUsize,
+    }
+
+    proximadb_storage_filesystem_types::forward_filesystem_impl! {
+        impl FileSystem for FlakyReadFs => inner;
+        forward [
+            as_any, filesystem_type, supports_mmap, write,
+            supports_bounded_local_file_write, write_local_file, write_if_absent, append,
+            supports_append, supports_conditional_replace, delete, exists, metadata,
+            create_dir, create_dir_all, copy, move_file, sync, sync_file, sync_data, open_file,
+        ];
+        {
+            async fn read(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
+                use std::sync::atomic::Ordering;
+                if path.ends_with(&self.target)
+                    && self
+                        .fail
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    return Err(proximadb_storage_filesystem_types::FilesystemError::Io(
+                        std::io::Error::other("injected transient read error"),
+                    ));
+                }
+                self.inner.read(path).await
+            }
+
+            async fn read_range(
+                &self,
+                path: &str,
+                offset: u64,
+                length: u64,
+            ) -> proximadb_storage_filesystem_types::FsResult<Vec<u8>> {
+                self.inner.read_range(path, offset, length).await
+            }
+
+            async fn list(
+                &self,
+                path: &str,
+            ) -> proximadb_storage_filesystem_types::FsResult<Vec<DirEntry>> {
+                self.inner.list(path).await
+            }
+        }
+    }
+
+    /// #2581 review LOW-1: a newest generation that fails to READ (a
+    /// transient error, not corruption) still falls back for this query, but
+    /// the fallback is not cached against it: the next query retries the
+    /// newest and gets it.
+    #[tokio::test]
+    #[serial]
+    async fn a_transient_read_error_on_the_newest_generation_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalFileSystem::new(LocalConfig::default()).await.unwrap());
+        let dir_url = tmp.path().to_string_lossy().to_string();
+        std::fs::write(tmp.path().join("l0.pax"), b"untrained").unwrap();
+        assert_eq!(
+            publish_centroid_directory(local.as_ref(), &dir_url)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        std::fs::write(tmp.path().join("l1.pax"), b"untrained").unwrap();
+        assert_eq!(
+            publish_centroid_directory(local.as_ref(), &dir_url)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        let newest = proximadb_storage_common::centroid_directory::object_name(2);
+        let fs = FlakyReadFs {
+            inner: local.clone(),
+            target: format!("/{newest}"),
+            fail: std::sync::atomic::AtomicUsize::new(1),
+        };
+        let listing = fs.list(&dir_url).await.unwrap();
+        // Serve the newest from the store, not a resident copy, so the
+        // injected read error is what this query sees.
+        for entry in &listing {
+            crate::storage::engines::sst::segment_io::forget_object(&entry.url);
+        }
+        note_listing(&dir_url, &listing);
+        assert_eq!(
+            load_directory(&fs, &dir_url).await.unwrap().generation,
+            1,
+            "this query falls back"
+        );
+        assert_eq!(
+            load_directory(&fs, &dir_url).await.unwrap().generation,
+            2,
+            "the next query retries the newest instead of a cached fallback"
+        );
     }
 }

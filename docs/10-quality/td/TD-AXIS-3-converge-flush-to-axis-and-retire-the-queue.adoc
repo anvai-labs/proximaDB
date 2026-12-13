@@ -26,7 +26,7 @@
 | `src/storage/common/axis_flush_hook.rs` (shared), engine flush paths (`sst/flush/`, `viper/`, `helix/`, `nova/`), `src/index/axis/eventlog/` (to retire).
 
 | Relates to
-| link:../../12-design/adr/ADR-078-flush-compact-to-axis-single-mechanism.adoc[ADR-078] (realizes D1/D2/D3); link:TD-AXIS-4-manifest-to-index-coverage-reconciliation.adoc[TD-AXIS-4]; link:TD-AXIS-2-enable-axis-indexes-flag-not-wired-to-boot.adoc[TD-AXIS-2]; ADR-070
+| link:../../12-design/adr/ADR-078-flush-compact-to-axis-single-mechanism.adoc[ADR-078] (realizes D1/D2/D3); link:archive/TD-AXIS-4-manifest-to-index-coverage-reconciliation.adoc[TD-AXIS-4]; link:TD-AXIS-2-enable-axis-indexes-flag-not-wired-to-boot.adoc[TD-AXIS-2]; ADR-070
 |===
 
 == History (shipped)

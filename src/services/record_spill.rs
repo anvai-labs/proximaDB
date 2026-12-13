@@ -2251,6 +2251,11 @@ fn is_mangled_spill_segment(name: &str) -> bool {
     }
 }
 
+/// A provider inventory may expose the physical encrypted filename.
+pub(crate) fn is_physical_spill_key(name: &str) -> bool {
+    !name.contains('/') && (is_spill_segment(name) || is_mangled_spill_segment(name))
+}
+
 /// `true` for an object this store wrote — `spill-{seq}.parquet`.
 ///
 /// Matched by prefix and extension rather than by parsing the name, and
@@ -4256,7 +4261,11 @@ mod tests {
         )?;
         let meta = reader.metadata();
         assert_eq!(meta.num_row_groups(), 3, "10 rows at 4 per row group");
-        assert!(meta.column_index().is_some(), "page index written");
+        assert!(
+            meta.page_index()
+                .is_some_and(|index| index.has_column_indexes()),
+            "page index written"
+        );
         let oid_column = meta
             .file_metadata()
             .schema_descr()

@@ -13,7 +13,7 @@ toc::[]
 | Implements | link:../../12-design/adr/ADR-071-transactional-ledger-modality.adoc[ADR-071] / link:../../rfcs/0001-transactional-ledger-modality.adoc[RFC-0001]
 | Acceptance bar | the Sandhi `TD-0007` `EnforcementLedger` conformance suite (C1–C6)
 | Component | `crates/modalities/proximadb-ledger`, `proto/proximadb/v2/ledger.proto`, `src/network/grpc/v2/ledger_service.rs`, `src/network/multi_server.rs`
-| Relates to | link:TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (Sandhi is the anchor consumer)
+| Relates to | link:archive/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (Sandhi is the anchor consumer)
 |===
 
 == History (shipped)

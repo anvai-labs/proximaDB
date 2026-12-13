@@ -287,7 +287,7 @@ Before submitting PR, verify:
 - [ ] Code follows style guidelines (`cargo fmt`)
 - [ ] No clippy warnings (`cargo clippy`)
 - [ ] Tests added/updated
-- [ ] All tests pass (`cargo test --features test-full`)
+- [ ] All tests pass (`cargo nx`)
 - [ ] Documentation updated
 - [ ] Commit messages are clear
 - [ ] PR description references issues

@@ -20,6 +20,18 @@ pub fn is_coordination_lock_file(name: &std::ffi::OsStr) -> bool {
     })
 }
 
+/// The inverse for a key taken relative to a configured root: `true` when
+/// the key's last segment is a lock file `FileLockManager` creates in a
+/// root ([`is_coordination_lock_file`]). The server locks every local root
+/// it owns, so under a base that covers more than the locked root the file
+/// sits deeper (`write_buffer/access.lock` below a data directory).
+/// Coordination state, never data (TD-METERDIR-1 step 12).
+pub fn is_coordination_lock_key(key: &str) -> bool {
+    key.rsplit('/')
+        .next()
+        .is_some_and(|name| is_coordination_lock_file(std::ffi::OsStr::new(name)))
+}
+
 /// Access modes for multi-process coordination
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
@@ -573,7 +585,31 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_exclusive_lock_basic() {
+    fn is_coordination_lock_key_reads_the_last_segment() {
+        for key in [
+            "access.lock",
+            "data/access.lock",
+            "d1/access.lock",
+            "data/write_buffer/access.lock",
+            "leader.lock",
+            "sst_cache/leader.lock",
+        ] {
+            assert!(is_coordination_lock_key(key), "{key}");
+        }
+        for key in [
+            "",
+            "access",
+            "access.lock.bak",
+            "access.lockx",
+            "x/access.lock/tmp",
+            "locks/access.lock/keep.bin",
+        ] {
+            assert!(!is_coordination_lock_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn lock_file_path_is_access_lock() {
         let temp_dir = TempDir::new().expect("Failed to create temp directory for test");
         let path = temp_dir.path();
 

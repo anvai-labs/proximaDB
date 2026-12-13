@@ -1,15 +1,12 @@
-//! Compatibility shim for the extracted graph Arrow bridge crate.
-//!
-//! The canonical Arrow conversion/runtime helpers now live in the
-//! `proximadb-graph-arrow` workspace crate. This module preserves the
-//! historical root import path.
+//! Compatibility shim for a `proximadb-graph-arrow` crate that was removed on
+//! 2026-12-08 (#2624); it had no consumer. What remains here is the type and trait
+//! surface with stub implementations: no graph-to-Arrow conversion is wired.
 
 use async_trait::async_trait;
 use proximadb_graph_query::{GraphQueryContext, GraphQueryRow};
 use proximadb_kernel::error::VectorDBError;
 
-// TODO: Move implementation to proximadb-graph-arrow crate
-// For now, provide stub implementations and use local QueryPlan
+// Stubs, built on the local `QueryPlan`.
 
 /// Backwards-compat alias for [`QueryGraphArrowBridge`].
 pub type GraphArrowBridge = QueryGraphArrowBridge;

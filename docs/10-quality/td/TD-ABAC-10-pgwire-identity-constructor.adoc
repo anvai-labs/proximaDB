@@ -7,7 +7,7 @@
 |===
 | Status | **Partial: 10a session identity (#1397), 10b full-identity carrier (#1405) and 10c the three pgwire ABAC bypasses (#1400) shipped; open: 10c follow-on — grow relational-pipeline coverage so the legacy single-table fail-closed guard can be deleted.**
 | Component | `src/network/postgres/` (`protocol.rs`, `relational_pipeline.rs`); `src/services/dml/mod.rs` (`scan_table_relational`)
-| Relates to | link:TD-ABAC-8-foundation-identity-carrier.adoc[TD-ABAC-8], link:TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11], link:TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3]; ADR-087
+| Relates to | link:archive/TD-ABAC-8-foundation-identity-carrier.adoc[TD-ABAC-8], link:archive/TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11], link:archive/TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3]; ADR-087
 |===
 
 == History (shipped)

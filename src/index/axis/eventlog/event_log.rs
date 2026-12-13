@@ -128,6 +128,32 @@ pub struct EventLogQueue {
     version: u32,
 }
 
+/// The event log's directory below a collection's storage base: `queue`. The
+/// manager roots it at the collection's storage assignment, else at the first
+/// storage location (`event_log_manager.rs`), and the files sit one `queue`
+/// further down, under `queue/{collection}/`.
+pub use proximadb_storage_common::storage_path::EVENT_LOG_DIR;
+
+/// `{base}/queue`: the queue URL for a collection whose storage base is `base`.
+/// The base is taken as the catalog row records it: one with a trailing
+/// slash gives `base//queue`, an empty segment, as the manager has always
+/// composed it.
+pub fn event_log_queue_url(base: &str) -> String {
+    format!("{base}/{EVENT_LOG_DIR}")
+}
+
+/// `{queue_url}/queue/{collection}/state.json`: the queue's durable state.
+pub fn event_log_state_path(queue_url: &str, collection_id: &str) -> String {
+    format!("{queue_url}/{EVENT_LOG_DIR}/{collection_id}/state.json")
+}
+
+/// `{queue_url}/queue/{collection}/events/`: where the events live.
+pub fn event_log_events_dir(queue_url: &str, collection_id: &str) -> String {
+    format!("{queue_url}/{EVENT_LOG_DIR}/{collection_id}/events/")
+}
+
+pub use proximadb_storage_common::storage_path::parse_event_log_key;
+
 impl EventLogQueue {
     /// Create new filesystem-based queue
     pub async fn new(
@@ -168,13 +194,13 @@ impl EventLogQueue {
 
     /// Get queue state file path
     fn queue_state_path(&self) -> String {
-        format!("{}/queue/{}/state.json", self.base_url, self.collection_id)
+        event_log_state_path(&self.base_url, &self.collection_id)
     }
 
     /// Get event log directory path
     #[allow(dead_code)]
     fn event_log_dir(&self) -> String {
-        format!("{}/queue/{}/events/", self.base_url, self.collection_id)
+        event_log_events_dir(&self.base_url, &self.collection_id)
     }
 
     /// Add event to queue (fire-and-forget for producers)
@@ -545,6 +571,117 @@ impl IndexEventBuilder {
             has_fp32: true,
             timestamp: current_timestamp(),
             operation: OperationType::Compaction,
+        }
+    }
+}
+
+/// The event log's layout and its inverse (TD-METERDIR-1 step 12).
+#[cfg(test)]
+mod event_log_key_tests {
+    use super::*;
+
+    #[test]
+    fn event_log_paths_round_trip_through_the_inverse() {
+        // A collection's base is its storage assignment: a tenant root below
+        // the storage location, or the location itself. The key is the full
+        // path below the location.
+        const LOCATION: &str = "s3://b/data";
+        fn key_below(full: &str) -> String {
+            full.strip_prefix(LOCATION)
+                .unwrap()
+                .strip_prefix('/')
+                .unwrap()
+                .to_string()
+        }
+        for (tenant_dir, tenant) in [(Some("tenants/acme"), Some("acme")), (None, None)] {
+            let base = match tenant_dir {
+                Some(dir) => format!("{LOCATION}/{dir}"),
+                None => LOCATION.to_string(),
+            };
+            let queue = event_log_queue_url(&base);
+            assert_eq!(queue, format!("{base}/queue"));
+            let state = key_below(&event_log_state_path(&queue, "77"));
+            let events = key_below(&event_log_events_dir(&queue, "77"));
+            let temp = key_below(&format!("{queue}/queue/77/temp/x.tmp"));
+            let bare = key_below(&format!("{queue}/queue/77"));
+            let tenant_prefix = tenant_dir.map(|dir| format!("{dir}/")).unwrap_or_default();
+            for (key, tail) in [
+                (state, "/state.json"),
+                (events, "/events/"),
+                (temp, "/temp/x.tmp"),
+                (bare, ""),
+            ] {
+                assert_eq!(key, format!("{tenant_prefix}queue/queue/77{tail}"));
+                let parsed = parse_event_log_key(&key).expect(&key);
+                let rest = tail.trim_start_matches('/');
+                assert_eq!(
+                    (parsed.tenant_id, parsed.collection_id, parsed.rest),
+                    (tenant, "77", rest),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    /// A base recorded with a trailing slash leaves one empty segment before
+    /// the pair. The inverse reads through it, and only through one, so that
+    /// a key the builder wrote still names its tenant.
+    #[test]
+    fn event_log_key_inverse_reads_the_empty_segment_a_slashed_base_leaves() {
+        let queue = event_log_queue_url("s3://b/data/tenants/acme/");
+        assert_eq!(queue, "s3://b/data/tenants/acme//queue");
+        let state = event_log_state_path(&queue, "77");
+        assert_eq!(state, "s3://b/data/tenants/acme//queue/queue/77/state.json");
+        let parsed = parse_event_log_key(state.strip_prefix("s3://b/data/").unwrap()).unwrap();
+        assert_eq!(
+            (parsed.tenant_id, parsed.collection_id, parsed.rest),
+            (Some("acme"), "77", "state.json")
+        );
+        // A location recorded with a trailing slash, as a base above it sees
+        // the key.
+        let state = event_log_state_path(&event_log_queue_url("s3://b/data/"), "77");
+        assert_eq!(state, "s3://b/data//queue/queue/77/state.json");
+        let parsed = parse_event_log_key("/queue/queue/77/state.json").unwrap();
+        assert_eq!(
+            (parsed.tenant_id, parsed.collection_id, parsed.rest),
+            (None, "77", "state.json")
+        );
+        for none in [
+            "tenants/acme///queue/queue/77/state.json",
+            "//queue/queue/77/state.json",
+            "tenants/acme//queue/77/state.json",
+            "/x/queue/queue/77/state.json",
+            "tenants/acme//other/queue/queue/77/state.json",
+        ] {
+            assert_eq!(parse_event_log_key(none), None, "{none:?}");
+        }
+    }
+
+    /// The URL is the base as recorded, `/queue` appended: a trailing slash
+    /// on the base stays as an empty segment.
+    #[test]
+    fn event_log_queue_url_takes_the_base_as_recorded() {
+        assert_eq!(event_log_queue_url("s3://b/data"), "s3://b/data/queue");
+        assert_eq!(event_log_queue_url("s3://b/data/"), "s3://b/data//queue");
+        assert_eq!(event_log_queue_url("/srv/data"), "/srv/data/queue");
+    }
+
+    #[test]
+    fn event_log_key_inverse_refuses_near_misses() {
+        for none in [
+            "",
+            // A base recorded with a trailing slash: an empty segment.
+            "queue//queue/77/state.json",
+            "tenants/acme/queue/77/state.json",
+            "tenants/acme/queue/queue//state.json",
+            "tenants/acme/other/queue/77/state.json",
+            "tenants//queue/queue/77/state.json",
+            "queue/77/state.json",
+            "queue/queue//state.json",
+            "queuex/queue/77/state.json",
+            "data/queue/queue/77/state.json",
+        ] {
+            assert_eq!(parse_event_log_key(none), None, "{none:?}");
         }
     }
 }

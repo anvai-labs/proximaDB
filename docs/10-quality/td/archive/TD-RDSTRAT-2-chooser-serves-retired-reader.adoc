@@ -1,0 +1,17 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-2: The read-strategy chooser + coalescing serve the RETIRED ProximaBlocks reader — inert on the live PAX vector-search path
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] (#1024); finding resolved (#816).** The measurement correctly proved the chooser served a retired reader; ADR-057/TD-RDSTRAT-3 briefly re-homed a striped path, then ADR-062's coalesced Region-A scan + survivor-range rerank replaced it. Large-segment selective probing is TD-RDSTRAT-8. No open implementation arm.
+| Component | SST vector-search read path (`search/`, `segment_format.rs`); legacy `sst_query_engine.rs` / `sst_io_layer.rs`
+| Relates to | link:TD-RDSTRAT-1-read-strategy-chooser.adoc[TD-RDSTRAT-1]; link:TD-RDSTRAT-3-pax-cascade-striped-read-chooser-slices.adoc[TD-RDSTRAT-3]; link:../../../12-design/adr/ADR-034-objectstore-access-path-codesign.adoc[ADR-034]; link:../../../12-design/adr/ADR-049-v1-to-v2-migration-to-native-model.adoc[ADR-049] M1-3
+|===
+
+== History
+
+The TD-151 coalescing and TD-RDSTRAT-1 chooser were wired into the ProximaBlocks `.sst` reader, which the write path no longer produced (ADR-049 M1-3 folds every non-Arrow flush to `.pax`); the live PAX cascade read each segment whole in one `fs.read()`. The per-block `io_trace::record_range_gets(1)` calls in the cascade were *logical* projections, not physical GETs.
+*Lesson that still applies:* this was found by measurement plus a backtrace probe at the `io_trace` funnel, not by reading the wiring, which looked plausible in isolation; also distinguish logical cost projections from physical GETs in traces.
+*Evidence:* `tests/rdstrat_get_count_measurement_test.rs` (since retired, #1024) — N=200k, four arms (default, obj-economy hint, chooser env, scan-kill env) all identical: 640 logical `range_gets`, 110 MB, byte-identical top-k.

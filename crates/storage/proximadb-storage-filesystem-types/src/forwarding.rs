@@ -153,6 +153,13 @@ macro_rules! forward_filesystem_impl {
             }
         ], [$($rest),*]);
     };
+    (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [publish_immutable_file $(, $rest:ident)*]) => {
+        $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
+            async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> $crate::FsResult<()> {
+                self.$inner.publish_immutable_file(path, data).await
+            }
+        ], [$($rest),*]);
+    };
     (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [write_local_file $(, $rest:ident)*]) => {
         $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
             async fn write_local_file(

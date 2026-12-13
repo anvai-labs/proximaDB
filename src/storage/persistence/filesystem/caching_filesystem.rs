@@ -340,6 +340,19 @@ impl FileSystem for UnifiedCachingFilesystem {
         Ok(())
     }
 
+    async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        self.record_access(path, AccessOperation::Write).await;
+        self.metadata_cache.invalidate(&self.cache_key(path)).await;
+        self.disk_cache.invalidate(path).await;
+        self.underlying_fs
+            .publish_immutable_file(path, data)
+            .await?;
+        if self.should_cache_locally(path, data.len()) {
+            self.disk_cache.put(path, data).await;
+        }
+        Ok(())
+    }
+
     fn supports_bounded_local_file_write(&self) -> bool {
         self.underlying_fs.supports_bounded_local_file_write()
     }

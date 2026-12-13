@@ -1,0 +1,57 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-COLLID-1: catalog rows that share one collection id stay hidden, and nothing repairs them
+:status: Open
+:filed: 2026-12-03
+:priority: P1 — data written before the fix is invisible, and both rows may share one storage directory
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.** The cause is fixed (reservation at allocation, see link:TD-PATH-2-typed-collection-id-reuse-after-failed-drop.adoc[TD-PATH-2]); catalogs damaged before the fix are not repaired.
+| Relates to | link:TD-PATH-2-typed-collection-id-reuse-after-failed-drop.adoc[TD-PATH-2], ADR-031 (`collection.id` is the decimal `object_id`)
+|===
+
+== Finding
+
+Before the fix, an id allocated for a collection could be re-issued after a restart.
+The common path: pgwire `CREATE TABLE` writes the table row, then creates the backing
+collection, whose id was recorded only as the table row's `collection.id` property.
+The boot floor did not see it, and the next create (REST, or another pgwire table)
+was given the same id.
+
+Such a catalog now holds two rows that claim one collection id.
+`read_collections_from_catalog` (`src/services/collection/manager.rs`, the owner check
+after the listing loop) handles them as follows:
+
+* owners differ: NEITHER row is used, and every boot and listing logs
+  `catalog entries record this collection id with different owners; none is used`
+  (smoke: `dept`, id 18, vanished from the REST list);
+* owners agree: the first row is used and the other is silently dropped (smoke:
+  `reproz` was unlisted and its inserts were checked against `reprot`'s dimension 1).
+
+Both creates also built storage under the same id: the legacy root is
+`{base}/{collection.id}`, so the two collections can share one data directory, one
+storage assignment and one primary-pod registry entry. The second create's typed
+root is distinct (typed ids are a separate sequence), but the legacy-path data is
+intermingled.
+
+== Proposed repair (not implemented)
+
+A one-shot, operator-run repair, refused while the server serves writes:
+
+1. **Detect.** Group catalog rows by `collection.id`; report every group with more
+   than one row, with each row's owner, `schema.object_id`, creation time and
+   storage assignment.
+2. **Keep the first claimant.** The row created first (the one whose create minted
+   the id) keeps it; for a table row whose `collection.id` differs from its
+   `object_id` that is the property claimant.
+3. **Re-key the later one.** Allocate a fresh id through
+   `allocate_collection_identity`, rewrite the later row's `collection.id` (and
+   `object_id` where it carries the shared id), and move its storage assignment and
+   primary-pod entry to the new id. Segments in a shared legacy directory are split
+   by the records' owning collection where the segment format records it; where it
+   does not, the directory is quarantined and reported rather than guessed at.
+4. **Verify.** Re-run detection; every group must have one row.
+
+Until then an operator can find affected catalogs from the boot log line above.

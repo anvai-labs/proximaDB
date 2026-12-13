@@ -56,84 +56,12 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 /// Backwards-compat alias for [`SstCompactionTask`].
 pub type CompactionTask = SstCompactionTask;
-
-/// TD-PRECISE-GLOBAL: process-global `CanonicalPrecisionResolver`, set ONCE at
-/// boot (database.rs) and consulted by EVERY `Compaction` as the fallback when
-/// its per-instance resolver is unset. This closes the "wrong instance" wiring
-/// defect: the SST engine creates a fresh `Compaction` per collection (each with
-/// its own empty resolver), and the boot-time `storage_engine
-/// .compaction_manager().set_precision_resolver(..)` targeted the StorageEngine's
-/// idle instance — so fp16/bf16/int8 collections silently degraded to fp32 at
-/// compaction. A global (same pattern as `GLOBAL_SST_AXIS_MANAGER` /
-/// `GLOBAL_WARM_TIER_CACHES` in core.rs) reaches every per-collection Compaction
-/// without per-instance wiring. Per-instance wiring (`set_precision_resolver` /
-/// `with_precision_resolver`) still takes precedence for tests/overrides.
-static GLOBAL_PRECISION_RESOLVER: std::sync::OnceLock<
-    Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-> = std::sync::OnceLock::new();
-
-/// Test-binary override, consulted BEFORE the set-once global: under
-/// `cargo test --lib` every test shares one process, so whichever test (or
-/// in-process database boot) arms the OnceLock first would otherwise pin its
-/// catalog against every other precision-asserting test. In the test binary
-/// a setter that loses the OnceLock race swaps this slot instead (last
-/// setter wins); the production binary keeps first-wins semantics.
-#[cfg(test)]
-static GLOBAL_PRECISION_RESOLVER_TEST: std::sync::Mutex<
-    Option<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>>,
-> = std::sync::Mutex::new(None);
-
-/// Set the process-global precision resolver (first writer wins; idempotent
-/// thereafter — mirrors the OnceLock registry pattern). Called once at boot.
-pub fn set_global_precision_resolver(
-    resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-) {
-    if GLOBAL_PRECISION_RESOLVER
-        .set(Arc::clone(&resolver))
-        .is_err()
-    {
-        // Already armed. In the test binary, re-arm the override slot so a
-        // shared-process test can install its own catalog; in production the
-        // original first-wins arm stands.
-        #[cfg(test)]
-        {
-            if let Ok(mut slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-                *slot = Some(resolver);
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let _ = resolver;
-        }
-    }
-}
-
-/// The process-global precision resolver, if boot armed one.
-pub fn get_global_precision_resolver()
--> Option<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>> {
-    #[cfg(test)]
-    if let Ok(slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-        if let Some(resolver) = slot.as_ref() {
-            return Some(Arc::clone(resolver));
-        }
-    }
-    GLOBAL_PRECISION_RESOLVER.get().cloned()
-}
-
-/// Test-only: drop a test-armed override so later shared-process tests fall
-/// back to the boot-armed global again.
-#[cfg(test)]
-pub fn clear_global_precision_resolver_for_tests() {
-    if let Ok(mut slot) = GLOBAL_PRECISION_RESOLVER_TEST.lock() {
-        *slot = None;
-    }
-}
 
 /// Stage-boundary process-RSS checkpoints for the unified compaction pipeline
 /// (memory-holder triage: the PAX writer's own peak buffer is ~65 MB while the
@@ -215,6 +143,13 @@ impl CompactionMemTrace {
         tracing::info!("{line}");
         eprintln!("{line}");
     }
+}
+
+/// Carry the collection owner across the worker queue. A captured query
+/// handle may already be closed by the time a worker starts.
+struct QueuedCompaction {
+    task: SstCompactionTask,
+    tenant_id: Option<String>,
 }
 
 /// Compaction task to be processed by background workers
@@ -457,6 +392,16 @@ pub enum PassOutcome {
     Failed(String),
 }
 
+/// What retiring a compaction's inputs came to.
+struct InputRetirement {
+    /// Inputs still on storage after the bounded retries.
+    failed: Vec<PathBuf>,
+    /// Why `failed` could not be recorded as a durable obligation. `Some`
+    /// leaves them on storage with nobody to delete them, and fails the
+    /// compaction loudly after its bytes at rest were reported.
+    unrecorded: Option<anyhow::Error>,
+}
+
 /// Outcome of one FULL collapse request (TD-COMPACT-14).
 #[derive(Debug, Clone, Copy)]
 pub struct FullCompactionSummary {
@@ -573,7 +518,7 @@ fn output_level_of(output_file: &Path) -> u32 {
 /// Manages background compaction of SST files
 pub struct Compaction {
     config: SstConfig,
-    task_queue: Arc<Mutex<VecDeque<SstCompactionTask>>>,
+    task_queue: Arc<Mutex<VecDeque<QueuedCompaction>>>,
     task_notify: Arc<Notify>,
     /// Background worker join handles. Interior-mutable so `start_workers` can
     /// run via the `self: &Arc<Self>` receiver (workers reuse this persistent
@@ -604,18 +549,6 @@ pub struct Compaction {
     /// read — reporting a real multi-segment collapse as `passes: 0,
     /// bytes_read: 0` (#2418 review round 22). Eviction skips awaited keys.
     awaited_outcomes: Arc<tokio::sync::RwLock<std::collections::HashSet<String>>>,
-    /// Set-once resolver — initialized after bootstrap once the catalog
-    /// handle becomes available (the storage engine constructs Compaction
-    /// before SharedServices does, so the resolver can't be injected at
-    /// construction time). When initialized, `check_compaction_needed`
-    /// populates the produced `SstCompactionTask.precision_hint` from
-    /// `resolver.resolve(table_id)` so the writer reconstitution sites
-    /// coerce records to the collection's canonical precision before
-    /// flushing. When unset, `precision_hint` stays `None` (records keep
-    /// whatever precision the VectorRecord intermediate hands them —
-    /// always fp32 today).
-    precision_resolver:
-        Arc<OnceCell<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>>>,
     // manifest: Option<Arc<super::SstManifest>>, // Removed - using directory discovery
     /// TD-COMPACT-8 / TD-COMPACT-6 (ADR-076 D1): per-collection
     /// `training_in_flight` guard, shared (same `Arc`) with the `SstEngine`
@@ -866,7 +799,6 @@ impl Compaction {
             filesystem_factory,
             spill_scratch_owner,
             compaction_orchestrator: orchestrator,
-            precision_resolver: Arc::new(OnceCell::new()),
             // TD-COMPACT-6 D1: disconnected empty set until
             // `set_training_in_flight` links this instance to the owning
             // `SstEngine`'s guard (done in core.rs before `start_workers`).
@@ -905,91 +837,13 @@ impl Compaction {
         }
     }
 
-    /// Attach a `CanonicalPrecisionResolver` so produced `SstCompactionTask`s
-    /// carry `precision_hint = Some(target)` for fp16 / non-fp32 collections.
-    /// Without this, all tasks ship with `precision_hint: None` and
-    /// compaction writes records at whatever precision the VectorRecord
-    /// intermediate produced (today: always fp32).
-    ///
-    /// Maps `collection_id` strings to `TableIdentifier` using the same
-    /// convention as `CollectionManager::collection_table_identifier`:
-    /// `TableIdentifier::parse(id)`, with unqualified names defaulting
-    /// to the `"default"` namespace.
-    ///
-    /// Builder form — consumes self. For post-construction injection
-    /// (the bootstrap path, where Compaction is wrapped in `Arc` before
-    /// the catalog handle becomes available), use
-    /// [`Self::set_precision_resolver`].
-    pub fn with_precision_resolver(
-        self,
-        resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    ) -> Self {
-        // Best-effort init; the resolver is the first one set in this
-        // construction path so a duplicate-set is a programming error.
-        let _ = self.precision_resolver.set(resolver);
-        self
-    }
-
-    /// Post-construction setter for the canonical-precision resolver.
-    /// Works through `Arc<Compaction>`, so bootstrap code that builds
-    /// the catalog handle after the storage engine has already wrapped
-    /// Compaction in `Arc` can still wire the resolver.
-    ///
-    /// Returns `Err` if the resolver was already set (typically: a
-    /// bootstrap-ordering bug — there should only be one
-    /// `with_precision_resolver` or `set_precision_resolver` call per
-    /// Compaction instance).
-    pub fn set_precision_resolver(
-        &self,
-        resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    ) -> std::result::Result<
-        (),
-        tokio::sync::SetError<
-            Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-        >,
-    > {
-        self.precision_resolver.set(resolver)
-    }
-
-    /// Existing catalog-name adapter for callers that have not yet migrated
-    /// canonical precision into the resolved collection scope. New compaction
-    /// tasks receive the precision at flush admission and do not carry this
-    /// string representation through the worker queue.
-    fn collection_to_table_identifier(collection: &str) -> proximadb_catalog::TableIdentifier {
-        let parsed = proximadb_catalog::TableIdentifier::parse(collection);
-        if parsed.namespace.is_empty() {
-            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], parsed.name)
-        } else {
-            parsed
-        }
-    }
-
-    /// Resolve canonical precision through the pre-existing catalog-name
-    /// adapter. This remains for non-flush callers while the v1 metadata DTO is
-    /// retired; admitted flush/compaction work carries a native precision hint.
-    pub async fn resolve_precision_hint(
-        &self,
-        collection: &str,
-    ) -> Option<proximadb_records::EmbeddingScalarType> {
-        let resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver> =
-            if let Some(resolver) = self.precision_resolver.get() {
-                Arc::clone(resolver)
-            } else {
-                get_global_precision_resolver()?
-            };
-        let table_id = Self::collection_to_table_identifier(collection);
-        match resolver.resolve(&table_id).await {
-            Ok(precision) => Some(precision),
-            Err(error) => {
-                warn!(
-                    collection,
-                    %error,
-                    "compaction: precision resolver failed; falling back to fp32"
-                );
-                None
-            }
-        }
-    }
+    // TD-COLLNAME-1 review round 2 (F2): the former bare-key precision mirror
+    // (`collection_to_table_identifier` + `resolve_precision_hint` + the
+    // per-instance/global resolver plumbing) is retired. It had no production
+    // callers and resolved the DEFAULT tenant's same-named entry once every
+    // entry moved under its tenant key. Admitted flush/compaction work carries
+    // the precision from the tenant-resolved collection config
+    // (`precision_hint` parameter, stamped in sst/trait_impl.rs and flush/mod.rs).
 
     // Quantization sorting now handled by unified compute module
     pub async fn with_quantization_sorting(mut self) -> Result<Self> {
@@ -1185,10 +1039,16 @@ impl Compaction {
         // Insert task in priority order
         let insert_pos = queue
             .iter()
-            .position(|existing_task| existing_task.priority < task.priority)
+            .position(|existing_task| existing_task.task.priority < task.priority)
             .unwrap_or(queue.len()); // Insert at end if no lower priority task found
 
-        queue.insert(insert_pos, task);
+        queue.insert(
+            insert_pos,
+            QueuedCompaction {
+                task,
+                tenant_id: crate::observability::io_trace::current_tenant(),
+            },
+        );
         crate::metrics::operational_metrics::COMPACTION_QUEUE_DEPTH.inc();
         drop(queue);
         self.task_notify.notify_one();
@@ -1236,7 +1096,7 @@ impl Compaction {
         let mut adopted_output_keys: Vec<String> = Vec::new();
         {
             let mut queue = self.task_queue.lock().await;
-            for queued in queue.iter_mut() {
+            for QueuedCompaction { task: queued, .. } in queue.iter_mut() {
                 let same_output = queued.output_file == incoming.output_file;
                 let shares_input = queued
                     .input_files
@@ -1759,8 +1619,13 @@ impl Compaction {
         let mut best: Option<(std::path::PathBuf, u64)> = None;
         for path in &follow_up.input_files {
             let url = path.to_string_lossy();
-            match super::flush::untrained_segment_size_on(&self.filesystem_factory, &url, min_bytes)
-                .await
+            match super::flush::untrained_segment_size_on(
+                &self.filesystem_factory,
+                &url,
+                None,
+                min_bytes,
+            )
+            .await
             {
                 Ok(Some(size)) => {
                     // Tie-break on path so the choice is deterministic.
@@ -2074,7 +1939,7 @@ impl Compaction {
     /// rather than constructing a cold `temp_manager` per task.
     async fn worker_loop(
         worker_id: usize,
-        task_queue: Arc<Mutex<VecDeque<SstCompactionTask>>>,
+        task_queue: Arc<Mutex<VecDeque<QueuedCompaction>>>,
         task_notify: Arc<Notify>,
         shutdown_signal: Arc<AtomicBool>,
         stats: Arc<RwLock<SstCompactionStats>>,
@@ -2101,7 +1966,7 @@ impl Compaction {
                 queue.pop_front()
             };
 
-            if let Some(task) = task {
+            if let Some(QueuedCompaction { task, tenant_id }) = task {
                 crate::metrics::operational_metrics::COMPACTION_QUEUE_DEPTH.dec();
                 debug!(
                     "Worker {} processing compaction for level {} with {} files -> {}",
@@ -2177,68 +2042,72 @@ impl Compaction {
                 // hung on the worker. `perform_compaction` only reads through
                 // the Arc-shared reader/compactor/factory, so concurrent
                 // invocation across workers + flush is safe.
-                let (succeeded, journal_outcome) = match compaction
-                    .perform_compaction_with_plan(&task, resource_plan)
+                let (succeeded, journal_outcome) =
+                    match crate::observability::io_trace::with_collection_scope(
+                        tenant_id.as_deref(),
+                        "bg:compaction",
+                        compaction.perform_compaction_with_plan(&task, resource_plan),
+                    )
                     .await
-                {
-                    // Declined: inputs untouched, already counted + warned in
-                    // `record_compaction_declined`. No follow-up: the level
-                    // geometry did not change, so re-evaluating would only
-                    // re-decline in a loop.
-                    Ok(CompactionOutcome::Declined(reason)) => {
-                        debug!(
-                            collection_object_id = task.collection_object_id,
-                            reason = reason.label(),
-                            "Compaction declined for level {}",
-                            task.level
-                        );
-                        (false, Some(PassOutcome::Declined(reason.label())))
-                    }
-                    Ok(CompactionOutcome::Completed(compaction_stats)) => {
-                        info!(
-                            "Compaction completed for level {} in {}ms: {} files merged -> {}",
-                            task.level,
-                            start_time.elapsed().as_millis(),
-                            compaction_stats.files_merged,
-                            task.output_file.display()
-                        );
-
-                        // Update statistics
-                        {
-                            let mut stats_guard = stats.write().await;
-                            stats_guard.total_compactions += 1;
-                            stats_guard.bytes_written += compaction_stats.bytes_written;
-                            stats_guard.bytes_read += compaction_stats.bytes_read;
-                            stats_guard.files_merged += compaction_stats.files_merged;
-                            stats_guard.last_compaction_time = Some(Utc::now());
-
-                            // Update average compaction time
-                            let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                            if stats_guard.total_compactions == 1 {
-                                stats_guard.avg_compaction_time_ms = elapsed_ms;
-                            } else {
-                                stats_guard.avg_compaction_time_ms =
-                                    (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
-                            }
+                    {
+                        // Declined: inputs untouched, already counted + warned in
+                        // `record_compaction_declined`. No follow-up: the level
+                        // geometry did not change, so re-evaluating would only
+                        // re-decline in a loop.
+                        Ok(CompactionOutcome::Declined(reason)) => {
+                            debug!(
+                                collection_object_id = task.collection_object_id,
+                                reason = reason.label(),
+                                "Compaction declined for level {}",
+                                task.level
+                            );
+                            (false, Some(PassOutcome::Declined(reason.label())))
                         }
-                        (
-                            true,
-                            Some(PassOutcome::Completed {
-                                bytes_read: compaction_stats.bytes_read,
-                                bytes_written: compaction_stats.bytes_written,
-                            }),
-                        )
-                    }
-                    Err(e) => {
-                        error!(
-                            "Compaction failed for level {} -> {}: {}",
-                            task.level,
-                            task.output_file.display(),
-                            e
-                        );
-                        (false, Some(PassOutcome::Failed(e.to_string())))
-                    }
-                };
+                        Ok(CompactionOutcome::Completed(compaction_stats)) => {
+                            info!(
+                                "Compaction completed for level {} in {}ms: {} files merged -> {}",
+                                task.level,
+                                start_time.elapsed().as_millis(),
+                                compaction_stats.files_merged,
+                                task.output_file.display()
+                            );
+
+                            // Update statistics
+                            {
+                                let mut stats_guard = stats.write().await;
+                                stats_guard.total_compactions += 1;
+                                stats_guard.bytes_written += compaction_stats.bytes_written;
+                                stats_guard.bytes_read += compaction_stats.bytes_read;
+                                stats_guard.files_merged += compaction_stats.files_merged;
+                                stats_guard.last_compaction_time = Some(Utc::now());
+
+                                // Update average compaction time
+                                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                                if stats_guard.total_compactions == 1 {
+                                    stats_guard.avg_compaction_time_ms = elapsed_ms;
+                                } else {
+                                    stats_guard.avg_compaction_time_ms =
+                                        (stats_guard.avg_compaction_time_ms + elapsed_ms) / 2;
+                                }
+                            }
+                            (
+                                true,
+                                Some(PassOutcome::Completed {
+                                    bytes_read: compaction_stats.bytes_read,
+                                    bytes_written: compaction_stats.bytes_written,
+                                }),
+                            )
+                        }
+                        Err(e) => {
+                            error!(
+                                "Compaction failed for level {} -> {}: {}",
+                                task.level,
+                                task.output_file.display(),
+                                e
+                            );
+                            (false, Some(PassOutcome::Failed(e.to_string())))
+                        }
+                    };
                 if let Some(outcome) = journal_outcome {
                     let mut journal = compaction.pass_outcomes.write().await;
                     if journal.len() >= 64 {
@@ -2279,149 +2148,161 @@ impl Compaction {
                 // a future flush that may never arrive after ingest settles.
                 // Schedule before releasing the current active marker, keeping
                 // the quiescence barrier closed across the hand-off.
-                let mut scheduled_follow_up_level = None;
-                let follow_up_threshold = training_follow_up_threshold(
-                    training_guard_active,
-                    task.level,
-                    &task.output_file,
-                );
-                if succeeded
-                    && !shutdown_signal.load(Ordering::SeqCst)
-                    && let Some(collection_dir) = task.output_file.parent()
-                {
-                    match compaction
-                        .check_compaction_needed(
-                            task.collection_object_id,
-                            collection_dir,
-                            follow_up_threshold,
-                            task.precision_hint,
-                        )
-                        .await
+                let schedule_follow_up = async {
+                    let mut scheduled_follow_up_level = None;
+                    let follow_up_threshold = training_follow_up_threshold(
+                        training_guard_active,
+                        task.level,
+                        &task.output_file,
+                    );
+                    if succeeded
+                        && !shutdown_signal.load(Ordering::SeqCst)
+                        && let Some(collection_dir) = task.output_file.parent()
                     {
-                        Ok(Some(mut follow_up)) => {
-                            // TD-PAXRG-1 / TD-READFID-2 review: the follow-up
-                            // carries the ORIGINAL task's collection intent (rg
-                            // layout, base quant, identity, …) — it must not
-                            // drift between compaction rounds.
-                            follow_up.inherit_collection_intent(&task);
-                            let follow_up_level = follow_up.level;
-                            // A pinned floor bounds the follow-up instead of
-                            // suppressing it: the chain (and its training
-                            // promotion) still runs, but can never merge
-                            // below the operator's stop point.
-                            // Only an L0 follow-up in the training chain is
-                            // a promotion: `training_follow_up_threshold` is
-                            // Some for EVERY follow-up after an L0-sourced
-                            // .pax pass, so on its own it would let the floor
-                            // schedule a single-input rewrite of an already
-                            // trained L1+ segment — pure write amplification
-                            // (#2418 review round 12).
-                            let promotes = follow_up_threshold.is_some() && follow_up.level == 0;
-                            let keep = match follow_up.min_live_segments {
-                                None => true,
-                                Some(floor) => match compaction
-                                    .bound_follow_up_to_floor(
-                                        &mut follow_up,
-                                        collection_dir,
-                                        floor,
-                                        promotes,
-                                    )
-                                    .await
-                                {
-                                    Ok(keep) => keep,
-                                    // A transient LIST failure must not drop the
-                                    // promotion round 11 exists to keep. Without
-                                    // the live count, the only safe follow-up is
-                                    // one that cannot reduce it: a single-input
-                                    // rewrite. `narrow_to_promotion_candidate`
-                                    // sets `input_bytes` to the chosen file's
-                                    // REAL size (the old over-estimate claim is
-                                    // stale, #2418 review round 16).
-                                    Err(error) if promotes => {
-                                        // Same picker as the normal path (an
-                                        // untrained input worth training, with
-                                        // its real size), which needs only
-                                        // per-file reads (#2418 review round 15).
-                                        let keep = compaction
-                                            .narrow_to_promotion_candidate(&mut follow_up)
-                                            .await;
-                                        warn!(
-                                            collection_object_id = task.collection_object_id,
-                                            promoting = keep,
-                                            "Compaction follow-up floor check failed; promotion falls back to a single-input rewrite of an untrained segment when one exists: {error}"
-                                        );
-                                        keep
-                                    }
-                                    Err(first_err) => {
-                                        // One retry: a transient object-store
-                                        // blip on the floor LIST permanently
-                                        // dropped a FLOOR-LEGAL merge on a
-                                        // settled bed, where nothing re-drives
-                                        // it (#2418 review round 17).
-                                        let retried = compaction
-                                            .bound_follow_up_to_floor(
-                                                &mut follow_up,
-                                                collection_dir,
-                                                floor,
-                                                promotes,
-                                            )
-                                            .await;
-                                        match retried {
-                                            Ok(keep) => keep,
-                                            Err(second_err) => {
-                                                warn!(
-                                                    collection_object_id = task.collection_object_id,
-                                                    first = %first_err,
-                                                    second = %second_err,
-                                                    "Compaction follow-up floor check failed twice; not scheduling a plain merge"
-                                                );
-                                                false
+                        match compaction
+                            .check_compaction_needed(
+                                task.collection_object_id,
+                                collection_dir,
+                                follow_up_threshold,
+                                task.precision_hint,
+                            )
+                            .await
+                        {
+                            Ok(Some(mut follow_up)) => {
+                                // TD-PAXRG-1 / TD-READFID-2 review: the follow-up
+                                // carries the ORIGINAL task's collection intent (rg
+                                // layout, base quant, identity, …) — it must not
+                                // drift between compaction rounds.
+                                follow_up.inherit_collection_intent(&task);
+                                let follow_up_level = follow_up.level;
+                                // A pinned floor bounds the follow-up instead of
+                                // suppressing it: the chain (and its training
+                                // promotion) still runs, but can never merge
+                                // below the operator's stop point.
+                                // Only an L0 follow-up in the training chain is
+                                // a promotion: `training_follow_up_threshold` is
+                                // Some for EVERY follow-up after an L0-sourced
+                                // .pax pass, so on its own it would let the floor
+                                // schedule a single-input rewrite of an already
+                                // trained L1+ segment — pure write amplification
+                                // (#2418 review round 12).
+                                let promotes =
+                                    follow_up_threshold.is_some() && follow_up.level == 0;
+                                let keep = match follow_up.min_live_segments {
+                                    None => true,
+                                    Some(floor) => match compaction
+                                        .bound_follow_up_to_floor(
+                                            &mut follow_up,
+                                            collection_dir,
+                                            floor,
+                                            promotes,
+                                        )
+                                        .await
+                                    {
+                                        Ok(keep) => keep,
+                                        // A transient LIST failure must not drop the
+                                        // promotion round 11 exists to keep. Without
+                                        // the live count, the only safe follow-up is
+                                        // one that cannot reduce it: a single-input
+                                        // rewrite. `narrow_to_promotion_candidate`
+                                        // sets `input_bytes` to the chosen file's
+                                        // REAL size (the old over-estimate claim is
+                                        // stale, #2418 review round 16).
+                                        Err(error) if promotes => {
+                                            // Same picker as the normal path (an
+                                            // untrained input worth training, with
+                                            // its real size), which needs only
+                                            // per-file reads (#2418 review round 15).
+                                            let keep = compaction
+                                                .narrow_to_promotion_candidate(&mut follow_up)
+                                                .await;
+                                            warn!(
+                                                collection_object_id = task.collection_object_id,
+                                                promoting = keep,
+                                                "Compaction follow-up floor check failed; promotion falls back to a single-input rewrite of an untrained segment when one exists: {error}"
+                                            );
+                                            keep
+                                        }
+                                        Err(first_err) => {
+                                            // One retry: a transient object-store
+                                            // blip on the floor LIST permanently
+                                            // dropped a FLOOR-LEGAL merge on a
+                                            // settled bed, where nothing re-drives
+                                            // it (#2418 review round 17).
+                                            let retried = compaction
+                                                .bound_follow_up_to_floor(
+                                                    &mut follow_up,
+                                                    collection_dir,
+                                                    floor,
+                                                    promotes,
+                                                )
+                                                .await;
+                                            match retried {
+                                                Ok(keep) => keep,
+                                                Err(second_err) => {
+                                                    warn!(
+                                                        collection_object_id = task.collection_object_id,
+                                                        first = %first_err,
+                                                        second = %second_err,
+                                                        "Compaction follow-up floor check failed twice; not scheduling a plain merge"
+                                                    );
+                                                    false
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            };
-                            if keep {
-                                match compaction.schedule_compaction(follow_up).await {
-                                    Ok(true) => {
-                                        scheduled_follow_up_level = Some(follow_up_level);
-                                        info!(
+                                    },
+                                };
+                                if keep {
+                                    match compaction.schedule_compaction(follow_up).await {
+                                        Ok(true) => {
+                                            scheduled_follow_up_level = Some(follow_up_level);
+                                            info!(
+                                                collection_object_id = task.collection_object_id,
+                                                layout_promotion_chain =
+                                                    follow_up_threshold.is_some(),
+                                                "Compaction follow-up morsel enqueued after level {}",
+                                                task.level
+                                            );
+                                        }
+                                        Ok(false) => {
+                                            // Another active task owns this work. Keep
+                                            // the training guard when that owner is an
+                                            // L0 morsel so it inherits threshold one.
+                                            scheduled_follow_up_level = Some(follow_up_level);
+                                            debug!(
+                                                collection_object_id = task.collection_object_id,
+                                                "Compaction follow-up already owned by another morsel"
+                                            );
+                                        }
+                                        Err(error) => warn!(
                                             collection_object_id = task.collection_object_id,
-                                            layout_promotion_chain = follow_up_threshold.is_some(),
-                                            "Compaction follow-up morsel enqueued after level {}",
-                                            task.level
-                                        );
+                                            "Compaction follow-up enqueue failed: {error}"
+                                        ),
                                     }
-                                    Ok(false) => {
-                                        // Another active task owns this work. Keep
-                                        // the training guard when that owner is an
-                                        // L0 morsel so it inherits threshold one.
-                                        scheduled_follow_up_level = Some(follow_up_level);
-                                        debug!(
-                                            collection_object_id = task.collection_object_id,
-                                            "Compaction follow-up already owned by another morsel"
-                                        );
-                                    }
-                                    Err(error) => warn!(
+                                } else {
+                                    debug!(
                                         collection_object_id = task.collection_object_id,
-                                        "Compaction follow-up enqueue failed: {error}"
-                                    ),
+                                        floor = follow_up.min_live_segments,
+                                        "Compaction follow-up skipped: at the pinned live-segment floor"
+                                    );
                                 }
-                            } else {
-                                debug!(
-                                    collection_object_id = task.collection_object_id,
-                                    floor = follow_up.min_live_segments,
-                                    "Compaction follow-up skipped: at the pinned live-segment floor"
-                                );
                             }
+                            Ok(None) => {}
+                            Err(error) => warn!(
+                                collection_object_id = task.collection_object_id,
+                                "Compaction follow-up discovery failed: {error}"
+                            ),
                         }
-                        Ok(None) => {}
-                        Err(error) => warn!(
-                            collection_object_id = task.collection_object_id,
-                            "Compaction follow-up discovery failed: {error}"
-                        ),
                     }
-                }
+                    scheduled_follow_up_level
+                };
+                let scheduled_follow_up_level =
+                    crate::observability::io_trace::with_collection_scope(
+                        tenant_id.as_deref(),
+                        "bg:compaction_follow_up",
+                        schedule_follow_up,
+                    )
+                    .await;
 
                 // TD-COMPACT-6 D1: release the enqueue-time active marker and the
                 // per-collection training guard so the flush path can re-arm.
@@ -2598,11 +2479,7 @@ impl Compaction {
     /// filtered from query discovery immediately. Returns the still-failed
     /// inputs (empty on full success); `Err` only when the obligation itself
     /// cannot be recorded.
-    async fn retire_inputs_with_retry(
-        &self,
-        output: &Path,
-        inputs: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
+    async fn retire_inputs_with_retry(&self, output: &Path, inputs: &[PathBuf]) -> InputRetirement {
         let mut failed = self.delete_inputs_attempt(inputs).await;
         for attempt in 1..3u32 {
             if failed.is_empty() {
@@ -2619,23 +2496,55 @@ impl Compaction {
             failed = self.delete_inputs_attempt(&failed).await;
         }
         if failed.is_empty() {
-            return Ok(Vec::new());
+            return InputRetirement {
+                failed,
+                unrecorded: None,
+            };
         }
         let collection_dir = output.parent().unwrap_or(Path::new(""));
-        retirement_ledger::register_collection_dir(collection_dir);
+        let dir_url = collection_dir.to_string_lossy();
         let failed_urls: Vec<String> = failed
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        if let Err(error) =
-            retirement_ledger::record_pending(collection_dir, output, &failed_urls).await
+        let fs = match self.filesystem_factory.get_filesystem(&dir_url) {
+            Ok(fs) => fs,
+            Err(error) => {
+                let err = anyhow::anyhow!(
+                    "resolve filesystem for retire-pending ledger {dir_url}: {error}"
+                );
+                retirement_ledger::mark_pending(&failed_urls);
+                error!(
+                    output = %output.display(),
+                    %err,
+                    "retirement obligation UNRECORDABLE — failing the compaction loudly"
+                );
+                return InputRetirement {
+                    failed,
+                    unrecorded: Some(err),
+                };
+            }
+        };
+        retirement_ledger::register_collection_dir_with_fs(fs.as_ref(), &dir_url).await;
+        // Reported, not returned: the caller reports the bytes at rest first,
+        // with what this left on storage, and then fails on this error.
+        if let Err(error) = retirement_ledger::record_pending_with_fs(
+            fs.as_ref(),
+            &dir_url,
+            &output.to_string_lossy(),
+            &failed_urls,
+        )
+        .await
         {
             error!(
                 output = %output.display(),
                 %error,
                 "retirement obligation UNRECORDABLE — failing the compaction loudly"
             );
-            return Err(error.into());
+            return InputRetirement {
+                failed,
+                unrecorded: Some(error),
+            };
         }
         error!(
             output = %output.display(),
@@ -2643,7 +2552,33 @@ impl Compaction {
             "compaction inputs pending retirement — obligation recorded; superseded \
              files are filtered from query discovery until the reconciler drains them"
         );
-        Ok(failed)
+        InputRetirement {
+            failed,
+            unrecorded: None,
+        }
+    }
+
+    /// Bytes of the compaction inputs whose retirement failed: still on
+    /// storage. One metadata request per input, so this runs only on that
+    /// failure path. An input that cannot be sized is left out, which reports
+    /// its bytes as retired and leaves the figure low by them.
+    async fn bytes_still_present(&self, inputs: &[PathBuf]) -> u64 {
+        let mut present = 0u64;
+        for input in inputs {
+            match self
+                .filesystem_factory
+                .metadata(&input.to_string_lossy())
+                .await
+            {
+                Ok(metadata) => present += metadata.size,
+                Err(error) => warn!(
+                    file = %input.display(),
+                    %error,
+                    "compaction input neither retired nor sizeable; its bytes are reported as retired"
+                ),
+            }
+        }
+        present
     }
 
     /// TD-PAXDIR-1 D3: the collection's shared cell space for an output in
@@ -2676,7 +2611,7 @@ impl Compaction {
     /// compaction.
     async fn refresh_centroid_directory(&self, output: &Path) {
         use super::centroid_directory_publisher::{
-            centroid_directory_write_enabled, publish_centroid_directory,
+            centroid_directory_write_enabled, publication_has_owner, publish_centroid_directory,
         };
         if !centroid_directory_write_enabled() {
             return;
@@ -2685,6 +2620,9 @@ impl Compaction {
             return;
         };
         let dir_url = dir.to_string_lossy();
+        if !publication_has_owner(&dir_url) {
+            return;
+        }
         let fs = match self.filesystem_factory.get_filesystem(&dir_url) {
             Ok(fs) => fs,
             Err(error) => {
@@ -2719,59 +2657,123 @@ impl Compaction {
             return;
         }
         for dir in retirement_ledger::known_collection_dirs() {
-            let _ = self.drain_pending_for_dir(Path::new(&dir)).await;
+            // A sweep spans unrelated collections, including pre-restart
+            // obligations with no owner in the durable sidecar. Never bill
+            // these to the task that happened to trigger the sweep.
+            let _ = crate::observability::io_trace::with_collection_scope(
+                None,
+                "bg:retirement_sweep",
+                self.drain_pending_for_dir(Path::new(&dir)),
+            )
+            .await;
         }
     }
 
     /// Drain one collection dir's recorded obligations (reconciler pass).
     async fn drain_pending_for_dir(&self, collection_data_dir: &Path) -> Result<()> {
+        let dir_url = collection_data_dir.to_string_lossy();
+        let fs = self
+            .filesystem_factory
+            .get_filesystem(&dir_url)
+            .map_err(|error| {
+                crate::core::StorageError::SstEngine(format!(
+                    "resolve filesystem for retire-pending ledger {dir_url}: {error}"
+                ))
+            })?;
         // Hold the ledger lock across this whole load-modify-save sequence.
         let _ledger_guard = retirement_ledger::ledger_lock().await;
-        let mut ledger = retirement_ledger::load_ledger(collection_data_dir).map_err(|error| {
-            crate::core::StorageError::SstEngine(format!(
-                "load retire-pending ledger for {}: {error:#}",
-                collection_data_dir.display()
-            ))
-        })?;
+        let ledger = retirement_ledger::load_ledger_with_fs(fs.as_ref(), &dir_url)
+            .await
+            .map_err(|error| {
+                crate::core::StorageError::SstEngine(format!(
+                    "load retire-pending ledger for {dir_url}: {error:#}"
+                ))
+            })?;
         if ledger.pending.is_empty() {
             return Ok(());
         }
-        for entry in &mut ledger.pending {
+        let mut drained_inputs = std::collections::HashSet::new();
+        let mut still_failed_inputs = std::collections::HashSet::new();
+        for entry in &ledger.pending {
             let inputs: Vec<PathBuf> = entry.inputs.iter().map(PathBuf::from).collect();
-            let failed = self.delete_inputs_attempt(&inputs).await;
-            entry.attempts += 1;
-            if failed.is_empty() {
-                retirement_ledger::mark_drained(&entry.inputs);
-            }
-            entry.inputs = failed
+            let failed_set: std::collections::HashSet<String> = self
+                .delete_inputs_attempt(&inputs)
+                .await
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
+            let entry_drained: Vec<String> = entry
+                .inputs
+                .iter()
+                .filter(|p| !failed_set.contains(*p))
+                .cloned()
+                .collect();
+            if !entry_drained.is_empty() {
+                retirement_ledger::mark_drained(&entry_drained);
+                drained_inputs.extend(entry_drained);
+            }
+            still_failed_inputs.extend(failed_set);
         }
-        ledger.pending.retain(|entry| !entry.inputs.is_empty());
-        retirement_ledger::save_after_drain(collection_data_dir, &ledger).map_err(|error| {
+        retirement_ledger::apply_drain_results_with_fs(
+            fs.as_ref(),
+            &dir_url,
+            &drained_inputs,
+            &still_failed_inputs,
+        )
+        .await
+        .map_err(|error| {
             crate::core::StorageError::SstEngine(format!(
-                "save retire-pending ledger for {}: {error:#}",
-                collection_data_dir.display()
+                "save retire-pending ledger for {dir_url}: {error:#}"
             ))
         })
     }
 
-    async fn retire_task_inputs(&self, task: &SstCompactionTask) -> Result<()> {
+    /// Retire a compaction's inputs once its `output_bytes` replacement is
+    /// published, then report the change to the collection's bytes at rest.
+    /// Both executors (in-memory and local-spill) and both spill outcomes
+    /// (a published output, or an empty merge that retires its inputs and writes
+    /// nothing, `output_bytes == 0`) come through here.
+    async fn retire_task_inputs(&self, task: &SstCompactionTask, output_bytes: u64) -> Result<()> {
         // TD-COMPACT-13: shared bounded-retry path; residual failures are
         // recorded as durable obligations and the task succeeds (the output is
         // published and correct — failing here only killed the follow-up chain
         // that re-drives retirement, the exact unrecoverable-defect mechanism).
-        let failed = self
+        let retirement = self
             .retire_inputs_with_retry(&task.output_file, &task.input_files)
-            .await?;
+            .await;
+        let failed = retirement.failed;
+
+        // Bytes at rest, applied where the replacement is real: the output is
+        // durable (both executors call this only after their commit returned).
+        // Both sizes are final here — `output_bytes` is the upload count and
+        // `task.input_bytes` was fixed when the task was built.
+        //
+        // The report is of what is on storage when this returns, on every
+        // path. The output counts. Inputs whose retirement failed and whose
+        // obligation was recorded are subtracted as if gone: the reconciler
+        // deletes them later and reports nothing, so this is the one place
+        // they leave the figure. Inputs whose obligation could NOT be recorded
+        // stay on storage with nobody to delete them, so they are sized and
+        // kept. Before, the unrecordable path reported nothing at all, and
+        // the inputs it had already deleted stayed in the figure for good.
+        let output_bytes = i64::try_from(output_bytes).unwrap_or(i64::MAX);
+        let input_bytes = i64::try_from(task.input_bytes).unwrap_or(i64::MAX);
+        let retired_bytes = if retirement.unrecorded.is_some() {
+            let present = self.bytes_still_present(&failed).await;
+            input_bytes.saturating_sub(i64::try_from(present).unwrap_or(i64::MAX))
+        } else {
+            input_bytes
+        };
+        crate::storage::at_rest::record_collection_bytes(
+            task.collection_object_id,
+            output_bytes.saturating_sub(retired_bytes),
+        );
+
         self.refresh_centroid_directory(&task.output_file).await;
-        if !failed.is_empty() {
-            warn!(
-                output = %task.output_file.display(),
-                pending = failed.len(),
-                "local-spill inputs pending retirement (obligation recorded)"
-            );
+        // `retire_inputs_with_retry` already reported the pending inputs and,
+        // when it happened, the unrecordable obligation.
+        if let Some(error) = retirement.unrecorded {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -2969,7 +2971,7 @@ impl Compaction {
                         "update empty local-spill manifest: {error}"
                     ))
                 })?;
-            self.retire_task_inputs(task).await?;
+            self.retire_task_inputs(task, 0).await?;
             {
                 use crate::metrics::operational_metrics as metrics;
                 metrics::COMPACTIONS_TOTAL.inc();
@@ -3335,12 +3337,14 @@ impl Compaction {
         }
         drop(staged);
 
-        self.retire_task_inputs(task).await.map_err(|error| {
-            crate::core::StorageError::SstEngine(format!(
-                "local-spill compaction published {} but input retirement failed: {error}",
-                task.output_file.display()
-            ))
-        })?;
+        self.retire_task_inputs(task, bytes_written)
+            .await
+            .map_err(|error| {
+                crate::core::StorageError::SstEngine(format!(
+                    "local-spill compaction published {} but input retirement failed: {error}",
+                    task.output_file.display()
+                ))
+            })?;
         if let Err(error) = task_scratch.update_phase("retired", None) {
             warn!(%error, "Local-spill retirement committed but manifest update failed");
         }
@@ -4161,18 +4165,8 @@ impl Compaction {
         // the task SUCCEEDS — the output is published and correct, and failing
         // here only killed the follow-up chain that re-drives retirement (the
         // exact mechanism that made the campaign defect unrecoverable).
-        let retirement_pending = self
-            .retire_inputs_with_retry(&task.output_file, &task.input_files)
-            .await?;
-        self.refresh_centroid_directory(&task.output_file).await;
-        if !retirement_pending.is_empty() {
-            warn!(
-                output = %task.output_file.display(),
-                pending = retirement_pending.len(),
-                "unified-compaction inputs pending retirement (obligation recorded; \
-                 discovery filters them until drained)"
-            );
-        }
+        // The same seam reports the collection's net bytes at rest.
+        self.retire_task_inputs(task, bytes_written).await?;
 
         // DETAILED COMPACTION PERFORMANCE ANALYSIS
         let total_time = start_time.elapsed();
@@ -4249,7 +4243,7 @@ impl Compaction {
         // DESIGN INSIGHT: Comparison with flush performance
         if total_time.as_millis() > 1000 {
             tracing::info!(
-                "💡 DESIGN INSIGHT: LSM compaction ({}ms) much slower than VIPER flush target (<200ms) - async compaction recommended",
+                "💡 DESIGN INSIGHT: LSM compaction ({}ms) much slower than the flush target (<200ms) - async compaction recommended",
                 total_time.as_millis()
             );
         }

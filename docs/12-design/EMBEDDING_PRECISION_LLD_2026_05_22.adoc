@@ -811,7 +811,7 @@ alignment, and old blocks with the fixed 4-byte marker read transparently.
 
 **Lesson:** this header is not on the live flush path. SST blocks were Arrow IPC, so the fp16 storage win
 shipped through the Arrow bridge (`Float16Array`) instead. `PaxBlockHeaderV2` stays as the primitive for a
-future PAX-native path (see link:EMBEDDING_PRECISION_INT3_FOLLOWUP_MEMO_2026_05_23.adoc[the INT-3 memo]).
+future PAX-native path (see link:../history/planning/EMBEDDING_PRECISION_INT3_FOLLOWUP_MEMO_2026_05_23.adoc[the INT-3 memo]).
 
 === PR 12 — End-to-end fp16 collection (the payoff)
 

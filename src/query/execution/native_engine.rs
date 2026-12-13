@@ -250,6 +250,7 @@ pub(crate) async fn run_native_over_parquet(
 /// already emits the final result row (footer `MIN`/`MAX`/`COUNT`), recording the
 /// `native-vectorized` compute + route sample like the scan path. No plan lowering
 /// — the aggregate is elided, so there is no scan and no HashAggregate.
+#[cfg_attr(not(feature = "datafusion-integration"), allow(dead_code))]
 pub(crate) async fn run_native_source_only(
     source: Box<dyn proximadb_execution_contracts::ExecutionOperator>,
 ) -> Result<Option<ExecutionPipelineResult>, ExecutionError> {
@@ -337,19 +338,23 @@ async fn discover_native_pax_segments(
         }
     };
     entries
-        .iter()
-        .filter(|e| e.name.ends_with(".pax"))
-        .map(|e| {
+        .into_iter()
+        .filter(|entry| {
+            entry.name.ends_with(".pax")
+                && crate::storage::common::compaction_orchestrator::StagingDetector
+                    .is_published_entry(base_path, entry)
+        })
+        .map(|entry| {
             // TD-USUB-8: carry the object size the listing already returned, so
             // a reader need not pay a `HEAD` to rediscover it.
-            crate::storage::formats::FileSplit::new_block(
-                format!("{base_path}/{}", e.name),
-                0,
-                0,
-                e.metadata.size,
-                0,
-            )
-            .with_object_size(e.metadata.size)
+            let file_path = format!(
+                "{}/{}",
+                base_path.strip_suffix('/').unwrap_or(base_path),
+                entry.name
+            );
+            crate::storage::formats::FileSplit::new_block(file_path, 0, 0, entry.metadata.size, 0)
+                .with_object_size(entry.metadata.size)
+                .with_etag(entry.metadata.etag)
         })
         .collect()
 }

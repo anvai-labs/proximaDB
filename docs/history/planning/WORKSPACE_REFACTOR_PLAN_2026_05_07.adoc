@@ -74,7 +74,7 @@ Crate boundaries should align with change frequency and dependency weight.
 === 7. Align crate boundaries to the platform planes
 
 The workspace isolation strategy must follow
-link:../../12-design/DATA_AI_PLATFORM_ARCHITECTURE_ANCHOR_2026_05_12.adoc[the data and AI
+link:DATA_AI_PLATFORM_ARCHITECTURE_ANCHOR_2026_05_12.adoc[the data and AI
 platform architecture anchor], not just today's module tree. The anchor adds product planes that
 need explicit ownership boundaries:
 

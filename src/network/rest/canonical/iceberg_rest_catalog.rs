@@ -48,9 +48,8 @@ use tracing::{debug, info};
 
 use crate::catalog::CatalogManager;
 use crate::catalog::iceberg_rest_service::{
-    IcebergCommitTableRequest, IcebergCreateNamespaceRequest, IcebergCreateTableRequest,
-    IcebergErrorResponse, IcebergRegisterTableRequest, IcebergRestService,
-    IcebergUpdateNamespacePropertiesRequest,
+    IcebergCreateNamespaceRequest, IcebergCreateTableRequest, IcebergErrorResponse,
+    IcebergRegisterTableRequest, IcebergRestService, IcebergUpdateNamespacePropertiesRequest,
 };
 use crate::network::middleware::tenant::TenantContext;
 
@@ -171,6 +170,8 @@ struct ListNamespacesParams {
 #[derive(Debug, Deserialize)]
 struct DropTableParams {
     purge: Option<bool>,
+    #[serde(rename = "purgeRequested")]
+    purge_requested: Option<bool>,
 }
 
 // ============================================================================
@@ -191,6 +192,11 @@ fn parse_namespace(raw: &str) -> Vec<String> {
 
 /// Convert an `anyhow::Error` to an appropriate Iceberg JSON error response.
 fn err_to_response(err: anyhow::Error) -> Response {
+    if let Some(wire) = err.downcast_ref::<IcebergErrorResponse>() {
+        let status =
+            StatusCode::from_u16(wire.error.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (status, Json(wire)).into_response();
+    }
     let msg = err.to_string();
     if msg.starts_with("Bad request:") {
         return (
@@ -328,7 +334,9 @@ async fn drop_namespace(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(IcebergErrorResponse::not_found("Namespace not found")),
+            Json(IcebergErrorResponse::namespace_not_found(
+                "Namespace not found",
+            )),
         )
             .into_response(),
         Err(e) => err_to_response(e),
@@ -474,6 +482,13 @@ async fn drop_table(
     Path((namespace_raw, table)): Path<(String, String)>,
     Query(params): Query<DropTableParams>,
 ) -> Response {
+    if params.purge_requested == Some(true)
+        || (params.purge_requested == Some(false) && params.purge == Some(true))
+    {
+        return err_to_response(anyhow::anyhow!(
+            "Bad request: Iceberg REST purge is unsupported for this request"
+        ));
+    }
     let namespace = parse_namespace(&namespace_raw);
     let purge = params.purge.unwrap_or(false);
     info!(
@@ -502,7 +517,6 @@ async fn commit_table(
     State(state): State<IcebergRestState>,
     Extension(tenant): Extension<TenantContext>,
     Path((namespace_raw, table)): Path<(String, String)>,
-    Json(req): Json<IcebergCommitTableRequest>,
 ) -> Response {
     let namespace = parse_namespace(&namespace_raw);
     debug!(
@@ -512,7 +526,7 @@ async fn commit_table(
     );
     match state
         .service
-        .commit_table(&tenant.tenant_id, namespace, table, req)
+        .commit_table(&tenant.tenant_id, namespace, table)
         .await
     {
         Ok(resp) => Json(resp).into_response(),

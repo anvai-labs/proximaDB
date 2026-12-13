@@ -9,7 +9,7 @@
 | Priority | **P2** — correctness (metering gap) + de-duplication + capability parity; not a live defect.
 | Component | `src/ai/llm_integration/providers/{anthropic,openai,azure_openai,bedrock,cohere,ollama,vllm,huggingface}.rs` (8 hand-rolled clients), `engine.rs` (`LLMIntegrationEngine`), `metrics.rs` (`LLMMetrics`); a new neutral-event emit (mirror `src/metrics/usage_event.rs` from TD-SANDHI-1).
 | Governs | link:../../12-design/adr/ADR-067-consume-ai-usage-gateway-egress-metering.adoc[ADR-067] (sibling: embedding egress), link:../../12-design/adr/ADR-060-commercial-rust-crate-extension-seam-open-core.adoc[ADR-060].
-| Relates to | AnvaiOps **ADR-0047 D10 / D10a** (authoritative — the phased transport-consolidation roadmap), link:TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (the embedding sibling; its declined-consolidation reopen trigger is the same ≥2-consumer doctrine), link:TD-SANDHI-3-usage-event-measurement-provenance.adoc[TD-SANDHI-3], `anvai-labs/sandhi` `sandhi-providers`.
+| Relates to | AnvaiOps **ADR-0047 D10 / D10a** (authoritative — the phased transport-consolidation roadmap), link:archive/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (the embedding sibling; its declined-consolidation reopen trigger is the same ≥2-consumer doctrine), link:TD-SANDHI-3-usage-event-measurement-provenance.adoc[TD-SANDHI-3], `anvai-labs/sandhi` `sandhi-providers`.
 |===
 
 == Context

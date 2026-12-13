@@ -125,7 +125,13 @@ def main() -> int:
     errors: list[str] = []
 
     adr_files = sorted(ADR_DIR.glob("ADR-*.adoc"))
-    td_files = sorted(TD_DIR.glob("TD-*.adoc"))
+    td_archive_dir = TD_DIR / "archive"
+    td_files = sorted(
+        [
+            *TD_DIR.glob("TD-*.adoc"),
+            *(td_archive_dir.glob("TD-*.adoc") if td_archive_dir.is_dir() else []),
+        ]
+    )
     for path in [*adr_files, *td_files]:
         if not statuses(path):
             errors.append(f"{path.relative_to(ROOT)}: no parseable status")

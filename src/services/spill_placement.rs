@@ -81,6 +81,28 @@ pub const MANIFEST_HEAD: &str = "_proximadb_spill_manifest.json";
 /// Records the last verified manifest head revision and digest.
 pub const DURABLE_WITNESS: &str = "SPILL_WITNESS";
 
+/// Which of the two root files of an object-store spill placement a key is:
+/// the inverse of [`OWNER_MARKER`] and [`MANIFEST_HEAD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpillRootMarker {
+    /// `_proximadb_spill_owner.json`
+    Owner,
+    /// `_proximadb_spill_manifest.json`
+    Manifest,
+}
+
+/// The root marker a key names, when taken relative to the spill root it is
+/// exactly one of the two marker files. `None` for anything below them, for a
+/// near miss, and for a segment. Both are the server's own records of its
+/// placement: they name no tenant (TD-METERDIR-1 step 12).
+pub fn spill_root_marker(key: &str) -> Option<SpillRootMarker> {
+    match key {
+        OWNER_MARKER => Some(SpillRootMarker::Owner),
+        MANIFEST_HEAD => Some(SpillRootMarker::Manifest),
+        _ => None,
+    }
+}
+
 /// The placement value recorded for local segments.
 const LOCAL: &str = "local";
 
@@ -1034,6 +1056,33 @@ fn stale_segments(location: &str, adoptable: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TD-METERDIR-1 step 12: the two root markers read back through the
+    /// inverse, and nothing else does.
+    #[test]
+    fn spill_root_markers_read_back_and_near_misses_do_not() {
+        assert_eq!(
+            spill_root_marker(OWNER_MARKER),
+            Some(SpillRootMarker::Owner)
+        );
+        assert_eq!(
+            spill_root_marker(MANIFEST_HEAD),
+            Some(SpillRootMarker::Manifest)
+        );
+        for none in [
+            "",
+            "_proximadb_spill_owner.json.bak",
+            "_proximadb_spill_manifest.jsonl",
+            "_proximadb_spill_owner",
+            "acme/orders/_proximadb_spill_owner.json",
+            format!("{MANIFEST_HEAD}/x").as_str(),
+            "acme/orders/spill-0000000000000001.parquet",
+            PLACEMENT_MARKER,
+            DURABLE_WITNESS,
+        ] {
+            assert_eq!(spill_root_marker(none), None, "{none:?}");
+        }
+    }
 
     async fn factory() -> FilesystemFactory {
         FilesystemFactory::create_default().await.expect("factory")

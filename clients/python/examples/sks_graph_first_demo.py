@@ -15,7 +15,7 @@ Architecture: Orion graph engine serves as primary storage with O(1) graph trave
 Performance: 105K+ entities/sec, 21% memory savings vs legacy split storage
 
 Prerequisites:
-- ProximaDB server running with graph-first-sks feature enabled (default in v0.2.0)
+- ProximaDB server running (the graph-first entity store is always built in)
 - Python SDK installed: pip install -e /path/to/clients/python
 """
 
@@ -278,7 +278,7 @@ def demo_migration_info():
     print("Migrating from legacy to graph-first is seamless:\n")
 
     print("1. Feature Flag (enabled by default in v0.2.0):")
-    print("   cargo build  # Builds with graph-first-sks feature")
+    print("   cargo build  # The graph-first entity store is always built in")
 
     print("\n2. Automated Migration:")
     print("   - Use migrate_to_graph_first() utility")

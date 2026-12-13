@@ -7,7 +7,7 @@
 | Field | Value
 | Status | **Partial: Verdict 1 (destination-aware writer geometry, closes TD-IVF-4) shipped (#1820); the invalid chooser A/B was repaired and re-run with engagement attested (#1820, #1827). Open: the read-strategy-chooser default flip PR (env re-tier + default-OFF test update + logging-target fix); the AZURE 4→16 MiB profile raise stays refused pending named evidence.** (Previous status line said RESOLVED; the chooser gate `PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER` is still default-OFF on develop.)
 | Component | `src/storage/engines/sst/block_cluster.rs`, `segment_format.rs`, `scripts/bench/sift1m_get_reduction.py`
-| Relates to | link:TD-IOBUDGET-1-toml-per-location-io-budget.adoc[TD-IOBUDGET-1]; link:TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc[TD-IVF-4] (overlap: Verdict 1 = TD-IVF-4's resolution; canonical detail there); link:TD-RDSTRAT-13-object-cold-probe-rank-morsels-and-round-collapse.adoc[TD-RDSTRAT-13]; link:TD-SEARCH-3-per-operation-read-coalescing.adoc[TD-SEARCH-3]; `IOBUDGET2_CAMPAIGN_2026_09_03.adoc`
+| Relates to | link:archive/TD-IOBUDGET-1-toml-per-location-io-budget.adoc[TD-IOBUDGET-1]; link:archive/TD-IVF-4-cell-geometry-hardcodes-cloud-iop-target.adoc[TD-IVF-4] (overlap: Verdict 1 = TD-IVF-4's resolution; canonical detail there); link:TD-RDSTRAT-13-object-cold-probe-rank-morsels-and-round-collapse.adoc[TD-RDSTRAT-13]; link:TD-SEARCH-3-per-operation-read-coalescing.adoc[TD-SEARCH-3]; `IOBUDGET2_CAMPAIGN_2026_09_03.adoc`
 |===
 
 == History (shipped)

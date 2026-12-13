@@ -35,6 +35,9 @@ use crate::{
 use proximadb_codec::functions::{rabitq, sq8};
 use proximadb_codec::{RaBitQCode, RaBitQParams};
 
+mod verified_text;
+pub use verified_text::VerifiedTextStripe;
+
 /// A parsed but not yet decoded PAX block.
 ///
 /// Holds the header, footer, and column metadata. Stripe bytes are sliced
@@ -1244,7 +1247,9 @@ const PAX_BLOOM_SALTS: [u64; 3] = [
     0x94d0_49bb_1331_11eb,
 ];
 
-fn bloom_may_contain_hash(bloom: &[u8], hash: u64) -> bool {
+/// Whether a PAX string bloom may contain `hash` (no false negatives; an empty
+/// bloom always answers `true`). The inverse of [`crate::writer::bloom_insert_hash`].
+pub fn bloom_may_contain_hash(bloom: &[u8], hash: u64) -> bool {
     if bloom.is_empty() {
         return true;
     }

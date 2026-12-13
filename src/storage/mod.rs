@@ -24,7 +24,7 @@
 //! ### 1. **Storage Engines** (`engines/`)
 //! Six specialized engines for different workloads:
 //! - **SST**: Hybrid columnar (ProximaBlocks) for OLTP, real-time queries
-//! - **VIPER**: Columnar Parquet (deprecated, ADR-093; existing collections only)
+//! - **NOVA**: Columnar Parquet analytics (VIPER was removed by ADR-093)
 //! - **NOVA**: Hybrid quantized columnar
 //! - **SWIFT**: High-speed hierarchical blocks
 //! - **PRISM**: Tree-based with Proxima
@@ -201,6 +201,19 @@ pub mod flush_materializer;
 // ADR-069/TD-WAL-1: live auto-flush driver (policy-gated materialization).
 pub mod auto_flush_driver;
 
+// Per-collection bytes-at-rest port: flush, compaction, recovery and bulk ingest
+// report net byte changes to the catalog counter the storage snapshot sums.
+pub mod at_rest;
+
+// Pure attribution of one object-store key to its owner: a tenant, the
+// operator, unattributed or unresolved (TD-METERDIR-1 step 12).
+pub mod object_attribution;
+
+// The daily storage listing: every object under every configured object-store
+// root, totalled per tenant through the attribution engine (TD-METERDIR-1
+// step 12, part 2).
+pub mod storage_listing;
+
 // Engine capabilities and supportability checks
 pub mod engine_capabilities;
 
@@ -301,8 +314,6 @@ pub use trait_components::{
 
 // Engine exports
 pub use engines::sst::SstEngine;
-// Arrow integration re-enabled - compilation conflicts resolved
-// pub use engines::viper::ViperEngine;
 
 // Persistence exports
 pub use persistence::{DiskManager, FilesystemConfig, FilesystemFactory};
@@ -310,7 +321,7 @@ pub use persistence::{DiskManager, FilesystemConfig, FilesystemFactory};
 // Atomic operations exports
 pub use transaction_coordinator::{
     StagingConfig, TransactionCoordinator, TransactionStageType, TransactionalOperationMetadata,
-    TransactionalOperationStatus, ViperTransactionalOperations, WalTransactionalOperations,
+    TransactionalOperationStatus, WalTransactionalOperations,
 };
 
 // Storage engine exports

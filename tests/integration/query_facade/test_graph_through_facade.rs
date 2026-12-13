@@ -17,7 +17,8 @@
 //! # Graph Query Through Facade Integration Tests
 //!
 //! Tests that validate graph (Cypher-like) queries route correctly through the
-//! `UnifiedQueryFacade` when the `unified-facade-routing` feature is enabled.
+//! `UnifiedQueryFacade` (always; the `unified-facade-routing` feature was empty and
+//! was removed on 2026-12-08).
 //!
 //! ## Test Coverage
 //!
@@ -709,7 +710,7 @@ async fn test_multi_strategy_facade_selects_graph() {
 /// Test that validates the unified-facade-routing concept for graph queries
 #[tokio::test]
 async fn test_unified_facade_routing_graph_concept() {
-    // When unified-facade-routing is enabled:
+    // Through the unified facade:
     // 1. Graph requests route through QueryFacadeAdapter
     // 2. Adapter creates QueryRequest with Graph type
     // 3. Facade selects graph strategy

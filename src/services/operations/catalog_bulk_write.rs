@@ -155,7 +155,7 @@ impl CatalogBulkWriteService {
     pub async fn prepare_bulk_write(
         &self,
         table_fqn: &str,
-        tenant: &str,
+        tenant: Option<&str>,
         batches: &[RecordBatch],
         _write_mode: BulkWriteMode,
     ) -> Result<(Vec<ProximaRecord>, CatalogBulkWriteResult)> {
@@ -174,6 +174,13 @@ impl CatalogBulkWriteService {
         if batches.is_empty() {
             return Ok((Vec::new(), result));
         }
+
+        // TD-METERDIR-1 step 14: on a multi-tenant server a write that learned
+        // no tenant is refused before it can find or create a row. On a
+        // single-tenant server every write is the default tenant's, as before.
+        self.catalog_manager
+            .require_resolved_tenant(tenant, &format!("table '{table_fqn}'"))?;
+        let tenant = tenant.unwrap_or(proximadb_tenant::DEFAULT_TENANT);
 
         // Parse table identifier, within the writing tenant's namespace.
         let (catalog, table_id) = self
@@ -568,6 +575,98 @@ mod tests {
         assert!(config.auto_create_indexes);
         assert!(config.validate_schema);
         assert_eq!(config.max_batch_size, 100_000);
+    }
+
+    /// One Arrow batch shaped like a Spark or Arrow bulk write.
+    fn one_batch() -> RecordBatch {
+        // The record conversion keys rows by a string `id` column.
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "id",
+            DataType::Utf8,
+            false,
+        )]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow::array::StringArray::from(vec!["a", "b"]))],
+        )
+        .expect("record batch")
+    }
+
+    /// A catalog manager with a native catalog, as the Flight service wires it.
+    async fn bulk_write_catalog() -> Arc<CatalogManager> {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
+            .await
+            .expect("native catalog");
+        manager
+    }
+
+    /// TD-METERDIR-1 step 14: on a multi-tenant server a bulk write that
+    /// learned no tenant is refused before it can auto-create a table. A named
+    /// tenant's write creates the table in the tenant's namespace, which is its
+    /// isolation; no owner is written.
+    #[tokio::test]
+    async fn an_ownerless_bulk_write_is_refused_on_a_multi_tenant_server() {
+        use proximadb_tenant::TenantDeploymentMode;
+
+        let manager = bulk_write_catalog().await;
+        assert!(manager.set_tenant_deployment_mode(TenantDeploymentMode::MultiTenant));
+        let service = CatalogBulkWriteService::with_defaults(manager.clone());
+
+        let error = service
+            .prepare_bulk_write("events", None, &[one_batch()], BulkWriteMode::Append)
+            .await
+            .expect_err("a write that learned no tenant is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("TENANT_REQUIRED: cannot create table 'events'"),
+            "{message}"
+        );
+        let catalog = manager.default_catalog().await.expect("catalog");
+        assert!(
+            !catalog
+                .table_exists(&TableIdentifier::new(vec!["default".to_string()], "events"))
+                .await
+                .expect("table_exists")
+        );
+
+        service
+            .prepare_bulk_write(
+                "events",
+                Some("acme"),
+                &[one_batch()],
+                BulkWriteMode::Append,
+            )
+            .await
+            .expect("a named tenant's write");
+        let (catalog, id) = manager
+            .resolve_table_scoped("events", Some("acme"))
+            .await
+            .expect("resolve in the tenant's scope");
+        assert_eq!(id.namespace, vec!["acme", "default"]);
+        let row = catalog.get_table(&id).await.expect("the auto-created row");
+        assert!(!row.properties.contains_key("owner"));
+    }
+
+    /// Without a multi-tenant mode nothing changes: a write that learned no
+    /// tenant is the default tenant's and lands where it always did.
+    #[tokio::test]
+    async fn an_ownerless_bulk_write_is_the_default_tenants_without_a_multi_tenant_mode() {
+        let manager = bulk_write_catalog().await;
+        CatalogBulkWriteService::with_defaults(manager.clone())
+            .prepare_bulk_write("events", None, &[one_batch()], BulkWriteMode::Append)
+            .await
+            .expect("the default tenant's write");
+
+        let catalog = manager.default_catalog().await.expect("catalog");
+        assert!(
+            catalog
+                .table_exists(&TableIdentifier::new(vec!["default".to_string()], "events"))
+                .await
+                .expect("table_exists")
+        );
     }
 
     #[test]

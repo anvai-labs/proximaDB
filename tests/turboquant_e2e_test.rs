@@ -27,8 +27,8 @@ use proximadb::metrics::turboquant_metrics::{
 };
 use proximadb_quantization_types::CalibrationMode;
 use proximadb_vector::quantization::turboquant::{TurboQuantStore, mask as kernel_mask};
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
+use rand_0_10::rngs::StdRng;
+use rand_0_10::{RngExt, SeedableRng};
 use rand_distr::StandardNormal;
 
 const DIM: usize = 128;
@@ -37,7 +37,7 @@ const DIM: usize = 128;
 /// unit tests use; mirrored here so the integration test doesn't
 /// depend on private test helpers.
 fn random_unit_vectors(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(seed);
     let mut v = vec![0.0f32; n * dim];
     for i in 0..n {
         let mut sumsq = 0.0f64;

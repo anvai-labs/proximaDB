@@ -10,7 +10,7 @@
 | Severity | Medium — the co-design routing lever is built but inert; enabling it blind risks the TPC-H/TPC-DS ratchets.
 | Component | `src/query/route_cost_model.rs`, `src/query/compute_scheduler.rs`, `tests/route_cost_offline_eval.rs`, `tests/tpch_pgwire_e2e.rs`
 | Pillar | PERF (co-design), REL (ratchets), EVAL (mandate #13)
-| Relates to | link:TD-ROUTE-2-override-eval-stack-overflow-dev-profile.adoc[TD-ROUTE-2] (eval stack pin), link:TD-ROUTE-3-decision-dispatch-separation.adoc[TD-ROUTE-3], link:TD-EXEC-2-plan-geometry-resource-model.adoc[TD-EXEC-2] (overlap: Slice 3 per-class `OverrideScope::Classes` staged enable), link:TD-USUB-9-route-stamp-integrity-and-dead-interop-code.adoc[TD-USUB-9] (route-stamp cell poisoning)
+| Relates to | link:TD-ROUTE-2-override-eval-stack-overflow-dev-profile.adoc[TD-ROUTE-2] (eval stack pin), link:archive/TD-ROUTE-3-decision-dispatch-separation.adoc[TD-ROUTE-3], link:TD-EXEC-2-plan-geometry-resource-model.adoc[TD-EXEC-2] (overlap: Slice 3 per-class `OverrideScope::Classes` staged enable), link:TD-USUB-9-route-stamp-integrity-and-dead-interop-code.adoc[TD-USUB-9] (route-stamp cell poisoning)
 |===
 
 == History (shipped)

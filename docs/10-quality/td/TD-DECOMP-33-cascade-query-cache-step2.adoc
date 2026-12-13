@@ -8,7 +8,7 @@
 | Status | **Partial: `query_result_cache` + `invalidation` (30 tests) moved to `proximadb-query-cache` (#1535; crate holds 70 tests); open: `plan_cache`, `invalidation_coordinator`, `adaptive_cache` (canonical residue list for the TD-DECOMP-29/32/33 cascade).**
 | Severity | Medium — structural cascade payoff (30 tests unlocked by TD-DECOMP-32)
 | Component | `crates/query/proximadb-query-cache`; root `src/query/cache/mod.rs`
-| Relates to | link:TD-DECOMP-29-extract-query-cache.adoc[TD-DECOMP-29]; link:TD-DECOMP-32-extract-execution-result.adoc[TD-DECOMP-32]; link:TD-DECOMP-25-extract-batch-group-cache.adoc[TD-DECOMP-25]
+| Relates to | link:archive/TD-DECOMP-29-extract-query-cache.adoc[TD-DECOMP-29]; link:archive/TD-DECOMP-32-extract-execution-result.adoc[TD-DECOMP-32]; link:archive/TD-DECOMP-25-extract-batch-group-cache.adoc[TD-DECOMP-25]
 |===
 
 == History (shipped)

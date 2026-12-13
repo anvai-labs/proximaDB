@@ -1,0 +1,157 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-ORDER-1: the single-table reader ordered by the text of a cell
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-08).** The sort of pgwire's single-table reader compares values (`relational_pipeline::order_of`): integers of every width, floats and decimals as numbers; booleans, dates, times, timestamps, UUIDs and binary by their value; text as text; and an order across kinds that makes the whole relation total. Pinned by three unit tests and one end-to-end test in a CI lane, and by mutation probes. Found on 2026-12-07 while testing the fix of TD-PGEXT-1; present on develop at `708c1de80`.
+| Priority | **HIGH** — a wrong order is a wrong answer with a success code, and `LIMIT` after it returns the wrong rows.
+| Component | the sort in `legacy_relational_select_result` (`src/network/postgres/protocol.rs`); `order_of` (`src/network/postgres/relational_pipeline.rs`)
+| Relates to | TD-PGEXT-1 (the same reader), TD-PGWIRE-LITPRED-1 (the same reader reads a predicate's operand out of the text), ADR-018 (brought `ORDER BY` to this reader), ADR-096
+|===
+
+== Problem
+
+pgwire serves a plain single-table `SELECT` on a native table through one reader.
+Since ADR-018 that reader honours `ORDER BY` with several keys, `ASC`/`DESC` and
+`NULLS FIRST`/`LAST`, by sorting the rows it fetched. It compared two cells by
+their text: `text_encode(a)` against `text_encode(b)`. The comment at the sort
+called that "ordering-preserving for canonical numeric/timestamp string forms",
+which holds only for non-negative numbers written with the same number of digits.
+
+Over a table whose ids are -20, -10, -3, 1, 2, 3, 10, 20 and 30,
+`SELECT id FROM t ORDER BY id` answered -10, -20, -3, 1, 10, 2, 20, 3, 30, and
+`ORDER BY id DESC` the reverse of that. `ORDER BY score LIMIT 2` kept two rows that
+are neither the two smallest nor the two largest. A budgeted portal (an `Execute`
+with a row limit) paged the rows in that order, so a client reading a page at a
+time saw the same wrong order. `ORDER BY` on a text column was right, and the
+`NULLS` placement was right: both were decided before the text comparison.
+
+== Fix
+
+The sort calls `relational_pipeline::order_of`, which orders every `ProximaValue`:
+
+* Integers of every width compare exactly, as 128-bit integers. An integer against
+  a float compares exactly too, without rounding either: the integer 2^53 and the
+  float 2^53 are equal, and the integer 2^53 + 1 is greater than both.
+* Two floats compare as PostgreSQL orders them: a NaN is greater than every other
+  value and equal to another NaN; a positive and a negative zero are equal.
+* A decimal compares by its digits and its exponent, exactly, against another
+  decimal, an integer or a float. Two decimals are compared through their text,
+  with nothing copied; a float against a decimal uses the float's exact decimal
+  expansion. `NaN` and `Infinity` written as a decimal order as the floats do; a
+  decimal that does not parse orders by its text, after every number.
+* Booleans (`false` before `true`), dates (by days), times and timestamps (by
+  nanoseconds, whatever unit each is written in), UUIDs, ULIDs, binary and binary
+  vectors compare by their value.
+* Strings and symbols compare as text, by bytes.
+* An array compares element by element and a shorter prefix first. Inside an array
+  a NULL comes after every other element, as it does in PostgreSQL's comparison of
+  arrays.
+* JSON compares as PostgreSQL's `jsonb` does: a null, then a string, a number, a
+  boolean, an array and an object; a number by its value; an array by its length
+  and then element by element; an object by its number of pairs, then pair by
+  pair with its keys taken as PostgreSQL stores them (the shorter key first, keys
+  of one length by their bytes). A JSON value that is itself an empty array is below
+  every other value. These rules and the one before were read off PostgreSQL
+  14.25.
+* Vectors, maps and structs compare deterministically within their kind.
+* Values of different kinds have a fixed order of kinds.
+
+A column holds one kind, so the order of kinds, and the vector, map and struct
+rules, arise only in a column with mixed representations. They are there so that
+the relation is total: Rust's `sort_by`
+may panic or misorder under a comparison that is not transitive, and comparing
+numbers through a rounded float is not transitive (2^53 + 1 as an integer equals
+2^53 as a float, and is greater than 2^53 as an integer).
+
+`NULL` is decided by the sort before `order_of` is called, as before.
+
+== Tests
+
+Unit tests, in `order_tests` in `src/network/postgres/relational_pipeline.rs`:
+
+* `order_is_by_value_not_by_text` holds one assertion for each rule above; it
+  fails at its first assertion when numbers are compared as text.
+* `order_of_is_a_strict_weak_ordering_across_all_variants` checks reflexivity,
+  antisymmetry and transitivity on every triple of a 65-value corpus: every
+  variant, and the boundary values (2^53 and its neighbours, the smallest
+  subnormal float, the largest float, each infinity and NaN).
+* `order_matches_exact_golden_vectors` checks 646 values computed outside this
+  crate by Python's `decimal` and `fractions`, which are exact: for 59 floats the
+  full decimal expansion and the value one step below and above it, 171 pairs of
+  an integer and a float (2^127 and its neighbours among them), 312 pairs of a
+  decimal and an integer, and 104 pairs of two decimals. Fourteen of those pairs
+  were chosen by hand: decimals that share an exponent, so their digits decide,
+  and spellings of one value. `scripts/gen_order_golden.py` writes them into
+  `src/network/postgres/relational_pipeline_order_golden.rs`; run again, it
+  writes the same file.
+* `json_orders_as_postgresql_orders_jsonb` sorts 55 JSON values from the
+  reverse of PostgreSQL's order back into it. PostgreSQL 14.25's order was read
+  with `ORDER BY v::jsonb`; strings a collation could order differently are
+  left out, since JSON strings compare by their bytes here.
+
+End to end, in `tests/pgwire_extended_relational_e2e.rs`, a target of CI's pgwire
+accuracy lane:
+
+* `order_by_sorts_by_value_on_the_single_table_reader_e2e` runs nine statements
+  over a table with negative ids, a `NUMERIC`, a `DOUBLE PRECISION`, a `BOOLEAN`
+  and a `TEXT` column holding a NULL: ascending, descending, a second key,
+  `NULLS FIRST`, `NULLS LAST` and `LIMIT`, on the simple and the extended protocol;
+  then a budgeted portal over the raw wire: one page of two rows, then the rest.
+
+Sixteen mutation probes, each applied alone to a committed tree of this change and
+afterwards reverted, turned a test red every time:
+
+* the sort comparing text again — the end-to-end test, which is also the proof
+  that the reader was broken;
+* `DESC` not reversed, and `NULLS FIRST` inverted — the end-to-end test;
+* a decimal never parsed — the end-to-end test, the golden test
+  (`order_matches_exact_golden_vectors`) and `order_is_by_value_not_by_text`;
+* the digits of two decimals ignored — the golden test and
+  `order_is_by_value_not_by_text`;
+* an integer against a float compared through a rounded float — all three unit
+  tests; the fraction of the float dropped in that comparison — the golden test
+  and `order_of_is_a_strict_weak_ordering_across_all_variants`;
+* NaN made the least value — `order_is_by_value_not_by_text` and
+  `order_of_is_a_strict_weak_ordering_across_all_variants`;
+* a time's unit ignored — `order_is_by_value_not_by_text`;
+* a float's decimal expansion written without its factor of 5^n — the golden
+  test;
+* JSON ordered by its text again, the places of a JSON number and a boolean
+  swapped, the length of two JSON arrays ignored, and an empty JSON array not
+  made the least value — `order_is_by_value_not_by_text` each time, and
+  `json_orders_as_postgresql_orders_jsonb` each time too;
+* a NULL made the first element of an array — `order_is_by_value_not_by_text`;
+* a JSON object's keys taken by their bytes alone, not shorter first —
+  `json_orders_as_postgresql_orders_jsonb`.
+
+== Not changed here
+
+* An `ORDER BY` key that is neither a projected column nor an alias is still
+  refused by this reader with 0A000, so `ORDER BY a + b` does not sort by the sum.
+* Text orders by bytes. PostgreSQL orders by a collation, so `ORDER BY name` on a
+  text column differs from PostgreSQL wherever that collation would order case or
+  accents differently. JSON strings order by their bytes too, where PostgreSQL
+  orders them by the database's collation.
+* This is the single-table reader's sort alone. A `SELECT` with a join, an
+  aggregate, a `GROUP BY` or a materialized table is planned and executed
+  elsewhere, and orders its rows there.
+* The reader still fetches every row before it sorts.
+* A JSON number is compared as the whole number or the double that `serde_json`
+  holds, so two decimals that differ only beyond a double's precision are equal
+  here, where PostgreSQL's `jsonb` keeps them apart.
+* A decimal is scanned on every comparison, so one of very many digits costs
+  time in proportion to its digits: the second review measured 20,000 decimals
+  of 1,000 digits at 691 ms, against 51 ms for the old text sort. Decimals of a
+  few digits sort at the old speed.
+* The row engine has comparators of its own, and none of them is an order in this
+  sense. `compare_values` in `src/query/execution/native_ops.rs` lets a NaN compare
+  equal to everything, rounds an integer to a float and falls back to a decimal's
+  text; the first review of this change read it in the sort of a grouped query's
+  output and in the `MIN` and `MAX` accumulators. Whether the `MIN` or the `MAX` of
+  a `NUMERIC` column answers wrongly through it was not run; it is a question for
+  its own TD.
+* `order_of` lives in the pgwire module. It belongs beside `ProximaValue` in a
+  foundation crate, with the other comparators delegating to it.

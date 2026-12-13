@@ -43,7 +43,7 @@ so the explicit comparator is the right shape.
 == Reconciliation (2026-08-05) — Slice 1 has landed; the residue is not backlog
 
 A fresh `origin/develop` audit (the "don't trust this blindly" step this TD's
-sibling link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1] also
+sibling link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1] also
 needed) found the plan above describes work that is **already done**, and a
 blocker that is **already resolved**.
 
@@ -115,7 +115,7 @@ blocker that is **already resolved**.
   surface (TD-V1SUNSET-1) — those are sibling slices.
 
 == Refs
-link:TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1],
+link:archive/TD-V1SUNSET-1-rest-grpc-sunset-cutover.adoc[TD-V1SUNSET-1],
 link:TD-V1SUNSET-2-vectorrecord-to-proximatecord-first-slice.adoc[TD-V1SUNSET-2],
 link:../../12-design/adr/ADR-024-single-canonical-data-type-and-schema.adoc[ADR-024],
 link:../../history/planning/V1_RETIREMENT_ROADMAP_2026_07_08.adoc[V1_RETIREMENT_ROADMAP].

@@ -21,7 +21,6 @@ use object_store::ObjectStore;
 // handle. Required in scope here or the bridge calls below fail to resolve
 // (E0599) — this file is feature-gated (`aws`) and not built by default CI.
 use object_store::ObjectStoreExt;
-use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
 use object_store::{
     Attribute, Attributes, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
@@ -102,30 +101,36 @@ impl AwsS3FileSystem {
         // AWS_ACCESS_KEY_ID/SECRET from env. Explicit config below overrides.
         // (Parity with the Azure backend's Workload/Managed Identity support;
         // GCS already authenticates via Application Default Credentials.)
-        let mut builder = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(self.config.region.clone());
-        if let Some(ep) = &self.config.endpoint_url {
-            builder = builder.with_endpoint(ep.clone()).with_allow_http(true);
-        }
-        if self.config.force_path_style {
-            // Path-style addressing: http://host:port/bucket/key (MinIO).
-            builder = builder.with_virtual_hosted_style_request(false);
-        }
-        if let Some(ak) = &self.config.access_key_id {
-            builder = builder.with_access_key_id(ak.clone());
-        }
-        if let Some(sk) = &self.config.secret_access_key {
-            builder = builder.with_secret_access_key(sk.clone());
-        }
-        if let Some(tok) = &self.config.session_token {
-            builder = builder.with_token(tok.clone());
-        }
-        let store: Arc<dyn ObjectStore> = Arc::new(
-            builder
-                .build()
-                .map_err(|e| FilesystemError::Config(format!("S3 store build: {e}")))?,
-        );
+        let config = &self.config;
+        // ADR-100 D1: built by the one metered factory (it starts from
+        // `AmazonS3Builder::from_env()`, applies this closure, then installs the
+        // provider-request meter).
+        let store = proximadb_object_store::provider_store::s3_store_from_env(
+            |builder| {
+                let mut builder = builder
+                    .with_bucket_name(bucket)
+                    .with_region(config.region.clone());
+                if let Some(ep) = &config.endpoint_url {
+                    builder = builder.with_endpoint(ep.clone()).with_allow_http(true);
+                }
+                if config.force_path_style {
+                    // Path-style addressing: http://host:port/bucket/key (MinIO).
+                    builder = builder.with_virtual_hosted_style_request(false);
+                }
+                if let Some(ak) = &config.access_key_id {
+                    builder = builder.with_access_key_id(ak.clone());
+                }
+                if let Some(sk) = &config.secret_access_key {
+                    builder = builder.with_secret_access_key(sk.clone());
+                }
+                if let Some(tok) = &config.session_token {
+                    builder = builder.with_token(tok.clone());
+                }
+                builder
+            },
+            proximadb_object_store::ProviderStoreOptions::new(),
+        )
+        .map_err(|e| FilesystemError::Config(format!("S3 store build: {e}")))?;
         self.stores.insert(bucket.to_string(), store.clone());
         Ok(store)
     }
@@ -337,7 +342,7 @@ impl FileSystem for AwsS3FileSystem {
             };
             let guard_matches = match (guard_expected, guard_current.as_deref()) {
                 (None, None) => true,
-                (Some(exp), Some(cur)) => *exp == &cur[..],
+                (Some(exp), Some(cur)) => *exp == cur,
                 _ => false,
             };
             if !guard_matches {

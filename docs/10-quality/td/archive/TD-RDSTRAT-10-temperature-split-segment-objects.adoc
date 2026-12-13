@@ -1,0 +1,16 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-10: temperature-split the segment — hot coarse object (header+centroids+RaBitQ) vs Cool-tier rerank object (SQ8/fp32)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] D1 / link:../../../12-design/adr/ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065] one-object atomic segment contract (rejected as filed, reconciled 2026-07-28; filed in #1172).** Reopening requires a superseding ADR plus measured multi-object publication, recovery, lifecycle and read-cost evidence; do not implement as a TD-only extension.
+| Component | PAX segment writer/reader, `ObjectAccessTier` / `FileOptions.storage_class`, survivor cache budget
+| Relates to | link:TD-RDSTRAT-11-probe-locality-cell-placement.adoc[TD-RDSTRAT-11]; ADR-036 (per-object access tier)
+|===
+
+== History
+
+Proposed splitting each segment into a Hot coarse object (header + footer + A0 + RaBitQ, ~16 MB at SIFT 1M) and a Cool-tier rerank object (SQ8/fp32, ~98% of ~763 MB), so the tier could be applied per temperature and the coarse part pinned whole in DRAM.
+*Why rejected:* it breaks the one-PUT / one-object compaction CAS contract, doubles object count and the orphan-recovery surface, and its cache premise predates the shared survivor pool; the multi-object publication/recovery and Cool-tier read penalties were never measured. The ~16 MB vs ~763 MB figure is an estimate, not acceptance evidence.

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage = "https://github.com/anvai-labs/proximaDB"
 description = "ProximaDB server binary - cloud-native vector database"
 
 [[bin]]
@@ -24,10 +23,7 @@ path = "src/main.rs"
 # Forward them explicitly so every build path matches the intended production binary.
 default = [
     "datafusion-integration",
-    "sql_frontend",
     "canonical-document-store",
-    "graph-first-sks",
-    "unified-facade-routing",
     "otlp-metering",
     "axis",
 ]
@@ -42,10 +38,7 @@ axis = ["proximadb/axis"]
 # cross-modal table functions (vector_search / timeseries_range). Without it, parquet-backed
 # tables route to the native Volcano engine and the cross-modal UDTFs are not registered.
 datafusion-integration = ["proximadb/datafusion-integration"]
-sql_frontend = ["proximadb/sql_frontend"]
 canonical-document-store = ["proximadb/canonical-document-store"]
-graph-first-sks = ["proximadb/graph-first-sks"]
-unified-facade-routing = ["proximadb/unified-facade-routing"]
 otlp-metering = ["proximadb/otlp-metering"]
 # Build with real ONNX inference. Adds the ort + ndarray runtime, downloads
 # a prebuilt ONNX Runtime binary at build time, and links the resulting
@@ -63,14 +56,17 @@ coreml = ["onnx", "proximadb-embedding/coreml"]
 # "Unsupported filesystem scheme: adls" (resp. s3/gcs) when storage points at
 # a cloud URL — the default build only has the local `file://` backend.
 aws = ["proximadb/aws"]
+# DuckDB compat route engine (PROXIMADB_DUCKDB_ROUTE, runtime-gated OFF by
+# default); this feature only links the engine so operators can run the
+# wrapper binary. Pair with `aws` (etc.) to scan external S3 (etc.) locations.
+duckdb = ["proximadb/duckdb"]
 azure = ["proximadb/azure"]
 gcp = ["proximadb/gcp"]
 # Convenience: all three cloud backends (mirrors the root crate's cloud-full).
 cloud-full = ["aws", "azure", "gcp"]
 # Statically link OpenSSL instead of the system libssl/libcrypto. `openssl-sys`
-# reaches the tree only transitively (reqwest 0.11 / lettre native-tls); the TLS
-# stack and its behaviour are unchanged (native-tls still finds the system CA
-# bundle via openssl-probe). The RELEASE binaries build with it so one archive
+# reaches the tree through native-tls consumers such as lettre. Those clients
+# still locate the system CA bundle through openssl-probe. The RELEASE binaries build with it so one archive
 # runs on every glibc >= 2.28 distro whatever OpenSSL major it ships
 # (scripts/build_portable_linux.sh). Off by default: dev and Docker builds keep
 # the system OpenSSL.
@@ -102,9 +98,12 @@ libc = "0.2"
 
 [dev-dependencies]
 proximadb-queue = { path = "../../crates/horizontal/proximadb-queue" }
-reqwest = { version = "0.11", features = ["json"] }
+reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 uuid = { version = "1.0", features = ["v4"] }
 # ADR-095 OLTP crash/fencing e2e: drive the server over pgwire like a real client.
 tokio-postgres = "0.7"
+
+[lints]
+workspace = true

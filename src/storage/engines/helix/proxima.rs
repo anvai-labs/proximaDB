@@ -3,7 +3,7 @@
 //! This module bridges HELIX-specific clustering with the shared Proxima
 //! block structures used across SST, SWIFT, and other engines.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -618,8 +618,11 @@ pub async fn write_helix_sstable(
     // Write to filesystem
     let bytes_written = file_data.len() as u64;
     let data_bytes = file_data.freeze();
+    let target = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid HELIX segment path"))?;
     filesystem
-        .write(path.to_str().unwrap_or(""), &data_bytes, None)
+        .publish_immutable_file(target, &data_bytes)
         .await?;
 
     Ok(bytes_written)
@@ -700,13 +703,8 @@ pub(crate) async fn read_helix_header_optimized(
     let header_data = filesystem
         .read_range(path_str, header_offset, header_size)
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read header at offset {} size {}: {}",
-                header_offset,
-                header_size,
-                e
-            )
+        .with_context(|| {
+            format!("reading HELIX header at offset {header_offset} size {header_size}")
         })?;
 
     // MANUAL DESERIALIZATION: Read header fields in fixed order matching writer
@@ -826,13 +824,12 @@ pub async fn search_helix_sstable(
     collection: Option<&crate::proto::proximadb_v1::Collection>,
     filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
     prune: &crate::core::search::BlockPruneConfig,
-) -> Result<
-    Vec<(
-        String,
-        f32,
-        std::collections::HashMap<String, crate::proto::proximadb_v1::SqlValue>,
-    )>,
-> {
+) -> Result<HelixSegmentScan> {
+    // One clock reading per search.
+    let now_ns = proximadb_kernel::time::now_unix_ns();
+    // Every row read in this segment (live, dead, filtered out), by id: the
+    // input to cross-segment newest-copy resolution (TD-ENGINE-MVCC-1).
+    let mut versions = proximadb_records::NewestVersionIndex::new();
     // CLOUD-OPTIMIZED: Read unified file header in 2 API calls (metadata + header)
     // UnifiedCachingFilesystem will cache this, so subsequent queries = 0 API calls!
     let header = read_helix_header_optimized(filesystem, path).await?;
@@ -930,6 +927,16 @@ pub async fn search_helix_sstable(
 
         // Search within block
         for record in &block.records {
+            // Observe EVERY row before any filter: a newer copy that is dead, or
+            // whose metadata no longer matches the filter, must still shadow an
+            // older matching copy (pick the winner first, then filter).
+            let key = record.version_key();
+            versions.observe(&record.oid, key);
+            // Dead records (tombstoned or TTL-expired) are never results (16a)
+            // and never take a top-k slot.
+            if record.is_dead(now_ns) {
+                continue;
+            }
             let wire_record = crate::proto::proximadb_v1::VectorRecord::from(record);
             // Apply type-safe filter if present
             if let Some(filter_expr) = filter_expression {
@@ -946,15 +953,47 @@ pub async fn search_helix_sstable(
             let distance = distance_compute.distance(query_vector, &wire_record.vector);
 
             // Return SqlValue metadata (type-safe)
-            results.push((wire_record.id, distance, wire_record.metadata));
+            results.push(HelixSegmentHit {
+                id: wire_record.id,
+                distance,
+                metadata: wire_record.metadata,
+                valid_to_ns: record.valid_to_ns,
+                key,
+            });
         }
     }
 
-    // Sort by distance and return top-k
-    results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Within-segment resolution first (a superseded copy never takes a slot),
+    // then top-k by distance. Cross-segment resolution happens in the caller
+    // with the returned `versions`.
+    results.retain(|hit| versions.is_newest(&hit.id, &hit.key));
+    results.sort_by(|a, b| {
+        a.distance
+            .partial_cmp(&b.distance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     results.truncate(k);
 
-    Ok(results)
+    Ok(HelixSegmentScan {
+        hits: results,
+        versions,
+    })
+}
+
+/// One live, filter-matching, segment-newest candidate from a HELIX segment.
+pub struct HelixSegmentHit {
+    pub id: String,
+    pub distance: f32,
+    pub metadata: std::collections::HashMap<String, crate::proto::proximadb_v1::SqlValue>,
+    pub valid_to_ns: Option<i64>,
+    /// This copy's position in the shared newest-copy order.
+    pub key: proximadb_records::VersionKey,
+}
+
+/// A segment's candidates plus the newest-copy index over EVERY row it read.
+pub struct HelixSegmentScan {
+    pub hits: Vec<HelixSegmentHit>,
+    pub versions: proximadb_records::NewestVersionIndex,
 }
 
 fn select_blocks_by_centroid(

@@ -6,7 +6,7 @@
 
 [cols="1,3"]
 |===
-|Status |**Accepted — implemented** (link:../../10-quality/td/TD-FLUSH-7-admission-before-sort-exact-batch-claims.adoc[TD-FLUSH-7] Done 2026-07-29). Follow-ups in Consequences remain open.
+|Status |**Accepted — implemented** (link:../../10-quality/td/archive/TD-FLUSH-7-admission-before-sort-exact-batch-claims.adoc[TD-FLUSH-7] Done 2026-07-29). Follow-ups in Consequences remain open.
 |Date |2026-07-29
 |Decider |Vijaykumar Singh
 |Amends |ADR-069 D2 flush triggering; ADR-076 D2 L0 admission placement

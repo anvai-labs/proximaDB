@@ -65,6 +65,13 @@ impl CatalogAuthority for StubCatalog {
     ) -> Result<Option<(u32, u16, u32)>> {
         Ok(None)
     }
+    async fn allocate_collection_identity(
+        &self,
+        _account: &str,
+        _namespace_key: &str,
+    ) -> Result<(u64, Option<(u32, u16, u32)>)> {
+        Ok((7, None))
+    }
     async fn account_id_u32(&self, _account: &str) -> Result<Option<u32>> {
         Ok(None)
     }

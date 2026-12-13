@@ -21,10 +21,10 @@ open-format federation convergence point); Iceberg REST + Arrow Flight maps onto
 
 == Decision
 
-Mount a full Iceberg REST Catalog v1 server at `/iceberg/v1` (port 5678).  It is always on — no feature gate.  External engines configure:
+Mount the xCatalog Iceberg REST v1 profile at `/iceberg/v1` (port 5678). Its configuration response advertises the supported endpoint set. External engines configure:
 
 ----
-catalog URI: http://host:5678/iceberg/v1
+catalog URI: http://host:5678/iceberg
 ----
 
 This ADR is constrained by ADR-009. Iceberg REST is a schema-on-read catalog and split-planning
@@ -38,12 +38,22 @@ GET  /iceberg/v1/config
 GET/POST /iceberg/v1/namespaces
 GET/HEAD/DELETE /iceberg/v1/namespaces/{ns}
 POST /iceberg/v1/namespaces/{ns}/properties
-GET/POST /iceberg/v1/namespaces/{ns}/tables
-GET/HEAD/DELETE/POST /iceberg/v1/namespaces/{ns}/tables/{t}
-POST /iceberg/v1/namespaces/{ns}/register
+GET/POST /iceberg/v1/namespaces/{ns}/tables       (immediate create with default layout)
+GET/HEAD/DELETE /iceberg/v1/namespaces/{ns}/tables/{t}
+POST /iceberg/v1/namespaces/{ns}/tables/{t}       (typed commit refusal)
+POST /iceberg/v1/namespaces/{ns}/register        (outside the advertised profile)
 GET  /iceberg/v1/namespaces/{ns}/views   (empty stub, v2 placeholder)
 POST /iceberg/v1/oauth/tokens            (501 when auth disabled)
 ----
+
+The advertised namespace listing returns direct children of the selected parent and preserves the
+stored tenant-root alias at top-level discovery. Inferred ancestors support read navigation and table
+listing without creating namespace records or enabling namespace DDL.
+Immediate create accepts an omitted layout or the empty ID-zero defaults that Iceberg clients commonly
+serialize. Ordinary tables report the unpartitioned default. Staged creation, client-selected
+locations, and custom partition or sort layouts are refused.
+The standard purge request is refused before deleting a table entry. The legacy `purge` parameter retains
+its existing behavior. See link:../../rfcs/0003-open-table-analytics.adoc#catalog-interoperability[Iceberg compatibility and publication].
 
 === ProximaRecord → Iceberg Canonical Schema (ADR-ICE-001)
 
@@ -92,6 +102,20 @@ For existing ProximaDB collections, `load table` returns a synthetic snapshot:
 * One current snapshot with a manifest-list URL (`/iceberg/v1/{ns}/{t}/manifests/current`)
 * One manifest entry per VIPER/NOVA/HELIX storage shard: row count, size bytes, column stats
 * Arrow Flight ticket embedded in `write-credentials` → workers exchange at port 5680
+
+*Amended 2026-11-19 (link:ADR-098-metadata-spine.adoc[ADR-098]):* superseded by ADR-097 D3 —
+the REST service serves the Iceberg engine's own `metadata.json` verbatim. The synthetic path
+remains only for tables the engine has not published, which is the residual tracked in
+TD-SEAM-1.
+
+*Residual named 2026-11-25:* for such a never-MATERIALIZEd table the synthetic snapshot's
+manifest list is `{base}/namespaces/{ns}/tables/{t}/manifests/snap-{id}.avro`
+(`crates/control/proximadb-catalog/src/iceberg_rest_service.rs`), and no route serves
+`/manifests/` (the router in `src/network/rest/canonical/iceberg_rest_catalog.rs` serves only
+`metadata/{file}`). An external client that follows the URL gets a dangling reference. `load_table`
+must not serve those URLs; the item and its acceptance are in the TD-SEAM-1 row of
+`docs/10-quality/TECHNICAL_DEBT.adoc`. The "manifests/current" URL in the bullet list above
+describes the original design, not the current code.
 
 === Hadoop Split Mapping
 

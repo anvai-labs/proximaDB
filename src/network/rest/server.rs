@@ -481,20 +481,72 @@ impl RestServer {
         };
 
         // Calculate max request size in bytes (default to 64MB if not specified)
-        let max_size_bytes = max_request_size_mb.unwrap_or(64) * 1024 * 1024;
+        let max_size_bytes = usize::try_from(
+            max_request_size_mb
+                .unwrap_or(64)
+                .saturating_mul(1024 * 1024),
+        )
+        .unwrap_or(usize::MAX);
 
         // Create metrics router if metrics collector is available
-        let metrics_router = if let Some(collector) = metrics_collector {
+        let metrics_router = Self::build_metrics_router(metrics_collector);
+
+        let security_coordinator = state.security_coordinator.clone();
+        let base_router = Self::mount_rest_routes(state, metrics_router, None, "multi-port");
+        let rate_limiter = crate::network::middleware::rate_limit::rest_rate_limit_state_from_env();
+        let router = Self::apply_rest_middleware_stack(
+            base_router,
+            &security_config,
+            security_coordinator,
+            tenant_stable_id_resolver,
+            max_size_bytes,
+            compression,
+            rate_limiter,
+        );
+
+        // Build TLS config if specified
+        let tls_config = security_config.tls.as_ref().map(|tls| {
+            let mut config = NetworkTlsConfig::new(true)
+                .with_cert_file(tls.cert_file.clone())
+                .with_key_file(tls.key_file.clone());
+            // Only add CA file if mTLS is enabled and CA file is provided
+            if let Some(ca_file) = &tls.ca_file {
+                config = config.with_ca_file(ca_file.clone());
+            }
+            config
+        });
+
+        if tls_config.is_some() {
+            tracing::info!("TLS configured for REST server");
+        }
+
+        Self {
+            router,
+            bind_addr,
+            tls_config,
+            uds_path: None,
+        }
+    }
+
+    fn build_metrics_router(metrics_collector: Option<Arc<MetricsCollector>>) -> Option<Router> {
+        metrics_collector.map(|collector| {
             use crate::network::metrics_service::{MetricsService, MetricsServiceConfig};
             let metrics_config = MetricsServiceConfig::default();
             let metrics_service = MetricsService::new(metrics_config, collector);
-            Some(metrics_service.create_router())
-        } else {
-            None
-        };
+            metrics_service.create_router()
+        })
+    }
 
-        // Build service layers conditionally to avoid type mismatch
-        let security_coordinator = state.security_coordinator.clone();
+    /// Mount every REST route family onto one router BEFORE applying
+    /// router-wide middleware layers. Shared by multi-port and unified modes so
+    /// route mounting and layer coverage (rate limiting, auth, body limits,
+    /// request ID, metrics) cannot drift between listener modes.
+    fn mount_rest_routes(
+        state: AppState,
+        metrics_router: Option<Router>,
+        admin_ui: Option<proximadb_admin_ui::AdminUiOptions>,
+        mode_label: &'static str,
+    ) -> Router {
         let state_for_v2 = state.clone();
         let mut base_router = create_router(state.clone());
 
@@ -502,45 +554,29 @@ impl RestServer {
         // REMOVED. /api/v1/* now falls to `not_found_fallback`, which answers
         // 404 + the exact /api/v2 replacement endpoint + docs link via
         // `v1_replacement_for` — the migration signal survives; only the
-        // machine-readable Deprecation/Sunset headers are gone. Closure
-        // evidence: every known client accounted for (SDKs + AnvaiOps — no
-        // ProximaDB v1 calls, no REST_V1_COMPAT opt-ins), and /api/v1 has
-        // been 410-by-default since #814 (2026-07-09).
-
-        // TD-RATE-1: mount the REST request limiter, default OFF — the gate
-        // being unset adds NO layer, so the default deployment is unchanged.
-        // Keyed on the TD-TENANT-4 observed client address; `/health*` is
-        // exempt (the middleware checks `limit_health_endpoints`, false by
-        // default). Positioned beside the v1-sunset layer, i.e. inside the
-        // auth/tenant layers: floods are counted after authentication, which
-        // keeps per-IP accounting aligned with the authenticated principal.
-        if let Some(limiter) =
-            crate::network::middleware::rate_limit::rest_rate_limit_state_from_env()
-        {
-            tracing::info!(
-                rpm_env = crate::network::middleware::rate_limit::REST_RATE_LIMIT_RPM_ENV,
-                "REST request rate limiting enabled (TD-RATE-1)"
-            );
-            base_router = base_router.layer(middleware::from_fn_with_state(
-                limiter,
-                crate::network::middleware::rate_limit::rate_limit_middleware,
-            ));
-        }
+        // machine-readable Deprecation/Sunset headers are gone.
 
         // Nest metrics router if available
         if let Some(metrics) = metrics_router {
             base_router = base_router.nest("/metrics", metrics);
-            tracing::info!("✅ Metrics endpoints enabled at /metrics");
+            tracing::info!("✅ Metrics endpoints enabled at /metrics ({mode_label})");
         }
 
-        // NOTE: the read-only admin dashboard (/admin) is mounted ONLY on the
-        // unified standalone path (`build_router_for_unified`), gated by
-        // `[server.admin_ui] enabled`. This legacy multi-port path never serves it.
+        // Read-only admin dashboard at /admin (+ back-compat /dashboard alias),
+        // mounted ONLY on the unified standalone path when gated on by
+        // `[server.admin_ui] enabled`.
+        if let Some(opts) = admin_ui {
+            let enabled = opts.enabled;
+            base_router = base_router.merge(proximadb_admin_ui::admin_router_if(opts));
+            if enabled {
+                tracing::info!("🖥️  Read-only admin dashboard enabled at /admin (+ /dashboard)");
+            }
+        }
 
         // Add V2 API router with ProximaRecord support
-        let v2_router = super::v2::create_v2_router().with_state(state_for_v2.clone());
+        let v2_router = super::v2::create_v2_router().with_state(state_for_v2);
         base_router = base_router.nest("/api/v2", v2_router);
-        tracing::info!("✅ V2 API enabled at /api/v2 (ProximaRecord, typed schema)");
+        tracing::info!("✅ V2 API enabled at /api/v2 (ProximaRecord, typed schema; {mode_label})");
 
         // TD-MLOPS-1 slice 2: MLflow-compatible tracking wire, default OFF.
         if super::mlflow::enabled() {
@@ -592,8 +628,24 @@ impl RestServer {
         let ws_state = super::websocket::WebSocketState::new();
         let ws_routes = super::websocket::websocket_routes(ws_state);
         base_router = base_router.nest("/ws", ws_routes);
-        tracing::info!("✅ WebSocket streaming enabled at /ws");
+        tracing::info!("✅ WebSocket streaming enabled at /ws ({mode_label})");
 
+        base_router
+    }
+
+    /// Apply the full REST protection & telemetry middleware stack to an
+    /// already-assembled router. Shared by both multi-port and unified modes so
+    /// rate limiting, body limits, timeouts, backpressure, CORS, request-id,
+    /// metrics, tenant isolation, and fail-closed auth stay in exact parity.
+    pub(crate) fn apply_rest_middleware_stack(
+        base_router: Router,
+        security_config: &RestServerSecurityConfig,
+        security_coordinator: Option<Arc<SecurityCoordinator>>,
+        tenant_stable_id_resolver: Option<Arc<dyn proximadb_tenant::TenantStableIdResolver>>,
+        max_size_bytes: usize,
+        compression: bool,
+        rate_limiter: Option<Arc<crate::network::middleware::rate_limit::RateLimitState>>,
+    ) -> Router {
         // Create CORS layer using secure configuration
         let cors_layer = create_cors_layer(&security_config.cors);
 
@@ -606,8 +658,7 @@ impl RestServer {
         // Authentication layer (unified): prefer SecurityCoordinator if available.
         // Auth ENABLED with NO coordinator is a security misconfiguration: rather
         // than serving every request unauthenticated (failing open), we fail
-        // CLOSED — the deny layer applied after the router is built rejects the
-        // data plane with 503. (Computed before the coordinator is moved below.)
+        // CLOSED — the deny layer rejects the data plane with 503.
         let auth_misconfigured = security_config.auth.enabled && security_coordinator.is_none();
         let auth_layer = if security_config.auth.enabled || security_coordinator.is_some() {
             if let Some(coordinator) = security_coordinator {
@@ -655,78 +706,6 @@ impl RestServer {
             );
         }
 
-        // Apply concurrency limit layer first (if enabled) for early rejection
-        let base_router = if let Some(concurrency) = concurrency_layer {
-            base_router.layer(concurrency)
-        } else {
-            base_router
-        };
-
-        // Add request ID middleware for tracing and correlation
-        let base_router = base_router.layer(middleware::from_fn(request_id_middleware));
-
-        // Per-route REST metrics. `route_layer` runs post-routing so the
-        // matched-path label is available (bounded cardinality); unmatched
-        // requests fall through to the 404 fallback and are not metered here.
-        let base_router = base_router.route_layer(middleware::from_fn(
-            crate::network::middleware::metrics::metrics_middleware,
-        ));
-
-        let mut router = if compression {
-            // Create compression layer with support for multiple algorithms
-            // Priority order (fastest to best compression): deflate, gzip, zstd, brotli
-            let compression_layer = CompressionLayer::new()
-                .deflate(true) // Fastest, low CPU usage
-                .gzip(true) // Good balance of speed and compression
-                .zstd(true) // Best compression ratio with good speed
-                .br(true); // Brotli - slower but excellent compression
-
-            // Create decompression layer for handling compressed requests
-            let decompression_layer = DecompressionLayer::new()
-                .deflate(true)
-                .gzip(true)
-                .br(true)
-                .zstd(true);
-
-            // IMPORTANT: Layer ordering matters for security!
-            // In Tower ServiceBuilder, layers wrap previous layers, so request flow is:
-            // cors -> trace -> compression -> body_limit -> decompression -> handler
-            //
-            // We want body limit BEFORE decompression to prevent decompression bombs
-            // (small compressed payload expanding to huge uncompressed data causing OOM)
-            let service_builder = ServiceBuilder::new()
-                .layer(decompression_layer) // Handle compressed requests (innermost)
-                .layer(DefaultBodyLimit::max(max_size_bytes as usize)) // Body limit BEFORE decompression
-                .layer(compression_layer) // Compress responses
-                .layer(TraceLayer::new_for_http())
-                .layer(cors_layer);
-
-            // Add timeout layer if enabled
-            if let Some(timeout) = timeout_layer {
-                base_router.layer(service_builder.layer(timeout))
-            } else {
-                base_router.layer(service_builder)
-            }
-        } else {
-            let service_builder = ServiceBuilder::new()
-                .layer(DefaultBodyLimit::max(max_size_bytes as usize))
-                .layer(TraceLayer::new_for_http())
-                .layer(cors_layer);
-
-            // Add timeout layer if enabled
-            if let Some(timeout) = timeout_layer {
-                base_router.layer(service_builder.layer(timeout))
-            } else {
-                base_router.layer(service_builder)
-            }
-        };
-
-        // Query request scope from the resolved tenant (inside the tenant layer).
-        router = router.layer(middleware::from_fn(
-            crate::network::middleware::request_scope::rest_request_scope,
-        ));
-        // Apply tenant layer (runs after auth to access JWT claims)
-        router = router.layer(tenant_layer);
         tracing::info!(
             "🏢 Tenant isolation: {}",
             if security_config.tenant.require_tenant {
@@ -736,40 +715,101 @@ impl RestServer {
             }
         );
 
-        // Apply auth layer last so request IDs/backpressure/cors are preserved
+        // Axum 0.8 layer composition: the LAST `.layer(...)` applied is
+        // OUTERMOST (executes FIRST on requests and LAST on responses).
+        // `route_layer(...)` runs post-routing (sees `MatchedPath`) and sits
+        // inside all `.layer(...)` wrappers applied after it.
+        //
+        // Effective request flow (outermost -> innermost):
+        //   TraceLayer
+        //   -> request_id_middleware (tags EVERY response, incl. 401/403/503/OPTIONS)
+        //   -> cors_layer            (answers OPTIONS preflight & adds CORS headers to errors)
+        //   -> timeout_layer         (if enabled)
+        //   -> concurrency_layer     (if enabled; sheds unauth floods early)
+        //   -> [compression_layer ->] DefaultBodyLimit [-> decompression_layer]
+        //   -> auth_misconfigured_deny_data_plane (if misconfigured)
+        //   -> auth_middleware_unified            (if auth enabled)
+        //   -> tenant_middleware                  (populates TenantContext)
+        //   -> rest_request_scope                 (scopes query tenant)
+        //   -> rate_limit_middleware              (wraps all mounted routes; /health* exempt)
+        //   -> routing -> metrics_middleware (route_layer: sees MatchedPath + TenantContext)
+        //   -> handler
+
+        // 1. Post-routing per-route metrics + tenant-attributed KOU egress.
+        let mut router = base_router.route_layer(middleware::from_fn(
+            crate::network::middleware::metrics::metrics_middleware,
+        ));
+
+        // 2. TD-RATE-1: mount the REST request limiter AFTER all `.nest(...)` /
+        //    `.merge(...)` / `.fallback(...)` calls so `/api/v2/*`,
+        //    `/api/2.0/mlflow/*`, `/api/3.0/mlflow/*`, `/mlflow-ui/*`, `/ws/*`,
+        //    and fallback routes are ALL covered (`/health*` stays exempt
+        //    inside `rate_limit_middleware`).
+        if let Some(limiter) = rate_limiter {
+            tracing::info!(
+                rpm_env = crate::network::middleware::rate_limit::REST_RATE_LIMIT_RPM_ENV,
+                "REST request rate limiting enabled (TD-RATE-1)"
+            );
+            router = router.layer(middleware::from_fn_with_state(
+                limiter,
+                crate::network::middleware::rate_limit::rate_limit_middleware,
+            ));
+        }
+
+        // 3. Request scope -> tenant -> auth -> fail-closed auth deny.
+        router = router.layer(middleware::from_fn(
+            crate::network::middleware::request_scope::rest_request_scope,
+        ));
+        router = router.layer(tenant_layer);
         if let Some(auth) = auth_layer {
             router = router.layer(auth);
+            tracing::info!("🔒 REST auth: ENABLED (auth_middleware_unified attached)");
+        } else {
+            tracing::info!("🔓 REST auth: DISABLED (no security coordinator supplied)");
         }
-        // Fail closed on an auth misconfiguration (enabled but no coordinator):
-        // deny the data plane with 503 rather than serving it unauthenticated.
         if auth_misconfigured {
             router = router.layer(middleware::from_fn(
                 crate::network::middleware::auth_failclosed::auth_misconfigured_deny_data_plane,
             ));
         }
 
-        // Build TLS config if specified
-        let tls_config = security_config.tls.as_ref().map(|tls| {
-            let mut config = NetworkTlsConfig::new(true)
-                .with_cert_file(tls.cert_file.clone())
-                .with_key_file(tls.key_file.clone());
-            // Only add CA file if mTLS is enabled and CA file is provided
-            if let Some(ca_file) = &tls.ca_file {
-                config = config.with_ca_file(ca_file.clone());
-            }
-            config
-        });
+        // 4. Body limit + optional compression/decompression.
+        //    In `tower::ServiceBuilder`, layers execute TOP-TO-BOTTOM on
+        //    requests: compression -> DefaultBodyLimit -> decompression -> inner
+        //    (body limit BEFORE decompression stops decompression bombs).
+        router = if compression {
+            let compression_layer = CompressionLayer::new()
+                .deflate(true)
+                .gzip(true)
+                .zstd(true)
+                .br(true);
+            let decompression_layer = DecompressionLayer::new()
+                .deflate(true)
+                .gzip(true)
+                .br(true)
+                .zstd(true);
+            router.layer(
+                ServiceBuilder::new()
+                    .layer(compression_layer)
+                    .layer(DefaultBodyLimit::max(max_size_bytes))
+                    .layer(decompression_layer),
+            )
+        } else {
+            router.layer(DefaultBodyLimit::max(max_size_bytes))
+        };
 
-        if tls_config.is_some() {
-            tracing::info!("TLS configured for REST server");
+        // 5. Outer edge protection & observability layers (outside auth/tenant).
+        if let Some(concurrency) = concurrency_layer {
+            router = router.layer(concurrency);
         }
+        if let Some(timeout) = timeout_layer {
+            router = router.layer(timeout);
+        }
+        router = router.layer(cors_layer);
+        router = router.layer(middleware::from_fn(request_id_middleware));
+        router = router.layer(TraceLayer::new_for_http());
 
-        Self {
-            router,
-            bind_addr,
-            tls_config,
-            uds_path: None,
-        }
+        router
     }
 
     /// Portless ("embedded") mode: serve the plaintext REST surface over the
@@ -785,11 +825,15 @@ impl RestServer {
     /// `ports` injects port-backed handlers from `proximadb-api` for document,
     /// graph, and observability routes. When `None`, the legacy root-crate
     /// handlers are used.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_router_for_unified(
         core: RestCoreServices,
         graph_execution_service: Arc<dyn GraphExecutionService>,
+        max_request_size_mb: Option<u64>,
+        compression: bool,
         metrics_collector: Option<Arc<MetricsCollector>>,
         security_coordinator: Option<Arc<SecurityCoordinator>>,
+        security_config: RestServerSecurityConfig,
         data_dir: std::path::PathBuf,
         query_adapter: Option<Arc<crate::query::facade::QueryFacadeAdapter>>,
         llm_engine: Option<Arc<crate::ai::llm_integration::LLMIntegrationEngine>>,
@@ -805,7 +849,6 @@ impl RestServer {
         external_collection_service: Option<
             Arc<crate::services::external_collection::ExternalCollectionService>,
         >,
-        tenant_config: TenantExtractorConfig,
         // Mount the read-only `/admin` dashboard (from `[server.admin_ui] enabled`).
         admin_ui_enabled: bool,
         // Dashboard auto-refresh (from `[server.admin_ui] auto_refresh`).
@@ -814,6 +857,17 @@ impl RestServer {
         // `[server.admin_ui] refresh_interval_seconds`).
         admin_ui_refresh_interval_seconds: u32,
     ) -> Router {
+        if !security_config.development_mode
+            && !security_config.auth.enabled
+            && security_coordinator.is_none()
+        {
+            tracing::warn!(
+                target: "proximadb::security",
+                "Unified REST router starting in production mode with auth.enabled=false. \
+                 All requests will be accepted without authentication."
+            );
+        }
+
         let mut base_state = AppState::new(
             core,
             graph_execution_service,
@@ -894,180 +948,34 @@ impl RestServer {
             state
         };
 
-        // Create metrics router if metrics collector is available
-        let metrics_router = if let Some(collector) = metrics_collector {
-            use crate::network::metrics_service::{MetricsService, MetricsServiceConfig};
-            let metrics_config = MetricsServiceConfig::default();
-            let metrics_service = MetricsService::new(metrics_config, collector);
-            Some(metrics_service.create_router())
-        } else {
-            None
-        };
-
-        // Build base router with all endpoints
-        let state_for_v2 = state.clone();
-        let mut base_router = create_router(state.clone());
-
-        // TD-V1SUNSET-1 RESOLVED (2026-08-29): the v1_sunset middleware is
-        // REMOVED. /api/v1/* now falls to `not_found_fallback`, which answers
-        // 404 + the exact /api/v2 replacement endpoint + docs link via
-        // `v1_replacement_for` — the migration signal survives; only the
-        // machine-readable Deprecation/Sunset headers are gone. Closure
-        // evidence: every known client accounted for (SDKs + AnvaiOps — no
-        // ProximaDB v1 calls, no REST_V1_COMPAT opt-ins), and /api/v1 has
-        // been 410-by-default since #814 (2026-07-09).
-
-        // TD-RATE-1: mount the REST request limiter, default OFF — the gate
-        // being unset adds NO layer, so the default deployment is unchanged.
-        // Keyed on the TD-TENANT-4 observed client address; `/health*` is
-        // exempt (the middleware checks `limit_health_endpoints`, false by
-        // default). Positioned beside the v1-sunset layer, i.e. inside the
-        // auth/tenant layers: floods are counted after authentication, which
-        // keeps per-IP accounting aligned with the authenticated principal.
-        if let Some(limiter) =
-            crate::network::middleware::rate_limit::rest_rate_limit_state_from_env()
-        {
-            tracing::info!(
-                rpm_env = crate::network::middleware::rate_limit::REST_RATE_LIMIT_RPM_ENV,
-                "REST request rate limiting enabled (TD-RATE-1)"
-            );
-            base_router = base_router.layer(middleware::from_fn_with_state(
-                limiter,
-                crate::network::middleware::rate_limit::rate_limit_middleware,
-            ));
-        }
-
-        // Nest metrics router if available
-        if let Some(metrics) = metrics_router {
-            base_router = base_router.nest("/metrics", metrics);
-            tracing::info!("✅ Metrics endpoints enabled at /metrics (unified mode)");
-        }
-
-        // Read-only admin dashboard at /admin (+ back-compat /dashboard alias),
-        // gated by `[server.admin_ui] enabled` (off by default — empty router when
-        // disabled). Mounted from the self-contained `proximadb-admin-ui` crate.
-        // The auto-refresh fields are server-injected into the page so the toggle
-        // reflects the operator's `[server.admin_ui]` default.
-        base_router = base_router.merge(proximadb_admin_ui::admin_router_if(
-            proximadb_admin_ui::AdminUiOptions {
+        let max_size_bytes = usize::try_from(
+            max_request_size_mb
+                .unwrap_or(64)
+                .saturating_mul(1024 * 1024),
+        )
+        .unwrap_or(usize::MAX);
+        let metrics_router = Self::build_metrics_router(metrics_collector);
+        let base_router = Self::mount_rest_routes(
+            state,
+            metrics_router,
+            Some(proximadb_admin_ui::AdminUiOptions {
                 enabled: admin_ui_enabled,
                 auto_refresh: admin_ui_auto_refresh,
                 refresh_interval_seconds: admin_ui_refresh_interval_seconds,
-            },
-        ));
-        if admin_ui_enabled {
-            tracing::info!("🖥️  Read-only admin dashboard enabled at /admin (+ /dashboard)");
-        }
+            }),
+            "unified mode",
+        );
+        let rate_limiter = crate::network::middleware::rate_limit::rest_rate_limit_state_from_env();
 
-        // Add V2 API router with ProximaRecord support
-        let v2_router = super::v2::create_v2_router().with_state(state_for_v2.clone());
-        base_router = base_router.nest("/api/v2", v2_router);
-        tracing::info!("✅ V2 API enabled at /api/v2 (unified mode)");
-
-        // TD-MLOPS-1 slice 2: MLflow-compatible tracking wire, default OFF.
-        if super::mlflow::enabled() {
-            let mlflow_state = super::mlflow::MlflowState::new(
-                std::sync::Arc::new(
-                    crate::services::mlflow_run_store::SubstrateRunStoreFactory::new(
-                        state.document_service.clone(),
-                    ),
-                ),
-                state.model_registry_service.clone(),
-                state.data_dir.clone(),
-            );
-            let mlflow_router = super::mlflow::mlflow_routes().with_state(mlflow_state.clone());
-            base_router = base_router.nest("/api/2.0/mlflow", mlflow_router);
-            // TD-MLOPS-2: the traces v3 family mounts at /api/3.0/mlflow
-            // (same gate, same state, before the tenant/auth layers).
-            let traces_router =
-                super::mlflow::traces::traces_routes().with_state(mlflow_state.clone());
-            base_router = base_router.nest("/api/3.0/mlflow", traces_router);
-            let artifacts_router =
-                super::mlflow::artifacts_router().with_state(mlflow_state.clone());
-            // merge (not nest): the artifacts family carries its full
-            // absolute path and must combine with, not nest under, the base.
-            base_router = base_router.merge(artifacts_router);
-            // TD-MLOPS-3: the vendored stock MLflow UI at /mlflow-ui —
-            // statics + ajax-api aliases on the SAME base_router, BEFORE
-            // the tenant/auth layers, so a future OIDC middleware gates
-            // UI and API together (the mount-is-the-contract rule).
-            let ui_router = super::mlflow::ui::ui_mount_routes().with_state(mlflow_state);
-            base_router = base_router.nest("/mlflow-ui", ui_router);
-            // axum 0.8 nest: /mlflow-ui/ strips to "//" which neither the
-            // nested "/" route nor its fallback catches — serve index at
-            // the trailing-slash form directly.
-            base_router = base_router.route(
-                "/mlflow-ui/",
-                axum::routing::get(super::mlflow::ui::serve_index_route),
-            );
-            super::mlflow::ui::log_feature_status();
-            tracing::info!(
-                "✅ MLflow compatibility wire enabled at /api/2.0/mlflow (+ artifacts proxy)"
-            );
-        }
-
-        // Unmatched routes (incl. removed v1 surfaces) → canonical 404 + hint.
-        base_router = base_router.fallback(not_found_fallback);
-
-        // Add WebSocket streaming routes
-        let ws_state = super::websocket::WebSocketState::new();
-        let ws_routes = super::websocket::websocket_routes(ws_state);
-        base_router = base_router.nest("/ws", ws_routes);
-        tracing::info!("✅ WebSocket streaming enabled at /ws (unified mode)");
-
-        // Tenant extraction layer for unified mode. v2/v3 handlers require an
-        // `Extension<MiddlewareTenantContext>`; without this layer every
-        // `/api/v2` request 500s with "missing request extension". The
-        // multi-port path applies the same layer in `create_router`; the
-        // unified path must apply it too (it is NOT wrapped by the caller).
-        // The caller supplies the same deployment-derived policy used by the
-        // multi-port path. Environment overrides are applied once here.
-        let mut tenant_extractor =
-            TenantExtractor::with_config(tenant_config.apply_env_overrides());
-        if let Some(resolver) = &tenant_stable_id_resolver {
-            tenant_extractor = tenant_extractor.with_stable_id_resolver(resolver.clone());
-        }
-        let tenant_layer = middleware::from_fn_with_state(tenant_extractor, tenant_middleware);
-
-        // Auth layer — convergent with the multi-port `start_with_security`
-        // path. When the caller supplies a `SecurityCoordinator`, attach
-        // `auth_middleware_unified` so handlers that declare
-        // `Option<Extension<UnifiedUserContext>>` see Some(ctx) for
-        // authenticated requests. When `security_coordinator` is `None`
-        // (auth disabled by config), no layer is attached and the
-        // operator-gated handlers fall back to their `require_*_admin`
-        // single-node bypass. multi_server.rs gates the coordinator it
-        // passes by `rest_auth_enabled`, so this branch fires iff the
-        // operator explicitly enabled REST auth — matching the
-        // `start_with_security` gate at line 510.
-        let auth_layer = security_coordinator.clone().map(|coordinator| {
-            middleware::from_fn_with_state(
-                coordinator,
-                crate::network::auth::middleware::auth_middleware_unified,
-            )
-        });
-
-        // Layer order:
-        //   outermost: TraceLayer (sees every request, including unauth'd)
-        //   tenant_layer (needs auth-injected ctx for tenant resolution)
-        //   auth_layer  (injects UnifiedUserContext)
-        // Axum applies layers in reverse order, so auth runs first on
-        // the request path, then tenant, then handler.
-        use tower_http::trace::TraceLayer;
-        let mut router = base_router
-            .layer(middleware::from_fn(
-                crate::network::middleware::request_scope::rest_request_scope,
-            ))
-            .layer(tenant_layer);
-        if let Some(auth) = auth_layer {
-            router = router.layer(auth);
-            tracing::info!("🔒 Unified-port REST auth: ENABLED (auth_middleware_unified attached)");
-        } else {
-            tracing::info!(
-                "🔓 Unified-port REST auth: DISABLED (no security coordinator supplied)"
-            );
-        }
-        router.layer(TraceLayer::new_for_http())
+        Self::apply_rest_middleware_stack(
+            base_router,
+            &security_config,
+            security_coordinator,
+            tenant_stable_id_resolver,
+            max_size_bytes,
+            compression,
+            rate_limiter,
+        )
     }
 
     /// Start the REST server
@@ -1505,5 +1413,296 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn nested_v2_and_mlflow_routes_are_rate_limited_while_health_stays_exempt() {
+        use crate::network::middleware::rate_limit::{MiddlewareRateLimitConfig, RateLimitState};
+        use axum::extract::ConnectInfo;
+        use std::time::Duration;
+
+        let v2_router = Router::new().route("/collections", get(|| async { "v2-ok" }));
+        let mlflow_router = Router::new().route("/experiments/list", get(|| async { "mlflow-ok" }));
+        let assembled = Router::new()
+            .route("/health", get(|| async { "healthy" }))
+            .nest("/api/v2", v2_router)
+            .nest("/api/2.0/mlflow", mlflow_router);
+
+        let limiter = Arc::new(RateLimitState::new(MiddlewareRateLimitConfig {
+            enabled: true,
+            max_requests: 2,
+            window_duration: Duration::from_secs(60),
+            limit_health_endpoints: false,
+            global_max_requests: None,
+        }));
+
+        let router = RestServer::apply_rest_middleware_stack(
+            assembled,
+            &RestServerSecurityConfig::development(),
+            None,
+            None,
+            1024 * 1024,
+            false,
+            Some(limiter),
+        );
+
+        let peer = ConnectInfo(SocketAddr::from(([198, 51, 100, 10], 55123)));
+
+        let send = |uri: &'static str| {
+            let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(peer);
+            router.clone().oneshot(req)
+        };
+
+        // First two requests across nested /api/v2 and /api/2.0/mlflow consume the 2-req budget.
+        assert_eq!(
+            send("/api/v2/collections").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("/api/2.0/mlflow/experiments/list")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Third request to /api/v2 MUST be rejected with 429 Too Many Requests.
+        assert_eq!(
+            send("/api/v2/collections").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Fourth request to /api/2.0/mlflow MUST also be rejected with 429.
+        assert_eq!(
+            send("/api/2.0/mlflow/experiments/list")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Health endpoint stays exempt even after the IP's budget is exhausted.
+        assert_eq!(send("/health").await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn shared_middleware_stack_enforces_body_limit_request_id_failclosed_auth_and_header_trust()
+     {
+        use axum::routing::post;
+
+        let v2_router = Router::new()
+            .route("/echo", post(|body: String| async move { body }))
+            .route("/ping", get(|| async { "pong" }));
+        let assembled = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .nest("/api/v2", v2_router);
+
+        // 1. Body limit + request_id + strict tenant_header_trust (AuthenticatedOnly).
+        let mut cfg = RestServerSecurityConfig::development();
+        cfg.tenant.header_trust = proximadb_tenant::HeaderTrustPolicy::AuthenticatedOnly;
+        let router = RestServer::apply_rest_middleware_stack(
+            assembled.clone(),
+            &cfg,
+            None,
+            None,
+            16, // 16-byte limit
+            false,
+            None,
+        );
+
+        // Small body succeeds and carries X-Request-ID.
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/echo")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert!(
+            ok_resp.headers().contains_key("x-request-id"),
+            "response must carry x-request-id from request_id_middleware"
+        );
+
+        // Oversized body (> 16 bytes) rejected with 413 Payload Too Large.
+        let too_big = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/echo")
+                    .body(Body::from("0123456789abcdef_overflow"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Unauthenticated X-Tenant-ID claim rejected under VerifiedOnly header_trust.
+        let untrusted_tenant = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .header("X-Tenant-ID", "spoofed-tenant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untrusted_tenant.status(), StatusCode::FORBIDDEN);
+
+        // 2. Auth misconfigured (auth.enabled = true, security_coordinator = None) fails CLOSED (503) on /api/* while /health stays 200.
+        let mut misconfigured = RestServerSecurityConfig::development();
+        misconfigured.auth.enabled = true;
+        let fail_closed_router = RestServer::apply_rest_middleware_stack(
+            assembled,
+            &misconfigured,
+            None,
+            None,
+            1024,
+            false,
+            None,
+        );
+        let denied = fail_closed_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let health = fail_closed_router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn outer_cors_and_request_id_wrap_auth_failclosed_and_preflight() {
+        let assembled = Router::new().route("/health", get(|| async { "ok" })).nest(
+            "/api/v2",
+            Router::new().route("/ping", get(|| async { "pong" })),
+        );
+
+        // 1. Auth misconfigured (503 fail-closed) with production CORS whitelist:
+        //    - OPTIONS preflight MUST succeed (200) with CORS + X-Request-ID headers.
+        //    - Rejected GET (503) MUST still carry CORS + X-Request-ID headers.
+        let mut cfg = RestServerSecurityConfig::production_with_origins(vec![
+            "https://app.example.com".into(),
+        ]);
+        cfg.auth.enabled = true;
+        let fail_closed = RestServer::apply_rest_middleware_stack(
+            assembled.clone(),
+            &cfg,
+            None,
+            None,
+            1024,
+            false,
+            None,
+        );
+
+        let preflight = fail_closed
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .header("Access-Control-Request-Method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight.status(),
+            StatusCode::OK,
+            "CORS OPTIONS preflight must be handled outside auth/fail-closed layers"
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        assert!(preflight.headers().contains_key("x-request-id"));
+
+        let denied_503 = fail_closed
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            denied_503
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com"),
+            "503 auth-misconfigured response must still carry CORS headers"
+        );
+        assert!(
+            denied_503.headers().contains_key("x-request-id"),
+            "503 auth-misconfigured response must still carry x-request-id"
+        );
+
+        // 2. Real auth enabled (401 Unauthorized) with CORS whitelist:
+        //    401 response MUST carry both CORS + X-Request-ID headers.
+        let coordinator = Arc::new(
+            SecurityCoordinator::from_config(build_api_key_security_config())
+                .await
+                .unwrap(),
+        );
+        let auth_router = RestServer::apply_rest_middleware_stack(
+            assembled,
+            &cfg,
+            Some(coordinator),
+            None,
+            1024,
+            false,
+            None,
+        );
+        let denied_401 = auth_router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/ping")
+                    .header("Origin", "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_401.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied_401
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com"),
+            "401 response must still carry CORS headers"
+        );
+        assert!(
+            denied_401.headers().contains_key("x-request-id"),
+            "401 response must still carry x-request-id"
+        );
     }
 }

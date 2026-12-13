@@ -296,8 +296,14 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let s = self.take(N)?;
+        s.try_into()
+            .map_err(|_| anyhow::anyhow!("key_codec: expected {} bytes", N))
+    }
+
     fn byte(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        Ok(self.take_array::<1>()?[0])
     }
 
     /// Read an escaped, `0x00`-terminated field: `0x00 0xFF` unescapes to `0x00`,
@@ -349,23 +355,22 @@ impl<'a> Reader<'a> {
             }
             ProximaType::Int16 => {
                 self.expect_tag(TAG_SINT)?;
-                let u = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) ^ 0x8000;
+                let u = u16::from_be_bytes(self.take_array::<2>()?) ^ 0x8000;
                 Ok(ProximaValue::Int16(u as i16))
             }
             ProximaType::Int32 => {
                 self.expect_tag(TAG_SINT)?;
-                let u = u32::from_be_bytes(self.take(4)?.try_into().unwrap()) ^ 0x8000_0000;
+                let u = u32::from_be_bytes(self.take_array::<4>()?) ^ 0x8000_0000;
                 Ok(ProximaValue::Int32(u as i32))
             }
             ProximaType::Int64 => {
                 self.expect_tag(TAG_SINT)?;
-                let u =
-                    u64::from_be_bytes(self.take(8)?.try_into().unwrap()) ^ 0x8000_0000_0000_0000;
+                let u = u64::from_be_bytes(self.take_array::<8>()?) ^ 0x8000_0000_0000_0000;
                 Ok(ProximaValue::Int64(u as i64))
             }
             ProximaType::Date => {
                 self.expect_tag(TAG_SINT)?;
-                let u = u32::from_be_bytes(self.take(4)?.try_into().unwrap()) ^ 0x8000_0000;
+                let u = u32::from_be_bytes(self.take_array::<4>()?) ^ 0x8000_0000;
                 Ok(ProximaValue::Date(u as i32))
             }
             ProximaType::Time(_) => {
@@ -384,24 +389,24 @@ impl<'a> Reader<'a> {
             ProximaType::UInt16 => {
                 self.expect_tag(TAG_UINT)?;
                 Ok(ProximaValue::UInt16(u16::from_be_bytes(
-                    self.take(2)?.try_into().unwrap(),
+                    self.take_array::<2>()?,
                 )))
             }
             ProximaType::UInt32 => {
                 self.expect_tag(TAG_UINT)?;
                 Ok(ProximaValue::UInt32(u32::from_be_bytes(
-                    self.take(4)?.try_into().unwrap(),
+                    self.take_array::<4>()?,
                 )))
             }
             ProximaType::UInt64 => {
                 self.expect_tag(TAG_UINT)?;
                 Ok(ProximaValue::UInt64(u64::from_be_bytes(
-                    self.take(8)?.try_into().unwrap(),
+                    self.take_array::<8>()?,
                 )))
             }
             ProximaType::Float16 | ProximaType::Float32 => {
                 self.expect_tag(TAG_FLOAT)?;
-                let enc = u32::from_be_bytes(self.take(4)?.try_into().unwrap());
+                let enc = u32::from_be_bytes(self.take_array::<4>()?);
                 let bits = if enc & 0x8000_0000 != 0 {
                     enc ^ 0x8000_0000
                 } else {
@@ -416,7 +421,7 @@ impl<'a> Reader<'a> {
             }
             ProximaType::Float64 => {
                 self.expect_tag(TAG_FLOAT)?;
-                let enc = u64::from_be_bytes(self.take(8)?.try_into().unwrap());
+                let enc = u64::from_be_bytes(self.take_array::<8>()?);
                 let bits = if enc & 0x8000_0000_0000_0000 != 0 {
                     enc ^ 0x8000_0000_0000_0000
                 } else {
@@ -442,11 +447,11 @@ impl<'a> Reader<'a> {
             }
             ProximaType::Uuid => {
                 self.expect_tag(TAG_UUID)?;
-                Ok(ProximaValue::Uuid(self.take(16)?.try_into().unwrap()))
+                Ok(ProximaValue::Uuid(self.take_array::<16>()?))
             }
             ProximaType::ULID => {
                 self.expect_tag(TAG_ULID)?;
-                Ok(ProximaValue::ULID(self.take(16)?.try_into().unwrap()))
+                Ok(ProximaValue::ULID(self.take_array::<16>()?))
             }
             other => bail!("key_codec: {:?} is not a decodable key component", other),
         }
@@ -454,7 +459,7 @@ impl<'a> Reader<'a> {
 
     fn read_temporal(&mut self, ctor: impl Fn(i64) -> ProximaValue) -> Result<ProximaValue> {
         self.expect_tag(TAG_SINT)?;
-        let u = u64::from_be_bytes(self.take(8)?.try_into().unwrap()) ^ 0x8000_0000_0000_0000;
+        let u = u64::from_be_bytes(self.take_array::<8>()?) ^ 0x8000_0000_0000_0000;
         Ok(ctor(u as i64))
     }
 }

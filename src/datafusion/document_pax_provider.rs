@@ -334,7 +334,7 @@ impl TableProvider for DocumentPaxPushdownProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -603,7 +603,7 @@ mod tests {
             &self,
             _c: &str,
             _d: u32,
-            _t: Option<&str>,
+            _t: proximadb_tenant::RequestTenant<'_>,
             _p: &[String],
         ) -> anyhow::Result<()> {
             Ok(())
@@ -671,7 +671,7 @@ mod tests {
             &self,
             _c: &str,
             _d: u32,
-            _t: Option<&str>,
+            _t: proximadb_tenant::RequestTenant<'_>,
             _p: &[String],
         ) -> anyhow::Result<()> {
             unreachable!("read-only test route")

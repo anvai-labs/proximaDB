@@ -334,7 +334,7 @@ pub async fn create_table(
     Path(catalog): Path<String>,
     Json(req): Json<CreateTableRequest>,
 ) -> ApiResult<Json<CreateTableResponse>> {
-    let _operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
+    let operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
     info!(
         "Creating table: {}.{}.{}",
         catalog,
@@ -348,11 +348,22 @@ pub async fn create_table(
         .await
         .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog, e)))?;
 
-    let schema = req
+    let mut schema = req
         .schema
         .as_ref()
         .ok_or_else(|| ApiError::InvalidArgument("Table schema is required".to_string()))
         .and_then(convert_table_schema_from_proto)?;
+    // TD-METERDIR-1 step 14: an operator-authenticated request creates the row
+    // for the operator. Everything a client may not set is stripped with the
+    // catalog's own rule for the Iceberg REST surface: `owner` and `tags` are
+    // ownership whoever sent them, so a request carrying `tenant:acme` in its
+    // tags must not make the row acme's. The row then names its creator and
+    // keeps no owner: by step 10 a row with no owner is the operator's, and an
+    // operator's identity is not a tenant, which is what `owner` is read as.
+    schema.properties = proximadb_catalog::table_properties::properties_for_operator_create(
+        schema.properties,
+        &operator,
+    );
     let identifier = TableIdentifier::new(req.namespace.clone(), req.name.clone());
 
     let created_schema = catalog

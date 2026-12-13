@@ -2,23 +2,36 @@
 //!
 //! A catalog entry's table properties carry, besides user settings, the record
 //! of a collection (`asset.*`, `collection.*`, `vector.*`, `stats.*`, `owner`,
-//! `tags`). Those are written only by the collection writer; client-facing
-//! table creation (SQL DDL, the Iceberg REST catalog) must never set them.
-//! [`COLLECTION_PROVENANCE_PROPERTY`] marks an entry written by the collection
-//! writer, and is itself reserved.
+//! `tags`) and the name of the operator a row was created for
+//! ([`CREATED_BY_PROPERTY`]). Those are written only by the system;
+//! client-facing table creation (SQL DDL, the Iceberg REST catalog) must
+//! never set them. [`COLLECTION_PROVENANCE_PROPERTY`] marks an entry written
+//! by the collection writer, and is itself reserved.
+//!
+//! `tags` is reserved because a `tenant:<id>` tag is ownership, exactly as
+//! `owner` is with the isolation flag (`proximadb_tenant::collection_owner`).
 
 use std::collections::HashMap;
+
+/// Stable collection identity stored on a catalog row, including adopted DDL rows.
+pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
 
 /// Set on every catalog entry the collection writer creates or updates.
 pub const COLLECTION_PROVENANCE_PROPERTY: &str = "collection.provenance";
 /// The only value of [`COLLECTION_PROVENANCE_PROPERTY`].
 pub const COLLECTION_PROVENANCE_VALUE: &str = "collection-service";
 
+/// Names the operator on whose behalf a row was created (TD-METERDIR-1 step
+/// 14). The storage listing reads it as "the operator created this row", so a
+/// tenant that could set it would move its own bytes to the operator's line:
+/// it is reserved, a client never sets it.
+pub const CREATED_BY_PROPERTY: &str = "created_by";
+
 /// Key prefixes reserved for system-written table properties.
 pub const RESERVED_TABLE_PROPERTY_PREFIXES: &[&str] =
     &["asset.", "collection.", "vector.", "stats."];
 /// Exact keys reserved for system-written table properties.
-pub const RESERVED_TABLE_PROPERTY_KEYS: &[&str] = &["owner", "tags"];
+pub const RESERVED_TABLE_PROPERTY_KEYS: &[&str] = &["owner", "tags", CREATED_BY_PROPERTY];
 
 /// Whether `key` is a system-written table property a client may not set.
 /// Compared case-insensitively.
@@ -74,6 +87,25 @@ pub fn ensure_no_reserved_table_properties(
     )
 }
 
+/// The properties of a row an operator-authenticated request creates through
+/// the operator catalog API (TD-METERDIR-1 step 14).
+///
+/// Everything a client may not set is stripped with the Iceberg REST surface's
+/// rule, not refused: this API converts a client-supplied schema, and the
+/// request's `owner` and `tags` are ownership whoever sent them. The row then
+/// names its creator in [`CREATED_BY_PROPERTY`], which replaces anything the
+/// request carried under that key. The row keeps no owner: by TD-METERDIR-1
+/// step 10 a row with no owner is the operator's, and an operator's identity
+/// is not a tenant, which is what `owner` is read as.
+pub fn properties_for_operator_create(
+    properties: HashMap<String, String>,
+    operator: &str,
+) -> HashMap<String, String> {
+    let mut properties = without_reserved_table_properties(properties);
+    properties.insert(CREATED_BY_PROPERTY.to_string(), operator.to_string());
+    properties
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +121,7 @@ mod tests {
             "stats.row_count",
             "owner",
             " TAGS ",
+            "Created_By",
         ] {
             assert!(is_reserved_table_property(key), "{key}");
         }
@@ -99,11 +132,60 @@ mod tests {
         props.insert("engine".to_string(), "x".to_string());
         assert!(ensure_no_reserved_table_properties(&props).is_ok());
         props.insert("collection.id".to_string(), "1".to_string());
-        assert!(ensure_no_reserved_table_properties(&props).is_err());
+        // The SQL door names every reserved key the request carried.
+        let refused = ensure_no_reserved_table_properties(&props).unwrap_err();
+        assert!(refused.to_string().contains("collection.id"), "{refused}");
         // The Iceberg surface STRIPS the same keys instead of refusing them
         // (see the helper's doc): a Spark create carrying `owner` must
         // succeed with `owner` dropped, keeping the client's own keys.
         let stripped = without_reserved_table_properties(props);
         assert_eq!(stripped.keys().collect::<Vec<_>>(), vec!["engine"]);
+    }
+
+    /// The SQL door refuses `created_by`: a tenant that could set it would
+    /// move its own bytes to the operator's line in the storage listing.
+    #[test]
+    fn created_by_cannot_be_set_through_sql() {
+        let mut props = HashMap::new();
+        props.insert(CREATED_BY_PROPERTY.to_string(), "operator".to_string());
+        let refused = ensure_no_reserved_table_properties(&props).unwrap_err();
+        assert!(
+            refused.to_string().contains(CREATED_BY_PROPERTY),
+            "{refused}"
+        );
+        // The Iceberg door strips it.
+        assert!(!without_reserved_table_properties(props).contains_key(CREATED_BY_PROPERTY));
+    }
+
+    /// TD-METERDIR-1 step 14: a row the operator catalog API creates carries
+    /// no ownership, whatever the request sent, and names its creator.
+    #[test]
+    fn an_operator_created_row_carries_no_ownership_and_names_its_creator() {
+        let properties = HashMap::from([
+            ("owner".to_string(), "acme".to_string()),
+            (
+                "tags".to_string(),
+                "tenant:acme,tenant_isolated:true".to_string(),
+            ),
+            ("collection.id".to_string(), "7".to_string()),
+            ("workload_profile".to_string(), "analytics".to_string()),
+            (CREATED_BY_PROPERTY.to_string(), "acme".to_string()),
+        ]);
+
+        let prepared = properties_for_operator_create(properties, "admin@example.com");
+
+        let mut keys = prepared.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![CREATED_BY_PROPERTY, "workload_profile"],
+            "ownership and reserved keys are dropped, the client's own keys stay"
+        );
+        assert_eq!(
+            prepared.get(CREATED_BY_PROPERTY).map(String::as_str),
+            Some("admin@example.com"),
+            "the creator is the authenticated operator, never what the request said"
+        );
+        assert!(is_reserved_table_property(CREATED_BY_PROPERTY));
     }
 }

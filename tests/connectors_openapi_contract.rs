@@ -286,6 +286,7 @@ async fn hadoop_fetch_next_page_posts_v2_records_scan() {
             statistics: SplitStatistics::default(),
             locality: proximadb::storage::formats::SplitLocality::default(),
             object_size: None,
+            etag: None,
         },
         length: 0,
         locations: vec!["localhost".to_string()],
@@ -328,6 +329,7 @@ fn build_hadoop_reader(server: &MockServer, collection: &str) -> ProximaRecordRe
             statistics: SplitStatistics::default(),
             locality: proximadb::storage::formats::SplitLocality::default(),
             object_size: None,
+            etag: None,
         },
         length: 0,
         locations: vec!["localhost".to_string()],
@@ -368,7 +370,7 @@ async fn hadoop_next_record_drains_records_in_order() {
     assert!(!reader.next_record());
 
     // The mock is hit exactly once — single page drained from buffer.
-    assert_eq!(mock.hits_async().await, 1);
+    assert_eq!(mock.calls_async().await, 1);
 }
 
 #[tokio::test]

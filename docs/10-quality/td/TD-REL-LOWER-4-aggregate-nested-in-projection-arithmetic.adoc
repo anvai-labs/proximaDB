@@ -8,7 +8,7 @@
 | Status | **Partial: aggregates nested in projection *arithmetic* (`sum(x)/sum(y)`, `100.0*sum(case…)/sum(…)`) are hoisted into `Aggregate` slots (#1026, 2026-07-15); open: aggregates nested inside CASE or a scalar function at the projection top level still decline (`Unsupported("aggregate nested inside an unsupported projection expression")`, verified 2026-10-15).**
 | Priority | P2 — the "aggregate ratio / market-share" shape is common ANSI SQL; broad TPC-DS fan-out
 | Component | `crates/query/proximadb-relational-frontend` (`lower_projection_with_aggregates`, `lower_agg_projection_expr`, `remap_group_key_refs`)
-| Relates to | link:TD-REL-LOWER-5-general-subquery-unnesting-pass.adoc[TD-REL-LOWER-5] (Q2/Q11/Q17/Q18/Q20 subquery shapes split out), link:TD-REL-LOWER-6-disjunction-shared-equi-key-cross-join.adoc[TD-REL-LOWER-6] / link:TD-REL-LOWER-7-nway-comma-join-connectivity-reorder.adoc[TD-REL-LOWER-7] (Q8/Q9/Q19 cross joins)
+| Relates to | link:archive/TD-REL-LOWER-5-general-subquery-unnesting-pass.adoc[TD-REL-LOWER-5] (Q2/Q11/Q17/Q18/Q20 subquery shapes split out), link:archive/TD-REL-LOWER-6-disjunction-shared-equi-key-cross-join.adoc[TD-REL-LOWER-6] / link:archive/TD-REL-LOWER-7-nway-comma-join-connectivity-reorder.adoc[TD-REL-LOWER-7] (Q8/Q9/Q19 cross joins)
 |===
 
 == History (shipped)

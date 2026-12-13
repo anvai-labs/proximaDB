@@ -7,7 +7,7 @@
 == Status
 
 Accepted (2026-05-17); **implementation retired as non-functional by
-link:../../10-quality/td/TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10] (Done 2026-09-01, #1721).**
+link:../../10-quality/td/archive/TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10] (Done 2026-09-01, #1721).**
 `OltpCatalog` is kept only as an opt-in `oltp-catalog` module; it is not a working catalog
 backend. Reviving SQL-backed catalog support is new feature work and would re-open this decision.
 

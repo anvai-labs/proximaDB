@@ -7,7 +7,7 @@
 | Field | Value
 | Status | **Done (2026-07-30).** Boundary guard wired into CI and all six remediation phases B0–B5 landed: neutral `StoragePoolClass`, neutralized DR billing fields, `consumption_metrics` rename, dormant GTM surfaces removed (`2920b5c20`, `3c3d305de`, `0af86bd33`, #1334, #1337).
 | Component | `scripts/check_oss_boundary.py`, `crates/foundation/proximadb-catalog-schema`, `crates/control/proximadb-catalog`, `src/metrics/consumption_metrics.rs`
-| Relates to | link:adr/ADR-060-commercial-rust-crate-extension-seam-open-core.adoc[ADR-060], link:adr/ADR-084-oss-commercial-placement-worm-and-distribution.adoc[ADR-084], link:../10-quality/td/TD-OSS-1-proximadb-tenant-mechanism-vs-policy-audit.adoc[TD-OSS-1], link:../10-quality/td/TD-OSS-2-ai-bi-surface-boundary-classification.adoc[TD-OSS-2], link:OUTGRESS_KOU_MULTICLOUD_COST_MODEL_2026_06_21.adoc[KOU cost model] (overlap: KOU meter vs pricing split)
+| Relates to | link:adr/ADR-060-commercial-rust-crate-extension-seam-open-core.adoc[ADR-060], link:adr/ADR-084-oss-commercial-placement-worm-and-distribution.adoc[ADR-084], link:../10-quality/td/archive/TD-OSS-1-proximadb-tenant-mechanism-vs-policy-audit.adoc[TD-OSS-1], link:../10-quality/td/archive/TD-OSS-2-ai-bi-surface-boundary-classification.adoc[TD-OSS-2], link:OUTGRESS_KOU_MULTICLOUD_COST_MODEL_2026_06_21.adoc[KOU cost model] (overlap: KOU meter vs pricing split)
 |===
 
 == History

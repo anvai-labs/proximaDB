@@ -9,7 +9,7 @@
 |===
 | Status | **Partial: identity model + shared `parse_authorization` + `resolve_request_identity` orchestrator shipped and adopted by Arrow Flight (#1339, #1340, #1341, #1343); pgwire's SCRAM path now also resolves through it (TD-PGWIRE-AUTH-1); open: gRPC and REST full orchestrator adoption via a pre-authenticated-context entry point (§6).**
 | Component | `crates/foundation/proximadb-tenant` (`identity_trust.rs`); `src/security/request_identity.rs`; `src/network/{grpc,rest,arrow_ipc,postgres}`
-| Relates to | link:TD-TENANT-1-header-trust-policy.adoc[TD-TENANT-1], link:TD-ABAC-8-foundation-identity-carrier.adoc[TD-ABAC-8], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: L0.3 "all four surfaces adopt `resolve_request_identity`" is the same residual)
+| Relates to | link:TD-TENANT-1-header-trust-policy.adoc[TD-TENANT-1], link:archive/TD-ABAC-8-foundation-identity-carrier.adoc[TD-ABAC-8], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: L0.3 "all four surfaces adopt `resolve_request_identity`" is the same residual)
 |===
 
 == History (shipped)

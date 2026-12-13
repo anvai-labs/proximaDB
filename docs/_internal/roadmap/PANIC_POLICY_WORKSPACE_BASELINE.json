@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-10-26T12:48:10Z",
+  "generated_at_utc": "2026-12-09T02:30:44Z",
   "modules": {
     "proximadb-abac": {
       "expect": 1,
@@ -80,10 +80,10 @@
       "unwrap": 0
     },
     "proximadb-catalog": {
-      "expect": 5,
+      "expect": 0,
       "path": "crates/control/proximadb-catalog",
-      "total": 156,
-      "unwrap": 151
+      "total": 8,
+      "unwrap": 8
     },
     "proximadb-catalog-introspection": {
       "expect": 0,
@@ -112,8 +112,8 @@
     "proximadb-cks-local": {
       "expect": 0,
       "path": "crates/storage/proximadb-cks-local",
-      "total": 11,
-      "unwrap": 11
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-cks-objectstore": {
       "expect": 0,
@@ -172,8 +172,8 @@
     "proximadb-data-model": {
       "expect": 0,
       "path": "crates/foundation/proximadb-data-model",
-      "total": 12,
-      "unwrap": 12
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-distance-kernel": {
       "expect": 0,
@@ -227,12 +227,6 @@
       "expect": 7,
       "path": "crates/modalities/proximadb-embedding",
       "total": 7,
-      "unwrap": 0
-    },
-    "proximadb-encoding-types": {
-      "expect": 0,
-      "path": "crates/foundation/proximadb-encoding-types",
-      "total": 0,
       "unwrap": 0
     },
     "proximadb-engine-core": {
@@ -293,12 +287,6 @@
       "expect": 3,
       "path": "crates/modalities/proximadb-graph",
       "total": 3,
-      "unwrap": 0
-    },
-    "proximadb-graph-arrow": {
-      "expect": 0,
-      "path": "crates/query/proximadb-graph-arrow",
-      "total": 0,
       "unwrap": 0
     },
     "proximadb-graph-engine-traits": {
@@ -760,8 +748,8 @@
     "proximadb-storage-common": {
       "expect": 3,
       "path": "crates/storage/proximadb-storage-common",
-      "total": 12,
-      "unwrap": 9
+      "total": 9,
+      "unwrap": 6
     },
     "proximadb-storage-encryption": {
       "expect": 0,
@@ -900,18 +888,12 @@
       "path": "crates/horizontal/proximadb-write-intent",
       "total": 0,
       "unwrap": 0
-    },
-    "quantization": {
-      "expect": 0,
-      "path": "crates/contracts/quantization",
-      "total": 0,
-      "unwrap": 0
     }
   },
   "scope": "workspace",
   "totals": {
-    "expect": 100,
-    "total": 312,
-    "unwrap": 212
+    "expect": 95,
+    "total": 138,
+    "unwrap": 43
   }
 }

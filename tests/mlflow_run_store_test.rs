@@ -16,7 +16,9 @@ async fn substrate_run_store_passes_port_conformance() {
     let document = Arc::new(DocumentService::new(engine));
     let store = SubstrateRunStore::for_tenant(document, "default").unwrap();
 
-    proximadb_catalog::run_store::conformance_tests::port_conformance(&store).await;
+    proximadb_catalog::run_store::conformance_tests::port_conformance(&store)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

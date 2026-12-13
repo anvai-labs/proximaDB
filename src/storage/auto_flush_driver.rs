@@ -46,9 +46,7 @@ use crate::index::AxisManager;
 use crate::metrics::wal_flush_metrics;
 use crate::storage::flush_materializer::materialize_collection;
 use crate::storage::persistence::write_ahead_log::flush_policy::FlushPolicy;
-use crate::storage::persistence::write_ahead_log::{
-    get_global_write_buffer_behavior, list_collections_from_catalog,
-};
+use crate::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
 use crate::storage::write_fence::StorageWriteFence;
 
 /// Background driver that materializes unflushed memtable data to SST on the
@@ -136,7 +134,9 @@ impl AutoFlushDriver {
         let (budget, high, critical) = self.policy.budget_gauges();
         // Catalog is the metadata authority (engine / dimension / path / tenant) —
         // the same source flush_memtable_to_storage resolves each plan from.
-        let catalog = list_collections_from_catalog().await;
+        // Resolved per collection, by id, and only for a collection whose
+        // policy verdict is to flush (below): the tick no longer walks the
+        // whole catalog whenever any collection holds unflushed data.
         let mut pending = tokio::task::JoinSet::new();
 
         for collection_id in &collections {
@@ -164,18 +164,20 @@ impl AutoFlushDriver {
             }
 
             // TD-FLUSH-8: the catalog is the identity authority — a WAL id MUST
-            // be catalog-resolvable. The bulk list (now `["default"]`-fallback
-            // aware) is the fast path; on a miss, fall back to the per-id
-            // resolver, which additionally has the `resolve_table` fast-path
-            // the write path trusts. Only when BOTH miss is the invariant
-            // violated — escalate loudly (metric + error) instead of spinning
-            // silently at WARN: a permanently unflushable collection is a
-            // durability incident (its unflushed window grows without bound).
-            let resolved_fallback = match catalog
-                .iter()
-                .find(|meta| &meta.collection.id == collection_id)
+            // be catalog-resolvable. The by-id lookup (falling back to the
+            // `["default"]`-aware walk) is the fast path; on a miss, fall back
+            // to the per-id resolver, which additionally has the
+            // `resolve_table` fast-path the write path trusts. Only when BOTH
+            // miss is the invariant violated — escalate loudly (metric +
+            // error) instead of spinning silently at WARN: a permanently
+            // unflushable collection is a durability incident (its unflushed
+            // window grows without bound).
+            let resolved_fallback = match crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+                collection_id,
+            )
+            .await
             {
-                Some(meta) => Some(meta.clone()),
+                Some(meta) => Some(meta),
                 None => {
                     crate::storage::persistence::write_ahead_log::resolve_collection_meta_from_catalog(
                         collection_id,

@@ -82,6 +82,29 @@ migration and superseded WAL-heap plans are reference history only.
 * link:planning/TD_110_OLTP_OLAP_HTAP_STORAGE_AND_CONSTRAINTS_PLAN_2026_06_04.adoc[TD_110_OLTP_OLAP_HTAP_STORAGE_AND_CONSTRAINTS_PLAN_2026_06_04]
 * link:planning/WORKSPACE_REFACTOR_PLAN_2026_05_07.adoc[WORKSPACE_REFACTOR_PLAN_2026_05_07]
 
+== Superseded design specs, reviews and decomposition memos (archived 2026-12-08)
+
+Archived from `docs/12-design/` once superseded by ADR-052, ADR-062, ADR-0083, ADR-096, ADR-097,
+ADR-098, ADR-099, and `docs/SUPPORTED_SURFACE.adoc`:
+
+* Superseded direction & OLAP/vector/catalog designs:
+  link:planning/DATA_AI_PLATFORM_ARCHITECTURE_ANCHOR_2026_05_12.adoc[DATA_AI_PLATFORM_ARCHITECTURE_ANCHOR],
+  link:planning/COMPETITIVE_OLTP_OLAP_MPP_TRAJECTORY_2026_05_20.adoc[COMPETITIVE_OLTP_OLAP_MPP_TRAJECTORY],
+  link:planning/NATIVE_OLAP_ENGINE_BLUEPRINT_2026_06_22.adoc[NATIVE_OLAP_ENGINE_BLUEPRINT],
+  link:planning/NATIVE_OLAP_8ENGINE_COMPARATIVE_STUDY_2026_06_22.adoc[NATIVE_OLAP_8ENGINE_COMPARATIVE_STUDY],
+  link:planning/VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD],
+  link:planning/CATALOG_OBJECT_STORE_DESIGN_REVIEW_2026_07_14.adoc[CATALOG_OBJECT_STORE_DESIGN_REVIEW],
+  link:planning/CATALOG_OID_MIGRATION_2026_06_27.adoc[CATALOG_OID_MIGRATION],
+  link:planning/PAX_SPEC_THOUGHT_EXPERIMENTS_2026_10.adoc[PAX_SPEC_THOUGHT_EXPERIMENTS],
+  link:planning/SUPPORTED_SURFACES.adoc[SUPPORTED_SURFACES (historical snapshot)].
+* Point-in-time reviews, audits, and decomposition memos:
+  `planning/ROOT_CRATE_DECOMPOSITION_*.adoc` (7 files),
+  link:planning/EMBEDDING_PRECISION_BRIDGE_BINCODE_MEMO_2026_05_23.adoc[EMBEDDING_PRECISION_BRIDGE_BINCODE_MEMO],
+  link:planning/EMBEDDING_PRECISION_INT3_FOLLOWUP_MEMO_2026_05_23.adoc[EMBEDDING_PRECISION_INT3_FOLLOWUP_MEMO],
+  link:planning/LEASE_FENCE_REREVIEW_AND_A6_TD_2026_06_25.adoc[LEASE_FENCE_REREVIEW_AND_A6_TD],
+  link:planning/NON_AXIS_INDEX_MIGRATION_AUDIT_2026_05_27.adoc[NON_AXIS_INDEX_MIGRATION_AUDIT],
+  link:planning/QUANTIZATION_KERNEL_SPLIT_2026_06_22.adoc[QUANTIZATION_KERNEL_SPLIT].
+
 == Measurement artifacts
 
 * link:evidence/P24_DELETION_READER_REVIEW_2026_10_26.adoc[P2.4 reader review and validation]
@@ -105,6 +128,9 @@ cited proof, not unrelated operational documentation or stable TD/ADR contracts.
 * link:evidence/INTEGRATION_RECONCILIATION_2026_10_26.adoc[Post-consolidation integration: #2248/#2251 closure and active-lane handoff]
 
 * link:evidence/INTEGRATION_RECONCILIATION_2026_10_28.adoc[October 28: publication, reservation and E1 merged slices; active worktree reconciliation]
+* link:evidence/TRACKER_ARCHIVE_2026_11.adoc[October–November 2026 tracker completion chronicle, local validation checkpoints, and historical branch inventory]
+* link:evidence/TD_SEAM_14_S0_AUDIT_2026_11_09.md[TD-SEAM-14 S0 baseline audit (2026-11-09)]
+* `evidence/runtime-evidence/` (7 dated June–July 2026 runtime trace artifacts moved from `docs/12-design/runtime-evidence/`).
 
 == Research evidence
 

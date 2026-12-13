@@ -14,17 +14,25 @@ use serde::{Deserialize, Serialize};
 use super::job::{DiscoveryJob, DiscoveryJobStatus};
 use proximadb_kernel::time::now_unix_ms;
 
-const REGISTRY_SCHEMA_VERSION: u32 = 1;
+// v2 stores resolved collection ids. The v1 REST route stored the raw
+// URL token, which could be a name even when it looked like an id.
+const REGISTRY_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedRegistry {
+    #[serde(default)]
     schema_version: u32,
     jobs: Vec<DiscoveryJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quarantined_jobs: Vec<DiscoveryJob>,
 }
 
 /// Durable registry of discovery jobs keyed by `job_id`.
 pub struct DiscoveryRegistry {
     jobs: DashMap<String, DiscoveryJob>,
+    // Preserve original evidence across rewrites, outside all active job
+    // lookups, scheduling, coalescing and drift-baseline calculations.
+    quarantined_jobs: Vec<DiscoveryJob>,
     persistence: Option<RegistryPersistence>,
 }
 
@@ -40,6 +48,7 @@ impl Default for DiscoveryRegistry {
     fn default() -> Self {
         Self {
             jobs: DashMap::new(),
+            quarantined_jobs: Vec::new(),
             persistence: None,
         }
     }
@@ -51,33 +60,52 @@ impl DiscoveryRegistry {
         Self::default()
     }
 
+    /// Both persistence backends pass through the same version boundary.
+    /// A current lookup cannot prove who owned a name when v1 accepted it.
+    /// Keep every such job for inspection, including completed jobs whose
+    /// results would otherwise become visible to a different tenant.
+    fn restore(&mut self, bytes: &[u8], source: &str) {
+        let persisted = match serde_json::from_slice::<PersistedRegistry>(bytes) {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                tracing::warn!(source, %err, "DiscoveryRegistry: corrupt snapshot; starting empty");
+                return;
+            }
+        };
+        self.quarantined_jobs = persisted.quarantined_jobs;
+        for job in persisted.jobs {
+            if persisted.schema_version == REGISTRY_SCHEMA_VERSION && job.has_canonical_target() {
+                self.jobs.insert(job.job_id.clone(), job);
+            } else {
+                self.quarantined_jobs.push(job);
+            }
+        }
+        if !self.quarantined_jobs.is_empty() {
+            tracing::warn!(
+                source,
+                schema_version = persisted.schema_version,
+                count = self.quarantined_jobs.len(),
+                "DiscoveryRegistry: quarantined jobs with unverified collection targets"
+            );
+        }
+        tracing::info!(
+            source,
+            count = self.jobs.len(),
+            "DiscoveryRegistry: loaded jobs"
+        );
+    }
+
     /// Registry that auto-persists to `path` on every mutation, recovering
     /// prior jobs if the file exists and is valid. Corrupt/missing files start
     /// empty (the next mutation overwrites them).
     pub fn load_or_create_at(path: PathBuf) -> Self {
-        let registry = Self {
-            jobs: DashMap::new(),
+        let mut registry = Self {
             persistence: Some(RegistryPersistence::Local(path.clone())),
+            ..Self::default()
         };
 
         match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<PersistedRegistry>(&bytes) {
-                Ok(persisted) => {
-                    tracing::info!(
-                        "DiscoveryRegistry: loaded {} jobs from {}",
-                        persisted.jobs.len(),
-                        path.display()
-                    );
-                    for job in persisted.jobs {
-                        registry.jobs.insert(job.job_id.clone(), job);
-                    }
-                }
-                Err(err) => tracing::warn!(
-                    "DiscoveryRegistry: file at {} is corrupt ({}); starting empty",
-                    path.display(),
-                    err
-                ),
-            },
+            Ok(bytes) => registry.restore(&bytes, &path.to_string_lossy()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => tracing::debug!(
                 "DiscoveryRegistry: no existing file at {}; starting empty",
                 path.display()
@@ -120,32 +148,16 @@ impl DiscoveryRegistry {
                 }
             }
         });
-        let registry = Self {
-            jobs: DashMap::new(),
+        let mut registry = Self {
             persistence: Some(RegistryPersistence::ObjectStore {
                 url: url.clone(),
                 writer,
             }),
+            ..Self::default()
         };
         if filesystem.exists(&url).await? {
             match filesystem.read(&url).await {
-                Ok(bytes) => match serde_json::from_slice::<PersistedRegistry>(&bytes) {
-                    Ok(persisted) => {
-                        tracing::info!(
-                            "DiscoveryRegistry: loaded {} jobs from {}",
-                            persisted.jobs.len(),
-                            url
-                        );
-                        for job in persisted.jobs {
-                            registry.jobs.insert(job.job_id.clone(), job);
-                        }
-                    }
-                    Err(err) => tracing::warn!(
-                        "DiscoveryRegistry: object at {} is corrupt ({}); starting empty",
-                        url,
-                        err
-                    ),
-                },
+                Ok(bytes) => registry.restore(&bytes, &url),
                 Err(err) => tracing::warn!(
                     "DiscoveryRegistry: cannot read {} ({}); starting empty",
                     url,
@@ -234,6 +246,7 @@ impl DiscoveryRegistry {
         let persisted = PersistedRegistry {
             schema_version: REGISTRY_SCHEMA_VERSION,
             jobs: self.jobs.iter().map(|e| e.value().clone()).collect(),
+            quarantined_jobs: self.quarantined_jobs.clone(),
         };
         match persistence {
             RegistryPersistence::Local(path) => {
@@ -283,7 +296,7 @@ mod tests {
     #[test]
     fn schedule_then_claim_transitions_to_running() {
         let reg = DiscoveryRegistry::new();
-        let job = reg.schedule(DiscoveryJob::new("c1", DiscoveryJobKind::Dedup));
+        let job = reg.schedule(DiscoveryJob::new("7", DiscoveryJobKind::Dedup));
         assert_eq!(
             reg.get(&job.job_id).unwrap().status,
             DiscoveryJobStatus::Scheduled
@@ -297,6 +310,98 @@ mod tests {
         assert!(reg.claim_next_scheduled().is_none());
     }
 
+    fn seed_v1(path: &Path) -> anyhow::Result<()> {
+        let mut completed = DiscoveryJob::new("7", DiscoveryJobKind::Recluster);
+        completed.status = DiscoveryJobStatus::Complete;
+        completed.collection_write_lsn = 999;
+        atomic_write_json(
+            path,
+            &serde_json::json!({
+                "schema_version": 1,
+                "jobs": [
+                    DiscoveryJob::new("orders", DiscoveryJobKind::Dedup),
+                    DiscoveryJob::new("7", DiscoveryJobKind::Dedup),
+                    completed,
+                ]
+            }),
+        )
+    }
+
+    fn assert_v1_quarantined(registry: &DiscoveryRegistry) {
+        assert_eq!(registry.quarantined_jobs.len(), 3);
+        assert!(registry.list_all().is_empty());
+        assert!(registry.collections().is_empty());
+        assert!(registry.claim_next_scheduled().is_none());
+        for job in &registry.quarantined_jobs {
+            assert!(registry.get(&job.job_id).is_none());
+            assert!(registry.list_for_collection(&job.collection_id).is_empty());
+        }
+    }
+
+    #[test]
+    fn v1_targets_stay_quarantined_across_local_rewrites() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("registry.json");
+        seed_v1(&path)?;
+        let registry = DiscoveryRegistry::load_or_create_at(path.clone());
+        assert_v1_quarantined(&registry);
+
+        // The same decimal token is now a proven id. Only the newly
+        // admitted job may be listed or run, even after the v2 rewrite.
+        let job = registry.schedule(DiscoveryJob::new("7", DiscoveryJobKind::Dedup));
+        let restored = DiscoveryRegistry::load_or_create_at(path);
+        assert_eq!(restored.quarantined_jobs.len(), 3);
+        assert_eq!(restored.list_for_collection("7").len(), 1);
+        assert_eq!(restored.claim_next_scheduled().unwrap().job_id, job.job_id);
+        assert!(restored.claim_next_scheduled().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn url_loader_quarantines_v1_targets() -> anyhow::Result<()> {
+        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("registry.json");
+        seed_v1(&path)?;
+        let factory = Arc::new(FilesystemFactory::create(FilesystemConfig::default()).await?);
+        let registry =
+            DiscoveryRegistry::load_or_create_at_url(format!("file://{}", path.display()), factory)
+                .await?;
+        assert_v1_quarantined(&registry);
+        Ok(())
+    }
+
+    #[test]
+    fn unrecognized_registry_versions_cannot_prove_identity() {
+        for version in [None, Some(REGISTRY_SCHEMA_VERSION + 1)] {
+            let mut payload = serde_json::json!({
+                "jobs": [DiscoveryJob::new("7", DiscoveryJobKind::Dedup)]
+            });
+            if let Some(version) = version {
+                payload["schema_version"] = version.into();
+            }
+            let mut registry = DiscoveryRegistry::new();
+            registry.restore(&serde_json::to_vec(&payload).unwrap(), "test");
+            assert_eq!(registry.quarantined_jobs.len(), 1);
+            assert!(registry.claim_next_scheduled().is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_v2_targets_do_not_become_ids_on_restart() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("registry.json");
+        let registry = DiscoveryRegistry::load_or_create_at(path.clone());
+        for target in ["orders", "007", "0"] {
+            registry.schedule(DiscoveryJob::new(target, DiscoveryJobKind::Dedup));
+        }
+        let restored = DiscoveryRegistry::load_or_create_at(path);
+        assert_eq!(restored.quarantined_jobs.len(), 3);
+        assert!(restored.claim_next_scheduled().is_none());
+        Ok(())
+    }
+
     #[test]
     fn persistence_round_trip_restores_jobs() {
         let tmp = std::env::temp_dir().join(format!(
@@ -305,8 +410,8 @@ mod tests {
         ));
         {
             let reg = DiscoveryRegistry::load_or_create_at(tmp.clone());
-            reg.schedule(DiscoveryJob::new("c1", DiscoveryJobKind::Dedup));
-            reg.schedule(DiscoveryJob::new("c2", DiscoveryJobKind::Recluster));
+            reg.schedule(DiscoveryJob::new("7", DiscoveryJobKind::Dedup));
+            reg.schedule(DiscoveryJob::new("9", DiscoveryJobKind::Recluster));
         }
         let restored = DiscoveryRegistry::load_or_create_at(tmp.clone());
         assert_eq!(restored.list_all().len(), 2);

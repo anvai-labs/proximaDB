@@ -8,10 +8,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial: decision made and shipped — Hive mock deleted, Iceberg fails closed, `delta.rs` gated, `federation/` deleted, catalog REST authz hole closed, config path wired, feature-matrix `--tests` lane (#1693); Hive proto arm retired (#1724); `oltp.rs` gated via link:TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10] (#1721). Open: examples compile lane, Glue no-client silent-`Ok`, unused imports under `enterprise-catalogs`.**
+| Status | **Partial: decision made and shipped — Hive mock deleted, Iceberg fails closed, `delta.rs` gated, `federation/` deleted, catalog REST authz hole closed, config path wired, feature-matrix `--tests` lane (#1693); Hive proto arm retired (#1724); `oltp.rs` gated via link:archive/TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10] (#1721). Open: examples compile lane, Glue no-client silent-`Ok`, unused imports under `enterprise-catalogs`.**
 | Severity | Medium — build cost + an undecided public/wire surface, not a correctness bug
 | Component | `crates/control/proximadb-catalog` (`glue.rs`, `iceberg.rs`, `delta.rs`, `manager.rs`), `src/network/rest/canonical/catalog.rs`
-| Relates to | link:TD-CAT-7-catalog-trait-split-unforgettable-minting.adoc[TD-CAT-7], link:TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10], ADR-039
+| Relates to | link:TD-CAT-7-catalog-trait-split-unforgettable-minting.adoc[TD-CAT-7], link:archive/TD-CAT-10-oltp-catalog-retirement.adoc[TD-CAT-10], ADR-039
 |===
 
 == History (shipped)

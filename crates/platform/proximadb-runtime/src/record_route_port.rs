@@ -112,11 +112,18 @@ pub trait RecordRoutePort: Send + Sync {
     /// `promote_keys` are declared hot prop keys (from the document collection's indexes) to seed
     /// as props-auto-promotion columns, so those fields shred into typed user-columns at flush
     /// (P-Shred follow-up, ADR-055). Empty ⇒ no seeded shredding.
+    ///
+    /// `request_tenant` is the tenant the collection is created for (TD-METERDIR-1
+    /// step 14): a named tenant is recorded as the owner; the default tenant's
+    /// collection is created with no owner, as before. A path that learned no
+    /// tenant is refused on a multi-tenant server — say so with
+    /// [`RequestTenant::Unresolved`](proximadb_tenant::RequestTenant::Unresolved)
+    /// rather than borrowing the default tenant's name.
     async fn ensure_collection(
         &self,
         collection_id: &str,
         dimension: u32,
-        tenant: Option<&str>,
+        request_tenant: proximadb_tenant::RequestTenant<'_>,
         promote_keys: &[String],
     ) -> Result<()>;
 

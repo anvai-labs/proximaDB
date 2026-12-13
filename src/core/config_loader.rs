@@ -25,18 +25,30 @@ impl ConfigLoader {
         // Use Handle::try_current to check if we're in a runtime
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // We're already in a runtime, use block_in_place
-            tokio::task::block_in_place(|| handle.block_on(Self::load_config_async(config_url)))
+            tokio::task::block_in_place(|| {
+                handle.block_on(Self::load_config_async(config_url, false))
+            })
         } else {
             // Not in a runtime, create one
             use tokio::runtime::Runtime;
             let rt = Runtime::new()?;
-            rt.block_on(async { Self::load_config_async(config_url).await })
+            rt.block_on(async { Self::load_config_async(config_url, false).await })
         }
+    }
+
+    /// Load the specified file through the same filesystem and merge path as
+    /// server startup. Offline maintenance must never target default storage
+    /// because a requested configuration file is missing.
+    pub async fn load_required(
+        config_url: &str,
+    ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
+        Self::load_config_async(config_url, true).await
     }
 
     /// Async config loading using unified filesystem API
     async fn load_config_async(
         config_url: &str,
+        required: bool,
     ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
         // Create filesystem factory
         let filesystem_factory = Arc::new(FilesystemFactory::create(Default::default()).await?);
@@ -63,6 +75,12 @@ impl ConfigLoader {
                 config_url
             );
             Ok(merged_config)
+        } else if required {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Required configuration file not found: {config_url}"),
+            )
+            .into())
         } else {
             info!("ℹ️ Config file not found, using defaults: {}", config_url);
             Ok(base_config)
@@ -182,22 +200,9 @@ impl ConfigLoader {
         // TD-COMPACT-15: strategy values fail closed at load — an unknown
         // value (including 'consolidate' in the legacy count/size field)
         // must abort startup, not silently run the wrong policy. EVERY
-        // section that carries a CompactionConfig is validated, VIPER's
-        // included — a section left out keeps the dead-config hazard on
-        // that path.
-        if let Some(viper_config) = &config.storage.viper_config
-            && let Some(compaction_cfg) = &viper_config.compaction_config
-        {
-            compaction_cfg
-                .validate("storage.viper_config.compaction_config")
-                .map_err(|err| {
-                    let message = format!("Invalid VIPER compaction configuration: {err}");
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        message,
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })?;
-        }
+        // section that carries a CompactionConfig is validated — a section
+        // left out keeps the dead-config hazard on that path. (The former
+        // VIPER section was removed with the engine, ADR-093 S3.)
         config
             .storage
             .compaction_config
@@ -340,7 +345,7 @@ impl ConfigLoader {
     /// than the process cwd). URLs and already-absolute paths pass through
     /// unchanged.
     ///
-    /// TD-WAL-4: the WAL write buffer and the SST/VIPER data dirs are rooted
+    /// TD-WAL-4: the WAL write buffer and the SST data dirs are rooted
     /// under the instance's `data_dir` with this, so two servers launched from
     /// the same working directory with distinct `data_dir` never silently share
     /// a physical WAL write buffer (which cross-contaminated recovery — each
@@ -449,7 +454,7 @@ impl ConfigLoader {
         // Resolve metadata URL
         config.storage.metadata_url = to_file_url(&config.storage.metadata_url)?;
 
-        // TD-WAL-4: anchor the WAL write buffer + SST/VIPER data dirs under the
+        // TD-WAL-4: anchor the WAL write buffer + SST data dirs under the
         // instance's `data_dir` (already resolved to absolute above), NOT the
         // process cwd that `resolve_path` uses. Without this, two servers
         // launched from the same directory with distinct `data_dir` but an unset
@@ -470,12 +475,6 @@ impl ConfigLoader {
             }
         }
 
-        // Resolve VIPER data directory if configured
-        if let Some(ref mut viper_config) = config.storage.viper_config {
-            viper_config.data_directory =
-                Self::resolve_path_under(&data_dir, &viper_config.data_directory);
-        }
-
         // Resolve TLS certificate paths if configured
         if let Some(ref mut tls_config) = config.tls {
             if let Some(ref cert_file) = tls_config.cert_file {
@@ -494,6 +493,15 @@ impl ConfigLoader {
 mod wal4_tests {
     use super::ConfigLoader;
     use std::path::Path;
+
+    #[tokio::test]
+    async fn required_config_does_not_fall_back_to_default_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/missing.toml", dir.path().display());
+        let error = ConfigLoader::load_required(&url).await.unwrap_err();
+        assert!(error.to_string().contains("missing.toml"), "{error}");
+        assert!(ConfigLoader::load_config_async(&url, false).await.is_ok());
+    }
 
     #[test]
     fn data_dirs_anchor_under_data_dir_not_cwd() {

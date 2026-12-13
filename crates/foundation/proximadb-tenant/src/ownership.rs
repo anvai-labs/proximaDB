@@ -94,15 +94,26 @@ pub fn collection_visible_to(collection: &Collection, request_tenant: Option<&st
     effective_owner(collection).is_some_and(|owner| owner == request)
 }
 
-/// [`collection_visible_to`] for a collection read from its catalog entry's
-/// persisted properties: `owner` (the config's owner field) and `tags` (the
-/// config's tags, comma-joined). The same rule, so a catalog entry and the
-/// collection it records can never disagree.
-pub fn collection_entry_visible_to(
-    owner: Option<&str>,
-    tags_csv: Option<&str>,
-    request_tenant: Option<&str>,
-) -> bool {
+/// TD-COLLNAME-1: who a collection lookup acts for.
+///
+/// A collection name is unique only within its owning tenant, so a name means
+/// something only together with a tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionScope<'a> {
+    /// A request acting as this tenant (blank = the default tenant): a name is
+    /// read from this tenant's key only, and an id resolves only to a
+    /// collection this tenant owns. Anything else is "not found", never
+    /// "forbidden", so a lookup reveals nothing about other tenants.
+    Tenant(&'a str),
+    /// The server itself (flush, recovery, background jobs): an id resolves to
+    /// its collection whoever owns it; a name resolves only when exactly one
+    /// tenant holds it, and is an error when several do.
+    System,
+}
+
+/// The collection a catalog entry's persisted properties describe: `owner` (the
+/// config's owner field) and `tags` (the config's tags, comma-joined).
+fn entry_collection(owner: Option<&str>, tags_csv: Option<&str>) -> Collection {
     let tags = tags_csv
         .map(|tags| {
             tags.split(',')
@@ -112,15 +123,33 @@ pub fn collection_entry_visible_to(
                 .collect()
         })
         .unwrap_or_default();
-    let collection = Collection {
+    Collection {
         config: Some(proximadb_proto::proximadb_v1::CollectionConfig {
             owner: owner.map(str::to_string),
             tags,
             ..Default::default()
         }),
         ..Default::default()
-    };
-    collection_visible_to(&collection, request_tenant)
+    }
+}
+
+/// The owner a catalog entry's persisted properties record. The same rule as
+/// [`collection_owner`], so a catalog entry and the collection it records can
+/// never disagree.
+pub fn collection_entry_owner(owner: Option<&str>, tags_csv: Option<&str>) -> CollectionOwner {
+    collection_owner(&entry_collection(owner, tags_csv))
+}
+
+/// [`collection_visible_to`] for a collection read from its catalog entry's
+/// persisted properties: `owner` (the config's owner field) and `tags` (the
+/// config's tags, comma-joined). The same rule, so a catalog entry and the
+/// collection it records can never disagree.
+pub fn collection_entry_visible_to(
+    owner: Option<&str>,
+    tags_csv: Option<&str>,
+    request_tenant: Option<&str>,
+) -> bool {
+    collection_visible_to(&entry_collection(owner, tags_csv), request_tenant)
 }
 
 /// Record `tenant` as the owner of a collection config about to be created:
@@ -203,6 +232,28 @@ mod tests {
             Some(&conflicting),
             Some("a")
         ));
+    }
+
+    #[test]
+    fn collection_entry_owner_reads_the_persisted_properties() {
+        assert_eq!(
+            collection_entry_owner(None, None),
+            CollectionOwner::Unattributed
+        );
+        // An `owner` without the isolation flag is a display value, not ownership.
+        assert_eq!(
+            collection_entry_owner(Some("acme"), Some("env:prod")),
+            CollectionOwner::Unattributed
+        );
+        let stamped = format!("tenant:acme,{TENANT_ISOLATED_TAG},created_at:x");
+        assert_eq!(
+            collection_entry_owner(Some("acme"), Some(&stamped)),
+            CollectionOwner::Tenant("acme".into())
+        );
+        assert_eq!(
+            collection_entry_owner(None, Some("tenant:acme,tenant:globex")),
+            CollectionOwner::Conflicting(vec!["acme".into(), "globex".into()])
+        );
     }
 
     #[test]

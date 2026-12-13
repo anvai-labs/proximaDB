@@ -60,7 +60,7 @@ When changing a storage format, reader, codec, cache, or engine you MUST:
 - **Tokio & Axum/Tonic:** Asynchronous runtime and networking (REST/gRPC).
 - **Parquet/Arrow:** Columnar storage and memory representation.
 - **SIMD:** Hardware-accelerated vector operations (AVX2, AVX-512, NEON).
-- **Multi-Engine Storage:** SST (Supported; becomes the auto default in v0.5, TD-ENGSEL-1), HELIX and NOVA (Beta); VIPER deprecated (ADR-093); SWIFT and RAPTOR experimental and deleted in v0.6 (ADR-006).
+- **Multi-Engine Storage:** SST (Supported; becomes the auto default in v0.5, TD-ENGSEL-1), HELIX and NOVA (Beta); VIPER removed (ADR-093 stage 3 — wire value retained, rejected fail-closed); SWIFT and RAPTOR experimental and deleted in v0.6 (ADR-006).
 
 ## 📂 Project Organization
 - `src/`: Core Rust library crate (storage, graph, query, vector, api_handlers).
@@ -137,9 +137,7 @@ Stale PRs drift: green CI on an old base is evidence about that commit, not abou
 32. **Consolidate duplicates, retire dead twins (kill decomposition/worktree drift; shrink the build):** the reuse-first rule forbids *creating* silent duplicates — this says *hunt and remove existing ones*. Decomposition + concurrent worktrees strand **duplicate structs/enums/converters**: a type is extracted into `crates/foundation/*` and re-exported, but the assembled compound keeps a **separately-authored core twin** and the two drift (exemplar: dead foundation `WalStorageConfig` vs live core `WriteBufferUserConfig`). When touching a struct/enum/converter, check for a twin; **before deleting, trace the live serving path** (TOML → assembled `Config` → engine — the dead twin is usually the *foundation extract*, not the core struct) and **build the server binary**, not just `--lib`. Retiring a *test-only* struct is safe; retiring a *field* obeys the format-migration discipline. Never mirror a new field onto a known-dead twin — that IS the drift. Prefer `pub use` re-export over a second definition. Cuts binary size, symbols, and reviewer load. Mirrors CLAUDE.md #19; ref `TD-CONFIG-CONSOLIDATE-1`.
 
 ## 🚩 Feature Flags
-- `unified-facade-routing`: (Default) Directs queries to optimal engines.
 - `gpu`: Metal/CUDA acceleration for vector ops.
-- `rocksdb`: Optional RocksDB metadata backend.
 - `cluster`: Distributed consensus and replication.
 
 ## 🚀 Research Frontier & Future Strategic Alignment

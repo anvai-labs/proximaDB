@@ -8,7 +8,7 @@
 | Status | **Partial: fulltext/text-storage/SDP cluster (~4.4K LOC, 51 tests) moved to `storage-common::text_search` (#1629); open: the duplicate `TextStorageStrategy` enum.**
 | Severity | Medium — behavior-neutral cluster move (4 files + 1 enum, 3 shims)
 | Component | `crates/storage/proximadb-storage-common/src/text_search`; root columnar / document / core-types shims
-| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:TD-DECOMP-73-extract-text-filter-metadata-filter-strategy.adoc[TD-DECOMP-73] (completed the text_search cluster); link:TD-DECOMP-74-extract-columnar-schema-dead-strategy.adoc[TD-DECOMP-74] (moved `schema.rs`, which holds the duplicate)
+| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:archive/TD-DECOMP-73-extract-text-filter-metadata-filter-strategy.adoc[TD-DECOMP-73] (completed the text_search cluster); link:archive/TD-DECOMP-74-extract-columnar-schema-dead-strategy.adoc[TD-DECOMP-74] (moved `schema.rs`, which holds the duplicate)
 |===
 
 == History (shipped)
@@ -26,6 +26,6 @@ All 6 external consumers keep their import paths through 3 root shims.
 It does not import either moved definition; deduplicating it is future work (needs schema.rs
 extraction first — it is not part of this cluster).
 
-Update (verified 2026-10-15): the precondition is now met — link:TD-DECOMP-74-extract-columnar-schema-dead-strategy.adoc[TD-DECOMP-74] moved `schema.rs` into
+Update (verified 2026-10-15): the precondition is now met — link:archive/TD-DECOMP-74-extract-columnar-schema-dead-strategy.adoc[TD-DECOMP-74] moved `schema.rs` into
 storage-common as `columnar_schema_full.rs`, where the duplicate enum still sits (~line 209), in the same
 crate as `text_search::TextStorageStrategy`.

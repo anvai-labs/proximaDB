@@ -18,9 +18,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rand::rngs::SmallRng;
-use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand_0_10::rngs::SmallRng;
+use rand_0_10::seq::SliceRandom;
+use rand_0_10::{RngExt, SeedableRng};
 
 use crate::bench_selector_benchmark::{Candidate, CandidatePool, GroundTruth, Query, ResultSource};
 
@@ -157,17 +157,17 @@ fn sample_relevant_docs(
         RelevanceDistribution::Uniform => target,
         // Right-skewed: u^2 concentrates mass near 0, so most queries land low.
         RelevanceDistribution::SkewedHigh => {
-            let u: f64 = rng.r#gen();
+            let u: f64 = rng.random();
             target * u.powi(2)
         }
         // Left-skewed: at least 70% of target, up to target.
         RelevanceDistribution::SkewedLow => {
-            let u: f64 = rng.r#gen();
+            let u: f64 = rng.random();
             target * (0.7 + 0.3 * u)
         }
         // Power law with exponent 3 — a heavier head than SkewedHigh.
         RelevanceDistribution::PowerLaw => {
-            let u: f64 = rng.r#gen();
+            let u: f64 = rng.random();
             target * (1.0 - u).powi(3)
         }
     };
@@ -278,7 +278,7 @@ fn noise(rng: &mut SmallRng, distribution: ScoreDistribution) -> f64 {
     match distribution {
         ScoreDistribution::Uniform { half_width } => {
             let h = half_width.abs();
-            rng.gen_range(-h..=h)
+            rng.random_range(-h..=h)
         }
         ScoreDistribution::Normal { mean, std } => match rand_distr::Normal::new(mean, std.abs()) {
             Ok(dist) => rand_distr::Distribution::sample(&dist, rng),
@@ -326,7 +326,7 @@ fn sort_by_score_desc(candidates: &mut [Candidate]) {
 }
 
 fn unit_vector(rng: &mut SmallRng, dim: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..dim).map(|_| rng.r#gen::<f32>() * 2.0 - 1.0).collect();
+    let mut v: Vec<f32> = (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
         for x in v.iter_mut() {

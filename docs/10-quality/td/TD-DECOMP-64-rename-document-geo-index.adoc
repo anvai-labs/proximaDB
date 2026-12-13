@@ -8,12 +8,12 @@
 | Status | **Partial: crate rename `proximadb-geo-index` → `proximadb-document-geo-index` shipped (#1596); open: geohash algorithm dedup + `GeoPoint` field-name unification (verified 2026-10-15: the document crate still has its own inline encoder and depends only on `anyhow`).**
 | Severity | Low — behavior-neutral rename
 | Component | `crates/horizontal/proximadb-document-geo-index`; root `src/storage/document/indexes/mod.rs`
-| Relates to | link:TD-DECOMP-39-extract-geo-index.adoc[TD-DECOMP-39]; link:TD-DECOMP-60-extract-geohash.adoc[TD-DECOMP-60]; link:TD-DECOMP-62-extract-geo-index.adoc[TD-DECOMP-62]; link:TD-ORPHAN-1-fifty-eight-source-files-are-not-reachable.adoc[TD-ORPHAN-1] (overlap: byte-identical unreachable copy of the document `geo_index.rs` inside `proximadb-geo-spatial-index`; its option 1 overlaps the dedup below)
+| Relates to | link:archive/TD-DECOMP-39-extract-geo-index.adoc[TD-DECOMP-39]; link:archive/TD-DECOMP-60-extract-geohash.adoc[TD-DECOMP-60]; link:archive/TD-DECOMP-62-extract-geo-index.adoc[TD-DECOMP-62]; link:archive/TD-ORPHAN-1-fifty-eight-source-files-are-not-reachable.adoc[TD-ORPHAN-1] (overlap: byte-identical unreachable copy of the document `geo_index.rs` inside `proximadb-geo-spatial-index`; its option 1 overlaps the dedup below)
 |===
 
 == History (shipped)
 
-link:TD-DECOMP-39-extract-geo-index.adoc[TD-DECOMP-39] and link:TD-DECOMP-62-extract-geo-index.adoc[TD-DECOMP-62] both extracted a geohash-based `GeoIndex`; the document-field one was renamed to make
+link:archive/TD-DECOMP-39-extract-geo-index.adoc[TD-DECOMP-39] and link:archive/TD-DECOMP-62-extract-geo-index.adoc[TD-DECOMP-62] both extracted a geohash-based `GeoIndex`; the document-field one was renamed to make
 its role explicit. `proximadb-geo-spatial-index` serves index/geo spatial search.
 
 == Open: algorithm dedup

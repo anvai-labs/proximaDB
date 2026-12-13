@@ -36,7 +36,6 @@ fn free_port() -> u16 {
 
 struct TxnTestServer {
     pg_port: u16,
-    rest_port: u16,
     db: Option<ProximaDB>,
     _tmp: TempDir,
 }
@@ -87,7 +86,6 @@ impl TxnTestServer {
 
         Ok(Self {
             pg_port,
-            rest_port,
             db: Some(db),
             _tmp: tmp,
         })
@@ -541,7 +539,20 @@ async fn pgwire_transaction_begin_in_failed_stays_aborted_impl() {
         "expected 42P01 for the unknown table, got: {err}"
     );
 
-    client.simple_query("BEGIN").await.expect("begin in failed");
+    // PostgreSQL 14 rejects BEGIN inside an aborted transaction with 25P02
+    // (only ROLLBACK / COMMIT escape the failed state).
+    let begin_err = client
+        .simple_query("BEGIN")
+        .await
+        .expect_err("BEGIN in failed transaction must be rejected with 25P02");
+    assert_eq!(
+        begin_err
+            .as_db_error()
+            .map(|d| d.code().code().to_string())
+            .unwrap_or_default(),
+        "25P02",
+        "expected 25P02 for BEGIN in failed txn, got: {begin_err}"
+    );
     // The txn must STILL be aborted: a write is refused with 25P02.
     let err = client
         .simple_query(&format!(

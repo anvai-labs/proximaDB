@@ -144,6 +144,8 @@ pub enum RowLimitMode {
 /// Request-scoped execution controls shared by physical engines.
 #[derive(Clone, Default)]
 pub struct ExecutionControls {
+    /// Extended pgwire execution of a prepared statement, after parameter binding.
+    pub prepared_statement: bool,
     /// Optional maximum number of materialized rows the caller will accept.
     pub max_rows: Option<usize>,
     /// How to react when `max_rows` is reached (error vs. truncate).
@@ -167,17 +169,43 @@ impl ExecutionControls {
     }
 }
 
+/// Engine-neutral per-table ABAC policy for Parquet-backed OLAP reads.
+///
+/// Carried on [`QueryExecutionContext`] so the DataFusion adapter can wrap each
+/// registered Parquet (or ADR-025 merged) table with a mandatory, fail-closed
+/// [`TableProvider`] row filter without leaking `datafusion::` types outside the
+/// adapter layer (ADR-039).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParquetTableAbacPolicy {
+    /// Subject is admitted with no row predicate and no column masks.
+    Unrestricted,
+    /// Subject is admitted with a mandatory strict 3-valued row predicate.
+    Restricted(proximadb_filter_expression::FilterExpression),
+    /// Subject is denied entirely — table yields zero rows.
+    Denied,
+}
+
 /// Execution context carrying table registrations and session-scoped state.
 #[derive(Default, Clone)]
 pub struct QueryExecutionContext {
     /// Tables backed by Parquet files (name -> location).
     pub parquet_tables: Vec<(String, String)>,
+    /// Already authorized, pinned external providers for the DataFusion route.
+    #[cfg(feature = "datafusion-integration")]
+    pub pinned_external_tables: Vec<(String, Arc<dyn datafusion::datasource::TableProvider>)>,
     /// ADR-058 D5/§9.A: per-table footer-stats trust, keyed by table name
     /// (parallel to `parquet_tables`). Drives whether the DataFusion adapter may
     /// answer COUNT/MIN/MAX from the parquet FOOTER (`Trusted`) or must scan
     /// (`Untrusted` — external/federated writer's footer is not trusted). Empty
     /// ⇒ default `Trusted` per-table at registration.
     pub parquet_table_trust: std::collections::HashMap<String, proximadb_data_model::StatsTrust>,
+    /// Fail-closed guard for governed Parquet reads: when `true`, every table in
+    /// `parquet_tables` MUST have an explicit entry in `parquet_table_abac`; a
+    /// missing entry errors instead of registering an unwrapped Parquet table.
+    pub parquet_abac_required: bool,
+    /// Per-table ABAC policies for `parquet_tables`, keyed by
+    /// `normalize_table_key(name)`.
+    pub parquet_table_abac: std::collections::HashMap<String, ParquetTableAbacPolicy>,
     /// Optional vector operations service for cross-modal search.
     pub vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
     /// Optional graph read service for the cross-modal `graph_traverse` table function.

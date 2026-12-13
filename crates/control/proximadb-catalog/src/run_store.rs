@@ -706,17 +706,21 @@ impl RunQueryClause {
 
 /// Errors at the artifact seam. Implementations map their internals into
 /// these; the wire maps these onto the MLflow envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ArtifactBackendError {
     /// The path (or tenant) failed port-level validation.
+    #[error("invalid artifact request: {0}")]
     Invalid(String),
     /// The implementation cannot serve this platform (e.g. Windows
     /// fail-closed before any filesystem touch).
+    #[error("unsupported artifact platform: {0}")]
     UnsupportedPlatform(String),
     /// The target vanished beneath an operation (write races, moved
     /// roots) — preserved across the seam so the wire keeps its 404.
+    #[error("artifact not found: {0}")]
     NotFound(String),
     /// Everything else — operational failures.
+    #[error("artifact backend internal error: {0}")]
     Internal(String),
 }
 
@@ -839,12 +843,20 @@ pub trait RunStoreFactory: Send + Sync {
 /// Executable port semantics shared by every implementation.
 pub mod conformance_tests {
     use super::*;
+    use anyhow::Context as _;
+    use parking_lot::Mutex;
+
+    fn require_err<T: std::fmt::Debug, E>(res: Result<T, E>, context: &str) -> anyhow::Result<E> {
+        match res {
+            Ok(v) => anyhow::bail!("expected Err ({context}), got Ok({v:?})"),
+            Err(e) => Ok(e),
+        }
+    }
 
     /// Test double factory: one independent in-memory store per tenant —
     /// the same structural isolation the substrate implementation provides.
     pub struct InMemoryRunStoreFactory {
-        stores:
-            std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<InMemoryRunStore>>>,
+        stores: Mutex<std::collections::HashMap<String, std::sync::Arc<InMemoryRunStore>>>,
     }
 
     impl Default for InMemoryRunStoreFactory {
@@ -856,7 +868,7 @@ pub mod conformance_tests {
     impl InMemoryRunStoreFactory {
         pub fn new() -> Self {
             Self {
-                stores: std::sync::Mutex::new(std::collections::HashMap::new()),
+                stores: Mutex::new(std::collections::HashMap::new()),
             }
         }
     }
@@ -866,7 +878,7 @@ pub mod conformance_tests {
             &self,
             tenant_id: &str,
         ) -> std::result::Result<std::sync::Arc<dyn RunStore>, RunStoreError> {
-            let mut stores = self.stores.lock().unwrap_or_else(|p| p.into_inner());
+            let mut stores = self.stores.lock();
             Ok(stores
                 .entry(tenant_id.to_string())
                 .or_insert_with(|| std::sync::Arc::new(InMemoryRunStore::new()))
@@ -879,13 +891,13 @@ pub mod conformance_tests {
     /// conformance battery; the MLflow wire adapter's unit tests use this
     /// double without a substrate.
     pub struct InMemoryRunStore {
-        experiments: std::sync::Mutex<Vec<ExperimentRecord>>,
-        runs: std::sync::Mutex<Vec<RunRecord>>,
-        history: std::sync::Mutex<Vec<(String, MetricPoint)>>,
-        datasets: std::sync::Mutex<Vec<(String, RunDatasetInput)>>,
-        traces: std::sync::Mutex<Vec<TraceRecord>>,
-        logged_models: std::sync::Mutex<Vec<LoggedModelRecord>>,
-        model_history: std::sync::Mutex<Vec<(String, ModelMetricPoint)>>,
+        experiments: Mutex<Vec<ExperimentRecord>>,
+        runs: Mutex<Vec<RunRecord>>,
+        history: Mutex<Vec<(String, MetricPoint)>>,
+        datasets: Mutex<Vec<(String, RunDatasetInput)>>,
+        traces: Mutex<Vec<TraceRecord>>,
+        logged_models: Mutex<Vec<LoggedModelRecord>>,
+        model_history: Mutex<Vec<(String, ModelMetricPoint)>>,
     }
 
     impl Default for InMemoryRunStore {
@@ -897,13 +909,13 @@ pub mod conformance_tests {
     impl InMemoryRunStore {
         pub fn new() -> Self {
             Self {
-                experiments: std::sync::Mutex::new(Vec::new()),
-                runs: std::sync::Mutex::new(Vec::new()),
-                history: std::sync::Mutex::new(Vec::new()),
-                datasets: std::sync::Mutex::new(Vec::new()),
-                traces: std::sync::Mutex::new(Vec::new()),
-                logged_models: std::sync::Mutex::new(Vec::new()),
-                model_history: std::sync::Mutex::new(Vec::new()),
+                experiments: Mutex::new(Vec::new()),
+                runs: Mutex::new(Vec::new()),
+                history: Mutex::new(Vec::new()),
+                datasets: Mutex::new(Vec::new()),
+                traces: Mutex::new(Vec::new()),
+                logged_models: Mutex::new(Vec::new()),
+                model_history: Mutex::new(Vec::new()),
             }
         }
 
@@ -914,7 +926,6 @@ pub mod conformance_tests {
         fn find_run(&self, run_id: &str) -> Result<RunRecord, RunStoreError> {
             self.runs
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|r| r.run_id == run_id)
                 .cloned()
@@ -933,7 +944,7 @@ pub mod conformance_tests {
             run_id: &str,
             f: impl FnOnce(&mut RunRecord) -> R,
         ) -> Result<R, RunStoreError> {
-            let mut runs = self.runs.lock().unwrap();
+            let mut runs = self.runs.lock();
             let run = runs
                 .iter_mut()
                 .find(|r| r.run_id == run_id)
@@ -950,7 +961,7 @@ pub mod conformance_tests {
             trace_id: &str,
             f: impl FnOnce(&mut TraceRecord) -> R,
         ) -> Result<R, RunStoreError> {
-            let mut traces = self.traces.lock().unwrap();
+            let mut traces = self.traces.lock();
             let trace = traces
                 .iter_mut()
                 .find(|t| t.trace_id == trace_id)
@@ -968,7 +979,7 @@ pub mod conformance_tests {
             model_id: &str,
             f: impl FnOnce(&mut LoggedModelRecord) -> R,
         ) -> Result<R, RunStoreError> {
-            let mut models = self.logged_models.lock().unwrap();
+            let mut models = self.logged_models.lock();
             let model = models
                 .iter_mut()
                 .find(|m| m.model_id == model_id)
@@ -990,7 +1001,7 @@ pub mod conformance_tests {
             if name.is_empty() {
                 return Err(RunStoreError::Empty { field: "name" });
             }
-            let mut guard = self.experiments.lock().unwrap();
+            let mut guard = self.experiments.lock();
             if guard.iter().any(|e| e.name == name) {
                 return Err(RunStoreError::ExperimentNameConflict {
                     name: name.to_string(),
@@ -1016,7 +1027,6 @@ pub mod conformance_tests {
         ) -> Result<ExperimentRecord, RunStoreError> {
             self.experiments
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|e| e.experiment_id == experiment_id)
                 .cloned()
@@ -1030,7 +1040,6 @@ pub mod conformance_tests {
             Ok(self
                 .experiments
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|e| include_deleted || e.stage == ExperimentStage::Active)
                 .cloned()
@@ -1038,7 +1047,7 @@ pub mod conformance_tests {
         }
 
         async fn delete_experiment(&self, experiment_id: u64) -> Result<(), RunStoreError> {
-            let mut guard = self.experiments.lock().unwrap();
+            let mut guard = self.experiments.lock();
             let record = guard
                 .iter_mut()
                 .find(|e| e.experiment_id == experiment_id)
@@ -1048,7 +1057,7 @@ pub mod conformance_tests {
         }
 
         async fn restore_experiment(&self, experiment_id: u64) -> Result<(), RunStoreError> {
-            let mut guard = self.experiments.lock().unwrap();
+            let mut guard = self.experiments.lock();
             let record = guard
                 .iter_mut()
                 .find(|e| e.experiment_id == experiment_id)
@@ -1071,7 +1080,7 @@ pub mod conformance_tests {
             }
             self.get_experiment(experiment_id).await?;
             {
-                let runs = self.runs.lock().unwrap();
+                let runs = self.runs.lock();
                 if runs.iter().any(|r| r.run_id == run_id) {
                     return Err(RunStoreError::RunIdConflict {
                         run_id: run_id.to_string(),
@@ -1079,7 +1088,7 @@ pub mod conformance_tests {
                 }
             }
             {
-                let experiments = self.experiments.lock().unwrap();
+                let experiments = self.experiments.lock();
                 let stage = experiments
                     .iter()
                     .find(|e| e.experiment_id == experiment_id)
@@ -1103,7 +1112,7 @@ pub mod conformance_tests {
                 model_inputs: Vec::new(),
                 model_outputs: Vec::new(),
             };
-            self.runs.lock().unwrap().push(record.clone());
+            self.runs.lock().push(record.clone());
             Ok(record)
         }
 
@@ -1120,7 +1129,6 @@ pub mod conformance_tests {
             Ok(self
                 .runs
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|r| {
                     r.experiment_id == experiment_id
@@ -1170,7 +1178,7 @@ pub mod conformance_tests {
             key: &str,
             value: &str,
         ) -> Result<(), RunStoreError> {
-            let mut runs = self.runs.lock().unwrap();
+            let mut runs = self.runs.lock();
             {
                 let run = runs.iter().find(|r| r.run_id == run_id).ok_or_else(|| {
                     RunStoreError::UnknownRun {
@@ -1213,7 +1221,7 @@ pub mod conformance_tests {
                 });
             }
             {
-                let mut history = self.history.lock().unwrap();
+                let mut history = self.history.lock();
                 history.push((run_id.to_string(), point.clone()));
             }
             let history_len = self.with_run_mut(run_id, |run| {
@@ -1230,7 +1238,6 @@ pub mod conformance_tests {
                 // held while the history count is taken.
                 self.history
                     .lock()
-                    .unwrap()
                     .iter()
                     .filter(|(id, p)| id == run_id && p.key == point.key)
                     .count() as u64
@@ -1247,7 +1254,6 @@ pub mod conformance_tests {
             Ok(self
                 .history
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|(id, p)| id == run_id && p.key == key)
                 .map(|(_, p)| p.clone())
@@ -1272,10 +1278,7 @@ pub mod conformance_tests {
             input: RunDatasetInput,
         ) -> Result<(), RunStoreError> {
             self.get_run(run_id).await?;
-            self.datasets
-                .lock()
-                .unwrap()
-                .push((run_id.to_string(), input));
+            self.datasets.lock().push((run_id.to_string(), input));
             Ok(())
         }
 
@@ -1287,7 +1290,6 @@ pub mod conformance_tests {
             Ok(self
                 .datasets
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|(id, _)| id == run_id)
                 .map(|(_, input)| input.clone())
@@ -1305,7 +1307,7 @@ pub mod conformance_tests {
             }
             self.get_experiment(trace.experiment_id).await?;
             {
-                let experiments = self.experiments.lock().unwrap();
+                let experiments = self.experiments.lock();
                 let stage = experiments
                     .iter()
                     .find(|e| e.experiment_id == trace.experiment_id)
@@ -1316,7 +1318,7 @@ pub mod conformance_tests {
                     });
                 }
             }
-            let mut traces = self.traces.lock().unwrap();
+            let mut traces = self.traces.lock();
             if traces.iter().any(|t| t.trace_id == trace.trace_id) {
                 return Err(RunStoreError::TraceIdConflict {
                     trace_id: trace.trace_id,
@@ -1329,7 +1331,6 @@ pub mod conformance_tests {
         async fn get_trace(&self, trace_id: &str) -> Result<TraceRecord, RunStoreError> {
             self.traces
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|t| t.trace_id == trace_id)
                 .cloned()
@@ -1343,7 +1344,6 @@ pub mod conformance_tests {
             Ok(self
                 .traces
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|t| t.experiment_id == experiment_id)
                 .cloned()
@@ -1358,7 +1358,7 @@ pub mod conformance_tests {
             request_ids: &[String],
         ) -> Result<u64, RunStoreError> {
             self.get_experiment(experiment_id).await?;
-            let mut traces = self.traces.lock().unwrap();
+            let mut traces = self.traces.lock();
             let selected: Vec<String> = if !request_ids.is_empty() {
                 traces
                     .iter()
@@ -1432,7 +1432,6 @@ pub mod conformance_tests {
         ) -> Result<AssessmentRecord, RunStoreError> {
             self.traces
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|t| t.trace_id == trace_id)
                 .ok_or_else(|| RunStoreError::UnknownTrace {
@@ -1481,7 +1480,7 @@ pub mod conformance_tests {
             }
             self.get_experiment(model.experiment_id).await?;
             {
-                let experiments = self.experiments.lock().unwrap();
+                let experiments = self.experiments.lock();
                 let stage = experiments
                     .iter()
                     .find(|e| e.experiment_id == model.experiment_id)
@@ -1492,7 +1491,7 @@ pub mod conformance_tests {
                     });
                 }
             }
-            let mut models = self.logged_models.lock().unwrap();
+            let mut models = self.logged_models.lock();
             if models.iter().any(|m| m.model_id == model.model_id) {
                 return Err(RunStoreError::LoggedModelIdConflict {
                     model_id: model.model_id,
@@ -1509,7 +1508,6 @@ pub mod conformance_tests {
         ) -> Result<LoggedModelRecord, RunStoreError> {
             self.logged_models
                 .lock()
-                .unwrap()
                 .iter()
                 .find(|m| m.model_id == model_id)
                 .cloned()
@@ -1537,7 +1535,6 @@ pub mod conformance_tests {
             Ok(self
                 .logged_models
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|m| {
                     m.experiment_id == experiment_id
@@ -1628,12 +1625,10 @@ pub mod conformance_tests {
             self.get_logged_model(model_id, false).await?;
             self.model_history
                 .lock()
-                .unwrap()
                 .push((model_id.to_string(), sample.clone()));
             let history_len = self
                 .model_history
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|(id, s)| id == model_id && s.point.key == sample.point.key)
                 .count() as u64;
@@ -1649,7 +1644,6 @@ pub mod conformance_tests {
             Ok(self
                 .model_history
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|(id, s)| id == model_id && s.point.key == key)
                 .map(|(_, s)| s.clone())
@@ -1664,7 +1658,6 @@ pub mod conformance_tests {
             Ok(self
                 .model_history
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|(id, _)| id == model_id)
                 .map(|(_, s)| s.clone())
@@ -1695,13 +1688,11 @@ pub mod conformance_tests {
     /// In-memory reference backend: executable port semantics (one map per
     /// tenant; the factory binds tenants, paths never carry them).
     pub struct InMemoryArtifactBackend {
-        files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     }
 
     pub struct InMemoryArtifactBackendFactory {
-        tenants: std::sync::Mutex<
-            std::collections::HashMap<String, std::sync::Arc<InMemoryArtifactBackend>>,
-        >,
+        tenants: Mutex<std::collections::HashMap<String, std::sync::Arc<InMemoryArtifactBackend>>>,
     }
 
     impl Default for InMemoryArtifactBackendFactory {
@@ -1713,7 +1704,7 @@ pub mod conformance_tests {
     impl InMemoryArtifactBackendFactory {
         pub fn new() -> Self {
             Self {
-                tenants: std::sync::Mutex::new(std::collections::HashMap::new()),
+                tenants: Mutex::new(std::collections::HashMap::new()),
             }
         }
     }
@@ -1724,12 +1715,12 @@ pub mod conformance_tests {
             tenant_id: &str,
         ) -> Result<std::sync::Arc<dyn super::ArtifactBackend>, super::ArtifactBackendError>
         {
-            let mut tenants = self.tenants.lock().unwrap_or_else(|p| p.into_inner());
+            let mut tenants = self.tenants.lock();
             Ok(tenants
                 .entry(tenant_id.to_string())
                 .or_insert_with(|| {
                     std::sync::Arc::new(InMemoryArtifactBackend {
-                        files: std::sync::Mutex::new(std::collections::HashMap::new()),
+                        files: Mutex::new(std::collections::HashMap::new()),
                     })
                 })
                 .clone())
@@ -1751,7 +1742,6 @@ pub mod conformance_tests {
         ) -> Result<(), super::ArtifactBackendError> {
             self.files
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
                 .insert(path.segments().join("/"), bytes.to_vec());
             Ok(())
         }
@@ -1760,7 +1750,7 @@ pub mod conformance_tests {
             &self,
             path: &super::ArtifactPath,
         ) -> Result<Option<super::ArtifactBackendContents>, super::ArtifactBackendError> {
-            let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+            let files = self.files.lock();
             let key = path.segments().join("/");
             if let Some(bytes) = files.get(&key) {
                 return Ok(Some(super::ArtifactBackendContents::File(bytes.clone())));
@@ -1803,7 +1793,7 @@ pub mod conformance_tests {
                 format!("{joined}/")
             };
             let mut names = std::collections::BTreeSet::new();
-            for key in self.files.lock().unwrap_or_else(|p| p.into_inner()).keys() {
+            for key in self.files.lock().keys() {
                 if let Some(rest) = key.strip_prefix(&prefix) {
                     // Only DIRECT children name out (the proxy contract).
                     if !rest.is_empty() {
@@ -1831,7 +1821,6 @@ pub mod conformance_tests {
             let prefix = format!("{key}/");
             self.files
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
                 .retain(|k, _| k != &key && !k.starts_with(&prefix));
             Ok(())
         }
@@ -1843,7 +1832,9 @@ pub mod conformance_tests {
     /// where the implementation declares `filesystem_semantics` — they
     /// live with the concrete filesystem backend (the wire crate) where
     /// the layout is reachable.
-    pub async fn artifact_backend_conformance<F: super::ArtifactBackendFactory>(factory: &F) {
+    pub async fn artifact_backend_conformance<F: super::ArtifactBackendFactory>(
+        factory: &F,
+    ) -> anyhow::Result<()> {
         // Path validation is IN the port (rule 4): every rejection shape.
         assert!(super::ArtifactPath::parse("a/b").is_ok());
         assert!(
@@ -1860,49 +1851,47 @@ pub mod conformance_tests {
         // Tenant isolation (#1891's collision class): bytes written through
         // one tenant's backend are ABSENT through another's — regardless of
         // how similar the tenant ids are (the prefix case that broke v1).
-        let alice = factory
-            .backend_for("alice")
-            .unwrap_or_else(|e| panic!("{e:?}"));
+        let alice = factory.backend_for("alice").context("backend_for alice")?;
         let bob = factory
             .backend_for("alice-suffix") // encoded-prefix collision shape
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        let path = super::ArtifactPath::parse("exp/1/run/artifacts/model.bin").unwrap();
-        alice.put(&path, b"alice-bytes").await.unwrap();
+            .context("backend_for alice-suffix")?;
+        let path = super::ArtifactPath::parse("exp/1/run/artifacts/model.bin")?;
+        alice.put(&path, b"alice-bytes").await?;
         assert_eq!(
-            bob.get(&path).await.unwrap(),
+            bob.get(&path).await?,
             None,
             "a tenant whose id is a PREFIX of another must not see its bytes"
         );
-        assert!(bob.list(&path).await.unwrap().is_empty());
+        assert!(bob.list(&path).await?.is_empty());
 
         // Round-trip + delete idempotence through the SAME backend.
         assert_eq!(
-            alice.get(&path).await.unwrap(),
+            alice.get(&path).await?,
             Some(super::ArtifactBackendContents::File(
                 b"alice-bytes".to_vec()
             ))
         );
-        alice.delete(&path).await.unwrap();
-        alice.delete(&path).await.unwrap();
-        assert_eq!(alice.get(&path).await.unwrap(), None);
+        alice.delete(&path).await?;
+        alice.delete(&path).await?;
+        assert_eq!(alice.get(&path).await?, None);
 
         // The OWNER sees its bytes in listings, and GET on a directory
         // LISTS (the port contract an S3 impl modeled on the reference
         // double must uphold).
-        let nested = super::ArtifactPath::parse("exp/1/run/artifacts/a/b.bin").unwrap();
-        alice.put(&nested, b"nested").await.unwrap();
-        let parent = super::ArtifactPath::parse("exp/1/run/artifacts/a").unwrap();
-        match alice.get(&parent).await.unwrap() {
+        let nested = super::ArtifactPath::parse("exp/1/run/artifacts/a/b.bin")?;
+        alice.put(&nested, b"nested").await?;
+        let parent = super::ArtifactPath::parse("exp/1/run/artifacts/a")?;
+        match alice.get(&parent).await? {
             Some(super::ArtifactBackendContents::Directory(entries)) => {
                 assert!(
                     entries.iter().any(|e| e.name == "b.bin"),
                     "directory GET must list direct children: {entries:?}"
                 );
             }
-            other => panic!("directory GET must list, got {other:?}"),
+            other => anyhow::bail!("directory GET must list, got {other:?}"),
         }
         let root = super::ArtifactPath::root();
-        let entries = alice.list(&root).await.unwrap();
+        let entries = alice.list(&root).await?;
         assert!(
             entries.iter().any(|e| e.name == "exp"),
             "root listing yields top-level entries: {entries:?}"
@@ -1911,11 +1900,11 @@ pub mod conformance_tests {
         // TREE delete (the #1896 review's MAJOR-4): consumers rely on
         // recursive removal — deleting a parent must remove the subtree
         // (a single-key delete would report success and strand bytes).
-        let subtree = super::ArtifactPath::parse("exp/1/run/artifacts").unwrap();
-        alice.delete(&subtree).await.unwrap();
-        assert_eq!(alice.get(&nested).await.unwrap(), None, "subtree file gone");
+        let subtree = super::ArtifactPath::parse("exp/1/run/artifacts")?;
+        alice.delete(&subtree).await?;
+        assert_eq!(alice.get(&nested).await?, None, "subtree file gone");
         assert!(
-            alice.list(&subtree).await.unwrap().is_empty(),
+            alice.list(&subtree).await?.is_empty(),
             "tree delete empties the subtree (ancestors may remain empty)"
         );
 
@@ -1923,24 +1912,27 @@ pub mod conformance_tests {
         // in-memory reference declares no filesystem semantics.
         let caps = alice.capabilities();
         let _ = caps;
+        Ok(())
     }
 
     /// Port conformance battery — substrate implementations re-run this
     /// against themselves (same semantics, different durability).
-    pub async fn port_conformance<S: RunStore>(store: &S) {
+    pub async fn port_conformance<S: RunStore>(store: &S) -> anyhow::Result<()> {
         // Experiment lifecycle: create conflicts on duplicate names, soft
         // delete hides from listing, restore revives, direct get always works.
         let exp = store
             .create_experiment("classify-iris", None, BTreeMap::new())
             .await
-            .expect("create experiment");
+            .context("create experiment")?;
         assert_eq!(exp.name, "classify-iris");
         assert_eq!(exp.stage, ExperimentStage::Active);
 
-        let dup = store
-            .create_experiment("classify-iris", None, BTreeMap::new())
-            .await
-            .unwrap_err();
+        let dup = require_err(
+            store
+                .create_experiment("classify-iris", None, BTreeMap::new())
+                .await,
+            "duplicate experiment name",
+        )?;
         assert_eq!(
             dup,
             RunStoreError::ExperimentNameConflict {
@@ -1948,16 +1940,16 @@ pub mod conformance_tests {
             }
         );
 
-        assert_eq!(store.list_experiments(false).await.unwrap().len(), 1);
-        store.delete_experiment(exp.experiment_id).await.unwrap();
-        assert_eq!(store.list_experiments(false).await.unwrap().len(), 0);
-        assert_eq!(store.list_experiments(true).await.unwrap().len(), 1);
+        assert_eq!(store.list_experiments(false).await?.len(), 1);
+        store.delete_experiment(exp.experiment_id).await?;
+        assert_eq!(store.list_experiments(false).await?.len(), 0);
+        assert_eq!(store.list_experiments(true).await?.len(), 1);
         assert_eq!(
-            store.get_experiment(exp.experiment_id).await.unwrap().stage,
+            store.get_experiment(exp.experiment_id).await?.stage,
             ExperimentStage::Deleted
         );
-        store.restore_experiment(exp.experiment_id).await.unwrap();
-        assert_eq!(store.list_experiments(false).await.unwrap().len(), 1);
+        store.restore_experiment(exp.experiment_id).await?;
+        assert_eq!(store.list_experiments(false).await?.len(), 1);
 
         // Run lifecycle.
         let run = store
@@ -1970,29 +1962,33 @@ pub mod conformance_tests {
                 1_000,
             )
             .await
-            .expect("create run");
+            .context("create run")?;
         assert_eq!(run.status, RunStatus::Running);
 
-        let unknown_exp = store
-            .create_run(999, "run-x", None, None, BTreeMap::new(), 0)
-            .await
-            .unwrap_err();
+        let unknown_exp = require_err(
+            store
+                .create_run(999, "run-x", None, None, BTreeMap::new(), 0)
+                .await,
+            "unknown experiment",
+        )?;
         assert_eq!(
             unknown_exp,
             RunStoreError::UnknownExperiment { experiment_id: 999 }
         );
 
-        let dup_run = store
-            .create_run(
-                exp.experiment_id,
-                "run-0001",
-                None,
-                None,
-                BTreeMap::new(),
-                0,
-            )
-            .await
-            .unwrap_err();
+        let dup_run = require_err(
+            store
+                .create_run(
+                    exp.experiment_id,
+                    "run-0001",
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    0,
+                )
+                .await,
+            "duplicate run id",
+        )?;
         assert_eq!(
             dup_run,
             RunStoreError::RunIdConflict {
@@ -2001,10 +1997,13 @@ pub mod conformance_tests {
         );
 
         // Params: immutable after first write, idempotent on same value.
-        store.log_param("run-0001", "lr", "0.01").await.unwrap();
-        store.log_param("run-0001", "lr", "0.01").await.unwrap();
+        store.log_param("run-0001", "lr", "0.01").await?;
+        store.log_param("run-0001", "lr", "0.01").await?;
         assert_eq!(
-            store.log_param("run-0001", "lr", "0.02").await.unwrap_err(),
+            require_err(
+                store.log_param("run-0001", "lr", "0.02").await,
+                "param immutability"
+            )?,
             RunStoreError::ParamImmutable {
                 key: "lr".to_string(),
                 run_id: "run-0001".to_string()
@@ -2036,53 +2035,47 @@ pub mod conformance_tests {
             timestamp_ms: 2_000,
             step: 3,
         };
-        store.log_metric("run-0001", p1.clone()).await.unwrap();
-        let append = store.log_metric("run-0001", p2.clone()).await.unwrap();
+        store.log_metric("run-0001", p1.clone()).await?;
+        let append = store.log_metric("run-0001", p2.clone()).await?;
         assert_eq!(append.history_len, 2);
-        store.log_metric("run-0001", older.clone()).await.unwrap();
+        store.log_metric("run-0001", older.clone()).await?;
         store
             .log_metric("run-0001", same_time_higher.clone())
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store.metric_history("run-0001", "rmse").await.unwrap(),
+            store.metric_history("run-0001", "rmse").await?,
             vec![p1.clone(), p2, older, same_time_higher.clone()]
         );
         assert_eq!(
-            store.get_run("run-0001").await.unwrap().latest_metrics["rmse"],
+            store.get_run("run-0001").await?.latest_metrics["rmse"],
             same_time_higher
         );
 
         // Tags are mutable.
-        store.set_tag("run-0001", "team", "search").await.unwrap();
-        store.set_tag("run-0001", "team", "vector").await.unwrap();
-        assert_eq!(
-            store.get_run("run-0001").await.unwrap().tags["team"],
-            "vector"
-        );
-        store.delete_tag("run-0001", "team").await.unwrap();
-        assert!(
-            !store
-                .get_run("run-0001")
-                .await
-                .unwrap()
-                .tags
-                .contains_key("team")
-        );
+        store.set_tag("run-0001", "team", "search").await?;
+        store.set_tag("run-0001", "team", "vector").await?;
+        assert_eq!(store.get_run("run-0001").await?.tags["team"], "vector");
+        store.delete_tag("run-0001", "team").await?;
+        assert!(!store.get_run("run-0001").await?.tags.contains_key("team"));
 
         // Mutations on an ABSENT run are UnknownRun — never an internal
         // error (the wire adapter maps this to RESOURCE_DOES_NOT_EXIST).
         assert_eq!(
-            store.set_tag("no-such-run", "k", "v").await.unwrap_err(),
+            require_err(
+                store.set_tag("no-such-run", "k", "v").await,
+                "absent run set_tag"
+            )?,
             RunStoreError::UnknownRun {
                 run_id: "no-such-run".to_string()
             }
         );
         assert_eq!(
-            store
-                .finish_run("no-such-run", RunStatus::Finished, 1)
-                .await
-                .unwrap_err(),
+            require_err(
+                store
+                    .finish_run("no-such-run", RunStatus::Finished, 1)
+                    .await,
+                "absent run finish_run"
+            )?,
             RunStoreError::UnknownRun {
                 run_id: "no-such-run".to_string()
             }
@@ -2091,8 +2084,8 @@ pub mod conformance_tests {
         // Counter preservation across unrelated rewrites: tag writes must
         // not disturb the metric seq (a lost counter would make the NEXT
         // append overwrite an existing history doc).
-        store.set_tag("run-0001", "unrelated", "x").await.unwrap();
-        store.delete_tag("run-0001", "unrelated").await.unwrap();
+        store.set_tag("run-0001", "unrelated", "x").await?;
+        store.delete_tag("run-0001", "unrelated").await?;
         store
             .log_metric(
                 "run-0001",
@@ -2103,14 +2096,9 @@ pub mod conformance_tests {
                     step: 3,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store
-                .metric_history("run-0001", "rmse")
-                .await
-                .unwrap()
-                .len(),
+            store.metric_history("run-0001", "rmse").await?.len(),
             5,
             "seq must survive tag rewrites — history docs must never be overwritten"
         );
@@ -2120,19 +2108,18 @@ pub mod conformance_tests {
             dataset_name: "sift1m".to_string(),
             digest: "sha256:abc".to_string(),
         };
-        store
-            .log_dataset_input("run-0001", ds.clone())
-            .await
-            .unwrap();
-        assert_eq!(store.dataset_inputs("run-0001").await.unwrap(), vec![ds]);
+        store.log_dataset_input("run-0001", ds.clone()).await?;
+        assert_eq!(store.dataset_inputs("run-0001").await?, vec![ds]);
 
         // Finish is one-way and freezes param writes too (port contract).
         store
             .finish_run("run-0001", RunStatus::Finished, 9_000)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store.log_param("run-0001", "late", "1").await.unwrap_err(),
+            require_err(
+                store.log_param("run-0001", "late", "1").await,
+                "param on finished run"
+            )?,
             RunStoreError::RunFinished {
                 run_id: "run-0001".to_string()
             }
@@ -2140,16 +2127,16 @@ pub mod conformance_tests {
 
         // Delete -> restore must PRESERVE the finished status (MLflow
         // separates lifecycle_stage from status).
-        store.delete_run("run-0001").await.unwrap();
-        store.restore_run("run-0001").await.unwrap();
-        let restored = store.get_run("run-0001").await.unwrap();
+        store.delete_run("run-0001").await?;
+        store.restore_run("run-0001").await?;
+        let restored = store.get_run("run-0001").await?;
         assert_eq!(restored.lifecycle, RunLifecycle::Active);
         assert_eq!(restored.status, RunStatus::Finished);
 
         // Reopen (MLflow UpdateRun -> RUNNING): writes accepted again, end
         // time cleared; re-finish with a FAILED terminal status.
-        store.reopen_run("run-0001").await.unwrap();
-        let reopened = store.get_run("run-0001").await.unwrap();
+        store.reopen_run("run-0001").await?;
+        let reopened = store.get_run("run-0001").await?;
         assert_eq!(reopened.status, RunStatus::Running);
         assert_eq!(reopened.end_time_ms, None);
         store
@@ -2162,41 +2149,39 @@ pub mod conformance_tests {
                     step: 4,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         store
             .finish_run("run-0001", RunStatus::Failed, 9_700)
-            .await
-            .unwrap();
+            .await?;
+        assert_eq!(store.get_run("run-0001").await?.status, RunStatus::Failed);
         assert_eq!(
-            store.get_run("run-0001").await.unwrap().status,
-            RunStatus::Failed
-        );
-        assert_eq!(
-            store
-                .finish_run("run-0001", RunStatus::Running, 9_800)
-                .await
-                .unwrap_err(),
+            require_err(
+                store
+                    .finish_run("run-0001", RunStatus::Running, 9_800)
+                    .await,
+                "finish with non-terminal status"
+            )?,
             RunStoreError::NotTerminal
         );
-        store.reopen_run("run-0001").await.unwrap();
+        store.reopen_run("run-0001").await?;
         store
             .finish_run("run-0001", RunStatus::Finished, 9_000)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store
-                .log_metric(
-                    "run-0001",
-                    MetricPoint {
-                        key: "rmse".to_string(),
-                        value: 0.1,
-                        timestamp_ms: 9_500,
-                        step: 2,
-                    }
-                )
-                .await
-                .unwrap_err(),
+            require_err(
+                store
+                    .log_metric(
+                        "run-0001",
+                        MetricPoint {
+                            key: "rmse".to_string(),
+                            value: 0.1,
+                            timestamp_ms: 9_500,
+                            step: 2,
+                        }
+                    )
+                    .await,
+                "metric on finished run"
+            )?,
             RunStoreError::RunFinished {
                 run_id: "run-0001".to_string()
             }
@@ -2213,8 +2198,7 @@ pub mod conformance_tests {
                 BTreeMap::new(),
                 2_000,
             )
-            .await
-            .unwrap();
+            .await?;
         store
             .log_metric(
                 "run-0002",
@@ -2225,25 +2209,13 @@ pub mod conformance_tests {
                     step: 0,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store
-                .metric_history("run-0001", "rmse")
-                .await
-                .unwrap()
-                .len(),
+            store.metric_history("run-0001", "rmse").await?.len(),
             6,
             "run-0001 history: four early points + post-tag-rewrite + post-reopen appends"
         );
-        assert_eq!(
-            store
-                .metric_history("run-0002", "rmse")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(store.metric_history("run-0002", "rmse").await?.len(), 1);
 
         // Second metric key on the SAME run: per-key seq both start at 1 —
         // the doc id must disambiguate (MAJOR-2, run side).
@@ -2257,25 +2229,13 @@ pub mod conformance_tests {
                     step: 0,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
-            store
-                .metric_history("run-0002", "rmse")
-                .await
-                .unwrap()
-                .len(),
+            store.metric_history("run-0002", "rmse").await?.len(),
             1,
             "a second metric key must never clobber the first key's history"
         );
-        assert_eq!(
-            store
-                .metric_history("run-0002", "loss")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(store.metric_history("run-0002", "loss").await?.len(), 1);
 
         // Search pushdown (TD-MLOPS-4 S3): the port owns predicate
         // evaluation; the default composes list_runs.
@@ -2294,8 +2254,7 @@ pub mod conformance_tests {
                     "lr".to_string(),
                     "0.01".to_string()
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             1
         );
@@ -2305,8 +2264,7 @@ pub mod conformance_tests {
                     "lr".to_string(),
                     "9.9".to_string()
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             2,
             "absent param: != matches (the absent-value semantics)"
@@ -2317,25 +2275,20 @@ pub mod conformance_tests {
                     "lr".to_string(),
                     "9.9".to_string()
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             0
         );
         // LIKE on runs, including the literal-%-in-value shape that broke
         // the first matcher revision (review MAJOR 1).
-        store
-            .set_tag("run-0002", "progress", "50%_off")
-            .await
-            .unwrap();
+        store.set_tag("run-0002", "progress", "50%_off").await?;
         assert_eq!(
             store
                 .search_runs(&query(vec![RunQueryClause::TagLike(
                     "progress".to_string(),
                     "%50%_".to_string()
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             1,
             "a literal % in the value must still satisfy a trailing _ wildcard"
@@ -2346,8 +2299,7 @@ pub mod conformance_tests {
                     "progress".to_string(),
                     "%nomatch%".to_string()
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             0
         );
@@ -2362,8 +2314,7 @@ pub mod conformance_tests {
                     0.6,
                     |a, b| a < b
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             2,
             "metric comparison rides the latest-value projection"
@@ -2375,8 +2326,7 @@ pub mod conformance_tests {
                     0.4,
                     |a, b| a < b
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             1
         );
@@ -2387,66 +2337,47 @@ pub mod conformance_tests {
                     0.0,
                     |a, b| a > b
                 )]))
-                .await
-                .unwrap()
+                .await?
                 .len(),
             0,
             "an absent metric never satisfies a comparison"
         );
 
         // Run creation in a deleted experiment is rejected.
-        store.delete_experiment(exp.experiment_id).await.unwrap();
+        store.delete_experiment(exp.experiment_id).await?;
         assert_eq!(
-            store
-                .create_run(
-                    exp.experiment_id,
-                    "run-0003",
-                    None,
-                    None,
-                    BTreeMap::new(),
-                    0
-                )
-                .await
-                .unwrap_err(),
+            require_err(
+                store
+                    .create_run(
+                        exp.experiment_id,
+                        "run-0003",
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        0
+                    )
+                    .await,
+                "run in deleted experiment"
+            )?,
             RunStoreError::ExperimentDeleted {
                 experiment_id: exp.experiment_id
             }
         );
-        store.restore_experiment(exp.experiment_id).await.unwrap();
-        store.delete_run("run-0001").await.unwrap();
-        assert_eq!(
-            store.get_run("run-0001").await.unwrap().status,
-            RunStatus::Finished
-        );
-        assert_eq!(
-            store.get_run("run-0001").await.unwrap().end_time_ms,
-            Some(9_000)
-        );
+        store.restore_experiment(exp.experiment_id).await?;
+        store.delete_run("run-0001").await?;
+        assert_eq!(store.get_run("run-0001").await?.status, RunStatus::Finished);
+        assert_eq!(store.get_run("run-0001").await?.end_time_ms, Some(9_000));
 
         // Listing after the delete above: run-0001 hidden (lifecycle=deleted),
         // run-0002 active; include_deleted shows both.
-        assert_eq!(
-            store
-                .list_runs(exp.experiment_id, false)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            store
-                .list_runs(exp.experiment_id, true)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(store.list_runs(exp.experiment_id, false).await?.len(), 1);
+        assert_eq!(store.list_runs(exp.experiment_id, true).await?.len(), 2);
 
         // ---- Traces (TD-MLOPS-2): lifecycle, tags, search, delete. ----
         let trace_exp = store
             .create_experiment("traces-models", None, BTreeMap::new())
             .await
-            .expect("create traces experiment");
+            .context("create traces experiment")?;
 
         let trace = store
             .start_trace(TraceRecord {
@@ -2466,25 +2397,27 @@ pub mod conformance_tests {
                 assessments: Vec::new(),
             })
             .await
-            .expect("start trace");
+            .context("start trace")?;
         assert_eq!(trace.trace_id, "tr-abc123");
 
-        let dup_trace = store
-            .start_trace(TraceRecord {
-                trace_id: "tr-abc123".to_string(),
-                experiment_id: trace_exp.experiment_id,
-                client_request_id: None,
-                state: TraceState::InProgress,
-                request_preview: None,
-                response_preview: None,
-                request_time_ms: 0,
-                execution_duration_ms: 0,
-                metadata: BTreeMap::new(),
-                tags: BTreeMap::new(),
-                assessments: Vec::new(),
-            })
-            .await
-            .unwrap_err();
+        let dup_trace = require_err(
+            store
+                .start_trace(TraceRecord {
+                    trace_id: "tr-abc123".to_string(),
+                    experiment_id: trace_exp.experiment_id,
+                    client_request_id: None,
+                    state: TraceState::InProgress,
+                    request_preview: None,
+                    response_preview: None,
+                    request_time_ms: 0,
+                    execution_duration_ms: 0,
+                    metadata: BTreeMap::new(),
+                    tags: BTreeMap::new(),
+                    assessments: Vec::new(),
+                })
+                .await,
+            "duplicate trace id",
+        )?;
         assert_eq!(
             dup_trace,
             RunStoreError::TraceIdConflict {
@@ -2502,22 +2435,24 @@ pub mod conformance_tests {
         // Charset validation: ids with path separators are rejected (the id
         // reaches document ids + artifact path segments).
         assert_eq!(
-            store
-                .start_trace(TraceRecord {
-                    trace_id: "tr/../escape".to_string(),
-                    experiment_id: trace_exp.experiment_id,
-                    client_request_id: None,
-                    state: TraceState::InProgress,
-                    request_preview: None,
-                    response_preview: None,
-                    request_time_ms: 0,
-                    execution_duration_ms: 0,
-                    metadata: BTreeMap::new(),
-                    tags: BTreeMap::new(),
-                    assessments: Vec::new(),
-                })
-                .await
-                .unwrap_err(),
+            require_err(
+                store
+                    .start_trace(TraceRecord {
+                        trace_id: "tr/../escape".to_string(),
+                        experiment_id: trace_exp.experiment_id,
+                        client_request_id: None,
+                        state: TraceState::InProgress,
+                        request_preview: None,
+                        response_preview: None,
+                        request_time_ms: 0,
+                        execution_duration_ms: 0,
+                        metadata: BTreeMap::new(),
+                        tags: BTreeMap::new(),
+                        assessments: Vec::new(),
+                    })
+                    .await,
+                "invalid trace id"
+            )?,
             RunStoreError::InvalidTraceId {
                 trace_id: "tr/../escape".to_string()
             }
@@ -2525,13 +2460,16 @@ pub mod conformance_tests {
 
         // Mutations on an absent trace are UnknownTrace — never internal.
         assert_eq!(
-            store.set_trace_tag("tr-none", "k", "v").await.unwrap_err(),
+            require_err(
+                store.set_trace_tag("tr-none", "k", "v").await,
+                "absent trace set_trace_tag"
+            )?,
             RunStoreError::UnknownTrace {
                 trace_id: "tr-none".to_string()
             }
         );
         assert_eq!(
-            store.get_trace("tr-none").await.unwrap_err(),
+            require_err(store.get_trace("tr-none").await, "absent trace get_trace")?,
             RunStoreError::UnknownTrace {
                 trace_id: "tr-none".to_string()
             }
@@ -2556,13 +2494,9 @@ pub mod conformance_tests {
                     valid: true,
                 },
             )
-            .await
-            .unwrap();
-        store
-            .set_trace_tag("tr-abc123", "team", "vector")
-            .await
-            .unwrap();
-        let tagged = store.get_trace("tr-abc123").await.unwrap();
+            .await?;
+        store.set_trace_tag("tr-abc123", "team", "vector").await?;
+        let tagged = store.get_trace("tr-abc123").await?;
         assert_eq!(tagged.tags["team"], "vector");
         assert_eq!(
             tagged.assessments.len(),
@@ -2576,23 +2510,23 @@ pub mod conformance_tests {
 
         // Assessment get/delete + unknown ids typed.
         assert_eq!(
-            store
-                .get_assessment("tr-abc123", "as-none")
-                .await
-                .unwrap_err(),
+            require_err(
+                store.get_assessment("tr-abc123", "as-none").await,
+                "absent assessment get"
+            )?,
             RunStoreError::UnknownAssessment {
                 trace_id: "tr-abc123".to_string(),
                 assessment_id: "as-none".to_string()
             }
         );
-        let fetched = store.get_assessment("tr-abc123", "as-1").await.unwrap();
+        let fetched = store.get_assessment("tr-abc123", "as-1").await?;
         assert_eq!(fetched.assessment_name, "correctness");
-        store.delete_assessment("tr-abc123", "as-1").await.unwrap();
+        store.delete_assessment("tr-abc123", "as-1").await?;
         assert_eq!(
-            store
-                .delete_assessment("tr-abc123", "as-1")
-                .await
-                .unwrap_err(),
+            require_err(
+                store.delete_assessment("tr-abc123", "as-1").await,
+                "double delete assessment"
+            )?,
             RunStoreError::UnknownAssessment {
                 trace_id: "tr-abc123".to_string(),
                 assessment_id: "as-1".to_string()
@@ -2617,10 +2551,9 @@ pub mod conformance_tests {
                 tags: BTreeMap::new(),
                 assessments: Vec::new(),
             })
-            .await
-            .unwrap();
+            .await?;
 
-        let listed = store.list_traces(trace_exp.experiment_id).await.unwrap();
+        let listed = store.list_traces(trace_exp.experiment_id).await?;
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().any(|trace| trace.trace_id == "tr-err456"));
 
@@ -2632,11 +2565,10 @@ pub mod conformance_tests {
                 None,
                 &["tr-abc123".to_string()],
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(deleted, 1);
         assert_eq!(
-            store.get_trace("tr-abc123").await.unwrap_err(),
+            require_err(store.get_trace("tr-abc123").await, "deleted trace get")?,
             RunStoreError::UnknownTrace {
                 trace_id: "tr-abc123".to_string()
             }
@@ -2649,8 +2581,7 @@ pub mod conformance_tests {
                     None,
                     &["tr-abc123".to_string()],
                 )
-                .await
-                .unwrap(),
+                .await?,
             0
         );
 
@@ -2674,16 +2605,22 @@ pub mod conformance_tests {
                 last_updated_time_ms: 30_000,
             })
             .await
-            .expect("create logged model");
+            .context("create logged model")?;
 
         assert_eq!(
-            store.create_logged_model(model.clone()).await.unwrap_err(),
+            require_err(
+                store.create_logged_model(model.clone()).await,
+                "duplicate logged model"
+            )?,
             RunStoreError::LoggedModelIdConflict {
                 model_id: "m-1000".to_string()
             }
         );
         assert_eq!(
-            store.get_logged_model("m-none", false).await.unwrap_err(),
+            require_err(
+                store.get_logged_model("m-none", false).await,
+                "unknown logged model"
+            )?,
             RunStoreError::UnknownLoggedModel {
                 model_id: "m-none".to_string()
             }
@@ -2693,21 +2630,15 @@ pub mod conformance_tests {
         let mut new_params = BTreeMap::new();
         new_params.insert("lr".to_string(), "0.1".to_string());
         new_params.insert("layers".to_string(), "3".to_string());
-        store
-            .log_logged_model_params("m-1000", &new_params)
-            .await
-            .unwrap();
-        store
-            .log_logged_model_params("m-1000", &new_params)
-            .await
-            .unwrap();
+        store.log_logged_model_params("m-1000", &new_params).await?;
+        store.log_logged_model_params("m-1000", &new_params).await?;
         let mut diverged = BTreeMap::new();
         diverged.insert("lr".to_string(), "0.2".to_string());
         assert_eq!(
-            store
-                .log_logged_model_params("m-1000", &diverged)
-                .await
-                .unwrap_err(),
+            require_err(
+                store.log_logged_model_params("m-1000", &diverged).await,
+                "logged model param immutability"
+            )?,
             RunStoreError::ParamImmutable {
                 key: "lr".to_string(),
                 run_id: "m-1000".to_string()
@@ -2717,25 +2648,19 @@ pub mod conformance_tests {
         // Tags: set + delete-absent typed error.
         let mut tag_batch = BTreeMap::new();
         tag_batch.insert("owner".to_string(), "genai".to_string());
-        let tagged_model = store
-            .set_logged_model_tags("m-1000", &tag_batch)
-            .await
-            .unwrap();
+        let tagged_model = store.set_logged_model_tags("m-1000", &tag_batch).await?;
         assert_eq!(tagged_model.tags["owner"], "genai");
         assert_eq!(
-            store
-                .delete_logged_model_tag("m-1000", "absent")
-                .await
-                .unwrap_err(),
+            require_err(
+                store.delete_logged_model_tag("m-1000", "absent").await,
+                "delete absent logged model tag"
+            )?,
             RunStoreError::UnknownLoggedModelTag {
                 model_id: "m-1000".to_string(),
                 key: "absent".to_string()
             }
         );
-        store
-            .delete_logged_model_tag("m-1000", "stage")
-            .await
-            .unwrap();
+        store.delete_logged_model_tag("m-1000", "stage").await?;
 
         // Model metrics: append-only, isolated from run metrics and from
         // the finished-run freeze.
@@ -2754,8 +2679,7 @@ pub mod conformance_tests {
                     dataset_digest: None,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         let second = store
             .log_model_metric(
                 "m-1000",
@@ -2771,24 +2695,13 @@ pub mod conformance_tests {
                     dataset_digest: Some("sha256:def".to_string()),
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(second.history_len, 2);
-        let history = store
-            .model_metric_history("m-1000", "accuracy")
-            .await
-            .unwrap();
+        let history = store.model_metric_history("m-1000", "accuracy").await?;
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].dataset_name.as_deref(), Some("holdout"));
         // Same key on a RUN is a separate history.
-        assert_eq!(
-            store
-                .metric_history("run-0002", "accuracy")
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(store.metric_history("run-0002", "accuracy").await?.len(), 0);
 
         // Tag rewrites must not disturb model metric history (the substrate
         // rewrite carries durable counters — the in-memory truth here).
@@ -2797,8 +2710,7 @@ pub mod conformance_tests {
                 "m-1000",
                 &BTreeMap::from([("unrelated".to_string(), "x".to_string())]),
             )
-            .await
-            .unwrap();
+            .await?;
         store
             .log_model_metric(
                 "m-1000",
@@ -2814,13 +2726,11 @@ pub mod conformance_tests {
                     dataset_digest: None,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
             store
                 .model_metric_history("m-1000", "accuracy")
-                .await
-                .unwrap()
+                .await?
                 .len(),
             3,
             "model metric history must survive tag rewrites"
@@ -2843,32 +2753,22 @@ pub mod conformance_tests {
                     dataset_digest: None,
                 },
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
             store
                 .model_metric_history("m-1000", "accuracy")
-                .await
-                .unwrap()
+                .await?
                 .len(),
             3,
             "a second metric key must never clobber the first key's history"
         );
-        assert_eq!(
-            store
-                .model_metric_history("m-1000", "f1")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(store.model_metrics("m-1000").await.unwrap().len(), 4);
+        assert_eq!(store.model_metric_history("m-1000", "f1").await?.len(), 1);
+        assert_eq!(store.model_metrics("m-1000").await?.len(), 4);
 
         // Finalize: status + last_updated transition; params stay writable.
         let finalized = store
             .finalize_logged_model("m-1000", LoggedModelStatus::Ready, 34_000)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(finalized.status, LoggedModelStatus::Ready);
         assert_eq!(finalized.last_updated_time_ms, 34_000);
         assert!(finalized.last_updated_time_ms > finalized.creation_time_ms);
@@ -2877,35 +2777,35 @@ pub mod conformance_tests {
                 "m-1000",
                 &BTreeMap::from([("epochs".to_string(), "10".to_string())]),
             )
-            .await
-            .unwrap();
+            .await?;
 
         let listed = store
             .list_logged_models(trace_exp.experiment_id, false)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].model_id, "m-1000");
 
         // Soft delete: hidden from search + default get, visible with
         // allow_deleted.
-        store.delete_logged_model("m-1000").await.unwrap();
+        store.delete_logged_model("m-1000").await?;
         assert_eq!(
             store
                 .list_logged_models(trace_exp.experiment_id, false)
-                .await
-                .unwrap()
+                .await?
                 .len(),
             0
         );
         assert_eq!(
-            store.get_logged_model("m-1000", false).await.unwrap_err(),
+            require_err(
+                store.get_logged_model("m-1000", false).await,
+                "get soft-deleted logged model"
+            )?,
             RunStoreError::UnknownLoggedModel {
                 model_id: "m-1000".to_string()
             }
         );
         assert_eq!(
-            store.get_logged_model("m-1000", true).await.unwrap().status,
+            store.get_logged_model("m-1000", true).await?.status,
             LoggedModelStatus::Ready
         );
 
@@ -2918,25 +2818,24 @@ pub mod conformance_tests {
                     step: 0,
                 }],
             )
-            .await
-            .unwrap();
+            .await?;
         store
             .log_run_model_inputs("run-0002", vec!["m-1000".to_string()])
-            .await
-            .unwrap();
-        let linked = store.get_run("run-0002").await.unwrap();
+            .await?;
+        let linked = store.get_run("run-0002").await?;
         assert_eq!(linked.model_outputs.len(), 1);
         assert_eq!(linked.model_outputs[0].model_id, "m-1000");
         assert_eq!(linked.model_inputs, vec!["m-1000".to_string()]);
         assert_eq!(
-            store
-                .log_run_outputs("no-such-run", Vec::new())
-                .await
-                .unwrap_err(),
+            require_err(
+                store.log_run_outputs("no-such-run", Vec::new()).await,
+                "log_run_outputs on absent run"
+            )?,
             RunStoreError::UnknownRun {
                 run_id: "no-such-run".to_string()
             }
         );
+        Ok(())
     }
 }
 
@@ -2950,7 +2849,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_reference_passes_port_conformance() {
         let store = InMemoryRunStore::new();
-        port_conformance(&store).await;
+        port_conformance(&store).await.unwrap();
     }
 
     /// The port's LIKE matcher, table-driven against SQL-LIKE ground
@@ -3005,6 +2904,6 @@ mod tests {
     #[tokio::test]
     async fn in_memory_artifact_reference_passes_seam_conformance() {
         let factory = InMemoryArtifactBackendFactory::new();
-        artifact_backend_conformance(&factory).await;
+        artifact_backend_conformance(&factory).await.unwrap();
     }
 }

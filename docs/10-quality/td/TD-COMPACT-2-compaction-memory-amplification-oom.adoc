@@ -30,6 +30,15 @@ per-key as the sorted streams converge. This eliminates `all_vector_records`,
 both `ProximaRecord` round-trips, and the dual clones; peak memory becomes
 O(write-buffer), not O(input).
 
+Audit note (2026-12-04, develop `c675efc1c`, verified by reading the code): the merge
+still collects every admitted input into one `Vec<ProximaRecord>`
+(`src/storage/engines/sst/compaction.rs` :3586–:3625, `all_records.extend(records)`), and
+`src/storage/engines/sst/streaming_compaction.rs` is declared (`sst/mod.rs:242`) but has no
+caller. The same loop also HEADs every input (`self.filesystem_factory.metadata(&input_path)`,
+:3612) only to add its size to the throughput figure, although the reader has just read the
+whole object; S2 should take the byte count from the read and drop the HEAD (one object-store
+request per input per compaction).
+
 Closure condition (from the 2026-08-01 remediation): the admission work closes the
 unbounded-start correctness gap; it does **not** close the longer-term
 O(write-buffer) streaming objective — current compaction still materializes its

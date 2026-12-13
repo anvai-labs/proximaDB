@@ -244,6 +244,11 @@ impl ParquetReader {
             .downcast_ref::<arrow::array::Int64Array>()
             .ok_or_else(|| anyhow::anyhow!("Timestamp column is not i64 type"))?;
 
+        // Per-row version facts (version, updated_at, TTL), decoded in ONE
+        // place (TD-ENGINE-MVCC-1): without them no caller can tell which copy
+        // of an id is the newest, or whether it is dead.
+        let version_columns = super::version_columns::VersionColumns::from_batch(&batch);
+
         // Extract vector column - handle both List and FixedSizeList for compatibility
         let vector_column = batch
             .column_by_name(FIELD_VECTOR_FP32)
@@ -482,6 +487,7 @@ impl ParquetReader {
                 props: metadata,
                 ..Default::default()
             };
+            version_columns.stamp(&mut record, row);
             if !values.is_empty() {
                 record
                     .embeddings

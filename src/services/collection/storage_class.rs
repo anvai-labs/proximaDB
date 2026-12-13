@@ -9,12 +9,13 @@
 //! [`StorageClass::Balanced`] — every pre-SC1 record decodes and serves
 //! unchanged.
 //!
-//! v1 status truth (SC1): BALANCED is ACTIVE; ECONOMY and PERFORMANCE are
-//! accepted-but-`NOT_ACTIVE` — their residency/reservation dependencies
-//! (SC3/SC4) are not implemented, so the collection keeps serving with
-//! balanced behavior and [`storage_class_status`] names the missing
-//! dependency in the reason. The status is a pure projection of the desired
-//! policy: never an input, never a claimed reservation.
+//! Base status projection (`storage_class_status`): BALANCED is ACTIVE;
+//! ECONOMY is accepted-but-`NOT_ACTIVE` (its residency dependency is not
+//! implemented); PERFORMANCE defaults to `NOT_ACTIVE` until the collection GET
+//! path (`overlay_live_residency`) overlays either the live SC4 residency proof
+//! (`WARMING`/`READY`/`DEGRADED`) or an explicit absent/reclaimed-grant reason.
+//! The status is a pure projection of policy and ledger/store state: never an
+//! input, never a claimed reservation.
 
 use crate::proto::proximadb_v1::{
     AccessTier, CollectionConfig, StorageClass, StorageClassStatus, StorageEngine,
@@ -112,14 +113,14 @@ pub fn policy_generation_or_legacy(config: &CollectionConfig) -> u64 {
 /// The read-side observed status: a pure projection of the desired policy,
 /// truthful about what is actually delivered.
 ///
-/// BALANCED (or an absent field) ⇒ ACTIVE. ECONOMY/PERFORMANCE ⇒ NOT_ACTIVE
-/// with a reason naming the missing dependency (SC4 residency coverage;
-/// SC3 admission itself is wired — it reserves pool capacity at create and
-/// at policy change, but no protected residency or coverage proof is
-/// active), so the collection serves balanced behavior and no guarantee is
-/// implied. `policy_generation` is the persisted monotonic counter (SC3-2b):
-/// bumped on every actual class change through the mutation surface;
-/// legacy records keep the SC1-era heuristic.
+/// BALANCED (or an absent field) ⇒ ACTIVE. ECONOMY ⇒ NOT_ACTIVE with a reason
+/// naming the unimplemented SC4 economy dependency. PERFORMANCE ⇒ NOT_ACTIVE
+/// in this base projection until collection GET (`overlay_live_residency`)
+/// overlays either the live SC4 residency proof (`WARMING`/`READY`/`DEGRADED`)
+/// or an explicit absent/reclaimed-grant reason (`with_absent_grant`), so
+/// un-overlaid reads never claim a guarantee. `policy_generation` is the
+/// persisted monotonic counter (SC3-2b): bumped on every actual class change
+/// through the mutation surface; legacy records keep the SC1-era heuristic.
 pub fn storage_class_status(config: &CollectionConfig) -> StorageClassStatus {
     let class = storage_class_or_balanced(config);
     let generation = policy_generation_or_legacy(config);
@@ -146,10 +147,10 @@ pub fn storage_class_status(config: &CollectionConfig) -> StorageClassStatus {
         },
         StorageClass::Performance => StorageClassStatus {
             state: State::NotActive as i32,
-            reason: "performance residency coverage is not implemented \
-                     (TD-TIER-1 SC4): admission reserves pool capacity at create, \
-                     but no protected residency or coverage proof is active — the \
-                     collection serves balanced behavior"
+            reason: "performance residency status is evaluated on collection GET \
+                     (TD-TIER-1 SC4): configure storage.reservation_pools and query \
+                     collection status for live residency proof — until a grant is \
+                     active, the collection serves balanced behavior"
                 .to_string(),
             policy_generation: generation,
             reserved_bytes: 0,
@@ -270,6 +271,45 @@ pub fn with_failed_proof(
     status.covered_bytes = covered_bytes;
     status.state = State::Degraded as i32;
     status.reason = format!("the residency proof could not run: {error}");
+    status
+}
+
+/// TD-TIER-1 SC4/SC6: the PERFORMANCE status when reservation pools are
+/// configured (`ReservationRegistry` armed) but the collection holds no live
+/// grant — e.g. its grant was reclaimed after idle timeout, explicitly
+/// released, or never admitted. Distinguishes a lost/absent grant from an
+/// unimplemented feature and zeros every residency figure.
+pub fn with_absent_grant(
+    mut status: StorageClassStatus,
+    released: Option<&crate::services::collection::reservation::Grant>,
+) -> StorageClassStatus {
+    use crate::services::collection::reservation::GrantReleaseReason;
+
+    status.state = State::NotActive as i32;
+    status.reserved_bytes = 0;
+    status.resident_bytes = 0;
+    status.covered_bytes = 0;
+    status.covered_generation = 0;
+    status.reason = match released {
+        Some(grant) if grant.release_reason == Some(GrantReleaseReason::IdleReclaim) => format!(
+            "performance reservation grant {} was reclaimed after idle timeout \
+             (TD-TIER-1 SC4/SC6): no active residency grant — re-admit by toggling \
+             storage_class or recreating the collection; the collection serves \
+             balanced behavior",
+            grant.id
+        ),
+        Some(grant) => format!(
+            "performance reservation grant {} was released (TD-TIER-1 SC4): \
+             no active residency grant — re-admit by toggling storage_class or \
+             recreating the collection; the collection serves balanced behavior",
+            grant.id
+        ),
+        None => "no active performance reservation grant exists for this collection \
+                 (TD-TIER-1 SC4: grant was reclaimed, released, or never admitted) — \
+                 re-admit by toggling storage_class or recreating the collection; the \
+                 collection serves balanced behavior"
+            .to_string(),
+    };
     status
 }
 
@@ -809,6 +849,129 @@ mod tests {
                 failed.covered_bytes
             ),
             (4096, 10, 5)
+        );
+    }
+
+    /// SC4/SC6: an absent live grant on an armed registry distinguishes idle
+    /// reclaim, explicit/legacy release, and absent/pruned history — never
+    /// reporting "not implemented" — and zeros all stale residency figures.
+    #[test]
+    fn absent_grant_status_distinguishes_reclaim_release_and_missing() {
+        use crate::services::collection::reservation::{Grant, GrantReleaseReason, GrantState};
+
+        let stale = StorageClassStatus {
+            state: State::Ready as i32,
+            reason: "ready".to_string(),
+            policy_generation: 2,
+            reserved_bytes: 4096,
+            resident_bytes: 2048,
+            covered_bytes: 2048,
+            covered_generation: 0xdead,
+        };
+        let make_released = |id: &str, reason: Option<GrantReleaseReason>| Grant {
+            id: id.to_string(),
+            tenant_id: "t1".to_string(),
+            collection_id: "c1".to_string(),
+            bytes: 4096,
+            state: GrantState::Released,
+            created_unix_secs: 100,
+            last_interval_end_unix_secs: 200,
+            residency_prefixes: vec![],
+            release_reason: reason,
+        };
+
+        let reclaimed = with_absent_grant(
+            stale.clone(),
+            Some(&make_released(
+                "g-idle",
+                Some(GrantReleaseReason::IdleReclaim),
+            )),
+        );
+        assert_eq!(reclaimed.state, State::NotActive as i32);
+        assert_eq!(
+            (
+                reclaimed.policy_generation,
+                reclaimed.reserved_bytes,
+                reclaimed.resident_bytes,
+                reclaimed.covered_bytes,
+                reclaimed.covered_generation,
+            ),
+            (2, 0, 0, 0, 0)
+        );
+        assert!(reclaimed.reason.contains("g-idle"), "{}", reclaimed.reason);
+        assert!(
+            reclaimed.reason.contains("reclaimed after idle timeout"),
+            "{}",
+            reclaimed.reason
+        );
+        assert!(
+            !reclaimed.reason.contains("not implemented"),
+            "{}",
+            reclaimed.reason
+        );
+
+        let explicit = with_absent_grant(
+            stale.clone(),
+            Some(&make_released(
+                "g-explicit",
+                Some(GrantReleaseReason::Explicit),
+            )),
+        );
+        assert_eq!(explicit.state, State::NotActive as i32);
+        assert!(
+            explicit.reason.contains("g-explicit") && explicit.reason.contains("was released"),
+            "{}",
+            explicit.reason
+        );
+        assert!(
+            !explicit.reason.contains("idle timeout"),
+            "{}",
+            explicit.reason
+        );
+        assert!(
+            !explicit.reason.contains("not implemented"),
+            "{}",
+            explicit.reason
+        );
+
+        let legacy_released = with_absent_grant(stale.clone(), Some(&make_released("g-old", None)));
+        assert_eq!(legacy_released.state, State::NotActive as i32);
+        assert!(
+            legacy_released.reason.contains("g-old")
+                && legacy_released.reason.contains("was released"),
+            "{}",
+            legacy_released.reason
+        );
+        assert!(
+            !legacy_released.reason.contains("not implemented"),
+            "{}",
+            legacy_released.reason
+        );
+
+        let missing = with_absent_grant(stale, None);
+        assert_eq!(missing.state, State::NotActive as i32);
+        assert!(
+            missing
+                .reason
+                .contains("no active performance reservation grant"),
+            "{}",
+            missing.reason
+        );
+        assert!(
+            !missing.reason.contains("not implemented"),
+            "{}",
+            missing.reason
+        );
+
+        // Even the un-overlaid base projection for Performance must not claim
+        // SC4 is "not implemented".
+        let base_perf =
+            storage_class_status(&config_with_class(Some(StorageClass::Performance as i32)));
+        assert_eq!(base_perf.state, State::NotActive as i32);
+        assert!(
+            !base_perf.reason.contains("not implemented"),
+            "{}",
+            base_perf.reason
         );
     }
 

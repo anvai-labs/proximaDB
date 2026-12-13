@@ -11,7 +11,7 @@
 |===
 | Status | **Partial: durable `PolicyBindingStore` shipped (#1331, composition-root test #1336); open: §2 follow-ons (durable policy epochs, column masking, graph trio) and the §3 store-outage fail-open question.**
 | Component | `crates/control/proximadb-abac` (`policy_binding_store.rs`); `src/security/rls/abac_adapter.rs`; `src/network/shared_services.rs` (`open_abac_stores`)
-| Relates to | link:TD-ABAC-4-durable-predicate-object-store.adoc[TD-ABAC-4], link:TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: durable epochs + `FieldMask` are tracked as L2.5)
+| Relates to | link:archive/TD-ABAC-4-durable-predicate-object-store.adoc[TD-ABAC-4], link:archive/TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3], link:TD-AUTHZ-1-adr090-program-tracker.adoc[TD-AUTHZ-1] (overlap: durable epochs + `FieldMask` are tracked as L2.5)
 |===
 
 == History (shipped)

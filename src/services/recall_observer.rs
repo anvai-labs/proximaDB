@@ -122,7 +122,7 @@ impl RecallObserver {
                     .lock()
                     .insert(collection_id.clone(), state.gate_open);
                 if Self::recall_regressed(prev, state.gate_open) {
-                    self.signal_recall_degraded(&collection_id).await;
+                    self.signal_recall_degraded(&collection_id);
                 }
             }
         }
@@ -135,24 +135,17 @@ impl RecallObserver {
         matches!(prev_open, Some(true)) && !new_open
     }
 
-    /// Emit a `RecallDegraded` discovery signal for the collection. Resolves the
-    /// AxisManager index key (internal id) to the user-facing name so the job
-    /// coalesces with — and shares a recluster baseline with — DriftWatcher jobs
-    /// (the discovery pipeline keys by name). No-op when discovery isn't wired.
-    async fn signal_recall_degraded(&self, internal_id: &str) {
+    /// AXIS, the drift watcher and REST jobs share the collection object id,
+    /// including when several tenants have the same collection name.
+    fn signal_recall_degraded(&self, internal_id: &str) {
         let Some(discovery) = self.discovery.as_ref() else {
             return;
         };
-        let name = self
-            .vector_ops
-            .resolve_collection_name(internal_id)
-            .await
-            .unwrap_or_else(|| internal_id.to_string());
         if discovery
-            .on_signal(&name, TriggerSignal::RecallDegraded)
+            .on_signal(internal_id, TriggerSignal::RecallDegraded)
             .is_some()
         {
-            info!("recall observer: recall regression on '{name}' -> recluster signal");
+            info!("recall observer: recall regression on '{internal_id}' -> recluster signal");
         }
     }
 }

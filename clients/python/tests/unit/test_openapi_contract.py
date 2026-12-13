@@ -821,11 +821,11 @@ def test_unified_surface_has_the_complete_operation_set(openapi_spec):
     # DELETE = 204; every JSON extractor rejection uses the same BARE
     # {error: string} shape as the handler errors.
     prep = unified_paths["/api/v2/unified/prepare"]["post"]["responses"]
-    assert sorted(prep) == ["201", "400", "415", "422", "500", "501"]
+    assert sorted(prep) == ["201", "400", "401", "415", "422", "500", "501", "504"]
     dele = unified_paths["/api/v2/unified/prepared/{statement_id}"]["delete"][
         "responses"
     ]
-    assert sorted(dele) == ["204", "500", "501"]
+    assert sorted(dele) == ["204", "401", "500", "501", "504"]
     schemas = openapi_spec["components"]["schemas"]
     assert schemas["UnifiedBareError"]["required"] == ["error"]
     assert schemas["UnifiedPrepareResponse"]["required"] == ["statement_id"]
@@ -840,10 +840,15 @@ def test_unified_surface_has_the_complete_operation_set(openapi_spec):
         ("/api/v2/unified/execute/{statement_id}", "post"),
         ("/api/v2/unified/prepared/stats", "post"),
     ]
-    for path, method in json_operations:
+    for path, method in [
+        *json_operations,
+        ("/api/v2/unified/prepared/{statement_id}", "delete"),
+    ]:
         responses = unified_paths[path][method]["responses"]
-        assert {"400", "415", "422"} <= set(responses)
-        for status in ("400", "415", "422"):
+        errors = {"401", "504"}
+        if method == "post":
+            errors.update({"400", "415", "422"})
+        for status in sorted(errors):
             response = responses[status]
             if "$ref" in response:
                 response = _resolve_ref(openapi_spec, response["$ref"])
@@ -852,6 +857,20 @@ def test_unified_surface_has_the_complete_operation_set(openapi_spec):
 
     distributed = schemas["UnifiedDistributedRequest"]
     assert set(distributed["properties"]) == {"query", "limit"}
+
+
+@pytest.mark.parametrize("status", [401, 504])
+def test_unified_generated_client_parses_identity_and_deadline_errors(status):
+    from proximadb_sdk._generated.rest.api.query import execute_unified_query
+    from proximadb_sdk._generated.rest.client import Client
+    from proximadb_sdk._generated.rest.models.unified_bare_error import UnifiedBareError
+
+    error = execute_unified_query._parse_response(
+        client=Client(base_url="http://localhost", raise_on_unexpected_status=True),
+        response=httpx.Response(status, json={"error": "query rejected"}),
+    )
+    assert isinstance(error, UnifiedBareError)
+    assert error.error == "query rejected"
 
 
 # ---------------------------------------------------------------------------
@@ -937,7 +956,7 @@ def test_create_collection_request_matches_spec(
         "collection_id": "col_abc",
         "name": "my_collection",
         "dimension": 128,
-        "engine": "viper",
+        "engine": "nova",
         "proxima_record_enabled": True,
         "storage_class": "balanced",
         "storage_class_status": {

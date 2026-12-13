@@ -1,0 +1,75 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PROBE-1: Liveness/readiness probes are unreachable in any multi-tenant deployment with a security coordinator
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Code half MERGED via #2437 (2026-11-06):** `tenant_middleware` exempts `/health*` via the same `is_health_endpoint` predicate the auth layer uses, `should_skip_auth` points at that predicate, and the fail-closed allowlist covers `/health/ready`; tests pin all three probe cases (no-header, bare-assertion, credentialed) plus the data-plane negatives and the `/metrics/health` boundary. The harness workaround below STAYS for the SC6 2c campaign: its pinned binary (09ab830be) predates the fix. Originally filed **Open**, 2026-11-06, found by the SC6 2c multi-tenant soak bed (TD-TIER-1), the first harness to run the server in `multi_tenant` mode with a coordinator present. No header combination reaches `/health/live`: the route is auth-exempt, so the tenant middleware never sees an authenticated identity and rejects the request whether a tenant is asserted or not.
+| Priority | HIGH — not a wrong result, but it breaks the orchestration contract for the SaaS-shaped deployment: Kubernetes liveness/readiness probes send no credential and no tenant header, so every probe fails and pods are restarted in a crashloop. Multi-tenant mode REQUIRES a coordinator (`validate_listener_security`), so the two settings that trigger this are exactly the intended production posture.
+| Component | `src/network/middleware/tenant.rs` (the `Ok(None)` / `UnauthenticatedAssertionRejected` arms apply to `/health*`); the auth layer that exempts `/health*` from credential extraction; `crates/platform/proximadb-runtime/src/bootstrap_config.rs` (`validate_listener_security` makes the coordinator mandatory under `MultiTenant`)
+| Relates to | TD-TENANT-1 (bare-assertion trust policy), TD-TIER-1 SC6 2c (the soak that found it), TD-PGWIRE-AUTH-1 (sibling fail-closed boot gate)
+|===
+
+== The finding
+
+With `[server.tenant] mode = "multi_tenant"` and `[security] enabled = true` (the coordinator
+is mandatory in that mode), `GET /health/live` cannot be satisfied:
+
+[cols="2,1,3", options="header"]
+|===
+| Request | Status | Body
+| no headers at all | 400 | `Tenant ID required. Provide X-Tenant-ID header or authenticate with tenant-bound credentials.`
+| `X-Tenant-ID: default` | 403 | `Tenant 'default' asserted via X-Tenant-ID without authenticated credentials; this deployment requires a tenant-bound credential (JWT or API key)`
+| `X-Tenant-ID: default` + a VALID `Authorization: API-Key <tenant-bound key>` | 403 | same message
+|===
+
+=== Root cause (pinned in code at `09ab830be`, pre-#2437)
+
+At the time of the finding, `tenant_middleware` (`src/network/middleware/tenant.rs`) had **no path
+awareness at all** — it contained no `uri()`/`path()` reference — while `should_skip_auth`
+(`src/network/auth/middleware.rs:435-439` at `09ab830be`) exempted probes via a private
+`path.starts_with("/health")` literal rather than the shared
+`proximadb_network_middleware::rate_limit::is_health_endpoint` predicate. That asymmetry was the
+whole defect: auth skipped credential extraction for `/health*`, so no authenticated identity was
+ever attached, and the tenant layer then evaluated a bare assertion and rejected it. A valid
+credential could not help, because the layer that would have consumed it was skipped. PR `#2437`
+unified both `should_skip_auth` and `tenant_middleware` onto `is_health_endpoint`.
+
+The affected routes were `/health`, `/health/live` and `/health/ready`
+(`canonical/handlers.rs:1881-1883` at `09ab830be`; currently `1929-1931`), all matched by that
+predicate. `/metrics/health` does NOT match it and is a separate question — it was not exercised by
+the soak, so this TD makes no claim about it.
+
+The third row of the table above was the diagnostic one. The credential was valid — the same key
+authenticated a data route on the same server — but `/health*` was exempt from credential
+extraction by design, so no authenticated identity was ever attached to the request. The tenant
+middleware then saw a bare assertion and rejected it under the header-trust policy. Exemption from
+auth and enforcement of tenant binding were applied by different layers, and nothing reconciled
+them for this route prior to `#2437`.
+
+== Why it matters
+
+A probe must be answerable by an unauthenticated, tenant-less caller: that is the Kubernetes
+contract (and every load balancer's). Prior to `#2437`, a deployment in the intended SaaS posture
+answered 400/403 to every probe, which an orchestrator reads as "process unhealthy" and restarts.
+The condition was independent of workload, data and build profile — it reproduced on a freshly
+started server.
+
+== Direction (implemented in #2437)
+
+PR `#2437` unified both `should_skip_auth` and `tenant_middleware` onto the shared
+`is_health_endpoint` predicate (and added `/health/ready` to the fail-closed allowlist) so the
+auth and tenant layers agree by construction, attaching **no** tenant identity on health probes.
+The health handlers take only `State(AppState)` (`liveness_check`, `readiness_check`), so nothing
+downstream needs the extension — which also ensures a probe cannot acquire a tenant identity.
+This preserves the contract: no credential, no tenant header, 200 while the process is live. The
+regression tests in `#2437` pin all three probe shapes (no-header, bare-assertion, credentialed)
+under `multi_tenant` + coordinator present, plus data-plane negatives (403 without credential) and
+the `/metrics/health` boundary, so the exemption cannot widen into the data plane.
+
+== Harness workaround in place
+
+`scripts/bench/multi_tenant_bed.py` probes an authenticated data route
+(`/api/v2/collections/__liveness__`, accepting 200 or 404) instead of `/health/live`. That keeps
+the soak running but is not a fix: it requires a credential, which a probe does not have.

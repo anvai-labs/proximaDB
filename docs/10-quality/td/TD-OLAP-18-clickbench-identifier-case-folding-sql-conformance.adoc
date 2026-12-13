@@ -10,7 +10,7 @@
 | Severity | High — any SQL referencing a CamelCase-declared column in a different case failed.
 | Component | relational frontend identifier resolution (`crates/query/proximadb-relational-frontend`), `src/datafusion/logical_lowering.rs`, `src/query/execution/datafusion_engine.rs`
 | Governs | the "Mandate: Full ANSI SQL over pgwire" (CLAUDE.md), ADR-052, TD-OLAP-17.
-| Relates to | link:TD-OLAP-17-olap-delta-merge-changed-oids-since-per-query-wal-scan.adoc[TD-OLAP-17] (perf floor, fixed), link:../../12-design/adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052].
+| Relates to | link:archive/TD-OLAP-17-olap-delta-merge-changed-oids-since-per-query-wal-scan.adoc[TD-OLAP-17] (perf floor, fixed), link:../../12-design/adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052].
 |===
 
 == History (shipped)

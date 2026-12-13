@@ -237,10 +237,7 @@ async fn discovery_registry_round_trips_through_scheme_qualified_metadata_url() 
         let registry = DiscoveryRegistry::load_or_create_at_url(url.clone(), factory.clone())
             .await
             .expect("discovery registry");
-        let job = registry.schedule(DiscoveryJob::new(
-            "durable-collection",
-            DiscoveryJobKind::Recluster,
-        ));
+        let job = registry.schedule(DiscoveryJob::new("17", DiscoveryJobKind::Recluster));
         let fs = factory.get_filesystem(&url).expect("filesystem");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !fs.exists(&url).await.expect("exists") {

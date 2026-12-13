@@ -1,0 +1,54 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-LOCKREG-1: the per-table lock registries never release an entry
+:status: Open
+:filed: 2026-12-05
+:priority: P3 — memory grows with the tables a process has ever locked, not with the tables that exist
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.** Found in the review of the statistics lock (2026-12-05). Neither registry is changed by that work.
+| Relates to | TD-CAT-12 (the catalog's locks under load)
+|===
+
+== Finding
+
+`CatalogManager` keeps two registries of per-table locks, both of type `TableOpLockRegistry`
+(`crates/control/proximadb-catalog/src/manager.rs`): `op_locks`, which serialises DML on one
+table within a process, and `statistics_locks`, which since 2026-12-05 serialises the
+read-modify-write of a table's catalog statistics (`CatalogManager::modify_statistics`).
+
+`TableOpLockRegistry::semaphore_for` creates a table's entry the first time the table is
+locked, and nothing removes an entry afterwards. One `TableIdentifier` and one
+`Arc<Semaphore>` stay in the map for the life of the process, for every table the process has
+ever locked. An entry survives `DROP TABLE`; a table dropped and created again under a new id
+leaves the old entry behind and adds a new one.
+
+== Why it matters
+
+The cost is one map entry per table ever locked. It is negligible for a deployment with
+hundreds of long-lived tables. It is unbounded for a long-lived pod that sees many short-lived
+tables: a table per job, per import, per tenant session. Neither count has been measured.
+
+== What closing it takes
+
+. Pick the unit of release. An entry can go when no permit and no waiter holds it (a
+  reference count per entry), or when the table no longer exists in the catalog.
+. Give `TableOpLockRegistry` a size, so the behaviour can be tested: lock N distinct
+  identifiers, drop every permit, and assert the size falls back.
+. Fix both registries through the one type. They share the behaviour because they share the
+  type.
+
+A release on "no holder" must not race an acquirer that has just taken the `Arc<Semaphore>`
+out of the map: that acquirer may still be waiting on the old semaphore, and a second acquirer
+must not be handed a fresh one for the same table while it is.
+
+== Acceptance
+
+* A test shows the registry's size returns to its starting value after N distinct tables are
+  locked and released, for `op_locks` and for `statistics_locks`.
+* A test shows two acquirers of one table still never hold its permit at the same time when a
+  release happens between them.
+* The DML tests that hold several tables' op-locks (`src/services/dml/tests.rs`) and the
+  catalog manager's statistics-lock tests pass unchanged.

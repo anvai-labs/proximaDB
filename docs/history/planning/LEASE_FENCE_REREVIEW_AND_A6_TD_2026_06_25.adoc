@@ -1,0 +1,63 @@
+= Lease/Fence Plane — Post-PR1 Re-Review + A6-Enforcement TD Scoping (2026-06-25)
+:toc: macro
+:icons: font
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial (verified 2026-10-15): foundation fixes (#328), lease-on-write + DoExchange gate (#337), A6 fence primitive (#346), A6 enforcement at the consolidated flush boundary (default-OFF `PROXIMADB_WRITE_FENCING`), and TD-163 server vector-flush materialization (Resolved) shipped; open: invariants 4b/4c/5e below, and the default-OFF fence flip.**
+| Component | `src/cluster/partition_lease.rs`, `src/storage/write_fence`, `src/network/storage_write_fence`, WAL flush coordinator
+| Relates to | link:../../12-design/UNIFIED_RESOURCE_LEASE_LOCKING_REVIEW_2026_06_24.adoc[UNIFIED_RESOURCE_LEASE_LOCKING_REVIEW] (the tracking doc; canonical for the lease/lock plane), ADR-025 (deletion vectors — A6 fences its flush seam)
+|===
+
+toc::[]
+
+== History (shipped)
+
+Re-reviewed the generation-fenced lease/manifest/catalog plane after PR #328 and scoped then landed
+the A6 storage-write fence.
+
+* *Re-verdicts after #328:* invariants 1/2/2-F7/6 (single-owner CAS, generation monotonicity,
+  tombstone-not-delete, manifest fence) hold; `committer_for_key` totality, registry/pod-id
+  unification, renew-loop wiring and REST v1 409 moved from AT-RISK/BROKEN to HOLDS.
+* *Scenario 1 (vector-record split-brain):* routing half closed by lease-on-write
+  (`RecordOpsService::ensure_collection_lease` → `PartitionLeaseManager::ensure_owned`) with Arrow
+  `DoExchange` gated like `do_put` (#337); boundary half closed by the A6 fence.
+* **Lesson — trace the binary, not the call graph:** static review predicted the live flush ran
+  `engine.do_flush` from the serialization strategies; a runtime trace of the server binary showed
+  those sites were DEAD (`_strategy` dropped), live inserts persisted only to WAL, and the only live
+  `do_flush` boundary was the graceful-shutdown coordinator — so the fence went at
+  `execute_coordinated_flush`, reversing the earlier "inert / misleading" rejection.
+* *Decisions:* D1 one funnel (`engine.flush(params)`); D2 ownership check via `is_fenced_out` — no
+  WAL/format change, coarser than token-carry (left open if it ever bites); D3 tenant carried on
+  `BackgroundFlushContext.tenant_id` (not on the `Serialize` `FlushParameters`, ~120 literal
+  constructors); D4 converge the coordinator, don't retire it; D5 default-OFF env gate, byte-identical
+  ingest when off. `StorageWriteFence` trait keeps `storage` decoupled from `cluster`.
+* *Still-valid rejections:* admission-only fencing is advisory (validate at write/commit time —
+  Kleppmann/CockroachDB); the iceberg `ManifestCommitter` is not on the vector persistence path.
+* *Evidence:* deterministic tests for cross-pod takeover, adapter-through-`evaluate_fence`
+  (reject-when-ON / byte-identical-when-OFF), the `evaluate_fence` matrix and coordinator wiring.
+
+== Open
+
+=== Invariants still not holding (re-verdict 2026-06-25; re-checked 2026-10-15)
+
+[cols="2,1,2",options="header"]
+|===
+| Invariant | Verdict | Δ
+| 4b TenantContext at lease boundary | BROKEN | still open (no `TenantContext` in `partition_lease.rs`)
+| 4c DrPathBuilder for lease path | AT-RISK | still raw `"_operator/leases"` literal (`src/network/shared_services.rs`, `src/services/ddl/mod.rs`)
+| 5e Renew/reconcile task shutdown | AT-RISK | loops spawned in prod, but `JoinHandle` dropped → no graceful `abort()` (the API now returns the handle and documents that the caller must `abort()`; production ownership not re-verified)
+|===
+
+=== Fence rollout
+
+`PROXIMADB_WRITE_FENCING` remains default-OFF (fail-open). Per-collection opt-in and the default flip
+are later steps; token-carry (`validate_fencing` + a `FlushParameters` generation) only if the
+ownership-check coarseness ever bites.
+
+=== Deferred gaps (re-adjudicated; acceptable as-is)
+
+* *P1b reads-ignore-lease*: ACCEPTABLE-AS-IS (MVCC/WAL snapshot, not a per-SELECT read lease).
+* *C0 cloud-cold unmeasured*: ACCEPTABLE-AS-IS, honestly tracked (`BENCHMARK_EVIDENCE.toml` = `unverified`).
+* *Serverless elasticity*: ACCEPTABLE-AS-IS (substrate-only; lease is the prerequisite primitive).

@@ -117,7 +117,7 @@ proximadb/
 │   ├── api_handlers/       # REST/gRPC endpoints
 │   ├── storage/           # Storage engines
 │   │   └── engines/
-│   │       └── impls/     # SST, HELIX, VIPER, etc.
+│   │       └── impls/     # SST, HELIX, etc.
 │   ├── graph/             # Graph engines
 │   ├── query/             # Query planner
 │   ├── compute/           # Quantization, distance
@@ -213,14 +213,14 @@ lto = true             # Link-time optimization
 ### Feature Flags
 
 ```bash
-# Build with specific features
-cargo build --features "rocksdb,gpu"
+# Build with a specific feature
+cargo build --features gpu
 
 # Build all features
 cargo build --all-features
 
-# Test specific feature set
-cargo test --features test-quick
+# Unit tests (nextest)
+cargo nxlib
 ```
 
 ### Benchmarks
@@ -251,21 +251,21 @@ cargo bench -- --baseline main
 ### Test Categories
 
 ```bash
-# Quick tests (CI)
-cargo test --features test-quick
+# Unit tests (CI)
+cargo nxlib
 
-# Standard tests
-cargo test --features test-standard
+# All tests under the sequential `integration` profile
+cargo nxint
 
 # Full test suite
-cargo test --features test-full
+cargo nx
 ```
 
 ### TDD Workflow
 
 ```bash
 # Watch mode
-cargo watch -x 'test --features test-quick'
+cargo watch -x nxlib
 
 # Nextest (faster)
 cargo nextest run
@@ -299,7 +299,7 @@ all-`continue-on-error` integration job; it was deleted in the CI redesign
 # Run CI locally
 cargo fmt --all -- --check
 cargo clippy -- -D warnings
-cargo test --features test-full
+cargo nx
 cargo llvm-cov --lcov
 ```
 

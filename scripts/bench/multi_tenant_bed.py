@@ -35,15 +35,22 @@ figures are quoted anywhere. Latency is reported, never gated — both arms
 miss the 50 ms cold-p50 gate identically (inherited open caveat).
 
 Usage (SIFT): multi_tenant_bed.py --root <bed> --binary <server> \
-    --sift-dir <sift1m>
-Usage (no SIFT, smoke): multi_tenant_bed.py --root <bed> --synthetic
+    --sift-dir <sift1m> --storage-url s3://<bucket>
+Usage (no SIFT, smoke): multi_tenant_bed.py --root <bed> --synthetic --minio-endpoint <url>
 Plan only:             multi_tenant_bed.py --root <bed> --dry-run
+
+A live PERFORMANCE grant requires object storage. Durable coverage is
+unchecked unless --usage-mirror points to a synchronized local copy of
+the storage root, including data/<tenant>/_metering. The harness does
+not fetch or refresh the mirror. Missing or incomplete records fail
+verification when a mirror is requested.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -56,17 +63,101 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 PROTOCOL = "sc6_multi_tenant_soak"
 POOL_ID = "sc6-shared"
 PORT_DEFAULT = 5995  # 599x range; the 589x/1589x range belongs to another lane
+INTERNAL_REST_OFFSET = 10_000
 INTERNAL_MUX_OFFSET = 10_001
 SHUTDOWN_GRACE_SECONDS = 120
 HEALTH_TIMEOUT_SECONDS = 180
 API_TIMEOUT_SECONDS = 300  # warm phases stack object-store round trips
+
+# Bench [security] stanza — adapted from the shipped config/config.toml schema
+# with security and tenant-bound API-key authentication enabled for the four
+# bed tenants. The original harness template predated SecurityConfig making its
+# core sections non-optional (serde requires enabled/mode/authentication/rbac/
+# audit/tls/compliance explicitly even though the struct derives Default);
+# without this stanza the generated config fails to load ("missing field
+# `enabled` in `security`").
+SECURITY_STANZA = """
+[security]
+# ENABLED: multi-tenant network serving REQUIRES a security coordinator
+# (bootstrap_config.rs validate_listener_security — fail-closed invariant).
+# Development mode with tenant-bound API keys below; data calls stamp
+# X-Tenant-ID + Authorization: API-Key <key>, and /metrics/prometheus scrapes
+# stamp Authorization: API-Key <default_key>.
+enabled = true
+mode = "development"
+
+[security.authentication]
+# ENABLED with tenant-bound API keys: a coordinator-present multi-tenant
+# deployment rejects bare X-Tenant-ID assertion ("requires a tenant-bound
+# credential"). One key per bed tenant; the harness stamps
+# Authorization: API-Key <key> on every call (request_json/_status,
+# scrape, labelled_wal_bytes).
+enabled = true
+methods = ["api_key"]
+require_authentication = false
+default_session_timeout_minutes = 60
+
+[security.authentication.api_keys]
+"sc6-key-default" = { user_id = "bench-default", tenant_id = "default", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-a" = { user_id = "bench-perf-a", tenant_id = "sc6-perf-a", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-b" = { user_id = "bench-perf-b", tenant_id = "sc6-perf-b", permissions = ["*"], ip_restrictions = [] }
+"sc6-key-bal" = { user_id = "bench-bal", tenant_id = "sc6-bal", permissions = ["*"], ip_restrictions = [] }
+
+[security.authentication.jwt]
+enabled = false
+secret = ""
+access_token_expiration_minutes = 60
+refresh_token_expiration_days = 7
+issuer = "proximadb"
+audience = "proximadb-clients"
+algorithm = "HS256"
+
+[security.authentication.sso]
+enabled = false
+providers = []
+token_cache_ttl_minutes = 60
+
+[security.rbac]
+enabled = false
+enable_field_level_permissions = false
+enable_audit_logging = false
+default_deny = false
+cache_permissions = true
+permission_cache_ttl_minutes = 60
+
+[security.audit]
+enable_audit_logging = false
+encryption_enabled = false
+retention_days = 30
+enable_real_time_alerts = false
+compliance_frameworks = []
+
+[security.audit.storage_backend]
+File = { directory = "./audit" }
+
+[security.tls]
+enabled = false
+require_client_certificates = false
+cert_file = ""
+key_file = ""
+ca_file = ""
+
+[security.compliance]
+frameworks = []
+encryption_at_rest = false
+encryption_in_transit = false
+"""
 # Harness-side pacing cap, NOT a server limit: the REST default allows 64MB
 # bodies (rest/server.rs max_request_size_mb). Keeping batches ~1.8MB paces
 # ingest at a steady, retryable granularity instead of shipping a few giant
@@ -103,6 +194,23 @@ class BedError(RuntimeError):
 # ── HTTP helpers ────────────────────────────────────────────────────────────
 
 
+API_KEY_BY_TENANT: dict[str, str] = {
+    "sc6-perf-a": "sc6-key-a",
+    "sc6-perf-b": "sc6-key-b",
+    "sc6-bal": "sc6-key-bal",
+}
+DEFAULT_API_KEY = "sc6-key-default"
+
+
+def bench_api_key(tenant: str | None) -> str:
+    if tenant in (None, "", "default"):
+        return DEFAULT_API_KEY
+    key = API_KEY_BY_TENANT.get(tenant)
+    if key is None:
+        raise BedError(f"no bench API key configured for tenant {tenant!r}")
+    return key
+
+
 def request_json(
     url: str,
     method: str = "GET",
@@ -114,6 +222,7 @@ def request_json(
     headers = {} if data is None else {"Content-Type": "application/json"}
     if tenant is not None:
         headers["X-Tenant-ID"] = tenant
+    headers["Authorization"] = f"API-Key {bench_api_key(tenant)}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = response.read()
@@ -133,6 +242,7 @@ def request_json_status(
     headers = {} if data is None else {"Content-Type": "application/json"}
     if tenant is not None:
         headers["X-Tenant-ID"] = tenant
+    headers["Authorization"] = f"API-Key {bench_api_key(tenant)}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -141,7 +251,7 @@ def request_json_status(
     except urllib.error.HTTPError as error:
         text = error.read().decode(errors="replace")
         status = error.code
-    except (TimeoutError, OSError) as error:
+    except (TimeoutError, OSError, http.client.HTTPException) as error:
         return 0, f"transport error: {error!r}", None
     try:
         return status, text, (json.loads(text) if text else None)
@@ -177,7 +287,7 @@ def post_batch_with_retry(
                 raise
             retry_counts[error.code] = retry_counts.get(error.code, 0) + 1
             time.sleep(min(10.0, 0.25 * (2**attempt)))
-        except (TimeoutError, OSError) as error:
+        except (TimeoutError, OSError, http.client.HTTPException) as error:
             if attempt == INGEST_RETRIES - 1:
                 raise BedError(
                     f"batch insert failed after retries: {error!r}"
@@ -189,7 +299,11 @@ def post_batch_with_retry(
 def scrape(server: str) -> dict[str, float]:
     """Sum every sample of each counter (process-global; cross-check only —
     per-tenant attribution comes from the per-query search_plan_trace)."""
-    with urllib.request.urlopen(server + "/metrics/prometheus", timeout=30) as response:
+    request = urllib.request.Request(
+        server + "/metrics/prometheus",
+        headers={"Authorization": f"API-Key {DEFAULT_API_KEY}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
         text = response.read().decode()
     totals: dict[str, float] = {}
     for raw_line in text.splitlines():
@@ -213,7 +327,11 @@ def metric_delta(before: dict[str, float], after: dict[str, float], name: str) -
 
 def labelled_wal_bytes(server: str, collection_id: str) -> float | None:
     """The collection's unflushed-WAL gauge, or None when not exposed."""
-    with urllib.request.urlopen(server + "/metrics/prometheus", timeout=30) as response:
+    request = urllib.request.Request(
+        server + "/metrics/prometheus",
+        headers={"Authorization": f"API-Key {DEFAULT_API_KEY}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
         text = response.read().decode()
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -287,11 +405,24 @@ def live_grant_for(ledger: dict, tenant: str, collection_id: str) -> dict | None
     return None
 
 
-def any_grant_for(ledger: dict, collection_id: str) -> dict | None:
-    for grant in ledger.get("grants", []):
-        if grant.get("collection_id") == collection_id:
-            return grant
-    return None
+def released_grant(ledger: dict, original: dict | None, reason: str) -> dict | None:
+    """Only the original grant's terminal transition is proof of release."""
+    if not original or not original.get("id"):
+        return None
+    matches = [g for g in ledger.get("grants", []) if g.get("id") == original["id"]]
+    if len(matches) != 1:
+        return None
+    grant = matches[0]
+    if grant_state_label(grant.get("state")) != "Released":
+        return None
+    for key in ("tenant_id", "collection_id", "bytes", "created_unix_secs"):
+        if key not in original or grant.get(key) != original[key]:
+            raise BedError(f"grant changed {key} on release")
+    if grant.get("release_reason") != reason:
+        raise BedError(
+            f"expected {reason} release, got {grant.get('release_reason')!r}"
+        )
+    return grant
 
 
 def ledger_view(ledger: dict, overhead_factor: float, note: str) -> dict:
@@ -375,10 +506,22 @@ def brute_force_truth(
     for query in queries:
         scored = sorted(
             range(len(corpus)),
-            key=lambda row: sum((a - b) * (a - b) for a, b in zip(query, corpus[row])),
+            key=lambda row: sum(
+                (a - b) * (a - b) for a, b in zip(query, corpus[row], strict=True)
+            ),
         )
         truth.append(scored[:top_k])
     return truth
+
+
+def idle_schedule(args: argparse.Namespace) -> tuple[int, float]:
+    """Size the holdout for the full observation window at the fastest poll rate."""
+    idle_wait = args.idle_wait_secs or (
+        args.idle_reclaim_secs + 6 * args.metering_interval_secs + 30
+    )
+    if idle_wait <= 0:
+        raise BedError("idle wait must be positive")
+    return idle_wait, max(POLL_SECONDS, args.metering_interval_secs / 2)
 
 
 def resolve_dataset(
@@ -397,6 +540,8 @@ def resolve_dataset(
         "C": (2 * rows_per_tenant, rows_per_tenant),
     }
     corpus_rows = 3 * rows_per_tenant + delta_rows
+    idle_wait, poll_interval = idle_schedule(args)
+    keepalive_count = math.ceil(idle_wait / poll_interval)
 
     if args.synthetic and dry_run:
         return {
@@ -429,13 +574,17 @@ def resolve_dataset(
             "dimension": dimension,
             "corpus": corpus,
             "queries": queries,
+            "keepalive_queries": synthetic_vectors(
+                args.synthetic_seed + 2, keepalive_count, dimension
+            ),
             "slices": slices,
             "truth": truth,
             "skipped_no_truth": skipped,
             "note": "synthetic corpus; truth is in-slice brute force",
         }
 
-    sift_dir = args.sift_dir or Path(os.environ.get("SIFT_DIR", ""))
+    configured = os.environ.get("SIFT_DIR")
+    sift_dir = args.sift_dir or (Path(configured) if configured else None)
     base_path = args.base_path or (sift_dir / "sift_base.fvecs" if sift_dir else None)
     query_path = args.query_path or (
         sift_dir / "sift_query.fvecs" if sift_dir else None
@@ -465,8 +614,27 @@ def resolve_dataset(
             f"corpus too small: {corpus_rows} rows needed (3 slices + delta), "
             f"{total_base} available"
         )
-    corpus = read_fvecs(base_path, 0, corpus_rows)
     queries = read_fvecs(query_path, 0, min(args.queries, total_queries))
+    # Distinct rows can carry identical vectors. Reserve enough distinct vectors
+    # to avoid reusing a QueryCache key even if reclaim takes the full window.
+    seen = set(map(tuple, queries))
+    keepalive_queries = []
+    for start in range(len(queries), total_queries, 512):
+        for vector in read_fvecs(query_path, start, min(512, total_queries - start)):
+            key = tuple(vector)
+            if key not in seen:
+                seen.add(key)
+                keepalive_queries.append(vector)
+                if len(keepalive_queries) == keepalive_count:
+                    break
+        if len(keepalive_queries) == keepalive_count:
+            break
+    if len(keepalive_queries) < keepalive_count:
+        raise BedError(
+            f"idle keepalive needs {keepalive_count} unused distinct SIFT queries, "
+            f"found {len(keepalive_queries)}. Reduce --queries or supply more query rows."
+        )
+    corpus = read_fvecs(base_path, 0, corpus_rows)
     groundtruth = read_ivecs(truth_path, 0, len(queries))
     truth = {}
     skipped = {}
@@ -481,6 +649,9 @@ def resolve_dataset(
             if in_slice:
                 per_query.append(set(in_slice))
             else:
+                # Keep 1-to-1 query-index alignment with outcomes[index];
+                # recall_for skips empty truth sets.
+                per_query.append(set())
                 skip += 1
         truth[label] = per_query
         skipped[label] = skip
@@ -489,10 +660,14 @@ def resolve_dataset(
         "dimension": dimension,
         "corpus": corpus,
         "queries": queries,
+        "keepalive_queries": keepalive_queries,
         "slices": slices,
         "truth": truth,
         "skipped_no_truth": skipped,
-        "note": "SIFT corpus; truth is the global ground truth filtered to the slice",
+        "note": (
+            f"SIFT partial truth: up to {args.top_k} in-slice neighbors from "
+            f"the first {args.top_k * 4} global ranks. Recall uses available IDs."
+        ),
     }
 
 
@@ -517,10 +692,12 @@ def percentile(sorted_values: list[float], fraction: float) -> float:
 
 
 def wait_for_port_free(port: int, timeout: float = 120.0) -> None:
-    """Every port the server will bind must be free: the unified port plus
-    gRPC/Flight/pgwire (+1..+3) and the internal mux (+10001) — a contended
-    satellite port fails the server mid-startup, not this check."""
-    needed = [port, port + 1, port + 2, port + 3, port + INTERNAL_MUX_OFFSET]
+    """Every port the server will bind in unified_mode must be free: the
+    unified listener (port) plus the derived internal REST (+10000) and
+    internal gRPC/Flight mux (+10001) listeners (MultiServer::start_unified;
+    pgwire is disabled on this REST-only bed). A contended internal port fails
+    the server mid-startup, not this check."""
+    needed = [port, port + INTERNAL_REST_OFFSET, port + INTERNAL_MUX_OFFSET]
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         busy = []
@@ -577,8 +754,8 @@ class OwnedServer:
         minio_endpoint: str | None,
         s3_region: str,
     ) -> None:
-        self.binary = binary
-        self.config = config
+        self.binary = binary.resolve()
+        self.config = config.resolve()
         self.server = server
         self.log_path = log_path
         self.metering_interval_secs = metering_interval_secs
@@ -618,42 +795,54 @@ class OwnedServer:
                 }
             )
         self.log_file = self.log_path.open("wb")
-        self.process = subprocess.Popen(
-            [str(self.binary), "-c", str(self.config)],
-            cwd=str(self.log_path.parent),
-            stdout=self.log_file,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise BedError(
-                    f"server exited with {self.process.returncode}; see {self.log_path}"
+        try:
+            self.process = subprocess.Popen(
+                [str(self.binary), "-c", str(self.config)],
+                cwd=str(self.log_path.parent),
+                stdout=self.log_file,
+                stderr=subprocess.STDOUT,
+                env=environment,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + HEALTH_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise BedError(
+                        f"server exited with {self.process.returncode}; "
+                        f"see {self.log_path}"
+                    )
+                status, _, _ = request_json_status(
+                    self.server + "/api/v2/collections/__liveness__",
+                    timeout=5,
+                    tenant="default",
                 )
-            try:
-                request_json(self.server + "/health/live", timeout=5)
-                return
-            except (OSError, urllib.error.URLError, json.JSONDecodeError):
+                if status in (200, 404):
+                    return
                 time.sleep(1.0)
-        raise BedError(f"server did not become live; see {self.log_path}")
+            # Never leak the server or log fd on a failed liveness wait (a
+            # leaked holder blocks the next run on held ports + access.lock).
+            raise BedError(f"server did not become live; see {self.log_path}")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if self.process is None:
-            return
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGTERM)
-            try:
-                # Graceful shutdown flushes unflushed data; a SIGKILL mid-drain
-                # leaves a half-written bed that fails later (sift1m lesson).
-                self.process.wait(timeout=SHUTDOWN_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=10)
-        if self.log_file is not None:
-            self.log_file.close()
-        self.process = None
+        try:
+            if self.process is not None:
+                if self.process.poll() is None:
+                    self.process.send_signal(signal.SIGTERM)
+                    try:
+                        # Graceful shutdown flushes unflushed data; a SIGKILL
+                        # mid-drain leaves a half-written bed (sift1m lesson).
+                        self.process.wait(timeout=SHUTDOWN_GRACE_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=10)
+        finally:
+            self.process = None
+            if self.log_file is not None:
+                self.log_file.close()
+                self.log_file = None
 
 
 # ── Config emission ─────────────────────────────────────────────────────────
@@ -710,9 +899,10 @@ data_dir = "{data}"
 mode = "multi_tenant"
 default_tenant = "default"
 
-# Bench-local identity trust (the harness stamps X-Tenant-ID per request).
+{SECURITY_STANZA}
+# Every request carries a tenant-bound API-Key (data calls also send matching X-Tenant-ID).
 [security.tenant]
-header_trust = "open"
+header_trust = "authenticated-only"
 
 [storage]
 metadata_url = "file://{data / 'metadata'}"
@@ -757,7 +947,9 @@ unified_port = {port}
 rest_port = {port}
 grpc_port = {port + 1}
 arrow_flight_port = {port + 2}
-pg_port = {port + 3}
+# The soak is REST-only and pgwire cannot serve trust auth under an
+# enabled coordinator in multi-tenant mode (TD-PGWIRE-AUTH-1 boot gate).
+enable_pgwire = false
 internal_mux_port = {port + INTERNAL_MUX_OFFSET}
 
 [monitoring]
@@ -889,7 +1081,7 @@ def search_once(
         return QueryOutcome(
             (time.perf_counter() - started) * 1000.0, 0, 0, [], f"HTTP {error.code}"
         )
-    except (TimeoutError, OSError) as error:
+    except (TimeoutError, OSError, http.client.HTTPException) as error:
         return QueryOutcome(
             (time.perf_counter() - started) * 1000.0,
             0,
@@ -1004,7 +1196,7 @@ def parity_for(granted: list[QueryOutcome], balanced: list[QueryOutcome]) -> dic
     overlaps: list[float] = []
     exact = 0
     compared = 0
-    for a, b in zip(granted, balanced):
+    for a, b in zip(granted, balanced, strict=True):
         if a.error is not None or b.error is not None:
             continue
         compared += 1
@@ -1089,10 +1281,16 @@ def wait_settled(
         # An absent per-collection gauge means no remaining unflushed WAL (the
         # registry removes the labelled sample on retirement) — quiescent.
         settled = wal_bytes is None or wal_bytes == 0.0
-        if record_count is not None:
+        # record_count is CONTEXT, not a gate, exactly as this function's
+        # docstring states: the REST counter is an Option the write path does
+        # not maintain (#1527), so it reports Some(0) forever and gating on it
+        # made settle unreachable (every run burned the full timeout). Keep the
+        # stronger assertion only when the server actually reports a count.
+        if record_count is not None and int(record_count) > 0:
             settled = settled and int(record_count) >= expected_rows
         if settled:
-            stable_since = stable_since or time.monotonic()
+            if stable_since is None:
+                stable_since = time.monotonic()
             if time.monotonic() - stable_since >= stable_secs:
                 return {
                     "settled": True,
@@ -1108,8 +1306,8 @@ def wait_settled(
     )
 
 
-def usage_records(storage_root: Path | None, pool_id: str) -> list[dict]:
-    """Read the durable reservation-usage records (file:// beds). The server
+def usage_records(storage_root: Path, pool_id: str) -> list[dict]:
+    """Read the durable reservation-usage records (local copies and fixtures). The server
     writes them PER TENANT via DrPathBuilder —
     ``<storage_root>/data/{tenant_id}/_metering/reservations/{pool}/
     usage-{epoch}-{sequence}.json`` (metering_writer.rs +
@@ -1117,46 +1315,165 @@ def usage_records(storage_root: Path | None, pool_id: str) -> list[dict]:
     so the glob spans every tenant directory. Each record is one accrual
     interval; the dedup identity (tenant, pool, producer_epoch, sequence) is
     embedded in the object name."""
-    if storage_root is None:
-        return []
     records = []
     for path in sorted(
         storage_root.glob(f"data/*/_metering/reservations/{pool_id}/usage-*.json")
     ):
         try:
             payload = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(payload, dict):
-            records.append(payload)
+        except (OSError, ValueError) as exc:
+            raise BedError(f"unreadable usage object: {path}") from exc
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("grant_id"), str
+        ):
+            raise BedError(f"unidentified usage object: {path}")
+        payload["storage_tenant"] = path.relative_to(storage_root).parts[1]
+        payload["storage_key"] = path.name
+        records.append(payload)
     return records
 
 
-def contiguous_accrual(records: list[dict], grant_id: str) -> dict:
+def _integer(value: object, *, signed: bool) -> bool:
+    # JSON booleans and integral-looking floats do not decode as Rust integers.
+    if type(value) is not int:
+        return False
+    return -(1 << 63) <= value < (1 << 63) if signed else 0 <= value < (1 << 64)
+
+
+def valid_usage(record: dict, grant: dict) -> bool:
+    """Mirror ReservationUsageRecord and reservation_usage_object_url in Rust."""
+    return (
+        type(record.get("schema_version")) is int
+        and record["schema_version"] == 1
+        and record.get("kind") == "tier1_reservation_usage"
+        and record.get("unit") == "bytes"
+        and record.get("tenant_id") == record["storage_tenant"] == grant["tenant_id"]
+        and record.get("pool_id") == POOL_ID
+        and record.get("reserved_bytes") == grant["bytes"]
+        and all(
+            _integer(record.get(k), signed=False)
+            for k in ("reserved_bytes", "producer_epoch", "sequence")
+        )
+        and record["storage_key"]
+        == f"usage-{record['producer_epoch']}-{record['sequence']}.json"
+    )
+
+
+def contiguous_accrual(
+    records: list[dict], grant_id: str, created: int, released: int
+) -> dict:
     """Idle-accrual evidence: this grant's intervals tile its live lifetime
     without gaps or overlaps (coalesced-interval semantics). Absent records
     are disclosed as None, not failed."""
-    mine = sorted(
-        (
-            int(record.get("interval_start_unix_secs", 0)),
-            int(record.get("interval_end_unix_secs", 0)),
-        )
-        for record in records
-        if record.get("grant_id") == grant_id
-    )
+    selected = [r for r in records if r.get("grant_id") == grant_id]
+    mine = [
+        (r.get("interval_start_unix_secs"), r.get("interval_end_unix_secs"))
+        for r in selected
+    ]
     if not mine:
         return {"records": 0, "contiguous": None}
+    if not all(_integer(t, signed=True) for span in mine for t in span):
+        return {"records": len(mine), "contiguous": False}
+    mine.sort()
     gaps = sum(
         1
-        for (_start_a, end_a), (start_b, _end_b) in zip(mine, mine[1:])
+        for (_start_a, end_a), (start_b, _end_b) in zip(mine, mine[1:], strict=False)
         if start_b != end_a
     )
     return {
         "records": len(mine),
         "span": [mine[0][0], mine[-1][1]],
         "gaps": gaps,
-        "contiguous": gaps == 0,
+        "contiguous": (
+            gaps == 0
+            and mine[0][0] == created
+            and mine[-1][1] == released
+            and all(start < end for start, end in mine)
+        ),
     }
+
+
+def accrual_receipt(
+    storage_url: str, grant: dict, usage_mirror: Path | None = None
+) -> dict:
+    """Compare a released grant against durable intervals when locally readable."""
+    created = grant["created_unix_secs"]
+    released = grant["last_interval_end_unix_secs"]
+    if not (
+        _integer(created, signed=True)
+        and _integer(released, signed=True)
+        and _integer(grant.get("bytes"), signed=False)
+        and created <= released
+    ):
+        raise BedError("invalid grant ledger boundaries or byte count")
+    receipt = {
+        "grant_id": grant["id"],
+        "tenant_id": grant["tenant_id"],
+        "ledger_span": [created, released],
+    }
+    if usage_mirror is not None:
+        root = usage_mirror
+        receipt["evidence"] = "local_mirror"
+    elif storage_url.startswith("file://"):
+        # Local fixture only. The server requires remote PERFORMANCE placement.
+        root = Path(
+            urllib.request.url2pathname(urllib.parse.urlsplit(storage_url).path)
+        )
+        receipt["evidence"] = "fixture"
+    else:
+        return {
+            **receipt,
+            "contiguous": None,
+            "records": None,
+            "unchecked": "remote usage records require separate verification",
+        }
+    records = [
+        record
+        for record in usage_records(root, POOL_ID)
+        if record.get("grant_id") == grant["id"]
+    ]
+    coverage = contiguous_accrual(records, grant["id"], created, released)
+    if not records:
+        # close_open_interval emits nothing for a same-second release.
+        coverage["contiguous"] = created == released
+    elif not all(valid_usage(r, grant) for r in records):
+        coverage["contiguous"] = False
+    elif coverage["contiguous"]:
+        # Sequence gaps are legal when grants interleave. Epoch changes
+        # mark unobserved restart gaps even if clock boundaries happen to meet.
+        ordered = sorted(records, key=lambda r: r["interval_start_unix_secs"])
+        coverage["contiguous"] = all(
+            prev["producer_epoch"] == cur["producer_epoch"]
+            and prev["sequence"] < cur["sequence"]
+            for prev, cur in zip(ordered, ordered[1:], strict=False)
+        )
+    return {**receipt, **coverage}
+
+
+def run_concurrent_workers(
+    workers: dict[str, Callable[[], None]],
+    stop: threading.Event,
+    duration: float,
+    join_timeout: float = API_TIMEOUT_SECONDS,
+) -> None:
+    """Surface worker failures and join all workers before reading phase results."""
+    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+        try:
+            futures = {pool.submit(worker): name for name, worker in workers.items()}
+            wait(futures, timeout=duration, return_when=FIRST_EXCEPTION)
+        finally:
+            stop.set()
+        _, pending = wait(futures, timeout=join_timeout)
+        if pending:
+            names = ", ".join(sorted(futures[future] for future in pending))
+            raise BedError(f"concurrent_shared_pool: timed out joining {names}")
+        for future, name in futures.items():
+            try:
+                future.result()
+            except Exception as error:
+                raise BedError(
+                    f"concurrent_shared_pool: {name} failed: {error}"
+                ) from error
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
@@ -1195,7 +1512,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--storage-url",
-        help="durable segment base URL; defaults to file://<root>/objects",
+        help="object store base URL, required for a live run unless --minio-endpoint is set",
+    )
+    parser.add_argument(
+        "--usage-mirror",
+        type=Path,
+        help="verify grant intervals in a synchronized local copy of the storage root",
     )
     parser.add_argument(
         "--minio-endpoint",
@@ -1318,6 +1640,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     root = args.root.resolve()
+    args.binary = args.binary.resolve()
     if args.skip_ingest and not args.prior_result:
         raise SystemExit("--skip-ingest requires --prior-result")
     if args.skip_ingest and args.dry_run:
@@ -1325,7 +1648,7 @@ def main() -> int:
             "--dry-run starts nothing; --skip-ingest is meaningless with it"
         )
 
-    config_out = args.config_out or (root / "config.toml")
+    config_out = (args.config_out or (root / "config.toml")).resolve()
     # Resolve before interpolating into the TOML and recording: a relative
     # --data-dir must not depend on the spawned server inheriting the bed cwd,
     # and result.json must name the absolute path the server actually uses.
@@ -1335,8 +1658,32 @@ def main() -> int:
         storage_url = args.storage_url
     elif args.minio_endpoint:
         storage_url = f"s3://{args.minio_bucket}"
+    elif args.dry_run:
+        storage_url = "s3://dry-run-placeholder"
     else:
-        storage_url = f"file://{root / 'objects'}"
+        raise SystemExit(
+            "PERFORMANCE requires an object store via --storage-url or --minio-endpoint"
+        )
+    # Mirror ObjectStoreScheme::of in the server's placement check.
+    parsed = urllib.parse.urlsplit(storage_url)
+    if not parsed.netloc or parsed.scheme not in {
+        "s3",
+        "gs",
+        "gcs",
+        "az",
+        "azure",
+        "adls",
+        "abfs",
+        "http",
+        "https",
+    }:
+        raise SystemExit("--storage-url must name a supported object store")
+    if (
+        args.usage_mirror is not None
+        and not args.dry_run
+        and not args.usage_mirror.is_dir()
+    ):
+        raise SystemExit("--usage-mirror must be a local directory")
 
     grant_bytes = int(args.pool_grant_gb * (1 << 30))
     allocatable_bytes = int(args.pool_allocatable_gb * (1 << 30))
@@ -1364,9 +1711,7 @@ def main() -> int:
 
     rows_per_tenant = args.rows_per_tenant or (2_500 if args.synthetic else 20_000)
     delta_rows = args.delta_rows or max(1, rows_per_tenant // 10)
-    idle_wait = args.idle_wait_secs or (
-        args.idle_reclaim_secs + 6 * args.metering_interval_secs + 30
-    )
+    idle_wait, poll_interval = idle_schedule(args)
 
     dataset = resolve_dataset(args, rows_per_tenant, delta_rows, args.dry_run)
 
@@ -1385,6 +1730,7 @@ def main() -> int:
         plan = {
             "protocol": PROTOCOL,
             "dry_run": True,
+            "storage_placeholder": not (args.storage_url or args.minio_endpoint),
             "root": str(root),
             "config_out": str(config_out),
             "data_dir": str(data_dir),
@@ -1473,10 +1819,10 @@ def main() -> int:
         "collection_ids": {},
         "gates_note": (
             "latency is reported, never gated (inherited SC6 caveat: both arms "
-            "miss the 50ms cold-p50 gate identically); per-query GETs/bytes "
-            "come from search_plan_trace (debug:true), gated against the same "
-            "Prometheus counters as the sift1m harness (a trace/counter "
-            "contradiction or trace-less sweep fails the run)"
+            "miss the 50ms cold-p50 gate identically). GETs, bytes and warm "
+            "fractions come from search_plan_trace. A sweep without traces, "
+            "or with positive Prometheus GETs and zero traced GETs, fails. "
+            "Durable usage requires a synchronized --usage-mirror. Otherwise it is unchecked."
         ),
     }
 
@@ -1678,14 +2024,10 @@ def main() -> int:
         # ── Phase: concurrent_shared_pool (SC-TE3) ──────────────────────────
         stop_flag = threading.Event()
         ledger_samples: list[dict] = []
-        sampler_errors: list[str] = []
 
         def ledger_sampler() -> None:
             while not stop_flag.is_set():
-                try:
-                    ledger_samples.append(snapshot_ledger("concurrency sample"))
-                except Exception as error:  # recorded, not raised
-                    sampler_errors.append(repr(error))
+                ledger_samples.append(snapshot_ledger("concurrency sample"))
                 stop_flag.wait(POLL_SECONDS)
 
         def query_worker(tenant: str, name: str) -> None:
@@ -1709,45 +2051,27 @@ def main() -> int:
             if args.skip_ingest:
                 return  # bed reuse must not add rows to a settled fixture
             start, count = dataset["slices"]["B"]
-            try:
-                stats = ingest_slice(
-                    server,
-                    PERF_TENANT_IDLE_SUBJECT,
-                    collection_ids[PERF_TENANT_IDLE_SUBJECT]["perf-b"],
-                    corpus,
-                    start + count,
-                    delta_rows,
-                    args.batch_size,
-                    "perf-b delta (concurrency)",
-                )
-                with lock:
-                    result["ingest"]["perf-b-delta"] = stats
-            except Exception as error:  # recorded as a gate failure
-                with lock:
-                    failures.append(f"concurrent ingest failed: {error!r}")
-
-        sampler = threading.Thread(target=ledger_sampler, daemon=True)
-        workers = [
-            threading.Thread(target=query_worker, args=(tenant, name), daemon=True)
-            for tenant, name in (
-                ("sc6-perf-a", "perf-a"),
-                ("sc6-perf-a", "bal-a"),
-                ("sc6-perf-b", "perf-b"),
-                ("sc6-bal", "bal-c"),
+            result["ingest"]["perf-b-delta"] = ingest_slice(
+                server,
+                PERF_TENANT_IDLE_SUBJECT,
+                collection_ids[PERF_TENANT_IDLE_SUBJECT]["perf-b"],
+                corpus,
+                start + count,
+                delta_rows,
+                args.batch_size,
+                "perf-b delta (concurrency)",
             )
-        ]
+
+        workers = {
+            name: partial(query_worker, tenant, name)
+            for tenant, name, _storage_class, _slice in BED
+        }
         prom_conc_before = scrape(server)
-        sampler.start()
-        for worker in workers:
-            worker.start()
-        ingest_thread = threading.Thread(target=delta_ingest_worker, daemon=True)
-        ingest_thread.start()
-        time.sleep(args.duration_secs)
-        stop_flag.set()
-        for worker in workers:
-            worker.join(timeout=API_TIMEOUT_SECONDS)
-        ingest_thread.join(timeout=API_TIMEOUT_SECONDS)
-        sampler.join(timeout=10)
+        run_concurrent_workers(
+            {"ledger": ledger_sampler, **workers, "ingest": delta_ingest_worker},
+            stop_flag,
+            args.duration_secs,
+        )
         prom_conc_after = scrape(server)
         result["phases"]["concurrent_shared_pool_prometheus"] = {
             name: metric_delta(prom_conc_before, prom_conc_after, name)
@@ -1788,11 +2112,14 @@ def main() -> int:
         }
         failures.extend(conc_problems)
 
-        if sampler_errors:
-            failures.append(
-                f"ledger sampler failed {len(sampler_errors)} times: "
-                f"{sampler_errors[0]}"
-            )
+        if not ledger_samples:
+            failures.append("concurrent_shared_pool: no ledger samples")
+        for tenant, name, _storage_class, _slice in BED:
+            outcomes = outcome_log[(tenant, name, "concurrent_shared_pool")]
+            if not any(outcome.error is None for outcome in outcomes):
+                failures.append(
+                    f"concurrent_shared_pool: {name} had no successful queries"
+                )
         overcommits = [
             sample
             for sample in ledger_samples
@@ -1893,7 +2220,7 @@ def main() -> int:
             failures.append(
                 "idle_reclaim: perf-b holds no live grant before the idle phase"
             )
-            grant_b = any_grant_for(pre_idle, perf_b_id) or {}
+            grant_b = {}
         idle_started_wall = int(time.time())
         result["ledger"]["idle_phase"] = {
             "grant_id": grant_b.get("id"),
@@ -1905,33 +2232,31 @@ def main() -> int:
             "idle_reclaim_secs": args.idle_reclaim_secs,
         }
 
-        # Keep sc6-perf-a's grant hot (read hits reset its idle clock) while
-        # the idle subject's collection receives NO traffic at all.
-        # Accepted-as-is residual (round-2 review): a keepalive served
-        # entirely from DRAM L1 does not tick the persistent-store clock, so
-        # the grant can still age out — loud-not-green, no action.
+        # Avoid measured QueryCache keys. An L1 hit may still bypass the
+        # persistent store, so check that the control grant survives to drop.
         keepalive: list[QueryOutcome] = []
         deadline = time.monotonic() + idle_wait
         reclaimed_at: dict | None = None
-        while time.monotonic() < deadline:
+        for vector in dataset["keepalive_queries"]:
+            if time.monotonic() >= deadline:
+                break
             keepalive.append(
                 search_once(
                     server,
                     "sc6-perf-a",
                     collection_ids["sc6-perf-a"]["perf-a"],
-                    dataset["queries"][0],
+                    vector,
                     args.top_k,
                 )
             )
-            grant_now = any_grant_for(read_ledger(pool_dir), perf_b_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), grant_b, "idle_reclaim")
+            if grant_now is not None:
                 reclaimed_at = grant_now
                 break
-            time.sleep(max(POLL_SECONDS, args.metering_interval_secs / 2))
+            time.sleep(poll_interval)
         record_outcomes("sc6-perf-a", "perf-a", "idle_reclaim_keepalive", keepalive)
+        if not keepalive or any(outcome.error is not None for outcome in keepalive):
+            failures.append("idle_reclaim: missing or failed perf-a keepalive")
 
         if reclaimed_at is None:
             failures.append(
@@ -1974,46 +2299,24 @@ def main() -> int:
                     "idle_reclaim: grant auto re-admitted without a storage-class "
                     "update or recreate (must follow the normal admission path)"
                 )
-            # Durable accrual evidence. On a file:// bed a grant that lived
-            # several metering ticks MUST have written usage records — zero
-            # records there means the accrual evidence path itself is broken
-            # (e.g. the writer is disabled or the path moved), which would
-            # otherwise gate as a silent null every time.
-            storage_root = (
-                Path(storage_url.removeprefix("file://"))
-                if storage_url.startswith("file://")
-                else None
-            )
-            accrual = contiguous_accrual(
-                usage_records(storage_root, POOL_ID), str(grant_b.get("id"))
-            )
+            accrual = accrual_receipt(storage_url, reclaimed_at, args.usage_mirror)
             result["ledger"]["idle_phase"]["accrual_records"] = accrual
             if accrual["contiguous"] is False:
                 failures.append(
-                    f"idle_reclaim: accrual intervals not contiguous ({accrual})"
+                    f"idle_reclaim: usage disagrees with ledger ({accrual})"
                 )
-            if storage_root is not None and accrual["records"] == 0:
-                created = int(grant_b.get("created_unix_secs") or 0)
-                lifetime_ticks = (
-                    (tail - created) / args.metering_interval_secs
-                    if created and tail > created
-                    else 0
-                )
-                if lifetime_ticks >= 3:
-                    failures.append(
-                        "idle_reclaim: no durable usage records for grant "
-                        f"{grant_b.get('id')} on a file:// bed despite living "
-                        f"~{lifetime_ticks:.0f} metering ticks — the accrual "
-                        "evidence path is broken (expected records under "
-                        f"{storage_root}/data/*/_metering/reservations/{POOL_ID}/)"
-                    )
 
         # ── Phase: drop_release ─────────────────────────────────────────────
-        pre_drop = snapshot_ledger("before drop phase")
+        before_drop = read_ledger(pool_dir)
+        pre_drop = ledger_view(before_drop, args.overhead_factor, "before drop phase")
+        perf_a_id = collection_ids["sc6-perf-a"]["perf-a"]
+        grant_a = live_grant_for(before_drop, "sc6-perf-a", perf_a_id)
+        if grant_a is None:
+            failures.append("idle_reclaim: perf-a control grant missing before drop")
 
         # Balanced drop: never touches the ledger (no grant exists).
         bal_c_id = collection_ids["sc6-bal"]["bal-c"]
-        if live_grant_for(pre_drop, "sc6-bal", bal_c_id) is not None:
+        if live_grant_for(before_drop, "sc6-bal", bal_c_id) is not None:
             failures.append(
                 "drop_release: balanced collection unexpectedly holds a grant"
             )
@@ -2027,16 +2330,12 @@ def main() -> int:
 
         # Granted drop: releases exactly its effective bytes (release runs in a
         # detached task — poll for the terminal state).
-        perf_a_id = collection_ids["sc6-perf-a"]["perf-a"]
         delete_collection(server, "sc6-perf-a", perf_a_id)
         deadline = time.monotonic() + 60
         released_a: dict | None = None
         while time.monotonic() < deadline:
-            grant_now = any_grant_for(read_ledger(pool_dir), perf_a_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), grant_a, "explicit")
+            if grant_now is not None:
                 released_a = grant_now
                 break
             time.sleep(POLL_SECONDS)
@@ -2091,16 +2390,17 @@ def main() -> int:
                 f"{after_recreate['charged_effective']} != "
                 f"{pre_drop['charged_effective']} (double charge or leak)"
             )
+        released_recreated = None
         delete_collection(server, "sc6-perf-a", recreated_id)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            grant_now = any_grant_for(read_ledger(pool_dir), recreated_id)
-            if (
-                grant_now is not None
-                and grant_state_label(grant_now.get("state")) == "Released"
-            ):
+            grant_now = released_grant(read_ledger(pool_dir), re_admitted, "explicit")
+            if grant_now is not None:
+                released_recreated = grant_now
                 break
             time.sleep(POLL_SECONDS)
+        if released_recreated is None:
+            failures.append("drop_release: recreated grant missing explicit release")
         final_ledger = snapshot_ledger("final")
         result["ledger"]["final"] = final_ledger
         # Every grant created in this bed is terminally Released by now — any
@@ -2111,6 +2411,23 @@ def main() -> int:
                 f"{final_ledger['charged_effective']} still charging "
                 f"({final_ledger['charging']!r})"
             )
+
+        # Release parks the final interval until the next metering tick.
+        # Give the writer a full cadence before stopping the owned server.
+        if released_a is not None or released_recreated is not None:
+            time.sleep(args.metering_interval_secs + POLL_SECONDS)
+        for arm, released in (
+            ("drop_phase", released_a),
+            ("recreate_arm", released_recreated),
+        ):
+            if released is None:
+                continue
+            accrual = accrual_receipt(storage_url, released, args.usage_mirror)
+            result["ledger"][arm]["accrual_records"] = accrual
+            if accrual["contiguous"] is False:
+                failures.append(
+                    f"drop_release: usage disagrees with ledger ({accrual})"
+                )
 
         # ── Per-tenant gauge roll-up ────────────────────────────────────────
         for (tenant, name, phase), outcomes in sorted(outcome_log.items()):

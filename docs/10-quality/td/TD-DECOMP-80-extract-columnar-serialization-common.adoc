@@ -12,7 +12,7 @@
 | Status | **Partial: `columnar/serialization.rs` + `common.rs` (~2.6K LOC, 7 tests) moved to engine-core via `StorageQuantizationEnginePort` (#1656); open: the phase-7 columnar residue (query engine, IO layers, hybrid writer, metadata collectors).**
 | Severity | Low — behavior-neutral move behind existing ports
 | Component | `crates/storage/proximadb-engine-core/src/proximablocks/{columnar_serialization,columnar_common}.rs`; root `columnar/mod.rs`
-| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:TD-DECOMP-78-extract-parquet-write-engine.adoc[TD-DECOMP-78]; link:TD-DECOMP-75-extract-sst-swift-metadata-via-filesystem-port.adoc[TD-DECOMP-75]
+| Relates to | link:../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe); link:archive/TD-DECOMP-78-extract-parquet-write-engine.adoc[TD-DECOMP-78]; link:archive/TD-DECOMP-75-extract-sst-swift-metadata-via-filesystem-port.adoc[TD-DECOMP-75]
 |===
 
 == History (shipped)

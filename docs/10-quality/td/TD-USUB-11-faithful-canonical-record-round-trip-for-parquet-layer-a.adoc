@@ -8,7 +8,7 @@
 | Status | **Partial: the opt-in system-column encoding shipped (2026-09-22, #1922) and the relational spill store adopted it (TD-USUB-1 slice 2a, #1923); open: projection hygiene — `is_system_column` is not yet wired into user-visible column lists (`SELECT *`, schema introspection).**
 | Priority | HIGH — a hard prerequisite for ADR-094 Decision 1 (relational tables land in Parquet-encoded Layer A).
 | Component | `crates/storage/proximadb-storage-common/src/proxima_arrow.rs`
-| Relates to | ADR-094, ADR-045, link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1], link:TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5], link:TD-USUB-17-persisted-tombstone-is-not-recognisable-to-compaction.adoc[TD-USUB-17] (overlap: `origin`/`method` are still not among the system columns, so a persisted tombstone is not `is_tombstone_at`), mandates #16a and #8
+| Relates to | ADR-094, ADR-045, link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1], link:archive/TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5], link:TD-USUB-17-persisted-tombstone-is-not-recognisable-to-compaction.adoc[TD-USUB-17] (overlap: `origin`/`method` are still not among the system columns, so a persisted tombstone is not `is_tombstone_at`), mandates #16a and #8
 |===
 
 == History (shipped)

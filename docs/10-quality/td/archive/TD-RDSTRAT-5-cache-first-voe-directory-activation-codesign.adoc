@@ -1,0 +1,16 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RDSTRAT-5: cache-first block identification — activate the Vector Object Economy directory with RaBitQ centroid clustering + write-through residency (co-design)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] / link:../../../12-design/adr/ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065] and link:../TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]'s persisted A0 directory (reconciled 2026-07-28).** Live cache surfaces are the byte-budgeted segment-invariants and survivor-range caches (#1069/#1227). Do not revive the separate VOE-serving path without a new measured decision.
+| Component | VOE directory (`src/storage/engines/sst/object_economy_directory.rs`); PAX write/flush; `readers/block_pruning.rs`; `proximadb-cache`
+| Relates to | link:../../../history/planning/VECTOR_OBJECT_ECONOMY_ROUTE_HLD_LLD_2026_05_27.adoc[VOE HLD/LLD]; link:TD-RDSTRAT-4-centroid-block-clustering-and-segment-directory.adoc[TD-RDSTRAT-4]; link:TD-WLP-3-land-radius-lower-bound-prune.adoc[TD-WLP-3]; link:TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc[TD-WLP-9] (the recall gate this route failed)
+|===
+
+== History
+
+A 2026-07-12 audit found the VOE directory built-but-dark on PAX (emission never fired, no per-block centroids, the cascade ignored the directory). Shipped default-OFF: sort-by-code clustering + per-block centroids at PAX write (S1, #908), VOE emission on flush (S2, #911), directory-fed centroid probe-prune in the cascade (S3, #914), a real SIFT prune-engaged recall ratchet (#945), and the `oedir/` parent fix that re-engaged the prune on local fs (#954). The prune could not meet recall and GET gates together, so ADR-062/065 replaced the route.
+*Principles absorbed by the canonical region caches (still apply):* immutable segments make segment-keyed cache entries never stale; populate caches write-through at flush rather than read back what the writer computed; do not add a parallel cache plane — fold residency into the byte-budgeted, tenant-metered `proximadb-cache`; the directory is advisory and the WAL is the authority (ADR-020).

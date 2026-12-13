@@ -33,7 +33,7 @@ possible egress concern.
 `crates/storage/proximadb-storage-filesystem-types/src/counting.rs`
 
 | Relates to
-| link:TD-IOBUDGET-1-toml-per-location-io-budget.adoc[TD-IOBUDGET-1] (per-location opt-in of the 16 MiB knee); link:TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] (Verdict 3 refused the Azure 4→16 MiB default raise pending evidence; chooser flip); link:TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]; link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
+| link:archive/TD-IOBUDGET-1-toml-per-location-io-budget.adoc[TD-IOBUDGET-1] (per-location opt-in of the 16 MiB knee); link:TD-IOBUDGET-2-followup-verdicts-chooser-evidence-repair.adoc[TD-IOBUDGET-2] (Verdict 3 refused the Azure 4→16 MiB default raise pending evidence; chooser flip); link:TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]; link:TD-IVF-3-coarse-pca-projection-width-miscalibrated.adoc[TD-IVF-3]
 
 | Trigger
 | The SIFT1M investigation reported 205 GETs/query, but the benchmark and

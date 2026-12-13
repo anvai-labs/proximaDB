@@ -1666,13 +1666,14 @@ pub async fn search_with_typed_filters(
         tenant.tenant_stable_id,
         "rest.v2.records.search",
         crate::observability::predicate_diagnostics::scope(async {
-            let outcome = state
-                .record_ops
-                .handle_record_search_for_tenant(
-                    search_request,
-                    proximadb_runtime::PortIdentity::from(&tenant),
-                )
-                .await;
+            // Keep the search future out of the nested diagnostic and I/O
+            // trace frames. Inlining it in both can exhaust a 2 MiB worker
+            // stack during tenant resolution in a debug build.
+            let outcome = Box::pin(state.record_ops.handle_record_search_for_tenant(
+                search_request,
+                proximadb_runtime::PortIdentity::from(&tenant),
+            ))
+            .await;
             let downgraded =
                 crate::observability::predicate_diagnostics::take_quantized_downgrade();
             // ADR-023 T-E: cold-start Stage-1-only serving (also taken in-scope).

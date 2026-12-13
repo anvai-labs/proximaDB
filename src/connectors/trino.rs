@@ -26,7 +26,7 @@
 //!              ▼                           ▼
 //! ┌─────────────────────────────────────────────────────────────────────────┐
 //! │                    ProximaDB Storage Engines                            │
-//! │         (SST, HELIX, SWIFT, NOVA, VIPER, RAPTOR)                       │
+//! │         (SST, HELIX, SWIFT, NOVA, RAPTOR)                              │
 //! └─────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -374,6 +374,7 @@ impl TrinoSplitManager {
             statistics: SplitStatistics::default(),
             locality: crate::storage::formats::SplitLocality::default(),
             object_size: None,
+            etag: None,
         };
 
         vec![TrinoSplit::from_file_split(
@@ -700,12 +701,11 @@ impl TrinoPageSink {
             self.schema_sent = true;
         }
 
-        let messages =
-            arrow_flight::utils::batches_to_flight_data(batch_schema.as_ref(), vec![batch.clone()])
-                .map_err(|e| TrinoError {
-                    error_code: TrinoErrorCode::GenericInternalError,
-                    message: format!("batch encode failed: {e}"),
-                })?;
+        let messages = arrow_flight::utils::batches_to_flight_data(batch_schema.as_ref(), [&batch])
+            .map_err(|e| TrinoError {
+                error_code: TrinoErrorCode::GenericInternalError,
+                message: format!("batch encode failed: {e}"),
+            })?;
         // batches_to_flight_data prepends a schema message we've
         // already sent above; skip it.
         for msg in messages.into_iter().skip(1) {
@@ -1177,6 +1177,7 @@ mod tests {
             statistics: SplitStatistics::default(),
             locality: crate::storage::formats::SplitLocality::default(),
             object_size: None,
+            etag: None,
         };
 
         let trino_split = TrinoSplit::from_file_split(
@@ -1204,6 +1205,7 @@ mod tests {
             statistics: SplitStatistics::default(),
             locality: crate::storage::formats::SplitLocality::default(),
             object_size: None,
+            etag: None,
         };
 
         let split = TrinoSplit::from_file_split(

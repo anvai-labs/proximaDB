@@ -8,7 +8,7 @@
 | Field | Value
 | Status | **Partial: MLflow 3.x traces (`/api/3.0/mlflow/traces*`), LoggedModel (`/api/2.0/mlflow/logged-models*`) and run-shape extensions shipped behind `PROXIMADB_MLFLOW_COMPAT_ENABLE` (default OFF) with a 3.x conformance ratchet (#1889, #1893); open: deferred endpoints (honest 404s), prompts (needs a design pass), and cross-port-call read-modify-write atomicity.**
 | Component | `src/network/rest/mlflow/{traces,logged_models,mod,dto,filter,error,artifacts,ui}.rs`, `crates/control/proximadb-catalog/src/run_store.rs`, `src/services/mlflow_run_store.rs`, `src/network/rest/server.rs`
-| Relates to | link:TD-MLOPS-1-mlflow-compatibility-adapter.adoc[TD-MLOPS-1], link:TD-MLOPS-3-mlflow-ui-vendoring.adoc[TD-MLOPS-3], link:TD-MLOPS-4-artifact-seam-pushdown-v2.adoc[TD-MLOPS-4] (overlap: the opening's query/artifact ports were reverted and re-landed there)
+| Relates to | link:TD-MLOPS-1-mlflow-compatibility-adapter.adoc[TD-MLOPS-1], link:archive/TD-MLOPS-3-mlflow-ui-vendoring.adoc[TD-MLOPS-3], link:archive/TD-MLOPS-4-artifact-seam-pushdown-v2.adoc[TD-MLOPS-4] (overlap: the opening's query/artifact ports were reverted and re-landed there)
 |===
 
 == History (shipped)

@@ -59,6 +59,7 @@
 //! to a `tracing-appender` JSON file sink.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -225,6 +226,13 @@ pub struct IoTrace {
     /// `get_ops`/`bytes_read` as unfetched reads.
     pax_footer_total_blocks: AtomicU64,
     pax_footer_pruned_blocks: AtomicU64,
+    /// ADR-042 / TD-PAXMETA-1: a filtered query planned on the collection
+    /// segment directory's per-block prune statistics — segments planned,
+    /// segments skipped (no block can match), and blocks considered / pruned.
+    pax_directory_segments_planned: AtomicU64,
+    pax_directory_segments_pruned: AtomicU64,
+    pax_directory_blocks_total: AtomicU64,
+    pax_directory_blocks_pruned: AtomicU64,
     /// General bounded-concurrent `read_ranges` metrics (TD-RDSTRAT-12).
     /// Populated by any `read_ranges` or `read_ranges_prefetch` call with
     /// `parallel > 1` / `inflight > 1`. Unlike IVF-specific fields, these
@@ -331,6 +339,7 @@ pub struct IoTrace {
     /// collection + xCatalog schema pre-resolution + route classification. Paid
     /// only on the DataFusion (path-2) route, not the native early-return path.
     setup_ms: AtomicU64,
+    pinned_binds: Mutex<BTreeMap<PinnedSourceFormat, PinnedBindTrace>>,
     /// pgwire result EMIT wall milliseconds (TD-OLAP-4): encoding the materialized
     /// rows to `RowDescription` + `DataRow` frames and writing them to the socket,
     /// AFTER execution — the last unmeasured span in the per-query wall floor.
@@ -352,6 +361,15 @@ pub struct IoTrace {
     /// discovery and reuses cached schema/splits/file-sizes.
     table_open_hits: AtomicU64,
     table_open_misses: AtomicU64,
+    /// TD-SPINE-4: Iceberg manifest-cache outcomes (a hit skips the
+    /// metadata.json + manifest-list + manifest + deletion-vector reads; the
+    /// latest-version LIST still runs) and data files pruned by manifest bounds.
+    manifest_cache_hits: AtomicU64,
+    manifest_cache_misses: AtomicU64,
+    manifest_files_pruned: AtomicU64,
+    /// TD-SPINE-4: Parquet footers read by table discovery (open, or the
+    /// lazy per-scan resolution of manifest-selected files).
+    parquet_footer_reads: AtomicU64,
     /// Plan-geometry vector (TD-EXEC-2 Slice 1, observe-only): the pre-execution
     /// geometric summary of the served physical plan — depth, node/leaf counts,
     /// fan-out, blocking-operator count — recorded at the plan→execute seam as
@@ -420,7 +438,55 @@ pub struct IoTrace {
     /// cache fair-sharing, and authorization joins. Unlike `tenant_id`, this
     /// stays numeric and is never derived from an alias.
     tenant_stable_id: Mutex<Option<u64>>,
+    /// Immutable operator attribution follows the handle across task boundaries.
+    operator_reason: Option<String>,
+    /// Inline background work changes provider ownership only. Keep the
+    /// original query's meters on that query, including through cancellation.
+    /// Captured handles retain this reference across task boundaries.
+    legacy_parent: Option<Arc<IoTrace>>,
+    /// ADR-100 D2/D3: the per-scope provider-request ledger (one entry per
+    /// physical HTTP request the metered connector saw). Drained once, when an
+    /// owner scope emits; recording into a drained ledger is refused so the
+    /// entry goes to the process sink as `late` instead (exactly once).
+    provider: Mutex<ProviderLedger>,
+    /// ADR-100 D3: set by `instrument_with_stable_tenant` — this trace will emit
+    /// to billing, so it can own provider entries. A bare `scope()` never
+    /// emits, so its entries are unscoped.
+    billing_scope: std::sync::atomic::AtomicBool,
 }
+
+/// ADR-100: the provider-request counters of one trace.
+#[derive(Debug, Default)]
+struct ProviderLedger {
+    closed: bool,
+    /// (provider, kind, status) -> requests.
+    requests: BTreeMap<(&'static str, &'static str, &'static str), u64>,
+    /// (provider, direction, tier) -> bytes.
+    bytes: BTreeMap<(&'static str, &'static str, &'static str), u64>,
+}
+
+/// ADR-100: one provider-request counter cell in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ProviderRequestCount {
+    pub provider: String,
+    pub kind: String,
+    pub status: String,
+    pub requests: u64,
+}
+
+/// ADR-100: one provider-byte counter cell in a snapshot. `direction` is `in`
+/// (provider → us) or `out` (us → provider); `tier` is empty when unknown.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ProviderBytesCount {
+    pub provider: String,
+    pub direction: String,
+    pub tier: String,
+    pub bytes: u64,
+}
+
+/// ADR-100: the trace already emitted to billing; the entry is late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderLedgerClosed;
 
 /// Per-query cap on recorded request intervals (TD-PAXDIR-1 D7). A P5b
 /// query issues tens; the cap only bounds a pathological scan's memory.
@@ -678,12 +744,24 @@ impl IoTrace {
         }
     }
 
+    /// ADR-100 D4 shadow phase. Logical requests, timing and compute are
+    /// recorded on the enclosing query as they happen. Only that query can
+    /// emit them. A cancelled child keeps its measured work on the caller,
+    /// and a cancelled caller still drops its legacy bill.
+    fn legacy_trace(&self) -> &Self {
+        self.legacy_parent.as_deref().unwrap_or(self)
+    }
+
     /// TD-PAXDIR-1 D7: record one physical request issued at `started` and
     /// completed now, from the current task. Past [`MAX_TRACED_REQUESTS`] the
     /// log stops and the query's wave count becomes unknown, never wrong.
     pub fn record_request(&self, started: Instant) {
         let ended = Instant::now();
-        let mut log = self.requests.lock().unwrap_or_else(|p| p.into_inner());
+        let mut log = self
+            .legacy_trace()
+            .requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if log.intervals.len() >= MAX_TRACED_REQUESTS {
             log.overflowed = true;
         } else {
@@ -698,7 +776,64 @@ impl IoTrace {
 
     /// TD-PAXDIR-1 D7: record one physical HEAD / existence check.
     pub fn record_head(&self) {
-        self.head_ops.fetch_add(1, Ordering::Relaxed);
+        self.legacy_trace().head_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-100 D3: mark this trace as one that emits to billing at its end.
+    pub fn mark_billing_scope(&self) {
+        self.billing_scope.store(true, Ordering::Relaxed);
+    }
+
+    /// ADR-100 D3: whether this trace emits to billing (see `billing_scope`).
+    pub fn is_billing_scope(&self) -> bool {
+        self.billing_scope.load(Ordering::Relaxed)
+    }
+
+    /// Named operator owner, if this is an operator scope.
+    pub fn operator_reason(&self) -> Option<&str> {
+        self.operator_reason.as_deref()
+    }
+
+    /// ADR-100 D2: record one provider-request entry. `Err` when the trace has
+    /// already emitted: the caller sends the entry to the process sink as late.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_provider_request(
+        &self,
+        provider: &'static str,
+        kind: &'static str,
+        status: &'static str,
+        requests: u64,
+        bytes_out: u64,
+        bytes_in: u64,
+        tier: &'static str,
+    ) -> Result<(), ProviderLedgerClosed> {
+        let mut ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+        if ledger.closed {
+            return Err(ProviderLedgerClosed);
+        }
+        if requests > 0 {
+            *ledger.requests.entry((provider, kind, status)).or_default() += requests;
+        }
+        if bytes_out > 0 {
+            *ledger.bytes.entry((provider, "out", tier)).or_default() += bytes_out;
+        }
+        if bytes_in > 0 {
+            *ledger.bytes.entry((provider, "in", "")).or_default() += bytes_in;
+        }
+        Ok(())
+    }
+
+    /// ADR-100 D3: close the ledger and take its counts (once; later calls
+    /// return empty). Entries recorded afterwards are refused as late.
+    pub fn close_provider_ledger(&self) -> (Vec<ProviderRequestCount>, Vec<ProviderBytesCount>) {
+        let mut ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+        ledger.closed = true;
+        let requests = std::mem::take(&mut ledger.requests);
+        let bytes = std::mem::take(&mut ledger.bytes);
+        (
+            provider_request_cells(&requests),
+            provider_byte_cells(&bytes),
+        )
     }
 
     /// The query's sequential request waves so far: `None` when it issued no
@@ -762,7 +897,8 @@ impl IoTrace {
 
     /// Append one successfully completed physical vector operator access.
     pub fn record_vector_access(&self, sample: VectorAccessTrace) {
-        self.vector_accesses
+        self.legacy_trace()
+            .vector_accesses
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(sample);
@@ -802,18 +938,21 @@ impl IoTrace {
 
     /// Record one classified object-store operation.
     pub fn record_op(&self, op: IoOp) {
+        let trace = self.legacy_trace();
         let counter = match op {
-            IoOp::Get => &self.get_ops,
-            IoOp::Put => &self.put_ops,
-            IoOp::List => &self.list_ops,
-            IoOp::Delete => &self.delete_ops,
+            IoOp::Get => &trace.get_ops,
+            IoOp::Put => &trace.put_ops,
+            IoOp::List => &trace.list_ops,
+            IoOp::Delete => &trace.delete_ops,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Add to bytes fetched from object storage.
     pub fn record_bytes_read(&self, bytes: u64) {
-        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        self.legacy_trace()
+            .bytes_read
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Add to the PAX cascade's **logical** striped-read projection (bytes + GETs)
@@ -827,7 +966,9 @@ impl IoTrace {
 
     /// Add to the count of ranged GET requests issued.
     pub fn record_range_gets(&self, gets: u64) {
-        self.range_gets.fetch_add(gets, Ordering::Relaxed);
+        self.legacy_trace()
+            .range_gets
+            .fetch_add(gets, Ordering::Relaxed);
     }
 
     /// Record a split-pruning outcome (TD-OLAP-3): `total` candidate
@@ -877,16 +1018,22 @@ impl IoTrace {
         fetch_rounds: u64,
         whole_region_fallback: bool,
     ) {
-        self.ivf_cells_total
+        let trace = self.legacy_trace();
+        trace
+            .ivf_cells_total
             .fetch_add(cells_total, Ordering::Relaxed);
-        self.ivf_cells_probed
+        trace
+            .ivf_cells_probed
             .fetch_add(cells_probed, Ordering::Relaxed);
-        self.ivf_probed_rows
+        trace
+            .ivf_probed_rows
             .fetch_add(probed_rows, Ordering::Relaxed);
-        self.ivf_fetch_rounds
+        trace
+            .ivf_fetch_rounds
             .fetch_add(fetch_rounds, Ordering::Relaxed);
         if whole_region_fallback {
-            self.ivf_whole_region_fallback
+            trace
+                .ivf_whole_region_fallback
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -894,9 +1041,12 @@ impl IoTrace {
     /// Record physical bytes fetched from PAX Region A (RaBitQ) and Region B
     /// (SQ8) during the coarse probe. Additive; cache hits contribute zero.
     pub fn record_pax_region_bytes(&self, region_a: u64, region_b: u64) {
-        self.ivf_region_a_bytes
+        let trace = self.legacy_trace();
+        trace
+            .ivf_region_a_bytes
             .fetch_add(region_a, Ordering::Relaxed);
-        self.ivf_region_b_bytes
+        trace
+            .ivf_region_b_bytes
             .fetch_add(region_b, Ordering::Relaxed);
     }
 
@@ -911,14 +1061,35 @@ impl IoTrace {
             .fetch_add(pruned, Ordering::Relaxed);
     }
 
+    /// ADR-042 / TD-PAXMETA-1: record a filtered query's directory plan.
+    pub fn record_pax_directory_filter_prune(
+        &self,
+        segments_planned: u64,
+        segments_pruned: u64,
+        blocks_total: u64,
+        blocks_pruned: u64,
+    ) {
+        self.pax_directory_segments_planned
+            .fetch_add(segments_planned, Ordering::Relaxed);
+        self.pax_directory_segments_pruned
+            .fetch_add(segments_pruned, Ordering::Relaxed);
+        self.pax_directory_blocks_total
+            .fetch_add(blocks_total, Ordering::Relaxed);
+        self.pax_directory_blocks_pruned
+            .fetch_add(blocks_pruned, Ordering::Relaxed);
+    }
+
     /// Record a general bounded-concurrent `read_ranges` outcome (TD-RDSTRAT-12):
     /// `fetch_rounds` = number of parallel rounds issued, `max_inflight` = peak
     /// in-flight reads in any round. Covers ALL ranged-read paths (footer fetches,
     /// Region-A/B reads, and general multi-range reads), not just IVF probe.
     pub fn record_read_ranges(&self, fetch_rounds: u64, max_inflight: u64) {
-        self.read_ranges_fetch_rounds
+        let trace = self.legacy_trace();
+        trace
+            .read_ranges_fetch_rounds
             .fetch_add(fetch_rounds, Ordering::Relaxed);
-        self.read_ranges_max_inflight
+        trace
+            .read_ranges_max_inflight
             .fetch_max(max_inflight, Ordering::Relaxed);
     }
 
@@ -1029,7 +1200,11 @@ impl IoTrace {
 
     /// Attribute compute milliseconds to a named engine.
     pub fn record_compute_ms(&self, engine: &str, ms: u64) {
-        let mut g = self.compute_ms.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self
+            .legacy_trace()
+            .compute_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         *g.entry(engine.to_string()).or_insert(0) += ms;
     }
 
@@ -1041,6 +1216,21 @@ impl IoTrace {
     /// Add to the pgwire relational-pipeline setup wall milliseconds.
     pub fn record_setup_ms(&self, ms: u64) {
         self.setup_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    /// Record one binding that returned, including a failed or cancelled bind.
+    pub fn record_pinned_bind(
+        &self,
+        format: PinnedSourceFormat,
+        elapsed_us: u64,
+        bound_splits: Option<u64>,
+    ) {
+        let mut bindings = self.pinned_binds.lock().unwrap_or_else(|p| p.into_inner());
+        let bind = bindings.entry(format).or_default();
+        bind.attempts += 1;
+        bind.failures += u64::from(bound_splits.is_none());
+        bind.elapsed_us = bind.elapsed_us.saturating_add(elapsed_us);
+        bind.bound_splits = bind.bound_splits.saturating_add(bound_splits.unwrap_or(0));
     }
 
     /// Add to the SessionContext build wall milliseconds.
@@ -1125,6 +1315,28 @@ impl IoTrace {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record an Iceberg manifest-cache outcome (TD-SPINE-4).
+    pub fn record_manifest_cache(&self, hit: bool) {
+        let counter = if hit {
+            &self.manifest_cache_hits
+        } else {
+            &self.manifest_cache_misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record data files pruned by manifest bounds before split pruning.
+    pub fn record_manifest_files_pruned(&self, files: u64) {
+        self.manifest_files_pruned
+            .fetch_add(files, Ordering::Relaxed);
+    }
+
+    /// Record Parquet footers read by table discovery (TD-SPINE-4).
+    pub fn record_parquet_footer_reads(&self, footers: u64) {
+        self.parquet_footer_reads
+            .fetch_add(footers, Ordering::Relaxed);
+    }
+
     /// Record an embedding API call (KEU — Kilo-Embedding-Units metering).
     pub fn record_embedding_calls(&self, calls: u64) {
         self.embedding_calls.fetch_add(calls, Ordering::Relaxed);
@@ -1179,6 +1391,14 @@ impl IoTrace {
             ivf_region_b_bytes: self.ivf_region_b_bytes.load(Ordering::Relaxed),
             pax_footer_total_blocks: self.pax_footer_total_blocks.load(Ordering::Relaxed),
             pax_footer_pruned_blocks: self.pax_footer_pruned_blocks.load(Ordering::Relaxed),
+            pax_directory_segments_planned: self
+                .pax_directory_segments_planned
+                .load(Ordering::Relaxed),
+            pax_directory_segments_pruned: self
+                .pax_directory_segments_pruned
+                .load(Ordering::Relaxed),
+            pax_directory_blocks_total: self.pax_directory_blocks_total.load(Ordering::Relaxed),
+            pax_directory_blocks_pruned: self.pax_directory_blocks_pruned.load(Ordering::Relaxed),
             read_ranges_fetch_rounds: self.read_ranges_fetch_rounds.load(Ordering::Relaxed),
             read_ranges_max_inflight: self.read_ranges_max_inflight.load(Ordering::Relaxed),
             tier_get_ops: std::array::from_fn(|i| self.tier_get_ops[i].load(Ordering::Relaxed)),
@@ -1211,12 +1431,21 @@ impl IoTrace {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
             setup_ms: self.setup_ms.load(Ordering::Relaxed),
+            pinned_binds: self
+                .pinned_binds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             emit_ms: self.emit_ms.load(Ordering::Relaxed),
             session_ms: self.session_ms.load(Ordering::Relaxed),
             open_ms: self.open_ms.load(Ordering::Relaxed),
             plan_ms: self.plan_ms.load(Ordering::Relaxed),
             table_open_hits: self.table_open_hits.load(Ordering::Relaxed),
             table_open_misses: self.table_open_misses.load(Ordering::Relaxed),
+            manifest_cache_hits: self.manifest_cache_hits.load(Ordering::Relaxed),
+            manifest_cache_misses: self.manifest_cache_misses.load(Ordering::Relaxed),
+            manifest_files_pruned: self.manifest_files_pruned.load(Ordering::Relaxed),
+            parquet_footer_reads: self.parquet_footer_reads.load(Ordering::Relaxed),
             plan_depth: self.plan_depth.load(Ordering::Relaxed),
             plan_nodes: self.plan_nodes.load(Ordering::Relaxed),
             plan_leaves: self.plan_leaves.load(Ordering::Relaxed),
@@ -1241,8 +1470,68 @@ impl IoTrace {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
             query_id: self.query_id(),
+            provider_only: false,
+            provider_requests: {
+                let ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+                provider_request_cells(&ledger.requests)
+            },
+            provider_bytes: {
+                let ledger = self.provider.lock().unwrap_or_else(|p| p.into_inner());
+                provider_byte_cells(&ledger.bytes)
+            },
         }
     }
+}
+
+type ProviderCells = BTreeMap<(&'static str, &'static str, &'static str), u64>;
+
+fn provider_request_cells(cells: &ProviderCells) -> Vec<ProviderRequestCount> {
+    cells
+        .iter()
+        .map(
+            |(&(provider, kind, status), &requests)| ProviderRequestCount {
+                provider: provider.to_string(),
+                kind: kind.to_string(),
+                status: status.to_string(),
+                requests,
+            },
+        )
+        .collect()
+}
+
+fn provider_byte_cells(cells: &ProviderCells) -> Vec<ProviderBytesCount> {
+    cells
+        .iter()
+        .map(
+            |(&(provider, direction, tier), &bytes)| ProviderBytesCount {
+                provider: provider.to_string(),
+                direction: direction.to_string(),
+                tier: tier.to_string(),
+                bytes,
+            },
+        )
+        .collect()
+}
+
+/// Bounded labels for external source bindings. Identifiers and locations stay
+/// out of trace fields.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PinnedSourceFormat {
+    Iceberg,
+    Delta,
+    Ndjson,
+}
+
+/// Work attributed to a format while preparing one statement's pinned sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PinnedBindTrace {
+    pub attempts: u64,
+    pub failures: u64,
+    pub elapsed_us: u64,
+    pub bound_splits: u64,
 }
 
 /// Immutable, plain-value view of an [`IoTrace`] at a point in time — what gets
@@ -1314,6 +1603,17 @@ pub struct IoTraceSnapshot {
     pub pax_footer_total_blocks: u64,
     #[serde(default)]
     pub pax_footer_pruned_blocks: u64,
+    /// ADR-042 / TD-PAXMETA-1: filtered-query segment-directory plan —
+    /// segments planned / skipped (no block can match) and blocks
+    /// considered / pruned by the directory's per-block prune statistics.
+    #[serde(default)]
+    pub pax_directory_segments_planned: u64,
+    #[serde(default)]
+    pub pax_directory_segments_pruned: u64,
+    #[serde(default)]
+    pub pax_directory_blocks_total: u64,
+    #[serde(default)]
+    pub pax_directory_blocks_pruned: u64,
     /// General bounded-concurrent `read_ranges` metrics (TD-RDSTRAT-12).
     /// Populated by any `read_ranges` or `read_ranges_prefetch` call with
     /// `parallel > 1` / `inflight > 1`. Unlike IVF-specific fields, these
@@ -1412,6 +1712,9 @@ pub struct IoTraceSnapshot {
     /// resolution + route classification, DataFusion route only (TD-OLAP-4).
     #[serde(default)]
     pub setup_ms: u64,
+    /// Pinned inventory resolution inside setup, grouped by source format.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_binds: BTreeMap<PinnedSourceFormat, PinnedBindTrace>,
     /// pgwire result-emit wall ms — row encode + socket write, post-execution
     /// (TD-OLAP-4).
     #[serde(default)]
@@ -1431,6 +1734,18 @@ pub struct IoTraceSnapshot {
     /// Table-OPEN cache misses (cold open).
     #[serde(default)]
     pub table_open_misses: u64,
+    /// Iceberg manifest-cache hits (TD-SPINE-4).
+    #[serde(default)]
+    pub manifest_cache_hits: u64,
+    /// Iceberg manifest-cache misses (TD-SPINE-4).
+    #[serde(default)]
+    pub manifest_cache_misses: u64,
+    /// Data files pruned by manifest bounds (TD-SPINE-4).
+    #[serde(default)]
+    pub manifest_files_pruned: u64,
+    /// Parquet footers read by table discovery (TD-SPINE-4 lazy footers).
+    #[serde(default)]
+    pub parquet_footer_reads: u64,
     /// Served plan's longest root→leaf path (TD-EXEC-2 geometry; 0 = not recorded).
     #[serde(default)]
     pub plan_depth: u64,
@@ -1459,6 +1774,17 @@ pub struct IoTraceSnapshot {
     /// only on the metered `EXPLAIN ANALYZE` path — empty for a normal query.
     #[serde(default)]
     pub exec_ops: Vec<ExecOpTrace>,
+    /// ADR-100: physical provider requests seen by the metered HTTP connector,
+    /// per (provider, kind, status). Shadow counts in PR-1: no bill reads them.
+    #[serde(default)]
+    pub provider_requests: Vec<ProviderRequestCount>,
+    /// ADR-100: provider bytes per (provider, direction, tier).
+    #[serde(default)]
+    pub provider_bytes: Vec<ProviderBytesCount>,
+    /// A background or cancelled scope only drains its provider ledger.
+    /// This affects the billing observer alone, never exported snapshots.
+    #[serde(skip)]
+    pub provider_only: bool,
 }
 
 impl IoTraceSnapshot {
@@ -1505,7 +1831,7 @@ impl IoTraceSnapshot {
         }
     }
 
-    /// `true` when nothing was recorded — used to suppress empty trace events.
+    /// `true` when there is no metering or route-observer activity.
     pub fn is_empty(&self) -> bool {
         self.total_ops() == 0
             && self.bytes_read == 0
@@ -1548,7 +1874,7 @@ impl IoTraceSnapshot {
     /// route/cache/**billing** observers in [`instrument`] are unaffected and stay
     /// always-on (billing is never gated — ADR-027 non-entanglement).
     pub fn emit(&self, tenant_id: Option<&str>, route: &str) {
-        if self.is_empty() {
+        if self.is_empty() && self.pinned_binds.is_empty() {
             return;
         }
         #[cfg(feature = "io-trace")]
@@ -1579,6 +1905,7 @@ impl IoTraceSnapshot {
             embedding_tokens_total = self.total_embedding_tokens(),
             compute_ms_total = self.total_compute_ms(),
             compute_ms_by_engine = ?self.compute_ms,
+            pinned_binds = ?self.pinned_binds,
             "per-query I/O trace"
         );
         // Perf emission compiled out (default): consume the args so the signature
@@ -1699,6 +2026,25 @@ pub fn record_pax_region_bytes(region_a: u64, region_b: u64) {
 /// See [`IoTrace::record_pax_footer_prune`].
 pub fn record_pax_footer_prune(total: u64, pruned: u64) {
     let _ = IO_TRACE.try_with(|t| t.record_pax_footer_prune(total, pruned));
+}
+
+/// ADR-042 / TD-PAXMETA-1: record a filtered query's segment-directory plan
+/// for the active query. No-ops outside a query scope. See
+/// [`IoTrace::record_pax_directory_filter_prune`].
+pub fn record_pax_directory_filter_prune(
+    segments_planned: u64,
+    segments_pruned: u64,
+    blocks_total: u64,
+    blocks_pruned: u64,
+) {
+    let _ = IO_TRACE.try_with(|t| {
+        t.record_pax_directory_filter_prune(
+            segments_planned,
+            segments_pruned,
+            blocks_total,
+            blocks_pruned,
+        )
+    });
 }
 
 /// Record general bounded-concurrent `read_ranges` metrics for the active query
@@ -1895,6 +2241,21 @@ pub fn record_table_open(hit: bool) {
     let _ = IO_TRACE.try_with(|t| t.record_table_open(hit));
 }
 
+/// Record an Iceberg manifest-cache outcome on the active query trace.
+pub fn record_manifest_cache(hit: bool) {
+    let _ = IO_TRACE.try_with(|t| t.record_manifest_cache(hit));
+}
+
+/// Record data files pruned by manifest bounds on the active query trace.
+pub fn record_manifest_files_pruned(files: u64) {
+    let _ = IO_TRACE.try_with(|t| t.record_manifest_files_pruned(files));
+}
+
+/// Record Parquet footers read by table discovery on the active query trace.
+pub fn record_parquet_footer_reads(footers: u64) {
+    let _ = IO_TRACE.try_with(|t| t.record_parquet_footer_reads(footers));
+}
+
 /// Stamp the route (`shape_class`, `backend_label`) onto the active query trace.
 /// Silently no-ops outside an active scope. Neutral strings — io_trace never
 /// depends on a query-layer type.
@@ -2050,25 +2411,31 @@ fn notify_cache_observer(snap: &IoTraceSnapshot) {
 /// Unlike the route/cache observers this is the **billing class** — always-on,
 /// never wrapped in the perf `io-trace` feature gate (ADR-027 non-entanglement;
 /// CI-guarded).
-type BillingObserver = dyn Fn(&IoTraceSnapshot, Option<&str>) + Send + Sync;
+type BillingObserver = dyn Fn(&IoTraceSnapshot, Option<&str>, Option<&str>) + Send + Sync;
 
 static BILLING_OBSERVER: Mutex<Option<Box<BillingObserver>>> = Mutex::new(None);
 
 /// Install (or clear with `None`) the billing-trace observer. Called once at
 /// startup by the metering layer; replaceable in tests.
+/// `observer(snapshot, tenant_id, operator_reason)`: the tenant label, or why
+/// the scope belongs to the operator line (`_operator` + `reason`).
 pub fn set_billing_observer(observer: Option<Box<BillingObserver>>) {
     *BILLING_OBSERVER.lock().unwrap_or_else(|p| p.into_inner()) = observer;
 }
 
 /// Feed the registered billing observer, if any, with a completed query's trace
 /// and the owning tenant. Called after the route + cache observers at scope close.
-fn notify_billing_observer(snap: &IoTraceSnapshot, tenant_id: Option<&str>) {
+fn notify_billing_observer(
+    snap: &IoTraceSnapshot,
+    tenant_id: Option<&str>,
+    operator_reason: Option<&str>,
+) {
     if let Some(obs) = BILLING_OBSERVER
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
     {
-        obs(snap, tenant_id);
+        obs(snap, tenant_id, operator_reason);
     }
 }
 
@@ -2161,9 +2528,97 @@ pub async fn instrument_with_stable_tenant<F>(
 where
     F: std::future::Future,
 {
+    instrument_inner(tenant_id, tenant_stable_id, None, false, route, future).await
+}
+
+/// ADR-100 D3 (PR-2): an operator owner scope for background work that serves
+/// no collection (the WAL manifest log, the event log, the metering writer's
+/// own PUTs, the catalog root). The SAME emission path as
+/// [`instrument_with_stable_tenant`] — no second scope primitive — with the
+/// operator reason stamped at entry, so the scope emits `_operator` with its
+/// `reason` and owns the provider entries issued inside it.
+pub async fn instrument_operator<F>(
+    reason: impl Into<String>,
+    route: impl Into<String>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    instrument_inner(None, None, Some(reason.into()), true, route, future).await
+}
+
+/// ADR-100 D3 (PR-2): the owner scope for background work on a collection.
+/// A tenant opens a tenant scope; a collection whose owner cannot be resolved
+/// is `Operator("ownerless_collection")` — recorded, alertable, never dropped.
+pub fn with_collection_scope<'a, F>(
+    tenant_id: Option<&'a str>,
+    route: &'a str,
+    future: F,
+) -> Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future<Output: Send> + Send + 'a,
+{
+    use futures::FutureExt;
+    match tenant_id.filter(|t| !t.is_empty()) {
+        Some(tenant) => {
+            instrument_inner(Some(tenant.to_string()), None, None, true, route, future).boxed()
+        }
+        None => instrument_operator("ownerless_collection", route, future).boxed(),
+    }
+}
+
+/// A dropped future skips the normal observer fan-out. Close its provider
+/// ledger anyway so completed attempts are emitted and captured handles go
+/// through the late-entry sink. Keep the handle even when the task-local has
+/// already been unbound.
+struct PendingProviderScope(Option<Arc<IoTrace>>);
+
+impl Drop for PendingProviderScope {
+    fn drop(&mut self) {
+        let Some(trace) = self.0.take() else {
+            return;
+        };
+        let (provider_requests, provider_bytes) = trace.close_provider_ledger();
+        if provider_requests.is_empty() && provider_bytes.is_empty() {
+            return;
+        }
+        let snap = IoTraceSnapshot {
+            provider_only: true,
+            provider_requests,
+            provider_bytes,
+            ..Default::default()
+        };
+        notify_billing_observer(&snap, trace.tenant().as_deref(), trace.operator_reason());
+    }
+}
+
+async fn instrument_inner<F>(
+    tenant_id: Option<String>,
+    tenant_stable_id: Option<u64>,
+    operator_reason: Option<String>,
+    background: bool,
+    route: impl Into<String>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
     let route = route.into();
+    // Resolve at first poll, never when a future destined for a worker is
+    // constructed. Flatten nested background scopes onto the same parent.
+    let legacy_parent = if background {
+        current_handle().map(|parent| parent.legacy_parent.clone().unwrap_or(parent))
+    } else {
+        None
+    };
+    let trace = Arc::new(IoTrace {
+        operator_reason,
+        legacy_parent,
+        ..IoTrace::new()
+    });
     IO_TRACE
-        .scope(Arc::new(IoTrace::new()), async move {
+        .scope(trace.clone(), async move {
             // TD-TRACE-2: mint a stable per-query id at scope entry so the durable
             // trace sink can identify (and later join) every query's record. One
             // UUID + one lock set per query — negligible, and off any row loop.
@@ -2172,9 +2627,20 @@ where
             // consumers (per-tenant cache keys) can read it ambiently.
             let _ = IO_TRACE.try_with(|t| t.set_tenant(tenant_id.clone()));
             let _ = IO_TRACE.try_with(|t| t.set_tenant_stable_id(tenant_stable_id));
+
+            trace.mark_billing_scope();
+            let mut pending = PendingProviderScope(Some(trace.clone()));
             let out = future.await;
             // Still inside the scope: read and emit before the binding drops.
-            if let Ok((snap, stamped_route)) = IO_TRACE.try_with(|t| (t.snapshot(), t.route())) {
+            // ADR-100 D3: the provider ledger is closed and drained into this
+            // snapshot, so an entry arriving later is `late`, never lost or
+            // counted twice.
+            if let Ok((mut snap, stamped_route, provider)) =
+                IO_TRACE.try_with(|t| (t.snapshot(), t.route(), t.close_provider_ledger()))
+            {
+                pending.0 = None;
+                snap.provider_requests = provider.0;
+                snap.provider_bytes = provider.1;
                 snap.emit(tenant_id.as_deref(), &route);
                 // C4 ingestion: if a route was stamped, feed the cost model the
                 // measured cost of this (shape-class, backend). Skip empty traces.
@@ -2194,13 +2660,18 @@ where
                 // ADR-030 billing fan-out (always-on): emit the per-tenant
                 // consumption meters (KRU) from the same snapshot. Tenant + the
                 // per-engine compute_ms are both in hand here.
-                if !snap.is_empty() {
-                    notify_billing_observer(&snap, tenant_id.as_deref());
+                if !snap.is_empty()
+                    || !snap.provider_requests.is_empty()
+                    || !snap.provider_bytes.is_empty()
+                {
+                    snap.provider_only = background;
+                    notify_billing_observer(&snap, tenant_id.as_deref(), trace.operator_reason());
+                    snap.provider_only = false;
                 }
                 // TD-TRACE-2 durable trace sink (separate, default-OFF observer —
                 // billing above stays always-on/never-gated). Fires last; only
                 // enqueues the completed snapshot for background export.
-                if !snap.is_empty() {
+                if !snap.is_empty() || !snap.pinned_binds.is_empty() {
                     notify_trace_observer(&snap, tenant_id.as_deref());
                 }
             }
@@ -2213,7 +2684,34 @@ where
 /// module below needs the non-default `io-trace` feature).
 #[cfg(test)]
 mod wave_tests {
-    use super::{critical_path_waves, overlap_waves};
+    use super::{IoTrace, PinnedSourceFormat, critical_path_waves, overlap_waves};
+
+    #[test]
+    fn pinned_bind_trace_keeps_format_and_empty_inventory_outcomes() {
+        let trace = IoTrace::new();
+        trace.record_pinned_bind(PinnedSourceFormat::Delta, 100, Some(0));
+        trace.record_pinned_bind(PinnedSourceFormat::Delta, 200, None);
+        trace.record_pinned_bind(PinnedSourceFormat::Iceberg, 300, Some(3));
+        let snapshot = trace.snapshot();
+        assert!(
+            snapshot.is_empty(),
+            "binding diagnostics carry no metered activity"
+        );
+        let delta = &snapshot.pinned_binds[&PinnedSourceFormat::Delta];
+        assert_eq!(
+            (
+                delta.attempts,
+                delta.failures,
+                delta.elapsed_us,
+                delta.bound_splits
+            ),
+            (2, 1, 300, 0)
+        );
+        let payload = crate::trace_envelope::TracePayload::classify(&snapshot);
+        let encoded = serde_json::to_value(payload).unwrap();
+        assert_eq!(encoded["pinned_binds"]["iceberg"]["bound_splits"], 3);
+        assert_eq!(encoded["pinned_binds"]["delta"]["failures"], 1);
+    }
 
     /// TD-PAXDIR-1 D7: overlapping requests of one task form one wave,
     /// sequential ones do not.
@@ -2304,11 +2802,13 @@ mod tests {
     #[allow(clippy::type_complexity)] // test-only capture cell for the billing observer
     async fn billing_observer_receives_tenant_and_accumulated_compute_ms() {
         use std::sync::{Arc, Mutex};
-        let captured: Arc<Mutex<Option<(Option<String>, u64, u64)>>> = Arc::new(Mutex::new(None));
+        let captured: Arc<Mutex<Option<(Option<String>, Option<String>, u64, u64)>>> =
+            Arc::new(Mutex::new(None));
         let sink = captured.clone();
-        set_billing_observer(Some(Box::new(move |snap, tenant| {
+        set_billing_observer(Some(Box::new(move |snap, tenant, reason| {
             *sink.lock().unwrap_or_else(|p| p.into_inner()) = Some((
                 tenant.map(String::from),
+                reason.map(String::from),
                 snap.total_compute_ms(),
                 snap.bytes_read,
             ));
@@ -2326,7 +2826,7 @@ mod tests {
         let got = captured.lock().unwrap_or_else(|p| p.into_inner()).clone();
         assert_eq!(
             got,
-            Some((Some("acme".to_string()), 7, 100)),
+            Some((Some("acme".to_string()), None, 7, 100)),
             "billing observer must receive the tenant + summed compute_ms (4+3) + bytes_read from the same snapshot"
         );
     }

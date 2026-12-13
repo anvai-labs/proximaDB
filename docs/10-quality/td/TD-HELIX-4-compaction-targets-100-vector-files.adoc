@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-HELIX-4: HELIX compaction writes 100-vector L1 files
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Priority | MEDIUM. Compaction is meant to reduce the file count; at 100 vectors per file it multiplies it, and every HELIX query LISTs and probes every file (TD-ENGREAD-1).
+| Component | `src/storage/engines/helix/compaction.rs` (`let target_file_size = 100; // vectors per file` at :144 and again at :338)
+| Relates to | TD-ENGREAD-1, TD-HELIX-1, TD-HELIX-COMPACT-SCOPE-1
+| Found | 2026-12-04, non-functional audit of develop `c675efc1c` (batch 4); verified by reading the code, not measured
+|===
+
+== Observation
+
+Both compaction paths split the Hilbert-sorted output into chunks of a hard-coded 100 vectors
+(`compaction.rs:144`, `:338`), despite the comment "target size based on config". A
+1M-vector collection compacts into 10,000 L1 files.
+
+== Impact (estimated, not measured)
+
+10,000 objects per 1M vectors: one PUT each at compaction, and every query lists all of them
+and reads their headers (TD-ENGREAD-1). At 768-d f32 a 100-vector file is ~300 KB, far below
+the size at which object-store request cost stops dominating.
+
+== Acceptance criteria
+
+1. The L1 target is a byte size (or vector count) taken from configuration, defaulting to a
+   size that amortises request cost on object storage (multi-MB), with a recorded rationale.
+2. A test pins the number of L1 files compaction produces for a given input.
+3. Recall of HELIX search is unchanged against the f32 baseline after the change.

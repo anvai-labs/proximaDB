@@ -9,7 +9,7 @@
 | Status | **Partial: dead stub engines CHRONO and TITAN (867 LOC) removed (#702); open: relocating shared code out of SWIFT/RAPTOR/SEQUOIA/CEDAR so those directories can go (refactor, not subtraction).**
 | Severity | Low (maintainability / doc-accuracy) — no correctness impact; corrects a wrong premise.
 | Component | `src/storage/engines/*`, `src/storage/engines/factory.rs`, `src/storage/trait_components/extractor.rs`, `src/storage/engines/core/progressive/factory.rs`, `src/query/multimodel_router.rs`
-| Relates to | link:TD-ENGDUP-1-per-engine-helpers-are-copied-across-the-storage-engines.adoc[TD-ENGDUP-1] (overlap: shared helper extraction); link:TD-VIPER-1-staged-retirement.adoc[TD-VIPER-1]; link:TD-RAPTOR-GPU-1-raptor-p2-gpu-dormant-after-extraction.adoc[TD-RAPTOR-GPU-1]
+| Relates to | link:TD-ENGDUP-1-per-engine-helpers-are-copied-across-the-storage-engines.adoc[TD-ENGDUP-1] (overlap: shared helper extraction); link:archive/TD-VIPER-1-staged-retirement.adoc[TD-VIPER-1]; link:TD-RAPTOR-GPU-1-raptor-p2-gpu-dormant-after-extraction.adoc[TD-RAPTOR-GPU-1]
 | Pillar | MAINT (simplicity), REL (don't break live paths)
 |===
 

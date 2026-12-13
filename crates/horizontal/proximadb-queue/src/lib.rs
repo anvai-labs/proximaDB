@@ -53,6 +53,7 @@ pub mod disk_tier;
 pub mod error;
 pub mod fs;
 pub mod group_commit;
+pub mod layout;
 pub mod leases;
 pub mod memory_tier;
 pub mod message;

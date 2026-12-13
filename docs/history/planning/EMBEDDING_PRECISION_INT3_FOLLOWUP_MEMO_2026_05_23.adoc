@@ -1,0 +1,32 @@
+= INT-3-followup memo: engine flush-path v1/v2 dispatch is multi-PR work
+:doc-id: EMBEDDING_PRECISION_INT3_FOLLOWUP_MEMO_2026_05_23
+:status: DONE
+:owner: vjdsingh
+:date: 2026-05-23
+:related: link:EMBEDDING_PRECISION_INTEGRATION_PLAN_2026_05_23.adoc[Integration Plan], link:../../12-design/EMBEDDING_PRECISION_LLD_2026_05_22.adoc[LLD]
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done.** Bridge-first path chosen and shipped: INT-3-followup-a/b/c/d plus compaction precision wiring and INT-4-full (`687a53fb2`, `fa490977d`, `5788cd848`, `7ddf3d714`, `3e031506e`, `00a93cbf4`, `9b108b7c7`, `9335e7a5f`).
+| Component | `src/storage/schema/proxima_record_bridge.rs`, `src/storage/engines/sst/` (Arrow block writer, compaction), `crates/control/proximadb-catalog` (`CanonicalPrecisionResolver`)
+| Relates to | link:EMBEDDING_PRECISION_INTEGRATION_PLAN_2026_05_23.adoc[INTEGRATION_PLAN], link:../../12-design/EMBEDDING_PRECISION_LLD_2026_05_22.adoc[LLD]
+|===
+
+== History
+
+fp16 records now survive the whole SST path: the Arrow bridge emits/decodes `Float16Array`,
+SST/HELIX/SWIFT writers consult the per-collection canonical precision (`CanonicalPrecisionResolver`,
+shared with the drainer's `target_precision` channel), and compaction re-applies the precision via
+`CompactionTask.precision_hint` + `EmbeddingCell::coerce_to_precision`.
+
+* **Finding:** "flip the writer to PAX v2" was not a one-shot wire-up — the SST file format was
+  **Arrow IPC end-to-end** (the `PROXSST\0` magic is the *file* header; blocks were `RecordBatch`es,
+  not `PXBL` blocks), and the bridge narrowed fp16 to fp32 before any writer saw it. Bridge-first was
+  chosen over a PAX-native engine rewrite.
+* **Lesson:** compaction silently dropped precision through the legacy `VectorRecord` hop
+  (`proxima_record_to_vector` → `Vec<f32>`); fixing the bridge was necessary but not sufficient.
+* `encode_pax_v2_block` / `PaxBlockHeaderV2` / `should_use_v2_for_records` remain as primitives for a
+  future PAX-native path; they are not on the live flush path.
+* **Pins:** `sst::compaction_tests::fp16_records_survive_compaction_round_trip_bit_exact` (un-ignored),
+  `arrow_block::writer::tests::fp16_file_is_approximately_half_the_fp32_size`.

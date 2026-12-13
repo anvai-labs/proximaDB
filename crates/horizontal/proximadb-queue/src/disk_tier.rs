@@ -40,10 +40,9 @@ use crate::config::TopicConfig;
 use crate::error::QueueError;
 use crate::fs::{QueueFs, Result};
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator};
+use crate::layout::SEGMENT_EXT;
 use crate::message::Message;
 use crate::topic::PartitionId;
-
-const SEGMENT_EXT: &str = "qseg";
 
 /// File-on-disk record describing one segment.
 #[derive(Debug, Clone)]
@@ -251,7 +250,7 @@ pub struct AppendOutcome {
 
 /// Build the segment file path for a given partition + segment_id.
 fn segment_path(partition_dir: &Path, segment_id: u64) -> PathBuf {
-    partition_dir.join(format!("{segment_id:010}.{SEGMENT_EXT}"))
+    partition_dir.join(crate::layout::segment_file_name(segment_id))
 }
 
 async fn list_segments(
@@ -289,6 +288,29 @@ async fn list_segments(
 mod tests {
     use super::*;
     use crate::fs::LocalFs;
+
+    /// TD-METERDIR-1 step 12: the segment path the disk writer builds, taken
+    /// relative to the queue root, is exactly `{topic}/{partition}/{id}.qseg`
+    /// and reads back through the key inverse. The key names no tenant.
+    #[test]
+    fn segment_path_reads_back_through_the_key_inverse() {
+        for (topic, partition, segment_id) in [("t", 0, 0), ("axis.events_v2", 7, 12345)] {
+            let partition_dir = PathBuf::from("/queue")
+                .join(topic)
+                .join(partition.to_string());
+            let path = segment_path(&partition_dir, segment_id);
+            assert_eq!(
+                path.strip_prefix("/queue").unwrap().to_string_lossy(),
+                crate::layout::segment_key(topic, partition, segment_id)
+            );
+            let absolute = path.to_string_lossy().into_owned();
+            let parsed = crate::layout::parse_segment_key(&absolute["/queue/".len()..]).unwrap();
+            assert_eq!(
+                (parsed.topic, parsed.partition, parsed.segment_id),
+                (topic, partition, segment_id)
+            );
+        }
+    }
 
     fn rotating_config() -> TopicConfig {
         TopicConfig {

@@ -1,7 +1,8 @@
 = Current work: start here
 
-Seven documents, each with one job. Start with this index and the tracker; read only the
-plan for the task being picked up. Do not preload history, the whole TD register or all ADRs.
+Nine active documents (seven core planning/coordination docs plus two Tier-1 rollout companions),
+each with one job. Start with this index and the tracker; read only the plan for the task being
+picked up. Do not preload history, the whole TD register or all ADRs.
 
 [cols="1,3",options="header"]
 |===
@@ -9,9 +10,11 @@ plan for the task being picked up. Do not preload history, the whole TD register
 | link:VISION.adoc[Vision] | What are we building, and what is out of scope?
 | link:ROADMAP.adoc[Roadmap] | In which release/order, and what closes it?
 | link:TRACKER.adoc[Tracker] | What remains, who/which branch owns it, and what is the next gate?
-| link:LAKEHOUSE_PLAN.adoc[Lakehouse plan] | What must the S1–S9 seams and multimodal operators guarantee?
+| link:LAKEHOUSE_PLAN.adoc[Lakehouse plan] | What must the S1–S10 seams and multimodal operators guarantee?
 | link:STORAGE_PLAN.adoc[Storage and economics plan] | What must storage classes, residency and cost experiments prove?
 | link:PLATFORM_PLAN.adoc[Platform plan] | What remains in connectivity, workspace boundaries and connector contracts?
+| link:TIER1_OPT_IN_ROLLOUT_RUNBOOK.adoc[Tier-1 opt-in rollout runbook] | How is Tier-1 storage-class residency rolled out, verified, and drilled (SC6)?
+| link:TIER1_SC6_COST_WORKSHEET.adoc[Tier-1 SC6 cost worksheet] | How are E1/SC3/SC5/SC6 storage-class measurements normalized for cost comparison?
 |===
 
 == Authority and reference material

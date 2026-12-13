@@ -8,7 +8,7 @@
 | Status | **Partial: publication is additive (upsert by layout `name`) and a table holds more than one representation (2026-09-22, #1920); open: the evidence-gate items not met by that change — a deterministic primary/landing layout (carried to TD-USUB-10), per-layout `snapshot_lsn` proven to drive the delta merge for a stale representation, and the old-clobber round-trip check.**
 | Priority | **HIGH** — this was the *gating prerequisite* for every cost-based routing decision. No router work can select among representations the catalog cannot record.
 | Component | `src/services/dml/mod.rs` (`upsert_storage_layout`, `materialize_table_to_parquet`)
-| Relates to | ADR-094 (Decision 2), ADR-033 (representation choice), link:TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5], link:TD-USUB-10-incremental-publication-before-any-automation.adoc[TD-USUB-10] (primary/landing marker carried there), TD-OLAP-1 (slice 2 route flip)
+| Relates to | ADR-094 (Decision 2), ADR-033 (representation choice), link:archive/TD-USUB-5-record-reader-trait-and-parquet-detect-arm.adoc[TD-USUB-5], link:TD-USUB-10-incremental-publication-before-any-automation.adoc[TD-USUB-10] (primary/landing marker carried there), TD-OLAP-1 (slice 2 route flip)
 | Blocked by | Nothing.
 |===
 

@@ -9,7 +9,7 @@
 | Priority | **P2** — meter hygiene, not a live defect. Completes the fields the sandhi-core 0.1.5 schema sync (TD-SANDHI-2) made parseable but never populated. Tracked as Lane P / item P1 in `anvai-labs/sandhi` `docs/upstream/integration-handoff.md` (2026-08-31).
 | Component | `crates/horizontal/proximadb-usage-event/src/usage_event.rs` (emit seam), `src/ai/llm_integration/providers/{anthropic,openai,azure_openai,cohere,ollama,vllm,huggingface}.rs` (7 emit sites), `src/services/embedding_drainer.rs` (embedding emit site).
 | Governs | link:../../12-design/adr/ADR-067-consume-ai-usage-gateway-egress-metering.adoc[ADR-067].
-| Relates to | link:TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (embedding emit), link:TD-SANDHI-2-generation-llm-consolidation.adoc[TD-SANDHI-2] (generation emit + 0.1.5 schema sync), sandhi-core `ParsedUsage::apply` (the authoritative fill-if-empty mapping this mirrors).
+| Relates to | link:archive/TD-SANDHI-1-gateway-egress-metering-wiring.adoc[TD-SANDHI-1] (embedding emit), link:TD-SANDHI-2-generation-llm-consolidation.adoc[TD-SANDHI-2] (generation emit + 0.1.5 schema sync), sandhi-core `ParsedUsage::apply` (the authoritative fill-if-empty mapping this mirrors).
 |===
 
 == History (shipped)

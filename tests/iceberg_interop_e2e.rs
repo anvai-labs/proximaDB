@@ -136,6 +136,7 @@ async fn external_leg_kv(
         &["k", "v"],
         &expected,
         &scratch,
+        None,
     )
 }
 
@@ -231,6 +232,84 @@ async fn materialize_emits_readable_iceberg_table() {
         snapshots[0]["manifest-list"].is_string(),
         "snapshot points at a manifest list"
     );
+    let head = rest_metadata_location(server.rest_port, "region").await;
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+    let catalog_url = format!("http://127.0.0.1:{}/iceberg/v1", server.rest_port);
+    let namespace_url = format!("{catalog_url}/namespaces/{NAMESPACE}");
+    let url = format!("{namespace_url}/tables/region");
+    let config: serde_json::Value = http
+        .get(format!("{catalog_url}/config"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("catalog config")
+        .error_for_status()
+        .expect("catalog config status")
+        .json()
+        .await
+        .expect("catalog config JSON");
+    let endpoints = config["endpoints"]
+        .as_array()
+        .expect("advertised endpoints");
+    assert!(
+        endpoints
+            .iter()
+            .any(|route| route == "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}")
+    );
+    assert!(
+        !endpoints
+            .iter()
+            .any(|route| route == "POST /v1/{prefix}/namespaces/{namespace}/register")
+    );
+
+    // Commit is disabled for the whole operation, including valid update
+    // actions that are outside the old request enum.
+    for updates in [
+        serde_json::json!([]),
+        serde_json::json!([{"action": "remove-snapshots", "snapshot-ids": [41]}]),
+    ] {
+        let response = http
+            .post(&url)
+            .header("X-Tenant-ID", TENANT)
+            .json(&serde_json::json!({"requirements": [], "updates": updates}))
+            .send()
+            .await
+            .expect("commit refusal");
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+        assert_eq!(body["error"]["type"], "BadRequestException");
+    }
+    let response = http
+        .delete(&url)
+        .query(&[("purgeRequested", true)])
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("purge refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let alias = "region_external_alias";
+    let response = http
+        .post(format!("{namespace_url}/register"))
+        .header("X-Tenant-ID", TENANT)
+        .json(&serde_json::json!({"name": alias, "metadata-location": head["metadata-location"]}))
+        .send()
+        .await
+        .expect("registration refusal");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
+    assert_eq!(body["error"]["type"], "BadRequestException");
+    let response = http
+        .head(format!("{namespace_url}/tables/{alias}"))
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("table existence check");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        rest_metadata_location(server.rest_port, "region").await,
+        head
+    );
     eprintln!("✓ materialize emitted a readable Iceberg table");
 }
 
@@ -290,6 +369,7 @@ fn external_readback(
     cols: &[&str],
     rows: &[Vec<Option<String>>],
     scratch: &FsPath,
+    snapshot_id: Option<i64>,
 ) -> bool {
     let required = std::env::var("PROXIMADB_ICEBERG_READBACK_REQUIRE").unwrap_or_default();
     let python = std::env::var("PROXIMADB_PYTHON").unwrap_or_else(|_| "python3".to_string());
@@ -308,8 +388,12 @@ fn external_readback(
     )
     .expect("write expected rows");
     let script = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iceberg_readback.py");
-    let out = std::process::Command::new(&python)
-        .arg(script)
+    let mut command = std::process::Command::new(&python);
+    command.arg(script);
+    if let Some(id) = snapshot_id {
+        command.args(["--snapshot-id", &id.to_string()]);
+    }
+    let out = command
         .args([
             "--rest-uri",
             &format!("http://127.0.0.1:{rest_port}/iceberg"),
@@ -766,6 +850,7 @@ async fn check_deletion_vector_readers() {
         &cols,
         &expected_rows,
         scratch.path(),
+        None,
     ) {
         return;
     }
@@ -814,6 +899,7 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
 
     let scratch = TempDir::new().expect("scratch");
     let mut snapshots = Vec::new();
+    let mut first_rows = Vec::new();
     for round in 0..2 {
         if round == 1 {
             client
@@ -860,7 +946,8 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             "DECIMAL keeps its declared precision/scale through to Iceberg"
         );
         assert_eq!(md["last-sequence-number"], (round + 1) as i64);
-        let snapshot = &md["snapshots"][0];
+        let published = md["snapshots"].as_array().expect("snapshots array");
+        let snapshot = published.last().expect("current snapshot");
         assert!(
             snapshot["manifest-list"]
                 .as_str()
@@ -875,6 +962,14 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             assert_eq!(snapshot["summary"]["operation"], "overwrite");
         }
         snapshots.push(md["current-snapshot-id"].clone());
+        assert_eq!(
+            published
+                .iter()
+                .map(|entry| &entry["snapshot-id"])
+                .collect::<Vec<_>>(),
+            snapshots.iter().collect::<Vec<_>>(),
+            "current metadata advertises both retained pins after the head advances"
+        );
 
         if !external_readback(
             server.rest_port,
@@ -883,11 +978,146 @@ async fn materialized_table_reads_back_in_external_iceberg_engines() {
             &cols,
             &rows,
             scratch.path(),
+            None,
         ) {
             return;
         }
+        if round == 0 {
+            first_rows = rows;
+        } else {
+            let first_pin = snapshots[0].as_i64().expect("numeric first pin");
+            assert!(external_readback(
+                server.rest_port,
+                table,
+                &metadata_location,
+                &cols,
+                &first_rows,
+                scratch.path(),
+                Some(first_pin),
+            ));
+        }
     }
-    eprintln!("✓ external Iceberg engines read back both snapshots value-for-value");
+    eprintln!("✓ external Iceberg engines read both snapshots and rediscover the retained pin");
+}
+
+fn check_score_bag(actual: &serde_json::Value, expected: &[Option<i64>]) {
+    let mut scores: Vec<Option<i64>> = serde_json::from_value(actual.clone()).expect("score array");
+    let mut oracle = expected.to_vec();
+    scores.sort_unstable();
+    oracle.sort_unstable();
+    assert_eq!(scores, oracle, "consumer rows differ from pgwire");
+}
+
+/// The producer supplies an independently enrolled local table directory and
+/// pgwire row oracle. The external consumer owns its run records and reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the installed pgdatalake wheel and its xCatalog qualification script"]
+async fn published_pins_replay_in_pgdatalake() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    assert_eq!(
+        std::env::var("PROXIMADB_MATERIALIZE_GC_RETAINED_GENERATIONS").as_deref(),
+        Ok("2"),
+        "the third publication must expire the first"
+    );
+    let python = std::env::var("PROXIMADB_PYTHON").expect("qualified Python interpreter");
+    let script = std::env::var("PROXIMADB_PGDATALAKE_CHECK").expect("pgdatalake xcatalog.py path");
+    let server = TestPgServer::start().await.expect("server start");
+    let client = connect_pg(&server).await;
+    let state = TempDir::new().expect("consumer assignments");
+    let table = "embedded_catalog_events";
+    let mut first_publication = None;
+    let mut pins = std::collections::HashSet::new();
+    client
+        .simple_query(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, score BIGINT)"
+        ))
+        .await
+        .expect("create");
+    for (index, values) in ["(1,10), (2,20), (3,NULL), (4,20)", "(5,30)", "(6,40)"]
+        .iter()
+        .enumerate()
+    {
+        client
+            .simple_query(&format!("INSERT INTO {table} (id,score) VALUES {values}"))
+            .await
+            .expect("insert");
+        client
+            .simple_query(&format!("ALTER TABLE {table} MATERIALIZE"))
+            .await
+            .expect("publish");
+        let rows: Vec<Option<i64>> = client
+            .query(&format!("SELECT score FROM {table}"), &[])
+            .await
+            .expect("pgwire oracle")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let load = rest_metadata_location(server.rest_port, table).await;
+        let request = serde_json::json!({
+            "generation": index + 1, "port": server.rest_port, "tenant": TENANT, "namespace": NAMESPACE,
+            "table": table, "directory": table_base_dir(&server, table), "state": state.path(),
+            "metadata_location": load["metadata-location"], "rows": rows,
+        });
+        let mut child = Command::new(&python)
+            .arg(&script)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start external catalog reader");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        let result = child.wait_with_output().expect("wait for external reader");
+        assert!(
+            result.status.success(),
+            "external reader: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&result.stdout).expect("one pgdatalake JSON receipt");
+        let metadata = &load["metadata"];
+        let uuid = metadata["table-uuid"].as_str().expect("published UUID");
+        let pin = metadata["current-snapshot-id"]
+            .as_i64()
+            .expect("published pin")
+            .to_string();
+        assert!(pins.insert(pin.clone()), "expected a fresh pin");
+        assert_eq!(receipt["generation"], index + 1);
+        assert_eq!(receipt["uuid"], uuid);
+        assert_eq!(receipt["record"]["table_uuid"], uuid);
+        assert_eq!(receipt["record"]["snapshot_id"], pin);
+        check_score_bag(&receipt["pgwire_and_native_rows"], &rows);
+        if index == 0 {
+            assert_eq!(
+                receipt["missing_resource_errors"],
+                serde_json::json!(["NoSuchNamespaceException", "NoSuchTableException"])
+            );
+            assert!(matches!(
+                receipt["other_tenant_status"].as_u64(),
+                Some(403 | 404)
+            ));
+            first_publication = Some((uuid.to_owned(), pin, rows));
+        } else {
+            let (first_uuid, first_pin, first_rows) = first_publication.as_ref().unwrap();
+            assert_eq!(uuid, first_uuid);
+            if index == 1 {
+                check_score_bag(&receipt["retained_parent_rows"], first_rows);
+            } else {
+                assert_eq!(&receipt["expired_pin"], first_pin);
+                assert_eq!(receipt["damaged_head_status"], 500);
+                check_score_bag(&receipt["recovered_rows"], &rows);
+            }
+        }
+        eprintln!("pgdatalake receipt {receipt}");
+    }
 }
 
 /// TD-USUB-10 3c rung 2 — a **plain v3 table through the rung-1 knob**: the

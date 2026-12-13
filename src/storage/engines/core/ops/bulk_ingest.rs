@@ -1,5 +1,5 @@
 //! Shared bulk-ingest plumbing for `ingest_sorted_segment` (redundancy
-//! pass 3). The four engine copies (SST/NOVA/VIPER/RAPTOR) were
+//! pass 3). The engine copies (SST/NOVA/RAPTOR) were
 //! line-identical modulo the engine label, the fallback segment-id
 //! prefix, and which flush seam they call — that seam stays at each call
 //! site; everything else lives here.
@@ -76,12 +76,28 @@ pub fn build_bulk_flush_parameters(
 /// Map a flush result to the SegmentIngestResult contract: first flushed
 /// file path as the synthetic id, else the `{prefix}-bulkload-{id}-{count}`
 /// fallback.
+///
+/// Also reports the published bytes to the collection's at-rest counter. Bulk
+/// ingest writes its segment through the engine's `ingest_sorted_segment`
+/// override, outside the WAL flush funnel that reports every other flush, so
+/// this mapper (which every override calls with its successful result) is the
+/// one place that publishes them.
 pub fn segment_result_from_flush(
     collection_id: &str,
     count: usize,
     flush_result: &FlushResult,
     fallback_prefix: &str,
 ) -> SegmentIngestResult {
+    if flush_result.success
+        && let (Ok(collection_object_id), Some(bytes)) =
+            (collection_id.parse::<u64>(), flush_result.bytes_written)
+    {
+        crate::storage::at_rest::record_collection_bytes(
+            collection_object_id,
+            i64::try_from(bytes).unwrap_or(i64::MAX),
+        );
+    }
+
     let synthetic_segment_id = flush_result
         .file_paths
         .first()
@@ -93,5 +109,35 @@ pub fn segment_result_from_flush(
         record_count: count,
         synthetic_segment_id,
         used_engine_specific_path: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes at rest: bulk ingest publishes outside the WAL flush funnel, so its
+    /// result mapper is what reports the bytes. A flush that did not succeed
+    /// published nothing, and an id that is not a catalog object id has no
+    /// collection to report for.
+    #[test]
+    #[serial_test::serial(at_rest_sink)]
+    fn bulk_ingest_reports_the_bytes_it_published() {
+        let sink = crate::storage::at_rest::test_support::AtRestSinkGuard::install();
+        let flush = |success, bytes| FlushResult {
+            success,
+            bytes_written: bytes,
+            ..Default::default()
+        };
+
+        segment_result_from_flush("42", 2, &flush(true, Some(77)), "test");
+        segment_result_from_flush("42", 2, &flush(false, Some(9)), "test");
+        segment_result_from_flush("legacy-uuid", 2, &flush(true, Some(9)), "test");
+
+        assert_eq!(
+            sink.take_deltas(&[42]),
+            vec![(42, 77)],
+            "the collection's bytes at rest grew by what bulk ingest published"
+        );
     }
 }

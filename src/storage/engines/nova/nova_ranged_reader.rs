@@ -14,11 +14,8 @@
 //! (unknown scheme, cloud feature/credentials absent, `head` failure) — the
 //! caller falls back to a full read, so the search never fails for this reason.
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use futures::StreamExt;
-use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 // arrow-rs 59.2 deprecated ParquetObjectReader (wants direct AsyncFileReader impls,
 // apache/arrow-rs#10308). Contained here; the migration is a tracked follow-up.
@@ -33,6 +30,81 @@ use crate::storage::engines::core::formats::columnar::columnar_query_engine::{
 
 /// Streaming batch size for the ranged read.
 const RANGED_BATCH_SIZE: usize = 1024;
+
+/// Keep a bounded set of recently warned endpoints. An unsupported
+/// deployment can generate a distinct URL for every segment it writes.
+const WARNING_ENDPOINTS: usize = 128;
+
+fn first_warning(recent: &mut std::collections::VecDeque<u64>, url: &Url) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::hash::DefaultHasher::new();
+    (url.scheme(), url.host_str(), url.port()).hash(&mut key);
+    let key = key.finish();
+    if recent.contains(&key) {
+        return false;
+    }
+    if recent.len() == WARNING_ENDPOINTS {
+        recent.pop_front();
+    }
+    recent.push_back(key);
+    true
+}
+
+fn record_factory_fallback(url: &Url) {
+    static WARNED: std::sync::Mutex<std::collections::VecDeque<u64>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    if let Some(counter) =
+        crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL.as_ref()
+    {
+        counter.with_label_values(&["store_build"]).inc();
+    }
+    if first_warning(&mut WARNED.lock().unwrap_or_else(|p| p.into_inner()), url) {
+        tracing::warn!(
+            scheme = url.scheme(),
+            host = url.host_str(),
+            "NOVA ranged reader could not build a metered store, falling back to full reads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod factory_fallback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn both_full_read_fallbacks_are_counted_but_footer_skip_is_not() {
+        let counter = crate::metrics::operational_metrics::NOVA_RANGED_FACTORY_FALLBACKS_TOTAL
+            .as_ref()
+            .expect("registered fallback metric")
+            .with_label_values(&["store_build"]);
+        let before = counter.get();
+        let url = "unsupported-nova-test://b/x";
+        assert!(read_selected_row_groups(url, &[0]).await.unwrap().is_none());
+        assert!(read_version_keys(url).await.unwrap().is_none());
+        assert!(read_row_group_row_counts(url).await.unwrap().is_none());
+        assert_eq!(counter.get() - before, 2);
+    }
+
+    #[test]
+    fn warning_memory_is_bounded_and_shared_across_segment_paths() {
+        let mut recent = std::collections::VecDeque::new();
+        assert!(first_warning(
+            &mut recent,
+            &Url::parse("s3://b/first").unwrap()
+        ));
+        assert!(!first_warning(
+            &mut recent,
+            &Url::parse("s3://b/next").unwrap()
+        ));
+        for i in 0..WARNING_ENDPOINTS {
+            assert!(first_warning(
+                &mut recent,
+                &Url::parse(&format!("s3://b{i}/x")).unwrap()
+            ));
+        }
+        assert_eq!(recent.len(), WARNING_ENDPOINTS);
+    }
+}
 
 /// Build a scheme-qualified URL for `file_path`. NOVA file paths are either
 /// already-qualified (`file://…`, `s3://…`) or bare absolute local paths
@@ -60,16 +132,15 @@ pub(crate) async fn read_selected_row_groups(
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    // `parse_url` maps the scheme to a concrete ObjectStore (file:// + memory://
-    // always; cloud schemes only when their feature/credentials are present).
-    let (store, path) = match object_store::parse_url(&url) {
+    // ADR-100 D1: the one metered factory maps the scheme to a concrete store
+    // (file:// + memory:// unmetered; cloud schemes metered).
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
-        Err(e) => {
-            tracing::debug!("NOVA ranged reader: parse_url({url}) failed, full-read fallback: {e}");
+        Err(_) => {
+            record_factory_fallback(&url);
             return Ok(None);
         }
     };
-    let store: Arc<dyn ObjectStore> = Arc::from(store);
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
         Err(e) => {
@@ -124,11 +195,10 @@ pub(crate) async fn read_row_group_row_counts(file_path: &str) -> Result<Option<
     let Some(url) = to_object_url(file_path) else {
         return Ok(None);
     };
-    let (store, path) = match object_store::parse_url(&url) {
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
         Ok(pair) => pair,
         Err(_) => return Ok(None),
     };
-    let store: Arc<dyn ObjectStore> = Arc::from(store);
     let file_size = match store.head(&path).await {
         Ok(meta) => meta.size,
         Err(_) => return Ok(None),
@@ -148,4 +218,86 @@ pub(crate) async fn read_row_group_row_counts(file_path: &str) -> Result<Option<
         .map(|rg| rg.num_rows().max(0) as usize)
         .collect();
     Ok(Some(counts))
+}
+
+/// Read ONLY the version-fact columns (`id`, `timestamp`, `updated_at`,
+/// `version`, `expires_at`) of every row of `file_path`, through a parquet
+/// column projection: ranged GETs of those small column chunks, never the
+/// vectors. Returns `(id, VersionKey)` per row, the input to NOVA's
+/// cross-file newest-copy index (TD-ENGINE-MVCC-1). `Ok(None)` means no ranged
+/// reader is available for this scheme and the caller falls back to a full read.
+pub(crate) async fn read_version_keys(
+    file_path: &str,
+) -> Result<Option<Vec<(String, proximadb_records::VersionKey)>>> {
+    use crate::storage::engines::core::formats::columnar::columnar_query_engine::version_columns::VersionColumns;
+    use proximadb_storage_common::{
+        FIELD_EXPIRES_AT, FIELD_ID, FIELD_TIMESTAMP, FIELD_UPDATED_AT, FIELD_VERSION,
+    };
+
+    let Some(url) = to_object_url(file_path) else {
+        return Ok(None);
+    };
+    let (store, path) = match proximadb_object_store::store_for_url(url.as_str()) {
+        Ok(pair) => pair,
+        Err(_) => {
+            record_factory_fallback(&url);
+            return Ok(None);
+        }
+    };
+    let file_size = match store.head(&path).await {
+        Ok(meta) => meta.size,
+        Err(_) => return Ok(None),
+    };
+    // arrow-rs 59.2 deprecated ParquetObjectReader (apache/arrow-rs#10308);
+    // contained here like the other readers in this module.
+    #[allow(deprecated)]
+    let reader = ParquetObjectReader::new(store, path).with_file_size(file_size);
+    let builder = match ParquetRecordBatchStreamBuilder::new(reader).await {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let wanted = [
+        FIELD_ID,
+        FIELD_TIMESTAMP,
+        FIELD_UPDATED_AT,
+        FIELD_VERSION,
+        FIELD_EXPIRES_AT,
+    ];
+    let arrow_schema = builder.schema().clone();
+    let indices: Vec<usize> = wanted
+        .iter()
+        .filter_map(|name| arrow_schema.index_of(name).ok())
+        .collect();
+    if arrow_schema.index_of(FIELD_ID).is_err() {
+        // No id column: nothing to resolve against; let the caller full-read.
+        return Ok(None);
+    }
+    let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
+    let mut stream = builder
+        .with_projection(mask)
+        .with_batch_size(RANGED_BATCH_SIZE)
+        .build()?;
+
+    let mut keys = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let Some(ids) = batch
+            .column_by_name(FIELD_ID)
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+        else {
+            return Ok(None);
+        };
+        let created = batch
+            .column_by_name(FIELD_TIMESTAMP)
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::Int64Array>());
+        let cols = VersionColumns::from_batch(&batch);
+        for row in 0..batch.num_rows() {
+            // Same unit as the full-read builders: `timestamp` is ms.
+            let created_at_ns = created
+                .filter(|a| arrow_array::Array::is_valid(*a, row))
+                .map_or(0, |a| a.value(row).saturating_mul(1_000_000));
+            keys.push((ids.value(row).to_string(), cols.key(row, created_at_ns)));
+        }
+    }
+    Ok(Some(keys))
 }

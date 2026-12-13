@@ -1,0 +1,16 @@
+// Copyright (C) 2025 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-WLP-3: Land the lever-3 radius lower-bound centroid prune (default radius_k=0.0)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Superseded by link:../../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] / link:../TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8] (2026-07-15, #1024/#1038).** The radius-scored mechanism landed default-OFF (#974) but never earned a calibrated default; the PAX VOE centroid-prune read path and its `PROXIMADB_PAX_CENTROID_PRUNE` gate were removed when coalesced scan-then-rerank became canonical.
+| Component | `proximadb-search-types` (`BlockPruneConfig.radius_k`); `src/storage/engines/sst/readers/block_pruning.rs` (still used by SWIFT)
+| Relates to | link:../../../12-design/adr/ADR-061-per-collection-workload-profiles.adoc[ADR-061] (D7); link:TD-WLP-9-voe-centroid-prune-recall-fail-closed-gate.adoc[TD-WLP-9]; link:TD-RDSTRAT-5-cache-first-voe-directory-activation-codesign.adoc[TD-RDSTRAT-5]
+|===
+
+== History
+
+Ranked blocks by the lower bound `d(q, centroid) − k·radius` with one-pass RMS `block_radii`; `radius_k=0.0` reproduced the exact legacy selection. *Measured (SIFT1M N=100k, 1000 q):* `k=1` did not beat `k=0` at fixed keep (0.8050 vs 0.8087 @0.5) and `k=2` was worse; PR #992's promotion ran under a documented WS8 exception (unpruned 0.9891 vs pruned 0.8087).
+*Lesson:* with weak clusters, radii are large and undifferentiated, so a spread-aware bound adds no signal; and a PCA-space radius bound is not a valid correctness guard against a RaBitQ approximate distance (see TD-RDSTRAT-8). Never "fix" a failed prune gate by removing the unpruned differential or allowing a silent full-scan fallback.

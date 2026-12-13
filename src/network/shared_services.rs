@@ -49,44 +49,10 @@ use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactor
 use proximadb_graph_query::service::{GraphExecutionService, GraphQueryService};
 use proximadb_kernel::uuid::Uuid;
 
-// ---- TD-MANIFEST-1: lease manifest retention knobs (parsed once per boot) ----
-// Manifests are append-only and were never pruned, so a long-lived lease grew ~48k
-// objects (562 MB) and made every `latest_version()` an O(n) full `list`. A
-// low-priority prune of the stale tail caps n — itself the read-path fix. Default ON
-// with conservative knobs; set PROXIMADB_LEASE_MANIFEST_RETENTION=0 to disable.
-
-/// Whether the lease manifest prune loop runs (default ON).
-fn lease_manifest_retention_enabled() -> bool {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_RETENTION")
-        .ok()
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or(true)
-}
-
-/// Number of newest manifests to keep per lease log (the committer clamps this to ≥2).
-fn lease_manifest_keep_k() -> usize {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_KEEP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(32)
-}
-
-/// Minimum age (seconds) a superseded manifest must reach before it is eligible to
-/// prune — a grace window that protects the recent burst and release tombstones.
-fn lease_manifest_min_age_secs() -> u64 {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(900)
-}
-
-/// How often the prune loop sweeps each held lease log (seconds).
-fn lease_manifest_prune_interval_secs() -> u64 {
-    std::env::var("PROXIMADB_LEASE_MANIFEST_PRUNE_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300)
-}
+use crate::cluster::partition_lease::{
+    lease_manifest_keep_k, lease_manifest_min_age_secs, lease_manifest_prune_interval_secs,
+    lease_manifest_retention_enabled,
+};
 
 /// Join a subsystem subpath onto the configured durable storage base
 /// (TD-OBJSTORE-1, #960).
@@ -105,6 +71,145 @@ pub(crate) fn join_storage_url(base: &str, sub: &str) -> String {
     } else {
         format!("{}/{}", trimmed, sub.trim_start_matches('/'))
     }
+}
+
+/// Warehouse object-store root for `ALTER TABLE … MATERIALIZE` Parquet
+/// snapshots and the Iceberg REST metadata persistence (TD-119).
+///
+/// Default: `file://{data_dir}/warehouse` — the same server-data-dir derivation
+/// every call site hard-coded before this seam existed. The
+/// `PROXIMADB_WAREHOUSE_ROOT_URL` override (ADR-098 M5) lets the warehouse live
+/// on an object-store URL (`s3://bucket/prefix`, `adls://…`) while `data_dir`
+/// stays a local path — the configuration cloud deployments and the cloud-trace
+/// evidence ledger need, and until now impossible to express: the URL was
+/// formatted from a `PathBuf` at three independent call sites. The override's
+/// scheme must be in [`WAREHOUSE_SCHEME_ALLOWLIST`] (the schemes the
+/// object-store builder serves); a schemeless value, an unknown scheme,
+/// `memory://` (volatile — not a warehouse) or a non-localhost `file://` host
+/// is REJECTED with an ERROR log naming the variable and the DEFAULT
+/// `{data_dir}/warehouse` applies — a rejected override is a relocation to
+/// the default, loud in the log but silent in placement, hence the error.
+/// The allow-list is deliberately NARROWER than `store_for_url`, which also
+/// accepts `https://…` blob-endpoint forms: those are rejected here by
+/// design (fail-closed — use a scheme the builder maps, not a raw endpoint
+/// URL). An override whose store then fails to open still degrades
+/// the same way it always did — `with_materializer` / the Iceberg REST wiring
+/// warn and leave MATERIALIZE unwired rather than break the server.
+///
+/// [`resolve_warehouse_root`] is the single resolution BOTH consumers use
+/// (the network call sites via [`warehouse_root_url`], and the bin crate's
+/// `durable_locations` boot record via its injected env) so the served root
+/// and the recorded root cannot diverge into two independent env reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWarehouseRoot {
+    /// The effective root URL: the override verbatim, or the data-dir default.
+    pub url: String,
+    /// True when an explicit, accepted `PROXIMADB_WAREHOUSE_ROOT_URL`
+    /// produced `url` (a rejected invalid value falls back and reports
+    /// `false` — the location is then the in-lease default).
+    pub from_override: bool,
+    /// The LOCAL filesystem path this root serves, when `url` is a `file://`
+    /// URL — derived by PARSING it (host must be empty or `localhost`;
+    /// percent-encoding decoded exactly as `object_store`'s
+    /// `Path::from_url_path` decodes it), never by a naive `strip_prefix`
+    /// (review round 2, MED-3: `file://localhost/mnt/wh` and
+    /// `file:///mnt/ware%20house` must not silently record wrong paths).
+    /// `None` for remote schemes.
+    pub local_path: Option<std::path::PathBuf>,
+}
+
+/// Schemes the object-store builder can actually serve for a warehouse root
+/// (review round 2, L1): `file` plus the cloud builders' schemes (the
+/// `adls`/`gcs` aliases our `store_for_url` normalises). `memory` is
+/// deliberately REJECTED — a volatile in-process store is not a warehouse —
+/// and so is every unknown scheme.
+const WAREHOUSE_SCHEME_ALLOWLIST: &[&str] = &[
+    "file", "s3", "s3a", "gs", "gcs", "az", "azure", "adl", "adls", "abfs", "abfss",
+];
+
+/// Resolve the warehouse root from an injected env lookup (test seam; the
+/// production callers pass `std::env::var`). See [`warehouse_root_url`].
+pub fn resolve_warehouse_root(
+    data_dir: &std::path::Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> ResolvedWarehouseRoot {
+    let default = |local_path: Option<std::path::PathBuf>| ResolvedWarehouseRoot {
+        url: format!("file://{}/warehouse", data_dir.display()),
+        from_override: false,
+        local_path,
+    };
+    match lookup("PROXIMADB_WAREHOUSE_ROOT_URL") {
+        Some(url) if !url.trim().is_empty() => {
+            let rejected = |reason: &str| {
+                tracing::error!(
+                    "PROXIMADB_WAREHOUSE_ROOT_URL='{url}' {reason} — the override is \
+                     rejected and the data-dir default warehouse applies"
+                );
+            };
+            let Some((scheme, _)) = url.split_once("://") else {
+                rejected("has no '<scheme>://' separator");
+                return default(Some(data_dir.join("warehouse")));
+            };
+            if !WAREHOUSE_SCHEME_ALLOWLIST.contains(&scheme) {
+                rejected(&format!(
+                    "uses the unsupported scheme '{scheme}' (allowed: {})",
+                    WAREHOUSE_SCHEME_ALLOWLIST.join(", ")
+                ));
+                return default(Some(data_dir.join("warehouse")));
+            }
+            // Local path from the PARSED url, mirroring what the object
+            // store itself will open (percent-decoded, host-checked).
+            let local_path = if scheme == "file" {
+                match local_path_of_file_url(&url) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        rejected(&error);
+                        return default(Some(data_dir.join("warehouse")));
+                    }
+                }
+            } else {
+                None
+            };
+            tracing::info!(
+                "warehouse root overridden by PROXIMADB_WAREHOUSE_ROOT_URL: {url} \
+                 (default file://{}/warehouse)",
+                data_dir.display()
+            );
+            ResolvedWarehouseRoot {
+                url,
+                from_override: true,
+                local_path,
+            }
+        }
+        _ => default(Some(data_dir.join("warehouse"))),
+    }
+}
+
+/// The local path a `file://` URL serves, from the parsed URL: the host must
+/// be empty or `localhost` (a `file://other-host/…` URL names a different
+/// machine's file and is rejected), and the path is percent-decoded via
+/// object_store's own `Path::from_url_path` (the same decoding the store
+/// applies when it opens the URL).
+fn local_path_of_file_url(url: &str) -> Result<std::path::PathBuf, String> {
+    let parsed =
+        url::Url::parse(url).map_err(|error| format!("does not parse as a URL: {error}"))?;
+    match parsed.host_str() {
+        None | Some("localhost") => {}
+        Some(host) => {
+            return Err(format!(
+                "names the file host '{host}' (only the empty host or 'localhost' is local)"
+            ));
+        }
+    }
+    let decoded = object_store::path::Path::from_url_path(parsed.path())
+        .map_err(|error| format!("has a path that does not decode: {error}"))?;
+    Ok(std::path::PathBuf::from(format!("/{}", decoded.as_ref())))
+}
+
+/// The effective warehouse root URL for this process (see
+/// [`resolve_warehouse_root`]).
+pub fn warehouse_root_url(data_dir: &std::path::Path) -> String {
+    resolve_warehouse_root(data_dir, |key| std::env::var(key).ok()).url
 }
 
 /// The local-filesystem view of a storage base, for subsystems that cannot yet
@@ -715,91 +820,26 @@ impl SharedServices {
         Self::open_abac_stores(opt_config).map(|s| Self::build_enforcer_from_stores(&s))
     }
 
-    /// Create shared services with full business logic configuration
-    /// SharedServices owns all business logic and configuration decisions
-    /// Returns (SharedServices, CollectionService) - the collection service is needed by StorageEngine
-    pub async fn new(
-        metrics_collector: Option<Arc<MetricsCollector>>,
-        storage_config: &crate::core::config::StorageConfig,
-        orchestrator: Option<Arc<crate::storage::cache::orchestrator::CrossCacheOrchestrator>>,
-        // Optional full runtime config for hybrid/graph overrides
-        opt_config: Option<&crate::core::config::Config>,
-        // Which consumer is building the core; gates network-only background work
-        // (see `ServiceProfile`). `Embedded` builds no Prometheus/billing surfaces.
-        profile: ServiceProfile,
-    ) -> Result<(Self, Arc<CollectionService>)> {
-        info!("🔧 SharedServices: Initializing business logic hub for ALL protocols");
-        debug!(
-            "🔧 SharedServices::new - Starting with storage_config: {:?}",
-            storage_config
-        );
+    /// TD-COLLNAME-1: collection names are unique per tenant and every
+    /// collection's catalog entry is keyed by its owning tenant. An entry
+    /// written under another key would be invisible to its owner (there is
+    /// no read fallback), so refuse to serve until it is re-keyed. Fail
+    /// closed (review F11): a catalog that cannot be opened at boot is a
+    /// boot failure, not a skipped check.
+    pub async fn ensure_collection_entries_keyed_at_boot(
+        catalog_manager: &crate::catalog::CatalogManager,
+    ) -> Result<()> {
+        let catalog = catalog_manager
+            .default_catalog()
+            .await
+            .context("TD-COLLNAME-1 boot check: the default catalog is not available")?;
+        proximadb_catalog::collection_keys::ensure_collection_entries_keyed(catalog.as_ref()).await
+    }
 
-        // Initialize the process-global multitenant footer/index caches for the
-        // PAX v2 ranged read path. Work-conserving elasticity: 256 MiB pooled,
-        // an 8 MiB per-tenant floor (protected working set), and a 128 MiB (50%)
-        // hard ceiling as a runaway guard — a solo tenant borrows idle capacity
-        // up to 128 MiB; under pressure each is reclaimed toward the fair share
-        // (total / active tenants). ObjectStoreVectorRecordStore auto-picks up.
-        // Multitenant footer cache: 256 MiB pool, 8 MiB floor, 128 MiB hard
-        // ceiling, work-conserving elasticity (0.9 watermark). An operator may
-        // supply a tier policy via PROXIMADB_CACHE_TIERS_PATH (generic JSON, no
-        // commercial data in OSS); the resolver maps tenant→tier through the
-        // process-global registry the auth layer stamps (set_tenant_tier). With
-        // no config it stays uniform elastic fair share.
-        let cache_total_bytes: u64 = 256 * 1024 * 1024;
-        let cache_budget = proximadb_cache::CacheBudget::new(cache_total_bytes, 128 * 1024 * 1024)
-            .with_floor(8 * 1024 * 1024)
-            .with_high_watermark(0.9);
-        let limits_resolver = std::env::var("PROXIMADB_CACHE_TIERS_PATH")
-            .ok()
-            .and_then(|path| std::fs::read_to_string(&path).ok())
-            .and_then(|json| proximadb_cache::TierPolicy::from_json(&json).ok())
-            .map(|policy| {
-                let policy = std::sync::Arc::new(policy);
-                let default_tier = policy.default_tier.clone();
-                // TD-TENANT-3 S3: probe the canonical tier id first, then the
-                // operator's original spelling, so two spellings of one
-                // entitlement cannot land in different cache buckets.
-                let probe_policy = std::sync::Arc::clone(&policy);
-                let tenant_to_tier: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
-                    std::sync::Arc::new(move |t: &str| {
-                        crate::services::record_store::tenant_tier_policy_key(t, |key| {
-                            probe_policy.has_tier(key)
-                        })
-                        .unwrap_or_else(|| default_tier.clone())
-                    });
-                policy.resolver(cache_total_bytes, tenant_to_tier)
-            });
-        if limits_resolver.is_some() {
-            info!("🎟️  SharedServices: cache tier policy loaded from PROXIMADB_CACHE_TIERS_PATH");
-        }
-        crate::services::record_store::init_segment_caches(cache_budget, limits_resolver);
-
-        // Publish per-tenant cache stats for observability/chargeback (the
-        // multitenant fairness + noisy-neighbor signal) on the consumption gauge.
-        // Server-only: this 30s emitter feeds a Prometheus/network scrape surface
-        // that no in-process embedded consumer reads (co-design tenets 1 & 5).
-        if profile.is_server() {
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
-                loop {
-                    tick.tick().await;
-                    let stats = crate::services::record_store::segment_cache_tenant_stats();
-                    if !stats.is_empty() {
-                        crate::metrics::consumption_metrics::record_cache_tenant_stats(
-                            "footer", &stats,
-                        );
-                    }
-                }
-            });
-        }
-
-        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
-        let model_registry_service = Arc::new(
-            proximadb_catalog::model_registry_service::CatalogModelRegistryService::new(
-                catalog_manager.clone(),
-            ),
-        );
+    /// The server and offline maintenance commands must resolve the same
+    /// object-store catalogs, including the native fallback backend.
+    pub(crate) async fn new_catalog_manager() -> crate::catalog::CatalogManager {
+        let catalog_manager = crate::catalog::CatalogManager::new();
         // Inject the object-store filesystem resolver (root half of the
         // CatalogFilesystemResolver port-inversion). Lazily creates a
         // FilesystemFactory only if an s3://gs://az:// catalog URL is used;
@@ -807,7 +847,17 @@ impl SharedServices {
         catalog_manager
             .set_filesystem_resolver(Arc::new(crate::catalog::LazyFilesystemResolver::new()))
             .await;
+        catalog_manager
+    }
 
+    /// Open the server's default catalog backend into `catalog_manager` (when
+    /// none is registered yet) and designate it the default. Shared by the
+    /// server boot and `proximadb-migrate`, so both open the same catalog.
+    pub async fn register_default_catalog(
+        catalog_manager: &crate::catalog::CatalogManager,
+        storage_config: &crate::core::config::StorageConfig,
+        opt_config: Option<&crate::core::config::Config>,
+    ) -> Result<()> {
         // SharedServices owns metadata configuration logic
         info!(
             "🔧 SharedServices: Metadata URL from config: {}",
@@ -991,6 +1041,115 @@ impl SharedServices {
             }
         }
 
+        Ok(())
+    }
+
+    /// Create shared services with full business logic configuration
+    /// SharedServices owns all business logic and configuration decisions
+    /// Returns (SharedServices, CollectionService) - the collection service is needed by StorageEngine
+    pub async fn new(
+        metrics_collector: Option<Arc<MetricsCollector>>,
+        storage_config: &crate::core::config::StorageConfig,
+        orchestrator: Option<Arc<crate::storage::cache::orchestrator::CrossCacheOrchestrator>>,
+        // Optional full runtime config for hybrid/graph overrides
+        opt_config: Option<&crate::core::config::Config>,
+        // Which consumer is building the core; gates network-only background work
+        // (see `ServiceProfile`). `Embedded` builds no Prometheus/billing surfaces.
+        profile: ServiceProfile,
+    ) -> Result<(Self, Arc<CollectionService>)> {
+        info!("🔧 SharedServices: Initializing business logic hub for ALL protocols");
+        debug!(
+            "🔧 SharedServices::new - Starting with storage_config: {:?}",
+            storage_config
+        );
+
+        // Initialize the process-global multitenant footer/index caches for the
+        // PAX v2 ranged read path. Work-conserving elasticity: 256 MiB pooled,
+        // an 8 MiB per-tenant floor (protected working set), and a 128 MiB (50%)
+        // hard ceiling as a runaway guard — a solo tenant borrows idle capacity
+        // up to 128 MiB; under pressure each is reclaimed toward the fair share
+        // (total / active tenants). ObjectStoreVectorRecordStore auto-picks up.
+        // Multitenant footer cache: 256 MiB pool, 8 MiB floor, 128 MiB hard
+        // ceiling, work-conserving elasticity (0.9 watermark). An operator may
+        // supply a tier policy via PROXIMADB_CACHE_TIERS_PATH (generic JSON, no
+        // commercial data in OSS); the resolver maps tenant→tier through the
+        // process-global registry the auth layer stamps (set_tenant_tier). With
+        // no config it stays uniform elastic fair share.
+        let cache_total_bytes: u64 = 256 * 1024 * 1024;
+        let cache_budget = proximadb_cache::CacheBudget::new(cache_total_bytes, 128 * 1024 * 1024)
+            .with_floor(8 * 1024 * 1024)
+            .with_high_watermark(0.9);
+        let limits_resolver = std::env::var("PROXIMADB_CACHE_TIERS_PATH")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .and_then(|json| proximadb_cache::TierPolicy::from_json(&json).ok())
+            .map(|policy| {
+                let policy = std::sync::Arc::new(policy);
+                let default_tier = policy.default_tier.clone();
+                // TD-TENANT-3 S3: probe the canonical tier id first, then the
+                // operator's original spelling, so two spellings of one
+                // entitlement cannot land in different cache buckets.
+                let probe_policy = std::sync::Arc::clone(&policy);
+                let tenant_to_tier: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
+                    std::sync::Arc::new(move |t: &str| {
+                        crate::services::record_store::tenant_tier_policy_key(t, |key| {
+                            probe_policy.has_tier(key)
+                        })
+                        .unwrap_or_else(|| default_tier.clone())
+                    });
+                policy.resolver(cache_total_bytes, tenant_to_tier)
+            });
+        if limits_resolver.is_some() {
+            info!("🎟️  SharedServices: cache tier policy loaded from PROXIMADB_CACHE_TIERS_PATH");
+        }
+        crate::services::record_store::init_segment_caches(cache_budget, limits_resolver);
+
+        // Publish per-tenant cache stats for observability/chargeback (the
+        // multitenant fairness + noisy-neighbor signal) on the consumption gauge.
+        // Server-only: this 30s emitter feeds a Prometheus/network scrape surface
+        // that no in-process embedded consumer reads (co-design tenets 1 & 5).
+        if profile.is_server() {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    let stats = crate::services::record_store::segment_cache_tenant_stats();
+                    if !stats.is_empty() {
+                        crate::metrics::consumption_metrics::record_cache_tenant_stats(
+                            "footer", &stats,
+                        );
+                    }
+                }
+            });
+        }
+
+        let catalog_manager = Arc::new(Self::new_catalog_manager().await);
+        // TD-METERDIR-1 step 14: resolve the server's request-tenant mode once
+        // and publish it where every path that creates a collection or a
+        // catalog row reads it — the catalog manager they already hold, and the
+        // collection service built below. Without a config (the embedded
+        // binding) both stay single-tenant.
+        let tenant_deployment_mode = match opt_config {
+            Some(config) => crate::database::resolve_server_tenant_mode(
+                &config.server.tenant,
+                config.security.as_ref().filter(|security| security.enabled),
+            )?,
+            None => proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
+        };
+        if !catalog_manager.set_tenant_deployment_mode(tenant_deployment_mode.clone()) {
+            anyhow::bail!(
+                "the catalog manager already publishes a request-tenant mode; it is resolved \
+                 once per server"
+            );
+        }
+        let model_registry_service = Arc::new(
+            proximadb_catalog::model_registry_service::CatalogModelRegistryService::new(
+                catalog_manager.clone(),
+            ),
+        );
+        Self::register_default_catalog(&catalog_manager, storage_config, opt_config).await?;
+        Self::ensure_collection_entries_keyed_at_boot(&catalog_manager).await?;
+
         // TD-ABAC-11 / ADR-087: make the policy-lookup key total before any
         // authenticated request can reach an armed enforcer. This is an
         // explicit bootstrap mutation, not an incidental side effect of the
@@ -1034,7 +1193,10 @@ impl SharedServices {
         let collection_service = {
             let cs = CollectionService::new(storage_config.clone())
                 .await?
-                .with_catalog_manager(catalog_manager.clone());
+                .with_catalog_manager(catalog_manager.clone())
+                // TD-METERDIR-1 step 14: the mode resolved above, the same one
+                // the catalog manager carries.
+                .with_tenant_deployment_mode(tenant_deployment_mode.clone());
             #[cfg(feature = "experimental-turboquant")]
             let cs = cs.with_turboquant_registry(turboquant_registry.clone());
             Arc::new(cs)
@@ -1162,7 +1324,13 @@ impl SharedServices {
         // 🚀 Create VectorOperationsService directly for 40-60% performance improvement
         // Use WAL config from TOML configuration
         debug!("🔧 SharedServices::new - Converting WAL config from TOML...");
-        let mut wal_config = Self::convert_toml_to_wal_config(&storage_config.wal_config);
+        // TD-SPINE-5: the boot resolution needs `server.data_dir` for the
+        // local_volume `{data_dir}/wal` default root; without a full config
+        // (direct/test construction) the mode still resolves and logs, only
+        // the default-root move is skipped.
+        let wal_data_dir = opt_config.map(|config| config.server.data_dir.clone());
+        let mut wal_config =
+            Self::convert_toml_to_wal_config(&storage_config.wal_config, wal_data_dir.as_deref());
 
         // Override data_directories with storage_locations if available
         // This ensures embedded mode and config-specified storage locations are honored
@@ -1208,19 +1376,6 @@ impl SharedServices {
         // `.pax` segments for predicate pushdown. Idempotent (first wins); mirrors the
         // document/timeseries service singletons.
         crate::services::document_service::set_filesystem_factory(filesystem_factory.clone());
-
-        // Create VIPER engine
-        debug!("🔧 SharedServices::new - Creating VIPER engine...");
-        let viper_config = crate::core::config::ViperConfig::default();
-        debug!("🔧 SharedServices::new - VIPER config created, now creating engine...");
-        let _viper_engine = Arc::new(
-            crate::storage::engines::viper::ViperEngine::from_core_config(
-                viper_config,
-                filesystem_factory.clone(),
-            )
-            .await?,
-        );
-        debug!("✅ SharedServices::new - VIPER engine created successfully");
 
         // Phase 6: per-collection pinning registry constructed up
         // front so REST handlers (control plane) and the SST
@@ -1902,7 +2057,7 @@ impl SharedServices {
             "🔧 SharedServices::new - Creating SHARED GraphCollectionService instance with auto-recovery..."
         );
         let graph_metadata_url =
-            join_storage_url(&storage_config.metadata_url, "graph_collections.json");
+            crate::services::GraphCollectionService::registry_url(&storage_config.metadata_url);
         let graph_collection_service = match if graph_metadata_url.starts_with("file://") {
             crate::services::GraphCollectionService::new_with_recovery_at(std::path::PathBuf::from(
                 graph_metadata_url.trim_start_matches("file://"),
@@ -2400,7 +2555,10 @@ impl SharedServices {
 
         // Create EventLogEngine for persistent audit trails (TD-050 Phase 5)
         debug!("🔧 SharedServices::new - Creating EventLogEngine for audit trails...");
-        let event_log_base_path = join_storage_url(&storage_config.metadata_url, "auditlog");
+        let event_log_base_path = join_storage_url(
+            &storage_config.metadata_url,
+            crate::storage::engines::eventlog::AUDIT_LOG_DIR,
+        );
         let event_log_config = crate::storage::engines::eventlog::EventLogConfig {
             base_dir: event_log_base_path,
             ..Default::default()
@@ -2794,7 +2952,10 @@ impl SharedServices {
             use crate::cluster::partition_lease::{
                 DmlLockService, PartitionLeaseManager, PartitionLeaseStore,
             };
-            match PartitionLeaseStore::from_url(&storage_config.metadata_url, "_operator/leases") {
+            match PartitionLeaseStore::from_url(
+                &storage_config.metadata_url,
+                PartitionLeaseStore::operator_rooted_prefix(),
+            ) {
                 Ok(store) => {
                     let pod_id = crate::cluster::primary_pod_registry::resolve_self_pod_id(None);
                     let lease_ttl_ms = storage_config.write_lease_ttl_ms.max(2_000) as i64;
@@ -2964,8 +3125,9 @@ impl SharedServices {
         }
         let ddl_service = std::sync::Arc::new(ddl);
         // Wire QueryFacadeAdapter onto the runtime handler for unified SQL routing.
-        // This enables SQL queries to flow through the facade when the
-        // unified-facade-routing feature is enabled. The adapter carries the
+        // This enables SQL queries to flow through the facade, unconditionally
+        // (the `unified-facade-routing` feature was empty and was removed on
+        // 2026-12-08). The adapter carries the
         // DmlService (EXPLAIN `<DML>`) AND the DdlService (relational DDL) so the
         // port path (runtime handler → adapter.execute_sql) reproduces the former
         // ROOT SQL behavior (TD-104 / seam S1, single SQL authority).
@@ -3519,37 +3681,44 @@ impl SharedServices {
     /// Convert TOML WALConfig to internal WALConfig
     fn convert_toml_to_wal_config(
         toml_config: &crate::core::config::WriteBufferUserConfig,
+        data_dir: Option<&std::path::Path>,
     ) -> crate::storage::persistence::write_ahead_log::config::WALConfig {
-        // ADR-069 S1 guardrail: the WAL belongs on a local reattachable disk
-        // (object-store WAL was the pre-pivot architecture and pays an I/O
-        // round-trip per append). Warn — at `error` level when a durability-
-        // sensitive `sync_mode` is also set, because an object store does not
-        // honour `fsync` the way a local block device does, so a remote WAL +
-        // PerBatch/Always makes a durability claim that does not hold. A bare
-        // path (no `scheme://`) is local (resolved to `file://`).
+        // TD-SPINE-5 (ADR-098 D3): the durability-mode resolution REPLACES the
+        // former ADR-069 S1 "WAL on a remote scheme" warning. An object-store
+        // WAL is not a misconfiguration to warn about — it is the declared
+        // `object_store_serverless` posture (ADR-063 D3: an ack means durable
+        // AND LISTable), and `local_volume` (ADR-069 D1: fsync on a local
+        // reattachable volume) is the other. Exactly one applies, resolved at
+        // boot — declared, or inferred from one deterministic input — and
+        // logged HERE so operators can see which contract an ack carries.
+        let resolution = toml_config.resolve_durability_mode(data_dir);
+        // Env-aware effective root (env > TOML > the resolution's default).
+        let effective_wal_root = toml_config
+            .effective_wal_local_dir()
+            .or_else(|| resolution.default_wal_root.clone());
+        tracing::info!(
+            durability_mode = %resolution.mode,
+            resolved_from = %resolution.source.label(),
+            evidence = %resolution.evidence,
+            effective_wal_root = ?effective_wal_root,
+            wal_root_defaulted = resolution.default_wal_root.is_some(),
+            pin_with = "[storage.wal_config].durability_mode (env PROXIMADB_WAL_DURABILITY_MODE)",
+            "ADR-098 D3 / TD-SPINE-5: WAL durability mode resolved — no silent legacy path"
+        );
+        // Contradictory explicit config: a declared/inferred serverless mode
+        // alongside an explicit local WAL root. The explicit root keeps
+        // governing placement (config is king), so say so loudly instead of
+        // silently picking one.
+        if resolution.mode
+            == crate::storage::persistence::write_ahead_log::DurabilityMode::ObjectStoreServerless
+            && effective_wal_root.is_some()
         {
-            let dir = toml_config.write_buffer_directory.trim();
-            let is_remote = dir.contains("://") && !dir.starts_with("file:");
-            if is_remote {
-                let sync = toml_config.sync_mode.to_lowercase();
-                if matches!(sync.as_str(), "perbatch" | "always") {
-                    tracing::error!(
-                        wal_dir = %dir,
-                        sync_mode = %toml_config.sync_mode,
-                        "ADR-069 S1: WAL write_buffer_directory is on a remote (object-store) \
-                         scheme with a durability-sensitive sync_mode — object stores do not \
-                         honour fsync like a local disk, so the durability claim is not trustworthy. \
-                         Move the WAL to a local file:// path."
-                    );
-                } else {
-                    tracing::warn!(
-                        wal_dir = %dir,
-                        "ADR-069 S1: WAL write_buffer_directory is on a remote (object-store) \
-                         scheme; ADR-069 places the WAL on local disk. Remote WAL pays an I/O \
-                         round-trip per append."
-                    );
-                }
-            }
+            tracing::warn!(
+                durability_mode = %resolution.mode,
+                wal_local_dir = ?effective_wal_root,
+                "durability_mode is object_store_serverless but an explicit wal_local_dir is \
+                 set — the explicit root governs WAL placement; remove one of the two"
+            );
         }
 
         // TD-CONFIG-CONSOLIDATE-1 step 2: delegate the field-mapping to the SINGLE
@@ -3558,7 +3727,16 @@ impl SharedServices {
         // `enable_wal` (the embedded path intentionally keeps it off). Removes the
         // dual-maintenance drift where every new WAL field had to be wired into BOTH
         // converters (the wal_local_dir near-miss during ADR-069 S1).
-        let mut cfg = toml_config.to_engine_config();
+        // TD-SPINE-5: attach the resolution to the config handed to the
+        // conversion so the {data_dir}/wal default root reaches the engine
+        // WALConfig even when this SharedServices was built without the
+        // ProximaDB::new boot stamp (direct construction). Cached-when-present,
+        // so this is a no-op on the normal boot path.
+        let mut effective_toml = toml_config.clone();
+        if effective_toml.resolved_durability.is_none() {
+            effective_toml.resolved_durability = Some(resolution);
+        }
+        let mut cfg = effective_toml.to_engine_config();
         cfg.enable_optimized_writer = toml_config.enable_wal;
         cfg
     }
@@ -4254,6 +4432,234 @@ mod abac_composition_root_tests {
         assert!(
             SharedServices::build_abac_enforcer(None).is_none(),
             "no opt_config ⇒ no enforcer (status quo)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod warehouse_root_tests {
+    use super::{resolve_warehouse_root, warehouse_root_url};
+    use serial_test::serial;
+    use std::path::{Path, PathBuf};
+
+    fn lookup<'a>(map: &'a [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            map.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn unset_falls_back_to_the_data_dir_default() {
+        let resolved = resolve_warehouse_root(Path::new("/data"), lookup(&[]));
+        assert_eq!(resolved.url, "file:///data/warehouse");
+        assert!(!resolved.from_override);
+        assert_eq!(resolved.local_path, Some(PathBuf::from("/data/warehouse")));
+    }
+
+    #[test]
+    fn scheme_bearing_override_is_taken_verbatim() {
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[("PROXIMADB_WAREHOUSE_ROOT_URL", "s3://bucket/prefix")]),
+        );
+        assert_eq!(resolved.url, "s3://bucket/prefix");
+        assert!(resolved.from_override);
+        assert_eq!(
+            resolved.local_path, None,
+            "remote scheme serves no local path"
+        );
+    }
+
+    #[test]
+    fn file_url_local_path_comes_from_the_parsed_url() {
+        // Review round 2 (MED-3): the four spellings a naive strip_prefix
+        // gets wrong. Canonical spelling:
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[("PROXIMADB_WAREHOUSE_ROOT_URL", "file:///mnt/warehouse")]),
+        );
+        assert!(resolved.from_override);
+        assert_eq!(resolved.local_path, Some(PathBuf::from("/mnt/warehouse")));
+
+        // localhost host is the SAME machine — accepted, path from the URL.
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[(
+                "PROXIMADB_WAREHOUSE_ROOT_URL",
+                "file://localhost/mnt/warehouse",
+            )]),
+        );
+        assert!(resolved.from_override);
+        assert_eq!(resolved.local_path, Some(PathBuf::from("/mnt/warehouse")));
+
+        // Percent-encoding is DECODED (what object_store opens).
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[("PROXIMADB_WAREHOUSE_ROOT_URL", "file:///mnt/ware%20house")]),
+        );
+        assert!(resolved.from_override);
+        assert_eq!(resolved.local_path, Some(PathBuf::from("/mnt/ware house")));
+
+        // A non-localhost file host names ANOTHER machine's file — rejected.
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[(
+                "PROXIMADB_WAREHOUSE_ROOT_URL",
+                "file://other-host/mnt/warehouse",
+            )]),
+        );
+        assert!(!resolved.from_override);
+        assert_eq!(resolved.url, "file:///data/warehouse");
+    }
+
+    #[test]
+    fn schemeless_and_volatile_overrides_are_rejected() {
+        for bad in ["mnt/warehouse", "memory://wh", "bogus://bucket/wh"] {
+            let resolved = resolve_warehouse_root(
+                Path::new("/data"),
+                lookup(&[("PROXIMADB_WAREHOUSE_ROOT_URL", bad)]),
+            );
+            assert!(!resolved.from_override, "{bad} must be rejected");
+            assert_eq!(resolved.url, "file:///data/warehouse", "{bad}");
+            assert_eq!(
+                resolved.local_path,
+                Some(PathBuf::from("/data/warehouse")),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Round 3 (L5): the production entry point (the one the network call
+    /// sites use) really reads the environment — set, observe, unset.
+    /// `#[serial]` holds the crate's shared env lock so the plain libtest
+    /// runner (shared process) cannot interleave another env-touching test.
+    #[test]
+    #[serial]
+    fn production_entry_point_reads_the_environment() {
+        // SAFETY: the `#[serial]` lock (and nextest's process-per-test
+        // isolation) keeps other env-touching tests out while this mutates
+        // the process environment; the variable is removed before the
+        // assertions that must not see it.
+        unsafe {
+            std::env::set_var(
+                "PROXIMADB_WAREHOUSE_ROOT_URL",
+                "file:///definitely-not-the-default/wh",
+            );
+        }
+        assert_eq!(
+            warehouse_root_url(Path::new("/data")),
+            "file:///definitely-not-the-default/wh"
+        );
+        unsafe {
+            std::env::remove_var("PROXIMADB_WAREHOUSE_ROOT_URL");
+        }
+        assert_eq!(
+            warehouse_root_url(Path::new("/data")),
+            "file:///data/warehouse"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_override_is_ignored() {
+        let resolved = resolve_warehouse_root(
+            Path::new("/data"),
+            lookup(&[("PROXIMADB_WAREHOUSE_ROOT_URL", "   ")]),
+        );
+        assert_eq!(resolved.url, "file:///data/warehouse");
+        assert!(!resolved.from_override);
+    }
+}
+
+#[cfg(test)]
+mod td_collname_boot_check_tests {
+    use super::*;
+
+    // Exercise the native fallback without a live cloud account. A missing
+    // resolver errors before the backend gets to inspect the scheme.
+    #[tokio::test]
+    async fn offline_and_server_catalog_manager_resolve_object_store_urls() {
+        let manager = SharedServices::new_catalog_manager().await;
+        let storage = crate::core::config::StorageConfig {
+            metadata_url: "unconfigured://bucket/catalog".into(),
+            ..Default::default()
+        };
+        let error = SharedServices::register_default_catalog(&manager, &storage, None)
+            .await
+            .expect_err("unsupported object-store scheme");
+        assert!(
+            format!("{error:#}").contains("no filesystem backend for catalog url"),
+            "{error:#}"
+        );
+    }
+
+    /// TD-COLLNAME-1 review F11: the boot check fails closed. A catalog that
+    /// cannot be opened is a boot failure, not a skipped check; a catalog with
+    /// a misplaced collection entry refuses boot naming the re-key command;
+    /// a clean catalog boots.
+    #[tokio::test]
+    async fn boot_check_fails_closed() {
+        // No default catalog registered: an error, never a skip.
+        let manager = crate::catalog::CatalogManager::new();
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("an unopenable catalog refuses boot");
+        assert!(refused.to_string().contains("boot check"), "{refused}");
+
+        // A clean catalog passes.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = crate::catalog::CatalogManager::new();
+        manager
+            .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
+            .await
+            .expect("catalog");
+        manager
+            .set_default_catalog("default")
+            .await
+            .expect("default");
+        SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect("a clean catalog boots");
+
+        // A misplaced collection entry refuses, naming the remedy.
+        let catalog = manager.default_catalog().await.expect("catalog");
+        catalog
+            .create_namespace(&["default".to_string()], Default::default())
+            .await
+            .expect("default namespace");
+        let bare =
+            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], "x".to_string());
+        let mut schema = proximadb_catalog::CatalogTableSchema::new("x".to_string()).with_column(
+            proximadb_catalog::CatalogColumn::new(
+                1,
+                "id",
+                proximadb_data_model::ProximaType::Int64,
+            ),
+        );
+        schema.properties.insert(
+            proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY.to_string(),
+            "61".to_string(),
+        );
+        schema.properties.insert(
+            proximadb_catalog::collection_keys::COLLECTION_NAME_PROPERTY.to_string(),
+            "x".to_string(),
+        );
+        schema
+            .properties
+            .insert("tags".to_string(), "tenant:acme".to_string());
+        catalog
+            .create_table(&bare, schema)
+            .await
+            .expect("misplaced entry");
+        let refused = SharedServices::ensure_collection_entries_keyed_at_boot(&manager)
+            .await
+            .expect_err("a misplaced entry refuses boot");
+        assert!(
+            refused
+                .to_string()
+                .contains("proximadb-migrate --config <server config> rekey-collections"),
+            "{refused}"
         );
     }
 }

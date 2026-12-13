@@ -474,19 +474,19 @@ impl RaptorEngine {
     /// RAPTOR engine is DEPRECATED and EXPERIMENTAL. Do not use in production.
     ///
     /// **Status**: Will be removed in v1.0 unless completed by contributors
-    /// **Alternatives**: Use SST, VIPER, HELIX, or NOVA engines instead
+    /// **Alternatives**: Use SST, HELIX, or NOVA engines instead
     /// **Documentation**: See `/docs/storage/EXPERIMENTAL_ENGINES_STATUS.md`
     ///
     /// For adaptive workloads, use production engines with appropriate configuration.
     #[deprecated(
         since = "0.2.0",
-        note = "RAPTOR engine is deprecated. Use SST, VIPER, HELIX, or NOVA instead."
+        note = "RAPTOR engine is deprecated. Use SST, HELIX, or NOVA instead."
     )]
     pub async fn new() -> Result<Self> {
         tracing::warn!(
             "⚠️  RAPTOR ENGINE DEPRECATION WARNING ⚠️ \
              RAPTOR is deprecated and experimental. \
-             Use SST, VIPER, HELIX, or NOVA instead. \
+             Use SST, HELIX, or NOVA instead. \
              See /docs/storage/EXPERIMENTAL_ENGINES_STATUS.md for details."
         );
 
@@ -2838,6 +2838,9 @@ impl UnifiedStorageFormat for RaptorEngine {
                             score: scored.similarity,
                             similarity: Some(scored.similarity),
                             vector: None, // AXIS doesn't return vectors by default
+                            // Carry the TTL so the service dead filter and the query
+                            // cache's earliest-expiry see it (TD-QCACHE-TTL-1).
+                            valid_to_ns: scored.valid_to_ns(),
                             ..Default::default()
                         })
                         .collect();

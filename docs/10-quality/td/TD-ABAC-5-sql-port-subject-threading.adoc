@@ -9,7 +9,7 @@
 |===
 | Status | **Partial: subject threaded through `execute_sql_v1`/`execute_sql` and activated on gRPC with a credential-authenticated subject (#1338); REST/gRPC/Flight records paths followed (#1373, #1376, #1379, #1381, #1391); open: `/api/v2/query` UQL/Federated identity semantics.**
 | Component | `crates/platform/proximadb-runtime` (`port.rs`, `service_ports.rs`); `src/network/grpc/`; `src/query/facade`
-| Relates to | link:TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3], link:TD-ABAC-7-port-identity-struct-consolidation.adoc[TD-ABAC-7] (the loose subject param became `PortIdentity`), link:TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11]
+| Relates to | link:archive/TD-ABAC-3-relational-subject-plumbing.adoc[TD-ABAC-3], link:archive/TD-ABAC-7-port-identity-struct-consolidation.adoc[TD-ABAC-7] (the loose subject param became `PortIdentity`), link:archive/TD-ABAC-11-mint-and-fail-closed-composition.adoc[TD-ABAC-11]
 |===
 
 == History (shipped)

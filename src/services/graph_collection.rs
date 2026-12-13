@@ -151,6 +151,24 @@ impl GraphCollectionService {
     /// Default persistence path
     const DEFAULT_PERSISTENCE_PATH: &'static str = "/tmp/proximadb/metadata/graph_collections.json";
 
+    /// File name of the graph collection registry below the metadata base.
+    /// Every graph collection of every tenant is in this one file: the
+    /// server's own record, which names no tenant (TD-METERDIR-1 step 12).
+    pub const REGISTRY_FILE: &'static str = "graph_collections.json";
+
+    /// `{metadata_url}/graph_collections.json`: where the server keeps the
+    /// graph collection registry. The one composer of that location.
+    pub fn registry_url(metadata_url: &str) -> String {
+        crate::network::shared_services::join_storage_url(metadata_url, Self::REGISTRY_FILE)
+    }
+
+    /// The inverse for a key taken relative to the metadata base: `true`
+    /// when the key is the registry, or the temporary its local save writes
+    /// beside it and renames over it (`graph_collections.json.tmp`).
+    pub fn is_registry_key(key: &str) -> bool {
+        key == Self::REGISTRY_FILE || key == format!("{}.tmp", Self::REGISTRY_FILE)
+    }
+
     /// Create a new graph collection service with default persistence path
     pub fn new() -> Self {
         Self::new_with_path(PathBuf::from(Self::DEFAULT_PERSISTENCE_PATH))

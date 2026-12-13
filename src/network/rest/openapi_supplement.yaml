@@ -842,8 +842,11 @@ paths:
       operationId: executeUnifiedQuery
       summary: Execute a unified (UQL) query.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -858,6 +861,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -872,14 +876,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/multi-model:
     post:
       tags: [Query]
       operationId: executeMultiModelQuery
       summary: Execute a multi-model query (free-form body).
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -894,6 +902,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -908,14 +917,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/federated:
     post:
       tags: [Query]
       operationId: executeFederatedQuery
       summary: Execute a federated query.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -930,6 +943,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -944,14 +958,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/distributed:
     post:
       tags: [Query]
       operationId: executeDistributedQuery
       summary: Execute a distributed query.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -966,6 +984,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -980,14 +999,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/explain:
     post:
       tags: [Query]
       operationId: explainUnifiedQuery
       summary: Explain a unified query (plan, no execution).
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -1002,6 +1025,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -1016,14 +1040,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/prepare:
     post:
       tags: [Query]
       operationId: prepareStatement
       summary: Prepare a statement for repeated execution.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -1038,6 +1066,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedPrepareResponse"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -1052,6 +1081,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/execute/{statement_id}:
     parameters:
       - name: statement_id
@@ -1063,8 +1093,11 @@ paths:
       operationId: executePreparedStatement
       summary: Execute a prepared statement with parameters.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -1079,6 +1112,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -1093,6 +1127,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/prepared/{statement_id}:
     parameters:
       - name: statement_id
@@ -1104,14 +1139,18 @@ paths:
       operationId: deletePreparedStatement
       summary: Delete a prepared statement.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       responses:
         "204":
           description: |
             Deleted. NOTE an unknown (or already-deleted) statement id
             is a 500 with the bare error shape — not a 204 and not a
             404; an expired-but-not-evicted id may still 204.
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "500":
           description: Port error — the BARE error shape (a plain string under error).
           content:
@@ -1124,14 +1163,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   /api/v2/unified/prepared/stats:
     post:
       tags: [Query]
       operationId: getPreparedStats
       summary: Prepared-statement execution statistics.
       description: |
-        The optional `X-Tenant-ID` header is not consulted by this
-        handler — unified queries run without tenant selection.
+        The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+        query — it is threaded as the port identity (ADR-098 D5 /
+        TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+        this surface is read-only (pure SELECT); writes are served by
+        /api/v2/sql.
       requestBody:
         required: true
         content:
@@ -1146,6 +1189,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/UnifiedOpenValue"
         "400": { $ref: "#/components/responses/UnifiedBadRequest" }
+        "401": { $ref: "#/components/responses/UnifiedMissingIdentity" }
         "415": { $ref: "#/components/responses/UnifiedUnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnifiedUnprocessableEntity" }
         "500":
@@ -1160,6 +1204,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnifiedBareError"
+        "504": { $ref: "#/components/responses/UnifiedDeadlineExceeded" }
   # TD-SPECRAT-1 wave 8 — rank search + program census resolution.
   # POST /api/v2/rank/search: the multi-phase ranking pipeline (R-7c.1),
   # mounted unconditionally in handlers.rs; no per-route permission gate.
@@ -2576,6 +2621,18 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     UnifiedBadRequest:
       description: Malformed JSON or invalid request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UnifiedBareError"
+    UnifiedMissingIdentity:
+      description: The query has no resolved tenant identity.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UnifiedBareError"
+    UnifiedDeadlineExceeded:
+      description: The unified query exceeded the execution deadline.
       content:
         application/json:
           schema:

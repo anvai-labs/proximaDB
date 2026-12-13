@@ -1,0 +1,15 @@
+// Copyright (C) 2025 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DECOMP-16: Extract audit correlation + cross_tenant_guard → proximadb-audit
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-08-03).** Moved `audit/{correlation,cross_tenant_guard,types}` (41 tests) into a new horizontal crate (#1416).
+| Component | `crates/horizontal/proximadb-audit`; root `src/audit/mod.rs`
+| Relates to | link:../../../../roadmap/techdebt/P2_GOD_CRATE_TEST_DECOMPOSITION.md[P2 god-crate decomposition roadmap] (program rationale + recipe)
+|===
+
+== History
+
+* Decision: `logger.rs` + `storage.rs` stay root-side (they depend on root storage/auth).

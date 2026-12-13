@@ -186,7 +186,6 @@ pub fn get_collection_pca_model(
 ///
 /// ### Key Differentiators:
 /// - **vs SST**: Proxima format vs SSTable, 3x faster point queries
-/// - **vs VIPER**: Row-based vs columnar, better for OLTP
 /// - **vs NOVA**: Lower latency vs higher compression
 ///
 /// ### Performance Characteristics:
@@ -350,19 +349,19 @@ impl SwiftEngine {
     /// SWIFT engine is DEPRECATED and INCOMPLETE. Do not use in production.
     ///
     /// **Status**: Will be removed in v1.0 unless completed by contributors
-    /// **Alternatives**: Use SST, VIPER, HELIX, or NOVA engines instead
+    /// **Alternatives**: Use SST, HELIX, or NOVA engines instead
     /// **Documentation**: See `/docs/storage/EXPERIMENTAL_ENGINES_STATUS.md`
     ///
     /// For hierarchical storage, use application-level hierarchy with production engines.
     #[deprecated(
         since = "0.2.0",
-        note = "SWIFT engine is deprecated. Use SST, VIPER, HELIX, or NOVA instead."
+        note = "SWIFT engine is deprecated. Use SST, HELIX, or NOVA instead."
     )]
     pub async fn new() -> Result<Self> {
         tracing::warn!(
             "⚠️  SWIFT ENGINE DEPRECATION WARNING ⚠️ \
              SWIFT is deprecated and incomplete. \
-             Use SST, VIPER, HELIX, or NOVA instead. \
+             Use SST, HELIX, or NOVA instead. \
              See /docs/storage/EXPERIMENTAL_ENGINES_STATUS.md for details."
         );
 
@@ -1586,6 +1585,9 @@ impl UnifiedStorageFormat for SwiftEngine {
                                 score: scored.similarity,
                                 similarity: Some(scored.similarity),
                                 vector: None, // AXIS doesn't return vectors by default
+                                // Carry the TTL so the service dead filter and the query
+                                // cache's earliest-expiry see it (TD-QCACHE-TTL-1).
+                                valid_to_ns: scored.valid_to_ns(),
                                 ..Default::default()
                             })
                             .collect();
@@ -1624,10 +1626,16 @@ impl UnifiedStorageFormat for SwiftEngine {
             let swift_filter: Option<super::MetadataFilter> = None;
 
             let mut all_results = Vec::new();
+            let mut newest = proximadb_records::NewestVersionIndex::new();
             for swift_file in &files {
                 let file_results = swift_file
                     .search_without_index(query_vector, top_k, swift_filter.clone(), &prune_config)
                     .await?;
+                // Observe every row BEFORE the filter: a newer copy that no longer
+                // matches must still shadow an older matching one (TD-ENGINE-MVCC-1).
+                for record in &file_results {
+                    newest.observe(&swift_record_id(record), record.version_key());
+                }
                 // Apply filter expression after progressive search if provided
                 let filtered_results = if let Some(filter_expr) = filter_expression {
                     file_results
@@ -1644,6 +1652,14 @@ impl UnifiedStorageFormat for SwiftEngine {
                 };
                 all_results.extend(filtered_results);
             }
+
+            // Dead records (tombstoned or TTL-expired) never reach a read and
+            // must not take a top-k slot (CLAUDE.md 16a; engine TTL conformance).
+            // Pick each id's newest copy FIRST, then dead-filter it.
+            let now_ns = proximadb_kernel::time::now_unix_ns();
+            all_results.retain(|r| {
+                newest.is_newest(&swift_record_id(r), &r.version_key()) && !r.is_dead(now_ns)
+            });
 
             // Sort and take top_k from all results
             all_results.sort_by(|a, b| {
@@ -1670,7 +1686,7 @@ impl UnifiedStorageFormat for SwiftEngine {
                         swift_record_vector(&record),
                         &distance_metric,
                     );
-                    OptimizedSearchRecord::new(
+                    let mut hit = OptimizedSearchRecord::new(
                         swift_record_id(&record),
                         distance_result.normalized_score,
                     )
@@ -1680,7 +1696,9 @@ impl UnifiedStorageFormat for SwiftEngine {
                         crate::core::search::sql_value_filter::proxima_tree_to_value_map(
                             &record.props,
                         ),
-                    )
+                    );
+                    hit.valid_to_ns = record.valid_to_ns;
+                    hit
                 })
                 .collect();
 
@@ -1711,11 +1729,17 @@ impl UnifiedStorageFormat for SwiftEngine {
         let swift_filter: Option<super::MetadataFilter> = None;
 
         let mut all_results = Vec::new();
+        let mut newest = proximadb_records::NewestVersionIndex::new();
         for swift_file in &files {
             // Use search_without_index which applies block pruning
             let file_results = swift_file
                 .search_without_index(query_vector, top_k, swift_filter.clone(), &prune_config)
                 .await?;
+            // Observe every row BEFORE the filter: a newer copy that no longer
+            // matches must still shadow an older matching one (TD-ENGINE-MVCC-1).
+            for record in &file_results {
+                newest.observe(&swift_record_id(record), record.version_key());
+            }
 
             // Apply filter expression after block-pruned search if provided
             let filtered_results = if let Some(filter_expr) = filter_expression {
@@ -1734,6 +1758,14 @@ impl UnifiedStorageFormat for SwiftEngine {
             };
             all_results.extend(filtered_results);
         }
+
+        // Dead records (tombstoned or TTL-expired) never reach a read and
+        // must not take a top-k slot (CLAUDE.md 16a; engine TTL conformance).
+        // Pick each id's newest copy FIRST, then dead-filter it.
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        all_results.retain(|r| {
+            newest.is_newest(&swift_record_id(r), &r.version_key()) && !r.is_dead(now_ns)
+        });
 
         // Sort and take top_k from all results
         all_results.sort_by(|a, b| {
@@ -1760,7 +1792,7 @@ impl UnifiedStorageFormat for SwiftEngine {
                     swift_record_vector(&record),
                     &distance_metric,
                 );
-                OptimizedSearchRecord::new(
+                let mut hit = OptimizedSearchRecord::new(
                     swift_record_id(&record),
                     distance_result.normalized_score,
                 )
@@ -1768,7 +1800,9 @@ impl UnifiedStorageFormat for SwiftEngine {
                 .add_vector(swift_record_vector(&record).to_vec())
                 .with_proxima_metadata(
                     crate::core::search::sql_value_filter::proxima_tree_to_value_map(&record.props),
-                )
+                );
+                hit.valid_to_ns = record.valid_to_ns;
+                hit
             })
             .collect();
 
@@ -1938,11 +1972,31 @@ impl SwiftEngine {
         let mut priority_queue = BoundedPriorityQueue::new(top_k);
 
         // Search each SWIFT file by iterating through superblocks and blocks
+        // Dead records are skipped before scoring (CLAUDE.md 16a), but only
+        // after each id's newest copy across every file is known: a pre-pass
+        // over the (already loaded) records, so an older live copy cannot
+        // resurface when the newest copy is dead (TD-ENGINE-MVCC-1).
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let mut newest = proximadb_records::NewestVersionIndex::new();
+        for swift_file in &files {
+            for superblock in &swift_file.superblocks {
+                for block in &superblock.blocks {
+                    for record in &block.records {
+                        newest.observe(&swift_record_id(record), record.version_key());
+                    }
+                }
+            }
+        }
         for swift_file in &files {
             // Iterate through all superblocks -> blocks -> records
             for superblock in &swift_file.superblocks {
                 for block in &superblock.blocks {
                     for record in &block.records {
+                        if !newest.is_newest(&swift_record_id(record), &record.version_key())
+                            || record.is_dead(now_ns)
+                        {
+                            continue;
+                        }
                         // Apply metadata filter if present
                         if let Some(filter_expr) = _filter_expression {
                             let matches =
@@ -1989,6 +2043,8 @@ impl SwiftEngine {
                             search_record = search_record
                                 .with_version_info(version, record.created_at_ns / 1_000_000);
                         }
+
+                        search_record.valid_to_ns = record.valid_to_ns;
 
                         // Try to insert into bounded queue - only keeps top-k
                         priority_queue.try_insert(search_record);

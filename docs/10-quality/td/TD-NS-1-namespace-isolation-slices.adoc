@@ -18,7 +18,7 @@
 
 **S1 — structural, zero behavior change (no ADR dependency).**
 Split `DrResolvedPath` into `DrCollectionPath` / `DrTenantSystemPath`
-(also fixes link:TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] by
+(also fixes link:archive/TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] by
 construction); add `namespace_id` to `MiddlewareTenantContext` and thread it to
 the I/O boundaries; delete `DEFAULT_NAMESPACE_ID`, the `mock_namespace`
 literal, and the `expect`, resolving single-tenant to the literal `ns_default`.
@@ -47,5 +47,5 @@ path. Widen or fence before enabling typed paths.
 ADR-074 (the decision), ADR-027 / ADR-031 (both Proposed — see ADR-074
 "Sequencing"), link:TD-TENANT-1-header-trust-policy.adoc[TD-TENANT-1] (the
 header-trust precedent S3 inherits),
-link:TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] (closed by S1's
+link:archive/TD-CACHE-5-warm-manifest-invalid-path.adoc[TD-CACHE-5] (closed by S1's
 type split).

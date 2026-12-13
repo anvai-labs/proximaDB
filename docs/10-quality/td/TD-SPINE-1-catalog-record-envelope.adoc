@@ -1,0 +1,109 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SPINE-1: persisted SystemCatalog records carry no magic or version byte
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial (reconciled 2026-11-25).** The envelope is implemented and merged in #2566 (97f46b34f, merged 2026-11-24 UTC); see Evidence. Acceptance bullets 1, 2 and 4 have test evidence. Bullet 3 (cross-pod tests over a mixed legacy/enveloped chain) does not: the mixed chain is proven in one process only. See Remaining scope. (Was: "Implemented (2026-11-22) — PR pending".)
+| Priority | **HIGH**. No defect today, but every future change to the catalog's persisted shape (body codec, sharding in TD-SPINE-2) is a flag day without it. The catalog is the recovery root (ADR-063 D2).
+| Component | `src/services/catalog_record_envelope.rs` (the envelope); applied at `src/services/system_catalog_state.rs`: `CatalogDelta::to_operation` / `decode`, `to_snapshot_bytes` / `inner_from_snapshot_bytes`, sidecar encode / `adopt_identity_high_water_sidecar_bytes`, and the TD-SPINE-2 root (`to_root_bytes`) / shard (`to_shard_bytes`) bodies. The generation-prefixed manifest payload (`manifest.rs` `encode_fenced`) carries the envelope INSIDE the fenced payload — see Implementation notes.
+| Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D1.1–D1.2
+| Relates to | TD-SPINE-2 (shards build on the envelope), TD-MANIFEST-1, ADR-063 D4 r3.1 (binary envelope pattern), PMHEAD (`manifest/head.rs`)
+|===
+
+== Implementation notes (2026-11-22)
+
+* **No write gate.** The original Fix text proposed an opt-in write gate
+  (default OFF) per CLAUDE.md #8. The owner decision of 2026-11-20 (pre-GA:
+  no backward-compat gates — document breaks, don't gate them; see
+  `feedback_prerelease_no_backward_compat`) overrides it: the writer emits the
+  envelope unconditionally and readers sniff unconditionally. Mixed-read still
+  works **by construction** — absent magic ⇒ legacy field-named MessagePack —
+  so an upgraded binary reads every legacy record forever.
+* **Breaking change (accepted pre-GA, 2026-11-22):** a pre-envelope binary
+  cannot decode enveloped records (WAL payloads, snapshots, sidecars). There
+  is no gate and no dual-write window.
+* **Layout** (`src/services/catalog_record_envelope.rs`):
+  `[magic "PXCATREC":8][format_version:u8 = 1][body_codec:u8 = 0][body]`,
+  following the PMHEAD magic-prefix pattern. Body codec 0 = field-named
+  MessagePack. Sniffing is unambiguous at the byte level: every legacy record
+  is a MessagePack map (first byte `0x8n`/`0xDE`/`0xDF`), which can never
+  begin with ASCII `P`. Unknown `format_version`/`body_codec` fails **closed**
+  with a typed error naming the value; a torn header (magic present, header
+  cut) fails closed; a short non-magic buffer is left to the MessagePack
+  decoder.
+* **Generation-prefixed payload:** the catalog snapshot bytes are enveloped
+  at the record boundary (in `to_snapshot_bytes`) BEFORE
+  `ManifestCommitter::commit_fenced` prefixes the 8-byte generation, so the
+  fenced payload is `[generation:8][envelope]`. The committer itself stays
+  codec-agnostic on purpose: it is shared with partition-lease manifests, and
+  re-framing `encode_fenced` would envelope lease payloads too. A legacy
+  `[generation:8][bare rmp]` manifest decodes unchanged (strip 8, sniff, no
+  magic ⇒ legacy).
+
+== Evidence (2026-11-22)
+
+* `catalog_record_envelope` unit tests: round-trip; legacy sniff;
+  unknown-version / unknown-codec / torn-header fail-closed (errors name the
+  offending value).
+* `system_catalog_state` tests: `every_persisted_record_is_envelope_framed`
+  (delta + snapshot + sidecar all emit the magic);
+  `legacy_unframed_snapshot_and_sidecar_still_decode` (extends the
+  `identity_high_water_is_mixed_read_safe` shape);
+  `snapshot_with_unknown_envelope_version_fails_closed`;
+  `mixed_legacy_and_enveloped_wal_chain_replays` (a WAL with legacy frames
+  then enveloped frames folds cleanly — the per-entry sniff).
+* All pre-existing `system_catalog_state` tests green (legacy fixtures in
+  `legacy_snapshot_publisher_cannot_destroy_the_dropped_id_floor` decode
+  through the sniffer).
+* **Residual (2026-11-25):** `mixed_legacy_and_enveloped_wal_chain_replays`
+  folds a mixed chain inside a single process (one appender, one reopen).
+  No cross-pod test (follower tail, superseded owner, fenced checkpoint in
+  `src/services/system_catalog.rs`) runs over a chain that contains legacy
+  unframed records. The cross-pod suite runs over enveloped records only,
+  because the current writer always emits the envelope.
+
+== Remaining scope (2026-11-25)
+
+* **R1. Cross-pod mixed-chain test (acceptance bullet 3).** Add a
+  `system_catalog.rs` test in which a follower tails an owner whose WAL
+  holds legacy unframed catalog deltas followed by enveloped ones, and a
+  superseded owner reloads a legacy unframed snapshot followed by an
+  enveloped one. *Acceptance:* the test is named here and green, and a
+  mutation that makes the sniffer reject the legacy record turns it red.
+  Alternative: the owner drops bullet 3 under the pre-GA no-backward-compat
+  directive, with the decision and its date recorded here.
+* **Deferred decision, not a TD:** the protobuf body codec (ADR-098 D1.2)
+  stays deferred. It is triggered by the first schema change that
+  `#[serde(default)]` cannot carry.
+
+== Problem
+
+Catalog deltas, snapshots and the identity sidecar are bare field-named MessagePack
+(`rmp_serde::to_vec_named`). The only version-like field, `writer_version`, sits inside the body.
+The outer canonical WAL frame (`PXWAL001`) is versioned, but its catalog payload is not. A reader
+cannot distinguish a future body codec or layout from today's, so any change needs every reader
+upgraded first. Schema evolution relies only on `#[serde(default)]`; a rename silently breaks old
+snapshots.
+
+== Fix
+
+. Frame every persisted catalog record as `{magic (4–8 B), format_version: u8, body_codec: u8, body}`,
+  following PMHEAD's binary framing. Body codec 0 = field-named MessagePack.
+. Decoders sniff the magic: present ⇒ dispatch on `format_version`/`body_codec`; **absent ⇒ legacy
+  MessagePack** (forever). Unknown version ⇒ a typed error naming the version, never a panic.
+. Readers sniff unconditionally and land first. The **writer** emits the envelope only behind an
+  opt-in write gate (default OFF until baked, per CLAUDE.md #8), with an `ENV_GATE_REGISTRY.adoc`
+  row named per the registry rules (e.g. `PROXIMADB_CATALOG_WRITE_RECORD_ENVELOPE`). Flipping the
+  default is a separate, evidence-gated change.
+. Do not change the body codec here (ADR-098 D1.2).
+
+== Acceptance
+
+* Round-trip tests for delta, snapshot and sidecar in both framings.
+* A legacy (unframed) snapshot and WAL tail written by the current code open and replay unchanged
+  (extend `identity_high_water_is_mixed_read_safe`-style tests).
+* Cross-pod tests in `src/services/system_catalog.rs` (follower tail, superseded owner, fenced
+  checkpoint) pass with a mixed legacy/enveloped chain.
+* Truncated or corrupt envelope ⇒ fail closed with the existing torn-tail semantics.

@@ -9,7 +9,7 @@
 | Status | **Open**
 | Severity | High — a physical-bytes emission silently under-bills downstream KRU metering ~21–30× on the coalesced RaBitQ path (ADR-062); the field is trusted verbatim by billing consumers.
 | Component | Metering — `crates/modalities/proximadb-observability-engine/src/metering_event.rs`, `search_plan_trace.rs`
-| Related | link:../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062], link:TD-IOTRACE-2-per-tenant-get-metering.adoc[TD-IOTRACE-2], link:TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc[TD-RDSTRAT-6]
+| Related | link:../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062], link:archive/TD-IOTRACE-2-per-tenant-get-metering.adoc[TD-IOTRACE-2], link:TD-RDSTRAT-6-coalesced-binary-tier-rerank-driven-io.adoc[TD-RDSTRAT-6]
 | Pillar | COST
 |===
 

@@ -360,12 +360,12 @@ impl AxisVectorIndex for TurboQuantAxisIndex {
 mod tests {
     use super::*;
     use proximadb_quantization_types::derive_rotation_seed;
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
+    use rand_0_10::rngs::StdRng;
+    use rand_0_10::{RngExt, SeedableRng};
     use rand_distr::StandardNormal;
 
     fn random_unit_vectors(n: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let mut v: Vec<f32> = (0..dim)

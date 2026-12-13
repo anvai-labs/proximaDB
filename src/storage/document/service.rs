@@ -170,6 +170,41 @@ pub fn doc_canonical_vector_enabled(collection: &str) -> bool {
     }
 }
 
+/// Segment cap of a document WAL whose base is an object store.
+///
+/// An object store cannot append, so every durable document write uploads the
+/// whole current segment: a segment of `cap` bytes filled with `f`-byte frames
+/// uploads about `cap² / 2f` bytes. At the 64 MiB graph WAL default that is
+/// ~2 TiB per 64 MiB of 1 KiB documents, all under the writer's mutex. At
+/// 1 MiB it is ~512 MiB per MiB of log (~0.5 MiB per write on average), and
+/// recovery lists and reads one object per MiB of log — 1,024 objects per GiB,
+/// which a recovery that reads the whole log anyway can afford. Going lower
+/// trades upload bytes for objects linearly; 1 MiB keeps a 64 KiB frame at
+/// ≤ 1/16 of a segment.
+pub(crate) const DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES: usize = 1024 * 1024;
+
+/// Open the document WAL writer at `wal_path`, capping its segments at
+/// [`DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES`] when the base is an object
+/// store. A local log appends in place and keeps the writer's default.
+pub(crate) async fn open_document_wal_writer(
+    wal_path: &str,
+    filesystem: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
+) -> Result<UnifiedWALWriter> {
+    let writer = match filesystem {
+        Some(filesystem) => {
+            UnifiedWALWriter::new_with_filesystem(wal_path.to_string(), filesystem).await
+        }
+        None => UnifiedWALWriter::new(wal_path.to_string()).await,
+    }
+    .context("Failed to create document WAL writer")?;
+    let object_store = wal_path.contains("://") && !wal_path.starts_with("file://");
+    Ok(if object_store {
+        writer.with_max_segment_size(DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES)
+    } else {
+        writer
+    })
+}
+
 impl DocumentService {
     /// Shared constructor core: every field except the ones each public
     /// constructor actually varies (`document_engine`,
@@ -261,10 +296,8 @@ impl DocumentService {
         record_store: Arc<dyn RecordStorage>,
         wal_base_path: &str,
     ) -> Result<Self> {
-        let wal_path = format!("{}/document_wal", wal_base_path);
-        let wal_writer = UnifiedWALWriter::new(wal_path.clone())
-            .await
-            .context("Failed to create document WAL writer")?;
+        let wal_path = document_wal_dir(wal_base_path);
+        let wal_writer = open_document_wal_writer(&wal_path, None).await?;
 
         let mut service = Self::from_parts(storage_engine, None, Some(wal_writer), wal_path, None);
         service.canonical_record_store = Some(record_store);
@@ -304,10 +337,8 @@ impl DocumentService {
              path is fallback-only after the ADR-055 default-ON cutover. Migrate to \
              with_canonical_record_store_and_wal (retirement tracked by TD-DOC-RETIRE-1)."
         );
-        let wal_path = format!("{}/document_wal", wal_base_path);
-        let wal_writer = UnifiedWALWriter::new(wal_path.clone())
-            .await
-            .context("Failed to create document WAL writer")?;
+        let wal_path = document_wal_dir(wal_base_path);
+        let wal_writer = open_document_wal_writer(&wal_path, None).await?;
 
         let mut service = Self::from_parts(
             storage_engine,
@@ -575,12 +606,24 @@ impl DocumentService {
         Ok(())
     }
 
-    /// Write operation to WAL (if enabled)
+    /// Write operation to WAL (if enabled), durable before it returns.
+    ///
+    /// `UnifiedWALWriter::append` only buffers the frame in memory; the buffer
+    /// reaches the log when it is flushed or a segment rolls. Every caller
+    /// acknowledges its write once this returns, so the frame is made durable
+    /// here (`append_durable`): on `file://` an append plus fsync of the
+    /// segment, on an object store a PUT of the segment image. Without it a
+    /// restart lost every acknowledged collection and document still in the
+    /// buffer. A write that fails leaves nothing behind for a later flush to
+    /// persist.
     async fn write_to_wal(&self, operation: DocumentOperation) -> Result<()> {
         let mut wal_guard = self.wal_writer.lock().await;
         if let Some(ref mut writer) = *wal_guard {
             let wal_op = UnifiedWALOperation::DocumentOp(operation);
-            writer.append(wal_op).await?;
+            writer
+                .append_durable(wal_op)
+                .await
+                .context("Failed to make the document WAL entry durable")?;
         }
         Ok(())
     }
@@ -983,8 +1026,19 @@ impl DocumentService {
                     }
                 })
                 .collect();
+            // TD-METERDIR-1 step 14: the tenant is the scoped key's. A named
+            // tenant is recorded as the owner of the canonical collection; a
+            // bare key is the default tenant's and is created with no owner, as
+            // before. This create is reached with a bare name only by the
+            // default tenant's requests, since every other caller scopes the
+            // name (`scoped_document_collection`).
             if let Err(e) = route
-                .ensure_collection(clean_collection, 0, tenant, &promote_keys)
+                .ensure_collection(
+                    clean_collection,
+                    0,
+                    proximadb_tenant::RequestTenant::scoped_key(tenant),
+                    &promote_keys,
+                )
                 .await
             {
                 warn!(
@@ -2435,6 +2489,28 @@ impl DocumentQueryService for DocumentService {
 // =============================================================================
 // LOOKUP FETCHER FOR AGGREGATION PIPELINE
 // =============================================================================
+
+/// Directory, below the document service's base, that holds the document WAL.
+/// The documents of every collection the document surface created go into
+/// this one directory of segments (`wal_{index:08}.log`) — such a collection
+/// is provisioned at dimension zero, which the collection service refuses, so
+/// its inserts never take the record route — whichever tenant's they are, so
+/// no key in it says whose bytes it holds (TD-METERDIR-1 step 12).
+pub const DOCUMENT_WAL_DIR: &str = "document_wal";
+
+/// `{wal_base_path}/document_wal`: where the document WAL segments live. The
+/// one composer of that directory, used by every constructor above.
+pub fn document_wal_dir(wal_base_path: &str) -> String {
+    format!("{wal_base_path}/{DOCUMENT_WAL_DIR}")
+}
+
+/// The inverse of [`document_wal_dir`] for a key taken relative to a base:
+/// `true` when the key is `document_wal` or lies under `document_wal/` on a
+/// segment boundary. A shared directory: it names no tenant.
+pub fn is_document_wal_key(key: &str) -> bool {
+    key.strip_prefix(DOCUMENT_WAL_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// Implementation of LookupFetcher that queries the DocumentService
 pub struct DocumentServiceLookupFetcher {

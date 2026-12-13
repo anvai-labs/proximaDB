@@ -26,10 +26,9 @@ use tracing::{debug, info};
 use crate::QueueClient;
 use crate::error::QueueError;
 use crate::fs::QueueFs;
+use crate::layout::SEGMENT_EXT;
 use crate::message::Message;
 use crate::topic::PartitionId;
-
-const SEGMENT_EXT: &str = "qseg";
 
 /// Extract `(segment_id, path)` from a directory entry whose filename
 /// looks like `0000000123.qseg`. Returns None for any other entry

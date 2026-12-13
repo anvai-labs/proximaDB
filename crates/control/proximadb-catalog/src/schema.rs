@@ -17,6 +17,35 @@ use crate::{
     CatalogTableSchema, ColumnConstraint, SchemaChange, system_columns,
 };
 
+/// Patch the current row without replacing any unrelated schema changes.
+/// The catalog caller holds the writer lock through the subsequent commit.
+pub fn publish_projection_if_current(
+    schema: &mut CatalogTableSchema,
+    object_id: u64,
+    collection_id: Option<&str>,
+    projection: crate::CatalogProjection,
+) -> Result<()> {
+    anyhow::ensure!(
+        schema.object_id == Some(object_id)
+            && schema
+                .properties
+                .get(crate::table_properties::COLLECTION_ID_PROPERTY)
+                .map(String::as_str)
+                == collection_id,
+        "table changed before projection publication"
+    );
+    if let Some(current) = schema
+        .projections
+        .iter_mut()
+        .find(|p| p.name == projection.name)
+    {
+        *current = projection;
+    } else {
+        schema.projections.push(projection);
+    }
+    validate_schema(schema)
+}
+
 /// Validate a schema for internal consistency.
 pub fn validate_schema(schema: &CatalogTableSchema) -> Result<()> {
     if schema.name.is_empty() {

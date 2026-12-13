@@ -41,18 +41,24 @@ use parquet::file::statistics::Statistics as ParquetStatistics;
 use proximadb_bloom::{BloomFilterBuilder, BloomFilterStrategy, CoreBloomFilterConfig};
 use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 use proximadb_iceberg_engine::deletion_vector::PositionDeletes;
+use proximadb_object_store::{
+    ParquetDetect, has_parquet_extension, verify_parquet_footer_magic_bytes,
+};
 use proximadb_storage_common::format_splits::{
     ColumnBounds, FileSplit, ScalarPredicate, ScalarValue, SplitStatistics, SplitType,
 };
 use proximadb_storage_common::object_store_bridge::ObjectStoreBridge;
 use proximadb_storage_common::parquet_page_prune::page_row_selection;
-use url::Url;
 
 use super::super::physical_filter_translate::df_scalar_value;
 use super::super::proxima_scan_exec::{ProximaScanExec, SplitReader};
 use super::super::proxima_table_provider::EngineType;
 use super::super::schema_inference::{
     df_stats_value_bounds_enabled, project_statistics, statistics_from_splits,
+};
+use super::manifest_plan_cache::{
+    CachedSnapshot, FileManifestStats, ManifestPlanCache, manifest_cache_enabled,
+    manifest_prune_enabled,
 };
 use crate::observability::object_store_trace::TracingObjectStore;
 
@@ -110,6 +116,33 @@ fn df_err(context: &str, err: impl std::fmt::Display) -> DataFusionError {
     DataFusionError::Execution(format!("{context}: {err}"))
 }
 
+/// Optional fail-closed magic-byte gate (`PROXIMADB_PARQUET_MAGIC_VERIFY=1`,
+/// default OFF). Uses the FOOTER magic (last 4 bytes) — a parquet file ends
+/// with the same `PAR1` it opens with, and this gate runs right after the
+/// `head` the open performs anyway, so when enabled the probe is the only
+/// extra GET. Default behavior is unchanged: extension evidence alone
+/// dispatches the open.
+async fn verify_parquet_magic_if_enabled(
+    store: &dyn ObjectStore,
+    path: &Path,
+    size: u64,
+    location: &str,
+) -> DFResult<()> {
+    if !ParquetDetect::from_env().verifies_magic_bytes() {
+        return Ok(());
+    }
+    if !verify_parquet_footer_magic_bytes(store, path, size)
+        .await
+        .map_err(|e| df_err(&format!("parquet footer magic probe {path}"), e))?
+    {
+        return Err(df_err(
+            "parquet magic verify",
+            format!("{location} lacks the trailing PAR1 footer magic — not a parquet object"),
+        ));
+    }
+    Ok(())
+}
+
 /// Build the per-query traced object store for `location` WITHOUT any discovery
 /// I/O (no LIST/HEAD/footer). Used on a table-OPEN cache hit: the store must be
 /// re-created per query because [`TracingObjectStore::wrap`] captures the
@@ -117,11 +150,16 @@ fn df_err(context: &str, err: impl std::fmt::Display) -> DataFusionError {
 /// later queries' `bytes_read`. Mirrors the store creation inside
 /// `open_direct_object` / `open_bridge_base`.
 fn build_traced_store(location: &str) -> DFResult<Arc<dyn ObjectStore>> {
-    if location.ends_with(".parquet") {
-        let parsed = Url::parse(location).map_err(|e| df_err("parse object-store url", e))?;
-        let (store, _path) =
-            object_store::parse_url(&parsed).map_err(|e| df_err("object_store parse_url", e))?;
-        Ok(TracingObjectStore::wrap(Arc::from(store)))
+    if has_parquet_extension(location) {
+        // Same resolution contract as `open_direct_object` (shared factory,
+        // env-forwarded) so a cache hit builds the SAME store the miss built.
+        // NOTE: deliberately NO magic-byte probe here — this path is
+        // contractually zero-discovery-I/O (see doc above); verification
+        // happens once, on the open (`open_direct_object`) path.
+        let (store, _path) = proximadb_object_store::store_for_url(location)
+            .map_err(|e| df_err(&format!("object-store url {location}"), e))?;
+        let store: Arc<dyn ObjectStore> = TracingObjectStore::wrap(store);
+        Ok(store)
     } else {
         let bridge = IcebergObjectStoreBridge::from_url(location)
             .map_err(|e| df_err(&format!("object-store bridge({location})"), e))?;
@@ -810,7 +848,7 @@ impl SplitReader for ObjectStoreParquetSplitReader {
     }
 
     fn engine_type(&self) -> EngineType {
-        EngineType::Viper
+        EngineType::Nova
     }
 
     fn supports_projection_pushdown(&self) -> bool {
@@ -853,6 +891,103 @@ pub struct ObjectStoreParquetTable {
     /// layout's recorded version: only a base that IS the recorded publication
     /// may serve deletion vectors alongside a non-empty WAL delta.
     snapshot_version: Option<u64>,
+    /// TD-SPINE-4: each manifest-selected data file's manifest bounds, keyed
+    /// by full data-file path (empty for listed / cached / direct opens).
+    /// Consulted before row-group pruning to drop whole files a pushed-down
+    /// filter provably cannot match.
+    manifest_file_stats: Arc<HashMap<String, Arc<FileManifestStats>>>,
+    /// TD-SPINE-4 lazy footer discovery: for a manifest-selected open through
+    /// [`open_object_store_parquet_location`], only the first file's footer
+    /// (the schema source) is read at open; every other file's HEAD + footer
+    /// is read by `scan()` once the pushed-down filters are known, and never
+    /// for a file the manifest bounds prune. `None` = eager discovery
+    /// (`splits` / `file_sizes` hold every file).
+    lazy_footers: Option<Arc<LazyFooters>>,
+}
+
+/// Kill-switch for lazy footer discovery (unset = lazy on).
+pub(crate) const LAZY_FOOTER_DISABLE_ENV: &str = "PROXIMADB_OLAP_LAZY_FOOTER_DISABLE";
+
+fn lazy_footers_enabled() -> bool {
+    !proximadb_iceberg_engine::retention::disable_flag(
+        std::env::var(LAZY_FOOTER_DISABLE_ENV).ok().as_deref(),
+    )
+}
+
+/// How many footers a scan resolves concurrently (bounded fan-out).
+const LAZY_FOOTER_CONCURRENCY: usize = 8;
+
+/// One data file's footer discovery: its object size and row-group splits.
+#[derive(Debug)]
+struct ResolvedFooter {
+    size: u64,
+    splits: Vec<FileSplit>,
+}
+
+/// Per-table lazy footer state (see `ObjectStoreParquetTable::lazy_footers`).
+#[derive(Debug)]
+struct LazyFooters {
+    /// Every selected data file (full path), in the eager open's order.
+    files: Vec<Path>,
+    /// Footers resolved so far, keyed by full path.
+    resolved: Mutex<HashMap<String, Arc<ResolvedFooter>>>,
+    /// Serializes resolution so concurrent scans never fetch one footer twice.
+    resolving: tokio::sync::Mutex<()>,
+}
+
+impl LazyFooters {
+    fn resolved(&self) -> HashMap<String, Arc<ResolvedFooter>> {
+        self.resolved
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    /// The resolved files' splits and sizes, in file order, skipping `skip`.
+    fn assemble(&self, skip: &HashSet<String>) -> (Vec<FileSplit>, HashMap<String, u64>) {
+        let resolved = self.resolved();
+        let mut splits = Vec::new();
+        let mut sizes = HashMap::new();
+        for file in &self.files {
+            if skip.contains(file.as_ref()) {
+                continue;
+            }
+            if let Some(footer) = resolved.get(file.as_ref()) {
+                splits.extend(footer.splits.iter().cloned());
+                sizes.insert(file.as_ref().to_string(), footer.size);
+            }
+        }
+        (splits, sizes)
+    }
+
+    fn complete(&self) -> bool {
+        let resolved = self.resolved();
+        self.files.iter().all(|f| resolved.contains_key(f.as_ref()))
+    }
+}
+
+/// Read one data file's footer: its planning schema and row-group splits.
+/// Validates that every deleted position lies inside the file.
+async fn read_footer(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    size: Option<u64>,
+    deletions: &HashMap<String, Arc<PositionDeletes>>,
+) -> DFResult<(SchemaRef, Vec<FileSplit>)> {
+    let reader = parquet_reader(store.clone(), path.clone(), size);
+    let builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(|e| df_err(&format!("parquet metadata {path}"), e))?;
+    crate::observability::io_trace::record_parquet_footer_reads(1);
+    if let Some(deleted) = deletions.get(path.as_ref()) {
+        let rows = u64::try_from(builder.metadata().file_metadata().num_rows())
+            .map_err(|e| df_err("negative parquet row count", e))?;
+        if deleted.count_range(0, rows) != deleted.cardinality() {
+            return Err(df_err("open deletion vector", "position outside data file"));
+        }
+    }
+    let schema = builder.schema().clone();
+    Ok((schema, row_group_splits(path.clone(), builder.metadata())))
 }
 
 /// Metadata subdirectory beneath the table base, matching the writer's
@@ -867,6 +1002,8 @@ struct ManifestSelection {
     bridge: Arc<IcebergObjectStoreBridge>,
     paths: Vec<Path>,
     deletions: HashMap<String, Arc<PositionDeletes>>,
+    /// Per-file manifest bounds (TD-SPINE-4), keyed by full data-file path.
+    file_stats: HashMap<String, Arc<FileManifestStats>>,
 }
 
 /// The same selection as absolute URIs plus each file's deleted positions, for
@@ -883,10 +1020,24 @@ impl ObjectStoreParquetTable {
     /// Open either a ProximaDB base-prefix location (`data/*.parquet`) or a
     /// direct external `.parquet` object.
     pub async fn open(location: &str) -> DFResult<Self> {
-        if location.ends_with(".parquet") {
+        Self::open_for_tenant(location, None).await
+    }
+
+    /// [`open`](Self::open) on behalf of `tenant`: the manifest cache
+    /// (TD-SPINE-4) accounts the parsed snapshot to that tenant's fair share.
+    pub async fn open_for_tenant(location: &str, tenant: Option<&str>) -> DFResult<Self> {
+        Self::open_with(location, tenant, false).await
+    }
+
+    /// `lazy` = defer manifest-selected files' footers to `scan()` (TD-SPINE-4);
+    /// only the registration path asks for it, because the sync accessors
+    /// (`estimated_rows`, `aggregate_numeric_bounds`, …) answer only once
+    /// every footer is known.
+    async fn open_with(location: &str, tenant: Option<&str>, lazy: bool) -> DFResult<Self> {
+        if has_parquet_extension(location) {
             return Self::open_direct_object(location).await;
         }
-        Self::open_bridge_base(location).await
+        Self::open_bridge_base(location, tenant, lazy).await
     }
 
     /// Derive the table base from a published data location.
@@ -926,7 +1077,16 @@ impl ObjectStoreParquetTable {
     /// vectors, and each vector is decoded here (one small ranged read per
     /// vector) into the table's `deletions` map. A snapshot whose vectors
     /// cannot be decoded is an `Err` — never a silent read of deleted rows.
-    async fn manifest_selected_files(location: &str) -> DFResult<Option<ManifestSelection>> {
+    ///
+    /// TD-SPINE-4: the LIST for the latest version runs on every call (so a
+    /// new commit is seen by the next query); the parsed snapshot of that
+    /// IMMUTABLE version — files, decoded vectors, manifest bounds — is served
+    /// from the [`ManifestPlanCache`] keyed by the store base and the LISTed
+    /// object revision.
+    async fn manifest_selected_files(
+        location: &str,
+        tenant: Option<&str>,
+    ) -> DFResult<Option<ManifestSelection>> {
         let Some(base) = Self::table_base_of(location) else {
             return Ok(None);
         };
@@ -934,21 +1094,37 @@ impl ObjectStoreParquetTable {
             df_err(&format!("read snapshot manifest under {base}"), e)
         };
         let bridge = Arc::new(IcebergObjectStoreBridge::from_url(&base).map_err(manifest_err)?);
-        let Some(version) = bridge
-            .latest_metadata_version(METADATA_SUBPREFIX)
+        let Some((version, revision)) = bridge
+            .latest_metadata_revision(METADATA_SUBPREFIX)
             .await
             .map_err(manifest_err)?
         else {
             return Ok(None);
         };
-        let snapshot = bridge
-            .read_iceberg_snapshot_with_deletes(METADATA_SUBPREFIX, version)
+        let cache = manifest_cache_enabled().then(ManifestPlanCache::global);
+        let key = ManifestPlanCache::key(tenant, &base, &revision);
+        if let Some(cache) = cache
+            && let Some(hit) = cache.get(&key).await
+            && hit.version == version
+        {
+            crate::observability::io_trace::record_manifest_cache(true);
+            return Ok(Some(ManifestSelection {
+                version,
+                bridge,
+                paths: hit.paths.clone(),
+                deletions: hit.deletions.clone(),
+                file_stats: hit.file_stats.clone(),
+            }));
+        }
+        let plan = bridge
+            .read_iceberg_snapshot_plan(METADATA_SUBPREFIX, version)
             .await
             .map_err(manifest_err)?;
+        let snapshot = plan.files;
         let mut paths: Vec<Path> = snapshot
             .data_files
             .into_iter()
-            .filter(|p| p.as_ref().ends_with(".parquet"))
+            .filter(|p| has_parquet_extension(p.as_ref()))
             .collect();
         if paths.is_empty() {
             return Err(df_err(
@@ -966,11 +1142,36 @@ impl ObjectStoreParquetTable {
             let full = bridge.full_object_path(&vector.data_file);
             deletions.insert(full.as_ref().to_string(), Arc::new(decoded));
         }
+        let file_stats: HashMap<String, Arc<FileManifestStats>> = plan
+            .file_stats
+            .iter()
+            .map(|(path, stats)| {
+                (
+                    bridge.full_object_path(path).as_ref().to_string(),
+                    Arc::new(FileManifestStats::from_manifest(&plan.fields, stats)),
+                )
+            })
+            .collect();
+        if let Some(cache) = cache {
+            crate::observability::io_trace::record_manifest_cache(false);
+            cache
+                .insert(
+                    key,
+                    Arc::new(CachedSnapshot {
+                        version,
+                        paths: paths.clone(),
+                        deletions: deletions.clone(),
+                        file_stats: file_stats.clone(),
+                    }),
+                )
+                .await;
+        }
         Ok(Some(ManifestSelection {
             version,
             bridge,
             paths,
             deletions,
+            file_stats,
         }))
     }
 
@@ -981,7 +1182,7 @@ impl ObjectStoreParquetTable {
     pub async fn manifest_selected_snapshot(
         location: &str,
     ) -> DFResult<Option<ManifestReadSource>> {
-        let Some(selected) = Self::manifest_selected_files(location).await? else {
+        let Some(selected) = Self::manifest_selected_files(location, None).await? else {
             return Ok(None);
         };
         // Bound expansion before allocating row IDs for DuckDB's SQL predicate.
@@ -1014,18 +1215,23 @@ impl ObjectStoreParquetTable {
         }))
     }
 
-    async fn open_bridge_base(location: &str) -> DFResult<Self> {
+    async fn open_bridge_base(location: &str, tenant: Option<&str>, lazy: bool) -> DFResult<Self> {
         // Manifest first; listing only when the table has no metadata log
         // (see `manifest_selected_files`).
-        if let Some(selected) = Self::manifest_selected_files(location).await? {
-            return Self::open_relative(
+        if let Some(selected) = Self::manifest_selected_files(location, tenant).await? {
+            if lazy && lazy_footers_enabled() {
+                return Self::open_manifest_lazy(selected, location).await;
+            }
+            let mut table = Self::open_relative(
                 selected.bridge,
                 selected.paths,
                 selected.deletions,
                 location,
                 Some(selected.version),
             )
-            .await;
+            .await?;
+            table.manifest_file_stats = Arc::new(selected.file_stats);
+            return Ok(table);
         }
 
         let bridge = Arc::new(
@@ -1043,7 +1249,7 @@ impl ObjectStoreParquetTable {
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|path| path.as_ref().ends_with(".parquet"))
+            .filter(|path| has_parquet_extension(path.as_ref()))
             .collect::<Vec<_>>();
         if parquet_paths.is_empty() {
             parquet_paths = bridge
@@ -1051,7 +1257,7 @@ impl ObjectStoreParquetTable {
                 .await
                 .map_err(|e| df_err(&format!("list parquet data/ fallback {location}"), e))?
                 .into_iter()
-                .filter(|path| path.as_ref().ends_with(".parquet"))
+                .filter(|path| has_parquet_extension(path.as_ref()))
                 .collect::<Vec<_>>();
         }
         parquet_paths.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
@@ -1096,16 +1302,161 @@ impl ObjectStoreParquetTable {
         Ok(table)
     }
 
+    /// TD-SPINE-4 lazy open of a manifest selection: HEAD + footer of the
+    /// FIRST file only — the schema source, the same file the eager open takes
+    /// it from, so the planning schema is identical — and every other file
+    /// recorded for `scan()` to resolve once the filters are known.
+    async fn open_manifest_lazy(selected: ManifestSelection, location: &str) -> DFResult<Self> {
+        let store = TracingObjectStore::wrap(selected.bridge.inner_store());
+        let files: Vec<Path> = selected
+            .paths
+            .iter()
+            .map(|relative| selected.bridge.full_object_path(relative))
+            .collect();
+        let first = files
+            .first()
+            .ok_or_else(|| df_err("open object-store parquet", "no parquet files"))?;
+        let size = store
+            .head(first)
+            .await
+            .map_err(|e| df_err(&format!("head {first}"), e))?
+            .size;
+        let (schema, splits) = read_footer(&store, first, Some(size), &selected.deletions).await?;
+        let lazy = LazyFooters {
+            resolved: Mutex::new(HashMap::from([(
+                first.as_ref().to_string(),
+                Arc::new(ResolvedFooter { size, splits }),
+            )])),
+            files,
+            resolving: tokio::sync::Mutex::new(()),
+        };
+        Ok(Self {
+            schema: Self::normalize_schema_for_planning(schema),
+            store,
+            splits: Vec::new(),
+            file_sizes: HashMap::new(),
+            deletions: selected.deletions,
+            location: location.to_string(),
+            table_name: None,
+            split_key_cache: Arc::new(Mutex::new(HashMap::new())),
+            row_group_bloom_cache: Arc::new(Mutex::new(HashMap::new())),
+            stats_trust: proximadb_data_model::StatsTrust::Trusted,
+            snapshot_version: Some(selected.version),
+            manifest_file_stats: Arc::new(selected.file_stats),
+            lazy_footers: Some(Arc::new(lazy)),
+        })
+    }
+
+    /// The splits and file sizes a scan with `filters` reads from: every split
+    /// for an eager table; for a lazy one, the footers of every file the
+    /// manifest bounds do not prune are resolved first (bounded concurrency,
+    /// each footer at most once per table), and only those files' splits are
+    /// returned.
+    async fn scan_inputs(
+        &self,
+        filters: &[Expr],
+    ) -> DFResult<(
+        std::borrow::Cow<'_, [FileSplit]>,
+        std::borrow::Cow<'_, HashMap<String, u64>>,
+    )> {
+        use std::borrow::Cow;
+        let Some(lazy) = &self.lazy_footers else {
+            return Ok((Cow::Borrowed(&self.splits), Cow::Borrowed(&self.file_sizes)));
+        };
+        let pruned = self.manifest_pruned_files(filters);
+        {
+            let _serial = lazy.resolving.lock().await;
+            let resolved = lazy.resolved();
+            let missing: Vec<Path> = lazy
+                .files
+                .iter()
+                .filter(|f| !pruned.contains(f.as_ref()) && !resolved.contains_key(f.as_ref()))
+                .cloned()
+                .collect();
+            let store = self.store.clone();
+            let deletions = &self.deletions;
+            let mut footers = futures::stream::iter(missing.into_iter().map(|path| {
+                let store = store.clone();
+                async move {
+                    let size = store
+                        .head(&path)
+                        .await
+                        .map_err(|e| df_err(&format!("head {path}"), e))?
+                        .size;
+                    let (_, splits) = read_footer(&store, &path, Some(size), deletions).await?;
+                    Ok::<_, DataFusionError>((path, ResolvedFooter { size, splits }))
+                }
+            }))
+            .buffered(LAZY_FOOTER_CONCURRENCY);
+            while let Some(footer) = footers.next().await {
+                let (path, footer) = footer?;
+                // Never drop a resolved footer (a missing one would silently
+                // drop its file's rows): recover a poisoned map instead.
+                lazy.resolved
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(path.as_ref().to_string(), Arc::new(footer));
+            }
+        }
+        if lazy.complete() {
+            // The shape stat the registration path records for eager tables
+            // (zero extra I/O: every footer is now known).
+            let (all, _) = lazy.assemble(&HashSet::new());
+            crate::query::route_cost_model::record_table_shape_stat(
+                &self.location,
+                u32::try_from(all.len()).unwrap_or(u32::MAX),
+                rows_of(&all),
+            );
+        }
+        let resolved = lazy.resolved();
+        if let Some(unresolved) = lazy
+            .files
+            .iter()
+            .find(|f| !pruned.contains(f.as_ref()) && !resolved.contains_key(f.as_ref()))
+        {
+            // Fail closed: a kept file without splits would drop its rows.
+            return Err(df_err(
+                "lazy parquet footers",
+                format!("{unresolved} unresolved"),
+            ));
+        }
+        let (splits, sizes) = lazy.assemble(&pruned);
+        Ok((Cow::Owned(splits), Cow::Owned(sizes)))
+    }
+
+    /// Whether every file's footer is known (always for an eager table). The
+    /// sync statistics accessors answer only then: a partial view would
+    /// understate rows and bounds.
+    pub fn footers_complete(&self) -> bool {
+        self.lazy_footers
+            .as_ref()
+            .is_none_or(|lazy| lazy.complete())
+    }
+
+    /// Every known split: all of them for an eager table, the resolved files'
+    /// (in file order) for a lazy one.
+    fn known_splits(&self) -> std::borrow::Cow<'_, [FileSplit]> {
+        match &self.lazy_footers {
+            None => std::borrow::Cow::Borrowed(&self.splits),
+            Some(lazy) => std::borrow::Cow::Owned(lazy.assemble(&HashSet::new()).0),
+        }
+    }
+
     async fn open_direct_object(location: &str) -> DFResult<Self> {
-        let parsed = Url::parse(location).map_err(|e| df_err("parse object-store url", e))?;
-        let (store, path) =
-            object_store::parse_url(&parsed).map_err(|e| df_err("object_store parse_url", e))?;
-        let store: Arc<dyn ObjectStore> = TracingObjectStore::wrap(Arc::from(store));
+        // Resolve through the shared factory rather than a bare `object_store::parse_url`:
+        // the factory forwards the process environment (`AWS_*`/`AZURE_*`/`GOOGLE_*`
+        // endpoint/credential keys) and normalizes the ProximaDB scheme aliases, which a
+        // bare parse silently drops — a single-object `s3://` location against an
+        // S3-compatible endpoint would otherwise ignore its endpoint/credentials.
+        let (store, path) = proximadb_object_store::store_for_url(location)
+            .map_err(|e| df_err(&format!("object-store url {location}"), e))?;
+        let store: Arc<dyn ObjectStore> = TracingObjectStore::wrap(store);
         let size = store
             .head(&path)
             .await
             .map_err(|e| df_err(&format!("head {path}"), e))?
             .size;
+        verify_parquet_magic_if_enabled(store.as_ref(), &path, size, location).await?;
         Self::open_files(
             store,
             vec![(path, Some(size))],
@@ -1125,25 +1476,14 @@ impl ObjectStoreParquetTable {
         let mut splits = Vec::new();
         let mut file_sizes = HashMap::new();
         for (path, size) in files {
-            let reader = parquet_reader(store.clone(), path.clone(), size);
-            let builder = ParquetRecordBatchStreamBuilder::new(reader)
-                .await
-                .map_err(|e| df_err(&format!("parquet metadata {path}"), e))?;
-            if let Some(deleted) = deletions.get(path.as_ref()) {
-                let rows = u64::try_from(builder.metadata().file_metadata().num_rows())
-                    .map_err(|e| df_err("negative parquet row count", e))?;
-                if deleted.count_range(0, rows) != deleted.cardinality() {
-                    return Err(df_err("open deletion vector", "position outside data file"));
-                }
-            }
-            let file_schema = builder.schema().clone();
+            let (file_schema, file_splits) = read_footer(&store, &path, size, &deletions).await?;
             if schema.is_none() {
                 schema = Some(Self::normalize_schema_for_planning(file_schema));
             }
             if let Some(size) = size {
                 file_sizes.insert(path.as_ref().to_string(), size);
             }
-            splits.extend(row_group_splits(path, builder.metadata()));
+            splits.extend(file_splits);
         }
 
         Ok(Self {
@@ -1160,6 +1500,8 @@ impl ObjectStoreParquetTable {
             stats_trust: proximadb_data_model::StatsTrust::Trusted,
             // Only the manifest path proves a version; `open_relative` stamps it.
             snapshot_version: None,
+            manifest_file_stats: Arc::default(),
+            lazy_footers: None,
         })
     }
 
@@ -1201,7 +1543,7 @@ impl ObjectStoreParquetTable {
                 if field.metadata().is_empty() {
                     field
                 } else {
-                    field.with_metadata(Default::default())
+                    field.with_metadata(arrow_schema::Metadata::new())
                 }
             })
             .collect();
@@ -1232,6 +1574,8 @@ impl ObjectStoreParquetTable {
             // A cached discovery cannot prove which metadata version it read:
             // never eligible for the ordered-DV merge (fail-closed).
             snapshot_version: None,
+            manifest_file_stats: Arc::default(),
+            lazy_footers: None,
         })
     }
 
@@ -1262,6 +1606,16 @@ impl ObjectStoreParquetTable {
         if !self.deletions.is_empty() {
             return None;
         }
+        if let Some(lazy) = &self.lazy_footers {
+            // Every selected file, sized where its footer is already known.
+            let resolved = lazy.resolved();
+            let files = lazy
+                .files
+                .iter()
+                .map(|f| (f.clone(), resolved.get(f.as_ref()).map(|r| r.size)))
+                .collect();
+            return Some((self.store.clone(), files, self.schema.clone()));
+        }
         let mut seen = std::collections::BTreeSet::new();
         let mut files: Vec<(Path, Option<u64>)> = Vec::new();
         for split in &self.splits {
@@ -1290,32 +1644,34 @@ impl ObjectStoreParquetTable {
         self
     }
 
-    /// Number of row-group splits before runtime filter pruning.
+    /// Number of row-group splits before runtime filter pruning — of the
+    /// files whose footers are known (all of them unless lazy; see
+    /// [`footers_complete`](Self::footers_complete)).
     pub fn split_count(&self) -> usize {
-        self.splits.len()
+        self.known_splits().len()
     }
 
     /// Total rows across all row-group splits (from Parquet footer statistics),
     /// or `None` when no split carries a row count. Footer-`fresh` — used by the
     /// read-route EXPLAIN to disclose the table's estimated scan cardinality.
+    /// `None` while lazy footers are unresolved (a partial sum understates).
     pub fn estimated_rows(&self) -> Option<u64> {
-        let mut total = 0u64;
-        let mut any = false;
-        for split in &self.splits {
-            if let Some(rows) = split.statistics.row_count {
-                total = total.saturating_add(rows);
-                any = true;
-            }
+        if !self.footers_complete() {
+            return None;
         }
-        any.then_some(total)
+        rows_of(&self.known_splits())
     }
 
     /// Total on-disk bytes across all row-group splits (from Parquet footer
     /// statistics), or `None` when no split carries a byte size.
+    /// `None` while lazy footers are unresolved.
     pub fn estimated_bytes(&self) -> Option<u64> {
+        if !self.footers_complete() {
+            return None;
+        }
         let mut total = 0u64;
         let mut any = false;
-        for split in &self.splits {
+        for split in self.known_splits().iter() {
             if let Some(bytes) = split.statistics.byte_size {
                 total = total.saturating_add(bytes);
                 any = true;
@@ -1331,14 +1687,20 @@ impl ObjectStoreParquetTable {
     /// carries numeric bounds for the column (a partially-covered column would
     /// understate the range), or the bounds are non-numeric (truncated string
     /// stats → the caller scans, matching DataFusion's `Inexact` guard).
+    /// `None` while lazy footers are unresolved (an unread file could hold
+    /// the extreme).
     pub fn aggregate_numeric_bounds(&self, col: &str) -> Option<(f64, f64, u64)> {
-        if self.splits.is_empty() {
+        if !self.footers_complete() {
+            return None;
+        }
+        let splits = self.known_splits();
+        if splits.is_empty() {
             return None;
         }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         let mut nulls: u64 = 0;
-        for split in &self.splits {
+        for split in splits.iter() {
             let cb = split.statistics.column_stats.get(col)?;
             nulls = nulls.saturating_add(cb.null_count);
             let mn = cb.min.as_ref()?.as_f64()?;
@@ -1424,15 +1786,25 @@ impl ObjectStoreParquetTable {
         }
     }
 
+    #[cfg(test)]
     fn reader(
         &self,
         filters: &[Expr],
         spec: SpecPruneConfig,
     ) -> Arc<ObjectStoreParquetSplitReader> {
+        self.reader_over(filters, spec, &self.file_sizes)
+    }
+
+    fn reader_over(
+        &self,
+        filters: &[Expr],
+        spec: SpecPruneConfig,
+        file_sizes: &HashMap<String, u64>,
+    ) -> Arc<ObjectStoreParquetSplitReader> {
         Arc::new(ObjectStoreParquetSplitReader {
             schema: self.schema.clone(),
             store: self.store.clone(),
-            file_sizes: self.file_sizes.clone(),
+            file_sizes: file_sizes.clone(),
             deletions: self.deletions.clone(),
             static_predicates: if spec.page_prune {
                 conjunctive_predicates(filters)
@@ -1450,12 +1822,39 @@ impl ObjectStoreParquetTable {
 
     /// Prune splits; also returns how many of the skips needed a Bloom filter
     /// (min/max alone would have kept them).
+    /// TD-SPINE-4: the data files whose manifest bounds prove that the AND of
+    /// `filters` matches none of their rows (full paths). Empty when the
+    /// table was not opened through the manifest, there are no filters, or
+    /// `PROXIMADB_OLAP_MANIFEST_PRUNE_DISABLE` is set.
+    fn manifest_pruned_files(&self, filters: &[Expr]) -> HashSet<String> {
+        if filters.is_empty() || self.manifest_file_stats.is_empty() || !manifest_prune_enabled() {
+            return HashSet::new();
+        }
+        self.manifest_file_stats
+            .iter()
+            .filter(|(_, stats)| stats.prunes(filters))
+            .map(|(file, _)| file.clone())
+            .collect()
+    }
+
     fn prune_splits_with(
         &self,
         filters: &[Expr],
         cfg: SemijoinConfig,
         spec: SpecPruneConfig,
     ) -> (Vec<FileSplit>, usize) {
+        self.prune_splits_over(&self.known_splits(), filters, cfg, spec)
+    }
+
+    /// [`prune_splits_with`](Self::prune_splits_with) over `splits`.
+    fn prune_splits_over(
+        &self,
+        splits: &[FileSplit],
+        filters: &[Expr],
+        cfg: SemijoinConfig,
+        spec: SpecPruneConfig,
+    ) -> (Vec<FileSplit>, usize) {
+        let manifest_pruned = self.manifest_pruned_files(filters);
         // Build this query's per-column in-list blooms once (cheap; reused across
         // every split), then hold the split-key cache for the whole pass.
         let inlist_blooms = if cfg.enabled {
@@ -1487,10 +1886,12 @@ impl ObjectStoreParquetTable {
                 split_keys,
             });
         let mut bloom_pruned = 0usize;
-        let kept = self
-            .splits
+        let kept = splits
             .iter()
             .filter(|split| {
+                if manifest_pruned.contains(&split.file_path) {
+                    return false;
+                }
                 let pruned = filters
                     .iter()
                     .any(|filter| filter_prunes_split(split, filter, view.as_ref()));
@@ -1551,14 +1952,29 @@ impl ObjectStoreParquetTable {
     /// split's distinct join-key set via a projected read of just that column.
     /// Splits the zone-map already prunes are skipped, so extra metadata/key
     /// reads are paid only where the bloom can actually help.
+    #[cfg(test)]
     async fn prepare_split_keys(
         &self,
         filters: &[Expr],
         cfg: SemijoinConfig,
         spec: SpecPruneConfig,
     ) {
+        self.prepare_split_keys_over(&self.known_splits(), &self.file_sizes, filters, cfg, spec)
+            .await;
+    }
+
+    /// [`prepare_split_keys`](Self::prepare_split_keys) over `splits`.
+    async fn prepare_split_keys_over(
+        &self,
+        splits: &[FileSplit],
+        file_sizes: &HashMap<String, u64>,
+        filters: &[Expr],
+        cfg: SemijoinConfig,
+        spec: SpecPruneConfig,
+    ) {
         if spec.bloom_read {
-            self.prefetch_point_probe_blooms(filters).await;
+            self.prefetch_point_probe_blooms(splits, file_sizes, filters)
+                .await;
         }
         if !cfg.enabled {
             return;
@@ -1571,8 +1987,13 @@ impl ObjectStoreParquetTable {
             return;
         }
 
+        // Files the manifest bounds already exclude need no Bloom/key reads.
+        let manifest_pruned = self.manifest_pruned_files(filters);
         let mut missing_native: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        for split in &self.splits {
+        for split in splits {
+            if manifest_pruned.contains(&split.file_path) {
+                continue;
+            }
             let Some(rg) = row_group_index(split) else {
                 continue;
             };
@@ -1601,7 +2022,7 @@ impl ObjectStoreParquetTable {
             row_groups.sort_unstable();
             row_groups.dedup();
             let blooms = self
-                .read_row_group_blooms(&file_path, &column, &row_groups)
+                .read_row_group_blooms(file_sizes, &file_path, &column, &row_groups)
                 .await;
             if let Ok(mut cache) = self.row_group_bloom_cache.lock() {
                 for (rg, bloom) in blooms {
@@ -1610,7 +2031,7 @@ impl ObjectStoreParquetTable {
             }
         }
 
-        for split in &self.splits {
+        for split in splits {
             let Some(rg) = row_group_index(split) else {
                 continue;
             };
@@ -1637,7 +2058,9 @@ impl ObjectStoreParquetTable {
                 if already {
                     continue;
                 }
-                let keys = self.build_split_keys(&split.file_path, rg, column).await;
+                let keys = self
+                    .build_split_keys(file_sizes, &split.file_path, rg, column)
+                    .await;
                 if let Ok(mut cache) = self.split_key_cache.lock() {
                     cache.insert(key, keys.map(Arc::new));
                 }
@@ -1650,7 +2073,12 @@ impl ObjectStoreParquetTable {
     /// column's persisted row-group Bloom filter into the cache so the
     /// synchronous pruning pass can test the probe values. Only columns whose
     /// chunk metadata advertises a Bloom filter are fetched.
-    async fn prefetch_point_probe_blooms(&self, filters: &[Expr]) {
+    async fn prefetch_point_probe_blooms(
+        &self,
+        splits: &[FileSplit],
+        file_sizes: &HashMap<String, u64>,
+        filters: &[Expr],
+    ) {
         let mut probes: Vec<(String, Vec<ScalarValue>)> = Vec::new();
         for filter in filters {
             collect_point_probes(filter, &mut probes);
@@ -1659,7 +2087,7 @@ impl ObjectStoreParquetTable {
             return;
         }
         let mut wanted: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        for split in &self.splits {
+        for split in splits {
             let Some(rg) = row_group_index(split) else {
                 continue;
             };
@@ -1690,7 +2118,7 @@ impl ObjectStoreParquetTable {
             row_groups.sort_unstable();
             row_groups.dedup();
             let blooms = self
-                .read_row_group_blooms(&file_path, &column, &row_groups)
+                .read_row_group_blooms(file_sizes, &file_path, &column, &row_groups)
                 .await;
             if let Ok(mut cache) = self.row_group_bloom_cache.lock() {
                 for (rg, bloom) in blooms {
@@ -1706,6 +2134,7 @@ impl ObjectStoreParquetTable {
     /// materializing its key column.
     async fn read_row_group_blooms(
         &self,
+        file_sizes: &HashMap<String, u64>,
         file_path: &str,
         column: &str,
         row_groups: &[usize],
@@ -1715,7 +2144,7 @@ impl ObjectStoreParquetTable {
         };
         let data_type = self.schema.field(field_index).data_type().clone();
         let path = Path::from(file_path);
-        let file_size = self.file_sizes.get(file_path).copied();
+        let file_size = file_sizes.get(file_path).copied();
         let reader = parquet_reader(self.store.clone(), path, file_size);
         let Ok(mut stream_builder) = ParquetRecordBatchStreamBuilder::new(reader).await else {
             return row_groups.iter().map(|&rg| (rg, None)).collect();
@@ -1756,6 +2185,7 @@ impl ObjectStoreParquetTable {
     /// and falls back to min/max (never a false negative).
     async fn build_split_keys(
         &self,
+        file_sizes: &HashMap<String, u64>,
         file_path: &str,
         rg_index: usize,
         column: &str,
@@ -1763,7 +2193,7 @@ impl ObjectStoreParquetTable {
         let field_index = self.schema.index_of(column).ok()?;
         let family = column_key_family(self.schema.field(field_index).data_type())?;
         let path = Path::from(file_path);
-        let file_size = self.file_sizes.get(file_path).copied();
+        let file_size = file_sizes.get(file_path).copied();
         let reader = parquet_reader(self.store.clone(), path, file_size);
         let stream_builder = ParquetRecordBatchStreamBuilder::new(reader).await.ok()?;
         let mask = ProjectionMask::roots(stream_builder.parquet_schema(), [field_index]);
@@ -1826,39 +2256,54 @@ impl TableProvider for ObjectStoreParquetTable {
         // ADR-050 D2 / TD-DFR-1: footer-derived, zero-new-scan column
         // statistics so the planner stops planning blind. Typed min/max value
         // bounds are opt-in (default OFF) — see `df_stats_value_bounds_enabled`.
+        // TD-SPINE-4 lazy footers: whole-table statistics only once every
+        // footer is known — a partial view would understate rows and bounds.
+        // The scan's own (post-prune) statistics are always exact.
+        if !self.footers_complete() {
+            return None;
+        }
+        let splits = self.known_splits();
         let mut stats = statistics_from_splits(
-            &self.splits,
+            &splits,
             &self.schema,
             self.table_name.as_deref(),
             df_stats_value_bounds_enabled(),
             self.stats_trust,
         );
-        Self::apply_deletion_statistics(&self.deletions, &self.splits, &self.splits, &mut stats);
+        Self::apply_deletion_statistics(&self.deletions, &splits, &splits, &mut stats);
         Some(stats)
     }
 
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let target_partitions = state.config().target_partitions();
         let semijoin_cfg = SemijoinConfig::from_env();
         let spec_cfg = SpecPruneConfig::from_env();
+        // TD-SPINE-4: a lazy table resolves the footers of the files the
+        // manifest bounds keep, now that the filters are known; `splits` is
+        // every candidate split (all of them for an eager table).
+        let (splits, file_sizes) = self.scan_inputs(filters).await?;
         // TD-OLAP-3 bloom semi-join + spec SBBF point probes: prefetch per-split
         // Bloom filters (persisted) or join-key sets (fallback) so `prune_splits`
         // can skip splits whose min/max window cannot. No-op when absent.
-        self.prepare_split_keys(filters, semijoin_cfg, spec_cfg)
+        self.prepare_split_keys_over(&splits, &file_sizes, filters, semijoin_cfg, spec_cfg)
             .await;
-        let (pruned, bloom_pruned) = self.prune_splits_with(filters, semijoin_cfg, spec_cfg);
+        let (pruned, bloom_pruned) =
+            self.prune_splits_over(&splits, filters, semijoin_cfg, spec_cfg);
         crate::observability::io_trace::record_bloom_splits_pruned(bloom_pruned as u64);
+        crate::observability::io_trace::record_manifest_files_pruned(
+            self.manifest_pruned_files(filters).len() as u64,
+        );
         // Skip-ratio evidence for the runtime-filter promotion gate
         // (TD-OLAP-3/TD-OLAP-4): candidate vs pruned splits, per query.
         crate::observability::io_trace::record_splits(
-            self.splits.len() as u64,
-            (self.splits.len() - pruned.len()) as u64,
+            splits.len() as u64,
+            (splits.len() - pruned.len()) as u64,
         );
         // Post-prune stats, narrowed to the projection: `partition_statistics`
         // requires the vector to match the exec's PROJECTED schema width.
@@ -1870,14 +2315,14 @@ impl TableProvider for ObjectStoreParquetTable {
                 df_stats_value_bounds_enabled(),
                 self.stats_trust,
             ),
-            projection.map(|p| p.as_slice()),
+            projection,
         );
-        Self::apply_deletion_statistics(&self.deletions, &self.splits, &pruned, &mut scan_stats);
+        Self::apply_deletion_statistics(&self.deletions, &splits, &pruned, &mut scan_stats);
         let exec = ProximaScanExec::builder()
             .schema(self.schema.clone())
             .splits(pruned)
-            .reader(self.reader(filters, spec_cfg))
-            .projection(projection.cloned())
+            .reader(self.reader_over(filters, spec_cfg, &file_sizes))
+            .projection(projection.map(<[usize]>::to_vec))
             .filters(filters.to_vec())
             .limit(limit)
             .collection_name(self.location.clone())
@@ -1887,6 +2332,19 @@ impl TableProvider for ObjectStoreParquetTable {
             .build()?;
         Ok(Arc::new(exec))
     }
+}
+
+/// Σ footer row counts, or `None` when no split carries one.
+fn rows_of(splits: &[FileSplit]) -> Option<u64> {
+    let mut total = 0u64;
+    let mut any = false;
+    for split in splits {
+        if let Some(rows) = split.statistics.row_count {
+            total = total.saturating_add(rows);
+            any = true;
+        }
+    }
+    any.then_some(total)
 }
 
 fn row_group_splits(path: Path, metadata: &ParquetMetaData) -> Vec<FileSplit> {
@@ -2176,8 +2634,10 @@ pub async fn open_object_store_parquet_location(
         return Ok(table);
     }
 
+    // TD-SPINE-4: the registration path defers manifest-selected footers to
+    // `scan()` (kill-switch `PROXIMADB_OLAP_LAZY_FOOTER_DISABLE`).
     let table = Arc::new(
-        ObjectStoreParquetTable::open(location)
+        ObjectStoreParquetTable::open_with(location, tenant, true)
             .await?
             .with_table_name(stats_key)
             .with_stats_trust(stats_trust),
@@ -2221,6 +2681,282 @@ pub(crate) mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         schema
+    }
+
+    fn write_kx_parquet(path: &std::path::Path, ks: &[&str], xs: &[i64]) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("x", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(ks.to_vec())),
+                Arc::new(Int64Array::from(xs.to_vec())),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// Publish every parquet under `{root}/data` as the next metadata version.
+    async fn publish_listed(root: &std::path::Path, snapshot_id: i64) -> String {
+        use proximadb_storage_common::object_store_bridge::{
+            IcebergSnapshotField, ObjectStoreBridge,
+        };
+        let base_url = format!("file://{}", root.display());
+        let bridge = IcebergObjectStoreBridge::from_url(&base_url).unwrap();
+        let field = |id, name: &str, ty: &str| IcebergSnapshotField {
+            id,
+            name: name.into(),
+            type_name: ty.into(),
+            required: true,
+        };
+        bridge
+            .publish_iceberg_table(
+                &Path::from("data"),
+                METADATA_SUBPREFIX,
+                "00000000-0000-0000-0000-000000000002",
+                &format!("{base_url}/data"),
+                &[field(1, "k", "string"), field(2, "x", "long")],
+                snapshot_id,
+                snapshot_id,
+                true,
+            )
+            .await
+            .expect("publish snapshot");
+        base_url
+    }
+
+    async fn count_where(table: ObjectStoreParquetTable, predicate: &str) -> i64 {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let batches = ctx
+            .sql(&format!("SELECT COUNT(*) FROM t WHERE {predicate}"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// TD-SPINE-4: manifest bounds drop whole files before row-group pruning,
+    /// and never a file holding a matching row (boundary values included).
+    #[tokio::test]
+    async fn manifest_bounds_prune_files_but_never_a_matching_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_kx_parquet(&data.join("a.parquet"), &["apple", "berry"], &[1, 2]);
+        write_kx_parquet(&data.join("b.parquet"), &["melon", "peach"], &[100, 101]);
+        let base = publish_listed(tmp.path(), 1).await;
+        let location = format!("{base}/data");
+        let table = ObjectStoreParquetTable::open(&location).await.unwrap();
+        assert_eq!(table.manifest_file_stats.len(), 2, "bounds for both files");
+        let file_of = |name: &str| {
+            table
+                .manifest_file_stats
+                .keys()
+                .find(|k| k.ends_with(name))
+                .cloned()
+                .unwrap()
+        };
+        let (a, b) = (file_of("a.parquet"), file_of("b.parquet"));
+        // Boundary values keep exactly the file that holds them.
+        assert_eq!(
+            table.manifest_pruned_files(&[eq_i64("x", 2)]),
+            HashSet::from([b.clone()])
+        );
+        assert_eq!(
+            table.manifest_pruned_files(&[eq_i64("x", 100)]),
+            HashSet::from([a.clone()])
+        );
+        assert_eq!(table.manifest_pruned_files(&[gt_filter("x", 101)]).len(), 2);
+        assert!(table.manifest_pruned_files(&[gt_filter("x", 1)]).len() <= 1);
+        // End to end the counts are unchanged by pruning.
+        for (predicate, expected) in [
+            ("x = 2", 1),
+            ("x = 100", 1),
+            ("x >= 101", 1),
+            ("x <= 1", 1),
+            ("x > 101", 0),
+            ("k = 'peach'", 1),
+            ("k >= 'berry'", 3),
+            ("k IS NULL", 0),
+        ] {
+            let table = ObjectStoreParquetTable::open(&location).await.unwrap();
+            assert_eq!(count_where(table, predicate).await, expected, "{predicate}");
+        }
+    }
+
+    /// TD-SPINE-4: the second open of an unchanged version is served from the
+    /// manifest cache (proved by deleting the manifest list it would read),
+    /// and a NEW commit is seen by the next open (the LIST still runs).
+    #[tokio::test]
+    async fn manifest_cache_hit_is_identical_and_a_new_commit_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_kx_parquet(&data.join("a.parquet"), &["apple", "berry"], &[1, 2]);
+        let base = publish_listed(tmp.path(), 1).await;
+        let location = format!("{base}/data");
+        let first = ObjectStoreParquetTable::open_for_tenant(&location, Some("t1"))
+            .await
+            .unwrap();
+        let first_splits: Vec<String> = first.splits.iter().map(|s| s.split_id.clone()).collect();
+        // Remove v0's manifest list: only a cache hit can still open v0.
+        let metadata_dir = tmp.path().join(METADATA_SUBPREFIX);
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&metadata_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with("-list.avro") {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, 1);
+        let second = ObjectStoreParquetTable::open_for_tenant(&location, Some("t1"))
+            .await
+            .expect("served from the manifest cache");
+        let second_splits: Vec<String> = second.splits.iter().map(|s| s.split_id.clone()).collect();
+        assert_eq!(
+            first_splits, second_splits,
+            "a hit returns the same selection"
+        );
+        assert_eq!(second.manifest_file_stats.len(), 1);
+        assert_eq!(count_where(second, "x > 0").await, 2);
+        // A new commit (v1 adds b.parquet) is visible on the very next open.
+        write_kx_parquet(&data.join("b.parquet"), &["melon"], &[100]);
+        publish_listed(tmp.path(), 2).await;
+        let third = ObjectStoreParquetTable::open_for_tenant(&location, Some("t1"))
+            .await
+            .unwrap();
+        assert_eq!(third.snapshot_version(), Some(1));
+        assert_eq!(count_where(third, "x > 0").await, 3);
+    }
+
+    /// TD-SPINE-4 lazy footers: through the registration path, a filter
+    /// whose manifest bounds prune K of N files reads N−K footers (the first
+    /// file, the schema source, is read at open and counts once); a filter
+    /// matching every file reads N (negative control); the kill-switch
+    /// restores the eager N. Answers are identical in every mode, and the
+    /// whole-table statistics wait for every footer.
+    #[tokio::test]
+    async fn lazy_footers_skip_files_the_manifest_prunes() {
+        use crate::observability::io_trace;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_kx_parquet(&data.join("a.parquet"), &["apple", "berry"], &[1, 2]);
+        write_kx_parquet(&data.join("b.parquet"), &["melon", "peach"], &[100, 101]);
+        write_kx_parquet(&data.join("c.parquet"), &["plum", "quince"], &[200, 201]);
+        write_kx_parquet(&data.join("d.parquet"), &["sloe", "ugli"], &[300, 301]);
+        let base = publish_listed(tmp.path(), 1).await;
+        let location = format!("{base}/data");
+
+        async fn measure(location: &str, lazy: bool, predicate: &str) -> (i64, u64, u64) {
+            // SAFETY: nextest runs each test in its own process; the switch is
+            // read per open, single-threaded here.
+            unsafe {
+                if lazy {
+                    std::env::remove_var(LAZY_FOOTER_DISABLE_ENV);
+                } else {
+                    std::env::set_var(LAZY_FOOTER_DISABLE_ENV, "1");
+                }
+            }
+            let predicate = predicate.to_string();
+            let location = location.to_string();
+            io_trace::scope(async move {
+                let ctx = SessionContext::new();
+                register_object_store_parquet_location(
+                    &ctx,
+                    "t",
+                    &location,
+                    None,
+                    proximadb_data_model::StatsTrust::Trusted,
+                )
+                .await
+                .unwrap();
+                let batches = ctx
+                    .sql(&format!("SELECT COUNT(*) FROM t WHERE {predicate}"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let count = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0);
+                let snap = io_trace::snapshot().expect("snapshot inside scope");
+                (count, snap.parquet_footer_reads, snap.manifest_files_pruned)
+            })
+            .await
+        }
+
+        // (predicate, rows, footers read lazily, files pruned)
+        for (predicate, rows, lazy_footers, pruned) in [
+            // Keeps only the first file: K = 3 pruned, N − K = 1 footer.
+            ("x <= 2", 2, 1, 3),
+            // Keeps only the last: its footer plus the schema source.
+            ("x >= 300", 2, 2, 3),
+            ("x > 150", 4, 3, 2),
+            // Negative control: every file matches.
+            ("x > 0", 8, 4, 0),
+        ] {
+            let (lazy_rows, lazy_reads, lazy_pruned) = measure(&location, true, predicate).await;
+            let (eager_rows, eager_reads, eager_pruned) =
+                measure(&location, false, predicate).await;
+            assert_eq!(lazy_rows, rows, "{predicate}: lazy answer");
+            assert_eq!(eager_rows, rows, "{predicate}: eager answer");
+            assert_eq!(lazy_reads, lazy_footers, "{predicate}: lazy footer reads");
+            assert_eq!(
+                eager_reads, 4,
+                "{predicate}: the kill-switch reads every footer"
+            );
+            assert_eq!(lazy_pruned, pruned, "{predicate}");
+            assert_eq!(eager_pruned, pruned, "{predicate}");
+        }
+
+        // Whole-table statistics wait for every footer, then equal the eager ones.
+        unsafe { std::env::remove_var(LAZY_FOOTER_DISABLE_ENV) };
+        let lazy = ObjectStoreParquetTable::open_with(&location, None, true)
+            .await
+            .unwrap();
+        let eager = ObjectStoreParquetTable::open(&location).await.unwrap();
+        assert!(!lazy.footers_complete());
+        assert_eq!(lazy.estimated_rows(), None);
+        assert_eq!(lazy.aggregate_numeric_bounds("x"), None);
+        assert!(lazy.statistics().is_none());
+        assert_eq!(lazy.schema(), eager.schema(), "same planning schema");
+        let lazy = Arc::new(lazy);
+        let ctx = SessionContext::new();
+        ctx.register_table("t", lazy.clone()).unwrap();
+        ctx.sql("SELECT COUNT(*) FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(lazy.footers_complete());
+        assert_eq!(lazy.estimated_rows(), eager.estimated_rows());
+        assert_eq!(lazy.split_count(), eager.split_count());
+        assert_eq!(
+            lazy.aggregate_numeric_bounds("x"),
+            eager.aggregate_numeric_bounds("x")
+        );
+        assert_eq!(lazy.statistics(), eager.statistics());
     }
 
     fn gt_filter(column: &str, value: i64) -> Expr {
@@ -3021,7 +3757,7 @@ pub(crate) mod tests {
         let location = format!("file://{}", tmp.path().display());
         let table = ObjectStoreParquetTable::open(&location).await.unwrap();
         let sk = table
-            .build_split_keys(&table.splits[0].file_path, 0, "k")
+            .build_split_keys(&table.file_sizes, &table.splits[0].file_path, 0, "k")
             .await
             .expect("keys read for the Int64 column");
         assert_eq!(sk.family, KeyFamily::Int);

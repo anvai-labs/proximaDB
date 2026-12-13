@@ -6,17 +6,32 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage = "https://github.com/anvai-labs/proximaDB"
 description = "ProximaDB schema migration tool"
 
 [[bin]]
 name = "proximadb-migrate"
 path = "src/main.rs"
 
+[features]
+# Object-store catalogs (`metadata_url` on S3/Azure/GCS) need the same backends
+# the server was built with; forwarded like proximadb-server's.
+aws = ["proximadb/aws"]
+azure = ["proximadb/azure"]
+gcp = ["proximadb/gcp"]
+cloud-full = ["aws", "azure", "gcp"]
+
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+# `rekey-collections` opens the server's catalog exactly as the server does.
 proximadb = { path = "../../", default-features = false }
+clap.workspace = true
 tokio.workspace = true
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true
+proximadb-data-model.workspace = true
+
+[lints]
+workspace = true

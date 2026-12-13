@@ -12,7 +12,7 @@ slices (kv/optimization/strategy/tenant). Status: **Partial (reconciled 2026-10-
 `IndexMaintenance` in `crates/foundation/proximadb-index-traits` (A1). Open: the
 `proximadb-quantized-distance` crate (not present); the A2 query-envelope decision and per-engine DIP
 adoption (15 `crate::index` storage up-edges remain); and the `IndexLifecycle` trait. Sequencing
-continues in link:ROOT_CRATE_DECOMPOSITION_SLICE_D_PORT_INVERSION_2026_06_26.adoc[Slice D] (overlap:
+continues in link:../history/planning/ROOT_CRATE_DECOMPOSITION_SLICE_D_PORT_INVERSION_2026_06_26.adoc[Slice D] (overlap:
 port design here, sequencing there). The contracts below are the review artifact engine sessions
 align to; exact signatures/LOC are finalized against code at
 implementation time (the figures here come from a read-only review and are design inputs,

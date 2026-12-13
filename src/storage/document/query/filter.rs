@@ -426,6 +426,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_jsonpath_functions_remain_supported() {
+        let evaluator = FilterEvaluator::new();
+        let doc = tree(vec![(
+            "metadata",
+            ProximaValue::Jsonb(serde_json::json!({
+                "tags": ["alpha", "beta", null],
+                "items": [{"name": "alpha"}, {"name": "beta"}],
+            })),
+        )]);
+        assert_eq!(
+            evaluator.extract_path_value(&doc, "$.metadata.tags.length()"),
+            Some(ProximaValue::Int64(3))
+        );
+        for path in [
+            "$.metadata.items[?(@.name ~= '^al')].name",
+            "$.metadata.items[?(@.name size 5)].name",
+        ] {
+            assert_eq!(
+                evaluator.extract_path_value(&doc, path),
+                Some(ProximaValue::String("alpha".into())),
+                "{path}",
+            );
+        }
+    }
+
+    #[test]
     fn test_jsonb_filtering() {
         let evaluator = FilterEvaluator::new();
         let original = serde_json::json!({"priority": "high", "active": true});

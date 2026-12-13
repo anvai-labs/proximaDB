@@ -62,7 +62,7 @@ use crate::schema::{apply_evolution, validate_schema};
 use crate::{
     Catalog, CatalogHealth, CatalogIndex, CatalogMlopsAssetExt, CatalogNamespace,
     CatalogPartitionSpec, CatalogSchemaEvolution, CatalogSortOrder, CatalogTableSchema,
-    CatalogTableStatistics, TableIdentifier,
+    CatalogTableStatistics, TableIdentifier, TablePropertyWrite,
 };
 
 /// Plain Rust configuration for the native catalog.
@@ -153,7 +153,8 @@ pub struct NativeCatalog {
     /// Serializes cold control-plane model registry read-modify-write commands.
     /// This avoids lost alias/evidence updates without touching the serving
     /// data path.
-    mlops_mutation_lock: Mutex<()>,
+    // Serializes property writes with name reuse on the owning Native catalog.
+    table_lifecycle_lock: Mutex<()>,
     /// u64 lets the allocator report u32 exhaustion instead of wrapping.
     account_floor: AtomicU64,
     /// ADR-031 Phase 4a: transient namespace-key → u16 map, so every collection
@@ -292,6 +293,112 @@ enum ScanMode {
     Lenient,
 }
 
+/// Directory, relative to the catalog's root, that holds the native catalog's
+/// own control files: the durable `object_id` index and object files, the
+/// account registry, the identity high-water mark and the migration marker.
+/// Every `*_rel()` below that names it composes it from this constant.
+///
+/// These are the server's own records, not a tenant's: a key under this
+/// directory names no tenant (TD-METERDIR-1 step 12).
+pub const SYSTEM_CATALOG_DIR: &str = "_syscat";
+
+/// `true` when `key`, taken relative to the catalog's root, lies under
+/// [`SYSTEM_CATALOG_DIR`] — the inverse of the `*_rel()` builders that name
+/// it. Matches on a segment boundary: `_syscat` exactly, or `_syscat/…`, so
+/// `_syscatalog/x` is not under it.
+pub fn is_system_catalog_key(key: &str) -> bool {
+    key.strip_prefix(SYSTEM_CATALOG_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Directory, relative to the catalog's root, of the native catalog's
+/// name-keyed metadata: the namespace index, the legacy table files under
+/// `metadata/tables/{namespace}/{table}.json`, and the pre-rename object
+/// index. Every builder below that names it composes it from this constant.
+///
+/// Like [`SYSTEM_CATALOG_DIR`], these are the server's own records and name
+/// no tenant (TD-METERDIR-1 step 12).
+pub const NATIVE_METADATA_DIR: &str = "metadata";
+
+/// `true` when `key`, taken relative to the catalog's root, is one of the
+/// native catalog's own files: under [`SYSTEM_CATALOG_DIR`] or under
+/// [`NATIVE_METADATA_DIR`], each on a segment boundary. The inverse of every
+/// `*_rel()` builder in this file.
+pub fn is_native_catalog_key(key: &str) -> bool {
+    [SYSTEM_CATALOG_DIR, NATIVE_METADATA_DIR].iter().any(|dir| {
+        key.strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+#[cfg(test)]
+mod system_catalog_key_tests {
+    use super::*;
+
+    /// The builders name the directory; the inverse reads every one of them
+    /// back, and refuses a near miss.
+    #[test]
+    fn every_system_catalog_key_reads_back_through_the_inverse() {
+        for rel in [
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::object_file_rel(u64::MAX),
+            NativeCatalog::objects_dir_rel(),
+            NativeCatalog::migration_marker_rel(),
+            NativeCatalog::account_registry_rel(),
+            NativeCatalog::identity_high_water_rel(),
+        ] {
+            assert!(is_system_catalog_key(&rel), "{rel}");
+        }
+        // The pre-rename index location is not under it.
+        assert_eq!(
+            NativeCatalog::legacy_object_index_rel(),
+            "metadata/object_index.json"
+        );
+        assert!(!is_system_catalog_key(
+            &NativeCatalog::legacy_object_index_rel()
+        ));
+        // The name-keyed files are the catalog's own too, through the wider inverse.
+        assert_eq!(NATIVE_METADATA_DIR, "metadata");
+        for own in [
+            NativeCatalog::legacy_object_index_rel(),
+            NativeCatalog::namespace_index_rel(),
+            NativeCatalog::table_metadata_rel(&crate::TableIdentifier::new(
+                vec!["default".to_string()],
+                "orders",
+            )),
+            NativeCatalog::tables_dir_rel(&["a".to_string(), "b".to_string()]),
+            NativeCatalog::object_index_rel(),
+            NativeCatalog::account_registry_rel(),
+        ] {
+            assert!(is_native_catalog_key(&own), "{own}");
+        }
+        assert!(is_native_catalog_key(NATIVE_METADATA_DIR));
+        assert!(is_native_catalog_key("metadata/tables/default/orders.json"));
+        for no in [
+            "",
+            "metadatax",
+            "metadat",
+            "data/t/metadata/x",
+            "_syscatx",
+            "/metadata/x",
+        ] {
+            assert!(!is_native_catalog_key(no), "{no:?}");
+        }
+        assert!(is_system_catalog_key(SYSTEM_CATALOG_DIR));
+        assert!(is_system_catalog_key("_syscat/objects/1.json"));
+        for no in [
+            "",
+            "_syscatx",
+            "_syscatalog/x",
+            "_sysca",
+            "metadata/_syscat/x",
+            "data/t/_syscat/shard/x",
+        ] {
+            assert!(!is_system_catalog_key(no), "{no:?}");
+        }
+    }
+}
+
 impl NativeCatalog {
     /// ADR-031 / TD-181: mint a catalog `object_id` from the single system-wide
     /// sequence. Allocates a fresh id when `existing` is `None`; otherwise adopts
@@ -317,12 +424,10 @@ impl NativeCatalog {
                 let id = self.object_id_allocator.allocate();
                 self.identity_hw_object.fetch_max(id, Ordering::Relaxed);
                 // TD-PATH-2 reserved-id guard: the high-water is raised in-memory above
-                // the minted id; the sidecar persists at the next durability
-                // point. A crash between mint and that write CAN re-issue the
-                // id — the create path builds directories BEFORE the catalog
-                // commit — so this window is REAL and UNBOUND. Full
-                // reservation persistence (sidecar write at mint time) is the
-                // open design item.
+                // the minted id. Every caller persists the sidecar before the
+                // id is used: `allocate_object_id` (whose id names storage
+                // before any table file records it) before it returns, and
+                // the create paths before they write the metadata carrying it.
                 id
             }
         }
@@ -347,7 +452,7 @@ impl NativeCatalog {
         let ns = self.get_namespace(&identifier.namespace).await?;
         if let Some(account) = ns.account_id.as_deref() {
             self.mint_stable_identity(account, &identifier.namespace.join("."), schema)
-                .await;
+                .await?;
         }
         Ok(())
     }
@@ -443,8 +548,12 @@ impl NativeCatalog {
         namespace_key: &str,
         existing_ns: Option<u16>,
         existing_coll: Option<u32>,
-    ) -> Option<(u32, u16, u32)> {
-        let account = self.account_u32(account_str).await?; // None → legacy
+    ) -> Result<Option<(u32, u16, u32)>> {
+        // `None` → no account → legacy. A registry write that fails is an
+        // error, never a silent fall back to the legacy path.
+        let Some(account) = self.ensure_account_u32(account_str).await? else {
+            return Ok(None);
+        };
         // TD-PATH-2: a fresh process's per-scope allocators start at 1, so a
         // scope whose tables never loaded this run would re-mint from 1 —
         // possibly a DROPPED collection's id (its `accounts/{a}/{n}/{c}` root
@@ -476,13 +585,10 @@ impl NativeCatalog {
         let coll = existing_coll.unwrap_or_else(|| self.stable_ids.mint_collection_id(account, ns));
         self.identity_hw_collection
             .fetch_max(coll, Ordering::Relaxed);
-        // Durable before the caller can stamp the id onto a schema. A failed
-        // write degrades to today's behavior (the created table's own metadata
-        // still records the id), never worse.
-        if let Err(error) = self.persist_identity_high_water().await {
-            warn!("identity high-water sidecar write failed: {error}");
-        }
-        Some((account, ns, coll))
+        // In memory only: each caller persists the high-water before the ids
+        // are used (the pre-mints before they return, fail closed; the create
+        // paths before they write the metadata carrying them).
+        Ok(Some((account, ns, coll)))
     }
 
     /// ADR-031 Phase 4a: mint the per-scope typed identity (`stable_namespace_id`
@@ -498,7 +604,7 @@ impl NativeCatalog {
         account_str: &str,
         namespace_key: &str,
         schema: &mut CatalogTableSchema,
-    ) {
+    ) -> Result<()> {
         if let Some((_acct, ns, coll)) = self
             .resolve_typed_triple(
                 account_str,
@@ -506,11 +612,12 @@ impl NativeCatalog {
                 schema.stable_namespace_id,
                 schema.stable_collection_id,
             )
-            .await
+            .await?
         {
             schema.stable_namespace_id = Some(ns);
             schema.stable_collection_id = Some(coll);
         }
+        Ok(())
     }
 
     /// ADR-031 Phase 4a: recover the per-scope allocator floors from a loaded
@@ -599,7 +706,7 @@ impl NativeCatalog {
             stable_ids: crate::id_allocator::CatalogIdService::new(),
             account_registry: DashMap::new(),
             account_registry_write_lock: Mutex::new(()),
-            mlops_mutation_lock: Mutex::new(()),
+            table_lifecycle_lock: Mutex::new(()),
             account_floor: AtomicU64::new(1),
             namespace_registry: DashMap::new(),
             namespace_floor: AtomicU32::new(1),
@@ -751,9 +858,10 @@ impl NativeCatalog {
             Ok(None) => {
                 debug!("No existing namespaces found at {rel}");
             }
-            Err(e) => {
-                warn!("Error loading namespaces: {}", e);
-            }
+            // Only NotFound (Ok(None)) is an empty catalog. Skipping an
+            // unavailable index would hide misplaced collections and let
+            // subsequent namespace writes overwrite the original index.
+            Err(e) => return Err(e.context("loading the native namespace index")),
         }
 
         Ok(())
@@ -843,12 +951,12 @@ impl NativeCatalog {
     // restarts (a drift would silently relocate every typed-path object).
 
     fn account_registry_rel() -> String {
-        "_syscat/account_registry.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/account_registry.json")
     }
 
     /// TD-PATH-2: durable identity high-water sidecar path.
     fn identity_high_water_rel() -> String {
-        "_syscat/identity_high_water.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/identity_high_water.json")
     }
 
     /// Snapshot the identity high-water atomics to the sidecar. Called on
@@ -1060,7 +1168,7 @@ impl NativeCatalog {
                 .collect()
         };
         for ns in namespaces {
-            for name in self.io_list_json_stems(&Self::tables_dir_rel(&ns)).await {
+            for name in self.io_list_json_stems(&Self::tables_dir_rel(&ns)).await? {
                 let id = TableIdentifier::new(ns.clone(), name);
                 if let Some(meta) = read_meta!(&Self::table_metadata_rel(&id)) {
                     self.fold_identity_high_water(&meta.schema);
@@ -1073,7 +1181,7 @@ impl NativeCatalog {
 
         // 2) Oid-keyed authority files (flat, not namespace-partitioned). Recover
         // identity from each self-describing file; dedupe against the legacy scan.
-        for stem in self.io_list_json_stems(&Self::objects_dir_rel()).await {
+        for stem in self.io_list_json_stems(&Self::objects_dir_rel()).await? {
             let Ok(oid) = stem.parse::<u64>() else {
                 continue; // not an oid file (e.g. _migration.json lives elsewhere)
             };
@@ -1119,20 +1227,24 @@ impl NativeCatalog {
         self.save_object_index().await
     }
 
-    /// Repoint a table's identity across a rename (oid is stable), then persist.
-    async fn index_rename_table(
-        &self,
-        oid: u64,
-        from: &TableIdentifier,
-        to: &TableIdentifier,
-    ) -> Result<()> {
-        {
-            let mut by_name = self.object_name_index.write().await;
-            by_name.remove(&from.to_fqn());
-            by_name.insert(to.to_fqn(), oid);
+    /// Repoint both in-memory indexes together. The caller persists the
+    /// change, or reverses it under the table lifecycle lock on failure.
+    async fn repoint_table_indexes(&self, oid: u64, from: &TableIdentifier, to: &TableIdentifier) {
+        let mut by_name = self.object_name_index.write().await;
+        let mut by_id = self.object_id_index.write().await;
+        by_name.remove(&from.to_fqn());
+        by_name.insert(to.to_fqn(), oid);
+        by_id.insert(oid, to.clone());
+    }
+
+    /// An oid-only table has no name shadow to remove. A failed delete of
+    /// an existing shadow, however, leaves a second entry in list_tables.
+    async fn remove_rename_shadow(&self, id: &TableIdentifier) -> Result<()> {
+        let path = Self::table_metadata_rel(id);
+        if !self.io_remove_file(&path).await && self.io_exists(&path).await? {
+            return Err(anyhow!("could not remove table metadata at '{path}'"));
         }
-        self.object_id_index.write().await.insert(oid, to.clone());
-        self.save_object_index().await
+        Ok(())
     }
 
     // ── Relative path helpers ──────────────────────────────────────────────
@@ -1143,7 +1255,7 @@ impl NativeCatalog {
 
     /// Relative key for the namespace index.
     fn namespace_index_rel() -> String {
-        "metadata/namespaces.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/namespaces.json")
     }
 
     /// TD-181 P1: relative key for the durable table object_id index. Colocated
@@ -1152,14 +1264,14 @@ impl NativeCatalog {
     /// subtree. See [`legacy_object_index_rel`](Self::legacy_object_index_rel)
     /// for the pre-rename location read as a migration fallback.
     fn object_index_rel() -> String {
-        "_syscat/index.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/index.json")
     }
 
     /// TD-181 P1: the pre-rename index location (`metadata/object_index.json`),
     /// read once as a fallback so an existing catalog migrates its index to the
     /// canonical `_syscat/` location without a rebuild scan.
     fn legacy_object_index_rel() -> String {
-        "metadata/object_index.json".to_string()
+        format!("{NATIVE_METADATA_DIR}/object_index.json")
     }
 
     /// TD-181 P3 (S2a): relative key for an object_id-keyed table metadata file.
@@ -1167,18 +1279,18 @@ impl NativeCatalog {
     /// globally-unique `object_id`, so identical names across tenants never
     /// collide. `list_tables` resolves names through the durable index (S2b).
     fn object_file_rel(object_id: u64) -> String {
-        format!("_syscat/objects/{object_id}.json")
+        format!("{SYSTEM_CATALOG_DIR}/objects/{object_id}.json")
     }
 
     /// TD-181 P3: directory holding the oid-keyed object files, scanned to rebuild
     /// the durable index (so oid-only tables with no legacy shadow are recovered).
     fn objects_dir_rel() -> String {
-        "_syscat/objects".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/objects")
     }
 
     /// TD-181 P3 (S2a): relative key for the layout migration marker.
     fn migration_marker_rel() -> String {
-        "_syscat/_migration.json".to_string()
+        format!("{SYSTEM_CATALOG_DIR}/_migration.json")
     }
 
     /// TD-181 P3 (S2a): presence-based, default-OFF gate for object_id-keyed
@@ -1208,7 +1320,7 @@ impl NativeCatalog {
     /// Relative key for a table's metadata.
     fn table_metadata_rel(identifier: &TableIdentifier) -> String {
         format!(
-            "metadata/tables/{}/{}.json",
+            "{NATIVE_METADATA_DIR}/tables/{}/{}.json",
             identifier.namespace.join("/"),
             identifier.name
         )
@@ -1229,7 +1341,7 @@ impl NativeCatalog {
 
     /// Relative key prefix for a namespace's tables directory.
     fn tables_dir_rel(namespace: &[String]) -> String {
-        format!("metadata/tables/{}", namespace.join("/"))
+        format!("{NATIVE_METADATA_DIR}/tables/{}", namespace.join("/"))
     }
 
     // ── Backend-dispatching I/O helpers ────────────────────────────────────
@@ -1357,7 +1469,9 @@ impl NativeCatalog {
     /// Whether a key exists.
     async fn io_exists(&self, rel: &str) -> Result<bool> {
         match &self.fs {
-            None => Ok(self.local_path(rel).exists()),
+            None => fs::try_exists(self.local_path(rel))
+                .await
+                .map_err(|e| anyhow!("catalog exists {rel}: {e}")),
             Some(fs) => fs
                 .exists(&self.fs_url(rel))
                 .await
@@ -1393,33 +1507,90 @@ impl NativeCatalog {
         }
     }
 
-    /// List the `.json` file stems directly under a key prefix.
-    async fn io_list_json_stems(&self, rel: &str) -> Vec<String> {
+    /// Object-store list entries use canonical schemes. S3 and Azure also
+    /// encode the key through `object_store::path::Path`; GCS uses it verbatim.
+    /// Local listings are already direct and may resolve a relative root.
+    fn object_listing_parent(url: &str) -> Option<String> {
+        let (scheme, path) = url.split_once("://")?;
+        let (bucket, key) = path.split_once('/')?;
+        let canonical = match scheme {
+            "file" => return None,
+            "s3" | "s3a" => "s3",
+            "az" | "azure" | "abfs" | "adls" => "az",
+            "gs" | "gcs" => return Some(format!("gs://{path}")),
+            _ => return Some(url.to_owned()),
+        };
+        let key = object_store::path::Path::from(key);
+        Some(format!("{canonical}://{bucket}/{key}"))
+    }
+
+    /// List JSON stems. An unavailable root is not an empty namespace.
+    async fn io_list_json_stems(&self, rel: &str) -> Result<Vec<String>> {
         let mut stems = Vec::new();
         match &self.fs {
             None => {
-                if let Ok(mut entries) = fs::read_dir(self.local_path(rel)).await {
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let path = entry.path();
-                        if path.extension().is_some_and(|ext| ext == "json")
-                            && let Some(stem) = path.file_stem()
-                        {
-                            stems.push(stem.to_string_lossy().to_string());
-                        }
+                let mut entries = match fs::read_dir(self.local_path(rel)).await {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stems),
+                    Err(error) => return Err(error.into()),
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "json")
+                        && let Some(stem) = path.file_stem()
+                    {
+                        stems.push(stem.to_string_lossy().to_string());
                     }
                 }
             }
             Some(fs) => {
-                if let Ok(entries) = fs.list(&self.fs_url(rel)).await {
-                    for entry in entries {
-                        if let Some(stem) = entry.name.strip_suffix(".json") {
-                            stems.push(stem.to_string());
-                        }
+                let url = self.fs_url(rel);
+                let entries = match fs.list(&url).await {
+                    Ok(entries) => entries,
+                    Err(FilesystemError::NotFound(_)) => return Ok(stems),
+                    Err(FilesystemError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(stems);
                     }
+                    Err(error) => return Err(error.into()),
+                };
+                // Cloud list is recursive and returns just the basename in
+                // `name`. Keep only direct children of the requested directory.
+                let parent = Self::object_listing_parent(&url);
+                for entry in entries {
+                    if let Some(expected) = &parent
+                        && !entry
+                            .url
+                            .rsplit_once('/')
+                            .is_some_and(|(dir, _)| dir == url || dir == expected)
+                    {
+                        continue;
+                    }
+                    let mut name = entry.name;
+                    if entry.metadata.is_directory || !name.ends_with(".json") {
+                        continue;
+                    }
+                    // S3 and Azure list the encoded object key. Undo exactly
+                    // one layer before get_table encodes the logical name again.
+                    // GCS and local listings already contain the raw name.
+                    if entry.url.starts_with("s3://") || entry.url.starts_with("az://") {
+                        use object_store::path::Path;
+                        let decoded = Path::from_url_path(&name)
+                            .map_err(|e| anyhow!("invalid catalog object name '{name}': {e}"))?;
+                        anyhow::ensure!(
+                            decoded.parts_count() == 1
+                                && Path::from(decoded.as_ref()).as_ref() == name,
+                            "noncanonical catalog object name '{name}'"
+                        );
+                        name = decoded.into();
+                    }
+                    name.truncate(name.len() - ".json".len());
+                    stems.push(name);
                 }
             }
         }
-        stems
+        Ok(stems)
     }
 
     /// Backend reachability check for health reporting.
@@ -1541,6 +1712,52 @@ impl NativeCatalog {
         self.tables.write().await.insert(key, meta.clone());
 
         Ok(meta)
+    }
+
+    async fn write_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+        expected_collection_id: Option<u64>,
+    ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        if !self.table_exists(identifier).await? {
+            return Err(anyhow!("Table '{}' not found", identifier));
+        }
+        let mut meta: TableMetadata = if expected_collection_id.is_some() {
+            // A reader that opened the previous row before replacement can
+            // still fill the cache afterward. The write check needs authority.
+            let bytes = self
+                .read_table_bytes(identifier)
+                .await?
+                .ok_or_else(|| anyhow!("Table '{identifier}' not found"))?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            self.load_table(identifier).await?
+        };
+        if let Some(expected) = expected_collection_id {
+            anyhow::ensure!(
+                meta.schema
+                    .properties
+                    .get(crate::table_properties::COLLECTION_ID_PROPERTY)
+                    == Some(&expected.to_string()),
+                "table '{identifier}' no longer has collection ID {expected}"
+            );
+        }
+        meta.schema
+            .properties
+            .insert(key.to_string(), value.to_string());
+        self.save_table(&meta).await?;
+
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+
+        debug!(
+            "Set property {} on table {} of catalog {}",
+            key, identifier, self.name
+        );
+        Ok(())
     }
 
     /// Save table metadata to storage
@@ -1695,7 +1912,14 @@ impl crate::CatalogAuthority for NativeCatalog {
     async fn allocate_object_id(&self) -> Result<u64> {
         // Collection lifecycle and ordinary catalog DDL must draw from one
         // authority. The later create_table adopts this id via mint_object_id.
-        Ok(self.mint_object_id(None))
+        let id = self.mint_object_id(None);
+        // Durable before the id is used: the collection create path builds
+        // storage under it before any table file records it, so a restart in
+        // that window must not re-issue it. Fail closed: an id whose
+        // reservation is not durable is never handed out. Cost: one sidecar
+        // write (tmp write + fsync + rename) per allocation.
+        self.persist_identity_high_water().await?;
+        Ok(id)
     }
 
     async fn mint_collection_typed_identity(
@@ -1706,10 +1930,31 @@ impl crate::CatalogAuthority for NativeCatalog {
         // Phase 4c pre-mint: a fresh typed triple (no existing values) via the
         // shared `resolve_typed_triple`. The caller stamps it onto the schema
         // before create_table, whose `mint_stable_identity` then preserves it
-        // (idempotent — no double-mint).
-        Ok(self
+        // (idempotent — no double-mint). It names a typed storage root before
+        // any table file records it, so it is durable before it is returned
+        // (fail closed).
+        let triple = self
             .resolve_typed_triple(account, namespace_key, None, None)
-            .await)
+            .await?;
+        if triple.is_some() {
+            self.persist_identity_high_water().await?;
+        }
+        Ok(triple)
+    }
+
+    async fn allocate_collection_identity(
+        &self,
+        account: &str,
+        namespace_key: &str,
+    ) -> Result<(u64, Option<(u32, u16, u32)>)> {
+        // Both ids in one sidecar write (fail closed): one tmp write + fsync +
+        // rename per create, instead of one per id.
+        let object_id = self.mint_object_id(None);
+        let triple = self
+            .resolve_typed_triple(account, namespace_key, None, None)
+            .await?;
+        self.persist_identity_high_water().await?;
+        Ok((object_id, triple))
     }
 
     async fn account_id_u32(&self, account: &str) -> Result<Option<u32>> {
@@ -1896,6 +2141,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         schema: CatalogTableSchema,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Validate schema
         // ADR-077 M1: normalize BEFORE validating. A creation path may legitimately
         // hand us a UNIQUE recorded only in the projection — `CREATE TABLE … UNIQUE(x)`
@@ -1957,6 +2203,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         schema: CatalogTableSchema,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut schema = schema;
         crate::schema::normalize_identity(&mut schema);
         validate_schema(&schema)?;
@@ -2031,6 +2278,7 @@ impl Catalog for NativeCatalog {
     }
 
     async fn drop_table(&self, identifier: &TableIdentifier, purge: bool) -> Result<bool> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // TD-PATH-2: persist the high-water BEFORE removing anything — the
         // dropped table's file is the only other record of its ids once the
         // index entry goes, and this process may hold mints (object-only:
@@ -2097,7 +2345,7 @@ impl Catalog for NativeCatalog {
         let mut out: Vec<TableIdentifier> = Vec::new();
         for name in self
             .io_list_json_stems(&Self::tables_dir_rel(namespace))
-            .await
+            .await?
         {
             let id = TableIdentifier::new(namespace.to_vec(), name);
             if seen.insert(id.to_fqn()) {
@@ -2150,32 +2398,132 @@ impl Catalog for NativeCatalog {
         Ok(meta.schema)
     }
 
-    async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
-        // Load existing table
-        let mut meta = self.load_table(from).await?;
+    async fn publish_projection(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: u64,
+        collection_id: Option<&str>,
+        projection: crate::CatalogProjection,
+    ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        let mut row = self.load_table(identifier).await?;
+        crate::schema::publish_projection_if_current(
+            &mut row.schema,
+            object_id,
+            collection_id,
+            projection,
+        )?;
+        self.save_table(&row).await?;
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+        Ok(())
+    }
 
-        // Check destination doesn't exist
+    async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
+        self.rename_table_with_schema(from, to, None).await
+    }
+
+    async fn rename_table_with_schema(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        replacement: Option<CatalogTableSchema>,
+    ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        let original = self.load_table(from).await?;
         if self.table_exists(to).await? {
             return Err(anyhow!("Table '{}' already exists", to));
         }
 
-        // Update metadata
-        meta.identifier = to.into();
-        meta.schema.name = to.name.clone();
-        meta.updated_at = proximadb_kernel::time::now_unix_ms();
-
-        // Save to new location
-        self.save_table(&meta).await?;
-
-        // ADR-031 O1 + TD-181 P1: object_id is preserved across rename
-        // (metadata-only); repoint the reverse + forward index to the new
-        // identifier and persist. The new copy is already on disk (authority).
-        if let Some(oid) = meta.schema.object_id {
-            self.index_rename_table(oid, from, to).await?;
+        let mut moved = original.clone();
+        moved.identifier = to.into();
+        if let Some(mut schema) = replacement {
+            anyhow::ensure!(
+                schema.object_id == original.schema.object_id,
+                "source table changed during rename"
+            );
+            crate::schema::normalize_identity(&mut schema);
+            validate_schema(&schema)?;
+            self.mint_table_identity(to, &mut schema);
+            self.persist_identity_high_water().await?;
+            moved.schema = schema;
         }
+        if from.namespace != to.namespace
+            && moved.schema.stable_namespace_id.is_some()
+            && let Some(account) = self.get_namespace(&to.namespace).await?.account_id
+        {
+            // Native namespaces are recovered lazily on first row read.
+            // Seed the destination from an existing sibling before minting
+            // a logical namespace id. Physical paths stay in the layout.
+            let namespace_key = to.namespace.join(".");
+            if !self.namespace_registry.contains_key(&namespace_key) {
+                for sibling in self.list_tables(&to.namespace).await? {
+                    if self
+                        .load_table(&sibling)
+                        .await?
+                        .schema
+                        .stable_namespace_id
+                        .is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+            if let Some((_, namespace_id, _)) = self
+                .resolve_typed_triple(
+                    &account,
+                    &namespace_key,
+                    None,
+                    moved.schema.stable_collection_id,
+                )
+                .await?
+            {
+                moved.schema.stable_namespace_id = Some(namespace_id);
+                self.persist_identity_high_water().await?;
+            }
+        }
+        moved.schema.name = to.name.clone();
+        moved.updated_at = proximadb_kernel::time::now_unix_ms();
 
-        // Delete old location (best-effort; the new copy is already persisted).
-        self.io_remove_file(&Self::table_metadata_rel(from)).await;
+        // Publish the new authority before removing the old shadow. Even
+        // save_table can fail part-way through a dual write.
+        let mut index_write_attempted = false;
+        let result: Result<()> = async {
+            self.save_table(&moved).await?;
+            if let Some(oid) = moved.schema.object_id {
+                self.repoint_table_indexes(oid, from, to).await;
+                // A remote write can commit even if its acknowledgement is lost.
+                index_write_attempted = true;
+                self.save_object_index().await?;
+            }
+            self.remove_rename_shadow(from).await
+        }
+        .await;
+        if let Err(error) = result {
+            if let Some(oid) = original.schema.object_id {
+                self.repoint_table_indexes(oid, to, from).await;
+            }
+            self.tables.write().await.remove(&to.to_fqn());
+            self.cache.invalidate_table_in_catalog(&self.name, to);
+
+            // Restore the original self-describing oid authority as well as
+            // its shadow before deleting the destination. Never discard the
+            // surviving copy if restoration itself fails.
+            let rollback: Result<()> = async {
+                self.save_table(&original).await?;
+                if index_write_attempted {
+                    self.save_object_index().await?;
+                }
+                self.remove_rename_shadow(to).await
+            }
+            .await;
+            if let Err(restore) = rollback {
+                return Err(anyhow!(
+                    "rename '{from}' -> '{to}' failed: {error:#}; rollback failed: {restore:#}"
+                ));
+            }
+            return Err(anyhow!("rename '{from}' -> '{to}' rolled back: {error:#}"));
+        }
 
         // Update in-memory cache
         self.tables.write().await.remove(&from.to_fqn());
@@ -2196,6 +2544,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         evolution: CatalogSchemaEvolution,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         // Apply evolution
@@ -2222,6 +2571,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         primary: Option<crate::CatalogPrimaryPod>,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Read-modify-write the per-table metadata. Mirrors the
         // evolve_schema pattern: load (cache or disk), mutate, persist,
         // invalidate. The `updated_at` bump matters so downstream
@@ -2240,6 +2590,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         layouts: Vec<crate::CatalogStorageLayout>,
     ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         // Read-modify-write the per-table metadata, mirroring set_primary_pod:
         // load (cache or disk), replace storage_layouts, persist, invalidate.
         // A physical/publication attribute → no schema_version bump. The
@@ -2259,7 +2610,7 @@ impl Catalog for NativeCatalog {
         expected_revision: u64,
         mutation: crate::mlops::CatalogModelRegistryMutation,
     ) -> Result<CatalogTableSchema> {
-        let _guard = self.mlops_mutation_lock.lock().await;
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         let mut asset = meta
             .schema
@@ -2313,6 +2664,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         index: CatalogIndex,
     ) -> Result<CatalogIndex> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         // Check index doesn't exist
@@ -2360,6 +2712,7 @@ impl Catalog for NativeCatalog {
     }
 
     async fn drop_index(&self, identifier: &TableIdentifier, index_name: &str) -> Result<bool> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
 
         let initial_len = meta.schema.indexes.len();
@@ -2421,6 +2774,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         stats: CatalogTableStatistics,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.statistics = Some(stats.clone());
         meta.updated_at = proximadb_kernel::time::now_unix_ms();
@@ -2431,6 +2785,33 @@ impl Catalog for NativeCatalog {
         self.cache.put_statistics(&self.name, identifier, stats);
 
         debug!("Updated statistics for {}", identifier);
+        Ok(())
+    }
+
+    /// Field-level write (see the trait): load the row, set the property, save
+    /// the row. One object write, and no index or identity-high-water write,
+    /// because nothing on the row that either of them covers changes. The
+    /// saved row carries whatever the load returned, so a whole-row writer
+    /// whose own load came before this save and whose save comes after it
+    /// still reverts this.
+    async fn set_table_property(
+        &self,
+        identifier: &TableIdentifier,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.write_table_property(identifier, key, value, None)
+            .await
+    }
+
+    async fn set_table_properties_for_collections(
+        &self,
+        writes: &[(u64, TablePropertyWrite)],
+    ) -> Result<()> {
+        for (expected, write) in writes {
+            self.write_table_property(&write.identifier, &write.key, &write.value, Some(*expected))
+                .await?;
+        }
         Ok(())
     }
 
@@ -2451,6 +2832,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         spec: CatalogPartitionSpec,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.partition_spec = Some(spec);
         meta.updated_at = proximadb_kernel::time::now_unix_ms();
@@ -2481,6 +2863,7 @@ impl Catalog for NativeCatalog {
         identifier: &TableIdentifier,
         order: CatalogSortOrder,
     ) -> Result<()> {
+        let _guard = self.table_lifecycle_lock.lock().await;
         let mut meta = self.load_table(identifier).await?;
         meta.sort_order = Some(order);
         meta.updated_at = proximadb_kernel::time::now_unix_ms();
@@ -2660,19 +3043,25 @@ mod tests {
 
         // No account → legacy, no typed identity (mixed-read-safe).
         let mut legacy = CatalogTableSchema::new("legacy");
-        cat.mint_stable_identity("", "ns", &mut legacy).await;
+        cat.mint_stable_identity("", "ns", &mut legacy)
+            .await
+            .expect("mint");
         assert!(legacy.stable_namespace_id.is_none());
         assert!(legacy.stable_collection_id.is_none());
 
         // Account present → per-scope compact ids minted.
         let mut a1 = CatalogTableSchema::new("a1");
-        cat.mint_stable_identity("acct", "ns1", &mut a1).await;
+        cat.mint_stable_identity("acct", "ns1", &mut a1)
+            .await
+            .expect("mint");
         assert_eq!(a1.stable_namespace_id, Some(1), "first ns in acct = 1");
         assert_eq!(a1.stable_collection_id, Some(1), "first coll = 1");
 
         // Same namespace, new collection → SAME namespace id, NEXT collection id.
         let mut a2 = CatalogTableSchema::new("a2");
-        cat.mint_stable_identity("acct", "ns1", &mut a2).await;
+        cat.mint_stable_identity("acct", "ns1", &mut a2)
+            .await
+            .expect("mint");
         assert_eq!(
             a2.stable_namespace_id,
             Some(1),
@@ -2686,7 +3075,9 @@ mod tests {
         // namespace's first collection is 3 (not 1): re-starting at 1 would
         // re-issue a dropped collection's `accounts/{a}/{n}/{c}` root.
         let mut b1 = CatalogTableSchema::new("b1");
-        cat.mint_stable_identity("acct", "ns2", &mut b1).await;
+        cat.mint_stable_identity("acct", "ns2", &mut b1)
+            .await
+            .expect("mint");
         assert_eq!(b1.stable_namespace_id, Some(2), "new ns = 2");
         assert_eq!(
             b1.stable_collection_id,
@@ -2700,7 +3091,9 @@ mod tests {
         let (cat, _d) = catalog_in_tempdir().await;
         // Same account string → same account u32 (registry lookup-or-mint).
         let mut a = CatalogTableSchema::new("a");
-        cat.mint_stable_identity("acct", "ns", &mut a).await;
+        cat.mint_stable_identity("acct", "ns", &mut a)
+            .await
+            .expect("mint");
         let acct_u32_a = cat.account_u32("acct").await.expect("account resolved");
         // A second call for the same account must NOT re-mint a different u32.
         let acct_u32_b = cat.account_u32("acct").await.expect("account resolved");
@@ -2792,7 +3185,9 @@ mod tests {
 
         // create_table's mint path: `mint_stable_identity` MUST preserve the
         // pre-stamped values (idempotent) — not re-mint new ones.
-        cat.mint_stable_identity("acct", "ns1", &mut schema).await;
+        cat.mint_stable_identity("acct", "ns1", &mut schema)
+            .await
+            .expect("mint");
         assert_eq!(
             schema.stable_namespace_id,
             Some(ns),
@@ -2986,6 +3381,53 @@ mod tests {
             c.object_id.expect("obj c") > dropped_object,
             "object_id re-issues (or precedes) the dropped table's {}",
             dropped_object
+        );
+    }
+
+    /// An object id handed out by `allocate_object_id` is reserved durably
+    /// before it is returned: a collection's storage is built under it before
+    /// any row records it, so a restart in that window (simulated here by
+    /// never creating the row) must not re-issue it.
+    #[tokio::test]
+    async fn an_allocated_object_id_is_not_reissued_after_a_restart() {
+        let (cat, dir) = catalog_in_tempdir().await;
+        let reserved = crate::CatalogAuthority::allocate_object_id(&cat)
+            .await
+            .expect("allocate");
+        drop(cat);
+        let reopened = reopen_same_dir(&dir).await;
+        let next = crate::CatalogAuthority::allocate_object_id(&reopened)
+            .await
+            .expect("allocate after restart");
+        assert!(
+            next > reserved,
+            "{next} re-issues (or precedes) the id {reserved} allocated before the restart"
+        );
+    }
+
+    /// A pre-mint whose reservation cannot be made durable is refused, never
+    /// returned (it used to warn and hand the ids out). The sidecar write is
+    /// made to fail by occupying its temp path with a directory.
+    #[tokio::test]
+    async fn a_pre_mint_whose_reservation_fails_is_refused() {
+        let (cat, dir) = catalog_in_tempdir().await;
+        // Mint the account first: its registry write is not under test.
+        crate::CatalogAuthority::account_id_u32(&cat, "acct")
+            .await
+            .expect("account");
+        std::fs::create_dir_all(dir.path().join("cat/_syscat/identity_high_water.json.tmp"))
+            .expect("block the sidecar write");
+        assert!(
+            crate::CatalogAuthority::mint_collection_typed_identity(&cat, "acct", "acct.default")
+                .await
+                .is_err(),
+            "a typed pre-mint must fail when its reservation is not durable"
+        );
+        assert!(
+            crate::CatalogAuthority::allocate_collection_identity(&cat, "acct", "acct.default")
+                .await
+                .is_err(),
+            "a collection identity must fail when its reservation is not durable"
         );
     }
 
@@ -3278,7 +3720,137 @@ mod tests {
         }
     }
 
-    use crate::testfs::MemFs;
+    use crate::testfs::{IoFault, MemFs};
+
+    fn cloud_listing_stores() -> impl Iterator<Item = (String, Option<Arc<dyn FileSystem>>)> {
+        [
+            ("s3", "s3"),
+            ("s3a", "s3"),
+            ("az", "az"),
+            ("adls", "az"),
+            ("abfs", "az"),
+            ("azure", "az"),
+            ("gcs", "gs"),
+            ("gs", "gs"),
+        ]
+        .into_iter()
+        .map(|(scheme, listed)| {
+            let fs: Arc<dyn FileSystem> = Arc::new(MemFs::with_recursive_listing(listed));
+            (format!("{scheme}://bucket/catalog#1/"), Some(fs))
+        })
+    }
+
+    async fn open_listing_store(
+        (storage_url, fs): &(String, Option<Arc<dyn FileSystem>>),
+    ) -> Result<NativeCatalog> {
+        NativeCatalog::new_with_filesystem(
+            "test".into(),
+            NativeCatalogConfig {
+                storage_url: storage_url.clone(),
+                ..Default::default()
+            },
+            Arc::new(CatalogCache::new(64, 60)),
+            fs.clone(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn native_listing_preserves_distinct_encoded_names_across_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = (format!("file://{}", tmp.path().display()), None);
+        for store in cloud_listing_stores().chain([local]) {
+            let open = || open_listing_store(&store);
+            let cat = open().await?;
+            let ns = vec!["default".to_string()];
+            cat.create_namespace(&ns, HashMap::new()).await?;
+            let mut expected = Vec::new();
+            for name in ["sales#1", "sales%231", "café"] {
+                let id = TableIdentifier::new(ns.clone(), name);
+                let schema = cat.create_table(&id, schema_with_id_col(name)).await?;
+                expected.push((name.to_string(), schema.object_id));
+            }
+            drop(cat);
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(false);
+            let mut found = Vec::new();
+            for id in cat.list_tables(&ns).await? {
+                found.push((id.name.clone(), cat.get_table(&id).await?.object_id));
+            }
+            expected.sort();
+            found.sort();
+            assert_eq!(found, expected, "{}", store.0);
+            crate::collection_keys::ensure_collection_entries_keyed(&cat).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_rejects_noncanonical_encoded_names() -> Result<()> {
+        // Inject raw provider basenames that cannot come from a single
+        // catalog key. They must neither alias another table nor disappear.
+        for name in ["sales%2F1", "sales%31", "sales%FF"] {
+            let fs: Arc<dyn FileSystem> = Arc::new(MemFs::default());
+            let cat = open_listing_store(&("s3://bucket/catalog".into(), Some(fs))).await?;
+            let id = TableIdentifier::new(vec!["default".into()], name);
+            cat.io_write(&NativeCatalog::table_metadata_rel(&id), b"{}")
+                .await?;
+            let error = cat.list_tables(&id.namespace).await.unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_keeps_recursive_cloud_results_in_their_namespace() -> Result<()> {
+        use crate::collection_keys::{ensure_collection_entries_keyed, rekey_collection_entries};
+
+        for store in cloud_listing_stores() {
+            let open = || open_listing_store(&store);
+            let cat = open().await?;
+            let parent = vec!["default".to_string()];
+            let nested = TableIdentifier::new(vec!["default".into(), "sales".into()], "orders");
+            let sibling = TableIdentifier::new(vec!["default2".into()], "reports");
+            for id in [&nested, &sibling] {
+                cat.create_namespace(&id.namespace, HashMap::new()).await?;
+                cat.create_table(id, schema_with_id_col(&id.name)).await?;
+            }
+            drop(cat);
+
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(false);
+            // Boot also checks bare default when it has no namespace record.
+            ensure_collection_entries_keyed(&cat).await?;
+            assert!(cat.list_tables(&parent).await?.is_empty());
+            assert_eq!(cat.list_tables(&nested.namespace).await?, vec![nested]);
+            assert_eq!(cat.list_tables(&sibling.namespace).await?, vec![sibling]);
+
+            // Real direct children on both sides of the nested key survive in order.
+            cat.create_namespace(&parent, HashMap::new()).await?;
+            let first = TableIdentifier::new(parent.clone(), "accounts");
+            let last = TableIdentifier::new(parent.clone(), "users");
+            for id in [&last, &first] {
+                cat.create_table(id, schema_with_id_col(&id.name)).await?;
+            }
+            assert_eq!(cat.list_tables(&parent).await?, vec![first, last]);
+            ensure_collection_entries_keyed(&cat).await?;
+            assert!(rekey_collection_entries(&cat).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_listing_local_existence_check_propagates_io_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cat = fresh_catalog(&tmp).await;
+        let id = TableIdentifier::new(vec!["default".into()], "orders");
+        assert!(!cat.table_exists(&id).await?);
+        // A file in place of the table directory makes stat fail with NotADirectory.
+        cat.io_write(&NativeCatalog::tables_dir_rel(&id.namespace), b"")
+            .await?;
+        assert!(cat.table_exists(&id).await.is_err());
+        Ok(())
+    }
 
     /// TD-CAT-1: an injected object-store backend persists the catalog durably
     /// (proven by reading back through a FRESH catalog instance over the same
@@ -4243,6 +4815,122 @@ mod tests {
             next > col_oid,
             "reload recovered the floor past the column oid: {next} > {col_oid}"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_read_error_does_not_open_an_empty_catalog() -> Result<()> {
+        let store = Arc::new(MemFs::default());
+        let open = || {
+            NativeCatalog::new_with_filesystem(
+                "test".into(),
+                NativeCatalogConfig {
+                    storage_url: "s3://test-bucket/catalog".into(),
+                    ..Default::default()
+                },
+                Arc::new(CatalogCache::new(64, 60)),
+                Some(store.clone()),
+            )
+        };
+        let cat = open().await?;
+        let ns = vec!["acme".to_string(), "private".to_string()];
+        cat.create_namespace(&ns, HashMap::new()).await?;
+        store.fail_next_io(
+            cat.fs_url(&NativeCatalog::namespace_index_rel()),
+            IoFault::Read,
+        );
+        drop(cat);
+        let error = open()
+            .await
+            .err()
+            .expect("unavailable index must fail open");
+        assert!(error.to_string().contains("namespace index"), "{error:#}");
+        assert!(open().await?.namespace_exists(&ns).await?);
+        Ok(())
+    }
+
+    /// Reopen the same store after a failure at each step of a collection
+    /// move. Both index directions and the oid authority must still agree
+    /// with the old name, and the operator must be able to retry.
+    #[tokio::test]
+    async fn interrupted_collection_rekey_restores_authority_and_allows_retry() -> Result<()> {
+        use crate::collection_keys::{collection_key, rekey_collection_entries};
+
+        for (step, fault) in [
+            ("shadow", IoFault::BeforeMutation),
+            ("shadow", IoFault::AfterWrite),
+            ("authority", IoFault::BeforeMutation),
+            ("authority", IoFault::AfterWrite),
+            ("index", IoFault::BeforeMutation),
+            ("index", IoFault::AfterWrite),
+            ("delete", IoFault::BeforeMutation),
+        ] {
+            let store = Arc::new(MemFs::default());
+            let open = || {
+                NativeCatalog::new_with_filesystem(
+                    "test".into(),
+                    NativeCatalogConfig {
+                        storage_url: "s3://test-bucket/catalog".into(),
+                        ..Default::default()
+                    },
+                    Arc::new(CatalogCache::new(64, 60)),
+                    Some(store.clone()),
+                )
+            };
+            let cat = open().await?;
+            cat.set_oid_paths_for_test(true);
+            let from = collection_key("docs", "default");
+            let to = collection_key("docs", "acme");
+            cat.create_namespace(&from.namespace, HashMap::new())
+                .await?;
+            let mut schema = schema_with_id_col("docs");
+            for (property, value) in [
+                ("collection.name", "docs"),
+                ("collection.id", "123"),
+                ("tags", "tenant:acme"),
+            ] {
+                schema.properties.insert(property.into(), value.into());
+            }
+            let oid = cat.create_table(&from, schema).await?.object_id.unwrap();
+            let authority = NativeCatalog::object_file_rel(oid);
+            let fail_path = match step {
+                "shadow" => NativeCatalog::table_metadata_rel(&to),
+                "authority" => authority.clone(),
+                "index" => NativeCatalog::object_index_rel(),
+                "delete" => NativeCatalog::table_metadata_rel(&from),
+                _ => unreachable!(),
+            };
+            store.fail_next_io(cat.fs_url(&fail_path), fault);
+            let error = rekey_collection_entries(&cat).await.unwrap_err();
+            assert!(
+                error.to_string().contains("rolled back"),
+                "{step} {fault:?}: {error}"
+            );
+            assert_eq!(cat.get_table_by_object_id(oid).await?, Some(from.clone()));
+            assert!(!cat.table_exists(&to).await?);
+            drop(cat);
+
+            let reopened = open().await?;
+            reopened.set_oid_paths_for_test(true);
+            let bytes = reopened.io_read_opt(&authority).await?.unwrap();
+            let persisted: TableMetadata = serde_json::from_slice(&bytes)?;
+            assert_eq!(persisted.identifier.namespace, from.namespace);
+            assert_eq!(
+                reopened.get_table_by_object_id(oid).await?,
+                Some(from.clone()),
+                "{step} {fault:?}"
+            );
+            assert_eq!(reopened.get_table(&from).await?.object_id, Some(oid));
+            assert!(!reopened.table_exists(&to).await?);
+            assert_eq!(rekey_collection_entries(&reopened).await?.len(), 1);
+            assert_eq!(
+                reopened.get_table_by_object_id(oid).await?,
+                Some(to.clone())
+            );
+            assert_eq!(reopened.get_table(&to).await?.object_id, Some(oid));
+            assert!(!reopened.table_exists(&from).await?);
+            assert!(rekey_collection_entries(&reopened).await?.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]

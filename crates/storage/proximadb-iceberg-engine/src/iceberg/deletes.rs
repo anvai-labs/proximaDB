@@ -15,7 +15,7 @@ use apache_avro::{Reader, Schema, Writer};
 use proximadb_kernel::error::StorageError;
 use serde::{Deserialize, Serialize};
 
-use super::{AvroPartition, ManifestHeader, ser_err, with_verbatim_schema};
+use super::{AvroPartition, LiveFile, ManifestHeader, ser_err, with_verbatim_schema};
 
 const DELETE_MANIFEST_SCHEMA_JSON: &str = r#"
 {
@@ -98,7 +98,8 @@ pub fn write_delete_manifest(
 ) -> Result<Vec<u8>, StorageError> {
     let schema = Schema::parse_str(DELETE_MANIFEST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse delete manifest schema", e))?;
-    let mut writer = Writer::new(&schema, Vec::new());
+    let mut writer =
+        Writer::new(&schema, Vec::new()).map_err(|e| ser_err("open delete manifest writer", e))?;
     let user_metadata = vec![
         ("schema".to_string(), header.schema_json.to_string()),
         ("schema-id".to_string(), "0".to_string()),
@@ -146,10 +147,25 @@ pub fn write_delete_manifest(
 /// Read a delete manifest's live deletion vectors. Any other kind of delete file is
 /// an error (see the module docs).
 pub fn read_delete_manifest(bytes: &[u8]) -> Result<Vec<DeleteFileMeta>, StorageError> {
+    Ok(read_delete_entries(bytes, None)?
+        .into_iter()
+        .map(|entry| entry.file)
+        .collect())
+}
+
+pub(crate) fn read_delete_entries(
+    bytes: &[u8],
+    summary_spec: Option<i32>,
+) -> Result<Vec<LiveFile<DeleteFileMeta>>, StorageError> {
     let schema = Schema::parse_str(DELETE_MANIFEST_SCHEMA_JSON)
         .map_err(|e| ser_err("parse delete manifest schema", e))?;
-    let reader = Reader::with_schema(&schema, bytes)
+    let reader = Reader::builder(bytes)
+        .reader_schema(&schema)
+        .build()
         .map_err(|e| ser_err("open delete manifest reader", e))?;
+    if let Some(id) = summary_spec {
+        super::validate_unpartitioned(&reader, id)?;
+    }
     let mut out = Vec::new();
     for value in reader {
         let value = value.map_err(|e| ser_err("read delete manifest value", e))?;
@@ -157,6 +173,9 @@ pub fn read_delete_manifest(bytes: &[u8]) -> Result<Vec<DeleteFileMeta>, Storage
             .map_err(|e| ser_err("decode delete manifest entry", e))?;
         if entry.status == 2 {
             continue; // DELETED
+        }
+        if !matches!(entry.status, 0 | 1) {
+            return Err(ser_err("delete manifest", "unsupported entry status"));
         }
         let f = entry.data_file;
         let unsupported = |what: &str| {
@@ -180,13 +199,17 @@ pub fn read_delete_manifest(bytes: &[u8]) -> Result<Vec<DeleteFileMeta>, Storage
         ) else {
             return Err(unsupported("a deletion vector without its blob location"));
         };
-        out.push(DeleteFileMeta {
-            file_path: f.file_path,
-            file_size_in_bytes: f.file_size_in_bytes,
-            referenced_data_file,
-            content_offset,
-            content_size_in_bytes,
-            record_count: f.record_count,
+        out.push(LiveFile {
+            added: entry.status == 1,
+            sequence: entry.sequence_number,
+            file: DeleteFileMeta {
+                file_path: f.file_path,
+                file_size_in_bytes: f.file_size_in_bytes,
+                referenced_data_file,
+                content_offset,
+                content_size_in_bytes,
+                record_count: f.record_count,
+            },
         });
     }
     Ok(out)
@@ -234,6 +257,15 @@ mod tests {
     #[test]
     fn the_header_says_deletes_and_every_field_carries_its_id() {
         let bytes = write_delete_manifest(&vectors(), 9, &header()).unwrap();
+        let (entries, _) = super::super::avro_header_entries(&bytes).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|(key, _)| key == b"avro.codec")
+                .map(|(_, codec)| codec.as_slice()),
+            Some(b"null".as_slice()),
+            "delete manifests preserve the explicit uncompressed codec",
+        );
         let reader = Reader::new(&bytes[..]).unwrap();
         let meta = reader.user_metadata();
         assert_eq!(meta.get("content").map(|v| &v[..]), Some(&b"deletes"[..]));

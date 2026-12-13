@@ -42,7 +42,9 @@ mod abac_adapter;
 // read-serving services (DmlService, …) can name the enforcer without depending
 // on the private adapter module's internals.
 #[cfg(feature = "abac-policy")]
-pub use abac_adapter::{AbacEnforcer, AbacScanResult, post_filter_search_results};
+pub use abac_adapter::{
+    AbacEnforcer, AbacScanResult, RelationalAbacDecision, post_filter_search_results,
+};
 
 #[cfg(all(test, feature = "abac-policy"))]
 mod abac_enforcement_tests;

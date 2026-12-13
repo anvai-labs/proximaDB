@@ -1,0 +1,29 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-ROUTE-3: Separate the route DECISION from DISPATCH — make eligibility→selection→trust explicit; dispatch a thin `match backend`
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Done (2026-07-16).** `route_select_advised` produces an authoritative `RouteDecision` and pgwire dispatch is a thin `match decision.backend` with a single io_trace stamp (#1073).
+| Priority | P2 — maintainability + testability of the hot routing path; fixed cost-cell mis-attribution at the source
+| Component | `src/query/compute_scheduler.rs`, `src/network/postgres/relational_pipeline.rs`
+| Relates to | link:../../../12-design/adr/ADR-064-query-engine-pipeline-decision-dispatch-lowering-trace.adoc[ADR-064] (Decision 1), ADR-058, ADR-059, link:../TD-ROUTE-1-cost-model-override-enablement-eval.adoc[TD-ROUTE-1]
+|===
+
+== History
+
+The ~260-line pgwire dispatch block re-decided inside a God-`if` (native primary, DuckDB primary, DataFusion
+floor, "last-write-wins" route re-stamp, native shadow, a separate PAX branch), so the decision was not
+authoritative, the cost model learned the last-stamped route rather than the decided one, and adding an engine
+meant editing the block. Now `route_select_advised` folds the env master switches, ADR-058 primary eligibility
+(`RouteFlags` + `parquet_primary_eligibility`) and the cost-model override into `decision.backend`;
+`flip_eligible` refuses to flip onto an ineligible primary; each primary owns its fall-through to the shared
+DataFusion floor.
+
+Design decision that still applies (ADR-059): `ComputeBackend` stays a **closed enum** — a separation-of-concerns
+refactor, not an open plugin registry. No route changed.
+
+Evidence: decision unit tests in `compute_scheduler.rs` (e.g. `join_bearing_with_native_flag_stays_datafusion_native_ineligible`,
+`native_and_duckdb_primary_eligibility_are_disjoint`); `tests/native_route_pgwire_e2e.rs`
+`native_decline_attributes_to_datafusion_floor_not_the_declined_primary`; TPC-H/TPC-DS ratchets unchanged.

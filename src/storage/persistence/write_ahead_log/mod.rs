@@ -13,7 +13,7 @@
 //!
 //! The WAL system sits between the API layer and storage engines:
 //! ```text
-//! API Handlers → WAL (Memory + Disk) → Storage Engines (SST/VIPER/etc)
+//! API Handlers → WAL (Memory + Disk) → Storage Engines (SST/etc)
 //!                 ↓                      ↑
 //!              Memtable              Flush Process
 //! ```
@@ -143,11 +143,13 @@ pub(crate) fn local_wal_dir(config: &config::WALConfig) -> Option<String> {
 }
 
 /// ADR-069 S1: the env half of [`local_wal_dir`] (`PROXIMADB_WAL_LOCAL_DIR`),
-/// read once per process. Private on purpose (TD-WAL-5): an env-only read on
-/// the replay side, while the write side also honoured the TOML field, lost
+/// read once per process. `pub(crate)` on purpose (TD-WAL-5): an env-only read
+/// on the replay side, while the write side also honoured the TOML field, lost
 /// acknowledged writes. Every reader — write path AND recovery — must go
-/// through [`local_wal_dir`] with the same `WALConfig`.
-fn local_wal_dir_env() -> Option<String> {
+/// through [`local_wal_dir`] with the same `WALConfig`; the boot durability
+/// resolution (TD-SPINE-5) shares this reader so it merges env > TOML the
+/// same way.
+pub(crate) fn local_wal_dir_env() -> Option<String> {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| {
         std::env::var("PROXIMADB_WAL_LOCAL_DIR")
@@ -168,7 +170,10 @@ pub use compaction_coordinator::{
     CompactionStats, CompactionTask,
 };
 pub use config::WriteBufferStrategyType;
-pub use config::{CompressionConfig, PerformanceConfig, WALConfig};
+pub use config::{
+    CompressionConfig, DurabilityMode, DurabilityModeSource, PerformanceConfig,
+    ResolvedDurabilityMode, WALConfig,
+};
 pub use disk_manager::{DiskStats, WalFileInfo, WriteAheadLogDiskManager};
 pub use flush_coordinator::{
     CleanupInstructions, FlushCoordinatorCallbacks, FlushDataSource, FlushState, PendingFlush,
@@ -1038,12 +1043,8 @@ pub async fn set_global_catalog(catalog: Arc<crate::catalog::CatalogManager>) {
     tracing::info!("✅ Global catalog set for WAL/recovery collection resolution");
 }
 
-/// Resolve a collection (by id or name) to its proto `Collection` via the
-/// catalog, or `None` if no catalog is wired / the collection is absent. The
-/// catalog asset carries the full collection shape (config, storage assignment,
-/// stats), so this faithfully replaces a legacy `provider.get_collection()`
-/// lookup. Resolves by FQN first, then scans by collection id/name (collections
-/// are catalog tables keyed by name, with the id carried as an asset property).
+/// Resolve a collection by object id from the catalog. Callers with a
+/// name must resolve it in their request tenant first.
 pub(crate) async fn resolve_collection_from_catalog(
     collection_id: &str,
 ) -> Option<crate::proto::proximadb_v1::Collection> {
@@ -1053,64 +1054,20 @@ pub(crate) async fn resolve_collection_from_catalog(
 }
 
 /// [`resolve_collection_from_catalog`] carrying the collection's catalog
-/// properties alongside (TD-COMPACT-15) — same resolution order (table-name
-/// fast path, then id/name scan), same `["default"]`-guaranteed namespace
-/// walk.
+/// properties alongside (TD-COMPACT-15).
+///
+/// TD-COLLNAME-1 (review F3): matches by the collection's object id ONLY.
+/// The former bare-key fast path (`resolve_table(name)` = `default.{name}`)
+/// resolved the DEFAULT tenant's same-named entry once every entry moved
+/// under its owning tenant's key, and the name match in the scan had the
+/// same cross-tenant shape. Every caller passes a collection id (the WAL,
+/// the flush materializer, the path resolver); a caller that only holds a
+/// name resolves it in its tenant first (see
+/// `CollectionService::resolve`).
 pub(crate) async fn resolve_collection_meta_from_catalog(
     collection_id: &str,
 ) -> Option<CatalogCollectionMeta> {
-    let global = get_global_catalog();
-    let catalog_manager = global.read().await.clone()?;
-
-    // Fast path: the identifier is a fully-qualified table name.
-    if let Ok((catalog, table_id)) = catalog_manager.resolve_table(collection_id).await
-        && catalog.table_exists(&table_id).await.unwrap_or(false)
-        && let Ok(schema) = catalog.get_table(&table_id).await
-        && let Ok(Some(collection)) =
-            crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-                &table_id, &schema,
-            )
-    {
-        // MOVED, not cloned: `schema` is owned here, so a caller that only
-        // wants the collection (the WAL batch-write path, path resolution)
-        // pays nothing for the properties (#2418 review round 9).
-        return Some(CatalogCollectionMeta {
-            collection,
-            properties: schema.properties,
-        });
-    }
-
-    // Fallback: the identifier is an opaque collection id. Scan the catalog and
-    // match by id or name. TD-FLUSH-8: use the `["default"]`-guaranteed namespace
-    // walk so this agrees with the write path even when `list_namespaces(None)`
-    // omits `["default"]`.
-    let catalog = catalog_manager.default_catalog().await.ok()?;
-    for namespace in catalog_default_namespaces(catalog.as_ref()).await {
-        let Ok(table_ids) = catalog.list_tables(&namespace).await else {
-            continue;
-        };
-        for table_id in table_ids {
-            let Ok(schema) = catalog.get_table(&table_id).await else {
-                continue;
-            };
-            if let Ok(Some(collection)) =
-                crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
-                    &table_id, &schema,
-                )
-                && (collection.id == collection_id
-                    || collection
-                        .config
-                        .as_ref()
-                        .is_some_and(|cfg| cfg.name == collection_id))
-            {
-                return Some(CatalogCollectionMeta {
-                    collection,
-                    properties: schema.properties, // moved, see the fast path
-                });
-            }
-        }
-    }
-    None
+    resolve_collection_meta_by_id_from_catalog(collection_id).await
 }
 
 /// A catalog-resolved collection PLUS its policy properties (TD-COMPACT-15):
@@ -1137,6 +1094,56 @@ pub(crate) async fn list_collections_from_catalog() -> Vec<CatalogCollectionMeta
         return Vec::new();
     };
     collections_from_catalog_walk(catalog.as_ref()).await
+}
+
+/// Resolve ONE collection, by its WAL collection id, for a flush trigger.
+///
+/// Uses the catalog's by-id lookup (`Catalog::get_table_by_collection_id`, the
+/// lookup the collection manager uses; an in-memory index on the system
+/// catalog) and then reads that single table. Before this, every inline
+/// size-flush and every auto-flush tick walked the whole catalog — list every
+/// namespace, `get_table` every table — to `find` one id: O(collections)
+/// catalog calls per flush.
+///
+/// Same answer as the walk: the hit is accepted only when the table maps to a
+/// collection with exactly this id. Anything else — an id that is not numeric,
+/// a backend without an identity authority, an index miss or error — falls
+/// back to the `["default"]`-guaranteed walk ([`collections_from_catalog_walk`])
+/// and matches by id only, so a collection that resolved on INSERT still
+/// resolves here (TD-FLUSH-8) and a miss costs what every flush used to.
+pub(crate) async fn resolve_collection_meta_by_id_from_catalog(
+    collection_id: &str,
+) -> Option<CatalogCollectionMeta> {
+    let global = get_global_catalog();
+    let catalog_manager = global.read().await.clone()?;
+    let catalog = catalog_manager.default_catalog().await.ok()?;
+    collection_meta_by_id(catalog.as_ref(), collection_id).await
+}
+
+/// [`resolve_collection_meta_by_id_from_catalog`] over `&dyn Catalog`, so the
+/// request count is testable without global state.
+async fn collection_meta_by_id(
+    catalog: &dyn proximadb_catalog::Catalog,
+    collection_id: &str,
+) -> Option<CatalogCollectionMeta> {
+    if let Ok(object_id) = collection_id.parse::<u64>()
+        && let Ok(Some(table_id)) = catalog.get_table_by_collection_id(object_id).await
+        && let Ok(schema) = catalog.get_table(&table_id).await
+        && let Ok(Some(collection)) =
+            crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+                &table_id, &schema,
+            )
+        && collection.id == collection_id
+    {
+        return Some(CatalogCollectionMeta {
+            collection,
+            properties: schema.properties,
+        });
+    }
+    collections_from_catalog_walk(catalog)
+        .await
+        .into_iter()
+        .find(|meta| meta.collection.id == collection_id)
 }
 
 /// TD-FLUSH-8: the catalog walk behind [`list_collections_from_catalog`],
@@ -1277,8 +1284,7 @@ fn spawn_inline_flush(collection_id: String) {
         };
         #[cfg(feature = "axis")]
         let axis = crate::index::get_global_axis_manager();
-        let catalog = list_collections_from_catalog().await;
-        let Some(meta) = catalog.iter().find(|m| m.collection.id == collection_id) else {
+        let Some(meta) = resolve_collection_meta_by_id_from_catalog(&collection_id).await else {
             tracing::warn!(
                 "inline size-flush: no catalog metadata for '{}', skipping",
                 collection_id
@@ -3457,14 +3463,14 @@ mod simple_context_tests {
 
         debug!("🧪 TEST: BackgroundFlushContext creation and validation");
 
-        let context = flush_context("test_collection", StorageEngineType::Viper, 1000);
+        let context = flush_context("test_collection", StorageEngineType::Tst, 1000);
 
         // Validate context fields
         assert_eq!(context.collection_id, "test_collection");
-        assert_eq!(context.storage_engine, StorageEngineType::Viper);
+        assert_eq!(context.storage_engine, StorageEngineType::Tst);
         assert_eq!(context.dimension, 384);
         assert_eq!(context.distance_metric, DistanceMetric::Cosine);
-        assert_eq!(context.engine_name(), "viper");
+        assert_eq!(context.engine_name(), "tst");
 
         // Test SST engine as well
         let sst_context = flush_context("sst_collection", StorageEngineType::Sst, 500);
@@ -3479,23 +3485,23 @@ mod simple_context_tests {
 
         debug!("🧪 TEST: Context performance configuration");
 
-        let viper_context = flush_context("perf_test", StorageEngineType::Viper, 1000);
+        let tst_context = flush_context("perf_test", StorageEngineType::Tst, 1000);
 
         // Test dimension-based optimizations
-        assert_eq!(viper_context.dimension, 384);
+        assert_eq!(tst_context.dimension, 384);
 
         // Test batch size hint calculation
-        assert!(viper_context.batch_size_hint.is_some());
-        let batch_size = viper_context.batch_size_hint.unwrap();
-        assert!(batch_size > 0 && batch_size <= 10000);
+        assert!(tst_context.batch_size_hint.is_some());
+        let batch_size = tst_context.batch_size_hint.unwrap();
+        assert!(batch_size > 0 && batch_size <= 20000);
 
-        // Test row group size optimization for VIPER
-        let row_group_size = viper_context.row_group_size();
-        assert!((1000..=50000).contains(&row_group_size));
+        // Test row group size optimization
+        let row_group_size = tst_context.row_group_size();
+        assert!((2000..=100000).contains(&row_group_size));
 
         // Test flush threshold optimization
-        let flush_threshold = viper_context.flush_threshold();
-        assert!((10000..=100000).contains(&flush_threshold));
+        let flush_threshold = tst_context.flush_threshold();
+        assert!(flush_threshold > 0);
 
         info!("✅ Context performance configuration test passed");
     }
@@ -3797,7 +3803,7 @@ mod optimization_validation_tests {
         let _result = mock_service.get_collection("test_collection").await;
         debug!("   VectorOperationsService → Collection Service Call #1 (creates context)");
 
-        let context = flush_context("test_collection", StorageEngineType::Viper, 1000);
+        let context = flush_context("test_collection", StorageEngineType::Sst, 1000);
 
         debug!("   BackgroundManager → Uses pre-computed context (NO service call)");
         debug!("   FlushCoordinator → Uses pre-computed context (NO service call)");
@@ -3806,7 +3812,7 @@ mod optimization_validation_tests {
         let dimension = context.dimension;
         let batch_hint = context.batch_size_hint;
 
-        assert_eq!(engine_name, "viper");
+        assert_eq!(engine_name, "sst");
         assert_eq!(dimension, 384);
         assert!(batch_hint.is_some());
 
@@ -3845,7 +3851,7 @@ mod optimization_validation_tests {
 
         let context = BackgroundFlushContext {
             collection_id: "completeness_test".to_string(),
-            storage_engine: StorageEngineType::Viper,
+            storage_engine: StorageEngineType::Sst,
             base_location: "file:///tmp/test".to_string(),
             dimension: 512,
             distance_metric: DistanceMetric::Euclidean,
@@ -3870,8 +3876,8 @@ mod optimization_validation_tests {
         };
 
         assert_eq!(context.collection_id, "completeness_test");
-        assert_eq!(context.storage_engine, StorageEngineType::Viper);
-        assert_eq!(context.engine_name(), "viper");
+        assert_eq!(context.storage_engine, StorageEngineType::Sst);
+        assert_eq!(context.engine_name(), "sst");
         assert_eq!(context.dimension, 512);
         assert_eq!(context.distance_metric, DistanceMetric::Euclidean);
         assert_eq!(context.base_location, "file:///tmp/test");
@@ -3912,9 +3918,123 @@ mod optimization_validation_tests {
 }
 
 #[cfg(test)]
+mod td_collname_meta_resolution_tests {
+    use super::collection_meta_by_id;
+
+    /// TD-COLLNAME-1 review F3: `resolve_collection_meta_from_catalog` matches
+    /// by the collection's object id only. A NAME must not resolve through the
+    /// bare-key fast path (`default.{name}`) — after PR-1 that key is the
+    /// DEFAULT tenant's entry, so a name lookup would hand the default
+    /// tenant's metadata to another tenant's flush. With two tenants holding
+    /// `x`, by-name is `None` and by-id resolves each tenant's own.
+    #[tokio::test]
+    async fn meta_resolution_matches_by_id_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = crate::catalog::CatalogManager::new();
+        manager
+            .create_native_catalog("default", &format!("file://{}", tmp.path().display()))
+            .await
+            .expect("catalog");
+        manager
+            .set_default_catalog("default")
+            .await
+            .expect("default");
+
+        let catalog = manager.default_catalog().await.expect("catalog");
+        use proximadb_catalog::collection_keys::COLLECTION_NAME_PROPERTY;
+        use proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY;
+        for (key, name, id, tags) in [
+            (
+                proximadb_catalog::TableIdentifier::new(
+                    vec!["default".to_string()],
+                    "x".to_string(),
+                ),
+                "x",
+                "101",
+                None,
+            ),
+            (
+                proximadb_catalog::TableIdentifier::new(
+                    vec!["acme".to_string(), "default".to_string()],
+                    "x".to_string(),
+                ),
+                "x",
+                "102",
+                Some("tenant:acme"),
+            ),
+        ] {
+            if !catalog.namespace_exists(&key.namespace).await.expect("ns") {
+                let tenant = key.namespace.first().map(String::as_str);
+                catalog
+                    .create_namespace_for_tenant(&key.namespace, Default::default(), tenant)
+                    .await
+                    .expect("ns for tenant");
+            }
+            let mut schema = proximadb_catalog::CatalogTableSchema::new(key.name.clone())
+                .with_column(proximadb_catalog::CatalogColumn::new(
+                    1,
+                    "id",
+                    proximadb_data_model::ProximaType::Int64,
+                ));
+            schema
+                .properties
+                .insert(COLLECTION_ID_PROPERTY.to_string(), id.to_string());
+            schema
+                .properties
+                .insert(COLLECTION_NAME_PROPERTY.to_string(), name.to_string());
+            // The reader accepts an entry only when the collection writer
+            // recorded it (provenance marker) or the object id IS the
+            // collection id. The backend allocates its own object id on
+            // create, so the fixture proves itself the FIRST way.
+            schema.properties.insert(
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_PROPERTY.to_string(),
+                proximadb_catalog::table_properties::COLLECTION_PROVENANCE_VALUE.to_string(),
+            );
+            // The reader also classifies the asset: a collection entry carries
+            // the collection asset kind.
+            schema
+                .properties
+                .insert("asset.kind".to_string(), "collection".to_string());
+            if let Some(tags) = tags {
+                schema
+                    .properties
+                    .insert("tags".to_string(), tags.to_string());
+            }
+            catalog.create_table(&key, schema).await.expect("table");
+        }
+
+        // By NAME: nothing resolves — names are per-tenant and this resolver
+        // is id-only.
+        assert!(
+            collection_meta_by_id(catalog.as_ref(), "x").await.is_none(),
+            "a bare name must not resolve any tenant's entry"
+        );
+
+        // By ID: each tenant's own entry.
+        let default_meta = collection_meta_by_id(catalog.as_ref(), "101")
+            .await
+            .expect("the default tenant's x resolves by id");
+        assert_eq!(default_meta.collection.id, "101");
+        let acme_meta = collection_meta_by_id(catalog.as_ref(), "102")
+            .await
+            .expect("acme's x resolves by id");
+        assert_eq!(acme_meta.collection.id, "102");
+        assert_eq!(
+            acme_meta
+                .collection
+                .config
+                .as_ref()
+                .map(|c| c.name.as_str()),
+            Some("x")
+        );
+    }
+}
+
+#[cfg(test)]
 mod td_flush_8_catalog_walk_tests {
-    use super::{catalog_default_namespaces, collections_from_catalog_walk};
+    use super::{catalog_default_namespaces, collection_meta_by_id, collections_from_catalog_walk};
     use proximadb_catalog::{Catalog, CatalogTableSchema, TableIdentifier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A catalog in exactly the TD-FLUSH-8 gap shape: a collection table is
     /// resolvable under `["default"]` while `list_namespaces(None)` does NOT
@@ -3932,9 +4052,36 @@ mod td_flush_8_catalog_walk_tests {
     /// are the three the flush-side walk calls. Everything else returns an
     /// error naming itself, so a future caller that wanders in gets told which
     /// method it needs rather than a plausible default.
+    ///
+    /// The flush-request-savings tests reuse it with many collection tables,
+    /// an optional by-collection-id index (what the system catalog keeps in
+    /// memory), and a count of every catalog call, so the number of catalog
+    /// calls one flush resolution costs is asserted, not estimated.
     struct UnlistedDefaultNamespaceCatalog {
-        table: TableIdentifier,
-        schema: CatalogTableSchema,
+        tables: Vec<(TableIdentifier, CatalogTableSchema)>,
+        /// `Some` ⇒ answers `get_table_by_collection_id` from this map.
+        by_collection_id: Option<std::collections::HashMap<u64, TableIdentifier>>,
+        calls: CatalogCalls,
+    }
+
+    #[derive(Default)]
+    struct CatalogCalls {
+        list_namespaces: AtomicUsize,
+        list_tables: AtomicUsize,
+        get_table: AtomicUsize,
+        by_collection_id: AtomicUsize,
+    }
+
+    impl CatalogCalls {
+        /// `(list_namespaces, list_tables, get_table, by_collection_id)`.
+        fn take(&self) -> (usize, usize, usize, usize) {
+            (
+                self.list_namespaces.swap(0, Ordering::SeqCst),
+                self.list_tables.swap(0, Ordering::SeqCst),
+                self.get_table.swap(0, Ordering::SeqCst),
+                self.by_collection_id.swap(0, Ordering::SeqCst),
+            )
+        }
     }
 
     impl UnlistedDefaultNamespaceCatalog {
@@ -3959,28 +4106,43 @@ mod td_flush_8_catalog_walk_tests {
             &self,
             _parent: Option<&[String]>,
         ) -> anyhow::Result<Vec<proximadb_catalog::CatalogNamespace>> {
+            self.calls.list_namespaces.fetch_add(1, Ordering::SeqCst);
             Ok(vec![proximadb_catalog::CatalogNamespace::new(vec![
                 "other".to_string(),
             ])])
         }
 
         async fn list_tables(&self, namespace: &[String]) -> anyhow::Result<Vec<TableIdentifier>> {
-            Ok(if namespace == self.table.namespace.as_slice() {
-                vec![self.table.clone()]
-            } else {
-                Vec::new()
-            })
+            self.calls.list_tables.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .tables
+                .iter()
+                .filter(|(table, _)| namespace == table.namespace.as_slice())
+                .map(|(table, _)| table.clone())
+                .collect())
+        }
+
+        async fn get_table_by_collection_id(
+            &self,
+            collection_id: u64,
+        ) -> anyhow::Result<Option<TableIdentifier>> {
+            self.calls.by_collection_id.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .by_collection_id
+                .as_ref()
+                .and_then(|index| index.get(&collection_id).cloned()))
         }
 
         async fn get_table(
             &self,
             identifier: &TableIdentifier,
         ) -> anyhow::Result<CatalogTableSchema> {
-            if identifier == &self.table {
-                Ok(self.schema.clone())
-            } else {
-                Err(anyhow::anyhow!("no such table: {identifier:?}"))
-            }
+            self.calls.get_table.fetch_add(1, Ordering::SeqCst);
+            self.tables
+                .iter()
+                .find(|(table, _)| table == identifier)
+                .map(|(_, schema)| schema.clone())
+                .ok_or_else(|| anyhow::anyhow!("no such table: {identifier:?}"))
         }
 
         async fn create_namespace(
@@ -4029,7 +4191,7 @@ mod td_flush_8_catalog_walk_tests {
             Self::unused("drop_table")
         }
         async fn table_exists(&self, identifier: &TableIdentifier) -> anyhow::Result<bool> {
-            Ok(identifier == &self.table)
+            Ok(self.tables.iter().any(|(table, _)| table == identifier))
         }
         async fn rename_table(
             &self,
@@ -4091,8 +4253,42 @@ mod td_flush_8_catalog_walk_tests {
     }
 
     fn catalog_with_unlisted_default_collection() -> UnlistedDefaultNamespaceCatalog {
+        catalog_with_collections(1, false)
+    }
+
+    /// `count` collection tables under `["default"]` (ids `1..=count`, names
+    /// `diag_coll_{id}`), with the by-id index when `indexed`.
+    fn catalog_with_collections(count: u64, indexed: bool) -> UnlistedDefaultNamespaceCatalog {
+        let tables: Vec<(TableIdentifier, CatalogTableSchema)> = (1..=count)
+            .map(|id| {
+                let name = if id == 1 {
+                    "diag_coll".to_string()
+                } else {
+                    format!("diag_coll_{id}")
+                };
+                (
+                    TableIdentifier::new(vec!["default".to_string()], name.clone()),
+                    collection_schema(&name, id),
+                )
+            })
+            .collect();
+        let by_collection_id = indexed.then(|| {
+            tables
+                .iter()
+                .zip(1..=count)
+                .map(|((table, _), id)| (id, table.clone()))
+                .collect()
+        });
+        UnlistedDefaultNamespaceCatalog {
+            tables,
+            by_collection_id,
+            calls: CatalogCalls::default(),
+        }
+    }
+
+    fn collection_schema(name: &str, id: u64) -> CatalogTableSchema {
         let mut schema = CatalogTableSchema {
-            name: "diag_coll".to_string(),
+            name: name.to_string(),
             // `validate_schema` requires at least one column.
             columns: vec![proximadb_catalog::CatalogColumn {
                 id: 1,
@@ -4113,19 +4309,16 @@ mod td_flush_8_catalog_walk_tests {
             .insert("asset.kind".to_string(), "collection".to_string());
         schema
             .properties
-            .insert("collection.id".to_string(), "1".to_string());
+            .insert("collection.id".to_string(), id.to_string());
         schema
             .properties
-            .insert("collection.name".to_string(), "diag_coll".to_string());
+            .insert("collection.name".to_string(), name.to_string());
         // Written by the collection writer (as every real collection entry is).
         schema.properties.insert(
             proximadb_catalog::table_properties::COLLECTION_PROVENANCE_PROPERTY.to_string(),
             proximadb_catalog::table_properties::COLLECTION_PROVENANCE_VALUE.to_string(),
         );
-        UnlistedDefaultNamespaceCatalog {
-            table: TableIdentifier::new(vec!["default".to_string()], "diag_coll"),
-            schema,
-        }
+        schema
     }
 
     /// The namespace walk must ALWAYS include `["default"]`, mirroring the
@@ -4174,6 +4367,75 @@ mod td_flush_8_catalog_walk_tests {
                 .map(|meta| meta.collection.id.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The catalog calls one flush-trigger resolution costs, as a function of
+    /// the number of collections. The walk (what the inline size-flush and
+    /// every auto-flush tick paid before) costs 1 namespace listing, 2 table
+    /// listings (the listed namespace plus the guaranteed `["default"]`) and
+    /// one `get_table` per collection; the by-id lookup costs 2 calls whatever
+    /// the catalog holds.
+    #[tokio::test]
+    async fn flush_resolution_by_id_costs_two_catalog_calls_at_any_size() {
+        for count in [1_u64, 50] {
+            let catalog = catalog_with_collections(count, true);
+
+            let walked = collections_from_catalog_walk(&catalog)
+                .await
+                .into_iter()
+                .find(|meta| meta.collection.id == count.to_string());
+            assert!(walked.is_some(), "walk finds collection {count}");
+            assert_eq!(
+                catalog.calls.take(),
+                (1, 2, count as usize, 0),
+                "walk cost with {count} collections"
+            );
+
+            let meta = collection_meta_by_id(&catalog, &count.to_string())
+                .await
+                .expect("by-id lookup resolves the collection");
+            assert_eq!(meta.collection.id, count.to_string());
+            assert_eq!(
+                catalog.calls.take(),
+                (0, 0, 1, 1),
+                "by-id cost with {count} collections"
+            );
+        }
+    }
+
+    /// TD-FLUSH-8 is kept: a catalog that cannot answer by id (no identity
+    /// authority, so no index) still resolves the collection through the
+    /// `["default"]`-guaranteed walk, at the walk's cost.
+    #[tokio::test]
+    async fn flush_resolution_without_an_index_falls_back_to_the_walk() {
+        let catalog = catalog_with_collections(3, false);
+        let meta = collection_meta_by_id(&catalog, "1")
+            .await
+            .expect("the unlisted-default collection resolves through the walk");
+        assert_eq!(meta.collection.id, "1");
+        assert_eq!(catalog.calls.take(), (1, 2, 3, 1));
+
+        // A non-numeric id never reaches the index.
+        assert!(collection_meta_by_id(&catalog, "not-an-id").await.is_none());
+        assert_eq!(catalog.calls.take(), (1, 2, 3, 0));
+    }
+
+    /// An index entry is trusted only when the row it names maps to a
+    /// collection with exactly that id; otherwise the walk decides.
+    #[tokio::test]
+    async fn flush_resolution_rejects_an_index_hit_for_another_collection() {
+        let mut catalog = catalog_with_collections(2, true);
+        let wrong_row = catalog.tables[1].0.clone();
+        catalog
+            .by_collection_id
+            .as_mut()
+            .expect("indexed fixture")
+            .insert(1, wrong_row);
+        let meta = collection_meta_by_id(&catalog, "1")
+            .await
+            .expect("the walk resolves the collection the index misnamed");
+        assert_eq!(meta.collection.id, "1");
+        assert_eq!(meta.collection.config.expect("config").name, "diag_coll");
     }
 }
 

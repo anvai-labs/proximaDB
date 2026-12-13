@@ -1160,8 +1160,11 @@ export interface paths {
         put?: never;
         /**
          * Execute a unified (UQL) query.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["executeUnifiedQuery"];
         delete?: never;
@@ -1181,8 +1184,11 @@ export interface paths {
         put?: never;
         /**
          * Execute a multi-model query (free-form body).
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["executeMultiModelQuery"];
         delete?: never;
@@ -1202,8 +1208,11 @@ export interface paths {
         put?: never;
         /**
          * Execute a federated query.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["executeFederatedQuery"];
         delete?: never;
@@ -1223,8 +1232,11 @@ export interface paths {
         put?: never;
         /**
          * Execute a distributed query.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["executeDistributedQuery"];
         delete?: never;
@@ -1244,8 +1256,11 @@ export interface paths {
         put?: never;
         /**
          * Explain a unified query (plan, no execution).
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["explainUnifiedQuery"];
         delete?: never;
@@ -1265,8 +1280,11 @@ export interface paths {
         put?: never;
         /**
          * Prepare a statement for repeated execution.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["prepareStatement"];
         delete?: never;
@@ -1288,8 +1306,11 @@ export interface paths {
         put?: never;
         /**
          * Execute a prepared statement with parameters.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["executePreparedStatement"];
         delete?: never;
@@ -1312,8 +1333,11 @@ export interface paths {
         post?: never;
         /**
          * Delete a prepared statement.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         delete: operations["deletePreparedStatement"];
         options?: never;
@@ -1332,8 +1356,11 @@ export interface paths {
         put?: never;
         /**
          * Prepared-statement execution statistics.
-         * @description The optional `X-Tenant-ID` header is not consulted by this
-         *     handler — unified queries run without tenant selection.
+         * @description The `X-Tenant-ID` header (or the authenticated tenant) scopes this
+         *     query — it is threaded as the port identity (ADR-098 D5 /
+         *     TD-SPINE-6); without it the query fails closed (401). Plain SQL on
+         *     this surface is read-only (pure SELECT); writes are served by
+         *     /api/v2/sql.
          */
         post: operations["getPreparedStats"];
         delete?: never;
@@ -5293,6 +5320,24 @@ export interface components {
                 "application/json": components["schemas"]["UnifiedBareError"];
             };
         };
+        /** @description The query has no resolved tenant identity. */
+        UnifiedMissingIdentity: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["UnifiedBareError"];
+            };
+        };
+        /** @description The unified query exceeded the execution deadline. */
+        UnifiedDeadlineExceeded: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["UnifiedBareError"];
+            };
+        };
         /** @description Request body is not application/json. */
         UnifiedUnsupportedMediaType: {
             headers: {
@@ -6466,6 +6511,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Query deadline exceeded. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     explainQuery: {
@@ -6529,8 +6583,17 @@ export interface operations {
                     "application/json": components["schemas"]["SqlResponse"];
                 };
             };
-            /** @description Invalid SQL request. */
+            /** @description Invalid SQL request (incl. data / undefined-object violations). */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Insufficient privilege (SQLSTATE 42501, e.g. a row-level-security denial). */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6547,7 +6610,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Write lock conflict. */
+            /** @description Write lock conflict, or an integrity / cardinality violation (SQLSTATE class 23 / 21). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -7693,6 +7756,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7713,6 +7777,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeMultiModelQuery: {
@@ -7741,6 +7806,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7761,6 +7827,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeFederatedQuery: {
@@ -7789,6 +7856,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7809,6 +7877,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeDistributedQuery: {
@@ -7837,6 +7906,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7857,6 +7927,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     explainUnifiedQuery: {
@@ -7885,6 +7956,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7905,6 +7977,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     prepareStatement: {
@@ -7933,6 +8006,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7953,6 +8027,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executePreparedStatement: {
@@ -7983,6 +8058,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8003,6 +8079,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     deletePreparedStatement: {
@@ -8030,6 +8107,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            401: components["responses"]["UnifiedMissingIdentity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
             500: {
                 headers: {
@@ -8048,6 +8126,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     getPreparedStats: {
@@ -8076,6 +8155,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8096,6 +8176,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     rankSearch: {

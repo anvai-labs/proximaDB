@@ -10,7 +10,7 @@
 | Pillar | OE — secondary COST
 | Blocks | ADR-029 moving to Accepted; ADR-091 (document-chunker consolidation) reusing the offset contract fixed here
 | Depends on | `victor-codegraph >= 0.9.0` (now on PyPI, unverified here). Upstream bugs victor#916, victor#917.
-| Relates to | link:../../12-design/adr/ADR-029-shared-codegraph-chunker-package.adoc[ADR-029], link:TD-CI-2-python-sdk-suite-does-not-gate-feat-to-develop.adoc[TD-CI-2] (the Python SDK gate)
+| Relates to | link:../../12-design/adr/ADR-029-shared-codegraph-chunker-package.adoc[ADR-029], link:archive/TD-CI-2-python-sdk-suite-does-not-gate-feat-to-develop.adoc[TD-CI-2] (the Python SDK gate)
 |===
 
 == History (shipped)

@@ -38,9 +38,7 @@ use serde::Serialize;
 use crate::cluster::cache_affinity::AffinityEntry;
 use crate::network::middleware::tenant::TenantContext;
 use crate::network::rest::canonical::handlers::AppState;
-use crate::network::rest::canonical::pinning::{
-    collection_visible_to_request, visible_collection_keys,
-};
+use crate::network::rest::canonical::pinning::{request_collection_id, visible_collection_ids};
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -115,7 +113,7 @@ pub async fn get_affinity(
     Extension(tenant): Extension<TenantContext>,
     Path(collection_id): Path<String>,
 ) -> Result<Json<AffinityResponse>, (StatusCode, String)> {
-    collection_visible_to_request(&state, &tenant, &collection_id).await?;
+    let collection_id = request_collection_id(&state, &tenant, &collection_id).await?;
     let registry = &state.affinity_registry;
 
     match registry.entry(&collection_id) {
@@ -144,7 +142,7 @@ pub async fn delete_affinity(
     Extension(tenant): Extension<TenantContext>,
     Path(collection_id): Path<String>,
 ) -> Result<Json<AffinityDeleteResponse>, (StatusCode, String)> {
-    collection_visible_to_request(&state, &tenant, &collection_id).await?;
+    let collection_id = request_collection_id(&state, &tenant, &collection_id).await?;
     let registry = &state.affinity_registry;
     let dropped = registry.invalidate(&collection_id);
     Ok(Json(AffinityDeleteResponse::Dropped {
@@ -160,7 +158,7 @@ pub async fn list_affinity(
     Extension(tenant): Extension<TenantContext>,
 ) -> Result<Json<AffinityListResponse>, (StatusCode, String)> {
     let registry = &state.affinity_registry;
-    let visible = visible_collection_keys(&state, &tenant).await;
+    let visible = visible_collection_ids(&state, &tenant).await;
 
     let listed: Vec<_> = registry
         .list()

@@ -54,7 +54,6 @@ pub(crate) enum RootRole {
     /// Persistent warm-tier cache: derived and rebuildable, so backup skips its
     /// contents (it is still locked like every other root).
     SstCache,
-    ViperData,
 }
 
 /// Every root the configuration names, labelled by role. `local` roots are
@@ -63,6 +62,19 @@ pub(crate) enum RootRole {
 pub(crate) struct RootPlan {
     pub(crate) local: Vec<(RootRole, PathBuf)>,
     pub(crate) remote: Vec<(RootRole, String)>,
+}
+
+impl RootPlan {
+    /// Collection data or the catalog is on an object store: a root with a
+    /// data role is remote. The WAL's own roots do not count — under a
+    /// declared `local_volume` mode the WAL goes to the root in force, not to
+    /// `write_buffer_directory`. Classified by the same rule that sorts the
+    /// roots, so this cannot disagree with the plan (TD-METERDIR-1 step 13).
+    pub(crate) fn has_object_store_data(&self) -> bool {
+        self.remote
+            .iter()
+            .any(|(role, _)| !matches!(role, RootRole::WalWriteBuffer | RootRole::WalLocalDir))
+    }
 }
 
 /// Pure: enumerates roots without touching the filesystem. The ownership lease
@@ -95,9 +107,6 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
         if let Some(path) = sst.cache_local_disk_path.as_deref() {
             push_root(&mut plan, RootRole::SstCache, path);
         }
-    }
-    if let Some(viper) = config.storage.viper_config.as_ref() {
-        push_root(&mut plan, RootRole::ViperData, &viper.data_directory);
     }
     plan
 }
@@ -139,7 +148,6 @@ mod tests {
         config.storage.wal_config.write_buffer_directory =
             format!("file://{}", root.join("wal").display());
         config.storage.sst_config = None;
-        config.storage.viper_config = None;
         config
     }
 
@@ -221,6 +229,49 @@ mod tests {
             .collect();
         assert!(roles.contains(&RootRole::WalWriteBuffer));
         assert!(roles.contains(&RootRole::WalLocalDir));
+    }
+
+    /// TD-METERDIR-1 step 13: "data on an object store" follows the root
+    /// plan's own classification — a data role or the catalog remote counts;
+    /// the WAL's own roots alone do not, because a declared `local_volume`
+    /// mode puts the WAL on the root in force and leaves the data local.
+    #[test]
+    fn object_store_data_is_a_remote_root_with_a_data_role() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = local_config(temp.path());
+        assert!(
+            !root_plan(&config).has_object_store_data(),
+            "an all-local plan holds no object-store data"
+        );
+
+        config.storage.storage_locations[0].url = "s3://bucket/data".into();
+        assert!(
+            root_plan(&config).has_object_store_data(),
+            "collection data"
+        );
+
+        let mut catalog_remote = local_config(temp.path());
+        catalog_remote.storage.metadata_url = "adls://container/metadata".into();
+        assert!(
+            root_plan(&catalog_remote).has_object_store_data(),
+            "catalog"
+        );
+
+        config.storage.storage_locations[0].url =
+            format!("file://{}", temp.path().join("storage").display());
+        config.storage.wal_config.write_buffer_directory = "s3://bucket/wal".into();
+        assert!(
+            !root_plan(&config).has_object_store_data(),
+            "a remote WAL write buffer alone is not object-store data"
+        );
+
+        config.storage.wal_config.write_buffer_directory =
+            format!("file://{}/wal", temp.path().display());
+        config.storage.wal_config.wal_local_dir = Some("s3://bucket/wal".into());
+        assert!(
+            !root_plan(&config).has_object_store_data(),
+            "a remote explicit WAL root alone is not object-store data"
+        );
     }
 
     #[test]
