@@ -40,7 +40,11 @@ fn native(
 ) -> (Pipeline, Vec<Option<i64>>) {
     let (op, expected) = source(
         permit,
-        wrong_schema,
+        if wrong_schema {
+            Projection::Stale
+        } else {
+            Projection::Enrolled
+        },
         changed_generation,
         fail_close,
         slots,
@@ -48,9 +52,15 @@ fn native(
     );
     (Pipeline::new(vec![Box::new(op)]), expected)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Enrolled,
+    Stale,
+    Extra,
+}
 fn source(
     permit: Arc<AtomicBool>,
-    wrong_schema: bool,
+    projection: Projection,
     changed_generation: bool,
     fail_close: bool,
     slots: usize,
@@ -60,7 +70,11 @@ fn source(
     let cfg: Fixture =
         serde_json::from_slice(&std::fs::read(dir.join("enrollment.json")).unwrap()).unwrap();
     let field = Field::new(
-        if wrong_schema { "old_score" } else { "score" },
+        if projection == Projection::Stale {
+            "old_score"
+        } else {
+            "score"
+        },
         DataType::Int64,
         true,
     )
@@ -68,12 +82,15 @@ fn source(
         "PARQUET:field_id".to_owned(),
         "7".to_owned(),
     )]));
+    let mut fields = vec![field];
+    if projection == Projection::Extra {
+        fields.push(Field::new("extra", DataType::Int64, true).with_metadata(
+            std::collections::HashMap::from([("PARQUET:field_id".into(), "11".into())]),
+        ));
+    }
     let expected = cfg.expected;
-    let operator = AnvaiReaderScan::new(
-        Arc::new(Schema::new(vec![field])),
-        slots,
-        1 << 20,
-        move |sink| {
+    let operator =
+        AnvaiReaderScan::new(Arc::new(Schema::new(fields)), slots, 1 << 20, move |sink| {
             let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
             let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
             let grants = std::cell::Cell::new(0);
@@ -129,9 +146,8 @@ fn source(
                 return Err(VisibleReadError::PermissionDenied("final check".into()));
             }
             Ok(())
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     (operator, expected)
 }
 #[test]
@@ -293,33 +309,60 @@ fn host_sees_schema_failure_and_cannot_reopen_before_or_after_eof() {
 #[ignore = "run with the generated Iceberg fixture"]
 fn local_pruning_is_a_superset_and_never_masks_denial() {
     use proximadb_data_model::{ProximaType, ProximaValue};
-    use proximadb_relational_types::{BinaryOp, ColumnRef, Expr};
-    for (allowed, limit) in [(true, 20), (true, i64::MAX), (false, i64::MAX)] {
+    use proximadb_relational_types::{BinaryOp, ColumnRef, Expr, NoFunctions};
+    let column = |name: &str| {
+        Box::new(Expr::Column(ColumnRef {
+            name: name.into(),
+            ordinal: 0,
+            ty: ProximaType::Int64,
+            nullable: true,
+        }))
+    };
+    let lit = |v| Expr::literal(ProximaValue::Int64(v));
+    let gt = |name, v| Expr::BinaryOp {
+        op: BinaryOp::Gt,
+        left: column(name),
+        right: Box::new(lit(v)),
+    };
+    let membership = Expr::In {
+        expr: column("score"),
+        list: vec![lit(20), lit(11), lit(12), lit(20)],
+        not: false,
+    };
+    let interval = Expr::Between {
+        expr: column("score"),
+        low: Box::new(lit(11)),
+        high: Box::new(lit(20)),
+        not: false,
+    };
+    let reversed = Expr::BinaryOp {
+        op: BinaryOp::LtEq,
+        left: Box::new(lit(12)),
+        right: column("score"),
+    };
+    for (allowed, filter, projection, empty) in [
+        (true, gt("score", 10), Projection::Enrolled, false),
+        (true, gt("score", 20), Projection::Enrolled, false),
+        (true, membership, Projection::Enrolled, false),
+        (true, interval, Projection::Enrolled, false),
+        (true, reversed, Projection::Enrolled, false),
+        (true, gt("score", i64::MAX), Projection::Enrolled, true),
+        (false, gt("score", i64::MAX), Projection::Enrolled, true),
+        (true, gt("score", i64::MAX), Projection::Extra, true),
+        (true, gt("old_score", i64::MAX), Projection::Stale, true),
+    ] {
         let (op, expected) = source(
             Arc::new(AtomicBool::new(allowed)),
-            false,
+            projection,
             false,
             false,
             8,
             None,
         );
-        let filter = Expr::BinaryOp {
-            op: BinaryOp::Gt,
-            left: Box::new(Expr::Column(ColumnRef {
-                name: "score".into(),
-                ordinal: 0,
-                ty: ProximaType::Int64,
-                nullable: true,
-            })),
-            right: Box::new(Expr::Literal {
-                value: ProximaValue::Int64(limit),
-                ty: ProximaType::Int64,
-            }),
-        };
         let pipe = Pipeline::new(vec![Box::new(op.with_scan_filter(&filter))]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
-            if !allowed {
+            if !allowed || projection != Projection::Enrolled {
                 assert!(out.try_next().await.is_err());
                 assert!(out.next().await.is_none());
                 return;
@@ -339,14 +382,16 @@ fn local_pruning_is_a_superset_and_never_masks_denial() {
                 let mut values = rows
                     .iter()
                     .copied()
-                    .flatten()
-                    .filter(|v| *v > limit)
+                    .filter(|v| {
+                        let row = vec![v.map_or(ProximaValue::Null, ProximaValue::Int64)];
+                        filter.eval(&row, &NoFunctions).unwrap() == ProximaValue::Boolean(true)
+                    })
                     .collect::<Vec<_>>();
                 values.sort();
                 values
             };
             assert_eq!(exact(&candidates), exact(&expected));
-            if limit == i64::MAX {
+            if empty {
                 assert!(
                     candidates.is_empty(),
                     "impossible groups should not reach the host"

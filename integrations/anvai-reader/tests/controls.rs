@@ -107,8 +107,16 @@ fn scan_predicate_does_not_open_or_authorize_a_run() {
             [("PARQUET:field_id".into(), "7".into())],
         )),
     ]));
-    let op = AnvaiReaderScan::new(schema, 1, 1024, |_| unreachable!())
-        .unwrap()
-        .with_scan_filter(&expr);
+    let (tx, rx) = mpsc::channel();
+    let op = AnvaiReaderScan::new(schema, 1, 1024, move |_| {
+        tx.send(()).unwrap();
+        Ok(())
+    })
+    .unwrap()
+    .with_scan_filter(&expr);
     drop(block_on(op.execute(stream::empty().boxed())).unwrap());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

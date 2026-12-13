@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 0394809b83faa228efa5231d714b7f3969593ce9. It builds
+pins pgdatalake-core at df3d37d11adfa2c5961e3ff61c52da1dc63c37c6. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -19,7 +19,9 @@ unchanged. No deployment setting redirects existing queries to this package.
 1. At the trusted host, validate and recover the run request and committed
    record, pinned identity, effective principal and access generation.
    Prevalidate the expected Arrow schema, including names, nullability,
-   order, types and field-ID metadata. Empty inputs have no batch to compare.
+   order, types and field-ID metadata. An unfiltered empty input has no
+   batch to compare. With a bound hint the reader checks the transport
+   projection even if pruning eliminates every group.
    Supply an engine-owned work permit and restrict simultaneous scans.
 2. Construct `AnvaiReaderScan::new(schema, outstanding_batches, retained_bytes,
    move |host| ...)`. Move the permit and enrolled values into the callback.
@@ -58,12 +60,16 @@ scan, before any limit, join or aggregate. The adapter has no authority
 to move filters through those operators. It performs no SQL parsing.
 
 The adapter admits a conjunction of at most 64 signed integer column
-comparisons against non-null literals of the same width. It validates
+conditions against non-null literals of the same width. It handles ordered
+comparisons and equality in either direction, inclusive BETWEEN, and
+positive IN with 1 to 64 terms. It validates
 ordinal, name, type, nullability and positive Iceberg field ID. Unsupported
-expressions, including mixed types and OR, keep all coverage. Check the
-ordered projection against the assigned run before opening the reader.
+expressions, including mixed types and OR, keep all coverage. Verify the
+ordered projection during admission and again against the
+pinned transport schema before opening any data task.
 The reader can then skip impossible files and row groups on both catalog
-and local runs. Delete membership, grant checks and the exact residual
+and local runs. A packed optional Bloom probe can further narrow eligible
+equality and IN scans. Delete membership, grant checks and the exact residual
 stay mandatory even for zero matches. Treat any execution refusal as a
 failed attempt on this route.
 

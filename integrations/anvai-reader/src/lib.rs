@@ -98,23 +98,16 @@ impl NativeRun {
             cancellation: self.limits.cancellation.clone(),
         }
     }
-    fn options(&self, run: RecordedRun<'_>) -> Result<RunReadOptions, VisibleReadError> {
-        // An empty result yields no Arrow batch to cross-check. Verify the
-        // projection order before a hint can exclude the last group.
-        if !self.pruning.is_empty()
-            && !run.record.inputs().get(run.alias).is_some_and(|input| {
-                self.schema
-                    .fields()
-                    .iter()
-                    .map(|f| pruning::field_id(f))
-                    .eq(input.field_ids.iter().copied().map(Some))
-            })
-        {
-            return Err(VisibleReadError::BindingChanged(
-                "published field order changed".into(),
-            ));
+    fn options(&self) -> RunReadOptions {
+        // Preserve the ordinary stream's schema error and pull sequence.
+        // A pushed hint can suppress every batch, so its trusted projection
+        // must also match the transport contract before the first pull.
+        if self.pruning.is_empty() {
+            return self.limits().into();
         }
-        Ok(self.limits().with_integer_pruning(self.pruning.clone()))
+        self.limits()
+            .with_integer_pruning(self.pruning.clone())
+            .with_expected_schema(self.schema.clone())
     }
 
     /// Run one direct, host-enrolled REST/S3 input. The host supplies a
@@ -127,10 +120,7 @@ impl NativeRun {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
         self.begin()?;
-        let mut reader =
-            binding.open(assignment, credentials, self.options(assignment)?, |_| {
-                grant()
-            })?;
+        let mut reader = binding.open(assignment, credentials, self.options(), |_| grant())?;
         self.serve(&mut reader)
     }
 
@@ -154,7 +144,7 @@ impl NativeRun {
             assignment,
             metadata_uri,
             metadata_sha256,
-            self.options(assignment)?,
+            self.options(),
             grant,
             acquire,
         )?;
