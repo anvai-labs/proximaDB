@@ -151,6 +151,10 @@ negative control for each policy change.
 
 ## Qualification evidence
 
+[Reproduction commands, standalone Rust probes and original counts](qualification/parquet/README.md)
+cover the dictionary and page diagnostics below. The offline check computes
+requests and bytes from the recorded spans without object-store access.
+
 **Original Garage snapshot.** SF1 store_sales at 675993968650022677 has
 2,880,404 rows in 11 files. All 253 chunks had statistics, dictionary
 pages and dictionary-only data-page encoding masks. None had a Bloom
@@ -365,7 +369,8 @@ elimination. Physical positions are distinct even for identical values.
 
 ### Local algorithm experiment
 
-In a standalone Rust diagnostic, two-cursor merge, hash counts, a streaming
+In the [standalone Rust diagnostic](qualification/sets/README.md),
+two-cursor merge, hash counts, a streaming
 right-count probe and a four-bucket partitioned merge matched PostgreSQL 19
 on 1,200 multiset results. Inputs included empty sides, two-column NULL
 combinations, signed extrema and repeated runs. There were 100 pairs,
