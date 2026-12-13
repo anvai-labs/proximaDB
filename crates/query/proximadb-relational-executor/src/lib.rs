@@ -353,7 +353,17 @@ fn build_executor_inner<F: ReaderFactory>(
             let l = build_executor(*left, factory, ctx)?;
             let r = build_executor(*right, factory, ctx)?;
             match strategy {
-                JoinStrategy::Hash { .. } => Box::new(HashJoinExec::new(l, r, kind, on)?),
+                // Recheck externally supplied hash plans too. Mixed
+                // integer widths share an exact key. Other mixed numeric
+                // pairs require the expression evaluator.
+                JoinStrategy::Hash { .. }
+                    if matches!(
+                        proximadb_relational_planner::pick_join_strategy(kind, on.as_ref()),
+                        JoinStrategy::Hash { .. }
+                    ) =>
+                {
+                    Box::new(HashJoinExec::new(l, r, kind, on)?)
+                }
                 _ => Box::new(NestedLoopJoinExec::new(l, r, kind, on)),
             }
         }
@@ -1831,7 +1841,7 @@ impl HashJoinExec {
                 .iter()
                 .map(|(_l, r_idx)| r[*r_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
             table.entry(key).or_default().push(r);
         }
         self.build_table = Some(table);
@@ -1923,14 +1933,14 @@ impl ExecNode for HashJoinExec {
                 .iter()
                 .map(|(l_idx, _r)| l[*l_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
             // GROUP BY and set operators group NULLs. For an equijoin,
             // any NULL component prevents a TRUE match. Keep build-side
             // NULL rows in the table for the RIGHT/FULL unmatched drain.
             let matches = self
                 .build_table
                 .as_ref()
-                .filter(|_| !key_vals.iter().any(|v| matches!(v, ProximaValue::Null)))
+                .filter(|_| key.can_match_join())
                 .and_then(|t| t.get(&key))
                 .cloned()
                 .unwrap_or_default();
@@ -2532,6 +2542,28 @@ enum KeyComponent {
 }
 
 impl GroupKey {
+    // Join equality follows the scalar evaluator. Keep grouping and
+    // duplicate elimination independent of these comparison rules.
+    fn from_join_values(values: &[ProximaValue]) -> Result<Self, ExecError> {
+        let mut key = Self::from_values(values)?;
+        for component in &mut key.0 {
+            if let KeyComponent::Float(bits) = component
+                && *bits == (-0.0_f64).to_bits()
+            {
+                *bits = 0;
+            }
+        }
+        Ok(key)
+    }
+
+    fn can_match_join(&self) -> bool {
+        self.0.iter().all(|k| match k {
+            KeyComponent::Null => false,
+            KeyComponent::Float(bits) => !f64::from_bits(*bits).is_nan(),
+            _ => true,
+        })
+    }
+
     fn from_row(row: &RelationalRow) -> Result<Self, ExecError> {
         Self::from_values(row.as_slice())
     }
@@ -3530,6 +3562,74 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         assert_right_join_rows(&collect(&mut *exec).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_schema_hash_respects_numeric_equality() {
+        use ProximaType as T;
+        use ProximaValue as V;
+        let f = VecReaderFactory::new();
+        let input = |ty: &T, value| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value,
+                    ty: ty.clone(),
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new("k", ty.clone(), false)]),
+            })
+        };
+        let col = |ordinal, ty| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty,
+                nullable: false,
+            })
+        };
+        let on = Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(1, T::UInt64));
+        let strategy = proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&on));
+        assert!(matches!(strategy, JoinStrategy::Hash { .. }));
+        for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+            let plan = PhysicalPlan::Join {
+                left: input(&T::Int64, V::Int64(1_i64 << 53)),
+                right: input(&T::UInt64, V::UInt64(right)),
+                on: Some(on.clone()),
+                kind: JoinKind::Inner,
+                strategy,
+            };
+            let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+            e.open().await.unwrap();
+            assert_eq!(collect(&mut *e).await.unwrap().len(), expected);
+        }
+        for (ty, left, right, expected) in [
+            (T::Int64, V::Int64(0), 0.0, 1),
+            (T::Int64, V::Int64(1), 1.0, 1),
+            (T::Float64, V::Float64(-0.0), 0.0, 1),
+            (T::Float64, V::Float64(f64::NAN), f64::NAN, 0),
+        ] {
+            let on = Expr::bin(BinaryOp::Eq, col(0, ty.clone()), col(1, T::Float64));
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(&ty, left.clone()),
+                    right: input(&T::Float64, V::Float64(right)),
+                    on: Some(on.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?} {left:?} {right}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

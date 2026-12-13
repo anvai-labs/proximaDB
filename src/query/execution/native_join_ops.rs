@@ -58,7 +58,9 @@ fn canonical_key_bytes(
         if col.is_null(row) {
             return Ok(None);
         }
-        encode_cell(*col, row, &mut buf)?;
+        if !encode_cell(*col, row, &mut buf)? {
+            return Ok(None);
+        }
     }
     Ok(Some(buf))
 }
@@ -77,8 +79,8 @@ macro_rules! dcast {
     };
 }
 
-/// Encode one non-null cell to `out` in a canonical, type-stable byte form.
-fn encode_cell(array: &dyn Array, row: usize, out: &mut Vec<u8>) -> Result<(), ExecutionError> {
+/// Return false when scalar equality cannot match the cell (NaN).
+fn encode_cell(array: &dyn Array, row: usize, out: &mut Vec<u8>) -> Result<bool, ExecutionError> {
     use arrow::array::*;
     match array.data_type() {
         DataType::Boolean => out.push(dcast!(array, BooleanArray).value(row) as u8),
@@ -103,10 +105,18 @@ fn encode_cell(array: &dyn Array, row: usize, out: &mut Vec<u8>) -> Result<(), E
             out.extend_from_slice(&dcast!(array, UInt64Array).value(row).to_le_bytes())
         }
         DataType::Float32 => {
-            out.extend_from_slice(&dcast!(array, Float32Array).value(row).to_le_bytes())
+            let x = dcast!(array, Float32Array).value(row);
+            if x.is_nan() {
+                return Ok(false);
+            }
+            out.extend_from_slice(&if x == 0.0 { 0.0 } else { x }.to_le_bytes())
         }
         DataType::Float64 => {
-            out.extend_from_slice(&dcast!(array, Float64Array).value(row).to_le_bytes())
+            let x = dcast!(array, Float64Array).value(row);
+            if x.is_nan() {
+                return Ok(false);
+            }
+            out.extend_from_slice(&if x == 0.0 { 0.0 } else { x }.to_le_bytes())
         }
         DataType::Utf8 => encode_varlen(dcast!(array, StringArray).value(row).as_bytes(), out),
         DataType::LargeUtf8 => {
@@ -119,7 +129,7 @@ fn encode_cell(array: &dyn Array, row: usize, out: &mut Vec<u8>) -> Result<(), E
             )));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Append a variable-length cell to `out`, length-prefixed (u32 LE) so that the
@@ -530,4 +540,22 @@ fn dedup_sorted(idx: &UInt32Array) -> Vec<u32> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod equality_tests {
+    use super::*;
+    #[test]
+    fn float_keys_match_the_scalar_evaluator() {
+        use arrow::array::{Float32Array, Float64Array};
+        for keys in [
+            &Float32Array::from(vec![-0.0, 0.0, f32::NAN]) as &dyn Array,
+            &Float64Array::from(vec![-0.0, 0.0, f64::NAN]) as &dyn Array,
+        ] {
+            let key = |i| canonical_key_bytes(&[keys], i).unwrap();
+            assert!(key(0).is_some());
+            assert_eq!(key(0), key(1));
+            assert!(key(2).is_none());
+        }
+    }
 }

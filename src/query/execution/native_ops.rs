@@ -1130,6 +1130,32 @@ fn walked_to_operators(walked: Walked) -> (Vec<Box<dyn ExecutionOperator>>, Opti
     (operators, limit)
 }
 
+/// PAX zone maps only narrow the block set. A join must not consume
+/// unverified rows when a lookup, pushed filter or scan cap is required.
+fn check_join_source(mut input: &PhysicalPlan) -> Result<(), ExecutionError> {
+    use proximadb_relational_planner::ScanAccess;
+    loop {
+        match input {
+            PhysicalPlan::Filter { input: child, .. }
+            | PhysicalPlan::Project { input: child, .. }
+            | PhysicalPlan::Aggregate { input: child, .. } => input = child,
+            PhysicalPlan::Values { .. }
+            | PhysicalPlan::Scan {
+                predicate: None,
+                limit: None,
+                access: ScanAccess::FullScan,
+                projection: None,
+                ..
+            } => return Ok(()),
+            _ => {
+                return Err(ExecutionError::NotImplemented(
+                    "native join cannot enforce these input constraints".into(),
+                ));
+            }
+        }
+    }
+}
+
 /// Pipeline projections select Arrow arrays by ordinal. Restore the
 /// planner's aliases and nullability without dropping field metadata.
 fn join_input_fields(
@@ -1149,7 +1175,9 @@ fn join_input_fields(
         .iter()
         .zip(&planned.columns)
         .map(|(field, column)| {
-            if field.data_type() != &proxima_type_to_arrow(&column.ty) {
+            if field.data_type() != &proxima_type_to_arrow(&column.ty)
+                || super::native_engine::arrow_type_to_proxima(field.data_type()) != column.ty
+            {
                 return Err(ExecutionError::NotImplemented(
                     "native join input type differs from its planned type".into(),
                 ));
@@ -1203,6 +1231,8 @@ fn lower_join(
 
     // Equi-key extraction: ON is an AND-conjunction of `col = col` in
     // concatenated left++right schema space (left: 0..L-1, right: L..L+R-1).
+    check_join_source(left)?;
+    check_join_source(right)?;
     let left_planned = left.output_schema();
     let right_planned = right.output_schema();
     let left_width = left_planned.columns.len();
@@ -2845,6 +2875,33 @@ mod tests {
         *strategy = JoinStrategy::Hash {
             build_side: JoinSide::Right,
         };
+        // Even an empty relation must retain the types of padded columns.
+        let mut decimal = plan.clone();
+        let PhysicalPlan::Join { right, .. } = &mut decimal else {
+            unreachable!()
+        };
+        let PhysicalPlan::Values {
+            rows,
+            output_schema,
+        } = right.as_mut()
+        else {
+            unreachable!()
+        };
+        rows.clear();
+        output_schema
+            .columns
+            .push(proximadb_relational_types::ColumnInfo::new(
+                "cost",
+                ProximaType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                false,
+            ));
+        assert!(matches!(
+            lower_physical(&decimal, None),
+            Err(ExecutionError::NotImplemented(_))
+        ));
         for limit_left in [true, false] {
             let mut limited = plan.clone();
             let PhysicalPlan::Join { left, right, .. } = &mut limited else {
@@ -2995,5 +3052,50 @@ mod tests {
             vals.contains(&1000) && vals.contains(&3000),
             "expected [1000, 3000], got {vals:?}"
         );
+
+        // Zone maps cannot replace an exact predicate or lookup. A child
+        // scan cap cannot be applied to the output of an outer join.
+        use proximadb_relational_planner::ScanAccess;
+        let key = |ordinal| {
+            Expr::column(proximadb_relational_types::ColumnRef {
+                name: "created_at".into(),
+                ordinal,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })
+        };
+        let value = Expr::literal(ProximaValue::Int64(1000));
+        assert!(check_join_source(&plan).is_ok());
+        for (access, predicate, limit) in [
+            (
+                ScanAccess::FullScan,
+                Some(Expr::bin(BinaryOp::Eq, key(0), value.clone())),
+                None,
+            ),
+            (ScanAccess::PkLookup { key: vec![value] }, None, None),
+            (ScanAccess::FullScan, None, Some(1)),
+        ] {
+            let mut constrained = plan.clone();
+            let PhysicalPlan::Scan {
+                access: a,
+                predicate: p,
+                limit: l,
+                ..
+            } = &mut constrained
+            else {
+                unreachable!()
+            };
+            *a = access;
+            *p = predicate;
+            *l = limit;
+            let nested = PhysicalPlan::Filter {
+                input: Box::new(constrained),
+                predicate: Expr::literal(ProximaValue::Boolean(true)),
+            };
+            assert!(matches!(
+                check_join_source(&nested),
+                Err(ExecutionError::NotImplemented(_))
+            ));
+        }
     }
 }

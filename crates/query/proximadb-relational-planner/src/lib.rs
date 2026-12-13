@@ -909,10 +909,26 @@ pub fn pick_join_strategy(kind: JoinKind, on: Option<&Expr>) -> JoinStrategy {
 /// (`col_l = col_r [AND col_l = col_r]…`). Hash join wants this
 /// shape; anything more complex falls back to nested loop.
 fn is_equi_join_predicate(expr: &Expr) -> bool {
+    // Row hash joins encode all integer widths as i128. Preserve exact
+    // integer equality even above the 53-bit precision of f64.
+    fn integer(ty: &ProximaType) -> bool {
+        use ProximaType::*;
+        matches!(
+            ty,
+            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
+        )
+    }
+
     match expr {
         Expr::BinaryOp {
-            op: BinaryOp::Eq, ..
-        } => true,
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } => matches!(
+            (left.as_ref(), right.as_ref()),
+            (Expr::Column(l), Expr::Column(r))
+                if l.ty == r.ty || (integer(&l.ty) && integer(&r.ty))
+        ),
         Expr::BinaryOp {
             op: BinaryOp::And,
             left,
