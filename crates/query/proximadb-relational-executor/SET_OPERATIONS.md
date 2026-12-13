@@ -105,17 +105,19 @@ stated otherwise. Ordered input is supplied free. The skew case uses a
 
 | Input | INTERSECT ALL before | After | EXCEPT ALL before | After |
 | --- | ---: | ---: | ---: | ---: |
-| Ordered | 61.28 | 26.21 | 63.41 | 27.50 |
-| Unordered | 66.95 | 48.04 | 68.38 | 47.97 |
-| 100 possible keys | 29.43 | 24.98 | 28.71 | 23.38 |
-| Skew | 30.10 | 24.75 | 28.60 | 23.43 |
-| 64 right rows | 30.70 | 11.53 | 30.40 | 13.34 |
-| Only left shuffled | 67.97 | 46.22 | 73.65 | 46.48 |
-| Late right inversion | 70.05 | 42.36 | 65.70 | 44.86 |
-| Late left rewind | 62.66 | 26.07 | 65.41 | 27.52 |
+| Ordered | 65.59 | 29.02 | 66.40 | 28.10 |
+| Unordered | 72.50 | 51.60 | 69.17 | 52.45 |
+| 100 possible keys | 29.90 | 25.67 | 28.59 | 23.94 |
+| Skew | 30.92 | 25.63 | 29.39 | 24.01 |
+| 64 right rows | 30.65 | 11.79 | 31.13 | 13.69 |
+| Only left shuffled | 67.08 | 51.33 | 70.37 | 52.59 |
+| Late right inversion | 64.77 | 47.10 | 68.12 | 48.93 |
+| Late left rewind | 74.47 | 26.70 | 68.95 | 28.49 |
 
-The ALL variants improved in both run orders on all eight inputs. DISTINCT
-results varied more. With only the left shuffled, INTERSECT DISTINCT took
-46.23 ms versus 44.19 ms originally. Sampling order affected the sign of
-some small differences. These results support the local count strategy,
-without establishing an optimal transition threshold or a hosted speedup.
+The ALL variants improved in both run orders on all eight inputs. Across
+all operations, 26 of 32 medians fell. The six increases were DISTINCT
+on unordered, left-only shuffled and late right inversion inputs. The
+largest increase was INTERSECT DISTINCT with only the left shuffled,
+49.84 ms versus 44.84 ms. Building ordered runs and then switching to
+hashing can cost more than hashing from the start. These results do not
+establish an optimal transition threshold or a hosted speedup.

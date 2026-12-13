@@ -1302,6 +1302,11 @@ impl ExecNode for SetOpExec {
     }
 
     async fn next_row(&mut self) -> Result<Option<RelationalRow>, ExecError> {
+        // A dropped probe may have consumed the final left row before the
+        // conversion yielded. Keep the interruption visible even at EOF.
+        if matches!(self.right_counts, RightCounts::Interrupted) {
+            return Err(ExecError::Cancelled);
+        }
         loop {
             let Some(row) = self.left.next_row().await? else {
                 return Ok(None);

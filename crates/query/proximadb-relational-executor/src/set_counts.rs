@@ -32,14 +32,17 @@ async fn hash_runs(
     runs: Vec<(GroupKey, u64)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<HashMap<GroupKey, u64>, ExecError> {
+    // The bucket allocation can be larger than the entire run array.
+    if cancel.is_some_and(|flag| flag.load(Relaxed)) {
+        return Err(ExecError::Cancelled);
+    }
     let mut counts = HashMap::with_capacity(runs.len());
     for (i, (key, n)) in runs.into_iter().enumerate() {
         if let Some(flag) = cancel
+            && i != 0
             && i & CancellationExec::CHECK_MASK as usize == 0
         {
-            if i != 0 {
-                YieldOnce(false).await;
-            }
+            YieldOnce(false).await;
             if flag.load(Relaxed) {
                 return Err(ExecError::Cancelled);
             }

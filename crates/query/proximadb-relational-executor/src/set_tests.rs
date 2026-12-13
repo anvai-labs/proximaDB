@@ -233,3 +233,39 @@ async fn failed_build_closes_right_and_preserves_first_error() {
         assert!(matches!(&e.right_counts,RightCounts::Ordered{ runs,..} if runs.is_empty()));
     }
 }
+
+#[tokio::test]
+async fn interrupted_last_probe_stays_cancelled_until_reopen() {
+    // The leading match passes 8191 runs. Every backward probe costs
+    // thirteen comparisons, so the final one initiates conversion.
+    let right: Vec<i64> = (0..8192).collect();
+    let left: Vec<i64> = std::iter::once(8191).chain(0..631).collect();
+    for drop_pull in [true, false] {
+        let mut e = SetOpExec::new(rows(&left), rows(&right), SetOpKind::Intersect, true);
+        let flag = Arc::new(AtomicBool::new(false));
+        e.cancel = Some(flag.clone());
+        e.open().await.unwrap();
+        for &v in &left[..left.len() - 1] {
+            assert_eq!(
+                e.next_row().await.unwrap(),
+                Some(vec![ProximaValue::Int64(v)])
+            );
+        }
+        if drop_pull {
+            tokio::select! { biased;
+                r = e.next_row() => panic!("expected migration to yield, got {r:?}"),
+                () = std::future::ready(()) => {}
+            }
+        } else {
+            let (r, ()) =
+                tokio::join!(biased; e.next_row(),async {flag.store(true,Ordering::Relaxed)});
+            assert!(matches!(r, Err(ExecError::Cancelled)));
+            flag.store(false, Ordering::Relaxed);
+        }
+        assert!(matches!(e.next_row().await, Err(ExecError::Cancelled)));
+        e.close().await.unwrap();
+        e.open().await.unwrap();
+        assert_eq!(collect(&mut e).await.unwrap(), as_rows(&left));
+        e.close().await.unwrap();
+    }
+}
