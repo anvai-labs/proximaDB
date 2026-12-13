@@ -1014,9 +1014,9 @@ impl FileSystem for LocalFileSystem {
 
     async fn exists(&self, path: &str) -> FsResult<bool> {
         super::traced_request(super::TracedOp::Head, async move {
-            let path_str = self.resolve_path(path)?;
-            let resolved_path = PathBuf::from(path_str);
-            Ok(resolved_path.exists())
+            fs::try_exists(self.resolve_path(path)?)
+                .await
+                .map_err(FilesystemError::Io)
         })
         .await
     }
@@ -1994,6 +1994,13 @@ mod tests {
         }
         let exists_result = fs.exists(&test_file_url).await.unwrap();
         assert!(exists_result, "Created file should exist");
+
+        // An injected catalog must distinguish a missing key from a failed stat.
+        #[cfg(unix)]
+        assert!(matches!(
+            fs.exists(&format!("{test_file_url}/catalog.json")).await,
+            Err(FilesystemError::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory
+        ));
 
         // Test 3: Non-existent directory should return false
         let non_existent_dir_url = format!("{}/non_existent_dir", base_url);

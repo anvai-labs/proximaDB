@@ -42,7 +42,7 @@ pub enum DiscoveryJobStatus {
 pub struct DiscoveryJob {
     /// Stable job identifier (`dj_<uuid>`), never reused.
     pub job_id: String,
-    /// Target collection (logical name).
+    /// Canonical collection id shared by the registry, WAL and catalog.
     pub collection_id: String,
     /// Refinement kind.
     pub kind: DiscoveryJobKind,
@@ -101,6 +101,15 @@ impl DiscoveryJob {
             error: None,
             quality_metrics: HashMap::new(),
         }
+    }
+
+    /// Only a canonical decimal object id can be pinned for discovery.
+    /// This checks the encoding, not provenance: v1 registry entries may
+    /// contain a collection *name* that is also a valid decimal string.
+    pub(super) fn has_canonical_target(&self) -> bool {
+        self.collection_id
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == self.collection_id)
     }
 
     /// Whether the job has reached a terminal (`Complete`/`Failed`) state.

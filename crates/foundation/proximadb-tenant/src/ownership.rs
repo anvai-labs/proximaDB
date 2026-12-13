@@ -94,6 +94,23 @@ pub fn collection_visible_to(collection: &Collection, request_tenant: Option<&st
     effective_owner(collection).is_some_and(|owner| owner == request)
 }
 
+/// TD-COLLNAME-1: who a collection lookup acts for.
+///
+/// A collection name is unique only within its owning tenant, so a name means
+/// something only together with a tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionScope<'a> {
+    /// A request acting as this tenant (blank = the default tenant): a name is
+    /// read from this tenant's key only, and an id resolves only to a
+    /// collection this tenant owns. Anything else is "not found", never
+    /// "forbidden", so a lookup reveals nothing about other tenants.
+    Tenant(&'a str),
+    /// The server itself (flush, recovery, background jobs): an id resolves to
+    /// its collection whoever owns it; a name resolves only when exactly one
+    /// tenant holds it, and is an error when several do.
+    System,
+}
+
 /// The collection a catalog entry's persisted properties describe: `owner` (the
 /// config's owner field) and `tags` (the config's tags, comma-joined).
 fn entry_collection(owner: Option<&str>, tags_csv: Option<&str>) -> Collection {

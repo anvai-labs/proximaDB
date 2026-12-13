@@ -123,6 +123,8 @@ pub mod tenant_posture;
 // moved from the root `src/catalog/mod.rs`. Object-store catalog URLs route
 // through the injected `CatalogFilesystemResolver` port (no catalog->storage
 // up-edge).
+/// TD-COLLNAME-1: where a collection's catalog entry lives (keyed by tenant).
+pub mod collection_keys;
 pub mod manager;
 pub mod table_properties;
 pub use manager::{
@@ -2796,6 +2798,46 @@ pub trait Catalog: Send + Sync {
         from: &TableIdentifier,
         to: &TableIdentifier,
     ) -> anyhow::Result<()>;
+
+    /// Publish a projection onto the current schema only if the observed
+    /// table and backing collection are still present. Both checks and the
+    /// update must execute under the catalog's writer lock.
+    async fn publish_projection(
+        &self,
+        _identifier: &TableIdentifier,
+        _object_id: u64,
+        _collection_id: Option<&str>,
+        _projection: CatalogProjection,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "catalog '{}' does not support conditional projection updates",
+            self.name()
+        )
+    }
+
+    /// Move and optionally update the same table in one catalog operation.
+    /// A backend without this ability must not emulate it with two commits.
+    async fn rename_table_with_schema(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        replacement: Option<CatalogTableSchema>,
+    ) -> anyhow::Result<()> {
+        if replacement.is_some() {
+            anyhow::bail!(
+                "catalog '{}' cannot update a schema during rename",
+                self.name()
+            );
+        }
+        self.rename_table(from, to).await
+    }
+
+    /// Finish any publication recovered from a previous maintenance run.
+    /// Only a catalog whose WAL is local staging for remote durability needs
+    /// this barrier before reporting a successful, possibly empty retry.
+    async fn confirm_pending_publication(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     // Schema evolution
     async fn evolve_schema(

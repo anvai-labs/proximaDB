@@ -573,6 +573,20 @@ mod tests {
             "namespace written through the injected backend must survive a reopen (durable)"
         );
 
+        #[cfg(unix)]
+        {
+            let tables = temp_dir.join("metadata/tables");
+            let key = proximadb_catalog::TableIdentifier::new(vec!["s0_ns".into()], "orders");
+            assert!(matches!(reopened.table_exists(&key).await, Ok(false)));
+            assert!(tokio::fs::create_dir_all(&tables).await.is_ok());
+            assert!(
+                tokio::fs::write(tables.join("s0_ns"), b"file")
+                    .await
+                    .is_ok()
+            );
+            assert!(reopened.table_exists(&key).await.is_err());
+        }
+
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 

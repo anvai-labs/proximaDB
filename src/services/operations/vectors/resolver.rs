@@ -76,6 +76,38 @@ impl CollectionResolver {
             return Ok(cached.clone());
         }
 
+        Ok(self.cache_collection(object_id, collection).await)
+    }
+
+    /// Recheck a pinned object id against the catalog. A dropped id must
+    /// neither hit a stale cached assignment nor resolve as a table name.
+    pub(crate) async fn get_exact_collection(
+        &self,
+        expected: &str,
+        tenant: Option<&str>,
+    ) -> Result<Arc<Collection>> {
+        let object_id: crate::core::stable_id::CollectionObjectId = expected.parse()?;
+        let collection = self
+            .collection_port
+            .get_collection_internal(expected)
+            .await?
+            .filter(|row| {
+                row.id == expected
+                    && tenant.is_none_or(|tenant| {
+                        proximadb_tenant::collection_visible_to(row, Some(tenant))
+                    })
+            })
+            .ok_or_else(|| {
+                proximadb_search_types::client_argument::CollectionNotFound::new(expected)
+            })?;
+        Ok(self.cache_collection(object_id, collection).await)
+    }
+
+    async fn cache_collection(
+        &self,
+        object_id: crate::core::stable_id::CollectionObjectId,
+        collection: Collection,
+    ) -> Arc<Collection> {
         // Register collection with WAL manager for persistence. WAL still has
         // a string adapter; stringify the native object id only at that seam.
         if let Some(ref storage_assignment) = collection.storage_assignment
@@ -126,7 +158,7 @@ impl CollectionResolver {
         let arc_collection = Arc::new(collection);
         self.collection_cache
             .insert(object_id, arc_collection.clone());
-        Ok(arc_collection)
+        arc_collection
     }
 
     /// Get or create the correct storage engine for a collection.
@@ -142,13 +174,18 @@ impl CollectionResolver {
         identifier: &str,
     ) -> Result<Arc<dyn UnifiedStorageFormat>> {
         let collection = self.get_or_load_collection(identifier).await?;
+        self.engine_for_record(&collection).await
+    }
+
+    /// Keep the read on the same assignment even when the cache is evicted
+    /// between resolving the collection and opening its storage engine.
+    pub(crate) async fn engine_for_record(
+        &self,
+        collection: &Collection,
+    ) -> Result<Arc<dyn UnifiedStorageFormat>> {
         let object_id: crate::core::stable_id::CollectionObjectId =
             collection.id.parse().map_err(|error| {
-                anyhow::anyhow!(
-                    "catalog collection '{}' has invalid object identity {:?}: {error}",
-                    identifier,
-                    collection.id
-                )
+                anyhow::anyhow!("invalid catalog collection id {:?}: {error}", collection.id)
             })?;
         if let Some(engine) = self.engine_cache.get(&object_id) {
             return Ok(engine.clone());

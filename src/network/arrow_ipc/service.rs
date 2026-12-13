@@ -1008,6 +1008,7 @@ impl ProximaFlightService {
     async fn handle_arrow_file_export(
         &self,
         file_ticket: ArrowFileTicket,
+        tenant: &str,
     ) -> Result<Vec<arrow_array::RecordBatch>> {
         info!(
             collection_id = %file_ticket.collection_id,
@@ -1016,7 +1017,7 @@ impl ProximaFlightService {
 
         let collection = self
             .collection_service
-            .collection(&file_ticket.collection_id)
+            .collection_for_tenant(&file_ticket.collection_id, Some(tenant))
             .await?
             .with_context(|| format!("Collection not found: {}", file_ticket.collection_id))?;
 
@@ -1027,17 +1028,16 @@ impl ProximaFlightService {
     /// TD-COMPACT-14/15: run (FULL) compaction and return the engine result
     /// so the action payload carries provenance — segment counts, passes,
     /// stop reason and measured bytes — instead of a bare success flag.
+    /// Compact an ALREADY-RESOLVED collection (TD-COLLNAME-1 review round 2):
+    /// DoPut and explicit actions pass the record resolved in the request
+    /// tenant so compaction uses the same identity as the write.
     async fn trigger_collection_compaction(
         &self,
-        collection_id: &str,
+        collection: crate::proto::proximadb_v1::Collection,
         full: bool,
         target_segments: Option<usize>,
     ) -> Result<proximadb_storage_traits::CompactionResult> {
-        let collection = self
-            .collection_service
-            .collection(collection_id)
-            .await?
-            .with_context(|| format!("Collection not found: {collection_id}"))?;
+        let collection_id = collection.id.clone();
         let storage_engine = self.vector_operations_service.unified_engine();
         // TD-COMPACT-14: `full` collapses across levels toward
         // `[storage.compaction_config] full_target_segments` unless the
@@ -1649,7 +1649,7 @@ impl FlightService for ProximaFlightService {
             // Stream Arrow file contents
             let collection_id = file_ticket.collection_id.clone();
             let batches = self
-                .handle_arrow_file_export(file_ticket)
+                .handle_arrow_file_export(file_ticket, &auth_context.tenant_id)
                 .await
                 .map_err(|error| {
                     warn!(%collection_id, %error, "Arrow file export rejected");
@@ -1868,7 +1868,15 @@ impl FlightService for ProximaFlightService {
                 collection_id = %write_target,
                 "Arrow Flight: triggering compaction after DoPut"
             );
-            self.trigger_collection_compaction(&write_target, false, None)
+            let compaction_target = self
+                .collection_service
+                .collection_for_tenant(&write_target, Some(&auth_context.tenant_id))
+                .await
+                .map_err(|e| TonicStatus::internal(format!("Compaction failed: {}", e)))?
+                .ok_or_else(|| {
+                    TonicStatus::not_found(format!("Collection not found: {write_target}"))
+                })?;
+            self.trigger_collection_compaction(compaction_target, false, None)
                 .await
                 .map_err(|e| TonicStatus::internal(format!("Compaction failed: {}", e)))?;
         }
@@ -2489,22 +2497,21 @@ impl FlightService for ProximaFlightService {
                 info!(collection_id = %collection_id, "Arrow Flight: flush_collection");
                 // Resolved within the request tenant: another tenant's
                 // collection is answered exactly like a missing one.
-                if self
+                // TD-COLLNAME-1 review round 2: the flush then acts on the
+                // RESOLVED id — flushing by the caller's name would key the
+                // wrong tenant's same-named collection downstream.
+                let resolved = self
                     .collection_service
                     .get_collection_with_tenant_context(collection_id, Some(&tenant_context))
                     .await
                     .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {}", e)))?
-                    .is_none()
-                {
-                    return Err(TonicStatus::not_found(format!(
-                        "Collection not found: {}",
-                        collection_id
-                    )));
-                }
+                    .ok_or_else(|| {
+                        TonicStatus::not_found(format!("Collection not found: {}", collection_id))
+                    })?;
 
                 // Flush collection via vector operations service
                 self.vector_operations_service
-                    .force_flush_collection(collection_id)
+                    .force_flush_collection(&resolved.id)
                     .await
                     .map_err(|e| {
                         TonicStatus::internal(format!("Failed to flush collection: {}", e))
@@ -2543,18 +2550,16 @@ impl FlightService for ProximaFlightService {
                 info!(collection_id = %collection_id, "Arrow Flight: compact_collection");
                 // Resolved within the request tenant: another tenant's
                 // collection is answered exactly like a missing one.
-                if self
+                // TD-COLLNAME-1 review round 2: keep the RESOLVED collection
+                // and compact that record — never re-resolve the caller's name.
+                let resolved = self
                     .collection_service
                     .get_collection_with_tenant_context(collection_id, Some(&tenant_context))
                     .await
                     .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {}", e)))?
-                    .is_none()
-                {
-                    return Err(TonicStatus::not_found(format!(
-                        "Collection not found: {}",
-                        collection_id
-                    )));
-                }
+                    .ok_or_else(|| {
+                        TonicStatus::not_found(format!("Collection not found: {}", collection_id))
+                    })?;
 
                 // A present `full` must be a boolean: `"true"` or `1` used to
                 // become a silent plain compaction reporting success — the
@@ -2597,7 +2602,7 @@ impl FlightService for ProximaFlightService {
                     ));
                 }
                 let compaction = self
-                    .trigger_collection_compaction(collection_id, full, target_segments)
+                    .trigger_collection_compaction(resolved, full, target_segments)
                     .await
                     .map_err(|e| {
                         TonicStatus::internal(format!("Failed to compact collection: {}", e))
@@ -2692,28 +2697,25 @@ impl FlightService for ProximaFlightService {
                 info!(collection_id = %collection_id, "Arrow Flight: flush_and_compact");
                 // Resolved within the request tenant: another tenant's
                 // collection is answered exactly like a missing one.
-                if self
+                // TD-COLLNAME-1 review round 2: act on the RESOLVED id.
+                let resolved = self
                     .collection_service
                     .get_collection_with_tenant_context(collection_id, Some(&tenant_context))
                     .await
                     .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {}", e)))?
-                    .is_none()
-                {
-                    return Err(TonicStatus::not_found(format!(
-                        "Collection not found: {}",
-                        collection_id
-                    )));
-                }
+                    .ok_or_else(|| {
+                        TonicStatus::not_found(format!("Collection not found: {}", collection_id))
+                    })?;
 
                 // Flush first, then compact
                 self.vector_operations_service
-                    .force_flush_collection(collection_id)
+                    .force_flush_collection(&resolved.id)
                     .await
                     .map_err(|e| {
                         TonicStatus::internal(format!("Failed to flush collection: {}", e))
                     })?;
 
-                self.trigger_collection_compaction(collection_id, false, None)
+                self.trigger_collection_compaction(resolved, false, None)
                     .await
                     .map_err(|e| {
                         TonicStatus::internal(format!("Failed to compact collection: {}", e))

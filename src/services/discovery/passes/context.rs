@@ -18,7 +18,7 @@ use crate::services::snapshot::SnapshotPin;
 
 /// Inputs to a discovery refinement pass.
 pub struct PassContext {
-    /// Target collection (logical name).
+    /// Canonical collection id shared by the registry, WAL and catalog.
     pub collection_id: String,
     /// Read-only snapshot the pass must operate against.
     pub snapshot: SnapshotPin,

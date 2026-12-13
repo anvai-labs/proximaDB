@@ -62,26 +62,25 @@ impl DiscoveryJobExecutor {
     }
 
     async fn execute(&self, mut job: DiscoveryJob) -> anyhow::Result<()> {
-        // 1. Pin a read-only snapshot of the collection's canonical state.
+        // Resolution belongs at admission. Re-resolving a name here could
+        // redirect a queued job after the name was dropped and reused.
+        if !job.has_canonical_target() {
+            let error = "discovery requires a canonical collection object id";
+            self.fail(&mut job, error.to_string());
+            anyhow::bail!(error);
+        }
+
+        // 1. Pin the same collection the pass and publisher will use.
         let pin = self.coordinator.pin(&job.collection_id).await?;
         job.snapshot_from_lsn = pin.from_lsn;
         job.snapshot_to_lsn = pin.to_lsn;
         job.checkpoint_id = pin.checkpoint_id;
-        // Capture the per-collection write high-water-mark as the drift baseline.
-        // `pin.to_lsn` is dominated by the global allocator (other collections'
-        // writes), so it can't serve as a per-collection baseline; resolve the
-        // user-facing name to the internal id the WAL keys entries under and read
-        // *this* collection's manifest high-water-mark. No vector_ops (walking
-        // skeleton / lightweight tests) => baseline stays 0.
-        if let Some(vops) = self.vector_ops.as_ref() {
-            let object_id = vops
-                .resolve_collection_object_id(&job.collection_id)
-                .await?;
-            job.collection_write_lsn = self
-                .coordinator
-                .collection_write_lsn(&object_id.to_string())
-                .await;
-        }
+        // The global LSN includes other collections' writes. Drift measures
+        // only this collection's progress past its own high-water mark.
+        job.collection_write_lsn = self
+            .coordinator
+            .collection_write_lsn(&job.collection_id)
+            .await;
         self.registry.upsert(job.clone());
 
         // 2. Mark the discovery projection Updating (serving still reads prior).
@@ -178,9 +177,12 @@ pub fn spawn_discovery_executor(
 mod tests {
     use super::*;
     use crate::catalog::CatalogManager;
+    use crate::proto::proximadb_v1::{Collection, CollectionConfig};
     use crate::services::discovery::job::DiscoveryJobKind;
-    use proximadb_catalog::{CatalogColumn, CatalogTableSchema, TableIdentifier};
-    use proximadb_data_model::ProximaType;
+    use crate::storage::metadata::collection_mapping::catalog_schema_from_collection;
+    use proximadb_catalog::TableIdentifier;
+
+    const COLLECTION_ID: &str = "10001";
 
     async fn wired(
         collection: &str,
@@ -208,17 +210,18 @@ mod tests {
             .create_namespace(&identifier.namespace, std::collections::HashMap::new())
             .await
             .unwrap();
-        catalog
-            .create_table(
-                &identifier,
-                CatalogTableSchema::new(collection.to_string()).with_column(CatalogColumn::new(
-                    0,
-                    "oid",
-                    ProximaType::String,
-                )),
-            )
-            .await
-            .unwrap();
+        let mut schema = catalog_schema_from_collection(&Collection {
+            id: COLLECTION_ID.to_string(),
+            config: Some(CollectionConfig {
+                name: collection.to_string(),
+                dimension: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        schema.object_id = Some(COLLECTION_ID.parse().unwrap());
+        catalog.create_table(&identifier, schema).await.unwrap();
 
         let coordinator = Arc::new(SnapshotPublishCoordinator::new(manager));
         let registry = Arc::new(DiscoveryRegistry::new());
@@ -232,7 +235,7 @@ mod tests {
     #[tokio::test]
     async fn identity_job_completes_and_publishes_fresh_snapshot() {
         let (executor, coordinator, registry) = wired("c_exec").await;
-        let job = registry.schedule(DiscoveryJob::new("c_exec", DiscoveryJobKind::Dedup));
+        let job = registry.schedule(DiscoveryJob::new(COLLECTION_ID, DiscoveryJobKind::Dedup));
 
         let processed = executor.run_once().await;
         assert_eq!(processed.as_deref(), Some(job.job_id.as_str()));
@@ -243,7 +246,7 @@ mod tests {
 
         // Atomic republish landed: discovery projection is Fresh with lineage.
         let proj = coordinator
-            .active_projection("c_exec")
+            .active_projection(COLLECTION_ID)
             .await
             .unwrap()
             .unwrap();
@@ -255,9 +258,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executor_does_not_resolve_names_at_execution_time() {
+        let (executor, coordinator, registry) = wired("orders").await;
+        let job = registry.schedule(DiscoveryJob::new("orders", DiscoveryJobKind::Dedup));
+        executor.run_once().await;
+        assert_eq!(
+            registry.get(&job.job_id).unwrap().status,
+            DiscoveryJobStatus::Failed
+        );
+        assert!(
+            coordinator
+                .active_projection(COLLECTION_ID)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn job_against_uncataloged_collection_is_marked_failed() {
         let (executor, _coordinator, registry) = wired("c_real").await;
-        let job = registry.schedule(DiscoveryJob::new("c_missing", DiscoveryJobKind::Dedup));
+        let job = registry.schedule(DiscoveryJob::new("20001", DiscoveryJobKind::Dedup));
         executor.run_once().await;
         let done = registry.get(&job.job_id).unwrap();
         assert_eq!(done.status, DiscoveryJobStatus::Failed);

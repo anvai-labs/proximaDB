@@ -504,6 +504,9 @@ impl SystemCatalog {
     ) -> Result<Self> {
         let wal_path = wal_path.into();
         let appender = Arc::new(crate::services::FramedTableWalAppender::open(&wal_path).await?);
+        // Multi-delta catalog commits must recover as a unit. In particular a
+        // torn rename must never replay just the drop of the old name.
+        appender.enable_atomic_groups();
         let entries = appender.read_entries().await?;
         let remote_staging = snapshot_store.requires_snapshot_on_commit();
         let from_wal = || {
@@ -1961,6 +1964,83 @@ impl SystemCatalog {
             .ok_or_else(|| anyhow!("Table '{}' not found", identifier))
     }
 
+    fn mint_table_identity(&self, schema: &mut CatalogTableSchema) -> Result<()> {
+        // TD-AUTHZ-2: mint object ids. ADOPT-or-allocate, matching
+        // `NativeCatalog::mint_object_id`: a caller-supplied id is KEPT and
+        // merely raises the floor, never overwritten — that is what preserves
+        // the ADR-031 unification where a vector collection pre-sets
+        // `schema.object_id` from `collection.id` before this call.
+        //
+        // Without this the live catalog left `object_id` None for every
+        // SQL-created table, and the relational ABAC path denies on absent ids
+        // (dml/mod.rs:1466) — so relational policy bindings and grants could
+        // never take effect at all.
+        schema.object_id = Some(self.mint_object_id(schema.object_id)?);
+        for column in &mut schema.columns {
+            column.object_id = Some(self.mint_object_id(column.object_id)?);
+        }
+        for index in &mut schema.indexes {
+            index.object_id = Some(self.mint_object_id(index.object_id)?);
+        }
+        Ok(())
+    }
+
+    /// Both writes use the same validation and identity allocator. Replacing
+    /// a collection must never commit a drop before its new schema is valid.
+    async fn write_table(
+        &self,
+        identifier: &TableIdentifier,
+        schema: CatalogTableSchema,
+        replace: bool,
+    ) -> Result<CatalogTableSchema> {
+        let _guard = self.write_lock.lock().await;
+        let mut schema = schema;
+        proximadb_catalog::schema::normalize_identity(&mut schema);
+        validate_schema(&schema)?;
+        self.mint_table_identity(&mut schema)?;
+        let table_object_id = schema
+            .object_id
+            .ok_or_else(|| anyhow!("system catalog failed to mint a table object id"))?;
+        if let Some(existing) = self.state.get_table_by_object_id(table_object_id)
+            && existing != *identifier
+        {
+            return Err(anyhow!(
+                "object id {table_object_id} is already assigned to table '{existing}'"
+            ));
+        }
+        if !replace && self.state.table_exists(identifier) {
+            return Err(anyhow!("Table '{}' already exists", identifier));
+        }
+        let namespace = self
+            .state
+            .get_namespace(&identifier.namespace)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Namespace '{}' does not exist",
+                    identifier.namespace.join(".")
+                )
+            })?;
+        if let Some(account) = namespace.tenant_id.as_deref()
+            && let Some((_account_id, namespace_id, collection_id)) = self
+                .resolve_typed_triple_locked(
+                    account,
+                    &identifier.namespace.join("."),
+                    schema.stable_namespace_id,
+                    schema.stable_collection_id,
+                )
+                .await?
+        {
+            schema.stable_namespace_id = Some(namespace_id);
+            schema.stable_collection_id = Some(collection_id);
+        }
+        self.commit_locked(CatalogDelta::UpsertTable {
+            identifier: identifier.clone(),
+            schema: Box::new(schema.clone()),
+        })
+        .await?;
+        Ok(schema)
+    }
+
     /// Check the borrowed row identities under the writer lock before committing
     /// any property. WAL replay of legacy name-only records is a separate concern.
     async fn write_table_properties(
@@ -2307,81 +2387,15 @@ impl Catalog for SystemCatalog {
         identifier: &TableIdentifier,
         schema: CatalogTableSchema,
     ) -> Result<CatalogTableSchema> {
-        let _guard = self.write_lock.lock().await;
-        let mut schema = schema;
-        proximadb_catalog::schema::normalize_identity(&mut schema);
-        validate_schema(&schema)?;
-        // TD-AUTHZ-2: mint object ids. ADOPT-or-allocate, matching
-        // `NativeCatalog::mint_object_id`: a caller-supplied id is KEPT and
-        // merely raises the floor, never overwritten — that is what preserves
-        // the ADR-031 unification where a vector collection pre-sets
-        // `schema.object_id` from `collection.id` before this call.
-        //
-        // Without this the live catalog left `object_id` None for every
-        // SQL-created table, and the relational ABAC path denies on absent ids
-        // (dml/mod.rs:1466) — so relational policy bindings and grants could
-        // never take effect at all.
-        schema.object_id = Some(self.mint_object_id(schema.object_id)?);
-        for column in &mut schema.columns {
-            column.object_id = Some(self.mint_object_id(column.object_id)?);
-        }
-        for index in &mut schema.indexes {
-            index.object_id = Some(self.mint_object_id(index.object_id)?);
-        }
-        let table_object_id = schema
-            .object_id
-            .ok_or_else(|| anyhow!("system catalog failed to mint a table object id"))?;
-        if let Some(existing) = self.state.get_table_by_object_id(table_object_id)
-            && existing != *identifier
-        {
-            return Err(anyhow!(
-                "object id {table_object_id} is already assigned to table '{existing}'"
-            ));
-        }
-        if !self.state.namespace_exists(&identifier.namespace) {
-            return Err(anyhow!(
-                "Namespace '{}' does not exist",
-                identifier.namespace.join(".")
-            ));
-        }
-        if self.state.table_exists(identifier) {
-            return Err(anyhow!("Table '{}' already exists", identifier));
-        }
-        schema.object_id = Some(self.mint_object_id(schema.object_id)?);
-        for column in &mut schema.columns {
-            column.object_id = Some(self.mint_object_id(column.object_id)?);
-        }
-        for index in &mut schema.indexes {
-            index.object_id = Some(self.mint_object_id(index.object_id)?);
-        }
-        let namespace = self
-            .state
-            .get_namespace(&identifier.namespace)
-            .ok_or_else(|| {
-                anyhow!(
-                    "Namespace '{}' does not exist",
-                    identifier.namespace.join(".")
-                )
-            })?;
-        if let Some(account) = namespace.tenant_id.as_deref()
-            && let Some((_account_id, namespace_id, collection_id)) = self
-                .resolve_typed_triple_locked(
-                    account,
-                    &identifier.namespace.join("."),
-                    schema.stable_namespace_id,
-                    schema.stable_collection_id,
-                )
-                .await?
-        {
-            schema.stable_namespace_id = Some(namespace_id);
-            schema.stable_collection_id = Some(collection_id);
-        }
-        self.commit_locked(CatalogDelta::UpsertTable {
-            identifier: identifier.clone(),
-            schema: Box::new(schema.clone()),
-        })
-        .await?;
-        Ok(schema)
+        self.write_table(identifier, schema, false).await
+    }
+
+    async fn replace_table_inner(
+        &self,
+        identifier: &TableIdentifier,
+        schema: CatalogTableSchema,
+    ) -> Result<CatalogTableSchema> {
+        self.write_table(identifier, schema, true).await
     }
 
     async fn drop_table(&self, identifier: &TableIdentifier, _purge: bool) -> Result<bool> {
@@ -2410,16 +2424,113 @@ impl Catalog for SystemCatalog {
         self.require_table(identifier)
     }
 
+    async fn publish_projection(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: u64,
+        collection_id: Option<&str>,
+        projection: proximadb_catalog::CatalogProjection,
+    ) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let mut schema = self.require_table(identifier)?;
+        proximadb_catalog::schema::publish_projection_if_current(
+            &mut schema,
+            object_id,
+            collection_id,
+            projection,
+        )?;
+        self.commit_locked(CatalogDelta::UpsertTable {
+            identifier: identifier.clone(),
+            schema: Box::new(schema),
+        })
+        .await
+    }
+
+    async fn confirm_pending_publication(&self) -> Result<()> {
+        let Some(cfg) = &self.snapshot else {
+            return Ok(());
+        };
+        if !cfg.store.requires_snapshot_on_commit() {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().await;
+        anyhow::ensure!(
+            !self.is_read_only(),
+            "cannot confirm publication from a read-only catalog"
+        );
+        // Opening can replay a staged rename even though the last owner
+        // failed to publish its snapshot. A no-op retry must repair it too.
+        let has_pending_shards = !self.pending_shards.lock().is_empty();
+        if has_pending_shards || !self.appender.read_all_entries().await?.is_empty() {
+            anyhow::ensure!(
+                self.checkpoint_locked(cfg).await? == CatalogPublication::Confirmed,
+                "catalog '{}' refused pending publication",
+                self.name
+            );
+            self.commits_since_snapshot.store(0, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     async fn rename_table(&self, from: &TableIdentifier, to: &TableIdentifier) -> Result<()> {
-        let mut schema = self.require_table(from)?;
+        self.rename_table_with_schema(from, to, None).await
+    }
+
+    async fn rename_table_with_schema(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        replacement: Option<CatalogTableSchema>,
+    ) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let original = self.require_table(from)?;
         if self.state.table_exists(to) {
             return Err(anyhow!("Table '{}' already exists", to));
         }
+        let mut schema = if let Some(mut schema) = replacement {
+            anyhow::ensure!(
+                schema.object_id == original.object_id,
+                "source table changed during rename"
+            );
+            proximadb_catalog::schema::normalize_identity(&mut schema);
+            validate_schema(&schema)?;
+            self.mint_table_identity(&mut schema)?;
+            schema
+        } else {
+            original
+        };
+        // The storage layout retains its physical typed path. A logical
+        // namespace move must use the destination's namespace id for future
+        // writes and for seeding the allocator on the next restart.
+        if from.namespace != to.namespace
+            && schema.stable_namespace_id.is_some()
+            && let Some(account) = self
+                .state
+                .get_namespace(&to.namespace)
+                .and_then(|ns| ns.tenant_id)
+            && let Some((_, namespace_id, _)) = self
+                .resolve_typed_triple_locked(
+                    &account,
+                    &to.namespace.join("."),
+                    None,
+                    schema.stable_collection_id,
+                )
+                .await?
+        {
+            schema.stable_namespace_id = Some(namespace_id);
+        }
         schema.name = to.name.clone();
-        schema.updated_at_ms = now_unix_ms();
+        // A collection re-key is a metadata move. Its schema timestamps
+        // must survive in the very same WAL batch as the new identifier.
+        if !schema
+            .properties
+            .contains_key(proximadb_catalog::table_properties::COLLECTION_ID_PROPERTY)
+        {
+            schema.updated_at_ms = now_unix_ms();
+        }
         // Atomic batch: drop the old key + insert the new one in one durable
         // append, so a crash between them can't leave the table doubly-present.
-        self.commit_batch(vec![
+        let mut deltas = vec![
             CatalogDelta::DropTable {
                 identifier: from.clone(),
             },
@@ -2427,8 +2538,14 @@ impl Catalog for SystemCatalog {
                 identifier: to.clone(),
                 schema: Box::new(schema),
             },
-        ])
-        .await
+        ];
+        if let Some(stats) = self.state.get_statistics(from) {
+            deltas.push(CatalogDelta::UpsertStatistics {
+                identifier: to.clone(),
+                stats: Box::new(stats),
+            });
+        }
+        self.commit_batch_locked(deltas).await
     }
 
     // ── Schema evolution ──────────────────────────────────────────────────
@@ -3703,6 +3820,87 @@ mod tests {
             .set_storage_layouts(&id, vec![CatalogStorageLayout::default()])
             .await?;
         assert!(!updated.storage_layouts.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn torn_collection_rename_recovers_the_source_and_allows_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ns = nslevels(&["default"]);
+        let from = TableIdentifier::new(ns.clone(), "docs");
+        let to = TableIdentifier::new(ns.clone(), "moved");
+        let cat = catalog(dir.path()).await;
+        cat.create_namespace(&ns, HashMap::new()).await?;
+        let original = create_named(&cat, &ns, "docs").await?;
+        cat.rename_table(&from, &to).await?;
+        drop(cat);
+
+        // Simulate a crash before the last byte of the rename reached disk.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("catalog.wal"))?;
+        file.set_len(file.metadata()?.len() - 1)?;
+        drop(file);
+
+        let reopened = catalog(dir.path()).await;
+        assert_eq!(
+            reopened.get_table(&from).await?.object_id,
+            original.object_id
+        );
+        assert!(!reopened.table_exists(&to).await?);
+        reopened.rename_table(&from, &to).await?;
+        assert_eq!(reopened.get_table(&to).await?.object_id, original.object_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collection_rekey_keeps_timestamps_identity_and_statistics_after_replay() -> Result<()>
+    {
+        use proximadb_catalog::collection_keys::{collection_key, rekey_collection_entries};
+
+        let dir = tempfile::tempdir()?;
+        let from = collection_key("docs", "default");
+        let to = collection_key("docs", "acme");
+        let cat = catalog(dir.path()).await;
+        cat.create_namespace(&from.namespace, HashMap::new())
+            .await?;
+        let mut schema = vec_schema("docs");
+        for (key, value) in [
+            ("collection.id", "123"),
+            ("collection.name", "docs"),
+            ("tags", "tenant:acme"),
+        ] {
+            schema.properties.insert(key.into(), value.into());
+        }
+        schema.created_at_ms = 100;
+        schema.updated_at_ms = 200;
+        let original = cat.create_table(&from, schema).await?;
+        cat.update_statistics(
+            &from,
+            CatalogTableStatistics {
+                row_count: 17,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(rekey_collection_entries(&cat).await?.len(), 1);
+
+        // An attempted replacement with another table's id must fail before
+        // removing the re-keyed entry, even on the WAL-backed catalog.
+        let other = create_named(&cat, &to.namespace, "other").await?;
+        let mut invalid = cat.get_table(&to).await?;
+        invalid.object_id = other.object_id;
+        assert!(cat.replace_table(&to, invalid).await.is_err());
+        drop(cat);
+
+        let reopened = catalog(dir.path()).await;
+        assert!(!reopened.table_exists(&from).await?);
+        let moved = reopened.get_table(&to).await?;
+        assert_eq!(moved.object_id, original.object_id);
+        assert_eq!(moved.created_at_ms, 100);
+        assert_eq!(moved.updated_at_ms, 200);
+        assert_eq!(reopened.get_statistics(&to).await?.row_count, 17);
+        assert!(rekey_collection_entries(&reopened).await?.is_empty());
         Ok(())
     }
 
@@ -5928,6 +6126,49 @@ mod tests {
         let row = recovered.get_table(&id).await?;
         assert_eq!(row.object_id, replacement.object_id);
         assert_eq!(row.properties.get(key).map(String::as_str), Some("22"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rekey_retry_publishes_a_locally_replayed_rename() -> Result<()> {
+        use proximadb_catalog::collection_keys::{collection_key, rekey_collection_entries};
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("owner.wal");
+        let ledger = Arc::new(IoLedger::default());
+        let backing = Arc::new(object_store::memory::InMemory::new());
+        let owner = open_owner_counting(&wal, &ledger, &backing).await?;
+        owner.account_id_u32("acme").await?;
+        let from = collection_key("docs", "default");
+        let to = collection_key("docs", "acme");
+        for key in [&from, &to] {
+            owner
+                .create_namespace_for_tenant(
+                    &key.namespace,
+                    HashMap::new(),
+                    Some(&key.namespace[0]),
+                )
+                .await?;
+        }
+        let mut schema = vec_schema("docs");
+        for (property, value) in [
+            ("collection.name", "docs"),
+            ("collection.id", "123"),
+            ("tags", "tenant:acme"),
+        ] {
+            schema.properties.insert(property.into(), value.into());
+        }
+        let original = owner.create_table(&from, schema).await?;
+        ledger.fail_root_puts.store(true, Ordering::SeqCst);
+        assert!(rekey_collection_entries(&owner).await.is_err());
+        drop(owner);
+
+        ledger.fail_root_puts.store(false, Ordering::SeqCst);
+        let reopened = open_owner_counting(&wal, &ledger, &backing).await?;
+        assert!(reopened.table_exists(&to).await?);
+        assert!(rekey_collection_entries(&reopened).await?.is_empty());
+        let fresh = open_owner_counting(&dir.path().join("fresh.wal"), &ledger, &backing).await?;
+        assert!(!fresh.table_exists(&from).await?);
+        assert_eq!(fresh.get_table(&to).await?.object_id, original.object_id);
         Ok(())
     }
 

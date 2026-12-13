@@ -1,10 +1,10 @@
 //! Dedup refinement pass (Phase 8 F1 keystone, S3).
 //!
 //! Reads the pinned snapshot's records via the v2 canonical storage-inclusive
-//! read path (`VectorOperationsService::list_all_records_with_tenant_context`,
+//! read path (`VectorOperationsService::list_all_records_by_id`,
 //! which merges WAL/memtable + flushed storage), detects near-duplicate
 //! embeddings by cosine similarity, and removes the duplicates via the v2
-//! canonical delete path (`delete_records_with_tenant_context`, tombstones).
+//! canonical delete path (`delete_records_by_id`, tombstones).
 //! The executor then atomically republishes the refined snapshot.
 //!
 //! Scope (MVP): O(n^2) greedy detection — fine for offline batch scale; a
@@ -27,18 +27,13 @@ pub async fn run(ctx: &PassContext) -> Result<DiscoveryJobResult> {
         // No canonical path wired: identity pass (republish unchanged).
         return Ok(DiscoveryJobResult::default());
     };
-    // Resolve the user-facing collection name to the canonical internal id the
-    // write path keys WAL + storage under (the catalog/snapshot side uses the
-    // name; the vector data side uses the resolved id).
-    let collection_object_id = vector_ops
-        .resolve_collection_object_id(ctx.collection_id.as_str())
-        .await?;
-    let collection_id = collection_object_id.to_string();
+    // The job pins a canonical id before any pass starts.
+    let collection_id = ctx.collection_id.as_str();
 
     // v2 canonical storage-inclusive read: WAL/memtable + flushed storage,
     // merged by oid (freshest wins). Records carry embeddings.
     let records = vector_ops
-        .list_all_records_with_tenant_context(&collection_id, None)
+        .list_all_records_by_id(collection_id, None)
         .await?;
     let input = records.len() as u64;
 
@@ -72,7 +67,7 @@ pub async fn run(ctx: &PassContext) -> Result<DiscoveryJobResult> {
     if !duplicate_ids.is_empty() {
         // v2 canonical delete (tombstones).
         vector_ops
-            .delete_records_with_tenant_context(&collection_id, duplicate_ids, None)
+            .delete_records_by_id(collection_id, duplicate_ids)
             .await?;
     }
 

@@ -106,18 +106,7 @@ mod tests {
             1,
             "resolve_table_scoped's own base resolution before tenant prefixing",
         ),
-        (
-            "src/catalog/index_location_resolver.rs",
-            1,
-            "storage path resolution for a collection id already resolved by its caller",
-        ),
         ("src/catalog/mod.rs", 5, "unit tests"),
-        (
-            "src/services/collection/manager.rs",
-            1,
-            "the internal collection lookup (collection_internal); request paths apply the \
-             ownership rule on its result",
-        ),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
             "src/services/dml/tests.rs",
@@ -131,14 +120,8 @@ mod tests {
         ),
         (
             "src/services/snapshot/coordinator.rs",
-            2,
-            "discovery projections for a collection the caller already resolved within its \
-             tenant, and background discovery",
-        ),
-        (
-            "src/storage/persistence/write_ahead_log/mod.rs",
             1,
-            "internal WAL/recovery collection lookup; no request reaches it",
+            "background discovery of a legacy SQL table without a backing collection id",
         ),
     ];
 
@@ -172,19 +155,36 @@ mod tests {
             5,
             "operator-only placement registry (internal)",
         ),
-        ("src/database.rs", 2, "startup wiring"),
+        (
+            "src/catalog/index_location_resolver.rs",
+            1,
+            "AXIS looks up an exact collection id to resolve its physical index location",
+        ),
+        ("src/database.rs", 1, "startup wiring"),
         (
             "src/network/rest/canonical/primary_pod.rs",
             6,
             "operator-only API (authorize_operator) over all tenants' placement, by design",
         ),
-        ("src/network/shared_services.rs", 2, "startup wiring"),
+        (
+            "src/network/shared_services.rs",
+            4,
+            "startup wiring, and the TD-COLLNAME-1 boot check that every collection entry is \
+             keyed by its owning tenant, including the boot refusal test",
+        ),
+        (
+            "src/services/collection/catalog_rekey.rs",
+            1,
+            "the offline TD-COLLNAME-1 re-key (proximadb-migrate rekey-collections); the \
+             server is stopped, no request reaches it",
+        ),
         (
             "src/services/collection/manager.rs",
-            21,
-            "collection writer/reader internals; request paths apply the ownership rule; the \
-             at-rest pass reads every row to write its byte figure (no request reaches it); the \
-             rest are unit tests",
+            24,
+            "collection writer/reader internals including rename between two owner-derived keys; a request-scoped read goes through \
+             resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
+             the at-rest pass reads every row to write its byte figure (no request reaches it); \
+             the rest are unit tests",
         ),
         (
             "src/services/ddl/mod.rs",
@@ -197,17 +197,16 @@ mod tests {
             "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",
         ),
         ("src/services/discovery/executor.rs", 1, "unit test"),
-        ("src/services/snapshot/coordinator.rs", 1, "unit test"),
+        (
+            "src/services/snapshot/coordinator.rs",
+            4,
+            "background discovery by id, route health by tenant key and id, plus two test calls",
+        ),
         (
             "src/storage/persistence/write_ahead_log/mod.rs",
             3,
-            "three internal catalog reads. (1) resolve_collection_meta_from_catalog: the \
-             write and flush paths resolve the identifier the request used, by table name \
-             through the resolver, else by id or name over every namespace; not scoped by \
-             tenant (TD-COLLNAME-1). (2) The flush-side listing of every collection; no \
-             request reaches it. (3) The by-id resolution on the inline size flush (the id \
-             of the collection just written) and the auto-flush tick: an exact id match, and \
-             ids are global",
+            "WAL recovery lists collections, flush resolves an exact global collection id, \
+             and the tenant collision test seeds the catalog. No bare-name lookup.",
         ),
     ];
 

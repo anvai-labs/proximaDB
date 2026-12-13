@@ -1563,8 +1563,8 @@ impl FramedTableWalAppender {
     }
 
     /// Make every multi-operation `append_operations` a single all-or-nothing
-    /// group frame (ADR-095; `[oltp] atomic_commit`). Set only on the shared
-    /// pgwire canonical WAL.
+    /// group frame. The system catalog always needs atomic batches. The
+    /// shared pgwire canonical WAL opts in under `[oltp] atomic_commit`.
     pub fn enable_atomic_groups(&self) {
         self.atomic_groups.store(true, Ordering::SeqCst);
     }

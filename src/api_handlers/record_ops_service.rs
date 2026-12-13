@@ -44,10 +44,7 @@
 //! - `NOT_FOUND` / `RECORD_INSERT_FAILED` error shapes.
 
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tracing::debug;
 
 use crate::core::search::FilterExpression;
 use crate::services::DmlService;
@@ -64,138 +61,11 @@ use crate::services::{
 };
 use proximadb_records::ProximaRecord;
 
-// ── Relocated from the deleted root `request_handlers.rs` (TD-104 S3-f) ──────
-// `CollectionIdCache` and `enforce_wal_lane_for_record_batch` were the only
-// items in that module this service still depended on; both are record-write-
-// path helpers, so they now live here next to their sole consumer.
-
-const COLLECTION_ID_CACHE_TTL_SECS: u64 = 300;
-const COLLECTION_ID_CACHE_MAX_SIZE: usize = 1000;
-
-/// Cache entry for collection ID resolution
-#[derive(Clone)]
-struct CollectionIdCacheEntry {
-    collection_id: String,
-    cached_at: Instant,
-}
-
-/// Thread-safe TTL-based cache for collection ID resolution
-///
-/// Reduces latency from ~5ms/request (metadata backend lookup) to ~0.1ms (cache hit).
-/// Uses a simple HashMap with RwLock for concurrent access.
-pub struct CollectionIdCache {
-    cache: std::sync::RwLock<HashMap<String, CollectionIdCacheEntry>>,
-    ttl: Duration,
-    max_size: usize,
-}
-
-impl CollectionIdCache {
-    /// Create a new cache with default TTL and max size
-    pub fn new() -> Self {
-        Self {
-            cache: std::sync::RwLock::new(HashMap::new()),
-            ttl: Duration::from_secs(COLLECTION_ID_CACHE_TTL_SECS),
-            max_size: COLLECTION_ID_CACHE_MAX_SIZE,
-        }
-    }
-
-    /// Create a new cache with custom TTL
-    pub fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            cache: std::sync::RwLock::new(HashMap::new()),
-            ttl,
-            max_size: COLLECTION_ID_CACHE_MAX_SIZE,
-        }
-    }
-
-    /// Get a cached collection ID if it exists and is not expired
-    pub fn get(&self, identifier: &str) -> Option<String> {
-        let cache = self.cache.read().ok()?;
-        if let Some(entry) = cache.get(identifier)
-            && entry.cached_at.elapsed() < self.ttl
-        {
-            debug!(
-                "Collection ID cache hit: '{}' -> '{}'",
-                identifier, entry.collection_id
-            );
-            return Some(entry.collection_id.clone());
-        }
-        None
-    }
-
-    /// Insert a collection ID into the cache
-    pub fn insert(&self, identifier: String, collection_id: String) {
-        if let Ok(mut cache) = self.cache.write() {
-            // Evict expired entries if cache is too large
-            if cache.len() >= self.max_size {
-                self.evict_expired(&mut cache);
-            }
-
-            // If still too large after eviction, remove oldest entries
-            if cache.len() >= self.max_size {
-                // Simple eviction: clear half the cache
-                let keys_to_remove: Vec<_> = cache
-                    .iter()
-                    .take(cache.len() / 2)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in keys_to_remove {
-                    cache.remove(&key);
-                }
-            }
-
-            cache.insert(
-                identifier,
-                CollectionIdCacheEntry {
-                    collection_id,
-                    cached_at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    /// Invalidate a specific cache entry (call on collection delete/update)
-    pub fn invalidate(&self, identifier: &str) {
-        if let Ok(mut cache) = self.cache.write() {
-            cache.remove(identifier);
-            // Also remove any entries that might have the collection_id as the identifier
-            // (since resolve_collection_id accepts both name and id)
-            let keys_to_remove: Vec<_> = cache
-                .iter()
-                .filter(|(_, entry)| entry.collection_id == identifier)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in keys_to_remove {
-                cache.remove(&key);
-            }
-        }
-    }
-
-    /// Evict expired entries from the cache
-    fn evict_expired(&self, cache: &mut HashMap<String, CollectionIdCacheEntry>) {
-        let keys_to_remove: Vec<_> = cache
-            .iter()
-            .filter(|(_, entry)| entry.cached_at.elapsed() >= self.ttl)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys_to_remove {
-            cache.remove(&key);
-        }
-    }
-
-    /// Clear the entire cache
-    pub fn clear(&self) {
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
-        }
-    }
-}
-
-impl Default for CollectionIdCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// TD-COLLNAME-1 review round 2: the former `CollectionIdCache` (and with it
+// `resolve_collection_id_cached`) is deleted. It had no callers and was keyed
+// by the raw identifier string — the name-keyed, tenant-blind cache shape
+// PR-3 retires. Precision and identity now come from the tenant-scoped
+// resolver (see `resolve_record_batch_collection`).
 
 /// Enforce the WAL-lane gate for a record-batch write: reject fast when the
 /// write-intent router denies a WAL-required write (returns `WAL_LANE_REJECTED`
@@ -225,16 +95,9 @@ pub struct RecordOpsService {
     collection_service: Arc<CollectionService>,
     vector_operations_service: Arc<VectorOperationsService>,
     /// Cache for collection ID resolution (one owner — ROOT delegates here).
-    collection_id_cache: CollectionIdCache,
     /// DML service for schema validation + row-count stats. Settable
     /// post-construction (thread-safe), mirroring ROOT's prior behaviour.
     dml_service: std::sync::RwLock<Option<Arc<DmlService>>>,
-    /// Set-once canonical-precision resolver — wired at server bootstrap so the
-    /// record path coerces embeddings to each collection's canonical precision
-    /// before WAL append (TD-080/TD-082).
-    precision_resolver: std::sync::OnceLock<
-        Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    >,
     /// Durable partition-lease manager for lease-on-write (Scenario-1 routing
     /// truth). When present, the record write path acquires/confirms this pod's
     /// collection lease before writing, so the shared primary-pod registry that
@@ -274,9 +137,7 @@ impl RecordOpsService {
         Self {
             collection_service,
             vector_operations_service,
-            collection_id_cache: CollectionIdCache::new(),
             dml_service: std::sync::RwLock::new(None),
-            precision_resolver: std::sync::OnceLock::new(),
             lease_manager: std::sync::RwLock::new(None),
         }
     }
@@ -370,52 +231,6 @@ impl RecordOpsService {
         }
     }
 
-    /// Post-construction setter for the canonical-precision resolver.
-    /// Called once at server bootstrap (`ProximaDB::new` in `src/database.rs`).
-    pub fn set_precision_resolver(
-        &self,
-        resolver: Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>,
-    ) {
-        let _ = self.precision_resolver.set(resolver);
-    }
-
-    // ---- collection-id resolution (cache is owned here) ----
-
-    /// Resolve a collection name or UUID to its canonical UUID with caching.
-    pub async fn resolve_collection_id_cached(&self, identifier: &str) -> Result<Option<String>> {
-        if let Some(cached_id) = self.collection_id_cache.get(identifier) {
-            return Ok(Some(cached_id));
-        }
-
-        let result = self
-            .collection_service
-            .resolve_collection_id(identifier)
-            .await?;
-
-        if let Some(ref id) = result {
-            self.collection_id_cache
-                .insert(identifier.to_string(), id.clone());
-            debug!(
-                "Collection ID cache miss: '{}' -> '{}' (cached)",
-                identifier, id
-            );
-        }
-
-        Ok(result)
-    }
-
-    /// Invalidate a single collection ID cache entry.
-    pub fn invalidate_collection_cache(&self, identifier: &str) {
-        self.collection_id_cache.invalidate(identifier);
-        debug!("Collection ID cache invalidated: '{}'", identifier);
-    }
-
-    /// Clear the entire collection ID cache.
-    pub fn clear_collection_cache(&self) {
-        self.collection_id_cache.clear();
-        debug!("Collection ID cache cleared");
-    }
-
     /// Resolve a client identifier to the canonical collection id for a request
     /// acting as `request_tenant`: a collection that tenant may not resolve is
     /// `None`, exactly like a missing one (the one ownership rule). `None`
@@ -496,49 +311,24 @@ impl RecordOpsService {
 
     // ---- precision coercion (TD-080/TD-082) ----
 
-    /// Mirror of `CollectionManager::collection_table_identifier` so the resolver
-    /// hits the same catalog key the manager wrote at create time.
-    fn collection_to_table_identifier(
-        target_collection: &str,
-    ) -> proximadb_catalog::TableIdentifier {
-        let parsed = proximadb_catalog::TableIdentifier::parse(target_collection);
-        if parsed.namespace.is_empty() {
-            proximadb_catalog::TableIdentifier::new(vec!["default".to_string()], parsed.name)
-        } else {
-            parsed
-        }
-    }
-
     /// Coerce every embedding cell on every record to the collection's canonical
-    /// precision (resolved via xCatalog) **in place**, then emit the per-precision
-    /// `canonical_bytes` metric. Single source of truth for the v2 precision-coercion
-    /// contract across the insert-only (Arrow Flight) and upsert (REST/gRPC v2) paths
-    /// (TD-082 closure).
+    /// precision **in place**, then emit the per-precision `canonical_bytes`
+    /// metric. Single source of truth for the v2 precision-coercion contract
+    /// across the insert-only (Arrow Flight) and upsert (REST/gRPC v2) paths
+    /// (TD-082 closure). The precision comes from the collection the request
+    /// tenant resolved (review F2) — never from a re-derived catalog key.
     pub(crate) async fn coerce_records_to_canonical_precision(
         &self,
         records: &mut [proximadb_records::ProximaRecord],
         collection_id: &str,
+        target_precision: Option<proximadb_records::EmbeddingScalarType>,
     ) {
-        if let Some(resolver) = self.precision_resolver.get() {
-            let table_id = Self::collection_to_table_identifier(collection_id);
-            match resolver.resolve(&table_id).await {
-                Ok(target_precision)
-                    if target_precision != proximadb_records::EmbeddingScalarType::Fp32 =>
-                {
-                    for record in records.iter_mut() {
-                        for cell in &mut record.embeddings {
-                            cell.coerce_to_precision(target_precision);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        collection = %collection_id,
-                        error = %e,
-                        "v2 record batch: precision resolver lookup failed; \
-                         records will land at their input precision"
-                    );
+        if let Some(target_precision) = target_precision
+            && target_precision != proximadb_records::EmbeddingScalarType::Fp32
+        {
+            for record in records.iter_mut() {
+                for cell in &mut record.embeddings {
+                    cell.coerce_to_precision(target_precision);
                 }
             }
         }
@@ -575,17 +365,53 @@ impl RecordOpsService {
         tenant_id: Option<&str>,
     ) -> Result<(
         Option<crate::storage::tenant::TenantContext>,
-        Option<(String, String)>,
+        Option<(
+            String,
+            String,
+            Option<proximadb_records::EmbeddingScalarType>,
+        )>,
     )> {
         let tenant_context = self.collection_service.load_tenant_context(tenant_id)?;
+        // TD-COLLNAME-1 (review F2): resolve IN the request tenant and take
+        // the canonical precision from the resolved collection itself. The
+        // former bare-key mirror (`default.{name}`) read the DEFAULT tenant's
+        // same-named entry — or nothing, silently disabling coercion — once
+        // every tenant's entry moved under its own key.
+        let scope = Self::collection_lookup_scope(tenant_context.as_ref(), tenant_id);
         let resolved = self
-            .resolve_collection_id_and_name(
-                request_collection_id,
-                tenant_context.as_ref(),
-                tenant_id,
-            )
-            .await?;
+            .collection_service
+            .collection_for_tenant(request_collection_id, Some(scope))
+            .await?
+            .map(|collection| {
+                let precision = Self::collection_canonical_precision(&collection);
+                let name = collection
+                    .config
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| request_collection_id.to_string());
+                (collection.id, name, precision)
+            });
         Ok((tenant_context, resolved))
+    }
+
+    /// The canonical embedding precision of an already tenant-resolved
+    /// collection, read from its config (proto `EmbeddingPrecision`).
+    fn collection_canonical_precision(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> Option<proximadb_records::EmbeddingScalarType> {
+        use crate::proto::proximadb_v1::EmbeddingPrecision;
+        use proximadb_records::EmbeddingScalarType;
+        collection
+            .config
+            .as_ref()?
+            .canonical_embedding_precision
+            .and_then(|precision| match EmbeddingPrecision::try_from(precision) {
+                Ok(EmbeddingPrecision::Fp16) => Some(EmbeddingScalarType::Fp16),
+                Ok(EmbeddingPrecision::Bf16) => Some(EmbeddingScalarType::Bf16),
+                Ok(EmbeddingPrecision::Int8) => Some(EmbeddingScalarType::Int8Scalar),
+                Ok(EmbeddingPrecision::Uint8) => Some(EmbeddingScalarType::UInt8Scalar),
+                _ => None,
+            })
     }
 
     /// Schema-validate a rich record batch when a DML service is present —
@@ -734,7 +560,7 @@ impl RecordOpsService {
         let (tenant_context, resolved) = self
             .resolve_record_batch_collection(&request.collection_id, tenant_id)
             .await?;
-        let Some((collection_id, collection_name)) = resolved else {
+        let Some((collection_id, collection_name, _)) = resolved else {
             return Err(anyhow!("Collection '{}' not found", request.collection_id));
         };
         if let Some(failure) = self
@@ -777,7 +603,7 @@ impl RecordOpsService {
         let (tenant_context, resolved) = self
             .resolve_record_batch_collection(&request.collection_id, tenant_id)
             .await?;
-        let Some((collection_id, collection_name)) = resolved else {
+        let Some((collection_id, collection_name, canonical_precision)) = resolved else {
             return Ok(BatchOperationResult::failure(
                 format!("Collection '{}' not found", request.collection_id),
                 "NOT_FOUND".to_string(),
@@ -798,8 +624,12 @@ impl RecordOpsService {
         }
 
         let mut records = request.records;
-        self.coerce_records_to_canonical_precision(&mut records, &collection_name)
-            .await;
+        self.coerce_records_to_canonical_precision(
+            &mut records,
+            &collection_id,
+            canonical_precision,
+        )
+        .await;
 
         Ok(self
             .map_insert_batch_result(
@@ -827,7 +657,7 @@ impl RecordOpsService {
         let (tenant_context, resolved) = self
             .resolve_record_batch_collection(&request.collection_id, tenant_id)
             .await?;
-        let Some((collection_id, collection_name)) = resolved else {
+        let Some((collection_id, collection_name, canonical_precision)) = resolved else {
             return Ok(BatchOperationResult::failure(
                 format!("Collection '{}' not found", request.collection_id),
                 "NOT_FOUND".to_string(),
@@ -847,8 +677,12 @@ impl RecordOpsService {
             return Ok(failure);
         }
         let mut records = request.records;
-        self.coerce_records_to_canonical_precision(&mut records, &collection_name)
-            .await;
+        self.coerce_records_to_canonical_precision(
+            &mut records,
+            &collection_id,
+            canonical_precision,
+        )
+        .await;
         Ok(self
             .map_insert_batch_result(
                 tenant_id,
@@ -1308,5 +1142,148 @@ impl proximadb_runtime::RecordRoutePort for RecordOpsService {
                 result.errors.join("; ")
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod precision_resolution_tests {
+    use super::*;
+    use crate::proto::proximadb_v1::{CollectionConfig, EmbeddingPrecision};
+    use proximadb_records::{EmbeddingCell, EmbeddingScalarType, ProximaRecord};
+    use std::sync::Arc;
+
+    async fn record_ops(tag: &str) -> anyhow::Result<(RecordOpsService, Arc<CollectionService>)> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let temp_path = format!("file://{}", temp_dir.path().display());
+        let mut config = crate::core::Config::default();
+        config.storage.storage_locations = vec![crate::core::config::StorageLocation {
+            url: format!("file://{}", temp_dir.path().join("data").display()),
+            weight: 1,
+            tags: vec![],
+            io_budget: None,
+        }];
+        config.storage.metadata_url = temp_path.clone();
+        let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+        catalog_manager
+            .create_native_catalog("default", &temp_path)
+            .await?;
+        catalog_manager.set_default_catalog("default").await?;
+        let collection_service = Arc::new(
+            CollectionService::new(config.storage.clone())
+                .await?
+                .with_catalog_manager(catalog_manager.clone()),
+        );
+        let sst_engine = Arc::new(crate::storage::engines::sst::SstEngine::new().await?);
+        let wal_manager = Arc::new(
+            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
+                crate::storage::persistence::write_ahead_log::WALConfig::default(),
+            )
+            .await?,
+        );
+        let axis_manager = Arc::new(
+            crate::index::axis::management::manager::AxisManager::new(
+                crate::index::axis::types::AxisConfig::default(),
+            )
+            .await?,
+        );
+        let vector_operations_service = Arc::new(
+            crate::services::operations::vectors::VectorOperationsService::new(
+                sst_engine,
+                wal_manager,
+                axis_manager,
+                collection_service.clone() as Arc<dyn proximadb_runtime::CollectionPort>,
+            ),
+        );
+        let _ = tag;
+        Ok((
+            RecordOpsService::new(collection_service.clone(), vector_operations_service),
+            collection_service,
+        ))
+    }
+
+    fn config(name: &str, tenant: &str, precision: EmbeddingPrecision) -> CollectionConfig {
+        CollectionConfig {
+            name: name.to_string(),
+            dimension: 8,
+            primary_index: Some("default".to_string()),
+            auto_index_selection: Some(false),
+            tags: vec![format!("tenant:{tenant}")],
+            canonical_embedding_precision: Some(precision as i32),
+            ..Default::default()
+        }
+    }
+
+    fn fp32_records() -> Vec<ProximaRecord> {
+        vec![ProximaRecord {
+            oid: "r1".to_string(),
+            embeddings: vec![EmbeddingCell::new_fp32(
+                "m",
+                "dense_vector",
+                4,
+                vec![1.0, 2.0, 3.0, 4.0],
+            )],
+            ..Default::default()
+        }]
+    }
+
+    /// TD-COLLNAME-1 review F2: the record batch path resolves IN the request
+    /// tenant and takes the canonical precision from the RESOLVED collection.
+    /// With two tenants holding `px` at different precisions, each tenant's
+    /// batch resolves its own precision — the former bare-key mirror read the
+    /// DEFAULT tenant's entry for everyone (or nothing, silently disabling
+    /// coercion). Coercion itself stays precision-driven: `Some(Fp16)`
+    /// coerces fp32 cells, `None` leaves them alone.
+    #[tokio::test]
+    async fn precision_resolution_is_tenant_scoped() -> anyhow::Result<()> {
+        let (ops, service) = record_ops("f2").await?;
+        for (tenant, precision) in [
+            ("acme", EmbeddingPrecision::Fp16),
+            ("default", EmbeddingPrecision::Bf16),
+        ] {
+            let created = service
+                .create_collection(&config("px", tenant, precision))
+                .await?;
+            assert!(created.success, "{tenant} creates px");
+        }
+
+        // The tenant's batch carries THE TENANT'S precision, not the default
+        // tenant's same-named entry's.
+        let (_, resolved) = ops
+            .resolve_record_batch_collection("px", Some("acme"))
+            .await?;
+        let (acme_id, name, precision) = resolved.expect("acme's px resolves");
+        assert_eq!(name, "px");
+        assert_eq!(precision, Some(EmbeddingScalarType::Fp16));
+
+        // The default tenant's batch carries its own entry's precision.
+        let (_, resolved) = ops.resolve_record_batch_collection("px", None).await?;
+        let (default_id, _, precision) = resolved.expect("the default tenant's px resolves");
+        assert_ne!(default_id, acme_id, "each tenant resolves its own entry");
+        assert_eq!(precision, Some(EmbeddingScalarType::Bf16));
+
+        // Coercion follows the resolved precision (positive shape), and no
+        // precision leaves the records untouched (negative control).
+        let mut records = fp32_records();
+        ops.coerce_records_to_canonical_precision(
+            &mut records,
+            &acme_id,
+            Some(EmbeddingScalarType::Fp16),
+        )
+        .await;
+        assert_eq!(
+            records[0].embeddings[0].precision,
+            EmbeddingScalarType::Fp16
+        );
+
+        let mut untouched = fp32_records();
+        ops.coerce_records_to_canonical_precision(&mut untouched, &acme_id, None)
+            .await;
+        assert_eq!(
+            untouched[0].embeddings[0].precision,
+            EmbeddingScalarType::Fp32,
+            "no resolved precision must not coerce"
+        );
+
+        Ok(())
     }
 }

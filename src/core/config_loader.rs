@@ -25,18 +25,30 @@ impl ConfigLoader {
         // Use Handle::try_current to check if we're in a runtime
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // We're already in a runtime, use block_in_place
-            tokio::task::block_in_place(|| handle.block_on(Self::load_config_async(config_url)))
+            tokio::task::block_in_place(|| {
+                handle.block_on(Self::load_config_async(config_url, false))
+            })
         } else {
             // Not in a runtime, create one
             use tokio::runtime::Runtime;
             let rt = Runtime::new()?;
-            rt.block_on(async { Self::load_config_async(config_url).await })
+            rt.block_on(async { Self::load_config_async(config_url, false).await })
         }
+    }
+
+    /// Load the specified file through the same filesystem and merge path as
+    /// server startup. Offline maintenance must never target default storage
+    /// because a requested configuration file is missing.
+    pub async fn load_required(
+        config_url: &str,
+    ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
+        Self::load_config_async(config_url, true).await
     }
 
     /// Async config loading using unified filesystem API
     async fn load_config_async(
         config_url: &str,
+        required: bool,
     ) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
         // Create filesystem factory
         let filesystem_factory = Arc::new(FilesystemFactory::create(Default::default()).await?);
@@ -63,6 +75,12 @@ impl ConfigLoader {
                 config_url
             );
             Ok(merged_config)
+        } else if required {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Required configuration file not found: {config_url}"),
+            )
+            .into())
         } else {
             info!("ℹ️ Config file not found, using defaults: {}", config_url);
             Ok(base_config)
@@ -475,6 +493,15 @@ impl ConfigLoader {
 mod wal4_tests {
     use super::ConfigLoader;
     use std::path::Path;
+
+    #[tokio::test]
+    async fn required_config_does_not_fall_back_to_default_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/missing.toml", dir.path().display());
+        let error = ConfigLoader::load_required(&url).await.unwrap_err();
+        assert!(error.to_string().contains("missing.toml"), "{error}");
+        assert!(ConfigLoader::load_config_async(&url, false).await.is_ok());
+    }
 
     #[test]
     fn data_dirs_anchor_under_data_dir_not_cwd() {

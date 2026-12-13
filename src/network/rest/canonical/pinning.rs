@@ -33,19 +33,19 @@ use crate::network::middleware::tenant::TenantContext;
 use crate::network::rest::canonical::handlers::AppState;
 use crate::storage::collection_pinning::{CollectionPinTarget, PinState};
 
-/// Whether `collection_id` names a collection visible to the request tenant.
-/// Another tenant's collection and a missing one are indistinguishable.
-pub(crate) async fn collection_visible_to_request(
+/// Registry entries are shared by all tenants. Resolve a name once and
+/// use only the canonical id for reads, mutations and listings.
+pub(crate) async fn request_collection_id(
     state: &AppState,
     tenant: &TenantContext,
     collection_id: &str,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<String, (StatusCode, String)> {
     match state
         .collection_service
         .collection_for_tenant(collection_id, Some(&tenant.tenant_id))
         .await
     {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(collection)) if !collection.id.is_empty() => Ok(collection.id),
         _ => Err((
             StatusCode::NOT_FOUND,
             format!("Collection '{collection_id}' not found"),
@@ -53,9 +53,9 @@ pub(crate) async fn collection_visible_to_request(
     }
 }
 
-/// The names and ids of every collection visible to the request tenant, for
+/// The ids of every collection visible to the request tenant, for
 /// filtering registry listings down to the tenant's own entries.
-pub(crate) async fn visible_collection_keys(
+pub(crate) async fn visible_collection_ids(
     state: &AppState,
     tenant: &TenantContext,
 ) -> std::collections::HashSet<String> {
@@ -70,8 +70,7 @@ pub(crate) async fn visible_collection_keys(
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|c| c.config.map(|cfg| (c.id, cfg.name)))
-        .flat_map(|(id, name)| [id, name])
+        .map(|collection| collection.id)
         .filter(|key| !key.is_empty())
         .collect()
 }
@@ -129,7 +128,7 @@ pub async fn patch_pin(
     Path(collection_id): Path<String>,
     Json(body): Json<PinRequest>,
 ) -> Result<(StatusCode, Json<PinResponse>), (StatusCode, String)> {
-    collection_visible_to_request(&state, &tenant, &collection_id).await?;
+    let collection_id = request_collection_id(&state, &tenant, &collection_id).await?;
     let registry = &state.pin_registry;
 
     if body.pinned {
@@ -163,7 +162,7 @@ pub async fn get_pin(
     Extension(tenant): Extension<TenantContext>,
     Path(collection_id): Path<String>,
 ) -> Result<Json<PinResponse>, (StatusCode, String)> {
-    collection_visible_to_request(&state, &tenant, &collection_id).await?;
+    let collection_id = request_collection_id(&state, &tenant, &collection_id).await?;
     let registry = &state.pin_registry;
 
     match registry.get(&collection_id) {
@@ -196,7 +195,7 @@ pub async fn list_pins(
     Extension(tenant): Extension<TenantContext>,
 ) -> Result<Json<PinListResponse>, (StatusCode, String)> {
     let registry = &state.pin_registry;
-    let visible = visible_collection_keys(&state, &tenant).await;
+    let visible = visible_collection_ids(&state, &tenant).await;
 
     let items: Vec<PinListItem> = registry
         .list()
