@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 585c9f2da563e0297a5069205125897e32eacc87. It builds
+pins pgdatalake-core at 0394809b83faa228efa5231d714b7f3969593ce9. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -48,6 +48,25 @@ The two runnable host examples are [Linux directory](tests/published.rs)
 and [metered catalog](tests/garage.rs). The adapter exposes the exact reader
 dependency as `proximadb_anvai_reader::reader`.
 
+## Bound scan predicates
+
+For an authorized physical scan with an exact filter, the host can call
+`scan.with_scan_filter(predicate)` before installing the source. Use the
+bound expression for that input in its transport order and retain exactly
+that expression in the native plan. Only use a restriction valid at this
+scan, before any limit, join or aggregate. The adapter has no authority
+to move filters through those operators. It performs no SQL parsing.
+
+The adapter admits a conjunction of at most 64 signed integer column
+comparisons against non-null literals of the same width. It validates
+ordinal, name, type, nullability and positive Iceberg field ID. Unsupported
+expressions, including mixed types and OR, keep all coverage. Check the
+ordered projection against the assigned run before opening the reader.
+The reader can then skip impossible files and row groups on both catalog
+and local runs. Delete membership, grant checks and the exact residual
+stay mandatory even for zero matches. Treat any execution refusal as a
+failed attempt on this route.
+
 ## Reproduce
 
 Run inside this directory. The Linux fixture uses the pgdatalake checkout
@@ -60,9 +79,10 @@ the input record or the fixture JSON.
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --test controls
+cargo test --locked --lib --test controls
 python3 tests/fixture.py
-python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT"
+python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT" ss_quantity
+python3 tests/garage.py "$SNAPSHOT_INVENTORY" "$GARAGE_LOOPBACK_PORT" ss_ticket_number
 ```
 
 The scripts run the environment-dependent Rust tests explicitly. The
@@ -70,7 +90,30 @@ local fixture compares projected rows to the producer vector over two
 schema generations and deletes, checks revocation and retained allocations,
 and exercises error handling after the final batch. The Garage drill serves
 one metadata pointer from a loopback catalog stub, compares row count and
-quantity sum with independent PyIceberg reads at the same snapshot, and
+column sum with independent PyIceberg reads at the same snapshot, and
 requires zero S3 calls on denial. This qualifies the native input path.
 Full SQL lowering, service resource arbitration, commercial metering and
 cross-request disk reuse require separate qualification.
+
+### Paired Garage example
+
+In each arm, use the same projection, pin and strict greater-than residual.
+The comparator first reads all groups. The second arm supplies the same
+restriction to the reader. The signed S3 meter counts attempts, including
+metadata, separately from the loopback catalog. Each arm gets a new source
+and meter. A separate full scan verifies the original population. The
+negative grant control must issue zero S3 requests.
+
+SF1 store_sales snapshot `675993968650022677` contained 2,880,404 rows
+in 11 data files. Both arms matched PyIceberg for count and sum.
+
+| Predicate | Matching rows | Sum | Whole GETs each | Range GETs before | Range GETs after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ss_quantity > 90 | 275,801 | 26,337,516 | 11 | 46 | 46 |
+| ss_ticket_number > 216000 | 287,862 | 65,636,295,658 | 11 | 68 | 14 |
+
+Every file spanned quantities 1 through 100. Only two files could contain
+the requested ticket numbers. The ticket drill expects this clustering.
+Do not use its reduction assertion on arbitrarily rewritten SF1 data.
+The paired comparison measures requests. It does not establish an elapsed
+time, cost or hosted S3 performance guarantee.

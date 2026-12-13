@@ -38,6 +38,24 @@ fn native(
     slots: usize,
     finished: Option<std::sync::mpsc::Sender<bool>>,
 ) -> (Pipeline, Vec<Option<i64>>) {
+    let (op, expected) = source(
+        permit,
+        wrong_schema,
+        changed_generation,
+        fail_close,
+        slots,
+        finished,
+    );
+    (Pipeline::new(vec![Box::new(op)]), expected)
+}
+fn source(
+    permit: Arc<AtomicBool>,
+    wrong_schema: bool,
+    changed_generation: bool,
+    fail_close: bool,
+    slots: usize,
+    finished: Option<std::sync::mpsc::Sender<bool>>,
+) -> (AnvaiReaderScan, Vec<Option<i64>>) {
     let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
     let cfg: Fixture =
         serde_json::from_slice(&std::fs::read(dir.join("enrollment.json")).unwrap()).unwrap();
@@ -114,7 +132,7 @@ fn native(
         },
     )
     .unwrap();
-    (Pipeline::new(vec![Box::new(operator)]), expected)
+    (operator, expected)
 }
 #[test]
 #[ignore = "run python3 tests/fixture.py <pgdatalake-checkout>"]
@@ -268,5 +286,72 @@ fn host_sees_schema_failure_and_cannot_reopen_before_or_after_eof() {
         );
         assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
         assert_eq!(result.is_err(), wrong);
+    }
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn local_pruning_is_a_superset_and_never_masks_denial() {
+    use proximadb_data_model::{ProximaType, ProximaValue};
+    use proximadb_relational_types::{BinaryOp, ColumnRef, Expr};
+    for (allowed, limit) in [(true, 20), (true, i64::MAX), (false, i64::MAX)] {
+        let (op, expected) = source(
+            Arc::new(AtomicBool::new(allowed)),
+            false,
+            false,
+            false,
+            8,
+            None,
+        );
+        let filter = Expr::BinaryOp {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Column(ColumnRef {
+                name: "score".into(),
+                ordinal: 0,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })),
+            right: Box::new(Expr::Literal {
+                value: ProximaValue::Int64(limit),
+                ty: ProximaType::Int64,
+            }),
+        };
+        let pipe = Pipeline::new(vec![Box::new(op.with_scan_filter(&filter))]);
+        block_on(async {
+            let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+            if !allowed {
+                assert!(out.try_next().await.is_err());
+                assert!(out.next().await.is_none());
+                return;
+            }
+            let mut candidates = vec![];
+            while let Some(batch) = out.try_next().await.unwrap() {
+                candidates.extend(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter(),
+                );
+            }
+            let exact = |rows: &[Option<i64>]| {
+                let mut values = rows
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .filter(|v| *v > limit)
+                    .collect::<Vec<_>>();
+                values.sort();
+                values
+            };
+            assert_eq!(exact(&candidates), exact(&expected));
+            if limit == i64::MAX {
+                assert!(
+                    candidates.is_empty(),
+                    "impossible groups should not reach the host"
+                );
+            }
+        });
     }
 }

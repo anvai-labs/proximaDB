@@ -84,3 +84,31 @@ fn drop_interrupts_a_pending_pull() {
     drop(cursor);
     join.recv_timeout(Duration::from_secs(6)).unwrap();
 }
+
+#[test]
+fn scan_predicate_does_not_open_or_authorize_a_run() {
+    use proximadb_data_model::{ProximaType, ProximaValue};
+    use proximadb_relational_types::{BinaryOp, ColumnRef, Expr};
+    let expr = Expr::BinaryOp {
+        op: BinaryOp::Gt,
+        left: Box::new(Expr::Column(ColumnRef {
+            name: "score".into(),
+            ordinal: 0,
+            ty: ProximaType::Int64,
+            nullable: true,
+        })),
+        right: Box::new(Expr::Literal {
+            value: ProximaValue::Int64(20),
+            ty: ProximaType::Int64,
+        }),
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("score", DataType::Int64, true).with_metadata(std::collections::HashMap::from(
+            [("PARQUET:field_id".into(), "7".into())],
+        )),
+    ]));
+    let op = AnvaiReaderScan::new(schema, 1, 1024, |_| unreachable!())
+        .unwrap()
+        .with_scan_filter(&expr);
+    drop(block_on(op.execute(stream::empty().boxed())).unwrap());
+}

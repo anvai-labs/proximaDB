@@ -6,6 +6,8 @@ on:
     paths:
       - 'integrations/anvai-reader/**'
       - 'crates/query/proximadb-execution-contracts/**'
+      - 'crates/foundation/proximadb-data-model/**'
+      - 'crates/foundation/proximadb-relational-types/**'
       - '.github/workflows/native-reader.yml'
       - '.cargo/**'
       - 'Cargo.toml'
@@ -41,5 +43,5 @@ jobs:
       - run: python -m pip install pyarrow==20.0.0 avro-python3==1.10.2
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --test controls
+      - run: cargo test --locked --lib --test controls
       - run: python tests/fixture.py

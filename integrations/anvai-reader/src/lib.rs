@@ -4,6 +4,8 @@
 //! accepted from an untrusted request here.
 #![forbid(unsafe_code)]
 
+mod pruning;
+
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -11,10 +13,10 @@ use futures::{StreamExt, channel::oneshot, stream};
 pub use pgdatalake_core as reader;
 use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperator};
 use reader::published_reader::{
-    ReadCancellation, StorageCredentials, VisibleReadError,
+    IntegerPredicate, ReadCancellation, StorageCredentials, VisibleReadError,
     catalog_run::CatalogRunBinding,
     run::{RecordedRun, RunAccess},
-    run::{RunReadLimits, RunStream},
+    run::{RunReadLimits, RunReadOptions, RunStream},
 };
 use std::{
     fmt,
@@ -33,6 +35,7 @@ fn failed() -> ExecutionError {
 /// Each stream has at most one pending pull. The host limits active scans.
 pub struct AnvaiReaderScan {
     schema: SchemaRef,
+    pruning: Vec<IntegerPredicate>,
     outstanding: usize,
     bytes: usize,
     open: Mutex<Option<Open>>,
@@ -59,10 +62,20 @@ impl AnvaiReaderScan {
         }
         Ok(Self {
             schema,
+            pruning: Vec::new(),
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
             open: Mutex::new(Some(Box::new(open))),
         })
+    }
+
+    /// Bind a trusted scan-level restriction in transport order. The native
+    /// plan MUST keep the same exact filter. This source may return extra rows.
+    /// Unsupported expressions clear any earlier hints and keep full coverage.
+    #[must_use]
+    pub fn with_scan_filter(mut self, filter: &proximadb_relational_types::Expr) -> Self {
+        self.pruning = pruning::bind(&self.schema, filter).unwrap_or_default();
+        self
     }
 }
 
@@ -71,6 +84,7 @@ impl AnvaiReaderScan {
 pub struct NativeRun {
     schema: SchemaRef,
     limits: RunReadLimits,
+    pruning: Vec<IntegerPredicate>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
@@ -84,6 +98,25 @@ impl NativeRun {
             cancellation: self.limits.cancellation.clone(),
         }
     }
+    fn options(&self, run: RecordedRun<'_>) -> Result<RunReadOptions, VisibleReadError> {
+        // An empty result yields no Arrow batch to cross-check. Verify the
+        // projection order before a hint can exclude the last group.
+        if !self.pruning.is_empty()
+            && !run.record.inputs().get(run.alias).is_some_and(|input| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .map(|f| pruning::field_id(f))
+                    .eq(input.field_ids.iter().copied().map(Some))
+            })
+        {
+            return Err(VisibleReadError::BindingChanged(
+                "published field order changed".into(),
+            ));
+        }
+        Ok(self.limits().with_integer_pruning(self.pruning.clone()))
+    }
+
     /// Run one direct, host-enrolled REST/S3 input. The host supplies a
     /// metered published table, scoped credentials and a live grant check.
     pub fn catalog(
@@ -94,7 +127,10 @@ impl NativeRun {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
         self.begin()?;
-        let mut reader = binding.open(assignment, credentials, self.limits(), |_| grant())?;
+        let mut reader =
+            binding.open(assignment, credentials, self.options(assignment)?, |_| {
+                grant()
+            })?;
         self.serve(&mut reader)
     }
 
@@ -118,7 +154,7 @@ impl NativeRun {
             assignment,
             metadata_uri,
             metadata_sha256,
-            self.limits(),
+            self.options(assignment)?,
             grant,
             acquire,
         )?;
@@ -210,6 +246,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let cancel = ReadCancellation::default();
         let mut run = NativeRun {
             schema: self.output_schema(),
+            pruning: self.pruning.clone(),
             requests,
             reply: None,
             served: false,
