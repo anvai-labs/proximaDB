@@ -137,6 +137,40 @@ endpoint exists today).
   storage. If two catalog entries claim the same collection id, reconcile the
   duplicate rows before restarting. The server refuses to serve an ambiguous id.
 
+=== Legacy pgwire SQL tables with separate backing collections
+
+Older pgwire deployments could create two catalog entries for one table.
+For example, `acme.default.inventory` holds the SQL schema with table object
+ID 2, while `default.inventory` holds the tenant's physical collection ID 5.
+An ordinary re-key refuses to overwrite the occupied SQL key. A suggested ID
+pair is diagnostic only. Verify the tenant, both IDs, the original DDL and
+the backing collection in a backup before granting approval. A matching name
+or description alone cannot establish that two records belong together.
+
+Stop all writers as above, take a recoverable backup, and preview on a copy
+using the corresponding configuration and data root. For this example only:
+
+[source,shell]
+----
+proximadb-migrate --config server.toml rekey-collections -d /var/lib/proximadb --adopt-pgwire 5:2 --dry-run
+----
+
+Repeat `--adopt-pgwire COLLECTION_ID:TABLE_OID` for each verified pair.
+The default SystemCatalog validates the whole plan before starting the moves.
+This option covers the original native relational, JSON, vector and mixed
+pgwire layouts. The command refuses stale IDs, conflicting ownership, incompatible
+storage and evolved backings. Backends without an atomic adoption operation
+refuse the option. Leave ambiguous cases stopped for manual reconciliation.
+
+After verifying the preview, apply the same command without `--dry-run`.
+Each approved pair is committed in a single catalog WAL batch. The SQL
+object ID, columns, indexes, statistics and warehouse prefix stay with the
+table. The physical collection ID and storage address stay with its primary
+layout. Data files are not moved. The entire plan can span several batches.
+If interrupted, preview again and omit already reconciled pairs. Rerun apply
+to finish pending publication, even for an empty plan. Verify a clean preview,
+then restart and check tenant-scoped reads and writes.
+
 == Status & pointers
 
 * Storage cutover (S1/S2a/S2b): `crates/control/proximadb-catalog/src/native.rs`

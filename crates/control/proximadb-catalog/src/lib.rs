@@ -2832,6 +2832,23 @@ pub trait Catalog: Send + Sync {
         self.rename_table(from, to).await
     }
 
+    /// Offline upgrade of a legacy pgwire table and its separate backing
+    /// collection. Validate both identities in preview and again while holding
+    /// the write lock. A backend without an atomic two-row operation must refuse.
+    async fn adopt_pgwire_backing(
+        &self,
+        _from: &TableIdentifier,
+        _to: &TableIdentifier,
+        _collection_id: &str,
+        _table_oid: u64,
+        _dry_run: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "catalog '{}' cannot atomically adopt a pgwire backing",
+            self.name()
+        )
+    }
+
     /// Finish any publication recovered from a previous maintenance run.
     /// Only a catalog whose WAL is local staging for remote durability needs
     /// this barrier before reporting a successful, possibly empty retry.

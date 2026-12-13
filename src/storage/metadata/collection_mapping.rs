@@ -26,6 +26,57 @@ const TYPED_ACCOUNT_ID_LAYOUT_PROPERTY: &str = "typed_account_id";
 const TYPED_NAMESPACE_ID_LAYOUT_PROPERTY: &str = "typed_namespace_id";
 const TYPED_COLLECTION_ID_LAYOUT_PROPERTY: &str = "typed_collection_id";
 
+/// Attach only a collection's physical address to an existing SQL layout.
+/// DDL owns the layout kind, format, capabilities, indexes and projections.
+/// Logical table ids and the collection's physical ids need not coincide.
+pub(crate) fn install_backing_storage(
+    table: &mut CatalogTableSchema,
+    backing: &CatalogTableSchema,
+) -> Result<()> {
+    let physical = backing
+        .storage_layouts
+        .first()
+        .context("missing backing layout")?;
+    let location = physical.location.as_ref().or(backing.location.as_ref());
+    if let Some(primary) = table.storage_layouts.first_mut() {
+        // A federated scan keeps its original origin and layout contract.
+        if !primary.authority.is_proxima_authoritative() {
+            return Ok(());
+        }
+        for key in [
+            "collection_id",
+            "storage_engine",
+            TYPED_ACCOUNT_ID_LAYOUT_PROPERTY,
+            TYPED_NAMESPACE_ID_LAYOUT_PROPERTY,
+            TYPED_COLLECTION_ID_LAYOUT_PROPERTY,
+        ] {
+            let value = physical.properties.get(key);
+            anyhow::ensure!(
+                primary
+                    .properties
+                    .get(key)
+                    .is_none_or(|old| Some(old) == value),
+                "conflicting backing layout property {key}"
+            );
+            if let Some(value) = value {
+                primary.properties.insert(key.into(), value.clone());
+            }
+        }
+        anyhow::ensure!(
+            primary.location.is_none() || primary.location.as_ref() == location,
+            "conflicting backing layout location"
+        );
+        primary.location = location.cloned();
+    } else {
+        let mut layout = physical.clone();
+        layout.location = location.cloned();
+        table.storage_layouts.push(layout);
+    }
+    // schema.location is the SQL warehouse prefix used by bulk append.
+    // It must never inherit a shared collection storage root.
+    Ok(())
+}
+
 /// Catalog-asset property key holding the canonical ProximaType columns
 /// (ADR-047 / TD-TBL-1). The narrow v1 `CollectionConfig` cannot represent the
 /// full `ProximaType` vocabulary (UInt/Struct/Map/Sparse/BinaryVector …), so the

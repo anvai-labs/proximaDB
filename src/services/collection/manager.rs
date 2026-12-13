@@ -4049,12 +4049,10 @@ impl CollectionService {
                     .insert("vector.dimension".to_string(), config.dimension.to_string());
                 // TD-COLLTIME-1: proto is milliseconds now — no µs→ms adapter.
                 existing.updated_at_ms = collection.updated_at;
-                if existing.storage_layouts.is_empty() {
-                    existing.storage_layouts = schema.storage_layouts.clone();
-                }
-                if existing.location.is_none() {
-                    existing.location = schema.location.clone();
-                }
+                crate::storage::metadata::collection_mapping::install_backing_storage(
+                    &mut existing,
+                    &schema,
+                )?;
 
                 // TD-METERDIR-1 step 14: carry the creating tenant onto the row
                 // being adopted. Only a row that records no owner is stamped; a
@@ -5074,7 +5072,7 @@ mod tests {
             "precondition: the DDL row records no owner"
         );
 
-        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+        let created = <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
             &service,
             collection_config("adopt_me"),
             Some("acme"),
@@ -5082,6 +5080,32 @@ mod tests {
         .await?;
 
         let adopted = catalog.get_table(&identifier).await?;
+        let assigned = created
+            .storage_assignment
+            .as_ref()
+            .expect("minted assignment");
+        assert!(assigned.typed_collection_id.is_some());
+        let reread = crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+            &identifier,
+            &adopted,
+        )?
+        .expect("persisted collection");
+        let stored = reread
+            .storage_assignment
+            .as_ref()
+            .expect("persisted assignment");
+        assert_eq!(stored.typed_account_id, assigned.typed_account_id);
+        assert_eq!(stored.typed_namespace_id, assigned.typed_namespace_id);
+        assert_eq!(stored.typed_collection_id, assigned.typed_collection_id);
+        assert_eq!(stored.base_location, assigned.base_location);
+        assert_eq!(stored.engine, assigned.engine);
+        assert_eq!(adopted.location, ddl_row.location);
+        assert_eq!(adopted.object_id, ddl_row.object_id);
+        assert_eq!(reread.id, created.id);
+        let primary = &adopted.storage_layouts[0];
+        assert_eq!(primary.layout_kind, ddl_row.storage_layouts[0].layout_kind);
+        assert_eq!(primary.authority, ddl_row.storage_layouts[0].authority);
+        assert_eq!(primary.properties.get("collection_id"), Some(&created.id));
         assert_eq!(
             adopted.properties.get("owner").map(String::as_str),
             Some("acme"),
