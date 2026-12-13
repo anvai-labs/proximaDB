@@ -624,7 +624,7 @@ datafusion-common = { version = "56.0.0", git = "https://github.com/apache/dataf
 # system DuckDB is required. Used by the perf-ledger harnesses for an
 # in-process, io-traced DuckDB baseline (ADR-059 D1/D2).
 # Keep DuckDB on the Arrow 60 line so its result batches use the shared Arrow types.
-duckdb = { version = "=1.20000.1", features = ["bundled", "parquet"], optional = true }
+duckdb = { version = "=1.20000.1", features = ["bundled", "parquet", "vtab-arrow"], optional = true }
 
 # Advanced compression for recovery-optimized WAL
 lz4_flex = "0.11"        # Faster LZ4 implementation

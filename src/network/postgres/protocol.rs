@@ -66,6 +66,8 @@ const MAX_PGWIRE_MESSAGE_LEN: i32 = 256 * 1024 * 1024;
 
 /// PostgreSQL protocol handler
 pub struct PostgresProtocol {
+    #[cfg(feature = "duckdb")]
+    pinned_duckdb: crate::query::execution::duckdb_pinned::PinnedSession,
     /// TCP stream
     stream: TcpStream,
     /// Session state
@@ -1875,6 +1877,8 @@ impl PostgresProtocol {
     ) -> Self {
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -1963,6 +1967,8 @@ impl PostgresProtocol {
 
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -2025,6 +2031,8 @@ impl PostgresProtocol {
 
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -4249,10 +4257,10 @@ impl PostgresProtocol {
             // through (e.g. `SELECT current_schema()` and other
             // pg-specific queries the new frontend doesn't accept).
             // TD-064: scope relational-pipeline reads to the connection tenant.
-            if let Some(result) = self
-                .try_run_relational_select_pipeline(query, controls.clone())
-                .await
-            {
+            let pipeline = self.try_run_relational_select_pipeline(query, controls.clone());
+            #[cfg(feature = "duckdb")]
+            let pipeline = self.pinned_duckdb.scope(pipeline);
+            if let Some(result) = pipeline.await {
                 return match result {
                     Ok(pr) => self.emit_pipeline_result(pr).await,
                     Err(msg) => self.send_relational_error(&msg).await,

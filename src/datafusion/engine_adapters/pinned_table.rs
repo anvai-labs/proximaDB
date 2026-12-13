@@ -25,6 +25,11 @@ pub struct PinnedTable {
 }
 
 impl PinnedTable {
+    #[cfg(feature = "duckdb")]
+    pub(crate) fn into_source(self) -> Arc<dyn PinnedBatchSource> {
+        self.reader
+    }
+
     pub(super) fn bound_split_count(&self) -> usize {
         self.reader.split_count()
     }

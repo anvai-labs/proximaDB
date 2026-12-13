@@ -2468,6 +2468,55 @@ async fn execute_pinned_external_select(
     use crate::datafusion::engine_adapters::pinned_external;
     use crate::query::table_write_plan::ComputeBackend;
 
+    #[cfg(feature = "duckdb")]
+    let benchmark = {
+        use crate::services::ddl::pinned_external::PinnedExternalFormat;
+        crate::query::execution::duckdb_pinned::PinnedSession::current().filter(|_| {
+            crate::query::execution::duckdb_pinned::eligible_sql(sql)
+                && !controls.prepared_statement
+                && pinned.iter().all(|(name, schema)| {
+                    !name.bytes().any(|b| b.is_ascii_uppercase())
+                        && schema.storage_layouts.iter().any(|layout| {
+                            PinnedExternalFormat::for_layout(layout)
+                                == Some(PinnedExternalFormat::Iceberg)
+                        })
+                })
+        })
+    };
+
+    #[cfg(feature = "duckdb")]
+    if let Some(session) = benchmark {
+        use crate::observability::io_trace;
+        use futures::{StreamExt, stream};
+        io_trace::record_route("external-pinned", "DuckDbCompat");
+        // Only the isolated experiment binds concurrently. Drain every
+        // started attempt so the trace also accounts for failed inventories.
+        let bindings: Vec<_> = stream::iter(pinned)
+            .map(|(name, schema)| {
+                let controls = &controls;
+                async move {
+                    let table = pinned_external::open_table(&schema, controls).await;
+                    controls.check_cancelled().map_err(|e| e.to_string())?;
+                    let provider =
+                        table.map_err(|e| format!("pinned external table {name}: {e:#}"))?;
+                    Ok::<_, String>((name, provider.into_source()))
+                }
+            })
+            .buffered(4)
+            .collect()
+            .await;
+        io_trace::record_setup_ms(setup_start.elapsed().as_millis() as u64);
+        let sources = bindings.into_iter().collect::<Result<_, _>>()?;
+        tracing::info!(target:"proximadb::duckdb_pinned", setup_us=setup_start.elapsed().as_micros() as u64,"bound pinned inventories");
+        // Only unqualified public names reach this point. Match the floor's
+        // full executor timer, including dispatch, conversion and failures.
+        let start = std::time::Instant::now();
+        let result = session
+            .execute(sql, "public", identity, sources, controls)
+            .await;
+        io_trace::record_compute_ms("DuckDbCompat", start.elapsed().as_millis() as u64);
+        return result.map_err(|e| format!("pinned DuckDB: {e}"));
+    }
     let mut providers: Vec<(String, Arc<dyn datafusion::datasource::TableProvider>)> =
         Vec::with_capacity(pinned.len());
     for (name, schema) in pinned {
