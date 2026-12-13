@@ -38,6 +38,7 @@ fn failed() -> ExecutionError {
 pub struct AnvaiReaderScan {
     schema: SchemaRef,
     pruning: Vec<IntegerPredicate>,
+    catalog_cache: Option<reader::ReaderCache>,
     outstanding: usize,
     bytes: usize,
     open: Mutex<Option<Open>>,
@@ -65,10 +66,19 @@ impl AnvaiReaderScan {
         Ok(Self {
             schema,
             pruning: Vec::new(),
+            catalog_cache: None,
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
             open: Mutex::new(Some(Box::new(open))),
         })
+    }
+
+    /// Share validated catalog ranges across attempts within a single
+    /// host authorization domain. Directory scans never use this handle.
+    #[must_use]
+    pub fn with_catalog_cache(mut self, cache: &reader::ReaderCache) -> Self {
+        self.catalog_cache = Some(cache.clone());
+        self
     }
 
     /// Bind a trusted scan-level restriction in transport order. The native
@@ -87,6 +97,7 @@ pub struct NativeRun {
     schema: SchemaRef,
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
+    catalog_cache: Option<reader::ReaderCache>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
@@ -122,7 +133,11 @@ impl NativeRun {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
         self.begin()?;
-        let mut reader = binding.open(assignment, credentials, self.options(), |_| grant())?;
+        let mut options = self.options();
+        if let Some(cache) = &self.catalog_cache {
+            options = options.with_reader_cache(cache);
+        }
+        let mut reader = binding.open(assignment, credentials, options, |_| grant())?;
         self.serve(&mut reader)
     }
 
@@ -239,6 +254,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let mut run = NativeRun {
             schema: self.output_schema(),
             pruning: self.pruning.clone(),
+            catalog_cache: self.catalog_cache.clone(),
             requests,
             reply: None,
             served: false,

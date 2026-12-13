@@ -39,6 +39,8 @@ struct Case {
 #[ignore = "requires the local Garage fixture and read-only catalog stub"]
 fn metered_published_s3_scan_in_native_pipeline() {
     let cfg = std::fs::read(std::env::var_os("NATIVE_GARAGE_CASE").unwrap()).unwrap();
+    let cache = (std::env::var("NATIVE_CACHE_TRIAL").as_deref() == Ok("on"))
+        .then(|| pgdatalake_core::ReaderCache::new(1 << 20, 0));
     let mut baseline_ranges = None;
     for mode in ["all", "residual", "pushed", "denied"] {
         let allowed = mode != "denied";
@@ -118,6 +120,10 @@ fn metered_published_s3_scan_in_native_pipeline() {
             op.with_scan_filter(&filter)
         } else {
             op
+        };
+        let op = match &cache {
+            Some(owner) => op.with_catalog_cache(owner),
+            None => op,
         };
         let pipe = Pipeline::new(vec![Box::new(op)]);
         block_on(async {
