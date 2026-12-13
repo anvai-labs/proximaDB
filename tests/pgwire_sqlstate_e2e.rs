@@ -37,11 +37,27 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 use tokio_postgres::types::Type;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
+// Keep every ephemeral port bound during database initialization. Picking
+// numbers one at a time can hand two services the same port or let another
+// fixture claim an endpoint before our background listeners start.
+fn reserve_ports() -> std::io::Result<([TcpListener; 4], [u16; 4])> {
+    let bind = || TcpListener::bind("127.0.0.1:0");
+    let listeners = [bind()?, bind()?, bind()?, bind()?];
+    let mut ports = [0; 4];
+    for (port, listener) in ports.iter_mut().zip(&listeners) {
+        *port = listener.local_addr()?.port();
+    }
+    Ok((listeners, ports))
+}
+
+#[test]
+fn fixture_ports_are_distinct_and_reserved_until_server_start() {
+    let (_reservations, ports) = reserve_ports().unwrap();
+    for (i, port) in ports.into_iter().enumerate() {
+        assert!(!ports[..i].contains(&port));
+        let competing = TcpListener::bind(("127.0.0.1", port));
+        assert!(matches!(competing, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse));
+    }
 }
 
 struct PgwireTestServer {
@@ -53,9 +69,7 @@ struct PgwireTestServer {
 
 impl PgwireTestServer {
     async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
+        let (reservations, [pg_port, rest_port, grpc_port, flight_port]) = reserve_ports()?;
         let tmp_data = TempDir::new()?;
 
         let mut config = Config::default();
@@ -64,6 +78,7 @@ impl PgwireTestServer {
         config.server.data_dir = tmp_data.path().to_path_buf();
         config.api.rest_port = rest_port;
         config.api.grpc_port = grpc_port;
+        config.api.arrow_flight_port = flight_port;
         config.api.unified_mode = false;
         config.api.pg_port = Some(pg_port);
         config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
@@ -75,6 +90,7 @@ impl PgwireTestServer {
             format!("file://{}/wal", tmp_data.path().display());
 
         let mut db = ProximaDB::new(config).await?;
+        drop(reservations);
         db.start().await?;
 
         let http_client = reqwest::Client::builder()
@@ -84,18 +100,21 @@ impl PgwireTestServer {
         let health_url = format!("http://127.0.0.1:{}/health", rest_port);
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 20s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
+            let probe = http_client.get(&health_url).send().await;
+            if matches!(&probe, Ok(resp) if resp.status().is_success()) {
+                break;
             }
+            if std::time::Instant::now() > deadline {
+                let last = match probe {
+                    Ok(resp) => resp.status().to_string(),
+                    Err(error) => format!("{error:?}"),
+                };
+                anyhow::bail!(
+                    "REST health timeout after 20s (rest={rest_port}, pg={pg_port}, \
+                     grpc={grpc_port}, flight={flight_port}), last probe {last}"
+                );
+            }
+            sleep(Duration::from_millis(100)).await;
         }
         sleep(Duration::from_millis(200)).await;
 
