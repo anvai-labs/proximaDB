@@ -235,6 +235,10 @@ name = "arrow-schema"
 version = "60.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "de2c8e714b466404cdc1189e89f892426efea614d938e16c15518c340cd43ba3"
+dependencies = [
+ "serde_core",
+ "serde_json",
+]
 
 [[package]]
 name = "arrow-select"
@@ -1701,10 +1705,11 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=df3d37d11adfa2c5961e3ff61c52da1dc63c37c6#df3d37d11adfa2c5961e3ff61c52da1dc63c37c6"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=463713296b98820196f5653d74802dbbc1f93076#463713296b98820196f5653d74802dbbc1f93076"
 dependencies = [
  "apache-avro",
  "arrow",
+ "arrow-schema",
  "async-trait",
  "bytes",
  "flate2",
