@@ -399,3 +399,35 @@ bounded hash qualification first. Add key exchange only for plans that
 require cross-worker reconciliation. These are prototype timings under
 a concurrent development workload, without Arrow conversion, SQL or
 network cost. They do not establish a production crossover threshold.
+
+### When to parallelize a set operation
+
+Two more [local-thread controls](qualification/sets/threads.csv) passed the
+same PostgreSQL 19 oracle for 1,200 multisets. One splits ordered slices at
+shared lower bounds and runs two cursors per range. The other counts
+unordered rows locally and routes the per-key counts to a final owner.
+For example, a key with (L, R) of (3, 0) on one worker and (0, 2) on
+another has global INTERSECT ALL multiplicity 2 and EXCEPT ALL multiplicity
+1. Finalizing independently and concatenating would give 0 and 3.
+
+Median INTERSECT ALL times in ms over nine samples on this host, 200,000
+rows per side. The first three timings have identical presorted input.
+The last column counts partial records sent by a separate unsorted
+four-worker reduction. It does not measure bytes or network throughput.
+
+| Workload | Serial | 4 ranges requested | 8 ranges requested | Largest 4-way range | Pairs routed by 4 senders |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 keys | 0.415 | 1.510 | 1.916 | 103,711 | 400 |
+| 1,000,000 possible keys | 2.657 | 1.035 | 0.875 | 100,661 | 380,878 |
+| 90% identical NULL pair | 0.873 | 1.956 | 1.895 | 400,000 | 39,815 |
+
+Use a local merge first. Estimate imbalance from both sets of split
+positions before scheduling. For the last case all pivots coincide and the
+single remaining task pays scheduling and assembly costs. Run that range
+inline. For the sparse case, the four-worker UNION DISTINCT took 3.052 ms
+versus 2.947 ms serially, while EXCEPT ALL took 1.868 ms versus 2.705 ms.
+Include expected output volume in the choice. A reusable exchange should
+accept the required keys from GROUP BY, DISTINCT or a set operator and
+reuse a compatible distribution. A scan's file or row-group boundaries
+provide no such guarantee. These controls do not enable parallel set
+operators in the native engine.

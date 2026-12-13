@@ -2,6 +2,7 @@
 // The four buckets simulate key ownership, without network or retry overhead.
 use std::collections::HashMap;
 use std::io::{self, BufRead};
+mod parallel;
 type Key = (Option<i64>, Option<i64>);
 fn times(op: usize, l: usize, r: usize) -> usize {
     match op {
@@ -146,6 +147,9 @@ fn bench() {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("parallel") {
+        return parallel::bench();
+    }
     if std::env::args().nth(1).as_deref() == Some("bench") {
         return bench();
     }
@@ -170,9 +174,18 @@ fn main() {
                 })
                 .collect::<Vec<_>>()
         };
-        let a = sorted(rows(args.next().unwrap()));
-        let b = sorted(rows(args.next().unwrap()));
+        let mut a = rows(args.next().unwrap());
+        let mut b = rows(args.next().unwrap());
         let expected = rows(args.next().unwrap());
+        assert_eq!(sorted(parallel::reduce(&a, &b, op, 4).0), expected);
+        a.sort_unstable();
+        b.sort_unstable();
+        let ranges = parallel::ranges(&a, &b, op, 4).0;
+        if op == 1 {
+            assert_eq!(sorted(ranges), expected);
+        } else {
+            assert_eq!(ranges, expected);
+        }
         assert_eq!(merge(&a, &b, op), expected);
         assert_eq!(sorted(partitioned(&a, &b, op)), expected);
         assert_eq!(sorted(hash(&a, &b, op)), expected);

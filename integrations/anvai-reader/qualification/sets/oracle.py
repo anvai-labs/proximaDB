@@ -86,6 +86,6 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
                         ).fetchall()
                         cases.append(f"{op}|{encode(a)}|{encode(b)}|{encode(expected)}")
         subprocess.run([probe], check=True, text=True, input="\n".join(cases) + "\n")
-        print(len(cases), "PostgreSQL result multisets matched all four algorithms")
+        print(len(cases), "PostgreSQL result multisets matched all six algorithms")
     finally:
         run("pg_ctl", "-D", db, "-m", "fast", "-w", "stop")
