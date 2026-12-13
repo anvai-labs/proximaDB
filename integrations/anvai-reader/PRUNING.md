@@ -362,3 +362,35 @@ skew, mixed integer widths, cross-batch runs and shuffled partitions to
 [PostgreSQL set semantics](https://www.postgresql.org/docs/current/queries-union.html).
 Do not interpret pruning a page bitmap as performing SQL duplicate
 elimination. Physical positions are distinct even for identical values.
+
+### Local algorithm experiment
+
+In a standalone Rust diagnostic, two-cursor merge, hash counts, a streaming
+right-count probe and a four-bucket partitioned merge matched PostgreSQL 19
+on 1,200 multiset results. Inputs included empty sides, two-column NULL
+combinations, signed extrema and repeated runs. There were 100 pairs,
+both operand orders and six DISTINCT or ALL cases. Each worker simulation
+routed by the first key field and compared the complete row locally.
+This tests ownership correctness without network or retry behavior.
+
+Median milliseconds over nine optimized local iterations with 200,000 rows
+per side, one varying integer and one constant NULL. A sorted merge receives
+ordered inputs for free. The second arm pays to copy and sort both inputs.
+The streaming hash arm builds a distinct set for UNION or consumes
+right-side counts while probing unsorted left rows for ALL. Results include
+output construction. No arm requires final SQL ordering.
+
+| Key domain | Operation | Presorted merge | Copy, sort and merge | Streaming hash |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | UNION DISTINCT | 0.31 | 13.94 | 6.11 |
+| 100 | INTERSECT ALL | 0.82 | 16.01 | 6.71 |
+| 100 | EXCEPT ALL | 0.28 | 8.78 | 6.88 |
+| 1,000,000 | UNION DISTINCT | 2.93 | 16.66 | 41.71 |
+| 1,000,000 | INTERSECT ALL | 2.90 | 16.10 | 36.14 |
+| 1,000,000 | EXCEPT ALL | 2.83 | 16.34 | 34.90 |
+
+Do not price sorting at zero on unordered inputs. Run local merge and
+bounded hash qualification first. Add key exchange only for plans that
+require cross-worker reconciliation. These are prototype timings under
+a concurrent development workload, without Arrow conversion, SQL or
+network cost. They do not establish a production crossover threshold.
