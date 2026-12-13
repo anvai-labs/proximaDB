@@ -11,14 +11,17 @@ description = "In-process published Iceberg scan operator for ProximaDB native p
 resolver = "2"
 
 [dependencies]
+proximadb-data-model = { path = "../../crates/foundation/proximadb-data-model" }
+proximadb-relational-types = { path = "../../crates/foundation/proximadb-relational-types" }
 proximadb-execution-contracts = { path = "../../crates/query/proximadb-execution-contracts" }
-pgdatalake-core = { git = "https://github.com/anvai-labs/pgdatalake.git", rev = "585c9f2da563e0297a5069205125897e32eacc87" }
+pgdatalake-core = { git = "https://github.com/anvai-labs/pgdatalake.git", rev = "2c0981d52627d2b9259daf7b0b173ec1d7fc88c5" }
 arrow-array = "=60.1.0"
 arrow-schema = "=60.1.0"
 async-trait = "0.1"
 futures = "0.3"
 
 [dev-dependencies]
+syn = { version = "2", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = "1"

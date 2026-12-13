@@ -1,0 +1,13 @@
+[package]
+name = "page-study"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+default-run = "page-study"
+[dependencies]
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow","snap","zstd"] }
+arrow = { version = "=60.1.0", default-features = false }
+bytes = "=1.12.2"
+
+[workspace]

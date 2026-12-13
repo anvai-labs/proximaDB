@@ -1,4 +1,4 @@
-"""Read a pinned, local SF1 store_sales fixture and verify a native projection."""
+"""Compare native scan coverage on one pinned SF1 store_sales snapshot."""
 
 import hashlib
 import json
@@ -16,6 +16,8 @@ from pyiceberg.table import StaticTable
 
 source = Path(sys.argv[1])
 port = int(sys.argv[2])
+column = sys.argv[3] if len(sys.argv) > 3 else "ss_quantity"
+cut = {"ss_quantity": 90, "ss_ticket_number": 216000}[column]
 url = f"http://127.0.0.1:{port}"
 pin = next(v for v in json.loads(source.read_bytes()) if v["name"] == "store_sales")
 uri = pin["metadata_location"]
@@ -35,7 +37,7 @@ md = json.loads(fetch(uri))
 sid = str(pin["snapshot_id"])
 (snapshot,) = (x for x in md["snapshots"] if str(x["snapshot-id"]) == sid)
 (schema,) = (x for x in md["schemas"] if x["schema-id"] == snapshot["schema-id"])
-(field,) = (x for x in schema["fields"] if x["name"] == "ss_quantity")
+(field,) = (x for x in schema["fields"] if x["name"] == column)
 digest = hashlib.sha256(fetch(snapshot["manifest-list"])).hexdigest()
 src = StaticTable.from_metadata(
     uri,
@@ -45,7 +47,8 @@ src = StaticTable.from_metadata(
         "py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO",
     },
 )
-truth = src.scan(snapshot_id=int(sid), selected_fields=("ss_quantity",)).to_arrow()
+truth = src.scan(snapshot_id=int(sid), selected_fields=(column,)).to_arrow()
+matched = truth.filter(pc.greater(truth[column], cut))
 selection = {"kind": "exact"}
 target = {
     "resolved_by": "catalog",
@@ -100,6 +103,10 @@ with (
     cfg.write_text(
         json.dumps(
             {
+                "column": column,
+                "cut": cut,
+                "matched": len(matched),
+                "matched_sum": pc.sum(matched[column]).as_py(),
                 "request": intent,
                 "record": record,
                 "table_uuid": md["table-uuid"],
@@ -108,7 +115,7 @@ with (
                 "garage_port": port,
                 "field_id": field["id"],
                 "rows": len(truth),
-                "sum": pc.sum(truth["ss_quantity"]).as_py(),
+                "sum": pc.sum(truth[column]).as_py(),
             }
         )
     )
@@ -128,6 +135,6 @@ with (
             check=True,
             env=dict(os.environ, NATIVE_GARAGE_CASE=str(cfg)),
         )
-        assert len(calls) == 1
+        assert len(calls) == 3, calls
     finally:
         catalog.shutdown()

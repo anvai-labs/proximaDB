@@ -14,11 +14,17 @@ use proximadb_anvai_reader::{
         },
     },
 };
+use proximadb_data_model::{ProximaType, ProximaValue};
 use proximadb_execution_contracts::Pipeline;
+use proximadb_relational_types::{BinaryOp, ColumnRef, Expr};
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
 struct Case {
+    column: String,
+    cut: i64,
+    matched: usize,
+    matched_sum: i64,
     request: String,
     record: String,
     table_uuid: String,
@@ -33,7 +39,9 @@ struct Case {
 #[ignore = "requires the local Garage fixture and read-only catalog stub"]
 fn metered_published_s3_scan_in_native_pipeline() {
     let cfg = std::fs::read(std::env::var_os("NATIVE_GARAGE_CASE").unwrap()).unwrap();
-    for allowed in [true, false] {
+    let mut baseline_ranges = None;
+    for mode in ["all", "residual", "pushed", "denied"] {
+        let allowed = mode != "denied";
         let f: Case = serde_json::from_slice(&cfg).unwrap();
         let meter = S3RequestMeter::default();
         let table = PublishedTable::new(
@@ -49,7 +57,7 @@ fn metered_published_s3_scan_in_native_pipeline() {
         )
         .unwrap()
         .with_request_meter(meter.clone());
-        let field = Field::new("ss_quantity", DataType::Int64, true).with_metadata(
+        let field = Field::new(&f.column, DataType::Int64, true).with_metadata(
             std::collections::HashMap::from([(
                 "PARQUET:field_id".to_string(),
                 f.field_id.to_string(),
@@ -93,6 +101,24 @@ fn metered_published_s3_scan_in_native_pipeline() {
             },
         )
         .unwrap();
+        let filter = Expr::BinaryOp {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Column(ColumnRef {
+                name: f.column.clone(),
+                ordinal: 0,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })),
+            right: Box::new(Expr::Literal {
+                value: ProximaValue::Int64(f.cut),
+                ty: ProximaType::Int64,
+            }),
+        };
+        let op = if matches!(mode, "pushed" | "denied") {
+            op.with_scan_filter(&filter)
+        } else {
+            op
+        };
         let pipe = Pipeline::new(vec![Box::new(op)]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
@@ -103,16 +129,37 @@ fn metered_published_s3_scan_in_native_pipeline() {
                 let (mut n, mut sum) = (0, 0);
                 while let Some(b) = out.try_next().await.unwrap() {
                     let q = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-                    n += q.len();
-                    sum += q.iter().flatten().sum::<i64>();
+                    if mode == "all" {
+                        n += q.len();
+                        sum += q.iter().flatten().sum::<i64>();
+                    } else {
+                        for v in q.iter().flatten().filter(|v| *v > f.cut) {
+                            n += 1;
+                            sum += v;
+                        }
+                    }
                 }
-                assert_eq!((n, sum), (f.rows, f.sum));
-                println!("visible rows {n} quantity sum {sum}");
+                let expected = if mode == "all" {
+                    (f.rows, f.sum)
+                } else {
+                    (f.matched, f.matched_sum)
+                };
+                assert_eq!((n, sum), expected);
+                println!("{} {mode} rows {n} sum {sum}", f.column);
             }
         });
         let m = meter.snapshot();
         let calls = [m.whole_get, m.range_get, m.head, m.list, m.other].map(|v| v.attempts());
-        println!("allowed {allowed} S3 attempts [whole, range, head, list, other] {calls:?}");
+        if mode == "residual" {
+            baseline_ranges = Some(calls[1]);
+        }
+        if mode == "pushed" && f.column == "ss_ticket_number" {
+            assert!(
+                calls[1] < baseline_ranges.unwrap(),
+                "expected clustered SF1 fixture to prune"
+            );
+        }
+        println!("{mode} S3 attempts [whole, range, head, list, other] {calls:?}");
         assert_eq!(calls.iter().sum::<u64>() > 0, allowed);
     }
 }

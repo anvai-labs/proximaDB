@@ -1,0 +1,2 @@
+PostgreSQL 190000
+1200 PostgreSQL result multisets matched all six algorithms
