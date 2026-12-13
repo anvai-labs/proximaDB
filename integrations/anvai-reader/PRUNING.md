@@ -3,7 +3,7 @@
 **Decision, 13 December 2026.** Pay for optional reads only on the surviving
 objects and only for a predicate that can use them. Compare both requests
 and bytes with ordinary projected decoding. Keep one implementation in the
-[shared reader](https://github.com/anvai-labs/pgdatalake/blob/aca84180b872a47029bb0e2a8df0a1eadbf1f65d/specs/lakehouse/modules/02g-predicate-evidence.md).
+[shared reader](https://github.com/anvai-labs/pgdatalake/blob/22a818acf20906b2fc246b33d5d1aedc19c69885/specs/lakehouse/modules/02g-predicate-evidence.md).
 ProximaDB, PostgreSQL and embedded callers own binding, permission checks,
 a correct residual and their respective visibility contracts.
 
