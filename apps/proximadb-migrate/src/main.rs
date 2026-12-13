@@ -109,7 +109,12 @@ enum Commands {
     /// (TD-COLLNAME-1). Run once, with the server stopped, when the server
     /// refuses to boot because entries are not keyed by tenant.
     RekeyCollections {
-        /// List the entries that would move, and move nothing
+        /// Server data root. Overrides PROXIMADB_DATA_DIR for default paths.
+        #[arg(short, long)]
+        data_dir: Option<PathBuf>,
+
+        /// Validate and list moves without renaming entries. Normal catalog
+        /// startup can initialize storage or update catalog metadata.
         #[arg(long)]
         dry_run: bool,
     },
@@ -224,14 +229,15 @@ async fn main() -> Result<()> {
             collection,
             to_version,
         } => run_rollback(&collection, to_version, &cli.config).await,
-        Commands::RekeyCollections { dry_run } => {
+        Commands::RekeyCollections { data_dir, dry_run } => {
             let path = cli
                 .config
                 .to_str()
                 .context("Config path is not valid UTF-8")?;
-            let config = proximadb::core::ConfigLoader::load_required(path)
+            let mut config = proximadb::core::ConfigLoader::load_required(path)
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
+            proximadb::core::data_dir::apply_data_dir_override(&mut config, data_dir.as_deref());
             for line in rekey_collections(&config, dry_run).await? {
                 info!("{line}");
             }

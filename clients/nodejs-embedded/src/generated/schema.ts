@@ -5320,6 +5320,24 @@ export interface components {
                 "application/json": components["schemas"]["UnifiedBareError"];
             };
         };
+        /** @description The query has no resolved tenant identity. */
+        UnifiedMissingIdentity: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["UnifiedBareError"];
+            };
+        };
+        /** @description The unified query exceeded the execution deadline. */
+        UnifiedDeadlineExceeded: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["UnifiedBareError"];
+            };
+        };
         /** @description Request body is not application/json. */
         UnifiedUnsupportedMediaType: {
             headers: {
@@ -7738,6 +7756,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7758,6 +7777,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeMultiModelQuery: {
@@ -7786,6 +7806,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7806,6 +7827,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeFederatedQuery: {
@@ -7834,6 +7856,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7854,6 +7877,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executeDistributedQuery: {
@@ -7882,6 +7906,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7902,6 +7927,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     explainUnifiedQuery: {
@@ -7930,6 +7956,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7950,6 +7977,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     prepareStatement: {
@@ -7978,6 +8006,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7998,6 +8027,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     executePreparedStatement: {
@@ -8028,6 +8058,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8048,6 +8079,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     deletePreparedStatement: {
@@ -8075,6 +8107,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            401: components["responses"]["UnifiedMissingIdentity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
             500: {
                 headers: {
@@ -8093,6 +8126,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     getPreparedStats: {
@@ -8121,6 +8155,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["UnifiedBadRequest"];
+            401: components["responses"]["UnifiedMissingIdentity"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8141,6 +8176,7 @@ export interface operations {
                     "application/json": components["schemas"]["UnifiedBareError"];
                 };
             };
+            504: components["responses"]["UnifiedDeadlineExceeded"];
         };
     };
     rankSearch: {

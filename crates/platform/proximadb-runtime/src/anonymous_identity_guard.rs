@@ -130,6 +130,11 @@ mod tests {
     /// they scope to the request tenant.
     const ALLOWED_DEFAULT_CATALOG: &[(&str, usize, &str)] = &[
         (
+            "apps/proximadb-migrate/tests/rekey_cli.rs",
+            1,
+            "offline migration test seeds a misplaced entry in a disposable catalog",
+        ),
+        (
             "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
             13,
             "Iceberg REST: every method maps the namespace into the request tenant's \

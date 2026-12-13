@@ -238,7 +238,8 @@ pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::R
     let listed: Vec<String> = misplaced.iter().map(ToString::to_string).collect();
     anyhow::bail!(
         "{} collection catalog entr{} not keyed by owning tenant (TD-COLLNAME-1): {}. \
-         Stop the server and run `{}` once to move them.",
+         Stop the server and run `{}` once to move them. \
+         Use the server's backend environment and the same -d <data-dir> or PROXIMADB_DATA_DIR.",
         misplaced.len(),
         if misplaced.len() == 1 {
             "y is"
@@ -250,11 +251,9 @@ pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::R
     )
 }
 
-/// Move every misplaced collection entry to its key (a rename: the entry's
-/// object id and everything it records are kept). Returns the entries moved.
-/// Fails without moving anything when an entry records conflicting owners or
-/// its key is already taken: those need an operator decision.
-pub async fn rekey_collection_entries(
+/// Validate the entire move plan for preview and apply, before the first write.
+/// Conflicting owners and occupied or duplicate targets need an operator.
+pub async fn plan_collection_rekey(
     catalog: &dyn Catalog,
 ) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
     let misplaced = misplaced_collection_entries(catalog).await?;
@@ -267,9 +266,18 @@ pub async fn rekey_collection_entries(
             anyhow::bail!("cannot re-key: {entry}, and '{to}' is already taken");
         }
     }
+    Ok(misplaced)
+}
+
+/// Move every misplaced collection entry to its key, preserving its object id
+/// and all recorded properties. Returns the entries moved.
+pub async fn rekey_collection_entries(
+    catalog: &dyn Catalog,
+) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
+    let misplaced = plan_collection_rekey(catalog).await?;
     for entry in &misplaced {
         let Some(to) = &entry.belongs_at else {
-            continue;
+            anyhow::bail!("cannot re-key: {entry}");
         };
         move_collection_entry(catalog, &entry.at, to).await?;
     }
@@ -435,6 +443,7 @@ mod tests {
             .await
             .expect_err("an unkeyed entry refuses boot");
         assert!(refused.to_string().contains(REKEY_COMMAND), "{refused}");
+        assert!(refused.to_string().contains("PROXIMADB_DATA_DIR"));
         assert!(refused.to_string().contains("default.x"), "{refused}");
 
         let moved = rekey_collection_entries(&catalog).await.expect("rekey");
@@ -462,6 +471,59 @@ mod tests {
                 .expect("rerun")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn preview_and_apply_reject_the_same_occupied_target() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let catalog = native_catalog(&tmp).await;
+        let bare = id(&["default"], "x");
+        let taken = collection_key("x", "acme");
+        write_entry(&catalog, &bare, "x", "51", Some("tenant:acme")).await;
+        write_entry(&catalog, &taken, "x", "52", Some("tenant:acme")).await;
+        let preview = plan_collection_rekey(&catalog).await.expect_err("occupied");
+        let apply = rekey_collection_entries(&catalog)
+            .await
+            .expect_err("occupied");
+        assert!(preview.to_string().contains("already taken"));
+        assert_eq!(preview.to_string(), apply.to_string());
+        assert!(catalog.table_exists(&bare).await?);
+        assert!(catalog.table_exists(&taken).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_vacant_target_is_rejected_before_any_move() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let catalog = native_catalog(&tmp).await;
+        let sources = [(id(&["default"], "a"), "51"), (id(&["default"], "b"), "52")];
+        let target = collection_key("x", "acme");
+        for (source, collection_id) in &sources {
+            write_entry(&catalog, source, "x", collection_id, Some("tenant:acme")).await;
+        }
+
+        // Either move alone is valid. The collision exists only in the plan.
+        assert!(!catalog.table_exists(&target).await?);
+        let preview = plan_collection_rekey(&catalog)
+            .await
+            .expect_err("duplicate");
+        let apply = rekey_collection_entries(&catalog)
+            .await
+            .expect_err("duplicate");
+        assert!(preview.to_string().contains("already taken"));
+        assert_eq!(preview.to_string(), apply.to_string());
+        assert!(!catalog.table_exists(&target).await?);
+        for (source, collection_id) in sources {
+            let schema = catalog.get_table(&source).await?;
+            assert_eq!(
+                schema
+                    .properties
+                    .get(COLLECTION_ID_PROPERTY)
+                    .map(String::as_str),
+                Some(collection_id)
+            );
+        }
+        Ok(())
     }
 
     /// An entry whose owner record is conflicting cannot be placed: the re-key

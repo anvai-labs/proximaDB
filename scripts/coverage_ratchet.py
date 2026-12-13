@@ -99,17 +99,30 @@ def normalize_rust(path: Path, workspace_root: Path = Path(".")) -> dict[str, fl
     agg: dict[str, list[int]] = {}  # crate -> [covered, total]
     total_files = 0
     for block in blocks:
-        for f in block.get("files", []):
-            name = f.get("filename", "")
-            lines = f.get("summary", {}).get("lines", {})
-            covered = int(lines.get("covered", 0))
-            total = int(lines.get("count", 0))
+        files = block.get("files") if isinstance(block, dict) else None
+        if not isinstance(files, list):
+            raise MalformedReport(f"{path}: invalid llvm-cov files block")
+        for f in files:
+            name = f.get("filename") if isinstance(f, dict) else None
+            if not isinstance(name, str) or not name:
+                raise MalformedReport(f"{path}: invalid llvm-cov filename")
             rel = _relative(name, workspace_root)
             if rel is None:
                 continue  # outside the workspace: not any component's line
             total_files += 1
             crate = _crate_of(rel)
-            if crate is None or total == 0:
+            if crate is None:
+                continue
+            # Validate each file before summing. Invalid counts can cancel
+            # each other out or produce an apparently valid percentage.
+            summary = f.get("summary")
+            lines = summary.get("lines") if isinstance(summary, dict) else None
+            if not isinstance(lines, dict):
+                raise MalformedReport(f"{path}: missing line summary for {rel}")
+            covered, total = lines.get("covered"), lines.get("count")
+            if type(covered) is not int or type(total) is not int or not 0 <= covered <= total:
+                raise MalformedReport(f"{path}: invalid line counts for {rel}")
+            if total == 0:
                 continue
             slot = agg.setdefault(crate, [0, 0])
             slot[0] += covered
@@ -170,19 +183,22 @@ def normalize_sdk(path: Path) -> dict[str, float]:
     pct = totals.get("percent_covered")
     covered = totals.get("covered_lines")
     missing = totals.get("missing_lines")
+    statements = totals.get("num_statements")
+    counts = (statements, covered, missing)
+    if any(n is not None and (type(n) is not int or n < 0) for n in counts):
+        raise MalformedReport(f"{path}: invalid coverage counts")
+    total = covered + missing if covered is not None and missing is not None else None
+    if statements == 0 or total == 0:
+        raise MalformedReport(f"{path}: zero coverage denominator — no measurable lines")
     if pct is None:
-        if covered is None or missing is None:
+        if total is None:
             raise MalformedReport(
                 f"{path}: coverage totals carry neither percent_covered nor "
                 "covered_lines/missing_lines"
             )
-        total = int(covered) + int(missing)
-        if total == 0:
-            raise MalformedReport(
-                f"{path}: zero coverage denominator — no measurable lines were "
-                "executed; this report is not evidence of coverage"
-            )
-        pct = _pct(int(covered), total)
+        pct = _pct(covered, total)
+    if type(pct) not in (int, float) or not 0 <= pct <= 100:
+        raise MalformedReport(f"{path}: invalid coverage percentage")
     return {"sdk:proximadb-python": round(float(pct), 2)}
 
 
@@ -194,7 +210,7 @@ def _load_map(path: Path, what: str) -> dict[str, float]:
     except OSError as e:
         raise MalformedReport(f"{path}: {what} unreadable ({e})") from e
     if not isinstance(doc, dict) or not all(
-        isinstance(v, (int, float)) for v in doc.values()
+        type(v) in (int, float) and 0 <= v <= 100 for v in doc.values()
     ):
         raise MalformedReport(f"{path}: {what} must be a {{component: pct}} object")
     return doc
@@ -237,6 +253,10 @@ def cmd_check(args) -> int:
         return 2
 
     required = [c.strip() for c in (args.require_components or "").split(",") if c.strip()]
+    unseeded = sorted(set(required) - set(baseline))
+    if unseeded:
+        print(f"coverage check: required component(s) absent from baseline: {unseeded}")
+        return 1
     regressions, new_below, missing_required = [], [], []
     missing = sorted(set(baseline) - set(current))
     warnings = []

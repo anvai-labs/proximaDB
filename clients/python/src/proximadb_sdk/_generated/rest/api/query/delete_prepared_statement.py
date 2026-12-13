@@ -42,6 +42,11 @@ def _parse_response(
         response_204 = cast(Any, None)
         return response_204
 
+    if response.status_code == 401:
+        response_401 = UnifiedBareError.from_dict(response.json())
+
+        return response_401
+
     if response.status_code == 500:
         response_500 = UnifiedBareError.from_dict(response.json())
 
@@ -51,6 +56,11 @@ def _parse_response(
         response_501 = UnifiedBareError.from_dict(response.json())
 
         return response_501
+
+    if response.status_code == 504:
+        response_504 = UnifiedBareError.from_dict(response.json())
+
+        return response_504
 
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)

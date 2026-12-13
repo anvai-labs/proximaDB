@@ -121,7 +121,18 @@ endpoint exists today).
   gate to turn on. Stop the server and preview the moves with
   `proximadb-migrate --config <server-config> rekey-collections --dry-run`.
   Use the server's existing configuration file, storage credentials and backend
-  settings. Run the same command without `--dry-run` to apply the moves. Retry
+  settings. Pass the same data directory as the running service, for example
+  `proximadb-migrate --config <server-config> rekey-collections -d /var/lib/proximadb --dry-run`.
+  The flag overrides `PROXIMADB_DATA_DIR`. Explicit storage URLs remain in place.
+  Check the logged metadata URL against the server's startup log before applying.
+  Both modes require the existing local metadata directory (for object storage,
+  the local data directory). Unix builds also take an exclusive lock on that
+  volume. Stop all writers, including other hosts. Non-Unix builds rely on
+  the operator to enforce exclusivity.
+  Preview fails on conflicting owners and occupied destinations before any move.
+  It opens the normal catalog, so startup can still initialize a WAL, upgrade
+  a snapshot or refresh an index. Use a copy for a strictly read-only inspection.
+  Run the same command without `--dry-run` to apply the moves. Retry
   after fixing a failed publication to ensure pending changes reach remote
   storage. If two catalog entries claim the same collection id, reconcile the
   duplicate rows before restarting. The server refuses to serve an ambiguous id.

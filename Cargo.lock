@@ -7617,6 +7617,8 @@ dependencies = [
  "anyhow",
  "clap",
  "proximadb",
+ "proximadb-data-model",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

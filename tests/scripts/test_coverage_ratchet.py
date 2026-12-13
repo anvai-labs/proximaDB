@@ -118,6 +118,48 @@ class NormalizeRust(unittest.TestCase):
         self.assertEqual(out["rust:proximadb-storage"], 80.0)
         self.assertEqual(out["rust:proximadb-server"], 80.0)
 
+    def test_bad_line_counts_cannot_hide_in_a_valid_crate_total(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for covered, count in (
+                (True, True), (False, 1), (0, True), (-1, -1), (-1, 5),
+                (3, 2), (1, 0), (0.5, 1), (1, "1"), (None, 3),
+            ):
+                with self.subTest(covered=covered, count=count):
+                    doc = llvm_cov_doc([
+                        (str(root / "src/lib.rs"), 50, 100),
+                        (str(root / "src/other.rs"), covered, count),
+                    ])
+                    path = write_json(tmp=d, name="cov.json", doc=doc)
+                    with self.assertRaises(ratchet.MalformedReport):
+                        ratchet.normalize_rust(path, root)
+
+    def test_malformed_files_cannot_disappear_from_a_valid_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            name = str(root / "src/other.rs")
+            for block in (
+                None, {"files": {}}, {"files": [None]},
+                {"files": [{"filename": name, "summary": None}]},
+                {"files": [{"filename": name, "summary": {"lines": {"count": 2}}}]},
+            ):
+                with self.subTest(block=block):
+                    doc = llvm_cov_doc([(str(root / "src/lib.rs"), 3, 4)])
+                    doc["data"].append(block)
+                    path = write_json(tmp=d, name="cov.json", doc=doc)
+                    with self.assertRaises(ratchet.MalformedReport):
+                        ratchet.normalize_rust(path, root)
+
+    def test_zero_executable_lines_do_not_change_the_crate_total(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            doc = llvm_cov_doc([
+                (str(root / "src/lib.rs"), 3, 4),
+                (str(root / "src/empty.rs"), 0, 0),
+            ])
+            path = write_json(tmp=d, name="cov.json", doc=doc)
+            self.assertEqual(ratchet.normalize_rust(path, root), {"rust:proximadb": 75.0})
+
     def test_absolute_checkout_prefix_does_not_become_a_crate(self):
         # llvm-cov emits absolute paths under the checkout; after making them
         # repo-relative the checkout dir (…/proximaDB/) must not be mistaken
@@ -236,6 +278,20 @@ class NormalizeSdk(unittest.TestCase):
             with self.assertRaises(ratchet.MalformedReport):
                 ratchet.normalize_sdk(path)
 
+    def test_reported_percent_does_not_mask_an_empty_suite(self):
+        with tempfile.TemporaryDirectory() as d:
+            for counts in ({"covered_lines": 0, "missing_lines": 0}, {"num_statements": 0}):
+                path = write_json(tmp=d, name="sdk.json", doc={
+                    "totals": {"percent_covered": 100, **counts},
+                })
+                with self.subTest(counts=counts), self.assertRaises(ratchet.MalformedReport):
+                    ratchet.normalize_sdk(path)
+            path = write_json(tmp=d, name="sdk.json", doc={
+                "totals": {"percent_covered": 84, "covered_lines": 9, "missing_lines": 1},
+            })
+            # Branch coverage can differ from the line-only fraction.
+            self.assertEqual(ratchet.normalize_sdk(path), {"sdk:proximadb-python": 84.0})
+
     def test_missing_totals_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             path = write_json(tmp=d, name="sdk.json", doc={})
@@ -264,6 +320,13 @@ class CheckGate(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("REQUIRED component(s) absent", out)
+
+    def test_required_component_needs_a_measured_baseline(self):
+        for baseline in ({}, {"sdk:proximadb-python": 90}):
+            with self.subTest(baseline=baseline):
+                code, out = run_check(baseline, {"rust:proximadb": 100}, require="rust:proximadb")
+                self.assertNotEqual(code, 0)
+                self.assertIn("baseline", out)
 
     def test_required_component_present_passes(self):
         code, _ = run_check(
@@ -298,6 +361,19 @@ class CheckGate(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("WARNING", out)
+
+    def test_missing_or_malformed_baseline_is_a_measurement_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline = Path(d) / "baseline.json"
+            current = write_json(tmp=d, name="current.json", doc={"rust:proximadb": 99})
+            args = argparse.Namespace(
+                baseline=str(baseline), current=str(current), require_components="rust:proximadb"
+            )
+            for contents in (None, "{", '{"rust:proximadb":false}', '{"rust:proximadb":NaN}'):
+                if contents is not None:
+                    baseline.write_text(contents)
+                with self.subTest(contents=contents):
+                    self.assertEqual(ratchet.cmd_check(args), 2)
 
     def test_malformed_current_is_usage_error(self):
         with tempfile.TemporaryDirectory() as d:

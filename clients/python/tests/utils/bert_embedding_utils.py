@@ -269,7 +269,7 @@ def test_embedding_quality():
         print(f"T{i+1}: {sim_str}  | {test_texts[i][:30]}...")
 
 
-if __name__ == "__main__":
+def main() -> None:
     # Test the embedding utilities
     print("🚀 BERT Embedding Utilities Test")
     print("=" * 50)
@@ -292,3 +292,7 @@ if __name__ == "__main__":
     print(f"   Sample metadata: {list(vectors[0]['metadata'].keys())}")
 
     print("\n🎉 BERT embedding utilities ready for use!")
+
+
+if __name__ == "__main__":
+    main()

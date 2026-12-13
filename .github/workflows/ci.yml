@@ -513,6 +513,8 @@ jobs:
               # here; the re-key e2e that proves it runs in this lane, so a
               # change to either must run the lane.
               - 'crates/control/proximadb-catalog/src/collection_keys.rs'
+              - 'crates/horizontal/proximadb-runtime-common/src/file_lock.rs'
+              - 'src/services/collection/catalog_rekey.rs'
               - 'src/storage/**'
               - 'tests/*storage*'
               - 'tests/*sst*'
@@ -1018,6 +1020,16 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_branch_promotion_policy.py'
       - name: Test duplication ratchet contract
         run: python3 -m unittest discover -s tests/scripts -p 'test_dup_ratchet.py'
+      - uses: actions/setup-python@v7
+        with:
+          # The later release guards rely on Python 3.12 f-string syntax.
+          python-version: "3.12"
+      - name: Install YAML parser for QA workflow assertions
+        run: python3 -m pip install PyYAML==6.0.3
+      - name: Test promotion coverage evidence and required QA jobs
+        run: |
+          python3 -m unittest discover -s tests/scripts -p 'test_coverage_ratchet.py'
+          python3 -m unittest discover -s tests/scripts -p 'test_qa_gate_summary.py'
       - name: Test promotion tree-reuse gate (TD-CITIER-2)
         run: python3 -m unittest discover -s tests/scripts -p 'test_ci_tree_reuse.py'
       - name: CI lane coverage guard tests
@@ -2592,6 +2604,9 @@ jobs:
             -p proximadb-server \
             -p proximadb-bench \
             -p proximadb-migrate
+
+      - name: Verify offline catalog migration using the packaged CLI
+        run: cargo test --locked -p proximadb-migrate --test rekey_cli
 
       - name: Verify critical drainer lifecycle (real server)
         env:

@@ -3718,6 +3718,16 @@ type Unauthorized = ErrorResponse
 // other surfaces carry.
 type UnifiedBadRequest = UnifiedBareError
 
+// UnifiedDeadlineExceeded The unified surface's BARE error shape — a plain string under
+// `error`, NOT the canonical {error:{type,message,code}} envelope
+// other surfaces carry.
+type UnifiedDeadlineExceeded = UnifiedBareError
+
+// UnifiedMissingIdentity The unified surface's BARE error shape — a plain string under
+// `error`, NOT the canonical {error:{type,message,code}} envelope
+// other surfaces carry.
+type UnifiedMissingIdentity = UnifiedBareError
+
 // UnifiedUnprocessableEntity The unified surface's BARE error shape — a plain string under
 // `error`, NOT the canonical {error:{type,message,code}} envelope
 // other surfaces carry.
@@ -27080,6 +27090,8 @@ type ExecuteDistributedQueryHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27088,6 +27100,8 @@ type ExecuteDistributedQueryHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27098,6 +27112,11 @@ func (r ExecuteDistributedQueryHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExecuteDistributedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExecuteDistributedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27118,6 +27137,11 @@ func (r ExecuteDistributedQueryHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExecuteDistributedQueryHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExecuteDistributedQueryHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27156,6 +27180,8 @@ type ExecuteUnifiedQueryHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27164,6 +27190,8 @@ type ExecuteUnifiedQueryHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27174,6 +27202,11 @@ func (r ExecuteUnifiedQueryHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExecuteUnifiedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExecuteUnifiedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27194,6 +27227,11 @@ func (r ExecuteUnifiedQueryHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExecuteUnifiedQueryHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExecuteUnifiedQueryHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27232,6 +27270,8 @@ type ExecutePreparedStatementHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27240,6 +27280,8 @@ type ExecutePreparedStatementHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27250,6 +27292,11 @@ func (r ExecutePreparedStatementHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExecutePreparedStatementHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExecutePreparedStatementHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27270,6 +27317,11 @@ func (r ExecutePreparedStatementHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExecutePreparedStatementHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExecutePreparedStatementHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27308,6 +27360,8 @@ type ExplainUnifiedQueryHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27316,6 +27370,8 @@ type ExplainUnifiedQueryHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27326,6 +27382,11 @@ func (r ExplainUnifiedQueryHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExplainUnifiedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExplainUnifiedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27346,6 +27407,11 @@ func (r ExplainUnifiedQueryHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExplainUnifiedQueryHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExplainUnifiedQueryHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27384,6 +27450,8 @@ type ExecuteFederatedQueryHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27392,6 +27460,8 @@ type ExecuteFederatedQueryHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27402,6 +27472,11 @@ func (r ExecuteFederatedQueryHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExecuteFederatedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExecuteFederatedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27422,6 +27497,11 @@ func (r ExecuteFederatedQueryHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExecuteFederatedQueryHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExecuteFederatedQueryHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27460,6 +27540,8 @@ type ExecuteMultiModelQueryHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27468,6 +27550,8 @@ type ExecuteMultiModelQueryHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27478,6 +27562,11 @@ func (r ExecuteMultiModelQueryHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r ExecuteMultiModelQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ExecuteMultiModelQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27498,6 +27587,11 @@ func (r ExecuteMultiModelQueryHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r ExecuteMultiModelQueryHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r ExecuteMultiModelQueryHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27536,6 +27630,8 @@ type PrepareStatementHTTPResp struct {
 	JSON201 *UnifiedPrepareResponse
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27544,6 +27640,8 @@ type PrepareStatementHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON201 returns the response for an HTTP 201 `application/json` response
@@ -27554,6 +27652,11 @@ func (r PrepareStatementHTTPResp) GetJSON201() *UnifiedPrepareResponse {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r PrepareStatementHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r PrepareStatementHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27574,6 +27677,11 @@ func (r PrepareStatementHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r PrepareStatementHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r PrepareStatementHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27612,6 +27720,8 @@ type GetPreparedStatsHTTPResp struct {
 	JSON200 *UnifiedOpenValue
 	// JSON400 the response for an HTTP 400 `application/json` response
 	JSON400 *UnifiedBadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27620,6 +27730,8 @@ type GetPreparedStatsHTTPResp struct {
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -27630,6 +27742,11 @@ func (r GetPreparedStatsHTTPResp) GetJSON200() *UnifiedOpenValue {
 // GetJSON400 returns the response for an HTTP 400 `application/json` response
 func (r GetPreparedStatsHTTPResp) GetJSON400() *UnifiedBadRequest {
 	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetPreparedStatsHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27650,6 +27767,11 @@ func (r GetPreparedStatsHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r GetPreparedStatsHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r GetPreparedStatsHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -27684,10 +27806,19 @@ func (r GetPreparedStatsHTTPResp) ContentType() string {
 type DeletePreparedStatementHTTPResp struct {
 	Body         []byte
 	HTTPResponse *http.Response
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *UnifiedMissingIdentity
 	// JSON500 the response for an HTTP 500 `application/json` response
 	JSON500 *UnifiedBareError
 	// JSON501 the response for an HTTP 501 `application/json` response
 	JSON501 *UnifiedBareError
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *UnifiedDeadlineExceeded
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r DeletePreparedStatementHTTPResp) GetJSON401() *UnifiedMissingIdentity {
+	return r.JSON401
 }
 
 // GetJSON500 returns the response for an HTTP 500 `application/json` response
@@ -27698,6 +27829,11 @@ func (r DeletePreparedStatementHTTPResp) GetJSON500() *UnifiedBareError {
 // GetJSON501 returns the response for an HTTP 501 `application/json` response
 func (r DeletePreparedStatementHTTPResp) GetJSON501() *UnifiedBareError {
 	return r.JSON501
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r DeletePreparedStatementHTTPResp) GetJSON504() *UnifiedDeadlineExceeded {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -35707,6 +35843,13 @@ func ParseExecuteDistributedQueryHTTPResp(rsp *http.Response) (*ExecuteDistribut
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35734,6 +35877,13 @@ func ParseExecuteDistributedQueryHTTPResp(rsp *http.Response) (*ExecuteDistribut
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -35768,6 +35918,13 @@ func ParseExecuteUnifiedQueryHTTPResp(rsp *http.Response) (*ExecuteUnifiedQueryH
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35795,6 +35952,13 @@ func ParseExecuteUnifiedQueryHTTPResp(rsp *http.Response) (*ExecuteUnifiedQueryH
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -35829,6 +35993,13 @@ func ParseExecutePreparedStatementHTTPResp(rsp *http.Response) (*ExecutePrepared
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35856,6 +36027,13 @@ func ParseExecutePreparedStatementHTTPResp(rsp *http.Response) (*ExecutePrepared
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -35890,6 +36068,13 @@ func ParseExplainUnifiedQueryHTTPResp(rsp *http.Response) (*ExplainUnifiedQueryH
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35917,6 +36102,13 @@ func ParseExplainUnifiedQueryHTTPResp(rsp *http.Response) (*ExplainUnifiedQueryH
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -35951,6 +36143,13 @@ func ParseExecuteFederatedQueryHTTPResp(rsp *http.Response) (*ExecuteFederatedQu
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35978,6 +36177,13 @@ func ParseExecuteFederatedQueryHTTPResp(rsp *http.Response) (*ExecuteFederatedQu
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -36012,6 +36218,13 @@ func ParseExecuteMultiModelQueryHTTPResp(rsp *http.Response) (*ExecuteMultiModel
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36039,6 +36252,13 @@ func ParseExecuteMultiModelQueryHTTPResp(rsp *http.Response) (*ExecuteMultiModel
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -36073,6 +36293,13 @@ func ParsePrepareStatementHTTPResp(rsp *http.Response) (*PrepareStatementHTTPRes
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36100,6 +36327,13 @@ func ParsePrepareStatementHTTPResp(rsp *http.Response) (*PrepareStatementHTTPRes
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
@@ -36134,6 +36368,13 @@ func ParseGetPreparedStatsHTTPResp(rsp *http.Response) (*GetPreparedStatsHTTPRes
 		}
 		response.JSON400 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36162,6 +36403,13 @@ func ParseGetPreparedStatsHTTPResp(rsp *http.Response) (*GetPreparedStatsHTTPRes
 		}
 		response.JSON501 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
+
 	}
 
 	return response, nil
@@ -36184,6 +36432,13 @@ func ParseDeletePreparedStatementHTTPResp(rsp *http.Response) (*DeletePreparedSt
 	case rsp.StatusCode == 204:
 		break // No content-type
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest UnifiedMissingIdentity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest UnifiedBareError
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36197,6 +36452,13 @@ func ParseDeletePreparedStatementHTTPResp(rsp *http.Response) (*DeletePreparedSt
 			return nil, err
 		}
 		response.JSON501 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest UnifiedDeadlineExceeded
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 
