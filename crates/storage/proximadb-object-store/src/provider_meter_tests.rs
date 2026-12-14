@@ -156,9 +156,13 @@ async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_with
     impl HttpService for ShortReply {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
             let whole = !req.headers().contains_key("range");
+            let header_only = req.uri().path().ends_with("/header");
+            let status_only = req.uri().path().ends_with("/status");
             let mut response = self.0.execute(req).await?;
-            if whole {
+            if whole && !header_only {
                 *response.status_mut() = http::StatusCode::PARTIAL_CONTENT;
+            }
+            if whole && !status_only {
                 response
                     .headers_mut()
                     .insert("content-range", "bytes 0-5/65536".parse().unwrap());
@@ -167,7 +171,9 @@ async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_with
         }
     }
     let fake = FakeProvider::new();
-    fake.seed("/bucket/obj", Bytes::from_static(b"prefix"));
+    for name in ["obj", "header", "status"] {
+        fake.seed(&format!("/bucket/{name}"), Bytes::from_static(b"prefix"));
+    }
     let sink = Arc::new(TestSink::default());
     let connector = Arc::new(ShortReply(fake.connect(&Default::default()).unwrap()));
     for opts in [
@@ -179,9 +185,11 @@ async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_with
         let (inner, path) = provider_store("s3://bucket", opts).unwrap();
         let store = ProximaObjectStore::from_factory("s3://bucket", inner, path);
         owned("partial", async {
-            let obj = Path::from("obj");
-            for width in [1, 4] {
-                let stream = store.get_ordered(vec![obj.clone()], width.try_into().unwrap());
+            for (name, width) in ["obj", "header", "status"]
+                .into_iter()
+                .flat_map(|name| [1, 4].map(|w| (name, w)))
+            {
+                let stream = store.get_ordered(vec![Path::from(name)], width.try_into().unwrap());
                 futures::pin_mut!(stream);
                 let err = stream
                     .next()
@@ -191,14 +199,17 @@ async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_with
                 assert!(err.to_string().contains("partial"), "{err}");
                 assert!(stream.next().await.is_none());
             }
-            assert_eq!(store.get_range(&obj, 1..4).await.unwrap(), "ref");
+            assert_eq!(
+                store.get_range(&Path::from("obj"), 1..4).await.unwrap(),
+                "ref"
+            );
         })
         .await;
     }
     // Transport receipts still belong to the original caller, even if
     // the storage layer cannot accept the response as a whole object.
-    assert_eq!(fake.received().len(), 6);
-    assert_eq!(sink.count("partial", K::Get), 2);
+    assert_eq!(fake.received().len(), 14);
+    assert_eq!(sink.count("partial", K::Get), 6);
     assert_eq!(sink.count("partial", K::GetRange), 1);
 }
 

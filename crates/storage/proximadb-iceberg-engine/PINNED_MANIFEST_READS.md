@@ -25,7 +25,10 @@ include retries, and invalid plans can terminate partway through a group.
 4. Finish a group on the caller's task before starting Avro decoding.
    Enforce the small-read limit on the reported response length and
    on collected bytes. Require both lengths to match. Factory S3 whole
-   reads reject an unsolicited HTTP 206, even with metering disabled.
+   reads reject an unsolicited HTTP 206 or a Content-Range header,
+   even with metering disabled. A plain 200 with no such signal needs
+   an independent length or digest to detect a valid, shorter object.
+   The manifest list itself has no independent length in this path.
    Explicit range reads retain their usual semantics. A response exceeding the small
    budget fails the concurrent plan. At most 128 KiB of raw manifest
    bodies accumulate per production group. This excludes transport

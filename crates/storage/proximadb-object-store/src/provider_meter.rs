@@ -539,7 +539,10 @@ impl MeteringHttpService {
             && req.method() == "GET"
             && !req.headers().contains_key("range");
         let mut response = self.inner.execute(req).await?;
-        if whole && response.status().as_u16() == 206 {
+        if whole
+            && (response.status().as_u16() == 206
+                || response.headers().contains_key("content-range"))
+        {
             response.extensions_mut().insert(UnsolicitedS3Partial);
         }
         Ok(response)

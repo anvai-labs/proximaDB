@@ -550,8 +550,8 @@ impl ProximaObjectStore {
 
     async fn whole_response(&self, path: &Path) -> object_store::Result<object_store::GetResult> {
         let response = self.store.get(&self.full_path(path)).await?;
-        // A 206 without a Range request is not a complete object, even
-        // when its Content-Length agrees with a valid Avro prefix.
+        // An unsolicited 206 or Content-Range cannot certify a complete
+        // object even if Content-Length agrees with a valid Avro prefix.
         if response
             .extensions
             .get::<provider_meter::UnsolicitedS3Partial>()
