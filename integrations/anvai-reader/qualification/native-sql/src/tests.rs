@@ -70,17 +70,22 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         "table_uuid": "00000000-0000-0000-0000-000000000001",
         "root": "s3://published-inventory/scale-1a",
         "metadata": "s3://published-inventory/scale-1a/metadata/table.metadata.json",
+        "storage_endpoint": "http://127.0.0.1:10000", "files": 1,
+        "data_validators": {"s3://published-inventory/scale-1a/data/000000.parquet": format!("\"{}\"", "a".repeat(32))},
         "rows": 5, "field": 10, "layouts": [{"pin": 1, "list_sha256": "a".repeat(64)}]
     })
     .to_string();
-    let fixture_sha256 = format!("{:x}", Sha256::digest(publication.as_bytes()));
-    write(
-        &args,
-        json!({"fixture":fixture,"fixture_sha256":fixture_sha256,"client":client,
+    let freeze = |input: &str| {
+        write(&fixture, input).unwrap();
+        let fixture_sha256 = format!("{:x}", Sha256::digest(input.as_bytes()));
+        write(
+            &args,
+            json!({"fixture":fixture,"fixture_sha256":fixture_sha256,"client":client,
         "pin":1,"inventory":true,"ranges":false})
-        .to_string(),
-    )
-    .unwrap();
+            .to_string(),
+        )
+        .unwrap();
+    };
     let open = || super::garage_input::load(&args, &report, Arc::new(AtomicBool::new(true)));
     let endpoint = |port: &str| {
         write(
@@ -90,11 +95,23 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         .unwrap();
     };
     endpoint("http://127.0.0.1:10000");
+    for malformed in [
+        publication.replace("000000.parquet", "000001.parquet"),
+        publication.replace("\"files\":1", "\"files\":2"),
+        publication.replace("data_validators", "missing"),
+    ] {
+        assert_ne!(publication, malformed);
+        freeze(&malformed);
+        assert!(open().is_err());
+    }
+    freeze(&publication);
     write(&fixture, format!("{publication} ")).unwrap();
     assert!(open().is_err());
     write(&fixture, publication).unwrap();
     endpoint("http://example.invalid:10000");
     assert!(open().is_err());
+    endpoint("http://127.0.0.1:10001");
+    assert!(open().is_err(), "proof must not follow endpoint changes");
     assert!(!path.join("meters.jsonl").exists());
     endpoint("http://127.0.0.1:10000");
     assert!(open().unwrap().contains_key("sales"));

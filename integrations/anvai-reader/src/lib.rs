@@ -17,7 +17,10 @@ use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperat
 use reader::published_reader::{
     IntegerPredicate, ReadCancellation, StorageCredentials, VisibleReadError,
     catalog_run::CatalogRunBinding,
-    run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream},
+    run::{
+        RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream,
+        S3DataValidators,
+    },
     s3_run::S3PublishedTable,
 };
 use std::{
@@ -29,6 +32,13 @@ use std::{
 type Answer = Result<Option<RecordBatch>, ExecutionError>;
 type Reply = oneshot::Sender<Answer>;
 type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send>;
+// Move the potentially large validator map and opener exactly once.
+// Neither is shared with another attempt via a host cache owner.
+struct Admission {
+    open: Open,
+    validators: Option<S3DataValidators>,
+}
+
 fn failed() -> ExecutionError {
     ExecutionError::Execution("published reader declined or stopped".into())
 }
@@ -49,7 +59,7 @@ pub struct AnvaiReaderScan {
     caches: PublishedCaches,
     outstanding: usize,
     bytes: usize,
-    open: Mutex<Option<Open>>,
+    admission: Mutex<Option<Admission>>,
 }
 impl fmt::Debug for AnvaiReaderScan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,8 +87,31 @@ impl AnvaiReaderScan {
             caches: PublishedCaches::default(),
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
-            open: Mutex::new(Some(Box::new(open))),
+            admission: Mutex::new(Some(Admission {
+                open: Box::new(open),
+                validators: None,
+            })),
         })
+    }
+
+    /// Bind the publication's independently authenticated strong validators
+    /// to this attempt. Supply the full live data URI set before pruning.
+    /// Both catalog paths require conditional data reads, even on bypass.
+    /// This option cannot be replaced or applied to directory scans.
+    pub fn with_data_validators(mut self, proof: S3DataValidators) -> Result<Self, ExecutionError> {
+        let admission = self
+            .admission
+            .get_mut()
+            .map_err(|_| failed())?
+            .as_mut()
+            .ok_or_else(failed)?;
+        if admission.validators.is_some() {
+            return Err(ExecutionError::Schema(
+                "duplicate published data validators".into(),
+            ));
+        }
+        admission.validators = Some(proof);
+        Ok(self)
     }
 
     /// Share validated catalog ranges across attempts within a single
@@ -118,6 +151,7 @@ pub struct S3RunBinding<'a> {
 /// Restricted interface to the blocking reader. The callback cannot inject
 /// arbitrary batches. Retained Arrow buffers carry the reader's reservation.
 pub struct NativeRun {
+    validators: Option<S3DataValidators>,
     schema: SchemaRef,
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
@@ -127,6 +161,14 @@ pub struct NativeRun {
     served: bool,
     drained: bool,
 }
+
+enum ReadSource {
+    #[cfg(target_os = "linux")]
+    Directory,
+    Rest,
+    DirectS3,
+}
+
 impl NativeRun {
     pub fn limits(&self) -> RunReadLimits {
         RunReadLimits {
@@ -135,31 +177,50 @@ impl NativeRun {
             cancellation: self.limits.cancellation.clone(),
         }
     }
-    fn options(&self) -> RunReadOptions {
-        // Preserve the ordinary stream's schema error and pull sequence.
-        // A pushed hint can suppress every batch, so its trusted projection
-        // must also match the transport contract before the first pull.
-        if self.pruning.is_empty() {
-            return self.limits().into();
-        }
-        self.limits()
-            .with_integer_pruning(self.pruning.clone())
-            .with_expected_schema(self.schema.clone())
-    }
 
-    fn catalog_options(&self) -> RunReadOptions {
-        let mut options = self.options();
+    // Consume the attempt before any provider work, including failed opens.
+    // Route-specific resolvers only receive options admitted for that route.
+    fn begin(&mut self, source: ReadSource) -> Result<RunReadOptions, VisibleReadError> {
+        if std::mem::replace(&mut self.served, true) {
+            return Err(VisibleReadError::Unsupported(
+                "only one published run per source".into(),
+            ));
+        }
+        self.check_demand()?;
+        let catalog = match source {
+            #[cfg(target_os = "linux")]
+            ReadSource::Directory => false,
+            ReadSource::Rest | ReadSource::DirectS3 => true,
+        };
+        // Pruning may suppress all batches. Validate the schema before
+        // returning empty EOF or committing an inventory hit or fill.
+        let check_schema = !self.pruning.is_empty()
+            || matches!(source, ReadSource::DirectS3)
+            || (catalog && (self.validators.is_some() || self.caches.inventory.is_some()));
+        let mut options = self
+            .limits()
+            .with_integer_pruning(std::mem::take(&mut self.pruning));
+        if check_schema {
+            options = options.with_expected_schema(self.schema.clone());
+        }
+        if !catalog {
+            if self.validators.is_some() {
+                return Err(VisibleReadError::Unsupported(
+                    "S3 data validators require an S3 catalog".into(),
+                ));
+            }
+            return Ok(options);
+        }
+        if let Some(proof) = self.validators.take() {
+            options = options.with_data_validators(proof);
+        }
         if let Some(cache) = &self.caches.ranges {
             options = options.with_reader_cache(cache);
         }
         if let Some(cache) = &self.caches.inventory {
-            // Validate even an empty projection before the reader commits
-            // a cache hit or fill. A batch check cannot detect empty EOF.
-            options = options
-                .with_inventory_cache(cache)
-                .with_expected_schema(self.schema.clone());
+            options = options.with_inventory_cache(cache);
         }
-        options
+        Ok(options)
     }
 
     /// Run one direct, host-enrolled REST/S3 input. The host supplies a
@@ -171,9 +232,8 @@ impl NativeRun {
         credentials: StorageCredentials,
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
-        self.begin()?;
-        let mut reader =
-            binding.open(assignment, credentials, self.catalog_options(), |_| grant())?;
+        let options = self.begin(ReadSource::Rest)?;
+        let mut reader = binding.open(assignment, credentials, options, |_| grant())?;
         self.serve(&mut reader)
     }
 
@@ -191,13 +251,12 @@ impl NativeRun {
         resolve_metadata: impl FnOnce() -> Result<String, VisibleReadError>,
         on_open: impl FnOnce(),
     ) -> Result<(), VisibleReadError> {
-        self.begin()?;
+        let options = self.begin(ReadSource::DirectS3)?;
         let mut reader = binding.table.open(
             &binding.enrollment,
             assignment,
             credentials,
-            self.catalog_options()
-                .with_expected_schema(self.schema.clone()),
+            options,
             grant,
             resolve_metadata,
         )?;
@@ -219,28 +278,17 @@ impl NativeRun {
             VisibleReadError,
         >,
     ) -> Result<(), VisibleReadError> {
-        self.begin()?;
+        let options = self.begin(ReadSource::Directory)?;
         let mut reader = reader::published_reader::local_run::LocalRunBinding::open_with_table(
             enrollment,
             assignment,
             metadata_uri,
             metadata_sha256,
-            self.options(),
+            options,
             grant,
             acquire,
         )?;
         self.serve(&mut reader)
-    }
-
-    // Consume this attempt even when the initial binding or grant fails.
-    // A retry must go through a new admission before any provider work.
-    fn begin(&mut self) -> Result<(), VisibleReadError> {
-        if std::mem::replace(&mut self.served, true) {
-            return Err(VisibleReadError::Unsupported(
-                "only one published run per source".into(),
-            ));
-        }
-        self.check_demand()
     }
 
     fn check_demand(&self) -> Result<(), VisibleReadError> {
@@ -307,8 +355,8 @@ impl ExecutionOperator for AnvaiReaderScan {
             value?;
             return Err(ExecutionError::Execution("reader must be a source".into()));
         }
-        let open = self
-            .open
+        let Admission { open, validators } = self
+            .admission
             .lock()
             .map_err(|_| failed())?
             .take()
@@ -316,6 +364,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let (sender, requests) = mpsc::sync_channel(1);
         let cancel = ReadCancellation::default();
         let mut run = NativeRun {
+            validators,
             schema: self.output_schema(),
             pruning: self.pruning.clone(),
             caches: self.caches.clone(),

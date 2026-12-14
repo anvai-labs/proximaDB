@@ -23,7 +23,7 @@ ROOT = "s3://warehouse/orders"
 DATA = ("/warehouse/orders/data/old.parquet", "/warehouse/orders/data/new.parquet")
 
 
-def objects(core, tmp, *, wide=False):
+def objects(core, tmp, *, wide=False, bounded=False):
     fixture = runpy.run_path(
         core / "src/test/lakehouse/fixtures/embedded_reader_fixture.py"
     )
@@ -40,6 +40,17 @@ def objects(core, tmp, *, wide=False):
         if row[1] is not None:
             row[1] += 20
     vector["position_deletes"][1]["positions"] = [1]
+    if bounded:
+        for file in vector["data_files"]:
+            # Both origins use these manifests. B adds 100 to each score.
+            scores = [v for _, v in file["rows"] if v is not None]
+            file["bounds"] = {
+                key: [{"key": 7, "value": value.to_bytes(8, "little", signed=True)}]
+                for key, value in (
+                    ("lower_bounds", min(scores)),
+                    ("upper_bounds", max(scores) + 100),
+                )
+            }
     table = tmp / "orders"
     fixture["materialize"](vector, table, ROOT)
     base = {
@@ -63,8 +74,13 @@ def objects(core, tmp, *, wide=False):
 
 
 def exercise(core, tmp, policy):
+    pinned = policy in ("pinned-rest", "pinned-native")
+    native = policy == "pinned-native"
     wide = policy in ("prefix", "wide-default")
-    vector, base, other = objects(core, tmp, wide=wide)
+    vector, base, other = objects(core, tmp, wide=wide, bounded=pinned)
+    tags_by_path = dict.fromkeys(DATA, SHARED_TAG)
+    if pinned:
+        tags_by_path[DATA[1]] = '"fedcba9876543210fedcba9876543210"'
     probe = "bytes=0-2047" if policy == "prefix" else "bytes=0-0"
     scenarios = []
     observed = []
@@ -79,10 +95,14 @@ def exercise(core, tmp, policy):
             self.do_GET()
 
         def do_GET(self):
-            if self.path == "/v1/namespaces/benchmark/tables/store_sales":
+            catalog = self.path == "/v1/namespaces/benchmark/tables/store_sales"
+            if catalog or (
+                native and self.path == "/warehouse/orders/metadata/v1.metadata.json"
+            ):
                 observed.append([])
                 manifests.append([])
                 traffic.append(Counter())
+            if catalog:
                 body = json.dumps(
                     {"metadata-location": ROOT + "/metadata/v1.metadata.json"}
                 ).encode()
@@ -100,7 +120,7 @@ def exercise(core, tmp, policy):
             if self.path in DATA and not (
                 scenario in ("replacement", "bad-206") and self.path == DATA[0]
             ):
-                tag = SHARED_TAG
+                tag = tags_by_path[self.path]
             check = self.headers.get("If-Match")
             request = self.headers.get("Range")
             if self.path in base:
@@ -155,24 +175,51 @@ def exercise(core, tmp, policy):
     cases = []
     checks = []
 
-    def add(name, expected, *, catalog=None, storage=None, inventory=None, **changes):
+    def add(
+        name,
+        expected,
+        *,
+        catalog=None,
+        storage=None,
+        inventory=None,
+        owner="shared",
+        **changes,
+    ):
         identity = {
             "authority": "smoke",
             "binding_id": "sales",
             "generation": 1,
+            "profile": "direct-s3" if native else "direct-rest-s3",
         } | changes
         case = assignment(vector, base, ROOT, catalog or port_a, **identity)
+        # Freeze expected tags from the synthetic publication. The handler
+        # can now replace a same-length object without changing this proof.
+        if pinned and name != "immutable":
+            source = json.loads(case["record"])["inputs"]["sales"]
+            tags = {"s3:/" + path: tag for path, tag in tags_by_path.items()}
+            if name == "missing-file":
+                del tags["s3:/" + DATA[1]]
+            case["proof"] = {
+                "tags": tags,
+                "generation": 2 if name == "wrong-grant" else 1,
+                "snapshot": int(source["snapshot_id"]),
+                "schema": source["schema_id"],
+                "witness": source["metadata_identity"]["value"],
+            }
         score = (
             [None, None, 110, 120, 130, 140]
             if storage
             else [None, None, 10, 20, 30, 40]
         )
+        if name == "pruned":
+            score = []
         cases.append(
             case
             | identity
             | {
                 "garage_port": storage or port_a,
                 "name": name,
+                "owner": owner,
                 "inventory": inventory or ("fill" if expected == "cold" else "hit"),
                 "expected": None if expected == "error" else score,
             }
@@ -186,50 +233,72 @@ def exercise(core, tmp, policy):
         ThreadingHTTPServer(("127.0.0.1", 0), Handler) as b,
     ):
         port_a, port_b = a.server_port, b.server_port
-        add("A", "cold")
-        add("B", "cold", storage=port_b)
-        add("A", "warm")
-        add("B", "warm", storage=port_b)
-        for axis, change in [
-            ("catalog", {"catalog": port_b}),
-            ("authority", {"authority": "alternate"}),
-            ("binding", {"binding_id": "other"}),
-            ("generation", {"generation": 2}),
-        ]:
-            add(axis, "cold", **change)
+        if pinned:
+            add("replacement", "error", inventory="fill")
+            add("A", "cold", inventory="hit")
             add("A", "warm")
-            add(axis, "warm", **change)
-        add("grant-denied", "error", inventory="unchanged")
-        add("stale-schema", "error", inventory="unchanged")
-        add("manifest-changed", "error", inventory="invalidate")
-        add("B", "warm", storage=port_b)
-        add("restored-manifest", "warm", inventory="fill")
-        add("A", "warm")
-        add("replacement", "error")
-        add("B", "warm", storage=port_b)
-        add("restored", "partial")
-        # A provider can ignore If-Match. Check the actual response tag.
-        add("bad-206", "error")
-        add("B", "warm", storage=port_b)
-        add("restored", "partial")
-        add("storage-denied", "error")
-        add("B", "warm", storage=port_b)
-        add("restored", "partial")
-        add("A", "warm")
-        if policy == "prefix":
-            add("interrupted", "error")
+            add("grant-denied", "error", inventory="unchanged")
+            add("wrong-grant", "error", inventory="unchanged")
+            add("pruned", "empty")
+            add("missing-file", "error", inventory="unchanged")
+            add("immutable", "cold", inventory="hit")
+            add("A", "warm")
+            for owner in ("shared", "fresh", "disabled", "absent"):
+                add("replacement", "error", owner=owner)
+            add("bad-206", "error", owner="absent")
+            add("A", "cold", inventory="hit", owner="fresh")
+            add("A", "cold", inventory="hit", owner="absent")
+            add("A", "cold", inventory="bypass", owner="absent")
+            add("replacement", "error", inventory="bypass", owner="absent")
+            add("A", "cold", inventory="hit", owner="pressure")
+            add("B", "cold", storage=port_b, owner="pressure")
+            add("replacement", "error", owner="pressure")
+            add("A", "cold", inventory="hit", owner="pressure")
+        else:
+            add("A", "cold")
+            add("B", "cold", storage=port_b)
+            add("A", "warm")
+            add("B", "warm", storage=port_b)
+            for axis, change in [
+                ("catalog", {"catalog": port_b}),
+                ("authority", {"authority": "alternate"}),
+                ("binding", {"binding_id": "other"}),
+                ("generation", {"generation": 2}),
+            ]:
+                add(axis, "cold", **change)
+                add("A", "warm")
+                add(axis, "warm", **change)
+            add("grant-denied", "error", inventory="unchanged")
+            add("stale-schema", "error", inventory="unchanged")
+            add("manifest-changed", "error", inventory="invalidate")
+            add("B", "warm", storage=port_b)
+            add("restored-manifest", "warm", inventory="fill")
+            add("A", "warm")
+            add("replacement", "error")
             add("B", "warm", storage=port_b)
             add("restored", "partial")
-        if policy in ("wide-default", "small-prefix"):
-            # Isolate file size from opt-in. Both controls must validate
-            # the two warm origins using one byte each.
-            cases, scenarios, checks = cases[:4], scenarios[:4], checks[:4]
-        if policy == "pressure":
-            # A, B, A, B cannot all stay resident. Prove that the spill
-            # pass below really does need the second tier on this layout.
-            cases = cases[:4]
-            scenarios = scenarios[:4]
-            checks = ["cold"] * 4
+            # A provider can ignore If-Match. Check the actual response tag.
+            add("bad-206", "error")
+            add("B", "warm", storage=port_b)
+            add("restored", "partial")
+            add("storage-denied", "error")
+            add("B", "warm", storage=port_b)
+            add("restored", "partial")
+            add("A", "warm")
+            if policy == "prefix":
+                add("interrupted", "error")
+                add("B", "warm", storage=port_b)
+                add("restored", "partial")
+            if policy in ("wide-default", "small-prefix"):
+                # Isolate file size from opt-in. Both controls must validate
+                # the two warm origins using one byte each.
+                cases, scenarios, checks = cases[:4], scenarios[:4], checks[:4]
+            if policy == "pressure":
+                # A, B, A, B cannot all stay resident. Prove that the spill
+                # pass below really does need the second tier on this layout.
+                cases = cases[:4]
+                scenarios = scenarios[:4]
+                checks = ["cold"] * 4
         path = tmp / "cases.json"
         path.write_text(json.dumps(cases))
         for server in (a, b):
@@ -282,13 +351,34 @@ def exercise(core, tmp, policy):
             assert names == ["data.avro", "deletes.avro"]
         for path, span, validator, tag in children:
             expected = (
-                (None, None) if case["inventory"] == "fill" else ("bytes=0-0", tag)
+                (None, None)
+                if case["inventory"] in ("fill", "bypass")
+                else ("bytes=0-0", tag)
             )
             assert (span, validator) == expected, (i, path, span, validator)
-    for name, expected, actual in zip(scenarios, checks, observed, strict=True):
+    if pinned:
+        # Use a real cold scan with neither cache as the reference. A warm
+        # probe after apparent eviction is insufficient evidence of a miss.
+        cold_span = next(
+            events[0][1]
+            for case, events in zip(active, observed, strict=True)
+            if case["inventory"] == "bypass" and case["name"] == "A"
+        )
+        assert cold_span and cold_span != probe
+    for i, (name, expected, actual) in enumerate(
+        zip(scenarios, checks, observed, strict=True)
+    ):
         print(policy, name, expected, len(actual), "data GETs")
+        if expected == "empty":
+            assert not actual, (name, actual)
+            continue
         if expected == "error":
-            if name in {"manifest-changed", "stale-schema"}:
+            if name in {
+                "manifest-changed",
+                "stale-schema",
+                "wrong-grant",
+                "missing-file",
+            }:
                 assert not actual, (name, actual)
                 continue
             status = {
@@ -297,20 +387,34 @@ def exercise(core, tmp, policy):
                 "storage-denied": 403,
                 "interrupted": 206,
             }[name]
-            assert actual == [(DATA[0], probe, SHARED_TAG, status)], (name, actual)
+            if pinned:
+                warm = i > 0 and active[i]["owner"] == "shared"
+                span = probe if warm else cold_span
+                assert actual == [(DATA[0], span, SHARED_TAG, status)], (name, actual)
+            else:
+                assert actual == [(DATA[0], probe, SHARED_TAG, status)], (name, actual)
             continue
         counts = Counter(event[0] for event in actual)
         assert set(counts) == set(DATA), (name, actual)
         for path in DATA:
             requests = [e[1:] for e in actual if e[0] == path]
+            if pinned and name != "immutable":
+                assert all(
+                    span and tag == tags_by_path[path] and code == 206
+                    for span, tag, code in requests
+                )
             if expected == "warm" or (expected == "partial" and path == DATA[1]):
-                assert requests == [(probe, SHARED_TAG, 206)], (name, actual)
+                assert requests == [(probe, tags_by_path[path], 206)], (name, actual)
             else:
-                assert len(requests) > 1 and not requests[0][1], (name, actual)
+                tag = tags_by_path[path] if pinned and name != "immutable" else None
+                if tag:
+                    assert requests[0][0] == cold_span, (name, actual)
+                assert len(requests) > 1 and requests[0][1] == tag, (name, actual)
 
 
 if __name__ == "__main__":
     tiers = ["hot", "pressure", "spill", "wide-default", "small-prefix", "prefix"]
+    tiers.extend(["pinned-rest", "pinned-native"])
     for policy in tiers if "--tiers" in sys.argv else ["hot"]:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(sys.argv[1]).resolve(), Path(tmp), policy)

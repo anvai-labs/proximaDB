@@ -400,3 +400,44 @@ fn local_pruning_is_a_superset_and_never_masks_denial() {
         });
     }
 }
+
+#[test]
+#[ignore = "run python3 tests/fixture.py <pgdatalake-checkout>"]
+fn s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory() {
+    use pgdatalake_core::published_reader::run::S3DataValidators;
+    use proximadb_execution_contracts::ExecutionOperator;
+    let proof = || S3DataValidators {
+        installation: "trial".into(),
+        authority: "fixture".into(),
+        profile: "direct-s3".into(),
+        binding_id: "orders".into(),
+        generation: 1,
+        storage_endpoint: "https://example.invalid".into(),
+        signing_region: "test".into(),
+        table_uuid: uuid::Uuid::nil(),
+        snapshot_id: 1,
+        schema_id: 0,
+        manifest_list_sha256: "a".repeat(64),
+        files: Default::default(),
+    };
+    let new = || {
+        source(
+            Arc::new(AtomicBool::new(true)),
+            Projection::Enrolled,
+            false,
+            false,
+            1,
+            None,
+        )
+        .0
+    };
+    let scan = new().with_data_validators(proof()).unwrap();
+    assert!(scan.with_data_validators(proof()).is_err());
+    let scan = new().with_data_validators(proof()).unwrap();
+    block_on(async {
+        let mut out = scan.execute(stream::empty().boxed()).await.unwrap();
+        assert!(out.try_next().await.is_err());
+        assert!(out.next().await.is_none());
+    });
+    assert!(scan.with_data_validators(proof()).is_err());
+}

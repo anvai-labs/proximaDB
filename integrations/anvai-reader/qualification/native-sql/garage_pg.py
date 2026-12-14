@@ -228,6 +228,65 @@ def denied(server, child):
     toggle(server, child, True)
 
 
+def validate_mismatch(row, samples):
+    require(
+        row["rc"] == 1 and row["rows"] == row["columns"] == 0 and not row["evidence"],
+        "expected SQL failure without a result or completion",
+    )
+    require(len(samples) == 1, "missing or duplicate failed scan")
+    s = samples[0]
+    require(
+        s["run"] == 1
+        and s["ok"] is False
+        and s["grants"] >= 2
+        and s["resolutions"] == 1
+        and s["bad"] == s["range_4xx"] == 1
+        and s["whole"] == s["open_whole"] == 1
+        and s["ranges"] == s["open_ranges"] == 2
+        and s["hit"] == s["fill"] == 0,
+        "expected packed admission followed by one refused range and no retry",
+    )
+
+
+def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
+    # The negative control gets its own cold host, input and receipts. It
+    # changes only the expected generation, never the shared Garage data.
+    negative = out / "mismatch"
+    fresh(negative)
+    path = negative / "fixture.json"
+    tags = fixture["data_validators"]
+    require(len(tags) == fixture["files"], "incomplete publication")
+    wrong = {
+        uri: '"' + ("0" if tag[1] != "0" else "1") + tag[2:]
+        for uri, tag in tags.items()
+    }
+    write_json(path, dict(fixture, data_validators=wrong))
+    arm = negative / "cold"
+    fresh(arm)
+    host = GarageServer(
+        root, arm, binary, scale, stock, folder, sha(path), layout, False, False
+    )
+    sql = "select count(*) as n from sales"
+    with host.running():
+        row = host.run(
+            "mismatch", {"sql": sql, "sha": sha256(sql.encode()).hexdigest()}, 1800
+        )
+    samples = [json.loads(line) for line in host.meters.read_text().splitlines()]
+    validate_mismatch(row, samples)
+    write_json(
+        out / "mismatch.json",
+        {
+            "program": sha(binary),
+            "fixture_sha256": sha(path),
+            "scale": scale,
+            "meter": samples[0],
+            "rc": row["rc"],
+            "csv": row["csv_sha"],
+            "receipts": len(row["evidence"]),
+        },
+    )
+
+
 def run(root, folder, binary, stock, scale, out, smoke):
     folder = folder.resolve()
     fresh(out)
@@ -246,9 +305,11 @@ def run(root, folder, binary, stock, scale, out, smoke):
             "table_uuid": f["table_uuid"],
             "layouts": layouts,
             "files": f["files"],
+            "data_validators": len(f["data_validators"]),
             "rows": f["rows"],
         },
     )
+    mismatch(root, folder, binary, stock, scale, out, f, layouts[-1])
     for layout in layouts:
         need = layout["manifests"] + 2
         for reuse, ranges in [

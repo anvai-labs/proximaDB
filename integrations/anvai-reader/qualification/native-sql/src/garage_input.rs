@@ -10,7 +10,7 @@ use proximadb_anvai_reader::{
         catalog::run_input::{RunRecord, RunRequest},
         published_reader::{
             StorageCredentials, VisibleReadError,
-            run::{RecordedRun, RunAccess, RunEnrollment},
+            run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidators},
             s3_run::S3PublishedTable,
         },
         storage::S3RequestMeter,
@@ -52,6 +52,9 @@ struct Fixture {
     table_uuid: uuid::Uuid,
     root: String,
     metadata: String,
+    storage_endpoint: String,
+    files: usize,
+    data_validators: BTreeMap<String, String>,
     rows: usize,
     field: i32,
     layouts: Vec<Layout>,
@@ -107,6 +110,18 @@ pub(super) fn load(
             && f.rows > 0
             && f.field == 10,
         "unexpected published inventory"
+    );
+    // This publisher assigns one dense, create-only key per data file.
+    // The reader separately compares these keys with the live inventory.
+    ensure!(
+        f.storage_endpoint == client.endpoint
+            && f.files > 0
+            && f.files == f.data_validators.len()
+            && f.data_validators
+                .keys()
+                .enumerate()
+                .all(|(i, uri)| { *uri == format!("{}/data/{i:06}.parquet", f.root) }),
+        "unexpected Garage data publication"
     );
     let slots = f
         .layouts
@@ -173,21 +188,47 @@ impl BoundInput for Input {
         }
         let f = self.fixture.clone();
         let layout = &f.layouts[self.slot];
+        let enrollment = RunEnrollment {
+            installation: "trial",
+            authority: "local",
+            profile: "direct-s3",
+            binding_id: "sales",
+            generation: 1,
+            reference: "main",
+            table_uuid: f.table_uuid,
+        };
+        // This fixture has one fixed enrollment. Resolve its file evidence
+        // solely from the frozen publication, independently of live replies.
+        let proof = S3DataValidators {
+            installation: enrollment.installation.into(),
+            authority: enrollment.authority.into(),
+            profile: enrollment.profile.into(),
+            binding_id: enrollment.binding_id.into(),
+            generation: enrollment.generation,
+            storage_endpoint: f.storage_endpoint.clone(),
+            signing_region: "garage".into(),
+            table_uuid: f.table_uuid,
+            snapshot_id: layout.pin,
+            schema_id: 0,
+            manifest_list_sha256: layout.list_sha256.clone(),
+            files: f.data_validators.clone(),
+        };
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let run_id = format!("read-{seq}");
         let mut target = json!({
-            "resolved_by":"catalog","authority":"local","profile":"direct-s3",
-            "binding_id":"sales","generation":1,"table_uuid":f.table_uuid,
-            "ref":"main","field_ids":[f.field],"snapshot_id":layout.pin.to_string()
+            "resolved_by":"catalog","authority":enrollment.authority,"profile":enrollment.profile,
+            "binding_id":enrollment.binding_id,"generation":enrollment.generation,
+            "table_uuid":f.table_uuid,"ref":enrollment.reference,
+            "field_ids":[f.field],"snapshot_id":layout.pin.to_string()
         });
         let selection = json!({"kind":"exact"});
         let intent = json!({"version":1,"selection":selection,"inputs":{"sales":target}});
         let request =
             RunRequest::decode(intent.to_string().as_bytes()).map_err(|e| format!("{e:?}"))?;
-        target["schema_id"] = json!(0);
+        target["schema_id"] = json!(proof.schema_id);
         target["metadata_identity"] =
             json!({"kind":"manifest_list_sha256","value":layout.list_sha256});
-        let doc = json!({"version":1,"installation":"trial","run_id":run_id,
+        let doc = json!({"version":1,"installation":enrollment.installation,"run_id":run_id,
             "intent_sha256":request.intent_sha256(),"selection":selection,"inputs":{"sales":target}});
         let record = RunRecord::decode(doc.to_string().as_bytes()).map_err(|e| format!("{e:?}"))?;
         let live = self.live.clone();
@@ -201,15 +242,7 @@ impl BoundInput for Input {
                 run_id: &run_id,
                 alias: "sales",
             };
-            let enrollment = RunEnrollment {
-                installation: "trial",
-                authority: "local",
-                profile: "direct-s3",
-                binding_id: "sales",
-                generation: 1,
-                reference: "main",
-                table_uuid: f.table_uuid,
-            };
+            let generation = enrollment.generation;
             let meter = S3RequestMeter::default();
             let table =
                 S3PublishedTable::new(f.root.clone(), &client.endpoint, "garage".to_string())?
@@ -233,7 +266,7 @@ impl BoundInput for Input {
                 || {
                     grants += 1;
                     if live.load(Ordering::Acquire) {
-                        Ok(RunAccess::Direct { generation: 1 })
+                        Ok(RunAccess::Direct { generation })
                     } else {
                         Err(VisibleReadError::PermissionDenied("grant revoked".into()))
                     }
@@ -261,7 +294,8 @@ impl BoundInput for Input {
             let row = json!({"run":seq,"grants":grants,"resolutions":resolutions,"whole":whole,
                 "open_us":duration.as_micros(),"open_whole":before.whole_get.http_2xx,
                 "open_ranges":before.range_get.http_2xx,
-                "ranges":ranges,"bad":bad,"hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+                "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
+                "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
             let failure = || VisibleReadError::Unavailable("meter write failed".into());
             let mut out = meters.lock().map_err(|_| failure())?;
             writeln!(out, "{row}")
@@ -269,8 +303,9 @@ impl BoundInput for Input {
                 .map_err(|_| failure())?;
             result
         };
-        let mut source =
-            AnvaiReaderScan::new(r.transport, 2, 128 << 20, open).map_err(|e| e.to_string())?;
+        let mut source = AnvaiReaderScan::new(r.transport, 2, 128 << 20, open)
+            .and_then(|scan| scan.with_data_validators(proof))
+            .map_err(|e| e.to_string())?;
         if let Some(c) = &self.inventory {
             source = source.with_inventory_cache(c);
         }

@@ -6,10 +6,42 @@ import unittest
 from hashlib import sha256
 from pathlib import Path
 
-from garage_pg import freeze_fixture, validate_data, validate_meters
+from garage_pg import freeze_fixture, validate_data, validate_meters, validate_mismatch
+from garage_publish import upload_once
 
 
 class TestMeter(unittest.TestCase):
+    def test_only_publication_responses_can_supply_the_file_validators(self):
+        class Publisher:
+            result = {}
+            writes = 0
+
+            def put_object(self, *, Bucket, Key, Body, IfNoneMatch):
+                self.writes += 1
+                self.params = (Bucket, Key, Body.read(), IfNoneMatch)
+                return self.result
+
+        client = Publisher()
+        tags = {}
+        bucket = "published-inventory"
+        key = "scale-1a/data/000000.parquet"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "file"
+            source.write_bytes(b"input")
+            for response in [{}, {"ETag": "*"}, {"ETag": 'W/"bad"'}]:
+                client.result = response
+                with self.assertRaises(ValueError):
+                    upload_once(client, tags, bucket, key, source)
+                self.assertFalse(tags)
+            tag = '"' + "f" * 32 + '"'
+            client.result = {"ETag": tag}
+            upload_once(client, tags, bucket, key, source)
+            self.assertEqual(client.params, (bucket, key, b"input", "*"))
+            self.assertEqual(tags, {"s3://" + bucket + "/" + key: tag})
+            with self.assertRaises(ValueError):
+                upload_once(client, tags, bucket, key, source)
+            self.assertEqual(client.writes, 4)
+
     def test_publication_is_fixed_before_starting_any_arm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -43,6 +75,47 @@ class TestMeter(unittest.TestCase):
             "hit": 1,
             "fill": 1,
         }
+
+    def test_reject_timeout_early_error_or_retry_as_mismatch_evidence(self):
+        failed = dict(
+            self.sample,
+            run=1,
+            ok=False,
+            bad=1,
+            range_4xx=1,
+            ranges=3,
+            whole=1,
+            open_whole=1,
+            open_ranges=2,
+            hit=0,
+            fill=0,
+        )
+        row = {"rc": 1, "evidence": [], "rows": 0, "columns": 0}
+        with self.assertRaises(ValueError):
+            validate_mismatch(row, [failed])
+        failed["ranges"] = 2
+        validate_mismatch(row, [failed])
+        for k, v in (
+            ("rc", 124),
+            ("rc", 0),
+            ("evidence", [{}]),
+            ("rows", 1),
+            ("columns", 1),
+        ):
+            with self.assertRaises(ValueError):
+                validate_mismatch({**row, k: v}, [failed])
+        for k, v in (
+            ("ok", True),
+            ("grants", 0),
+            ("bad", 2),
+            ("range_4xx", 0),
+            ("ranges", 1),
+        ):
+            with self.assertRaises(ValueError):
+                validate_mismatch(row, [{**failed, k: v}])
+        for samples in ([], [failed, failed]):
+            with self.assertRaises(ValueError):
+                validate_mismatch(row, samples)
 
     def test_only_complete_fresh_attempts(self):
         validate_meters([self.sample], 1, 2, 3)

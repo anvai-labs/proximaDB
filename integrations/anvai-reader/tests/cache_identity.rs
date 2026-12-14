@@ -2,22 +2,35 @@
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
-use proximadb_anvai_reader::AnvaiReaderScan;
 use proximadb_anvai_reader::reader::{
     InventoryCache, ReaderCache, ValidationProbe,
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
         PublishedTable, PublishedTableConfig, S3RequestMeter, StorageCredentials, VisibleReadError,
         catalog_run::CatalogRunBinding,
-        run::{RecordedRun, RunAccess},
+        run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidators},
+        s3_run::S3PublishedTable,
     },
 };
+use proximadb_anvai_reader::{AnvaiReaderScan, S3RunBinding};
 use proximadb_execution_contracts::Pipeline;
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
+struct Proof {
+    tags: std::collections::BTreeMap<String, String>,
+    generation: i64,
+    snapshot: i64,
+    schema: i32,
+    witness: String,
+}
+
+#[derive(serde::Deserialize)]
 struct Attempt {
     name: String,
+    owner: String,
+    proof: Option<Proof>,
+    profile: String,
     inventory: String,
     catalog_port: u16,
     garage_port: u16,
@@ -33,23 +46,26 @@ struct Attempt {
 
 fn source(
     case: Attempt,
-    cache: &ReaderCache,
+    cache: Option<&ReaderCache>,
     inventory: &InventoryCache,
     meter: S3RequestMeter,
 ) -> AnvaiReaderScan {
-    let table = PublishedTable::new(
-        PublishedTableConfig {
-            table_uuid: case.table_uuid,
-            storage_root: case.root,
-            catalog_prefix: String::new(),
-            signing_region: "garage".into(),
-            catalog_endpoint: format!("http://127.0.0.1:{}", case.catalog_port),
-            storage_endpoint: format!("http://127.0.0.1:{}", case.garage_port),
-        },
-        String::new(),
-    )
-    .unwrap()
-    .with_request_meter(meter);
+    let endpoint = format!("http://127.0.0.1:{}", case.garage_port);
+    let proof = case.proof.map(|p| S3DataValidators {
+        installation: "trial".into(),
+        authority: case.authority.clone(),
+        binding_id: case.binding_id.clone(),
+        generation: p.generation,
+        profile: case.profile.clone(),
+        storage_endpoint: endpoint.clone(),
+        signing_region: "garage".into(),
+        table_uuid: case.table_uuid.parse().unwrap(),
+        snapshot_id: p.snapshot,
+        schema_id: p.schema,
+        manifest_list_sha256: p.witness,
+        files: p.tags,
+    });
+    let prune_all = matches!(case.name.as_str(), "missing-file" | "pruned");
     let label = if case.name == "stale-schema" {
         "prior_score"
     } else {
@@ -59,24 +75,13 @@ fn source(
         Field::new(label, DataType::Int64, true).with_metadata(std::collections::HashMap::from([
             ("PARQUET:field_id".into(), "7".into()),
         ]));
-    AnvaiReaderScan::new(
+    let mut scan = AnvaiReaderScan::new(
         Arc::new(Schema::new(vec![field])),
         1,
         1 << 20,
         move |host| {
             let request = RunRequest::decode(case.request.as_bytes()).unwrap();
             let record = RunRecord::decode(case.record.as_bytes()).unwrap();
-            let binding = CatalogRunBinding {
-                table: &table,
-                namespace: &["benchmark"],
-                table_name: "store_sales",
-                installation: "trial",
-                authority: &case.authority,
-                profile: "direct-rest-s3",
-                binding_id: &case.binding_id,
-                generation: case.generation,
-                reference: "main",
-            };
             let run = RecordedRun {
                 request: &request,
                 record: &record,
@@ -87,19 +92,91 @@ fn source(
                 access_key_id: "fixture".into(),
                 secret_access_key: "fixture-secret".into(),
             };
-            host.catalog(&binding, run, credentials, || {
+            let grant = || {
                 if case.name == "grant-denied" {
                     return Err(VisibleReadError::PermissionDenied("fixture".into()));
                 }
                 Ok(RunAccess::Direct {
-                    generation: binding.generation,
+                    generation: case.generation,
                 })
-            })
+            };
+            if case.profile == "direct-s3" {
+                let table = S3PublishedTable::new(case.root.clone(), &endpoint, "garage".into())?
+                    .with_catalog_identity(&["benchmark", "store_sales"])
+                    .with_request_meter(meter);
+                let enrollment = RunEnrollment {
+                    installation: "trial",
+                    authority: &case.authority,
+                    profile: &case.profile,
+                    binding_id: &case.binding_id,
+                    generation: case.generation,
+                    reference: "main",
+                    table_uuid: case.table_uuid.parse().unwrap(),
+                };
+                return host.s3(
+                    S3RunBinding {
+                        table: &table,
+                        enrollment,
+                    },
+                    run,
+                    credentials,
+                    grant,
+                    || Ok(format!("{}/metadata/v1.metadata.json", case.root)),
+                    || {},
+                );
+            }
+            let table = PublishedTable::new(
+                PublishedTableConfig {
+                    table_uuid: case.table_uuid,
+                    storage_root: case.root,
+                    catalog_prefix: String::new(),
+                    signing_region: "garage".into(),
+                    catalog_endpoint: format!("http://127.0.0.1:{}", case.catalog_port),
+                    storage_endpoint: endpoint,
+                },
+                String::new(),
+            )?
+            .with_request_meter(meter);
+            let binding = CatalogRunBinding {
+                table: &table,
+                namespace: &["benchmark"],
+                table_name: "store_sales",
+                installation: "trial",
+                authority: &case.authority,
+                profile: &case.profile,
+                binding_id: &case.binding_id,
+                generation: case.generation,
+                reference: "main",
+            };
+            host.catalog(&binding, run, credentials, grant)
         },
     )
-    .unwrap()
-    .with_catalog_cache(cache)
-    .with_inventory_cache(inventory)
+    .unwrap();
+    if case.inventory != "bypass" {
+        scan = scan.with_inventory_cache(inventory);
+    }
+    if let Some(cache) = cache {
+        scan = scan.with_catalog_cache(cache);
+    }
+    if prune_all {
+        // Missing proof must fail even when the predicate can skip every file.
+        use proximadb_data_model::{ProximaType, ProximaValue};
+        use proximadb_relational_types::{BinaryOp, ColumnRef, Expr};
+        scan = scan.with_scan_filter(&Expr::BinaryOp {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Column(ColumnRef {
+                ordinal: 0,
+                name: "score".into(),
+                ty: ProximaType::Int64,
+                nullable: true,
+            })),
+            right: Box::new(Expr::literal(ProximaValue::Int64(5000))),
+        });
+    }
+    if let Some(proof) = proof {
+        scan = scan.with_data_validators(proof).unwrap();
+    }
+    scan
 }
 
 #[test]
@@ -108,7 +185,7 @@ fn independent_operators_revalidate_cached_files() {
     let bytes = std::fs::read(std::env::var_os("NATIVE_IDENTITY_CASES").unwrap()).unwrap();
     let cases: Vec<Attempt> = serde_json::from_slice(&bytes).unwrap();
     let cache = match std::env::var("NATIVE_IDENTITY_POLICY").unwrap().as_str() {
-        "hot" | "wide-default" => ReaderCache::new(1 << 20, 0),
+        "hot" | "wide-default" | "pinned-rest" | "pinned-native" => ReaderCache::new(1 << 20, 0),
         "prefix" | "small-prefix" => {
             ReaderCache::new_with_probe(1 << 20, 0, ValidationProbe::Prefix2KiB)
         }
@@ -117,15 +194,24 @@ fn independent_operators_revalidate_cached_files() {
         _ => panic!("unknown cache policy"),
     };
     let inventory = InventoryCache::new(1 << 20);
+    let pressure = ReaderCache::new(6 << 10, 0);
     for (i, case) in cases.into_iter().enumerate() {
         let meter = S3RequestMeter::default();
         let name = case.name.clone();
         let disposition = case.inventory.clone();
         let expected = case.expected.clone();
         let mark = inventory.stats();
+        let owner = match case.owner.as_str() {
+            "shared" => Some(cache.clone()),
+            "pressure" => Some(pressure.clone()),
+            "absent" => None,
+            "fresh" => Some(ReaderCache::new(1 << 20, 0)),
+            "disabled" => Some(ReaderCache::new(0, 0)),
+            _ => panic!("invalid owner"),
+        };
         let pipe = Pipeline::new(vec![Box::new(source(
             case,
-            &cache,
+            owner.as_ref(),
             &inventory,
             meter.clone(),
         ))]);
@@ -154,7 +240,7 @@ fn independent_operators_revalidate_cached_files() {
         let after = inventory.stats();
         let mut want = mark;
         match disposition.as_str() {
-            "unchanged" => {}
+            "unchanged" | "bypass" => {}
             "fill" => {
                 assert!(after.bytes > mark.bytes, "{name}");
                 want.bytes = after.bytes;
