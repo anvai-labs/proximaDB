@@ -437,9 +437,47 @@ fn s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory() {
         max_files: 0,
         max_string_bytes: 4096,
     };
+    let (bytes, digest) = proof().encode_sidecar(limits).unwrap();
+    let required_scan = || new().require_data_validators(limits).unwrap();
+    assert!(new().recover_data_validators(digest, &bytes[..]).is_err());
+    let recovered = || {
+        required_scan()
+            .recover_data_validators(digest, &bytes[..])
+            .unwrap()
+    };
+    assert!(recovered().with_data_validators(proof()).is_err());
+    assert!(
+        recovered()
+            .recover_data_validators(digest, &bytes[..])
+            .is_err()
+    );
+    assert!(
+        required_scan()
+            .recover_data_validators([0; 32], &bytes[..])
+            .is_err()
+    );
+    let mut oversized = std::io::Cursor::new(vec![0; limits.max_sidecar_bytes() + 64]);
+    assert!(
+        required_scan()
+            .recover_data_validators(digest, &mut oversized)
+            .is_err()
+    );
+    assert_eq!(oversized.position(), limits.max_sidecar_bytes() as u64 + 1);
+    struct LateFailure;
+    impl std::io::Read for LateFailure {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("private origin detail"))
+        }
+    }
+    let failed = std::io::Read::chain(&bytes[..], LateFailure);
+    let error = required_scan()
+        .recover_data_validators(digest, failed)
+        .unwrap_err();
+    assert!(!error.to_string().contains("private origin detail"));
     let required = new().require_data_validators(limits).unwrap();
     assert!(required.require_data_validators(limits).is_err());
     for scan in [
+        recovered(),
         new().with_data_validators(proof()).unwrap(),
         new().require_data_validators(limits).unwrap(),
     ] {

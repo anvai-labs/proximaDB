@@ -35,6 +35,7 @@ struct Attempt {
     limits: Option<[usize; 2]>,
     no_origin: bool,
     proof: Option<Proof>,
+    digest: Option<[u8; 32]>,
     profile: String,
     inventory: String,
     catalog_port: u16,
@@ -49,8 +50,46 @@ struct Attempt {
     expected: Option<Vec<Option<i64>>>,
 }
 
+fn validators(case: &Attempt, p: Proof) -> S3DataValidators {
+    S3DataValidators {
+        installation: "trial".into(),
+        authority: case.authority.clone(),
+        binding_id: case.binding_id.clone(),
+        generation: p.generation,
+        profile: case.profile.clone(),
+        storage_endpoint: format!("http://127.0.0.1:{}", case.garage_port),
+        signing_region: "garage".into(),
+        table_uuid: case.table_uuid.parse().unwrap(),
+        snapshot_id: p.snapshot,
+        schema_id: p.schema,
+        manifest_list_sha256: p.witness,
+        files: p.tags,
+    }
+}
+
+fn cases_file() -> std::path::PathBuf {
+    std::env::var_os("NATIVE_IDENTITY_CASES").unwrap().into()
+}
+
+#[test]
+#[ignore = "publisher process for cache_identity.py"]
+fn publish_sidecar() {
+    let path = cases_file();
+    let mut case: Attempt = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let proof = case.proof.take().unwrap();
+    let (bytes, digest) = validators(&case, proof)
+        .encode_sidecar(S3DataValidatorLimits {
+            max_files: 2,
+            max_string_bytes: 4096,
+        })
+        .unwrap();
+    std::fs::write(path.with_extension("validators"), bytes).unwrap();
+    // Return the winner through the fixture host's private assignment file.
+    std::fs::write(path, digest).unwrap();
+}
+
 fn source(
-    case: Attempt,
+    mut case: Attempt,
     cache: Option<&ReaderCache>,
     inventory: &InventoryCache,
     meter: S3RequestMeter,
@@ -59,20 +98,7 @@ fn source(
 ) -> AnvaiReaderScan {
     let direct = case.profile == "direct-s3";
     let endpoint = format!("http://127.0.0.1:{}", case.garage_port);
-    let proof = case.proof.map(|p| S3DataValidators {
-        installation: "trial".into(),
-        authority: case.authority.clone(),
-        binding_id: case.binding_id.clone(),
-        generation: p.generation,
-        profile: case.profile.clone(),
-        storage_endpoint: endpoint.clone(),
-        signing_region: "garage".into(),
-        table_uuid: case.table_uuid.parse().unwrap(),
-        snapshot_id: p.snapshot,
-        schema_id: p.schema,
-        manifest_list_sha256: p.witness,
-        files: p.tags,
-    });
+    let proof = case.proof.take().map(|p| validators(&case, p));
     let prune_all = matches!(case.name.as_str(), "missing-file" | "pruned");
     let label = if case.name == "stale-schema" {
         "prior_score"
@@ -185,6 +211,21 @@ fn source(
             right: Box::new(Expr::literal(ProximaValue::Int64(5000))),
         });
     }
+    if let Some(digest) = case.digest {
+        assert!(proof.is_none());
+        let [max_files, max_string_bytes] = case.limits.unwrap();
+        return scan
+            .require_data_validators(S3DataValidatorLimits {
+                max_files,
+                max_string_bytes,
+            })
+            .unwrap()
+            .recover_data_validators(
+                digest,
+                std::fs::File::open(cases_file().with_extension("validators")).unwrap(),
+            )
+            .unwrap();
+    }
     // Exercise both builder orders on valid and oversized evidence.
     let mut after = case
         .limits
@@ -207,7 +248,7 @@ fn source(
 #[test]
 #[ignore = "requires cache_identity.py disposable fixture"]
 fn independent_operators_revalidate_cached_files() {
-    let bytes = std::fs::read(std::env::var_os("NATIVE_IDENTITY_CASES").unwrap()).unwrap();
+    let bytes = std::fs::read(cases_file()).unwrap();
     let cases: Vec<Attempt> = serde_json::from_slice(&bytes).unwrap();
     let cache = match std::env::var("NATIVE_IDENTITY_POLICY").unwrap().as_str() {
         "hot" | "wide-default" | "pinned-rest" | "pinned-native" => ReaderCache::new(1 << 20, 0),
