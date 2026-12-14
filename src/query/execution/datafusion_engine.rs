@@ -85,26 +85,37 @@ pub(crate) async fn pinned_parameters(
 }
 
 #[cfg(feature = "datafusion-integration")]
+#[derive(Debug)]
+pub(crate) struct PinnedProjection {
+    pub columns: Vec<(String, proximadb_data_model::ProximaType)>,
+    pub varchar: Vec<bool>,
+}
+
+#[cfg(feature = "datafusion-integration")]
 pub(crate) async fn describe_pinned_projection(
     sql: &str,
     tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
-) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+) -> Result<PinnedProjection, ExecutionError> {
     let pinned_external_tables = empty_pinned_tables(&tables);
     #[cfg(feature = "native-sql-tiles")]
     if super::native_published::current().is_some() {
-        let schema = crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
-            .await
-            .map_err(ExecutionError::Planning)?;
-        return Ok(schema
-            .fields()
-            .iter()
-            .map(|field| {
-                (
-                    field.name().clone(),
-                    arrow_type_to_proxima(field.data_type()),
-                )
-            })
-            .collect());
+        let (schema, varchar) =
+            crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
+                .await
+                .map_err(ExecutionError::Planning)?;
+        return Ok(PinnedProjection {
+            varchar,
+            columns: schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    (
+                        field.name().clone(),
+                        arrow_type_to_proxima(field.data_type()),
+                    )
+                })
+                .collect(),
+        });
     }
     let context = QueryExecutionContext {
         pinned_external_tables,
@@ -118,18 +129,21 @@ pub(crate) async fn describe_pinned_projection(
     let (_, frame) = DataFusionLocalEngine
         .prepare_dataframe(sql, &context)
         .await?;
-    Ok(frame
-        .schema()
-        .as_arrow()
-        .fields()
-        .iter()
-        .map(|field| {
-            (
-                field.name().clone(),
-                arrow_type_to_proxima(field.data_type()),
-            )
-        })
-        .collect())
+    Ok(PinnedProjection {
+        varchar: Vec::new(),
+        columns: frame
+            .schema()
+            .as_arrow()
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    arrow_type_to_proxima(field.data_type()),
+                )
+            })
+            .collect(),
+    })
 }
 
 #[async_trait]

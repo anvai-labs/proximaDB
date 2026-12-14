@@ -9,6 +9,7 @@ mod average;
 mod budget;
 mod casts;
 mod checked;
+mod display_text;
 mod join;
 mod join_index;
 mod join_order;
@@ -120,6 +121,7 @@ pub struct Output {
 pub struct NativeQuery {
     template: Arc<dyn ExecutionPlan>,
     visible: SchemaRef,
+    pub(crate) varchar: Vec<bool>,
 }
 
 /// Local faults without an Arrow equivalent. The transport chooses the
@@ -208,9 +210,13 @@ pub(crate) async fn parameter_types(
 pub(crate) async fn describe(
     sql: &str,
     inputs: Vec<(String, Arc<dyn TableProvider>)>,
-) -> Result<SchemaRef, String> {
+) -> Result<(SchemaRef, Vec<bool>), String> {
     let (_, plan, labels) = lower(sql, inputs).await.map_err(|e| e.to_string())?;
-    Ok(labels.apply(Arc::new(plan.schema().as_arrow().clone())))
+    let schema = labels.apply(Arc::new(plan.schema().as_arrow().clone()));
+    let varchar = labels
+        .varchar_columns(schema.fields().len())
+        .map_err(|e| e.to_string())?;
+    Ok((schema, varchar))
 }
 
 impl NativeQuery {
@@ -253,7 +259,12 @@ impl NativeQuery {
             .await?;
         schedule::validate(&template)?;
         let visible = labels.apply(template.schema());
-        Ok(Self { template, visible })
+        let varchar = labels.varchar_columns(visible.fields().len())?;
+        Ok(Self {
+            template,
+            visible,
+            varchar,
+        })
     }
 
     /// Return the bound result fields without opening a reader.

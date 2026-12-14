@@ -64,15 +64,30 @@ timeouts or mix successes from different native binaries.
   At SF1, `pg103.014` and `pg103.015` used the completed hash-join
   reference profile after initial reference timeouts.
 * The comparison checks multiplicity, NULLs and required ordering with
-  ties. Exact numbers use decimal comparison. Floating-point values
-  allow `1e-9` relative and absolute tolerance. Generated VARCHAR fields
-  use TEXT in the Describe reference to match the test catalog.
+  ties. Integer and decimal reference fields use decimal comparison.
+  Floating-point Arrow references allow `1e-9` relative and absolute
+  tolerance even for native NUMERIC. Generated VARCHAR fields use TEXT
+  in the Describe reference to match the test catalog.
 * The [SF1 controls](controls/identity.json) used the same executable.
   All 26 [extended protocol comparisons](controls/controls.jsonl) passed,
   including binary and NULL cases. Two [unsupported statements](controls/declined.jsonl)
   returned `0A000` during Parse. [Revoking access](controls/revoke.json)
   returned `42501` without a successful receipt. Restoring access let
   the same prepared handle run again.
+
+## How precise are the answer checks?
+
+At **each scale**, 104 of the 618 `px99` output positions across 31
+statements returned NUMERIC over PGWire and had only floating-point
+Arrow answers. A match there establishes agreement within the tolerance.
+It cannot certify the last decimal places. Six of the 76 `h22` positions
+across four statements also have floating-point Arrow references. These
+six have a separate matching PostgreSQL comparison. The `pg103` value
+checks use PostgreSQL and, for the two timed-out references, the separate
+integer calculations above. The [summary](qualification/summary.json)
+enumerates the affected one-based positions in `arrow_comparisons`. A
+strict block requires all designated direct references under their own
+comparison rules.
 
 ## Baseline and scan work
 

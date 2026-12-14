@@ -3,6 +3,30 @@
 
 use super::PgType;
 
+/// Preserve SQLSTATE 22003 for a decimal integer outside its Bind type.
+/// Leave malformed text to the normal input conversion (22P02). A parser
+/// can report overflow before noticing an invalid trailing character.
+pub(super) fn integer_overflow(ty: &PgType, value: &str) -> bool {
+    use std::num::IntErrorKind;
+    let text = value.trim_ascii();
+    let result = match ty {
+        PgType::Int2 => text.parse::<i16>().map(|_| ()),
+        PgType::Int4 => text.parse::<i32>().map(|_| ()),
+        PgType::Int8 => text.parse::<i64>().map(|_| ()),
+        _ => return false,
+    };
+    result.is_err_and(|e| {
+        matches!(
+            e.kind(),
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
+        )
+    }) && text
+        .strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+}
+
 /// A PostgreSQL receive function that could not consume its fixed-width
 /// value reports a protocol violation. Leftover bytes after a valid value
 /// are an invalid binary representation. Variable-length types have their
@@ -50,6 +74,37 @@ pub(crate) fn validate(
 #[cfg(test)]
 mod tests {
     use super::{PgType, binary_width, validate};
+
+    #[test]
+    fn valid_decimal_syntax_can_still_be_outside_the_declared_integer_type() {
+        use super::integer_overflow;
+        for (ty, min, max, low, high) in [
+            (PgType::Int2, "-32768", "32767", "-32769", "32768"),
+            (
+                PgType::Int4,
+                "-2147483648",
+                "2147483647",
+                "-2147483649",
+                "2147483648",
+            ),
+            (
+                PgType::Int8,
+                "-9223372036854775808",
+                "9223372036854775807",
+                "-9223372036854775809",
+                "9223372036854775808",
+            ),
+        ] {
+            for valid in [min, max, "0"] {
+                assert!(!integer_overflow(&ty, valid));
+            }
+            for value in [low, high, &format!(" +{high}  ")] {
+                assert!(integer_overflow(&ty, value));
+                assert!(!integer_overflow(&PgType::Text, value));
+            }
+            assert!(!integer_overflow(&ty, &format!("{high}x")));
+        }
+    }
 
     #[test]
     fn receive_underflow_and_leftover_bytes_have_different_sqlstates() {

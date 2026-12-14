@@ -176,15 +176,7 @@ impl ScalarUDFImpl for Arithmetic {
                             return Err(overflow());
                         }
                         if let Some((value, padded)) = v {
-                            let s = i8::try_from(d.value(row))
-                                .ok()
-                                .filter(|s| (0..=padded).contains(s))
-                                .ok_or_else(overflow)?;
-                            let factor = 10_i128.pow((padded - s) as u32);
-                            if value % factor != 0 {
-                                return Err(overflow());
-                            }
-                            v = Some((value / factor, s));
+                            v = Some(unpad(value, padded, d.value(row))?);
                         }
                     }
                     stack.push(v);
@@ -244,6 +236,18 @@ pub(super) fn pad((coefficient, scale): (i128, i8)) -> Result<i128> {
         i256::from_i128(coefficient),
         u32::try_from(SCALE - scale).map_err(|_| overflow())?,
     )?)
+}
+
+pub(super) fn unpad(value: i128, padded: i8, display: i128) -> Result<(i128, i8)> {
+    let scale = i8::try_from(display)
+        .ok()
+        .filter(|s| (0..=padded).contains(s) && padded <= SCALE)
+        .ok_or_else(overflow)?;
+    let factor = 10_i128.pow((padded - scale) as u32);
+    if value % factor != 0 {
+        return Err(overflow());
+    }
+    Ok((value / factor, scale))
 }
 
 pub(super) fn operands(e: &Expr) -> Option<&[Expr]> {
@@ -311,7 +315,7 @@ pub(super) fn rebind(
 // a parent expression needs that scale, expose the same two components
 // to the arithmetic program. Both aggregates see the original FILTER,
 // partition and frame. A NULL sum on an empty set suppresses division.
-fn mean_parts(expr: &Expr) -> Option<[Expr; 2]> {
+pub(super) fn mean_parts(expr: &Expr) -> Option<[Expr; 2]> {
     use datafusion::logical_expr::{AggregateUDF, WindowFunctionDefinition};
     let functions = || {
         [
@@ -340,6 +344,18 @@ fn mean_parts(expr: &Expr) -> Option<[Expr; 2]> {
         }
         _ => None,
     }
+}
+
+/// AVG of derived decimals uses the participating rows' maximum scale.
+/// SUM and COUNT share the same FILTER or window frame as the MAX state.
+pub(super) fn scaled_mean(schema: &DFSchema, sum: Expr, scale: Expr, count: Expr) -> Result<Expr> {
+    let count = count.cast_to(&DataType::Decimal128(20, 0), schema)?;
+    program(
+        schema,
+        vec![sum, scale, count],
+        vec![Step::Scaled, Step::Input, Step::Divide],
+        false,
+    )
 }
 
 fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result<Expr> {

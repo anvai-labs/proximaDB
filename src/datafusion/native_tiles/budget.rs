@@ -19,7 +19,7 @@ use datafusion::{
 };
 use std::sync::Arc;
 
-fn variable(ty: &DataType) -> bool {
+pub(super) fn variable(ty: &DataType) -> bool {
     matches!(
         ty,
         DataType::Utf8
@@ -29,6 +29,28 @@ fn variable(ty: &DataType) -> bool {
             | DataType::LargeBinary
             | DataType::BinaryView
     )
+}
+
+/// The admitted variable-width windows select their result from one
+/// argument. One long string can be copied to every row of a partition,
+/// even when all other strings are empty. Charge those copies and the
+/// eventual concatenation before asking the window kernel to run.
+pub(super) fn window_bytes(input: &ArrayRef, rows: usize) -> Result<usize> {
+    macro_rules! widest {
+        ($ty:ty) => {
+            if let Some(a) = input.as_any().downcast_ref::<$ty>() {
+                let width = a.iter().flatten().map(|s| s.len()).max().unwrap_or(0);
+                return Ok(rows.saturating_mul(width).saturating_mul(2));
+            }
+        };
+    }
+    widest!(StringArray);
+    widest!(LargeStringArray);
+    widest!(arrow_array::StringViewArray);
+    widest!(BinaryArray);
+    widest!(LargeBinaryArray);
+    widest!(arrow_array::BinaryViewArray);
+    Err(fail("unsupported variable-width window argument"))
 }
 
 // A column reference aliases its input. For computed expressions reserve

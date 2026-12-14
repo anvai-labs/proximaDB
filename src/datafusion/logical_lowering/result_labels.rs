@@ -106,7 +106,10 @@ pub(crate) fn select_name(item: &ast::SelectItem) -> Option<String> {
 
 #[cfg(feature = "native-sql-tiles")]
 #[derive(Debug, Default)]
-pub(crate) struct Labels(Vec<Option<String>>);
+pub(crate) struct Labels {
+    names: Vec<Option<String>>,
+    varchar: Vec<Option<bool>>,
+}
 
 #[cfg(feature = "native-sql-tiles")]
 impl Labels {
@@ -114,14 +117,17 @@ impl Labels {
         if let ast::Statement::Query(query) = statement
             && let Some(select) = leftmost_select(&query.body)
         {
-            self.0 = select.projection.iter().map(select_name).collect();
+            self.names = select.projection.iter().map(select_name).collect();
+            if matches!(query.body.as_ref(), ast::SetExpr::Select(_)) {
+                self.varchar = Self::varchar_slots(select);
+            }
             // Prepare renders same-type parameters as identical typed
             // NULLs. Bind may render identical values. The planner requires
             // distinct names even though PostgreSQL allows duplicate labels.
             // Only the outer expression list can receive private names.
             // A derived table may be referenced by its own output names.
             if let ast::SetExpr::Select(outer) = query.body.as_mut()
-                && self.0.iter().filter(|name| name.is_none()).count() <= 1
+                && self.names.iter().filter(|name| name.is_none()).count() <= 1
             {
                 name_literal_slots(&mut outer.projection, sql);
             }
@@ -137,25 +143,80 @@ impl Labels {
             return None;
         };
         let select = leftmost_select(&query.body)?;
-        Some(Self(select.projection.iter().map(select_name).collect()))
+        Some(Self {
+            names: select.projection.iter().map(select_name).collect(),
+            ..Self::default()
+        })
+    }
+
+    // Arrow string fields alone cannot distinguish VARCHAR from TEXT.
+    // Typed Bind rendering has already substituted CASTs into the SQL.
+    // Keep only an explicit outer cast. A cast inside an expression
+    // (or in a different arm of a set operation) cannot type its result.
+    fn varchar_slots(s: &ast::Select) -> Vec<Option<bool>> {
+        use ast::DataType as T;
+        let slots = s
+            .projection
+            .iter()
+            .map(|item| {
+                let (ast::SelectItem::UnnamedExpr(mut_expr)
+                | ast::SelectItem::ExprWithAlias { expr: mut_expr, .. }) = item
+                else {
+                    return None;
+                };
+                let mut e = mut_expr;
+                while let ast::Expr::Nested(inner) = e {
+                    e = inner;
+                }
+                Some(matches!(
+                    e,
+                    ast::Expr::Cast {
+                        data_type: T::Varchar(None)
+                            | T::CharacterVarying(None)
+                            | T::CharVarying(None),
+                        ..
+                    }
+                ))
+            })
+            .collect::<Vec<_>>();
+        if slots.contains(&Some(true)) {
+            slots
+        } else {
+            Vec::new()
+        }
+    }
+
+    // Preserve the distinction on the bound plan. Neither a column name nor
+    // an untrusted Arrow metadata key supplies a wire type. Empty means
+    // the whole projection uses the ordinary Arrow-to-PostgreSQL mapping.
+    pub(crate) fn varchar_columns(&self, size: usize) -> datafusion::error::Result<Vec<bool>> {
+        if self.varchar.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut columns = vec![false; size];
+        if !Self::expand(&self.varchar, size, |i, &v| columns[i] = v) {
+            return datafusion::common::not_impl_err!("ambiguous VARCHAR projection");
+        }
+        Ok(columns)
     }
 
     pub(crate) fn assign(&self, size: usize, mut apply: impl FnMut(usize, &str)) -> bool {
-        let gaps = self.0.iter().filter(|x| x.is_none()).count();
-        if self.0.is_empty()
-            || gaps > 1
-            || size < self.0.len()
-            || (gaps == 0 && self.0.len() != size)
+        Self::expand(&self.names, size, |i, name| apply(i, name))
+    }
+
+    fn expand<T>(slots: &[Option<T>], size: usize, mut apply: impl FnMut(usize, &T)) -> bool {
+        let gaps = slots.iter().filter(|x| x.is_none()).count();
+        if slots.is_empty() || gaps > 1 || size < slots.len() || (gaps == 0 && slots.len() != size)
         {
             return false;
         }
         let mut at = 0;
-        for label in &self.0 {
+        for label in slots {
             if let Some(name) = label {
                 apply(at, name);
                 at += 1;
             } else {
-                at += size + 1 - self.0.len();
+                at += size + 1 - slots.len();
             }
         }
         true

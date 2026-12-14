@@ -1550,6 +1550,62 @@ fn is_sqlstate_class(class: &str) -> bool {
 pub async fn try_run_select(
     sql: &str,
     dml: Option<&Arc<DmlService>>,
+    vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
+    graph_ops: Option<Arc<dyn proximadb_graph_query::service::GraphQueryReadService>>,
+    identity: PortIdentity<'_>,
+    controls: ExecutionControls,
+    require_engagement: bool,
+    namespace: Option<&str>,
+    result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+) -> Option<Result<ExecutionPipelineResult, String>> {
+    try_run_select_typed(
+        sql,
+        dml,
+        vector_ops,
+        graph_ops,
+        identity,
+        controls,
+        require_engagement,
+        namespace,
+        result_cache,
+        &mut WireProjection::default(),
+    )
+    .await
+}
+
+/// Only the winning execution path can refine its output types. An ordinary
+/// pipeline, a cache hit or another engine always uses the default mapping.
+/// Kept query-local and separate from grants and cached result rows.
+#[derive(Default)]
+pub(super) struct WireProjection(pub Vec<bool>);
+
+impl WireProjection {
+    pub(super) fn field(
+        &self,
+        slot: usize,
+        name: &str,
+        ty: &ProximaType,
+    ) -> (super::types::FieldDescription, PgType) {
+        let ty = match (pg_type_for(ty), self.0.get(slot)) {
+            (PgType::Text, Some(true)) => PgType::Varchar,
+            (ty, _) => ty,
+        };
+        (super::types::FieldDescription::new(name, ty.clone()), ty)
+    }
+
+    pub(super) fn fields(&self, schema: &RelationalSchema) -> Vec<super::types::FieldDescription> {
+        schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| self.field(i, &c.name, &c.ty).0)
+            .collect()
+    }
+}
+
+pub(super) async fn try_run_select_typed(
+    sql: &str,
+    dml: Option<&Arc<DmlService>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
     vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))] graph_ops: Option<
@@ -1573,6 +1629,8 @@ pub async fn try_run_select(
     // execution; a miss falls through normally and the result is stamped on the
     // real-data success paths.
     result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    projection: &mut WireProjection,
 ) -> Option<Result<ExecutionPipelineResult, String>> {
     let identity = identity.into_owned();
     let tenant = identity.tenant_id.as_deref();
@@ -1873,6 +1931,22 @@ pub async fn try_run_select(
         return Some(Err(
             "pinned external reads require datafusion-integration".into()
         ));
+        #[cfg(feature = "native-sql-tiles")]
+        if let Some(host) = crate::query::execution::native_published::current() {
+            let native = crate::query::execution::native_published::execute(
+                host,
+                sql,
+                pinned,
+                identity,
+                controls,
+                setup_start,
+            )
+            .await;
+            return Some(native.map(|(rows, varchar)| {
+                projection.0 = varchar;
+                rows
+            }));
+        }
         #[cfg(feature = "datafusion-integration")]
         return Some(
             execute_pinned_external_select(sql, pinned, identity, controls, setup_start).await,
@@ -2484,19 +2558,6 @@ async fn execute_pinned_external_select(
 ) -> Result<ExecutionPipelineResult, String> {
     use crate::datafusion::engine_adapters::pinned_external;
     use crate::query::table_write_plan::ComputeBackend;
-
-    #[cfg(feature = "native-sql-tiles")]
-    if let Some(host) = crate::query::execution::native_published::current() {
-        return crate::query::execution::native_published::execute(
-            host,
-            sql,
-            pinned,
-            identity,
-            controls,
-            setup_start,
-        )
-        .await;
-    }
 
     #[cfg(feature = "duckdb")]
     let benchmark = {
@@ -7198,6 +7259,27 @@ fn table_with_joins_has_derived(twj: &TableWithJoins) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_local_casts_only_refine_text_at_their_own_positions() {
+        let schema = RelationalSchema::new(vec![
+            ColumnInfo::new("varchar", ProximaType::String, true),
+            ColumnInfo::new("a", ProximaType::String, true),
+            ColumnInfo::new("b", ProximaType::Int32, true),
+        ]);
+        let oids = |shape: WireProjection| {
+            shape
+                .fields(&schema)
+                .iter()
+                .map(|field| field.type_oid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            oids(WireProjection(vec![false, true, true])),
+            [25, 1043, 23]
+        );
+        assert_eq!(oids(WireProjection::default()), [25, 25, 23]);
+    }
 
     #[test]
     fn pgvector_operator_lowers_to_typed_vector_plan() {

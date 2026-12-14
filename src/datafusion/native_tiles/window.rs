@@ -59,15 +59,37 @@ pub(super) async fn window(
             super::budget::expression(&key.expr, &all, &mut work)?;
         }
         let mut pieces = Vec::<ArrayRef>::new();
+        let variable = super::budget::variable(fun.field()?.data_type());
         for range in &groups {
             state.check()?;
             let view = all.slice(range.start, range.len());
+            // Argument expressions have their own scratch reservation.
+            // Inspect a partition at a time so a single wide peer does
+            // not inflate the estimate for unrelated partitions.
+            let reserved = if variable {
+                let args = fun.evaluate_args(&view)?;
+                let [arg] = args.as_slice() else {
+                    return Err(fail("variable-width window requires one value argument"));
+                };
+                let bytes = super::budget::window_bytes(arg, range.len())?;
+                output
+                    .grow(bytes)
+                    .map_err(|e| e.context("before window evaluation"))?;
+                bytes
+            } else {
+                0
+            };
             let values = fun.evaluate(&view)?;
             if values.len() != range.len() {
                 return Err(fail("window produced a different row count"));
             }
             if values.data_type().primitive_width().is_none() {
-                output.grow(values.get_array_memory_size().saturating_mul(2))?;
+                output.grow(
+                    values
+                        .get_array_memory_size()
+                        .saturating_mul(2)
+                        .saturating_sub(reserved),
+                )?;
             }
             pieces.push(values);
         }

@@ -44,6 +44,27 @@ fn normalize_order(plan: LogicalPlan) -> Result<LogicalPlan> {
                     changed |= normalize(&mut key.expr, sort.input.schema())?;
                 }
             }
+            LogicalPlan::Aggregate(aggregate) => {
+                for expr in &mut aggregate.aggr_expr {
+                    let original = expr.name_for_alias()?;
+                    let mut raw = &mut *expr;
+                    while let Expr::Alias(alias) = raw {
+                        raw = &mut alias.expr;
+                    }
+                    if let Expr::AggregateFunction(fun) = raw
+                        && fun.params.distinct
+                    {
+                        let mut updated = false;
+                        for key in &mut fun.params.args {
+                            updated |= normalize(key, aggregate.input.schema())?;
+                        }
+                        if updated {
+                            *expr = expr.clone().alias_if_changed(original)?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
             LogicalPlan::Window(window) => {
                 for expr in &mut window.window_expr {
                     let original = expr.name_for_alias()?;
@@ -55,6 +76,11 @@ fn normalize_order(plan: LogicalPlan) -> Result<LogicalPlan> {
                         continue;
                     };
                     let mut updated = false;
+                    if fun.params.distinct {
+                        for key in &mut fun.params.args {
+                            updated |= normalize(key, window.input.schema())?;
+                        }
+                    }
                     // A window evaluator materializes its arguments before a
                     // FILTER bitmap. For strict unary aggregates the guarded
                     // argument is equivalent and excludes failing expressions
@@ -313,12 +339,57 @@ impl VisitorMut for PublishedClauses {
                 }
             }
             ast::Expr::Function(fun) => {
-                if fun.name.to_string().eq_ignore_ascii_case("date_part") {
-                    *expr = ast::Expr::Cast {
+                if matches!(fun.name.0.last(), Some(ast::ObjectNamePart::Identifier(id))
+                    if id.value.eq_ignore_ascii_case("date_part"))
+                {
+                    // Arrow Second and Millisecond discard lower units.
+                    // Read the full PostgreSQL microsecond field once and
+                    // divide in double precision only after the extraction.
+                    let ast::FunctionArguments::List(list) = &mut fun.args else {
+                        return ControlFlow::Break("DATE_PART needs a literal unit");
+                    };
+                    let [
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr::Value(
+                            unit,
+                        ))),
+                        _,
+                    ] = list.args.as_mut_slice()
+                    else {
+                        return ControlFlow::Break("DATE_PART needs a literal unit");
+                    };
+                    let ast::Value::SingleQuotedString(unit) = &mut unit.value else {
+                        return ControlFlow::Break("DATE_PART needs a literal unit");
+                    };
+                    let divisor = match unit.to_ascii_lowercase().as_str() {
+                        "second" | "seconds" | "sec" | "secs" | "s" => 1_000_000,
+                        "millisecond" | "milliseconds" | "ms" => 1_000,
+                        "microsecond" | "microseconds" | "us" => 1,
+                        "year" | "month" | "day" | "hour" | "minute" | "week" | "quarter" => 0,
+                        _ => {
+                            return ControlFlow::Break(
+                                "DATE_PART unit without a PostgreSQL lowering",
+                            );
+                        }
+                    };
+                    if divisor != 0 {
+                        *unit = "microsecond".into();
+                    }
+                    let seconds = ast::Expr::Cast {
                         kind: ast::CastKind::Cast,
                         expr: Box::new(expr.clone()),
                         data_type: T::DoublePrecision,
                         format: None,
+                    };
+                    *expr = if divisor > 1 {
+                        ast::Expr::BinaryOp {
+                            left: Box::new(seconds),
+                            op: ast::BinaryOperator::Divide,
+                            right: Box::new(ast::Expr::Value(
+                                ast::Value::Number(divisor.to_string(), false).into(),
+                            )),
+                        }
+                    } else {
+                        seconds
                     };
                     return ControlFlow::Continue(());
                 }
@@ -330,6 +401,10 @@ impl VisitorMut for PublishedClauses {
                     }
                 }
             }
+            ast::Expr::BinaryOp {
+                op: ast::BinaryOperator::BitwiseXor | ast::BinaryOperator::PGExp,
+                ..
+            } => return ControlFlow::Break("PostgreSQL exponentiation is not a bitwise operation"),
             ast::Expr::BinaryOp {
                 left,
                 op:

@@ -41,6 +41,35 @@ def cases():
     yield Case("nullbig", ratio, (20,), (None,))
     yield Case("binarynum", "$1", (1700,), (numeric,), (1,), True)
     yield Case("textnum", "$1", (1700,), (b"-12.3400",))
+    yield Case("varchar", "$1", (1043,), (b"abc",), unaliased=True)
+    yield Case(
+        "varchar_casts",
+        "$1::text AS a,$2::varchar AS b,($1) AS c",
+        (1043, 25),
+        (b"word", b"text"),
+        binary=True,
+        unaliased=True,
+    )
+    for oid, value in [
+        (21, b"-32769"),
+        (23, b"2147483648"),
+        (20, b"9223372036854775808"),
+    ]:
+        yield Case(f"overflow_{oid}", "$1", (oid,), (value,), expected_error="22003")
+    yield Case("decimal_text", "(5.0/3)::text")
+    yield Case("fractional_seconds", "date_part('second', interval '1.25 seconds')")
+    yield Case("float_round", "round(2.5::double precision)")
+    yield Case(
+        "distinct_keys",
+        "(SELECT COUNT(DISTINCT CASE WHEN d_date_sk = 2450815 THEN -0.0::float8 "
+        "ELSE 0.0::float8 END) FROM date_dim WHERE d_date_sk IN (2450815,2450816))",
+    )
+    yield Case(
+        "average_scale",
+        "(SELECT avg(v::numeric / 3) FROM (SELECT d_date_sk - 2450814 AS v "
+        "FROM date_dim WHERE d_date_sk IN (2450815,2450816) UNION ALL "
+        "SELECT 4 FROM date_dim WHERE d_date_sk = 2450815) q)",
+    )
     yield Case("binout", "CAST(-12.3400 AS DECIMAL(7,4))", binary=True)
     yield Case("qualified", "d_date_sk", table="public.date_dim")
     yield Case("param_name", "$1", (23,), (b"3",), binary=True, unaliased=True)
@@ -260,6 +289,7 @@ def unsupported(conn, log, out):
     for case in (
         Case("unsupported_timestamp", "$1", (1114,), unaliased=True),
         Case("unsupported_stats", "stddev(DISTINCT d_date_sk) OVER ()"),
+        Case("unsupported_caret", "2 ^ 3"),
     ):
         log.seek(0, 2)
         result = prepare(conn, case)

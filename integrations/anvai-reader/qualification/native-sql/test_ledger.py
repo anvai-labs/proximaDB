@@ -9,10 +9,53 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 from evidence import sha
-from ledger import inventory, rows_for_suite, write_csv
+from ledger import floating_references, inventory, rows_for_suite, write_csv
 
 
 class LedgerTest(unittest.TestCase):
+    def test_arrow_numeric_comparison_follows_reference_type_and_ordinal(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            answer = root / "a.arrow"
+            schema = pa.schema(
+                [("x", pa.float64()), ("x", pa.decimal128(16, 2)), ("z", pa.float32())]
+            )
+            with pa.ipc.new_file(str(answer), schema):
+                pass
+            manifest = {
+                "queries": [{"id": 1, "answer": "a.arrow", "sql_sha256": "sql"}]
+            }
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            wire = {"key": "px99.001", "sha": "sql", "types": [1700, 1700, 701]}
+            record = {
+                "key": "px99.001",
+                "metadata": "match",
+                "sql_sha256": "sql",
+                "references": {"arrow": {"digest": sha(answer), "result": "match"}},
+            }
+            refs = floating_references(root, [wire], [record], "px99")
+            self.assertEqual(refs["floating_fields"], 2)
+            self.assertEqual(refs["numeric_with_float_reference"], {"px99.001": [1]})
+            self.assertEqual(refs["numeric_without_postgres_match"], 1)
+            record["references"]["postgres"] = {"result": "match"}
+            self.assertEqual(
+                floating_references(root, [wire], [record], "px99")[
+                    "numeric_without_postgres_match"
+                ],
+                0,
+            )
+            for broken in [
+                [],
+                [wire, wire],
+                [dict(wire, types=[1700])],
+                [dict(wire, sha="other")],
+            ]:
+                with self.assertRaises(ValueError):
+                    floating_references(root, broken, [record], "px99")
+            answer.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                floating_references(root, [wire], [record], "px99")
+
     def test_snapshot_fingerprint_covers_file_contents_and_layout(self):
         with tempfile.TemporaryDirectory() as where:
             root = Path(where)

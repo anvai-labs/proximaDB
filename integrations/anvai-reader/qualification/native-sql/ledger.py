@@ -8,8 +8,9 @@ import re
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import pyarrow as pa
 import pyarrow.parquet as parquet
-from evidence import COUNTERS, sha, sql_corpus
+from evidence import COUNTERS, lines, sha, sql_corpus
 
 from report import report, require, summary_status
 
@@ -103,6 +104,52 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def floating_references(root, descriptions, records, suite):
+    """Record the oracle precision separately from the native PGWire type."""
+    wire = {d["key"]: d for d in descriptions}
+    require(len(wire) == len(descriptions), "duplicate native description")
+    observed = {r["key"]: r for r in records if r["key"].startswith(suite + ".")}
+    queries = json.loads((root / "manifest.json").read_bytes())["queries"]
+    numeric, unclassified = {}, []
+    total = floating = without_pg = 0
+    for q in queries:
+        key = f"{suite}.{q['id']:03}"
+        entry = observed.pop(key, None)
+        require(key in wire and entry is not None, "missing comparison")
+        desc = wire[key]
+        require(
+            q["sql_sha256"] == entry["sql_sha256"] == desc["sha"],
+            "comparison SQL drift",
+        )
+        refs = entry.get("references", {})
+        if entry.get("metadata") != "match" or "arrow" not in refs:
+            unclassified.append(key)
+            continue
+        answer = root / q["answer"]
+        require(sha(answer) == refs["arrow"]["digest"], "comparison answer changed")
+        with pa.ipc.open_file(str(answer)) as reader:
+            require(len(reader.schema) == len(desc["types"]), "wrong comparison width")
+            for pos, (field, oid) in enumerate(
+                zip(reader.schema, desc["types"], strict=True), 1
+            ):
+                total += 1
+                if pa.types.is_floating(field.type):
+                    floating += 1
+                    if oid == 1700:
+                        numeric.setdefault(key, []).append(pos)
+                        if refs.get("postgres", {}).get("result") != "match":
+                            without_pg += 1
+    require(not observed, "incomplete comparison inventory")
+    return {
+        "suite": suite,
+        "classified_fields": total,
+        "floating_fields": floating,
+        "numeric_with_float_reference": numeric,
+        "numeric_without_postgres_match": without_pg,
+        "unclassified": unclassified,
+    }
+
+
 def export(ds, tpch, binary, revision, dest, prefix, h_prefix):
     require(re.fullmatch("[0-9a-f]{40}", revision), "full source commit required")
     output = {
@@ -126,6 +173,13 @@ def export(ds, tpch, binary, revision, dest, prefix, h_prefix):
                 {r["key"].split(".")[0] for r in records} == set(suites),
                 "unexpected suites",
             )
+            if data["reference_binding"] == "live":
+                data["arrow_comparisons"] = floating_references(
+                    fixture / f"sf{scale}-reference",
+                    lines(run / "native-schema.jsonl"),
+                    records,
+                    suites[0],
+                )
             for suite in suites:
                 rows.extend(rows_for_suite(records, suite, scale))
             output["runs"].append(

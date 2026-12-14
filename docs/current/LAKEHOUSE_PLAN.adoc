@@ -663,6 +663,23 @@ a set or an extremum cannot identify the surviving representation.
 Do not infer precision by stripping zeroes. Apply a window aggregate's
 FILTER to argument evaluation while retaining the original frame rows.
 
+A mean over variable-scale inputs computes SUM, COUNT and the maximum
+scale of contributing values in the same group or frame. Divide once
+after removing only the verified transport padding. A text cast observes
+that row's SQL scale, including significant zeroes. Fixed DECIMAL casts
+retain the declared scale. For floating ROUND use nearest-even. For
+fractional DATE_PART resolve microseconds before converting to double.
+Unsupported units and ambiguous caret exponentiation fail admission.
+Apply signed-zero normalization to DISTINCT aggregate comparison keys.
+
+Before evaluating a string-valued window, reserve room for the widest
+argument repeated for every peer plus concatenation. A LEAD or LAG with
+an unaccounted variable-width default is ineligible. Preserve direct
+VARCHAR projection OIDs across typed Bind rendering. Report a syntactically
+valid out-of-range integer parameter as 22003. An Arrow floating answer
+can only support a tolerance comparison, even if NUMERIC is on the wire.
+Retain the affected output ordinals in the qualification ledger.
+
 The first objective is a correct result for each SQL input through pgwire.
 Only then compare latency, requests and resources. Keep the experiment
 opt-in under ADR-054. ADR-097 gives both backends the same SQL meaning.

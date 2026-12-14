@@ -166,7 +166,7 @@ async fn describe_and_execute_share_qualified_names_numeric_scale_and_nullabilit
         "SELECT avg(cast(amount AS decimal(7,2))) AS price FROM \"Sales\"",
         "SELECT k,cast(amount AS decimal(7,2))/3 AS share FROM public.\"Sales\" WHERE k IN (1,2)",
     ] {
-        let schema = describe(
+        let (schema, _) = describe(
             sql,
             vec![(
                 "Sales".into(),
@@ -1067,6 +1067,7 @@ async fn conditional_sum_division_respects_the_declared_integer_width() {
     );
 }
 
+mod display;
 mod semantics;
 
 #[tokio::test]
@@ -1180,7 +1181,7 @@ async fn result_labels_follow_sql_syntax_for_both_description_and_rows() {
         ),
     ] {
         let source = Arc::new(Source::default());
-        let fields = describe(
+        let (fields, _) = describe(
             sql,
             vec![(
                 "t".into(),

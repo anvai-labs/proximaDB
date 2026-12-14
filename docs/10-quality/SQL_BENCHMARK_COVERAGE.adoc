@@ -130,7 +130,10 @@ earlier binary.
   missing receipt, wrong answer and missing oracle independently.
 . Compare types, width, NULL, duplicate multiplicity and all values. Compare
   exact decimals as numbers. Apply a declared finite float tolerance only to
-  approximate output. Preserve ORDER BY directions and NULL position. Permit
+  approximate reference output. When a PGWire NUMERIC result has a floating
+  Arrow oracle, record the statement and field position as approximate.
+  Report any independent exact check separately. Preserve ORDER BY directions
+  and NULL position. Permit
   tie permutations only when their ordered key sequence and full row bag agree.
   A tie crossing LIMIT still requires the selected rows to agree for this gate.
 . Record planning, first row, final row, emitted rows, peak retained memory,

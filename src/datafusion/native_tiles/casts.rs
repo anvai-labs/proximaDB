@@ -218,6 +218,23 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
             }
             return Ok(updated);
         }
+        // PostgreSQL floating round uses the same nearest-even rule as
+        // a floating cast to integer. Exact decimals keep their own rule.
+        Expr::ScalarFunction(f) if f.name() == "round" => {
+            if let Some(first) = f.args.first()
+                && let Ok(ty) = first.get_type(schema)
+                && ty.is_floating()
+            {
+                if f.args.len() != 1 || ty != DataType::Float64 {
+                    return Err(DataFusionError::NotImplemented(
+                        "round requires one double or an exact numeric input".into(),
+                    ));
+                }
+                let [round, _] = functions();
+                f.func = Arc::new(round);
+                return Ok(true);
+            }
+        }
         Expr::ScalarFunction(f) if f.name() == "__px_unbounded_numeric" => {
             if let BindParameter(p) = &mut f.args[0]
                 && p.field.is_none()

@@ -68,7 +68,7 @@ pub(crate) async fn execute(
     identity: OwnedPortIdentity,
     controls: ExecutionControls,
     start: Instant,
-) -> Result<ExecutionPipelineResult, String> {
+) -> Result<(ExecutionPipelineResult, Vec<bool>), String> {
     let mut inputs = Vec::with_capacity(tables.len());
     for (name, table) in tables {
         controls.check_cancelled().map_err(|e| e.to_string())?;
@@ -108,10 +108,11 @@ pub(crate) async fn execute(
     let cancelled = limits.cancelled.clone();
     let request = controls.clone();
     limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
-    let query = NativeQuery::prepare_typed(sql, inputs)
+    let mut query = NativeQuery::prepare_typed(sql, inputs)
         .await
         .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
     let schema = query.schema();
+    let varchar = std::mem::take(&mut query.varchar);
     crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis() as u64);
     crate::observability::io_trace::record_route("external-pinned", "Native");
     let compute = Instant::now();
@@ -133,5 +134,5 @@ pub(crate) async fn execute(
         Sha256::digest(normalized.as_bytes()).into(),
         &output.receipt,
     );
-    Ok(rows)
+    Ok((rows, varchar))
 }

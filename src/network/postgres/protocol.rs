@@ -9,6 +9,8 @@
 
 mod bind_shape;
 
+use super::relational_pipeline::WireProjection;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -4276,7 +4278,7 @@ impl PostgresProtocol {
             let pipeline = self.pinned_duckdb.scope(pipeline);
             if let Some(result) = pipeline.await {
                 return match result {
-                    Ok(pr) => self.emit_pipeline_result(pr).await,
+                    Ok((pr, projection)) => self.emit_pipeline_result(pr, projection).await,
                     Err(msg) => self.send_relational_error(&msg).await,
                 };
             }
@@ -4797,20 +4799,13 @@ impl PostgresProtocol {
     async fn emit_pipeline_result(
         &mut self,
         result: ExecutionPipelineResult,
+        projection: WireProjection,
     ) -> anyhow::Result<()> {
         // TD-OLAP-4 result-path probe: time the row encode + socket write, the
         // last unmeasured span of the per-query wall floor.
         let emit_start = std::time::Instant::now();
         // RowDescription.
-        let fields: Vec<crate::network::postgres::types::FieldDescription> = result
-            .schema
-            .columns
-            .iter()
-            .map(|c| {
-                let pg = super::relational_pipeline::pg_type_for(&c.ty);
-                crate::network::postgres::types::FieldDescription::new(&c.name, pg)
-            })
-            .collect();
+        let fields = projection.fields(&result.schema);
         self.send_row_description(&fields).await?;
         // DataRows.
         let n = result.rows.len();
@@ -4846,7 +4841,7 @@ impl PostgresProtocol {
         &self,
         query: &str,
         controls: ExecutionControls,
-    ) -> Option<Result<ExecutionPipelineResult, String>> {
+    ) -> Option<Result<(ExecutionPipelineResult, WireProjection), String>> {
         // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
         // structural key component / a short-circuit. The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
@@ -4854,7 +4849,8 @@ impl PostgresProtocol {
         let namespace = self.session.read().await.current_schema();
         let olap_cache = super::relational_pipeline::olap_result_cache();
         let identity = self.select_identity().await;
-        super::relational_pipeline::try_run_select(
+        let mut projection = WireProjection::default();
+        super::relational_pipeline::try_run_select_typed(
             query,
             self.dml_service.as_ref(),
             // F4: hand the OLAP route the live vector service so a cross-modal
@@ -4872,8 +4868,10 @@ impl PostgresProtocol {
             true,
             Some(namespace.as_str()),
             olap_cache.as_deref(),
+            &mut projection,
         )
         .await
+        .map(|outcome| outcome.map(|result| (result, projection)))
     }
 
     /// Send a DataRow that supports `NULL` (length = -1) cells.
@@ -8795,6 +8793,7 @@ impl PostgresProtocol {
                         &vec![None; param_types.len()],
                         &[],
                         param_types,
+                        true,
                     ) {
                         Ok(text) => {
                             template = text;
@@ -8805,7 +8804,7 @@ impl PostgresProtocol {
                 } else {
                     query
                 };
-                let Ok(columns) = Box::pin(
+                let Ok(described) = Box::pin(
                     crate::query::execution::datafusion_engine::describe_pinned_projection(
                         query, pinned,
                     ),
@@ -8818,6 +8817,8 @@ impl PostgresProtocol {
                     }
                     return DescribedShape::Unknown;
                 };
+                let columns = described.columns;
+                let projection = WireProjection(described.varchar);
                 #[cfg(feature = "native-sql-tiles")]
                 let columns = {
                     let mut columns = columns;
@@ -8831,10 +8832,8 @@ impl PostgresProtocol {
                 };
                 let fields = columns
                     .into_iter()
-                    .map(|(name, column_type)| {
-                        let ty = super::relational_pipeline::pg_type_for(&column_type);
-                        (FieldDescription::new(&name, ty.clone()), ty)
-                    })
+                    .enumerate()
+                    .map(|(i, (name, column_type))| projection.field(i, &name, &column_type))
                     .collect();
                 #[cfg(feature = "native-sql-tiles")]
                 if published {
@@ -8964,6 +8963,7 @@ impl PostgresProtocol {
                 &vec![None; param_types.len()],
                 &[],
                 param_types,
+                false,
             ) {
                 Ok(planned) => planned,
                 Err(_) => return DescribedShape::Unknown,
@@ -9369,6 +9369,19 @@ impl PostgresProtocol {
                 Ok(text)
                     if *format == 0
                         && published
+                        && bind_shape::integer_overflow(&stmt_param_types[i], text) =>
+                {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "22003",
+                            &format!("integer out of range for parameter ${}", i + 1),
+                        )
+                        .await;
+                }
+                Ok(text)
+                    if *format == 0
+                        && published
                         && stmt_param_types[i] == PgType::Numeric
                         && !text.contains('\0') =>
                 {
@@ -9430,6 +9443,7 @@ impl PostgresProtocol {
                 &param_values,
                 &param_formats,
                 &stmt_param_types,
+                published,
             )
         } else {
             self.bind_parameters(
@@ -9566,6 +9580,7 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         param_formats: &[i16],
         param_types: &[PgType],
+        published: bool,
     ) -> Result<String> {
         let rendered = self.render_parameters(param_values, param_formats, param_types)?;
         let mut exact = Vec::with_capacity(rendered.len());
@@ -9584,7 +9599,13 @@ impl PostgresProtocol {
         let casts = param_types
             .iter()
             .zip(&exact)
-            .map(|(ty, decimal)| decimal.as_deref().or_else(|| Self::sql_type_of(ty)))
+            .map(|(ty, decimal)| {
+                if published && *ty == PgType::Varchar {
+                    Some("VARCHAR")
+                } else {
+                    decimal.as_deref().or_else(|| Self::sql_type_of(ty))
+                }
+            })
             .collect::<Vec<_>>();
         Ok(substitute_placeholders(query, &rendered, &casts))
     }
@@ -9876,7 +9897,7 @@ impl PostgresProtocol {
                 .await
             }
         {
-            let result = match result {
+            let (result, projection) = match result {
                 Ok(result) => result,
                 Err(msg) => {
                     self.send_relational_error(&msg).await?;
@@ -9885,14 +9906,7 @@ impl PostgresProtocol {
             };
             // This route never sends a RowDescription, so check the shape
             // against Describe here (TD-PGEXT-1).
-            let fields: Vec<FieldDescription> = result
-                .schema
-                .columns
-                .iter()
-                .map(|c| {
-                    FieldDescription::new(&c.name, super::relational_pipeline::pg_type_for(&c.ty))
-                })
-                .collect();
+            let fields = projection.fields(&result.schema);
             if let Some(mismatch) = self.described_shape_mismatch(&fields) {
                 return Err(anyhow::Error::new(DescribeMismatch(mismatch)));
             }

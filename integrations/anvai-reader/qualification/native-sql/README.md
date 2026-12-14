@@ -40,8 +40,10 @@ it to its template. Each suite must be complete.
    operators, and the pinned AnvaiReader for published scans. A fallback
    earns no native credit.
 4. The runner compares row multiplicity, values and ordering with ties.
-   Exact numbers use decimal arithmetic. Floating point comparisons allow
-   `1e-9` absolute and relative tolerance. The receipt, SQL, columns,
+   Integer and decimal reference fields use decimal arithmetic. A floating
+   Arrow reference uses `1e-9` absolute and relative tolerance even for a
+   native NUMERIC. The PostgreSQL comparison uses planned output types.
+   The receipt, SQL, columns,
    binary, binding file, plans and original outputs are checked again by
    offline replay. These hashes detect drift within the local experiment.
    They do not authenticate an untrusted report.
@@ -193,6 +195,16 @@ replace a provider version or an authenticated snapshot during a read.
 Recreating the fixture can generate fresh UUIDs. Compare content hashes
 only between runs over the same publication. The export may succeed with
 incomplete comparisons. Check the four `strict` flags separately.
+
+Each live block includes `arrow_comparisons`. The one-based output
+positions in `numeric_with_float_reference` identify native NUMERIC
+fields compared to approximate Arrow answers. Repeated field names are
+safe because positions are taken from the corresponding wire description.
+`numeric_without_postgres_match` counts those positions with no successful
+second PostgreSQL check. `unclassified` lists missing descriptions or
+missing references. A strict match establishes agreement under the
+reference comparison policy. It cannot establish exact decimal equality
+against a floating-point oracle.
 
 ## Interpret the counters
 

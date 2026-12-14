@@ -142,6 +142,20 @@ fn unalias_mut(mut e: &mut Expr) -> &mut Expr {
     e
 }
 
+fn mean_argument(mut e: &Expr) -> Option<&Expr> {
+    while let Expr::Alias(a) = e {
+        e = &a.expr;
+    }
+    let args = match e {
+        Expr::AggregateFunction(f) if f.func.inner().is::<Average>() => &f.params.args,
+        Expr::WindowFunction(f) if matches!(&f.fun,datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(fun) if fun.inner().is::<Average>()) => {
+            &f.params.args
+        }
+        _ => return None,
+    };
+    args.first()
+}
+
 fn companion(e: &mut Expr, sources: &Sources<'_>) -> Result<Option<Companion>> {
     use datafusion::logical_expr::{WindowFunctionDefinition as W, expr_fn::when};
     let (func, args, distinct) = match unalias_mut(e) {
@@ -231,6 +245,9 @@ fn pack(
     let mut arithmetic = false;
     for e in exprs.iter() {
         arithmetic |= arithmetic_inputs(e, input.schema(), &mut needs)?;
+        if let Some(arg) = mean_argument(e) {
+            dependencies(arg, input.schema(), &mut needs)?;
+        }
     }
     let (child, provided) = lower((**input).clone(), &needs, names)?;
     *input = Arc::new(child);
@@ -248,7 +265,30 @@ fn pack(
             }
         }
     }
+    // Aggregate values can have a fixed Arrow scale and a smaller SQL
+    // display scale. Use the existing reducers to retain the maximum
+    // non-null scale alongside the sum and count, without a second scan.
+    let mut means = BTreeMap::new();
+    for i in off..width {
+        if schema.field(i).data_type() != &OUTPUT || mean_argument(&exprs[i - off]).is_none() {
+            continue;
+        }
+        let Some([mut sum, count]) = numeric::mean_parts(unalias_mut(&mut exprs[i - off])) else {
+            continue;
+        };
+        let Some(Companion::Maximum(scale)) = companion(&mut sum, &sources)? else {
+            continue;
+        };
+        let ids = [names.next(), names.next(), names.next()];
+        exprs[i - off] = sum.alias(ids[0].clone());
+        exprs.push(count.alias(ids[1].clone()));
+        exprs.push(scale.alias(ids[2].clone()));
+        means.insert(i, ids);
+    }
     for &i in wanted {
+        if means.contains_key(&i) {
+            continue;
+        }
         if schema.field(i).data_type() != &OUTPUT {
             continue;
         }
@@ -278,7 +318,9 @@ fn pack(
         extra.insert(i, output.len());
         output.push(display.alias(names.next()));
     }
-    let needs_projection = !extra.is_empty() || (window && !provided.is_empty());
+    let needs_projection =
+        !means.is_empty() || !extra.is_empty() || (window && !provided.is_empty());
+    let original = schema.clone();
     let plan = match reduction {
         Reduction::Group(a) => {
             LogicalPlan::Aggregate(Aggregate::try_new(a.input, a.group_expr, a.aggr_expr)?)
@@ -288,6 +330,18 @@ fn pack(
             w.input,
         )?),
     };
+    for (i, ids) in means {
+        let [sum, count, scale] = ids.map(|s| Expr::Column(Column::new_unqualified(s)));
+        let value = numeric::scaled_mean(plan.schema(), sum, scale, count)?;
+        if wanted.contains(&i) {
+            let display = numeric::rebind(&value, plan.schema(), |_| Ok(None), true)?
+                .ok_or_else(unknown_scale)?;
+            extra.insert(i, output.len());
+            output.push(display.alias(names.next()));
+        }
+        let (q, field) = original.qualified_field(i);
+        output[i] = value.alias_qualified(q.cloned(), field.name().clone());
+    }
     if needs_projection {
         Ok((project(plan, output)?, extra))
     } else {
@@ -506,6 +560,12 @@ fn arithmetic_inputs(e: &Expr, schema: &DFSchema, needs: &mut Need) -> Result<bo
                 dependencies(v, schema, needs)?;
             }
         }
+        if let Expr::Cast(c) = part
+            && c.field.data_type().is_string()
+        {
+            arithmetic = true;
+            dependencies(&c.expr, schema, needs)?;
+        }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(arithmetic)
@@ -553,7 +613,15 @@ fn union_all(
 }
 
 fn rewrite(e: Expr, sources: &Sources<'_>, names: &mut Names) -> Result<Transformed<Expr>> {
-    e.transform_up(|e| {
+    e.transform_up(|mut e| {
+        if let Expr::Cast(c) = &mut e
+            && c.field.data_type().is_string()
+            && c.expr.get_type(sources.schema)? == OUTPUT
+            && let Some(display) = sources.bind(&c.expr, names)?
+        {
+            *c.expr = super::display_text::format(*c.expr.clone(), display);
+            return Ok(Transformed::yes(e));
+        }
         if let Some(bound) = numeric::rebind(&e, sources.schema, |v| sources.bind(v, names), false)?
         {
             Ok(Transformed::yes(bound))
@@ -668,7 +736,10 @@ pub(super) fn bind(plan: LogicalPlan) -> Result<LogicalPlan> {
             .extend(p.schema().fields().iter().map(|f| f.name().clone()));
         for expr in p.expressions() {
             expr.apply(|e| {
-                if numeric::operands(e).is_some() {
+                if numeric::operands(e).is_some()
+                    || mean_argument(e).is_some()
+                    || matches!(e,Expr::Cast(c) if c.field.data_type().is_string())
+                {
                     needed = true;
                 }
                 Ok(TreeNodeRecursion::Continue)

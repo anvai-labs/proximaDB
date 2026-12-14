@@ -71,6 +71,17 @@ pub(super) fn validate(plan: &LogicalPlan) -> Result<()> {
                     Expr::AggregateFunction(f) if !aggregate(f.func.name(), f.params.distinct) => {
                         Some(f.func.name())
                     }
+                    // The compiled evaluator hides a LEAD/LAG default from
+                    // its argument list. A wide default can fill the entire
+                    // partition. Decline it until it has a reservation.
+                    Expr::WindowFunction(f)
+                        if matches!(f.fun.name(), "lead" | "lag")
+                            && f.params.args.len() > 2 && matches!(node, LogicalPlan::Window(w)
+                                if datafusion::logical_expr::ExprSchemable::get_type(part, w.input.schema())
+                                    .ok().is_none_or(|ty| super::budget::variable(&ty))) =>
+                    {
+                        Some(f.fun.name())
+                    }
                     Expr::WindowFunction(f)
                         if !aggregate(f.fun.name(), f.params.distinct)
                             && !matches!(
