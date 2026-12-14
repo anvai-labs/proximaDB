@@ -10,6 +10,7 @@ description = "Pure filesystem abstraction (FileSystem/FilesystemFile traits + v
 
 [dependencies]
 async-trait.workspace = true
+bytes = "1.5"
 chrono.workspace = true
 proximadb-kernel.workspace = true
 serde.workspace = true

@@ -501,6 +501,18 @@ impl HttpConnector for MeteringHttpConnector {
     }
 }
 
+/// Wrap the GCS JSON client's existing connection pool. The JSON media path
+/// needs the raw generation and 206 span, which the high-level SDK discards.
+pub fn metered_gcs_media_client(client: reqwest::Client, endpoint: &str) -> Option<HttpClient> {
+    Some(HttpClient::new(MeteringHttpService {
+        inner: HttpClient::new(client),
+        provider: MeteredProvider::Gcs,
+        storage: Authority::from_url_str(endpoint)?,
+        sink: MeterSinkSource::Installed,
+        strict: strict_unscoped_from_env(),
+    }))
+}
+
 #[derive(Debug)]
 struct MeteringHttpService {
     inner: HttpClient,
@@ -552,6 +564,12 @@ impl MeteringHttpService {
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        crate::conditional::guarded(req, |req| self.meter(req)).await
+    }
+}
+
+impl MeteringHttpService {
+    async fn meter(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let Some(sink) = self.sink.resolve() else {
             return self.send(req).await;
         };

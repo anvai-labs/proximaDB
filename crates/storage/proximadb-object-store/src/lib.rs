@@ -29,6 +29,7 @@ use object_store::{
 use proximadb_kernel::error::StorageError;
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 
+pub mod conditional;
 #[cfg(any(test, feature = "fake-provider"))]
 pub mod fake_provider;
 pub mod meter_owner_store;

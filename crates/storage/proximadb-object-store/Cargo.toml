@@ -23,7 +23,9 @@ object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 async-trait.workspace = true
 # `http_body::Body` for the byte-counting response body (ADR-100 D2 `bytes_in`).
 http-body = "1"
-http = { version = "1", optional = true }
+http = "1"
+humantime = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 bytes = "1.5"
 futures.workspace = true
 url = "2"
@@ -40,10 +42,9 @@ azure = ["object_store/azure"]
 gcp = ["object_store/gcp"]
 # ADR-100: the in-process fake provider (an `HttpConnector` that answers S3- and
 # Azure-shaped requests). Test support only; enabled by dev-dependencies.
-fake-provider = ["dep:http"]
+fake-provider = []
 
 [dev-dependencies]
-http = "1"
 tempfile.workspace = true
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "time"] }
 

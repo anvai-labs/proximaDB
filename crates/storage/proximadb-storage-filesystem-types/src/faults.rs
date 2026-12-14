@@ -161,6 +161,13 @@ crate::forward_filesystem_impl! {
             }
             self.inner.read(path).await
         }
+        async fn read_pinned_range(&self, request: crate::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+            if let Some(error) = self.read_fault(request.pin().path()) {
+                return Err(error);
+            }
+            self.inner.read_pinned_range(request).await
+        }
+
         async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
             if let Some(error) = self.read_fault(path) {
                 return Err(error);

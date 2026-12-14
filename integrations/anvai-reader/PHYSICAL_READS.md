@@ -6,7 +6,9 @@ The ProximaDB operator supplies the authorized run and forwards Arrow
 batches. Keep portable IO in the embedded reader build. PostgreSQL,
 embedded callers and ProximaDB must be able to use it without linking
 one another. The current recorded cloud routes are direct S3 and REST
-with S3 storage. Azure and GCS below are proposed integration targets.
+with S3 storage. The ProximaDB filesystem and Parquet reader now offer
+conditional S3, Azure and GCS reads. Enrolling this transport in the
+embedded reader and qualifying Azure and GCS through PGWire remain open.
 
 ## Reuse boundaries
 
@@ -19,6 +21,7 @@ flowchart TD
     D --> S[Reader signed S3 transport]
     D --> L[Reader local directory]
     D -. proposed host adapter .-> F[ProximaDB FileSystem conditional reads]
+    Y[Opt-in ProximaDB Parquet scan] --> F
     F --> B[Existing cloud clients]
     X[Ordinary ProximaDB Parquet and PAX reads] --> H[Existing filesystem and its cache policy]
     H --> B
@@ -41,15 +44,54 @@ flowchart TD
   establish the identity of the bytes consumed. Keep these operations
   out of the mutable-key path.
 * Give one layer ownership of decoded inventory and one layer ownership
-  of data ranges per scan. For a reader-owned range cache, the proposed
-  filesystem capability passes through the existing grant, metering,
-  encryption and fault-injection decorators while bypassing path-only
-  retention. No second SSD spool, prefetcher or byte cache. For a future
+  of data ranges per scan. The ProximaDB capability passes through
+  counting and fault injection and bypasses path-only retention. A
+  decorator without proven support, including encryption, refuses the
+  request. Never unwrap it to get at the underlying store. For a future
   host-owned cache, disable reader range retention and require equal
   identity, probe, cancellation and eviction guarantees. Inventory has
   its own budget and always precedes query-specific pruning.
 
-## A narrow optional capability
+## ProximaDB conditional read contract
+
+After checking access and resolving a trusted publication, supply the
+authorized filesystem handle and a [PinnedObject](../../crates/storage/proximadb-storage-filesystem-types/src/pinned.rs)
+to `FileSystemParquetReader::new_pinned`. The handle owns the account,
+endpoint and credentials. The pin carries the object URI, published
+length and an opaque quoted ETag or positive GCS generation. Construct
+a new reader per authorized scan. A pin does not confer access.
+
+* The pin fixes the size. An unrelated footer passed to `with_metadata`
+  is ignored. The reader reuses a validated footer within the scan.
+  Any failed conditional read invalidates the scan and its clones,
+  including their cached footers. Restart with fresh authorization and
+  a new reader. The host still owns revocation and cancellation.
+* The factory's gap, maximum merged bytes, growth budget and concurrency
+  limits apply to Parquet waves. Without a factory policy, use the
+  instance plan and decode concurrency. Each merged response owns its
+  buffer. The returned `Bytes` slices share it until the last reference
+  drops. A small slice can keep a larger allocation alive. This claim
+  covers slicing only. There is no additional disk cache or prefetch.
+* [S3 and Azure](../../crates/storage/proximadb-object-store/src/conditional.rs)
+  use the existing provider store, signing, retry policy and meter. The
+  standard SDK connector follows redirects internally. Each client lazily
+  opens one additional HTTP pool for guarded GETs with redirects, implicit
+  HTTP retries and transparent decoding disabled. Unsupported custom
+  proxy, trust and default-header settings fail closed. A retry must
+  repeat the guarded range. A changed suffix is refused before dispatch.
+  Reject keys the ordinary SDK path constructor rewrites, including
+  tilde and non-ASCII keys, until raw-key semantics agree across verbs.
+* [GCS](../../src/storage/persistence/filesystem/gcs_store.rs) reuses
+  the JSON client and credential source. A metered media GET exposes the
+  status, byte interval and generation together. The object name occupies
+  one escaped path component. The server may ignore the precondition,
+  so an absent, ambiguous or different generation fails the read.
+* Provider accounting observes dispatched attempts, including denials.
+  The filesystem counter sees successful physical ranges and bytes,
+  including merged gaps. Counting logical slices again would double bill.
+  Cache hits and authorization decisions remain the scan owner's concern.
+
+## Embedded adapter requirements
 
 Define a conditional range contract at the embedded reader boundary.
 Implement it on the ProximaDB side with an adapter over the enrolled
@@ -114,7 +156,44 @@ any bytes. This emulator cannot qualify server-side enforcement of the
 GCS precondition. These observations do not test the hosted services
 or establish Azure or GCS support in the native reader.
 
-## Acceptance before enabling another provider
+## ProximaDB Parquet verification
+
+The [loopback tests](../../src/storage/persistence/filesystem/parquet_async_reader/tests/pinned_wire.rs)
+write a unique nested key in each disposable bucket. They obtain a fixture
+identity at publication, compare every decoded Arrow value, then change
+the first four bytes without changing object length. They check separate
+stale single and batched reads, read the new bytes with a fresh pin,
+delete the object and retry. The publication lookup is outside the scan.
+
+| Local fixture | Rows matched | Object bytes | Old pin, single and batch | Fresh pin | After delete |
+| --- | ---: | ---: | --- | --- | --- |
+| Garage 1.1.0 | 10,000 | 228,463 | Both refused | `DIFF` | Refused |
+| Azurite | 10,000 | 228,463 | Both refused | `DIFF` | Refused |
+| fake-gcs-server | 10,000 | 228,463 | Both refused | `DIFF` | Refused |
+
+Run the first two commands without cloud accounts. Local socket tests
+require loopback access. For the third command, use disposable emulators
+on `http://127.0.0.1:<port>` with the following settings.
+
+| Fixture | Required environment and setup |
+| --- | --- |
+| Garage | `AWS_ENDPOINT`, `AWS_REGION`, temporary `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, existing bucket in `PROXIMADB_PINNED_TEST_BUCKET` |
+| Azurite | `AZURITE_BLOB_STORAGE_URL` without the account path, default emulator account, existing `proximadb-test` container |
+| fake-gcs-server | `PROXIMADB_GCS_ENDPOINT`, anonymous mode, existing `proximadb-test` bucket |
+
+```sh
+cargo test --locked -p proximadb-storage-filesystem-types -p proximadb-object-store --all-targets
+cargo test --locked --features cloud-full --lib storage::persistence::filesystem::
+PROXIMADB_FS_READ_RANGES_COALESCE_GAP=64 \
+PROXIMADB_FS_READ_RANGES_GROWTH_BYTES=4096 \
+PROXIMADB_READ_RANGES_INFLIGHT=4 \
+cargo test --locked --features cloud-full --lib '::pinned_wire::' -- --ignored --nocapture --test-threads=1
+```
+
+These checks cover the ProximaDB filesystem and Parquet path. They
+establish neither hosted service latency nor a new native SQL route.
+
+## Acceptance before enabling another provider in AnvaiReader
 
 Run one contract suite across cold, hot, disk, eviction, restart and
 disabled-cache cases. Include equal-length replacement, missing and

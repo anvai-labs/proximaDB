@@ -25,7 +25,7 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreScheme;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
-use object_store::client::{HttpConnector, ReqwestConnector};
+use object_store::client::HttpConnector;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::path::Path;
 use proximadb_kernel::error::StorageError;
@@ -100,7 +100,7 @@ impl ProviderStoreOptions {
         let inner: Arc<dyn HttpConnector> = self
             .connector
             .clone()
-            .unwrap_or_else(|| Arc::new(ReqwestConnector::default()));
+            .unwrap_or_else(|| Arc::new(crate::conditional::ProviderConnector));
         let sink = match &self.sink {
             Some(sink) => MeterSinkSource::Explicit(sink.clone()),
             None => MeterSinkSource::Installed,
