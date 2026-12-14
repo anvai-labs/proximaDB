@@ -1152,3 +1152,167 @@ async fn cancellation_and_scalar_cardinality_keep_typed_causes() {
         assert_eq!(error.downcast_ref::<NativeFailure>(), Some(&cause));
     }
 }
+
+#[tokio::test]
+async fn result_labels_follow_sql_syntax_for_both_description_and_rows() {
+    for (sql, want) in [
+        (
+            "SELECT substr('abcd',1,2), substring('abcd' FROM 2 FOR 2) FROM t",
+            vec!["substr", "substring"],
+        ),
+        (
+            "SELECT avg(k),avg(amount),sum(k),sum(amount),count(*) FROM t",
+            vec!["avg", "avg", "sum", "sum", "count"],
+        ),
+        (
+            "SELECT t.k, amount+1, amount/2.0, \"amount\" AS \"Original\", 7::int,cast(k as int) FROM t",
+            vec!["k", "?column?", "?column?", "Original", "int4", "k"],
+        ),
+        (
+            "SELECT round(avg(k),2),sum(k)/3 AS n FROM t UNION ALL SELECT avg(amount),sum(amount) FROM t",
+            vec!["round", "n"],
+        ),
+        (
+            "SELECT a.*, k+1 FROM (SELECT k,amount FROM t) a LIMIT 1",
+            vec!["k", "amount", "?column?"],
+        ),
+    ] {
+        let source = Arc::new(Source::default());
+        let fields = describe(
+            sql,
+            vec![(
+                "t".into(),
+                Arc::new(datafusion::catalog::empty::EmptyTable::new(source.schema())),
+            )],
+        )
+        .await
+        .unwrap();
+        let names = |s: &SchemaRef| {
+            s.fields()
+                .iter()
+                .map(|f| f.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&fields), want, "{sql}");
+        let q = plan(&source, sql).await.unwrap();
+        assert_eq!(names(&q.schema()), want);
+        let out = q.run(Limits::default()).await.unwrap();
+        for batch in out.batches {
+            assert_eq!(names(&batch.schema()), want);
+        }
+    }
+}
+
+#[tokio::test]
+async fn untyped_projection_widths_do_not_change_positional_ordering() {
+    let source = Arc::new(Source::default());
+    let q = plan(
+        &source,
+        "SELECT 0 AS g, 1 AS b, amount AS n FROM t ORDER BY 3 DESC LIMIT 1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(q.schema().field(0).data_type(), &DataType::Int32);
+    assert_eq!(q.schema().field(1).data_type(), &DataType::Int32);
+    let out = q.run(Limits::default()).await.unwrap();
+    assert_eq!(
+        out.batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        99
+    );
+}
+
+#[tokio::test]
+async fn exact_statistics_cover_masks_nulls_and_high_offset_inputs() {
+    let result = decimal_row(
+        "SELECT stddev_samp(amount), stddev_pop(amount),
+        variance(amount), var_pop(amount), stddev(amount+9007199254740992),
+        stddev(cast(amount AS DECIMAL(8,2))*0.01),
+        stddev_samp(amount) filter (where amount<99) AS sample_trimmed,
+        stddev_pop(amount) filter (where amount<99) AS pop_trimmed FROM t",
+    )
+    .await;
+    assert_eq!(
+        result,
+        [
+            "40.3732584763726991",
+            "36.1109401705355769",
+            "1630",
+            "1304",
+            "40.3732584763726991",
+            "0.4037325847637269914",
+            "3.6514837167011074",
+            "3.1622776601683793"
+        ]
+        .map(|x| Some(x.to_string()))
+    );
+    let result=decimal_row("SELECT stddev(k) FILTER(WHERE k IS NULL),var_samp(k) FILTER(WHERE amount=5),
+        stddev_pop(k) FILTER(WHERE amount=5),var_pop(k) FILTER(WHERE k IS NULL) FROM t GROUP BY amount>0").await;
+    assert_eq!(result, [None, None, Some("0".to_string()), None]);
+    assert_eq!(
+        decimal_row("SELECT stddev(amount) OVER () FROM t LIMIT 1").await,
+        [Some("40.3732584763726991".to_owned())]
+    );
+    let p = plan(
+        &Arc::new(Source::default()),
+        "SELECT stddev(amount),stddev(k::double precision) FROM t",
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.schema().field(0).data_type(), &numeric::OUTPUT);
+    assert_eq!(p.schema().field(1).data_type(), &DataType::Float64);
+}
+
+#[tokio::test]
+async fn exact_aggregate_arithmetic_preserves_scale_across_derived_tables() {
+    for sql in [
+        "SELECT stddev_samp(amount)/avg(amount),avg(amount)/7 FROM t",
+        "SELECT d/m,m/7 FROM (SELECT stddev(amount) d,avg(amount) m FROM t GROUP BY amount>0) s WHERE d/m>1",
+        "WITH s AS (SELECT stddev(amount) d,avg(amount) m FROM t) SELECT d/m,m/7 FROM s",
+    ] {
+        assert_eq!(
+            decimal_row(sql).await,
+            ["1.4953058694952852", "3.8571428571428571"].map(|x| Some(x.to_string())),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        decimal_row("SELECT d/m FROM (SELECT stddev(amount)*1.000 d,avg(amount) m FROM t) s").await,
+        [Some("1.4953058694952851519".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn derived_scale_preserves_zero_and_explicit_precision() {
+    let r = decimal_row("SELECT (avg(0)+7)/3, (stddev_pop(0)+7)/3, (0.00/1000+7)/3 FROM t").await;
+    assert_eq!(
+        r,
+        [
+            "2.33333333333333333333",
+            "2.3333333333333333",
+            "2.33333333333333333333"
+        ]
+        .map(|x| Some(x.to_owned()))
+    );
+    let r =
+        decimal_row("SELECT (v+7)/3 FROM (SELECT CAST(0 AS DECIMAL(38,24)) AS v FROM t LIMIT 1) s")
+            .await;
+    assert_eq!(r, [Some("2.333333333333333333333333".to_owned())]);
+    let r = decimal_row("SELECT (m+7)/3 FROM (SELECT avg(0) AS m FROM t) s").await;
+    assert_eq!(r, [Some("2.33333333333333333333".to_owned())]);
+}
+
+#[tokio::test]
+async fn hidden_scale_never_affects_visibility_or_group_keys() {
+    let q=plan(&Arc::new(Source::default()),"SELECT * FROM (SELECT avg(amount) m, stddev(amount) d, 1 AS __px_private_scale_12 FROM t GROUP BY amount>0) s WHERE d/m>1 ORDER BY d/m").await.unwrap();
+    assert_eq!(q.schema().fields().len(), 3);
+    let out = q.run(Limits::default()).await.unwrap();
+    assert_eq!(out.receipt.scans, 1);
+    assert_eq!(out.batches[0].num_columns(), 3);
+    assert_eq!(out.batches[0].num_rows(), 1);
+    assert_eq!(decimal_row("SELECT d/m FROM (SELECT avg(amount) FILTER(WHERE k IS NULL) m, stddev(amount) FILTER(WHERE k IS NULL) d FROM t) x").await,[None]);
+}

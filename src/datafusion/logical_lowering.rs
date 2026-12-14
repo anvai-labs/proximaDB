@@ -39,6 +39,7 @@ use proximadb_relational_types::{BinaryOp as RBinOp, Expr as RExpr, UnaryOp as R
 
 #[cfg(feature = "native-sql-tiles")]
 mod published;
+pub(crate) mod result_labels;
 mod set_operations;
 #[cfg(feature = "native-sql-tiles")]
 pub(crate) use published::read_only_plan;

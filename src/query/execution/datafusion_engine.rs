@@ -1857,21 +1857,9 @@ pub(crate) mod constant_select {
         }
     }
 
-    /// The first `SELECT` of a set operation: its leftmost operand, past
-    /// parenthesised wrappers. A loop, not a recursion: the spine of a set
-    /// operation is as long as the statement has operands.
-    fn leftmost_select(mut body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Select> {
-        use sqlparser::ast::SetExpr;
-
-        loop {
-            match body {
-                SetExpr::Select(select) => return Some(select),
-                SetExpr::SetOperation { left, .. } => body = left,
-                SetExpr::Query(query) => body = query.body.as_ref(),
-                _ => return None,
-            }
-        }
-    }
+    use crate::datafusion::logical_lowering::result_labels::{
+        leftmost_select, result_identifier, select_name,
+    };
 
     /// A FROM-less SELECT the engine refused because two of its columns derive
     /// one name, written again so that it plans, with the names PostgreSQL gives
@@ -1880,14 +1868,6 @@ pub(crate) mod constant_select {
         sql: String,
         /// One name per result column, in order.
         columns: Vec<String>,
-    }
-
-    fn result_identifier(ident: &sqlparser::ast::Ident) -> String {
-        if ident.quote_style.is_some() {
-            ident.value.clone()
-        } else {
-            ident.value.to_ascii_lowercase()
-        }
     }
 
     /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
@@ -1901,29 +1881,6 @@ pub(crate) mod constant_select {
     /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
     /// error. `None` where the text is not one query with a `SELECT` first.
     fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
-        use sqlparser::ast::{DataType, Expr, ObjectNamePart, SelectItem};
-
-        /// The name PostgreSQL gives the type a column is cast to.
-        fn type_name(data_type: &DataType) -> String {
-            match data_type.to_string().as_str() {
-                "INT" | "INTEGER" | "INT4" => "int4",
-                "SMALLINT" | "INT2" => "int2",
-                "BIGINT" | "INT8" => "int8",
-                "REAL" | "FLOAT4" => "float4",
-                "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => "float8",
-                "BOOLEAN" => "bool",
-                "CHARACTER VARYING" | "VARCHAR" => "varchar",
-                "CHARACTER" | "CHAR" => "bpchar",
-                "TIMESTAMP WITH TIME ZONE" => "timestamptz",
-                "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => "timestamp",
-                "TIME WITH TIME ZONE" => "timetz",
-                "TIME" | "TIME WITHOUT TIME ZONE" => "time",
-                "DECIMAL" | "DEC" | "NUMERIC" => "numeric",
-                other => return other.to_lowercase(),
-            }
-            .to_string()
-        }
-
         let mut statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
                 .ok()?;
@@ -1933,16 +1890,7 @@ pub(crate) mod constant_select {
         let select = leftmost_select(&query.body)?;
         let mut columns = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
-            let name = match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(result_identifier(alias)),
-                SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
-                    Some(ObjectNamePart::Identifier(name)) => Some(result_identifier(name)),
-                    _ => None,
-                },
-                SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
-                SelectItem::UnnamedExpr(_) => Some("?column?".to_string()),
-                _ => None,
-            }?;
+            let name = select_name(item)?;
             columns.push(name);
         }
         if !alias_unnamed_in_set_expr(&mut query.body) {

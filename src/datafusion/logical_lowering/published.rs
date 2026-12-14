@@ -1,6 +1,7 @@
 //! Preflight and type rules for the opt-in PostgreSQL published-table dialect.
 //! Keep syntax checks ahead of SQL lowering and normalize typed comparison
 //! keys ahead of optimization. Both protocol paths use this same entry point.
+use super::result_labels::Labels;
 use super::set_operations::{parse_plan, partition_key};
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
@@ -10,8 +11,13 @@ use datafusion::sql::sqlparser::ast::{self, Query, VisitorMut};
 use std::ops::ControlFlow;
 
 /// Prepare a query without invoking DDL, DML, COPY or another physical engine.
-pub(crate) async fn read_only_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan> {
-    normalize_order(parse_plan(ctx, sql, true).await?)
+pub(crate) async fn read_only_plan(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<(LogicalPlan, Labels)> {
+    let mut labels = Labels::default();
+    let plan = parse_plan(ctx, sql, true, |stmt| labels.capture(stmt)).await?;
+    Ok((normalize_order(plan)?, labels))
 }
 
 // An Arrow total-order key distinguishes +0 from -0. SQL orders these as
@@ -76,9 +82,45 @@ fn normalize_order(plan: LogicalPlan) -> Result<LogicalPlan> {
 // a lock or sample from an ordinary scan if the SQL planner discarded it.
 pub(super) struct PublishedClauses;
 
+// PostgreSQL starts integer constants at INT4 when they fit.
+// Normalize value positions before finding a common type. Leave
+// explicit casts, ORDER/GROUP ordinals, LIMIT and frame bounds
+// alone. SUM(INT4) is BIGINT whereas SUM(BIGINT) is NUMERIC.
+fn integer_literal(value: &mut ast::Expr) {
+    let integral = match value {
+        ast::Expr::Value(v) => {
+            matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
+        }
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => matches!(expr.as_ref(),ast::Expr::Value(v)
+                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
+        _ => false,
+    };
+    if integral {
+        *value = ast::Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(value.clone()),
+            data_type: ast::DataType::Integer(None),
+            format: None,
+        };
+    }
+}
+
 impl VisitorMut for PublishedClauses {
     type Break = &'static str;
 
+    fn post_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<Self::Break> {
+        for item in &mut select.projection {
+            if let ast::SelectItem::UnnamedExpr(value)
+            | ast::SelectItem::ExprWithAlias { expr: value, .. } = item
+            {
+                integer_literal(value);
+            }
+        }
+        ControlFlow::Continue(())
+    }
     fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<Self::Break> {
         use ast::{GroupByExpr, JoinConstraint, JoinOperator as J};
         let (GroupByExpr::All(modifiers) | GroupByExpr::Expressions(_, modifiers)) =
@@ -191,31 +233,6 @@ impl VisitorMut for PublishedClauses {
             }
             _ => {}
         }
-        // PostgreSQL starts integer constants at INT4 when they fit.
-        // Normalize value positions before finding a common type. Leave
-        // explicit casts, ORDER/GROUP ordinals, LIMIT and frame bounds
-        // alone. SUM(INT4) is BIGINT whereas SUM(BIGINT) is NUMERIC.
-        fn arm(value: &mut ast::Expr) {
-            let integral = match value {
-                ast::Expr::Value(v) => {
-                    matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
-                }
-                ast::Expr::UnaryOp {
-                    op: ast::UnaryOperator::Minus,
-                    expr,
-                } => matches!(expr.as_ref(),ast::Expr::Value(v)
-                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
-                _ => false,
-            };
-            if integral {
-                *value = ast::Expr::Cast {
-                    kind: ast::CastKind::Cast,
-                    expr: Box::new(value.clone()),
-                    data_type: ast::DataType::Integer(None),
-                    format: None,
-                };
-            }
-        }
         match expr {
             ast::Expr::Case {
                 conditions,
@@ -223,17 +240,17 @@ impl VisitorMut for PublishedClauses {
                 ..
             } => {
                 for branch in conditions {
-                    arm(&mut branch.result);
+                    integer_literal(&mut branch.result);
                 }
                 if let Some(value) = else_result {
-                    arm(value);
+                    integer_literal(value);
                 }
             }
             ast::Expr::Function(fun) => {
                 if let ast::FunctionArguments::List(list) = &mut fun.args {
                     for arg in &mut list.args {
                         if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) = arg {
-                            arm(value);
+                            integer_literal(value);
                         }
                     }
                 }
@@ -248,8 +265,8 @@ impl VisitorMut for PublishedClauses {
                     | ast::BinaryOperator::Modulo,
                 right,
             } => {
-                arm(left);
-                arm(right);
+                integer_literal(left);
+                integer_literal(right);
             }
             _ => {}
         }

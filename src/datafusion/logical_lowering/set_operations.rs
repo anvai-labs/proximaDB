@@ -261,7 +261,7 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         return ctx.sql(sql).await;
     }
 
-    ctx.execute_logical_plan(parse_plan(ctx, sql, false).await?)
+    ctx.execute_logical_plan(parse_plan(ctx, sql, false, |_| {}).await?)
         .await
 }
 
@@ -269,6 +269,7 @@ pub(super) async fn parse_plan(
     ctx: &SessionContext,
     sql: &str,
     query_only: bool,
+    before_lowering: impl FnOnce(&ast::Statement),
 ) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
@@ -286,6 +287,7 @@ pub(super) async fn parse_plan(
         inner = &mut explain.statement;
     }
     if let Statement::Statement(stmt) = inner {
+        before_lowering(stmt);
         #[cfg(feature = "native-sql-tiles")]
         if query_only
             && let ControlFlow::Break(reason) = stmt.visit(&mut super::published::PublishedClauses)

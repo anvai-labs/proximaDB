@@ -2,7 +2,10 @@
 //! Accumulation, partial merges, filter masks and sliding retractions stay
 //! with the same kernels as the logical planner. No second scan is needed.
 
-use super::numeric::{OUTPUT, SCALE, divide};
+use super::{
+    numeric::{SCALE, quotient},
+    scales::Format,
+};
 use arrow_array::{Array, ArrayRef, BooleanArray, Decimal128Array, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
 use datafusion::{
@@ -18,13 +21,14 @@ use datafusion::{
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct Average(Avg, Signature);
+pub(super) struct Average(Avg, Signature, pub(super) Format);
 
 impl Average {
     pub(super) fn new() -> Self {
         Self(
             Avg::new(),
             Signature::user_defined(datafusion::logical_expr::Volatility::Immutable),
+            Format::Value,
         )
     }
 }
@@ -62,7 +66,7 @@ impl AggregateUDFImpl for Average {
 
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         if args.first().is_some_and(precise) {
-            Ok(OUTPUT)
+            Ok(self.2.output())
         } else {
             self.0.return_type(args)
         }
@@ -72,7 +76,8 @@ impl AggregateUDFImpl for Average {
         self.0.state_fields(args)
     }
 
-    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    fn accumulator(&self, mut args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.2.plain(&mut args);
         let exact = args
             .expr_fields
             .first()
@@ -84,27 +89,29 @@ impl AggregateUDFImpl for Average {
         }
         let acc = self.0.accumulator(args)?;
         if exact {
-            Ok(Box::new(Scalar(acc, Finish::Average)))
+            Ok(Box::new(Scalar(acc, Finish::Average(self.2))))
         } else {
             Ok(acc)
         }
     }
 
-    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+    fn groups_accumulator_supported(&self, mut args: AccumulatorArgs) -> bool {
+        self.2.plain(&mut args);
         self.0.groups_accumulator_supported(args)
     }
 
     fn create_groups_accumulator(
         &self,
-        args: AccumulatorArgs,
+        mut args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
+        self.2.plain(&mut args);
         let exact = args
             .expr_fields
             .first()
             .is_some_and(|f| precise(f.data_type()));
         let acc = self.0.create_groups_accumulator(args)?;
         if exact {
-            Ok(Box::new(Grouped(acc, Finish::Average)))
+            Ok(Box::new(Grouped(acc, Finish::Average(self.2))))
         } else {
             Ok(acc)
         }
@@ -135,7 +142,7 @@ fn wide_output(fields: &[FieldRef], target: &mut FieldRef) -> Option<DataType> {
     Some(output)
 }
 
-fn ordinary_type(
+pub(super) fn ordinary_type(
     types: &[DataType],
     func: &datafusion::logical_expr::AggregateUDF,
 ) -> Result<Vec<DataType>> {
@@ -225,7 +232,7 @@ impl AggregateUDFImpl for CheckedSum {
 
 #[derive(Debug)]
 enum Finish {
-    Average,
+    Average(Format),
     Narrow(DataType),
 }
 
@@ -316,18 +323,22 @@ impl GroupsAccumulator for Grouped {
         if counts.len() != sums.len() {
             return Err(invalid());
         }
-        let mut out = Decimal128Array::builder(counts.len()).with_data_type(OUTPUT);
-        for (count, sum) in counts.iter().zip(sums) {
-            out.append_option(finish(count, sum, sums.scale())?);
-        }
-        Ok(Arc::new(out.finish()))
+        let Finish::Average(format) = self.1 else {
+            return Err(invalid());
+        };
+        format.array(
+            counts
+                .iter()
+                .zip(sums)
+                .map(|(n, sum)| finish(n, sum, sums.scale())),
+        )
     }
 }
 
-fn finish(count: Option<u64>, sum: Option<i128>, scale: i8) -> Result<Option<i128>> {
+fn finish(count: Option<u64>, sum: Option<i128>, scale: i8) -> Result<Option<(i128, i8)>> {
     match (count, sum) {
         (None | Some(0), None | Some(0)) => Ok(None),
-        (Some(n), Some(v)) if n > 0 => divide(v, scale, i128::from(n), 0).map(Some),
+        (Some(n), Some(v)) if n > 0 => quotient(v, scale, i128::from(n), 0).map(Some),
         _ => Err(invalid()),
     }
 }
@@ -368,10 +379,9 @@ impl Accumulator for Scalar {
             }
             _ => return Err(invalid()),
         };
-        Ok(ScalarValue::Decimal128(
-            finish(*count, sum, scale)?,
-            38,
-            SCALE,
-        ))
+        let Finish::Average(format) = self.1 else {
+            return Err(invalid());
+        };
+        format.scalar(finish(*count, sum, scale)?)
     }
 }

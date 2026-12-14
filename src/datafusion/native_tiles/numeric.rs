@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 pub(super) const SCALE: i8 = 24;
 pub(super) const OUTPUT: DataType = DataType::Decimal128(38, SCALE);
-fn overflow() -> DataFusionError {
+pub(super) fn overflow() -> DataFusionError {
     arrow_schema::ArrowError::ArithmeticOverflow(
         "numeric value outside the native decimal envelope".into(),
     )
@@ -45,7 +45,7 @@ fn leading(v: u128, scale: i8) -> (i32, u128) {
     (weight, digit)
 }
 
-fn scale_up(v: i256, n: u32) -> Result<i256> {
+pub(super) fn scale_up(v: i256, n: u32) -> Result<i256> {
     let factor = i256::from_i128(10).checked_pow(n).ok_or_else(overflow)?;
     v.checked_mul(factor).ok_or_else(overflow)
 }
@@ -58,12 +58,9 @@ fn narrow(v: i256) -> Result<i128> {
 
 /// Use PostgreSQL's minimum of 16 significant digits and round halfway
 /// away from zero. Work on magnitudes so a negative divisor is symmetric.
-fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
+pub(super) fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
     if b == 0 {
         return Err(arrow_schema::ArrowError::DivideByZero.into());
-    }
-    if a == 0 {
-        return Ok((0, 0));
     }
     let (wa, da) = leading(a.unsigned_abs(), sa);
     let (wb, db) = leading(b.unsigned_abs(), sb);
@@ -103,6 +100,7 @@ fn decimal_input(t: &DataType) -> Option<DataType> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
     Input,
+    Scaled,
     Divide,
     Multiply,
     Add,
@@ -113,6 +111,7 @@ enum Step {
 struct Arithmetic {
     signature: Signature,
     code: Vec<Step>,
+    display: bool,
     name: String,
 }
 
@@ -124,7 +123,11 @@ impl ScalarUDFImpl for Arithmetic {
         &self.signature
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(OUTPUT)
+        Ok(if self.display {
+            super::scales::DISPLAY
+        } else {
+            OUTPUT
+        })
     }
     fn invoke_with_args(&self, input: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let scalar = input
@@ -144,15 +147,33 @@ impl ScalarUDFImpl for Arithmetic {
         if fields.iter().any(|f| f.len() != len) {
             return Err(overflow());
         }
-        let mut out = Decimal128Array::builder(len).with_data_type(OUTPUT);
+        let mut out = Decimal128Array::builder(len).with_data_type(self.return_type(&[])?);
         let mut stack = Vec::with_capacity(fields.len());
         for row in 0..len {
             let mut values = fields.iter();
             stack.clear();
             for step in &self.code {
-                if *step == Step::Input {
+                if matches!(*step, Step::Input | Step::Scaled) {
                     let a = values.next().ok_or_else(overflow)?;
-                    stack.push(a.is_valid(row).then(|| (a.value(row), a.scale())));
+                    let mut v = a.is_valid(row).then(|| (a.value(row), a.scale()));
+                    if *step == Step::Scaled {
+                        let d = values.next().ok_or_else(overflow)?;
+                        if a.is_valid(row) != d.is_valid(row) {
+                            return Err(overflow());
+                        }
+                        if let Some((value, padded)) = v {
+                            let s = i8::try_from(d.value(row))
+                                .ok()
+                                .filter(|s| (0..=padded).contains(s))
+                                .ok_or_else(overflow)?;
+                            let factor = 10_i128.pow((padded - s) as u32);
+                            if value % factor != 0 {
+                                return Err(overflow());
+                            }
+                            v = Some((value / factor, s));
+                        }
+                    }
+                    stack.push(v);
                     continue;
                 }
                 let rhs = stack.pop().ok_or_else(overflow)?;
@@ -187,7 +208,11 @@ impl ScalarUDFImpl for Arithmetic {
             let [value] = stack.as_slice() else {
                 return Err(overflow());
             };
-            out.append_option(value.map(pad).transpose()?);
+            if self.display {
+                out.append_option(value.map(|(_, s)| i128::from(s)));
+            } else {
+                out.append_option(value.map(pad).transpose()?);
+            }
         }
         let result = out.finish();
         if scalar {
@@ -200,15 +225,58 @@ impl ScalarUDFImpl for Arithmetic {
     }
 }
 
-fn pad((coefficient, scale): (i128, i8)) -> Result<i128> {
+pub(super) fn pad((coefficient, scale): (i128, i8)) -> Result<i128> {
     narrow(scale_up(
         i256::from_i128(coefficient),
         u32::try_from(SCALE - scale).map_err(|_| overflow())?,
     )?)
 }
 
-pub(super) fn divide(a: i128, sa: i8, b: i128, sb: i8) -> Result<i128> {
-    pad(quotient(a, sa, b, sb)?)
+pub(super) fn operands(e: &Expr) -> Option<&[Expr]> {
+    let Expr::ScalarFunction(f) = e else {
+        return None;
+    };
+    f.func
+        .inner()
+        .downcast_ref::<Arithmetic>()
+        .map(|_| f.args.as_slice())
+}
+
+// A planning-only rewrite. Inputs are ordinary fixed-point values unless
+// their producer can also provide the exact display scale for this row.
+pub(super) fn rebind(
+    e: &Expr,
+    schema: &DFSchema,
+    mut find: impl FnMut(&Expr) -> Option<Expr>,
+    display: bool,
+) -> Result<Option<Expr>> {
+    let Expr::ScalarFunction(f) = e else {
+        return Ok(None);
+    };
+    let Some(arithmetic) = f.func.inner().downcast_ref::<Arithmetic>() else {
+        return Ok(None);
+    };
+    let mut args = Vec::new();
+    let mut code = arithmetic.code.clone();
+    let mut operands = f.args.iter();
+    let mut changed = display;
+    for step in &mut code {
+        if matches!(*step, Step::Input | Step::Scaled) {
+            let arg = operands.next().ok_or_else(overflow)?;
+            args.push(arg.clone());
+            if *step == Step::Scaled {
+                args.push(operands.next().ok_or_else(overflow)?.clone());
+            } else if let Some(scale) = find(arg) {
+                args.push(scale);
+                *step = Step::Scaled;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    program(schema, args, code, display).map(Some)
 }
 
 // A padded average alone no longer contains its SQL display scale. When
@@ -270,6 +338,9 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
         }
     }
     code.push(op);
+    program(schema, args, code, false)
+}
+fn program(schema: &DFSchema, args: Vec<Expr>, code: Vec<Step>, display: bool) -> Result<Expr> {
     let types = args
         .iter()
         .map(|e| e.get_type(schema))
@@ -277,7 +348,11 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
     // Distinguish (a / b) / c from a / (b / c) in name-based
     // expression resolution even when all the leaves are identical.
     let mut name = String::from("__px_decimal_");
+    if display {
+        name.push_str("scale_")
+    }
     name.extend(code.iter().map(|s| match s {
+        Step::Scaled => 'p',
         Step::Input => 'v',
         Step::Divide => 'd',
         Step::Multiply => 'm',
@@ -287,6 +362,7 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
     let f = ScalarUDF::from(Arithmetic {
         signature: Signature::exact(types, Volatility::Immutable),
         code,
+        display,
         name,
     });
     Ok(f.call(args))
@@ -326,11 +402,7 @@ impl ExprPlanner for ExactNumbers {
         }
         let op = match expr.op {
             BinaryOperator::Divide => Step::Divide,
-            BinaryOperator::Multiply
-                if (lt == OUTPUT && rt.is_integer()) || (rt == OUTPUT && lt.is_integer()) =>
-            {
-                Step::Multiply
-            }
+            BinaryOperator::Multiply if lt == OUTPUT || rt == OUTPUT => Step::Multiply,
             BinaryOperator::Plus if lt == OUTPUT || rt == OUTPUT => Step::Add,
             BinaryOperator::Minus if lt == OUTPUT || rt == OUTPUT => Step::Subtract,
             _ => return Ok(PlannerResult::Original(expr)),
