@@ -1912,20 +1912,15 @@ pub(super) async fn try_run_select_typed(
     }
 
     if !pinned.is_empty() {
-        if disable_pipeline || relational_abac_required {
-            return Some(Err(
-                "pinned external read is unavailable under the active execution policy".into(),
-            ));
-        }
-        if namespace.is_some_and(|ns| ns != "public")
-            || !tables.is_empty()
-            || unresolved.is_some()
-            || (!explicit_public && names.iter().any(|name| name.contains('.')))
-            || !query_reads_only_bound_relations(query)
-        {
-            return Some(Err(
-                "pinned external reads require only unqualified pinned tables or CTEs".into(),
-            ));
+        if let Err(error) = admit_pinned_query(
+            query,
+            &names,
+            namespace,
+            explicit_public,
+            !tables.is_empty() || unresolved.is_some(),
+            disable_pipeline || relational_abac_required,
+        ) {
+            return Some(Err(error));
         }
         #[cfg(not(feature = "datafusion-integration"))]
         return Some(Err(
@@ -5200,26 +5195,53 @@ pub(super) async fn published_public_inputs(
     dml: &DmlService,
     tenant: Option<&str>,
 ) -> Option<HashMap<String, proximadb_catalog::CatalogTableSchema>> {
-    let bare = public_bare_names(names)?;
+    public_bare_names(names)?;
     crate::query::execution::native_published::current()?;
+    lookup_published_inputs(names, dml, tenant)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Preserve a partial published match even when a missing input comes first.
+/// A literal public namespace always takes precedence over its default alias.
+#[cfg(feature = "native-sql-tiles")]
+async fn lookup_published_inputs(
+    names: &[String],
+    dml: &DmlService,
+    tenant: Option<&str>,
+) -> Result<Option<HashMap<String, proximadb_catalog::CatalogTableSchema>>, String> {
     let mut tables = HashMap::new();
-    for (name, original) in bare.into_iter().zip(names) {
-        if name != original && dml.table_visible_for_tenant(original, tenant).await.ok()? {
-            return None;
-        }
+    let mut incomplete = false;
+    for original in names {
+        let name = match original.strip_prefix("public.") {
+            Some(bare) if !bare.is_empty() && !bare.contains('.') => {
+                match dml.table_visible_for_tenant(original, tenant).await {
+                    Ok(false) => bare,
+                    Ok(true) => original.as_str(),
+                    Err(_) => return Err("0A000: cannot resolve published namespace".into()),
+                }
+            }
+            _ => original.as_str(),
+        };
         if tables.contains_key(name) {
             continue;
         }
-        let table = dml
-            .resolve_relational_schema_exact(name, tenant)
-            .await
-            .ok()?;
-        if !table.storage_layouts.iter().any(is_pinned_external_layout) {
-            return None;
+        match dml.resolve_relational_schema_exact(name, tenant).await {
+            Ok(table) if table.storage_layouts.iter().any(is_pinned_external_layout) => {
+                incomplete |= name.contains('.');
+                tables.insert(name.to_owned(), table);
+            }
+            _ => incomplete = true,
         }
-        tables.insert(name.to_owned(), table);
     }
-    Some(tables)
+    if tables.is_empty() {
+        Ok(None)
+    } else if incomplete {
+        Err("0A000: partial published binding".into())
+    } else {
+        Ok(Some(tables))
+    }
 }
 
 /// Name the exact scoped inputs for the restricted pinned pgwire route.
@@ -5251,6 +5273,73 @@ pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
     names.sort_unstable();
     names.dedup();
     Some(names)
+}
+
+/// The native route must authorize a complete, exact set of published
+/// bindings. Never turn a partial match into a preview of the other tables.
+#[cfg(feature = "native-sql-tiles")]
+pub(super) async fn inspect_published(
+    sql: &str,
+    dml: &DmlService,
+    identity: proximadb_runtime::OwnedPortIdentity,
+    namespace: &str,
+    controls: ExecutionControls,
+    analyze: bool,
+) -> Option<Result<crate::query::execution::native_published::Inspection, String>> {
+    use crate::query::execution::native_published;
+    let host = native_published::current()?;
+    let start = std::time::Instant::now();
+    if let Some(error) = from_less_select_is_too_complex(sql) {
+        return Some(Err(error));
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+    let (names, sql_names) = crate::core::utils::collect_query_binding_names(query);
+    let tenant = identity.tenant_id.as_deref();
+    let tables = match lookup_published_inputs(&sql_names, dml, tenant).await {
+        Ok(Some(tables)) => tables,
+        Ok(None) => return None,
+        Err(error) => return Some(Err(error)),
+    };
+    let explicit_public = public_bare_names(&sql_names).is_some();
+    #[cfg(feature = "abac-policy")]
+    let governed = dml.relational_abac_required(identity.as_borrowed());
+    #[cfg(not(feature = "abac-policy"))]
+    let governed = false;
+    if let Err(error) = admit_pinned_query(
+        query,
+        &names,
+        Some(namespace),
+        explicit_public,
+        false,
+        relational_pipeline_disabled() || governed,
+    ) {
+        return Some(Err(error));
+    }
+    Some(native_published::inspect(host, sql, tables, identity, controls, start, analyze).await)
+}
+
+fn admit_pinned_query(
+    query: &SqlQuery,
+    names: &[String],
+    namespace: Option<&str>,
+    explicit_public: bool,
+    incomplete: bool,
+    disabled: bool,
+) -> Result<(), String> {
+    if disabled {
+        return Err("pinned external read is unavailable under the active execution policy".into());
+    }
+    if namespace.is_some_and(|ns| ns != "public")
+        || incomplete
+        || (!explicit_public && names.iter().any(|name| name.contains('.')))
+        || !query_reads_only_bound_relations(query)
+    {
+        return Err("pinned external reads require only unqualified pinned tables or CTEs".into());
+    }
+    Ok(())
 }
 
 /// Catalog-free `EXPLAIN SELECT` route (shape only). Reports the Volcano/Native route;
@@ -8446,6 +8535,24 @@ mod tests {
         ] {
             assert!(public_bare_names(&names(sql)).is_none(), "{sql}");
         }
+    }
+
+    #[test]
+    fn published_inspection_and_select_share_admission() {
+        let q = parse_query("SELECT k FROM public.t");
+        let names = crate::core::utils::collect_query_binding_names(&q).0;
+        let eligible = |ns, alias, mixed, blocked| {
+            admit_pinned_query(&q, &names, Some(ns), alias, mixed, blocked).is_ok()
+        };
+        assert!(eligible("public", true, false, false));
+        assert!(!eligible("private", true, false, false));
+        assert!(!eligible("public", false, false, false));
+        assert!(!eligible("public", true, true, false));
+        assert!(!eligible("public", true, false, true));
+        let into = parse_query("SELECT k INTO new_table FROM t");
+        assert!(
+            admit_pinned_query(&into, &["t".into()], Some("public"), false, false, false).is_err()
+        );
     }
 
     #[test]

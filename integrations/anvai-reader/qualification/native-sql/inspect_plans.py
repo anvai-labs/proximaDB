@@ -1,0 +1,172 @@
+"""Separate, local PGWire plan controls. Never append to a workload ledger."""
+
+import csv
+import hashlib
+import io
+import json
+import socket
+import struct
+import sys
+from pathlib import Path
+
+from psycopg import pq
+
+from controls import toggle
+from pg_schema import connection
+from runner import Server, port_environment, psql, require
+
+
+def inspect(server, sql, analyze=False):
+    prior = server.receipts.stat().st_size
+    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
+    rc, out, error, _ = psql(server.stock, server.port, prefix + sql, 60)
+    require(rc == 0, f"inspection failed {error[:200]}")
+    header, row = csv.reader(io.StringIO(out.decode()))
+    require(header == ["QUERY PLAN"] and len(row) == 1, "unexpected result schema")
+    report = json.loads(row[0])
+    require(report["compute_route"] == "Native(Published)", "unexpected route")
+    require(report["mode"] == ("analyze" if analyze else "plan"), "incorrect mode")
+    plan = report["plan"]
+    require(plan["version"] == 1 and len(plan["shape_sha256"]) == 64, "bad plan")
+    nodes = plan["nodes"]
+    require(nodes and nodes[0]["parent"] is None, "missing root")
+    for i, n in enumerate(nodes):
+        require(n["id"] == i and (i == 0 or 0 <= n["parent"] < i), "invalid edge")
+        if n["operator"] == "scan":
+            require(n["partitions"] == 1, "unexpected scan partition count")
+    for text in ("private_alias", "s_store_sk", "45187692", "file://", "s3://"):
+        require(text not in row[0], "unexpected disclosure")
+    completed = server.receipts.read_bytes()[prior:].splitlines()
+    if analyze:
+        require(len(completed) == 1, "expected one completion")
+        receipt = json.loads(completed[0])
+        require(receipt["route"] == "native", "non-native completion")
+        require(receipt["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
+        actual = report["actual"]
+        require(actual["receipt"] == receipt["receipt"], "mismatched actuals")
+        require(actual["rows"] == 4 and actual["elapsed_us"] >= 0, "wrong actuals")
+    else:
+        require("actual" not in report and not completed, "plain EXPLAIN ran query")
+    return plan
+
+
+def binary_portal(server, sql, plan):
+    """Execute returns one JSONB row even when the inner SELECT returns four."""
+    def msg(tag, data):
+        return tag + struct.pack("!I", 4 + len(data)) + data
+
+    def responses(stream):
+        while True:
+            head = stream.read(5)
+            require(len(head) == 5, "portal disconnected")
+            tag, length = struct.unpack("!cI", head)
+            require(4 <= length <= 1 << 20, "unbounded response")
+            body = stream.read(length - 4)
+            require(len(body) == length - 4 and tag != b"E", f"portal error {body[:100]!r}")
+            if tag == b"Z":
+                return
+            yield tag, body
+
+    prior = server.receipts.stat().st_size
+    with socket.create_connection(("127.0.0.1", server.port), timeout=30) as client:
+        with client.makefile("rb") as stream:
+            startup = struct.pack("!I", 196608) + b"user\0postgres\0database\0default\0\0"
+            client.sendall(msg(b"", startup))
+            list(responses(stream))
+            parse = b"\0EXPLAIN ANALYZE " + sql.encode() + b"\0\0\0"
+            bind = b"\0\0" + struct.pack("!hhhh", 0, 0, 1, 1)
+            client.sendall(
+                msg(b"P", parse) + msg(b"D", b"S\0") + msg(b"B", bind)
+                + msg(b"D", b"P\0") + msg(b"S", b"")
+            )
+            descriptions = [body for tag, body in responses(stream) if tag == b"T"]
+            require(len(descriptions) == 2, "missing statement or portal description")
+            for fmt, body in enumerate(descriptions):
+                require(body.startswith(b"\0\1QUERY PLAN\0"), "unexpected schema")
+                _, _, oid, _, _, code = struct.unpack("!IhIhih", body[-18:])
+                require((oid, code) == (3802, fmt), "expected JSONB description")
+            require(server.receipts.stat().st_size == prior, "Describe executed a read")
+            client.sendall(msg(b"E", b"\0" + struct.pack("!I", 1)) + msg(b"S", b""))
+            result = list(responses(stream))
+            require([tag for tag, _ in result] == [b"D", b"C"], "unexpected Execute result")
+            row = result[0][1]
+            require(row[:2] == b"\0\1" and row[6] == 1, "binary JSONB version missing")
+            require(struct.unpack("!i", row[2:6])[0] == len(row) - 6, "incorrect length")
+            received = json.loads(row[7:])
+            require(received["actual"]["rows"] == 4 and received["plan"] == plan,
+                    "portal row limit reached the inner query")
+            client.sendall(msg(b"X", b""))
+    receipt, = server.receipts.read_bytes()[prior:].splitlines()
+    require(json.loads(receipt)["receipt"] == received["actual"]["receipt"],
+            "wrong extended receipt")
+
+
+def typed_plan(server):
+    # In text order '2' < '10' is false. With Int32 parameters it is true.
+    sql = b"EXPLAIN ANALYZE SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND $1 < $2"
+    before = server.receipts.stat().st_size
+    with connection(port_environment(server.port)) as conn:
+        answer = conn.exec_params(sql, [b"2", b"10"], [23, 23])
+        require(answer.status == pq.ExecStatus.TUPLES_OK, f"parameter failure {answer.error_message!r}")
+        require(json.loads(answer.get_value(0, 0))["actual"]["rows"] == 4,
+                "bound integer comparison used text semantics")
+        overflow = conn.exec_params(sql, [b"2147483648", b"10"], [23, 23])
+        require(overflow.status == pq.ExecStatus.FATAL_ERROR
+                and overflow.error_field(pq.DiagnosticField.SQLSTATE) == b"22003",
+                "bound integer overflow must fail before execution")
+    require(len(server.receipts.read_bytes()[before:].splitlines()) == 1,
+            "wrong completion count for prepared parameters")
+
+
+def refusals(server, child, sql):
+    before = server.receipts.stat().st_size
+    with connection(port_environment(server.port)) as conn:
+        def deny(statement, state):
+            result = conn.exec_(statement.encode())
+            require(result.status == pq.ExecStatus.FATAL_ERROR
+                    and result.error_field(pq.DiagnosticField.SQLSTATE) == state,
+                    f"unexpected response for {statement[:80]}: {result.error_message[:140]!r}")
+
+        for malformed in ("ANALYZESELECT 1 FROM store", "(ANALYZE nope) " + sql):
+            deny("EXPLAIN " + malformed, b"42601")
+        for name in ("store", "public.store"):
+            for pair in (f"{name} CROSS JOIN absent_relation", f"absent_relation CROSS JOIN {name}"):
+                for prefix in ("EXPLAIN ", "EXPLAIN ANALYZE "):
+                    deny(prefix + "SELECT * FROM " + pair, b"0A000")
+        disabled = conn.exec_(("EXPLAIN (ANALYZE off) " + sql).encode())
+        require(disabled.status == pq.ExecStatus.TUPLES_OK
+                and json.loads(disabled.get_value(0, 0))["mode"] == "plan", "analyze off")
+        toggle(server, child, False)
+        try:
+            for prefix in ("EXPLAIN ", "EXPLAIN ANALYZE "):
+                deny(prefix + sql, b"42501")
+        finally:
+            toggle(server, child, True)
+        restored = conn.exec_(("EXPLAIN " + sql).encode())
+        require(restored.status == pq.ExecStatus.TUPLES_OK, "grant restoration failed")
+    require(server.receipts.stat().st_size == before, "control ran query")
+
+
+def run(root, output, binary, stock):
+    output.mkdir()
+    server = Server(root, output, binary, 1, stock)
+    sql = "SELECT s_store_sk AS private_alias FROM store WHERE s_store_sk < 5"
+    with server.running() as child:
+        plan = inspect(server, sql)
+        require(inspect(server, sql, True) == plan, "physical shape changed")
+        require(inspect(server, sql.replace("< 5", "< 45187692")) == plan, "literal leaked")
+        require(inspect(server, sql.replace("FROM store", "FROM public.store")) == plan,
+                "different public alias")
+        both = inspect(server, f"WITH x AS ({sql}) SELECT * FROM x UNION ALL SELECT * FROM x")
+        scans = [n for n in both["nodes"] if n["operator"] == "scan"]
+        require(len(scans) == 2 and all(n["hint_offered"] for n in scans), "CTE scans")
+        require(any(n["operator"] == "union_all" and n["partitions"] == 2
+                    for n in both["nodes"]), "missing union partitions")
+        binary_portal(server, sql, plan)
+        refusals(server, child, sql)
+        typed_plan(server)
+    print("Native inspection passed including psql, binary portal and typed refusals")
+
+
+if __name__ == "__main__":
+    run(*map(Path, sys.argv[1:]))

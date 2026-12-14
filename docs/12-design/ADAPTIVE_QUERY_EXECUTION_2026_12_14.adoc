@@ -113,7 +113,6 @@ The baseline predates the separate PGWire name and OID gate.
 These local counts measure opportunity. Neither an offered hint nor a
 small final result measures object-store savings.
 
-[[layers]]
 [[plan-evidence]]
 == Native plan evidence and scheduling contract
 
@@ -126,7 +125,8 @@ physical design for opt-in native published SQL.
 
 On develop `6cf0f1f11` the planner targets one partition and each
 `NativeScanTile` reports one. The scheduler pulls batches, drains UNION
-children in order and finishes a join build before probing. The local
+children in order and finishes a join build before probing. UNION ALL can
+advertise the sum of child partitions while still draining them serially. The local
 host's six Tokio workers, the Garage limit of four manifest validations
 and capacity for two outstanding batches are three independent controls.
 None measures simultaneous SQL compute. The final batch collector retains
@@ -296,6 +296,7 @@ predictions, predefined non-inferiority bounds and isolated canaries.
 Disable and roll back independently on any new wrong answer, privilege
 failure, hidden fallback, missing evidence, or budget regression.
 
+[[layers]]
 == Separate the building blocks
 
 ....

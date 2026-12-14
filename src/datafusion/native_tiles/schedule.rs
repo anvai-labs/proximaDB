@@ -1,6 +1,8 @@
 //! Bind only complete physical regions. Keep the stream pull-driven so
 //! LIMIT, cancellation and errors release every outstanding source.
 
+pub(super) mod profile;
+
 use super::{Limits, Output, Receipt, scan::NativeScanTile};
 use arrow::compute::{filter_record_batch, take};
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};

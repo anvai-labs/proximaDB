@@ -4241,7 +4241,7 @@ impl PostgresProtocol {
         }
 
         if upper.starts_with("EXPLAIN") {
-            return self.execute_explain(query).await;
+            return self.execute_explain(query, controls).await;
         }
 
         if let Some(tables) = parse_truncate_tables(query) {
@@ -4907,7 +4907,29 @@ impl PostgresProtocol {
         self.flush_write_buffer().await
     }
 
-    async fn execute_explain(&mut self, query: &str) -> Result<()> {
+    async fn send_select_explanation(
+        &mut self,
+        explanation: &impl serde::Serialize,
+        analyze: bool,
+    ) -> Result<()> {
+        let json = serde_json::to_string_pretty(explanation)?;
+        let fields = [FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
+        self.send_row_description(&fields).await?;
+        self.send_data_row(&[&json]).await?;
+        self.send_command_complete(if analyze {
+            "EXPLAIN ANALYZE"
+        } else {
+            "EXPLAIN"
+        })
+        .await
+    }
+
+    async fn execute_explain(
+        &mut self,
+        query: &str,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        controls: ExecutionControls,
+    ) -> Result<()> {
         // TD-SPINE-6 round 3 (MED-1): the ONE shared EXPLAIN parser. pgwire's
         // private copy substring-matched "ANALYZE" in the option list, so
         // `EXPLAIN (ANALYZE off) INSERT …` EXECUTED the write; invalid option
@@ -4938,15 +4960,49 @@ impl PostgresProtocol {
             // PATH B queries, not just the route. EXPLAIN ANALYZE additionally executes
             // the (read-only) plan and reports measured rows + elapsed. Falls back to
             // route-only disclosure when no DmlService is available.
-            // TD-064: resolve EXPLAIN's schema/plan under the connection tenant.
-            let explain_tenant = self.pgwire_resolve_read_tenant().await;
-            // TD-ABAC-10b: EXPLAIN ANALYZE executes, so carry the exact whole
-            // session identity used by normal SELECT execution.
-            let session_identity = self.session.read().await.identity.clone();
-            let explain_identity = session_identity
-                .as_ref()
-                .map(proximadb_runtime::PortIdentity::from)
-                .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&explain_tenant));
+            let caller = self.select_identity().await;
+            #[cfg(feature = "native-sql-tiles")]
+            if let Some(dml) = self.dml_service.as_ref() {
+                let namespace = self.session.read().await.current_schema();
+                // The portal limit counts EXPLAIN rows (always one), not
+                // rows inside the instrumented SELECT. Keep hard error caps.
+                let mut controls = controls;
+                if controls.prepared_statement
+                    && matches!(controls.row_limit_mode, RowLimitMode::Truncate)
+                {
+                    controls.max_rows = None;
+                }
+                if let Some(outcome) = Box::pin(super::relational_pipeline::inspect_published(
+                    inner_query,
+                    dml,
+                    caller.clone(),
+                    &namespace,
+                    controls,
+                    is_analyze,
+                ))
+                .await
+                {
+                    return match outcome {
+                        Ok(profile) => self.send_select_explanation(&profile, is_analyze).await,
+                        Err(message) => {
+                            // The engine or reader error may contain a private
+                            // URI or expression. Only propagate its classification.
+                            let code = super::relational_pipeline::split_coded_error(&message)
+                                .map(|(code, _)| code)
+                                .unwrap_or_else(|| {
+                                    if message.contains("query execution was cancelled") {
+                                        "57014"
+                                    } else {
+                                        "0A000"
+                                    }
+                                });
+                            self.send_error("ERROR", code, "native published inspection failed")
+                                .await
+                        }
+                    };
+                }
+            }
+            let explain_identity = caller.as_borrowed();
             let routing = match self.dml_service.clone() {
                 Some(dml) if is_analyze => {
                     crate::network::postgres::relational_pipeline::explain_analyze_select_with_catalog(
@@ -4969,18 +5025,7 @@ impl PostgresProtocol {
                 ),
             };
             return match routing {
-                Ok(explanation) => {
-                    let json = serde_json::to_string_pretty(&explanation)?;
-                    let fields = vec![FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
-                    self.send_row_description(&fields).await?;
-                    self.send_data_row(&[&json]).await?;
-                    let tag = if is_analyze {
-                        "EXPLAIN ANALYZE"
-                    } else {
-                        "EXPLAIN"
-                    };
-                    self.send_command_complete(tag).await
-                }
+                Ok(explanation) => self.send_select_explanation(&explanation, is_analyze).await,
                 Err(error) => {
                     self.send_error(
                         "ERROR",
@@ -8657,6 +8702,30 @@ impl PostgresProtocol {
                 FieldDescription::new(&column, PgType::Text),
                 PgType::Text,
             )]);
+        }
+        // The extended protocol suppresses RowDescription during Execute.
+        // This describes the outer result only. Never bind inputs at Parse.
+        if upper.starts_with("EXPLAIN")
+            && let Ok(Some((_, inner))) = crate::query::sql_frontend::parse_explain_kind(query)
+            && starts_as_select_or_with(&inner.trim_start().to_ascii_uppercase())
+        {
+            let fields = vec![(
+                FieldDescription::new("QUERY PLAN", PgType::Jsonb),
+                PgType::Jsonb,
+            )];
+            // Keep the inner SELECT's typed parameter rules at Parse and
+            // revalidation at Bind, including range checks. Its result
+            // columns never replace the outer JSONB description.
+            #[cfg(feature = "native-sql-tiles")]
+            if crate::query::execution::native_published::current().is_some() {
+                match Box::pin(self.describe_select_shape(inner, param_types, supplied)).await {
+                    DescribedShape::Published(_) => return DescribedShape::Published(fields),
+                    refused @ (DescribedShape::PublishedDeclined
+                    | DescribedShape::Indeterminate(_)) => return refused,
+                    _ => {}
+                }
+            }
+            return DescribedShape::Fields(fields);
         }
         match crate::network::postgres::pgvector_params::described_result_fields(query) {
             Ok(fields) if !fields.is_empty() => {

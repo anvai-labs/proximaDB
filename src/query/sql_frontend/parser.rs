@@ -68,11 +68,19 @@ pub fn parse_explain_kind(query: &str) -> Result<Option<(bool, &str)>> {
     if !upper.starts_with("EXPLAIN") {
         return Ok(None);
     }
+    let after_keyword = |text: &str| {
+        if text.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
+            return Err(anyhow!("expected a complete EXPLAIN keyword"));
+        }
+        Ok(())
+    };
+    after_keyword(&trimmed["EXPLAIN".len()..])?;
     let mut rest = trimmed["EXPLAIN".len()..].trim_start();
     let mut is_analyze = false;
 
     if rest.to_ascii_uppercase().starts_with("ANALYZE") {
         is_analyze = true;
+        after_keyword(&rest["ANALYZE".len()..])?;
         rest = rest["ANALYZE".len()..].trim_start();
     } else if rest.starts_with('(') {
         let mut depth = 0usize;
@@ -4734,6 +4742,17 @@ mod parse_explain_kind_tests {
 
     /// Round 3 (L1): every PostgreSQL Boolean spelling, quoted or not, any
     /// case — truthy executes, falsy plans only.
+    #[test]
+    fn parse_explain_kind_requires_whole_keywords() {
+        for sql in [
+            "EXPLAINANALYZE SELECT 1",
+            "EXPLAIN ANALYZESELECT 1",
+            "EXPLAIN ANALYZEINSERT INTO t VALUES (1)",
+        ] {
+            assert!(parse_explain_kind(sql).is_err(), "{sql}");
+        }
+    }
+
     #[test]
     fn parse_explain_kind_accepts_postgres_boolean_spellings() {
         for truthy in ["on", "TRUE", "1", "yes", "Y", "t", "'on'", "\"True\""] {

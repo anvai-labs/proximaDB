@@ -146,6 +146,51 @@ After both SF1 suites pass, run `prepare_scale tpcds 10` and
 the executable changes. Give each new binary a separate output directory.
 Never concatenate successful rows from multiple binaries.
 
+## Inspect a published plan through PostgreSQL clients
+
+On an opt-in server with a published host attached, use the same enrolled
+caller and catalog as SELECT. In the isolated SF1 fixture, try these as
+separate statements.
+
+```sql
+EXPLAIN SELECT s_store_sk FROM store WHERE s_store_sk < 5;
+EXPLAIN ANALYZE SELECT s_store_sk FROM store WHERE s_store_sk < 5;
+```
+
+The outer result has one `QUERY PLAN` JSONB field. `compute_route` identifies
+`Native(Published)`. In `plan` mode the server checks the binding and prepares
+the query without opening an input stream. In `analyze` mode it consumes the
+same prepared object once and returns an `actual` object with output rows,
+elapsed microseconds through row conversion and the aggregate receipt.
+Timing excludes planning and outbound delivery. The portal's row count
+limits this one JSONB row. The inner read retains the host limits.
+
+`plan.version` is 1. `plan.nodes` is the physical tree in preorder with
+zero-based IDs, parent IDs, operator families and advertised partitions.
+Scans include a field count and `hint_offered`. A hint can still be
+declined. A union can advertise multiple partitions while the scheduler
+drains its children serially. `plan.shape_sha256` hashes the compact JSON
+tuple of version and ordered nodes. Literals, SQL, table names and private
+paths are excluded. Different queries can share it. Use it to compare
+shapes only. It cannot identify a bound snapshot, grant or execution.
+An inspection over 4,096 nodes fails before the first scan. Ordinary SELECT
+does not generate this profile.
+
+For a separate control outside the workload ledger, use the variables
+defined above and a fresh output directory.
+
+```sh
+"$py" inspect_plans.py "$run/tpcds" "$run/plan-controls" "$binary" "$STOCK19"
+```
+
+This exercises simple psql, binary extended Describe and one-row Execute,
+repeated inputs, mixed-binding refusals, malformed options, live grant
+revocation and recovery. A reader grant is checked again on every attempt.
+The local `--plan` tool remains a separate developer preview and can contain
+literals. Keep it private. See the
+[plan evidence gates](../../../../docs/10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc)
+for durable attempts, per-node timings and policy evaluation.
+
 ## Distinguish a reference timeout from a native failure
 
 `oracle.py` preserves every reference attempt and exits unsuccessfully

@@ -80,6 +80,24 @@ and transfer cost. Demonstrate attempt fencing and no duplicate output
 on worker loss. A canary does not enable distributed scheduling.
 |===
 
+== Gate A implementation scope
+
+The feature implementation gives the PGWire and embedded callers the
+same redacted version 1 occurrence tree. The shape digest is reproducible
+from the ordered node list. Plain inspection and one-shot analyzed reads
+share binding, limits and the scheduler. Use the
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#inspect-a-published-plan-through-postgresql-clients[inspection controls].
+The public profile is bounded to 4,096 nodes. The fixed schema for the
+outer PGWire result is independent of whether the caller will be admitted.
+It contains no input names or privileges. Do not treat a successful
+Describe as evidence of a grant.
+
+The digest deliberately groups queries with different parameters. Private
+bound identity, task spans and audit recovery remain in B. A pre-existing
+hostless external route can still choose another executor. A strict
+require-native session setting and wider hosted policy coverage remain
+separate gates. Do not claim those from the qualification host.
+
 == Pickup instructions
 
 . Read the tracker and the linked design. Fetch develop, check existing
