@@ -47,11 +47,14 @@ jobs:
     name: Native SQL tiles and PGWire contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Match the dev-test cache writer in ci.yml. Setting CARGO_BUILD_JOBS here
+    # changes the rust-cache key before setup restores dependencies.
     env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,9 +82,18 @@ jobs:
           sudo chmod 600 /mnt/swapfile-native
           sudo mkswap /mnt/swapfile-native
           sudo swapon /mnt/swapfile-native
+          free -h
+          df -h / /mnt
+      - name: Test PGWire translator
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p proximadb-pgwire-translator
       - name: Test opt-in plans, native execution and transport
+        # The root lib-test build shares the unit lane's memory constraints.
+        # Serialize compilation while retaining both nextest workers.
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: |
-          cargo test --locked -p proximadb-pgwire-translator
           cargo nextest run --locked -p proximadb --lib --features native-sql-tiles \
             --profile unit --test-threads=2 \
             -E 'test(datafusion::native_tiles) | test(datafusion::logical_lowering) | test(network::postgres::protocol::) | test(network::postgres::relational_pipeline::tests) | test(query::execution::datafusion_engine::constant_select::tests)'
