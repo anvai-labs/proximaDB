@@ -138,7 +138,7 @@ fn owned<F: std::future::Future>(
     OWNER.scope(Arc::new(name.to_string()), fut)
 }
 
-mod conditional;
+mod conditional_tests;
 
 #[tokio::test]
 async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_without_a_sink() {

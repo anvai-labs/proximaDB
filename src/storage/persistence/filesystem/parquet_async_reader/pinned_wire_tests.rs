@@ -44,7 +44,7 @@ async fn published_pin(fs: &dyn FileSystem, path: &str, size: u64) -> PinnedObje
 
 async fn check(fs: Arc<dyn FileSystem>, root: &str) {
     let path = format!("{root}/conditional/{}.parquet", uuid::Uuid::new_v4());
-    let (mut bytes, expected) = super::sample_parquet();
+    let (mut bytes, expected) = super::tests::sample_parquet();
     let size = bytes.len() as u64;
     fs.write_if_absent(&path, &bytes, None).await.unwrap();
     let pin = published_pin(fs.as_ref(), &path, size).await;
@@ -88,7 +88,7 @@ async fn check(fs: Arc<dyn FileSystem>, root: &str) {
 #[ignore = "needs a disposable S3 emulator and bucket on loopback"]
 async fn pinned_s3() {
     use crate::storage::persistence::filesystem::aws_s3::{AwsS3Config, AwsS3FileSystem};
-    let bucket = env::var("PROXIMADB_PINNED_TEST_BUCKET").unwrap();
+    let bucket = env::var("PROXIMADB_S3_TEST_BUCKET").unwrap();
     let fs = AwsS3FileSystem::new(AwsS3Config {
         region: env::var("AWS_REGION").unwrap(),
         endpoint_url: Some(endpoint("AWS_ENDPOINT")),

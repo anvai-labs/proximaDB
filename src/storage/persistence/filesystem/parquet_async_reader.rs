@@ -294,11 +294,11 @@ impl AsyncFileReader for FileSystemParquetReader {
     }
 }
 
+#[cfg(all(test, feature = "aws", feature = "azure", feature = "gcp"))]
+mod pinned_wire_tests;
+
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "aws", feature = "azure", feature = "gcp"))]
-    mod pinned_wire;
-
     use super::*;
     use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     use arrow::array::{Int64Array, StringArray};
@@ -313,7 +313,7 @@ mod tests {
     const ROWS: i64 = 10_000;
     const ROW_GROUP: usize = 1_000;
 
-    fn sample_parquet() -> (Vec<u8>, RecordBatch) {
+    pub(super) fn sample_parquet() -> (Vec<u8>, RecordBatch) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8, true),

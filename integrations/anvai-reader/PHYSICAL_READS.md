@@ -162,7 +162,7 @@ or establish Azure or GCS support in the native reader.
 
 ## ProximaDB Parquet verification
 
-The [loopback tests](../../src/storage/persistence/filesystem/parquet_async_reader/tests/pinned_wire.rs)
+The [loopback tests](../../src/storage/persistence/filesystem/parquet_async_reader/pinned_wire_tests.rs)
 write a unique nested key in each disposable bucket. They obtain a fixture
 identity at publication, compare every decoded Arrow value, then change
 the first four bytes without changing object length. They check separate
@@ -181,7 +181,7 @@ on `http://127.0.0.1:<port>` with the following settings.
 
 | Fixture | Required environment and setup |
 | --- | --- |
-| Garage | `AWS_ENDPOINT`, `AWS_REGION`, temporary `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, existing bucket in `PROXIMADB_PINNED_TEST_BUCKET` |
+| Garage | `AWS_ENDPOINT`, `AWS_REGION`, temporary `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, existing bucket in `PROXIMADB_S3_TEST_BUCKET` |
 | Azurite | `AZURITE_BLOB_STORAGE_URL` without the account path, default emulator account, existing `proximadb-test` container |
 | fake-gcs-server | `PROXIMADB_GCS_ENDPOINT`, anonymous mode, existing `proximadb-test` bucket |
 
@@ -191,7 +191,7 @@ cargo test --locked --features cloud-full --lib storage::persistence::filesystem
 PROXIMADB_FS_READ_RANGES_COALESCE_GAP=64 \
 PROXIMADB_FS_READ_RANGES_GROWTH_BYTES=4096 \
 PROXIMADB_READ_RANGES_INFLIGHT=4 \
-cargo test --locked --features cloud-full --lib '::pinned_wire::' -- --ignored --nocapture --test-threads=1
+cargo test --locked --features cloud-full --lib '::pinned_wire_tests::' -- --ignored --nocapture --test-threads=1
 ```
 
 These checks cover the ProximaDB filesystem and Parquet path. They
