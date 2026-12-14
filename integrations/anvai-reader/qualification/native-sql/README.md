@@ -164,6 +164,11 @@ same prepared object once and returns an `actual` object with output rows,
 elapsed microseconds through row conversion and the aggregate receipt.
 Timing excludes planning and outbound delivery. The portal's row count
 limits this one JSONB row. The inner read retains the host limits.
+Describe reports the outer JSONB schema. The inner query determines
+parameter types. A parameterized prepared inspection that changes
+binding mode after a search path or catalog change fails with `0A000`.
+Prepare it again under the intended path. Invalid `FORMAT` and `SERIALIZE`
+values fail with `42601` before execution. The profile always uses JSONB.
 
 `plan.version` is 1. `plan.nodes` is the physical tree in preorder with
 zero-based IDs, parent IDs, operator families and advertised partitions.
@@ -184,7 +189,8 @@ defined above and a fresh output directory.
 ```
 
 This exercises simple psql, binary extended Describe and one-row Execute,
-repeated inputs, mixed-binding refusals, malformed options, live grant
+repeated inputs, digest recomputation, parenthesized unions, changed search
+paths, integer bounds, mixed-binding refusals, malformed options, live grant
 revocation and recovery. A reader grant is checked again on every attempt.
 The local `--plan` tool remains a separate developer preview and can contain
 literals. Keep it private. See the

@@ -5285,6 +5285,7 @@ pub(super) async fn inspect_published(
     namespace: &str,
     controls: ExecutionControls,
     analyze: bool,
+    compatible_binding: bool,
 ) -> Option<Result<crate::query::execution::native_published::Inspection, String>> {
     use crate::query::execution::native_published;
     let host = native_published::current()?;
@@ -5303,6 +5304,12 @@ pub(super) async fn inspect_published(
         Ok(None) => return None,
         Err(error) => return Some(Err(error)),
     };
+    // An ordinary Bind may have rendered int4 values as quoted text.
+    // Never re-interpret that SQL as a typed published statement, even
+    // after a search_path change between Bind and Execute.
+    if !compatible_binding {
+        return Some(Err("0A000:published inspection requires reprepare".into()));
+    }
     let explicit_public = public_bare_names(&sql_names).is_some();
     #[cfg(feature = "abac-policy")]
     let governed = dml.relational_abac_required(identity.as_borrowed());

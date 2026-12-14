@@ -16,7 +16,7 @@ from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
 
-def inspect(server, sql, analyze=False):
+def inspect(server, sql, analyze=False, rows=4):
     prior = server.receipts.stat().st_size
     prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
     rc, out, error, _ = psql(server.stock, server.port, prefix + sql, 60)
@@ -29,6 +29,8 @@ def inspect(server, sql, analyze=False):
     plan = report["plan"]
     require(plan["version"] == 1 and len(plan["shape_sha256"]) == 64, "bad plan")
     nodes = plan["nodes"]
+    material = json.dumps([plan["version"], nodes], separators=(",", ":")).encode()
+    require(hashlib.sha256(material).hexdigest() == plan["shape_sha256"], "shape digest drift")
     require(nodes and nodes[0]["parent"] is None, "missing root")
     for i, n in enumerate(nodes):
         require(n["id"] == i and (i == 0 or 0 <= n["parent"] < i), "invalid edge")
@@ -44,7 +46,7 @@ def inspect(server, sql, analyze=False):
         require(receipt["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
         actual = report["actual"]
         require(actual["receipt"] == receipt["receipt"], "mismatched actuals")
-        require(actual["rows"] == 4 and actual["elapsed_us"] >= 0, "wrong actuals")
+        require(actual["rows"] == rows and actual["elapsed_us"] >= 0, "wrong actuals")
     else:
         require("actual" not in report and not completed, "plain EXPLAIN ran query")
     return plan
@@ -118,6 +120,35 @@ def typed_plan(server):
             "wrong completion count for prepared parameters")
 
 
+def changed_namespace(server):
+    """A named statement parsed off the native route cannot inherit it at Execute."""
+    sql = b"EXPLAIN ANALYZE SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND $1 < $2"
+    before = server.receipts.stat().st_size
+    with connection(port_environment(server.port)) as conn:
+        def path(name):
+            result = conn.exec_(b"SET search_path TO " + name)
+            require(result.status == pq.ExecStatus.COMMAND_OK, "failed to set path")
+            require(conn.exec_(b"SHOW search_path").get_value(0, 0) == name, "wrong path")
+
+        path(b"other")
+        parsed = conn.prepare(b"other_path", sql, [23, 23])
+        require(parsed.status == pq.ExecStatus.COMMAND_OK, "failed to prepare off route")
+        path(b"public")
+        for value in (b"2", b"2147483648"):
+            result = conn.exec_prepared(b"other_path", [value, b"10"])
+            require(result.status == pq.ExecStatus.FATAL_ERROR
+                    and result.error_field(pq.DiagnosticField.SQLSTATE) == b"0A000",
+                    "reprepare required after parameter binding mode changed")
+        parsed = conn.prepare(b"public_path", sql, [23, 23])
+        require(parsed.status == pq.ExecStatus.COMMAND_OK, "failed to prepare on route")
+        path(b"other")
+        result = conn.exec_prepared(b"public_path", [b"2", b"10"])
+        require(result.status == pq.ExecStatus.FATAL_ERROR
+                and result.error_field(pq.DiagnosticField.SQLSTATE) == b"0A000",
+                "published parameters changed route")
+    require(before == server.receipts.stat().st_size, "changed path ran query")
+
+
 def refusals(server, child, sql):
     before = server.receipts.stat().st_size
     with connection(port_environment(server.port)) as conn:
@@ -127,7 +158,8 @@ def refusals(server, child, sql):
                     and result.error_field(pq.DiagnosticField.SQLSTATE) == state,
                     f"unexpected response for {statement[:80]}: {result.error_message[:140]!r}")
 
-        for malformed in ("ANALYZESELECT 1 FROM store", "(ANALYZE nope) " + sql):
+        for malformed in ("ANALYZESELECT 1 FROM store", "(ANALYZE nope) " + sql,
+                          "(ANALYZE, FORMAT bogus) " + sql, "(ANALYZE, SERIALIZE bogus) " + sql):
             deny("EXPLAIN " + malformed, b"42601")
         for name in ("store", "public.store"):
             for pair in (f"{name} CROSS JOIN absent_relation", f"absent_relation CROSS JOIN {name}"):
@@ -162,9 +194,13 @@ def run(root, output, binary, stock):
         require(len(scans) == 2 and all(n["hint_offered"] for n in scans), "CTE scans")
         require(any(n["operator"] == "union_all" and n["partitions"] == 2
                     for n in both["nodes"]), "missing union partitions")
+        parenthesized = f"({sql}) UNION ALL {sql}"
+        require(inspect(server, parenthesized) ==
+                inspect(server, parenthesized, True, rows=8), "set operation shape drift")
         binary_portal(server, sql, plan)
         refusals(server, child, sql)
         typed_plan(server)
+        changed_namespace(server)
     print("Native inspection passed including psql, binary portal and typed refusals")
 
 

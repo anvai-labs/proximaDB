@@ -242,6 +242,11 @@ ordering, limits, schema versions, input identity, manifest and deletes,
 optimizer flags, statistics, engine, reader and policy revision. Keep
 tenant-scoped opaque references externally. Bind fresh grants even on a
 warm cache hit. Reject stale or mismatched enrollment before opening data.
+For parameterized PGWire inspection, retain the binding mode from Parse
+through Bind and compare it to the actual route at Execute. If name
+resolution would change typed parameters into ordinary substituted text
+or the reverse, require a new Parse (SQLSTATE `0A000`). Use the same
+inner query classifier for Describe and Execute, including set operations.
 Do not store normalized SQL or digest guesses in an unscoped log.
 * Every admitted or refused attempt needs a tenant, query, attempt, policy,
 planned and actual route, revisions, admission result and terminal status.

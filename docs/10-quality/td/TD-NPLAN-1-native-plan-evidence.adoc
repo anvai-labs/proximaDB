@@ -91,7 +91,11 @@ link:../../../integrations/anvai-reader/qualification/native-sql/README.md#inspe
 The public profile is bounded to 4,096 nodes. The fixed schema for the
 outer PGWire result is independent of whether the caller will be admitted.
 It contains no input names or privileges. Do not treat a successful
-Describe as evidence of a grant.
+Describe as evidence of a grant. The boundary tests count the root
+and every child occurrence, including shared inputs. Recompute the
+digest independently. Exercise a named statement across a search path
+change in both directions. Reject a changed parameter binding mode
+before opening the reader, including when an integer would overflow.
 
 The digest deliberately groups queries with different parameters. Private
 bound identity, task spans and audit recovery remain in B. A pre-existing

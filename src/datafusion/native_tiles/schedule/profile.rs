@@ -101,3 +101,22 @@ pub(in crate::datafusion::native_tiles) fn profile(root: &Plan) -> Result<PlanPr
         nodes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{EmptyExec, UnionExec};
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn inspection_counts_the_root_and_every_occurrence_against_the_limit() {
+        let leaf: Plan = Arc::new(EmptyExec::new(Arc::new(arrow_schema::Schema::empty())));
+        let at_limit = UnionExec::try_new(vec![leaf.clone(); MAX_NODES - 1]).unwrap();
+        assert_eq!(profile(&at_limit).unwrap().nodes.len(), MAX_NODES);
+        let too_many = UnionExec::try_new(vec![leaf; MAX_NODES]).unwrap();
+        assert!(matches!(
+            profile(&too_many),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+    }
+}

@@ -30,6 +30,9 @@ exposing any plan. Keep Describe metadata-only. Reuse the same preparation,
 schema check, tile classifier and cancellation policy for inspection and
 execution. A required native route must decline if unavailable. Never
 retry a denied or failed native request through a different engine.
+For prepared inspections preserve the parameter binding mode on the
+portal. A live catalog lookup can invalidate that choice, but cannot
+reinterpret already substituted text. Require a fresh Parse on drift.
 . *Separate identities.* A redacted, versioned shape identifies an ordered
 tree of operator occurrences for comparison. A change of literal can leave
 this shape unchanged. Assign distinct occurrence IDs even to repeated

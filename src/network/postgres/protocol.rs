@@ -1651,8 +1651,19 @@ struct PreparedStatement {
     describe_error: Option<String>,
 }
 
+/// How the text was produced. Bound text has already lost the original
+/// parameter types. A new catalog lookup cannot change its binding rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgQueryOrigin {
+    Client,
+    TranslatedShow,
+    PublishedBind,
+    OrdinaryParameters,
+}
+
 /// Portal - a bound statement ready for execution
 struct Portal {
+    origin: PgQueryOrigin,
     /// Statement name this portal was bound from
     #[allow(dead_code)]
     statement_name: String,
@@ -4047,7 +4058,12 @@ impl PostgresProtocol {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
-        self.execute_query_with_controls(query, ExecutionControls::default(), from_show)
+        let origin = if from_show {
+            PgQueryOrigin::TranslatedShow
+        } else {
+            PgQueryOrigin::Client
+        };
+        self.execute_query_with_controls(query, ExecutionControls::default(), origin)
             .await
     }
 
@@ -4094,7 +4110,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         mut controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -4108,8 +4124,7 @@ impl PostgresProtocol {
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
-        let execution =
-            Box::pin(self.execute_query_with_controls_inner(query, controls, from_show));
+        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls, origin));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -4127,7 +4142,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
@@ -4209,7 +4224,9 @@ impl PostgresProtocol {
         // Handle SHOW commands converted to SELECT, and the other one-value
         // queries drivers send. Describe reports the same column from the same
         // parse-tree classifier, so both protocols agree.
-        if let Some((single, column)) = Self::single_value(query, &upper, from_show) {
+        if let Some((single, column)) =
+            Self::single_value(query, &upper, origin == PgQueryOrigin::TranslatedShow)
+        {
             let value = match single {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
@@ -4241,7 +4258,7 @@ impl PostgresProtocol {
         }
 
         if upper.starts_with("EXPLAIN") {
-            return self.execute_explain(query, controls).await;
+            return self.execute_explain(query, controls, origin).await;
         }
 
         if let Some(tables) = parse_truncate_tables(query) {
@@ -4630,8 +4647,12 @@ impl PostgresProtocol {
                     .to_ascii_uppercase()
                     .starts_with("SELECT")
                 {
-                    Box::pin(self.execute_query_with_controls_inner(&translated, controls, true))
-                        .await
+                    Box::pin(self.execute_query_with_controls_inner(
+                        &translated,
+                        controls,
+                        PgQueryOrigin::TranslatedShow,
+                    ))
+                    .await
                 } else {
                     self.send_error(
                         "ERROR",
@@ -4929,6 +4950,8 @@ impl PostgresProtocol {
         query: &str,
         #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
         controls: ExecutionControls,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         // TD-SPINE-6 round 3 (MED-1): the ONE shared EXPLAIN parser. pgwire's
         // private copy substring-matched "ANALYZE" in the option list, so
@@ -4954,7 +4977,7 @@ impl PostgresProtocol {
         // SELECT route EXPLAIN (course-correction §5 / ADR-004): surface the
         // ComputeScheduler read-route decision as JSON. Additive — does not execute the
         // query. Catalog-free in P0 (routes on query shape).
-        if inner_upper.starts_with("SELECT") || inner_upper.starts_with("WITH") {
+        if starts_as_select_or_with(&inner_upper) {
             // Catalog-aware when a DmlService is available: discloses the planned
             // physical plan (access method, pushdowns, join/agg strategy) for native
             // PATH B queries, not just the route. EXPLAIN ANALYZE additionally executes
@@ -4979,6 +5002,7 @@ impl PostgresProtocol {
                     &namespace,
                     controls,
                     is_analyze,
+                    origin != PgQueryOrigin::OrdinaryParameters,
                 ))
                 .await
                 {
@@ -5001,6 +5025,14 @@ impl PostgresProtocol {
                         }
                     };
                 }
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            if origin == PgQueryOrigin::PublishedBind {
+                // A prepared native inspection must never fall through to
+                // another route if its published binding has disappeared.
+                return self
+                    .send_error("ERROR", "0A000", "published inspection requires reprepare")
+                    .await;
             }
             let explain_identity = caller.as_borrowed();
             let routing = match self.dml_service.clone() {
@@ -9604,6 +9636,13 @@ impl PostgresProtocol {
             })
             .collect();
         let portal = Portal {
+            origin: if published {
+                PgQueryOrigin::PublishedBind
+            } else if !param_values.is_empty() {
+                PgQueryOrigin::OrdinaryParameters
+            } else {
+                PgQueryOrigin::Client
+            },
             result_formats,
             result_types: stmt_field_types,
             result_fields,
@@ -9756,7 +9795,7 @@ impl PostgresProtocol {
         };
 
         // Get the portal
-        let (portal_bound_query, execute_refusal) = match self.portals.get(&portal_name) {
+        let (portal_bound_query, execute_refusal, origin) = match self.portals.get(&portal_name) {
             Some(p) => {
                 // TD-PGEXT-1: activate this portal's result formats for the
                 // DataRow writers (binary cells for binary-requesting drivers).
@@ -9767,7 +9806,11 @@ impl PostgresProtocol {
                 // Execute dispatches on trimmed text, as the simple protocol
                 // does (`split_sql_statements_checked`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
-                (p.bound_query.trim().to_string(), p.execute_refusal.clone())
+                (
+                    p.bound_query.trim().to_string(),
+                    p.execute_refusal.clone(),
+                    p.origin,
+                )
             }
             // PostgreSQL: 34000, for the unnamed portal too. An Execute for a
             // portal that was never bound answered `SELECT 0`.
@@ -9825,7 +9868,7 @@ impl PostgresProtocol {
         // here is a duplicate the client rejects (TD-102).
         self.suppress_row_description = true;
         let result = self
-            .execute_portal_query(&portal_name, &portal_bound_query, max_rows)
+            .execute_portal_query(&portal_name, &portal_bound_query, max_rows, origin)
             .await;
         self.suppress_row_description = false;
         self.active_result_formats.clear();
@@ -9862,6 +9905,7 @@ impl PostgresProtocol {
         portal_name: &str,
         query: &str,
         max_rows: i32,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         // Hardening: the fast paths below bypass execute_query_with_controls,
         // so enforce the failed-transaction gate here too — a Failed txn must
@@ -9935,7 +9979,7 @@ impl PostgresProtocol {
         self.execute_query_with_controls(
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
-            false,
+            origin,
         )
         .await
     }
