@@ -9,6 +9,15 @@ ProximaDB is a SQL-first context engine on object storage, built in Rust (ADR-09
 
 **In-flight architecture work (ADR-097 lakehouse seams):** before starting or resuming any P0–P6 slice, read `docs/current/TRACKER.adoc` — the live queue (remaining gates, active branches and pickup handoffs; completed detail is in history). Update it in the same PR that lands, opens or re-plans a slice.
 
+## Weekly tracker review
+
+At session start check the last full review of `docs/current/TRACKER.adoc`.
+Reconcile and prune it every 7 days. Never let a full review slip past
+30 days. If the date is missing or due, take up the review in the next
+active session and follow the procedure in `docs/current/README.adoc`.
+A partial update never resets the full-review date. Keep unresolved
+gates, ownership and evidence links through every cleanup.
+
 [WARNING]
 ====
 **🚨 ENGINEERING MANDATE — 2026-06-04 course correction (direction: ADR-096) 🚨**
