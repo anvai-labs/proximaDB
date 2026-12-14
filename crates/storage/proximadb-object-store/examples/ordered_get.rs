@@ -42,7 +42,8 @@ async fn main() -> Result<(), &'static str> {
             let width = WIDTHS[(position + group) % WIDTHS.len()];
             let mut bodies = Vec::with_capacity(PER_GROUP);
             let started = Instant::now();
-            let stream = store.get_ordered(batch.to_vec(), width.try_into().unwrap());
+            let concurrency = width.try_into().map_err(|_| "expected a nonzero width")?;
+            let stream = store.get_ordered(batch.to_vec(), concurrency);
             futures::pin_mut!(stream);
             while let Some(item) = stream.next().await {
                 let bytes = item.map_err(|_| "manifest read failed")?;

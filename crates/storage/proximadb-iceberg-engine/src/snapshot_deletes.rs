@@ -122,7 +122,7 @@ impl ManifestSource {
         {
             return NonZeroUsize::MIN;
         }
-        NonZeroUsize::new(4).unwrap()
+        NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN)
     }
 }
 
