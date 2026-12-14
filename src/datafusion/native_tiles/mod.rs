@@ -21,7 +21,7 @@ mod reduce;
 mod scales;
 mod scan;
 mod schedule;
-pub use schedule::profile::{PlanNode, PlanProfile};
+pub use schedule::profile::{NativePlanOccurrence, PlanProfile};
 mod window;
 mod wire_types;
 

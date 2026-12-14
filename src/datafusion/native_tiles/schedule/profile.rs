@@ -13,7 +13,7 @@ const MAX_NODES: usize = 4096;
 
 /// One occurrence in physical child order. IDs are scoped to this shape.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PlanNode {
+pub struct NativePlanOccurrence {
     /// Zero-based preorder index.
     pub id: usize,
     /// Enclosing operator, absent only at the root.
@@ -38,7 +38,7 @@ pub struct PlanProfile {
     /// Digest of the visible shape only. Never a cache or authorization key.
     pub shape_sha256: String,
     /// Ordered operator occurrences, including repeated scan uses.
-    pub nodes: Vec<PlanNode>,
+    pub nodes: Vec<NativePlanOccurrence>,
 }
 
 impl Tile<'_> {
@@ -76,7 +76,7 @@ pub(in crate::datafusion::native_tiles) fn profile(root: &Plan) -> Result<PlanPr
             ),
             _ => (None, None),
         };
-        nodes.push(PlanNode {
+        nodes.push(NativePlanOccurrence {
             id,
             parent,
             operator: tile.family(),
