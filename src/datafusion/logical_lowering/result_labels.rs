@@ -1,6 +1,8 @@
 //! Public PostgreSQL result column names are separate from internal
 //! expression identifiers. Reuse the parsed top-level projection.
-use datafusion::sql::sqlparser::ast::{self, DataType, Value::Placeholder as BindParameter};
+#[cfg(feature = "native-sql-tiles")]
+use datafusion::sql::sqlparser::ast::Value::Placeholder as BindParameter;
+use datafusion::sql::sqlparser::ast::{self, DataType};
 
 /// The first `SELECT` of a set operation: its leftmost operand, past
 /// parenthesised wrappers. A loop, not a recursion: the spine of a set
