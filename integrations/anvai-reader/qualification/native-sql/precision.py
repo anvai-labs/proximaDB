@@ -67,6 +67,16 @@ def verify_case(case, scale, fields, positions, source, output, digest, connecti
     )
 
 
+def capture_hashes(source, cases, keys):
+    """Bind both the PostgreSQL status and the corresponding result."""
+    return {
+        name: sha(source / name)
+        for key in keys
+        for ext in ("json", "csv")
+        for name in (f"q{cases[key]['id']:03}.{ext}",)
+    }
+
+
 def capture(root, scale, source, stock, scratch, cases, contract):
     pins = json.loads((root / f"sf{scale}-bindings.json").read_bytes())
     tables = json.loads((root / "tables.json").read_bytes())
@@ -94,7 +104,13 @@ def capture(root, scale, source, stock, scratch, cases, contract):
         for name in contract["positions"]:
             info = execute(stock, env, source, scale, cases[name])
             print(name, info["ok"], info.get("rows"), round(info["s"], 3), flush=True)
-    write_json(source / "inputs.json", contract)
+    write_json(
+        source / "inputs.json",
+        {
+            "inputs": contract,
+            "files": capture_hashes(source, cases, contract["positions"]),
+        },
+    )
 
 
 def run(root, output, binary, scale, source, dest, stock, scratch):
@@ -118,8 +134,11 @@ def run(root, output, binary, scale, source, dest, stock, scratch):
     }
     if stock:
         capture(root, scale, source, stock, scratch or root, cases, contract)
+    manifest = json.loads((source / "inputs.json").read_bytes())
+    require(manifest["inputs"] == contract, "wrong inputs")
     require(
-        json.loads((source / "inputs.json").read_bytes()) == contract, "wrong inputs"
+        manifest["files"] == capture_hashes(source, cases, positions),
+        "different PostgreSQL capture",
     )
     plans = plan_map(lines(output / "plan-record.jsonl"), cases)
     records = {row["key"]: row for row in replay["records"]}

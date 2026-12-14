@@ -7,7 +7,7 @@ from pathlib import Path
 
 from evidence import sha, sql_corpus
 from oracle import sql_options
-from precision import verify_case
+from precision import capture_hashes, verify_case
 
 
 class DecimalProof(unittest.TestCase):
@@ -81,3 +81,14 @@ class DecimalProof(unittest.TestCase):
     def test_deadline_is_never_scored_as_success(self):
         self.info.update(ok=False, error="statement timeout")
         self.assertEqual(self.check()["result"], "reference_timeout")
+
+    def test_replacing_both_csv_and_descriptor_changes_capture(self):
+        self.check()
+        cases = {"px99.002": self.case}
+        before = capture_hashes(self.root, cases, list(cases))
+        self.reference.write_text("k,a,a\n1,3.53,1\n2,7,1\n")
+        self.info["csv_sha"] = sha(self.reference)
+        self.reference.with_suffix(".json").write_text(json.dumps(self.info))
+        after = capture_hashes(self.root, cases, list(cases))
+        self.assertNotEqual(before, after)
+        self.assertEqual(set(after), {"q002.csv", "q002.json"})

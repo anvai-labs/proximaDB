@@ -59,7 +59,19 @@ fn value(e: &Expr, schema: &DFSchema, columns: &[bool]) -> Result<bool> {
             .ok_or_else(uncertain),
         Expr::Alias(a) => resolve(&a.expr),
         Expr::ScalarFunction(f) if f.name() == "__px_varchar" => Ok(true),
-        Expr::ScalarFunction(f) if f.name() == "coalesce" => agree(f.args.iter().map(resolve)),
+        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "greatest" | "least") => {
+            agree(f.args.iter().map(resolve))
+        }
+        Expr::WindowFunction(f)
+            if matches!(f.fun.name(), "lead" | "lag" | "first_value" | "last_value") =>
+        {
+            let arg = f.params.args.first().ok_or_else(uncertain)?;
+            if let Some(default) = f.params.args.get(2) {
+                agree([resolve(arg), resolve(default)].into_iter())
+            } else {
+                resolve(arg)
+            }
+        }
         // NULLIF on VARCHAR resolves through the TEXT equality operator.
         Expr::Case(c) => agree(
             c.when_then_expr
@@ -112,7 +124,9 @@ pub(super) fn columns_of(plan: &LogicalPlan) -> Result<Vec<bool>> {
         }
         P::Window(w) => {
             let mut input = columns_of(&w.input)?;
-            input.resize(width, false);
+            for e in &w.window_expr {
+                input.push(value(e, w.input.schema(), &input)?);
+            }
             input
         }
         P::Join(j) => {

@@ -105,7 +105,7 @@ fn index(mut e: &Expr, schema: &DFSchema) -> Option<usize> {
     }
     let Expr::Column(c) = e else { return None };
     let i = schema.index_of_column(c).ok()?;
-    (schema.field(i).data_type() == &OUTPUT).then_some(i)
+    (matches!(schema.field(i).data_type(), DataType::Decimal128(..))).then_some(i)
 }
 
 struct Names(BTreeSet<String>, bool);
@@ -404,6 +404,13 @@ impl Sources<'_> {
         ))
     }
     fn scale(&self, e: &Expr) -> Result<Option<Expr>> {
+        // A bare scalar is paired by bind(). A wrapper cannot safely
+        // repeat that scalar for its scale in a second subplan.
+        if let Expr::ScalarSubquery(sq) = e
+            && sq.subquery.schema().field(0).data_type() == &OUTPUT
+        {
+            return Err(unknown_scale());
+        }
         if let Some(i) = index(e, self.schema) {
             return Ok(self.provided.get(&i).map(|&j| column(self.schema, j)));
         }
@@ -417,7 +424,7 @@ impl Sources<'_> {
             return numeric::rebind(e, self.schema, |_| Ok(None), true);
         }
         if !matches!(e, Expr::Case(_) | Expr::ScalarFunction(_))
-            || e.get_type(self.schema)? != OUTPUT
+            || !matches!(e.get_type(self.schema)?, DataType::Decimal128(..))
         {
             return Ok(None);
         }
@@ -456,6 +463,30 @@ impl Sources<'_> {
         }
     }
     fn bind(&self, e: &Expr, names: &mut Names) -> Result<Option<Display>> {
+        // A conditional selecting paired scalar producers must select
+        // the pair once. A scale-only second subquery would duplicate reads.
+        if let Expr::Case(c) = e
+            && c.when_then_expr
+                .iter()
+                .map(|(_, v)| v.as_ref())
+                .chain(c.else_expr.as_deref())
+                .all(|v| matches!(v, Expr::ScalarSubquery(_)))
+            && e.get_type(self.schema)? == OUTPUT
+        {
+            let mut paired = c.clone();
+            for v in paired
+                .when_then_expr
+                .iter_mut()
+                .map(|(_, v)| v.as_mut())
+                .chain(paired.else_expr.as_deref_mut())
+            {
+                let Some(Display::Pair(p)) = self.bind(v, names)? else {
+                    return Err(unknown_scale());
+                };
+                *v = p;
+            }
+            return Ok(Some(Display::Pair(Expr::Case(paired))));
+        }
         if let Expr::ScalarSubquery(sq) = e
             && sq.subquery.schema().fields().len() == 1
             && sq.subquery.schema().field(0).data_type() == &OUTPUT
@@ -620,10 +651,14 @@ fn rewrite(e: Expr, sources: &Sources<'_>, names: &mut Names) -> Result<Transfor
     e.transform_up(|mut e| {
         if let Expr::Cast(c) = &mut e
             && c.field.data_type().is_string()
-            && c.expr.get_type(sources.schema)? == OUTPUT
+            && matches!(c.expr.get_type(sources.schema)?, DataType::Decimal128(..))
             && let Some(display) = sources.bind(&c.expr, names)?
         {
-            *c.expr = super::display_text::format(*c.expr.clone(), display);
+            *c.expr = super::display_text::format(
+                *c.expr.clone(),
+                c.expr.get_type(sources.schema)?,
+                display,
+            );
             return Ok(Transformed::yes(e));
         }
         if let Some(bound) = numeric::rebind(&e, sources.schema, |v| sources.bind(v, names), false)?
@@ -802,7 +837,7 @@ pub(super) fn bind(plan: LogicalPlan, wire: bool) -> Result<(LogicalPlan, Provid
             .fields()
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| (f.data_type() == &OUTPUT).then_some(i))
+            .filter_map(|(i, f)| matches!(f.data_type(), DataType::Decimal128(..)).then_some(i))
             .collect()
     } else {
         Need::new()

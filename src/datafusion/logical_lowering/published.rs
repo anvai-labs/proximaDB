@@ -3,7 +3,7 @@
 //! keys ahead of optimization. Both protocol paths use this same entry point.
 use super::result_labels::Labels;
 use super::set_operations::{parse_plan, partition_key};
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::prelude::SessionContext;
@@ -18,6 +18,53 @@ pub(crate) async fn read_only_plan(
     let mut labels = Labels::default();
     let plan = parse_plan(ctx, sql, true, |stmt| labels.capture(stmt, sql)).await?;
     Ok((normalize_order(plan)?, labels))
+}
+
+// NULLIF returns the original input on a non-match. Canonicalize
+// comparison keys only, including a simple CASE's WHEN operands.
+pub(crate) fn normalize_float_comparisons(
+    expr: &mut Expr,
+    schema: &datafusion::common::DFSchema,
+) -> Result<bool> {
+    use datafusion::logical_expr::expr_fn::when;
+    let mut changed = false;
+    let mut normalize = |key: &mut Expr| -> Result<()> {
+        if let Ok(ty) = key.get_type(schema)
+            && ty.is_floating()
+        {
+            *key = partition_key(key.clone(), &ty);
+            changed = true;
+        }
+        Ok(())
+    };
+    match expr {
+        Expr::Case(c) if c.expr.is_some() => {
+            if let Some(key) = c.expr.as_mut() {
+                normalize(key)?;
+            }
+            for (key, _) in &mut c.when_then_expr {
+                normalize(key)?;
+            }
+        }
+        Expr::ScalarFunction(f) if f.name() == "nullif" && f.args.len() == 2 => {
+            let original = f.args[0].clone();
+            for key in &mut f.args {
+                normalize(key)?;
+            }
+            if changed {
+                if original.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_))))? {
+                    return Err(datafusion::error::DataFusionError::NotImplemented(
+                        "scalar subquery in floating NULLIF".into(),
+                    ));
+                }
+                let equal = f.args[0].clone().eq(f.args[1].clone());
+                let null = Expr::Literal(datafusion::common::ScalarValue::Null, None);
+                *expr = when(equal, null).otherwise(original)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(changed)
 }
 
 // An Arrow total-order key distinguishes +0 from -0. SQL orders these as
@@ -268,10 +315,21 @@ impl VisitorMut for PublishedClauses {
             let ast::Value::SingleQuotedString(s) = &v.value else {
                 return ControlFlow::Break("nonliteral interval precision");
             };
-            if s.split('.')
-                .skip(1)
-                .any(|s| s.bytes().take_while(u8::is_ascii_digit).count() > 6)
-            {
+            if s.split('.').skip(1).any(|s| {
+                let n = s.bytes().take_while(u8::is_ascii_digit).count();
+                let unit = s[n..].trim_start().to_ascii_lowercase();
+                let max = if unit.starts_with("micro")
+                    || unit.starts_with("us")
+                    || unit.starts_with("µs")
+                {
+                    0
+                } else if unit.starts_with("milli") || unit.starts_with("ms") {
+                    3
+                } else {
+                    6
+                };
+                n > max
+            }) {
                 return ControlFlow::Break("sub-microsecond interval precision");
             }
         }

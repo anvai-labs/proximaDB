@@ -442,3 +442,93 @@ async fn mixed_case_widths_never_gain_trailing_zeroes_in_text() {
         assert_eq!(texts(&sql).await, [Some(want.to_string())]);
     }
 }
+#[tokio::test]
+async fn projected_scales_and_window_types_cannot_silently_drift() {
+    let source = Arc::new(Source::default());
+    for query in [
+        "SELECT count(*) FROM (SELECT CASE WHEN amount=999 THEN 1.00 ELSE 2.0 END AS x FROM t) y WHERE x::text='2.0'",
+        "SELECT count(*) FROM (SELECT coalesce(2.0,1.00) AS x FROM t) y WHERE x::text='2.0'",
+        "SELECT count(*) FROM (SELECT 1.00 AS x FROM t UNION ALL SELECT 2.0 FROM t) y WHERE x::text='2.0'",
+    ] {
+        assert_eq!(values(query).await, vec![vec![Some(5)]], "{query}");
+    }
+    for expr in [
+        "first_value(amount::varchar) over(order by amount)",
+        "lag(amount::varchar) over(order by amount)",
+        "greatest('x'::varchar,'y'::varchar)",
+    ] {
+        let q = plan(&source, &format!("SELECT {expr} AS v FROM t LIMIT 1"))
+            .await
+            .unwrap();
+        assert_eq!(q.varchar, [true], "{expr}");
+    }
+}
+#[tokio::test]
+async fn wrapped_scalar_and_unrepresentable_sql_scales_must_not_silently_round() {
+    let source = Arc::new(Source::default());
+    for expr in [
+        "abs((select 5.0/3 from t limit 1))/3",
+        "coalesce((select 5.0/3 from t limit 1),1)/3",
+        "((1.0/100000000)+1.0)/3",
+    ] {
+        if let Ok(q) = plan(&source, &format!("SELECT {expr} AS v FROM t LIMIT 1")).await {
+            assert!(q.run(Limits::default()).await.is_err(), "{expr}");
+        }
+    }
+}
+#[tokio::test]
+async fn signed_zeros_compare_equal_through_nullif_and_case() {
+    for clause in [
+        "nullif(r,0::float8) IS NULL",
+        "CASE r WHEN 0::float8 THEN true ELSE false END",
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT CASE WHEN amount=5 THEN '-0'::float8 ELSE '0'::float8 END r FROM t) q WHERE {clause}"
+        );
+        assert_eq!(values(&sql).await, vec![vec![Some(5)]], "{clause}");
+    }
+}
+
+#[tokio::test]
+async fn submicrosecond_units_decline_before_extraction() {
+    let source = Arc::new(Source::default());
+    for raw in [
+        "0.9999 milliseconds",
+        "99.9999 ms",
+        "100.01 us",
+        "0.75 microseconds",
+        "0.0000001 seconds",
+    ] {
+        let sql = format!("SELECT date_part('second', interval '{raw}') FROM t");
+        assert!(plan(&source, &sql).await.is_err(), "{raw}");
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn direct_wire_selected_scale_and_paired_scalar_projection() {
+    for (expr, want) in [
+        ("coalesce(2.0,1.00)", "2.0"),
+        ("CASE WHEN amount=999 THEN 1.00 ELSE 2.0 END", "2.0"),
+        (
+            "CASE WHEN amount=999 THEN (SELECT 1.0/3 FROM t LIMIT 1) ELSE (SELECT 5.0/3 FROM t LIMIT 1) END",
+            "1.6666666666666667",
+        ),
+    ] {
+        let source = Arc::new(Source::default());
+        let q = NativeQuery::prepare_typed(
+            &format!("SELECT {expr} AS x FROM t LIMIT 1"),
+            [("t".into(), source as Arc<dyn BoundInput>)],
+            true,
+        )
+        .await
+        .unwrap();
+        let col = q.display[&0];
+        let out = q.run_typed(Limits::default()).await.unwrap();
+        assert_eq!(
+            wire_decimal(&out.batches[0], 0, col, 0).unwrap().as_deref(),
+            Some(want),
+            "{expr}"
+        );
+    }
+}

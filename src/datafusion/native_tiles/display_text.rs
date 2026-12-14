@@ -1,7 +1,7 @@
 //! Convert a padded transport coefficient to PostgreSQL text. The SQL
 //! scale is supplied by the same producer as for downstream arithmetic.
 //! Trimming zeros would discard significant trailing scale, e.g. 2.50.
-use super::numeric::{OUTPUT, overflow, unpad};
+use super::numeric::{overflow, unpad};
 use super::scales::{DISPLAY, Display};
 use arrow_array::{
     Array, Decimal128Array,
@@ -19,13 +19,13 @@ use datafusion::{
 };
 use std::sync::Arc;
 
-pub(super) fn format(expr: Expr, display: Display) -> Expr {
+pub(super) fn format(expr: Expr, ty: DataType, display: Display) -> Expr {
     let (value, scale) = match display {
         Display::Scale(s) => (expr, s),
         Display::Pair(p) => (get_field(p.clone(), "value"), get_field(p, "scale")),
     };
     ScalarUDF::from(NumericText(Signature::exact(
-        vec![OUTPUT, DISPLAY],
+        vec![ty, DISPLAY],
         Volatility::Immutable,
     )))
     .call(vec![value, scale])
@@ -43,6 +43,18 @@ impl ScalarUDFImpl for NumericText {
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs<'_>,
+    ) -> Result<arrow_schema::FieldRef> {
+        let first = args.arg_fields.first().ok_or_else(overflow)?;
+        Ok(Arc::new(arrow_schema::Field::new(
+            self.name(),
+            DataType::Utf8,
+            first.is_nullable(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -105,7 +117,8 @@ pub(crate) fn wire_decimal(
             .and_then(|a| a.as_any().downcast_ref::<Decimal128Array>())
             .ok_or_else(overflow)
     };
-    let values = decimals(value, &OUTPUT)?;
+    let ty = batch.columns().get(value).ok_or_else(overflow)?.data_type();
+    let values = decimals(value, ty)?;
     let scales = decimals(scale, &DISPLAY)?;
     if row >= values.len() {
         return Err(overflow());

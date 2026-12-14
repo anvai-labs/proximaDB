@@ -66,7 +66,13 @@ pub(super) fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
     let (wb, db) = leading(b.unsigned_abs(), sb);
     let qweight = wa - wb - i32::from(da <= db);
     let decimals = (16 - 4 * qweight).max(i32::from(sa.max(sb))).max(0);
-    let digits = decimals.min(i32::from(SCALE));
+    // Trailing zeros also set the minimum precision of a later
+    // division. Dropping them changes chained arithmetic even if
+    // this step alone would have a zero remainder.
+    if decimals > i32::from(SCALE) {
+        return Err(overflow());
+    }
+    let digits = decimals;
     let delta = digits + i32::from(sb) - i32::from(sa);
     let mut n = i256::from_i128(a).wrapping_abs();
     let mut d = i256::from_i128(b).wrapping_abs();
@@ -76,9 +82,6 @@ pub(super) fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
         d = scale_up(d, delta.unsigned_abs())?;
     }
     let (mut q, r) = n.checked_div_rem(d).ok_or_else(overflow)?;
-    if decimals > digits && r != i256::ZERO {
-        return Err(overflow());
-    }
     if r >= d.checked_sub(r).ok_or_else(overflow)? {
         q = q.checked_add(i256::ONE).ok_or_else(overflow)?;
     }

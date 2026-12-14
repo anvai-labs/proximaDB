@@ -194,7 +194,7 @@ fn reject_variable<'a>(args: impl IntoIterator<Item = &'a Expr>, schema: &DFSche
 }
 
 fn explicit_numeric_text(arg: &mut Expr, schema: &DFSchema) -> Result<bool> {
-    if arg.get_type(schema)? == super::numeric::OUTPUT {
+    if matches!(arg.get_type(schema)?, DataType::Decimal128(..)) {
         *arg = arg.clone().cast_to(&DataType::Utf8, schema)?;
         return Ok(true);
     }
@@ -244,6 +244,9 @@ fn integer(e: &Expr) -> Option<i64> {
 
 fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     use datafusion::logical_expr::Operator as O;
+    if crate::datafusion::logical_lowering::normalize_float_comparisons(expr, schema)? {
+        return Ok(true);
+    }
     match expr {
         Expr::ScalarFunction(f) if matches!(f.name(), "date_trunc" | "date_part") => {
             if let [unit, arg, ..] = f.args.as_slice()
@@ -259,32 +262,6 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
                         "date requires a calendar field and explicit timezone handling".into(),
                     ));
                 }
-            }
-        }
-        Expr::Cast(c) if c.field.data_type().is_string() && matches!(&*c.expr, Expr::Case(_)) => {
-            // Resolve an exact number's text before CASE can pad
-            // every branch to the same Arrow fractional width.
-            if let Expr::Case(case) = c.expr.as_mut()
-                && case
-                    .when_then_expr
-                    .iter()
-                    .map(|(_, v)| v.as_ref())
-                    .chain(case.else_expr.as_deref())
-                    .all(|arg| {
-                        arg.get_type(schema)
-                            .is_ok_and(|ty| ty.is_numeric() && !ty.is_floating() || ty.is_null())
-                    })
-            {
-                for arg in case
-                    .when_then_expr
-                    .iter_mut()
-                    .map(|(_, v)| v.as_mut())
-                    .chain(case.else_expr.as_deref_mut())
-                {
-                    *arg = arg.clone().cast_to(c.field.data_type(), schema)?;
-                }
-                *expr = *c.expr.clone();
-                return Ok(true);
             }
         }
         Expr::BinaryExpr(b) if b.op == O::StringConcat => {

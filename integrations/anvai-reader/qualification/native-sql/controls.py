@@ -52,6 +52,20 @@ def cases():
     yield Case("trunc_scale", "trunc(2.5000,2)::text")
     yield Case("trunc_integral", "trunc(2.5,0)", binary=True)
     yield Case("case_scale", "(CASE WHEN d_date_sk=1 THEN 1.00 ELSE 2.0 END)::text")
+    yield Case("coalesce_scale", "coalesce(2.0,1.00)")
+    yield Case(
+        "selected_scale",
+        "v::text",
+        table="(SELECT d_date_sk,CASE WHEN d_date_sk=1 THEN 1.00 ELSE 2.0 END AS v FROM date_dim) q",
+    )
+    yield Case(
+        "window_varchar", "first_value(d_date_sk::varchar) OVER (ORDER BY d_date_sk)"
+    )
+    yield Case("varchar_greatest", "greatest('x'::varchar,'y'::varchar)")
+    yield Case("float_zero_nullif", "nullif('-0'::float8,0::float8) IS NULL")
+    yield Case(
+        "float_zero_case", "CASE '-0'::float8 WHEN 0::float8 THEN true ELSE false END"
+    )
     yield Case(
         "varchar_nested",
         "v",
@@ -353,6 +367,10 @@ def unsupported(conn, log, out):
         Case("unsupported_timezone", "date_trunc('day', date '2020-01-01')"),
         Case("unsupported_date_hour", "extract(hour from date '2020-01-01')"),
         Case("unsupported_untyped_lag", "lag('abc') over(order by d_date_sk)"),
+        Case(
+            "unsupported_short_interval",
+            "date_part('second',interval '0.9999 milliseconds')",
+        ),
     ):
         log.seek(0, 2)
         result = prepare(conn, case)

@@ -206,9 +206,15 @@ done
 
 Capture once per immutable fixture. For another binary, pass its native
 output directory, binary and a fresh JSON destination. Keep the saved
-reference directory and omit the capture and scratch options. Replay
+reference directory and omit the capture and scratch options. The exact
+decimal capture records a digest for every answer CSV and its PostgreSQL
+status file. Keep the original capture digest separately. Replay
 verifies the receipt and input digests without submitting SQL to either
-server. Keep supplemental reports beside the matching ledger.
+server. Keep supplemental reports beside the matching ledger. The workload
+driver obtains each type OID in an independent Describe. Simple-query
+`psql --csv` records labels and values, without the raw RowDescription
+OIDs. The extended-protocol controls verify both Describe and Execute OIDs
+on their own SQL statements.
 
 ## Export a portable ledger
 
