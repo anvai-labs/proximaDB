@@ -37,6 +37,9 @@ use proximadb_relational_algebra::{
 };
 use proximadb_relational_types::{BinaryOp as RBinOp, Expr as RExpr, UnaryOp as RUnOp};
 
+mod set_operations;
+pub(crate) use set_operations::engine_sql;
+
 fn unsupported(what: impl Into<String>) -> DataFusionError {
     DataFusionError::NotImplemented(format!("logical_lowering: {}", what.into()))
 }
@@ -315,14 +318,18 @@ fn lower<'a>(
             } => {
                 let left_plan = lower(ctx, left).await?;
                 let right_plan = lower(ctx, right).await?;
-                // Both inputs share a schema (algebra invariant); `all` selects
-                // multiset (preserve dups) vs set semantics. `intersect`/`except`
-                // are static assoc fns returning the finished `LogicalPlan`.
-                match op {
+                // Keep DataFusion's qualification, positional keys and NULL semantics.
+                // The ALL case must also consume matching occurrences one for one.
+                let plan = match op {
                     SetOpKind::Intersect => {
                         LogicalPlanBuilder::intersect(left_plan, right_plan, *all)
                     }
                     SetOpKind::Except => LogicalPlanBuilder::except(left_plan, right_plan, *all),
+                }?;
+                if *all {
+                    set_operations::lower_all(plan)
+                } else {
+                    Ok(plan)
                 }
             }
             LogicalNode::Values {
@@ -1057,6 +1064,27 @@ mod tests {
                 expr: RExpr::Column(colref("k", 0, ProximaType::String)),
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn all_set_operations_consume_right_duplicates_once() {
+        let ctx = ctx_with_t().await;
+        // Same key on both sides, with the SF100 duplicate-control ratio of 2:1.
+        let set = |op| LogicalNode::SetOp {
+            op,
+            left: Box::new(project_k_where("a")),
+            right: Box::new(LogicalNode::Distinct {
+                input: Box::new(project_k_where("a")),
+            }),
+            all: true,
+        };
+        assert_eq!(
+            (
+                row_count(&ctx, &set(SetOpKind::Intersect)).await,
+                row_count(&ctx, &set(SetOpKind::Except)).await,
+            ),
+            (1, 1)
+        );
     }
 
     #[tokio::test]

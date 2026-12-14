@@ -1,4 +1,6 @@
 #[cfg(feature = "datafusion-integration")]
+use crate::datafusion::logical_lowering::engine_sql;
+#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::normalize_table_key;
 #[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
@@ -446,7 +448,9 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => ctx.sql(sql).await.map_err(|e| typed("sql", e))?,
+            None if pinned_uses_engine_sql => {
+                engine_sql(&ctx, sql).await.map_err(|e| typed("sql", e))?
+            }
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -495,7 +499,9 @@ impl DataFusionLocalEngine {
                     }
                 }
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
-                ctx.sql(&repaired).await.map_err(|e| typed("sql", e))?
+                engine_sql(&ctx, &repaired)
+                    .await
+                    .map_err(|e| typed("sql", e))?
             }
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
@@ -810,6 +816,103 @@ mod tests {
         assert_eq!(result.rows[0][1], ProximaValue::Float64(4.0));
         assert_eq!(result.rows[1][0], ProximaValue::String("b".to_string()));
         assert_eq!(result.rows[1][1], ProximaValue::Float64(10.0));
+    }
+
+    #[tokio::test]
+    async fn all_set_operations_match_the_pinned_duplicate_control_on_each_planner() {
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ticket",
+            DataType::Int64,
+            false,
+        )]));
+        let partition = |ticket: i64| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![ticket; 6]))],
+            )
+            .unwrap();
+            vec![batch]
+        };
+        // Split equal keys across partitions so a partition-local counter cannot pass.
+        let table = Arc::new(
+            MemTable::try_new(
+                schema.clone(),
+                vec![partition(1), partition(2), partition(1), partition(2)],
+            )
+            .unwrap(),
+        );
+        let mut actual = Vec::new();
+        for (prepared, fallback) in [(false, false), (true, false), (false, true)] {
+            let context = QueryExecutionContext {
+                pinned_external_tables: vec![("sales".into(), table.clone())],
+                controls: ExecutionControls {
+                    prepared_statement: prepared,
+                    ..Default::default()
+                },
+                allow_engine_sql_fallback: fallback,
+                ..Default::default()
+            };
+            let source = if fallback {
+                "WITH s AS (SELECT ticket FROM sales) "
+            } else {
+                ""
+            };
+            let name = if fallback { "s" } else { "sales" };
+            for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+                let sql = format!(
+                    "{source}SELECT 1 AS k FROM {name} WHERE ticket > 0 {op} SELECT 1 AS other FROM {name} WHERE ticket > 1"
+                );
+                let (_, frame) = DataFusionLocalEngine
+                    .prepare_dataframe(&sql, &context)
+                    .await
+                    .unwrap();
+                assert_eq!(frame.schema().fields().len(), 1);
+                assert_eq!(frame.schema().field(0).name(), "k");
+                let batches = frame.collect().await.unwrap();
+                actual.push(batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+            }
+        }
+        assert_eq!(actual, vec![12; 6]);
+    }
+
+    #[tokio::test]
+    async fn all_set_operations_keep_composite_null_keys_and_left_output() {
+        let engine = DataFusionLocalEngine;
+        let context = QueryExecutionContext {
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+        // A duplicate NULL tuple and a duplicate non-NULL tuple survive splitting
+        // the matching rows. The other two keys only occur on the left.
+        let cte = "WITH a(x,y) AS (VALUES (1,NULL),(1,NULL),(2,NULL),(1,2),(1,2),(1,3)), \
+                       b(i,j) AS (VALUES (1,NULL),(1,2),(1,2),(1,2),(3,NULL))";
+        for (op, expected) in [
+            ("INTERSECT ALL", vec![(1, None), (1, Some(2)), (1, Some(2))]),
+            ("EXCEPT ALL", vec![(1, None), (1, Some(3)), (2, None)]),
+            ("INTERSECT", vec![(1, None), (1, Some(2))]),
+            ("EXCEPT", vec![(1, Some(3)), (2, None)]),
+        ] {
+            let sql = format!(
+                "{cte} SELECT x AS __px_occurrence_0, y FROM a {op} SELECT i, j AS __px_occurrence_1 FROM b"
+            );
+            let result = engine.execute_sql(&sql, context.clone()).await.unwrap();
+            assert_eq!(result.schema.columns.len(), 2);
+            assert_eq!(result.schema.columns[0].name, "__px_occurrence_0");
+            assert_eq!(result.schema.columns[1].name, "y");
+            let mut actual = result
+                .rows
+                .iter()
+                .map(|row| match row.as_slice() {
+                    [ProximaValue::Int64(x), ProximaValue::Null] => (*x, None),
+                    [ProximaValue::Int64(x), ProximaValue::Int64(y)] => (*x, Some(*y)),
+                    other => panic!("unexpected values {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{op}");
+        }
     }
 
     #[tokio::test]
@@ -2110,7 +2213,9 @@ pub(crate) mod constant_select {
         sql: &str,
         controls: &ExecutionControls,
     ) -> Result<datafusion::prelude::DataFrame, EngineFailure> {
-        let frame = session.sql(sql).await.map_err(|e| super::typed("sql", e))?;
+        let frame = super::engine_sql(session, sql)
+            .await
+            .map_err(|e| super::typed("sql", e))?;
         Ok(super::cap_rows(frame, controls)?)
     }
 
@@ -2417,6 +2522,22 @@ pub(crate) mod constant_select {
 
         fn run<F: std::future::Future>(future: F) -> F::Output {
             crate::query::execution::test_runtime::run_sync(future)
+        }
+
+        #[test]
+        fn all_set_operations_on_constant_selects_preserve_one_copy() {
+            // The window and join plans spawn partition tasks even without a table.
+            crate::query::execution::test_runtime::run_with_timeout(15, async {
+                for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+                    let sql = format!("(SELECT 7 AS k UNION ALL SELECT 7) {op} SELECT 7");
+                    let result = execute(&sql, &identity(), ExecutionControls::default())
+                        .await
+                        .unwrap();
+                    assert_eq!(result.rows, vec![vec![ProximaValue::Int64(7)]], "{op}");
+                    assert_eq!(result.schema.columns.len(), 1);
+                    assert_eq!(result.schema.columns[0].name, "k");
+                }
+            })
         }
 
         #[test]

@@ -556,6 +556,7 @@ jobs:
               - 'src/network/postgres/relational_pipeline.rs'
               - 'src/core/utils/mod.rs'
               - 'src/datafusion/logical_lowering.rs'
+              - 'src/datafusion/logical_lowering/**'
               - 'src/datafusion/engine_adapters/*iceberg*.rs'
               - 'src/datafusion/engine_adapters/pinned_*.rs'
               - 'src/datafusion/engine_adapters/confined_delta_engine.rs'
