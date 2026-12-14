@@ -1,6 +1,6 @@
 //! Public PostgreSQL result column names are separate from internal
 //! expression identifiers. Reuse the parsed top-level projection.
-use datafusion::sql::sqlparser::ast::{self, DataType};
+use datafusion::sql::sqlparser::ast::{self, DataType, Value::Placeholder as BindParameter};
 
 /// The first `SELECT` of a set operation: its leftmost operand, past
 /// parenthesised wrappers. A loop, not a recursion: the spine of a set
@@ -155,7 +155,7 @@ impl Labels {
                     arg = n;
                 }
                 if let ast::Expr::Value(v) = arg
-                    && let ast::Value::Placeholder(id) = &v.value
+                    && let BindParameter(id) = &v.value
                 {
                     varchar_params.insert(id.clone());
                 }
