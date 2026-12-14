@@ -1,0 +1,210 @@
+{
+  "revision": "4cc46d8367f1c200707df4c24d764df22647f75c",
+  "binary_sha256": "3126f3f8f5b28be979c2276503ff386ac7e0fde7fee6c1f3cf3756aa9f518a6d",
+  "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+  "notice": "Derived engineering workloads. Results cannot be compared with published TPC results.",
+  "runs": [
+    {
+      "scale": 1,
+      "reference_binding": "legacy_unverified",
+      "live_checks_sha256": null,
+      "arrow_manifest_sha256": null,
+      "binary_sha256": "3126f3f8f5b28be979c2276503ff386ac7e0fde7fee6c1f3cf3756aa9f518a6d",
+      "assignment_sha256": "b6cadff4a11b7056ecc6e36c397657514ba061a1567b4b08462119ad3a3b54e1",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "d4ef9c13b7d9a994391181d76bbe6bc3749c4a64a0274ef3df20018a1acb7091",
+      "receipts_sha256": "cbc483b8ce31c3b42804da4fda0e7e80008c0b81383b4cf7df6b5035e621194d",
+      "plan_sha256": "085725319d433c0520273ea6e1548dfe9ce5412731135e91ce7ad7e57a8bb2fc",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "match": 103
+          },
+          "metadata": {
+            "unverified": 103
+          },
+          "seconds": 137.009,
+          "rows": 11775,
+          "scans": 929,
+          "hints": 236,
+          "postgres_label_differences": 19
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "unverified": 99
+          },
+          "seconds": 125.5,
+          "rows": 11850,
+          "scans": 879,
+          "hints": 221,
+          "postgres_label_differences": 0
+        }
+      ],
+      "inventory": {
+        "tables": 24,
+        "files": 56,
+        "rows": 19557579,
+        "row_groups": 331,
+        "parquet_bytes": 356480804,
+        "content_sha256": "aceffccfd198ad8a1c8073c3620084e9e0720b57382c4492ea19a520a59d7ac2"
+      },
+      "strict": false
+    },
+    {
+      "scale": 1,
+      "reference_binding": "legacy_unverified",
+      "live_checks_sha256": null,
+      "arrow_manifest_sha256": null,
+      "binary_sha256": "3126f3f8f5b28be979c2276503ff386ac7e0fde7fee6c1f3cf3756aa9f518a6d",
+      "assignment_sha256": "7b862658d2deb78e2304d636393a446c70683b4a3b6c657569a364e236f16723",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "41b8f22e869b06877f3ee106c58b3d446a33a14b7fddeda3dc02f77b87ef6e2a",
+      "receipts_sha256": "dbb48061e93c92685cfd425bdee4b2bb28eeaf38345bcfcba2ecc61245e0bc35",
+      "plan_sha256": "fbb8703c96e9ec483faaf46def93bc6b5a592d06e9ce793051ffe87e807f956e",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "unverified": 22
+          },
+          "seconds": 31.28,
+          "rows": 20086,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 1
+        }
+      ],
+      "inventory": {
+        "tables": 8,
+        "files": 29,
+        "rows": 8661245,
+        "row_groups": 145,
+        "parquet_bytes": 291049343,
+        "content_sha256": "7c59aff8f2899783965dd6e3346d7d178bb5bf0b55eccd88117e110b6f30cc9f"
+      },
+      "strict": false
+    },
+    {
+      "scale": 10,
+      "reference_binding": "legacy_unverified",
+      "live_checks_sha256": null,
+      "arrow_manifest_sha256": null,
+      "binary_sha256": "3126f3f8f5b28be979c2276503ff386ac7e0fde7fee6c1f3cf3756aa9f518a6d",
+      "assignment_sha256": "e41b74fad5111f3ea3807fb8b5cbe27d6ffeef881fa619287f3f2fc023d8af89",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "2587deebb6a1009af572563b50960c34b9c7a1be958f5794a49c827a2c8e193a",
+      "receipts_sha256": "a797f6dbacbeea258eb503b0dc5e50caa7d7e9fd299816112042101ce85e3bdd",
+      "plan_sha256": "39c710cdad085a5197f9727f32e53147fc33238360adca31f04a566d2808c950",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "independent_match": 2,
+            "match": 101
+          },
+          "metadata": {
+            "unverified": 103
+          },
+          "seconds": 1483.997,
+          "rows": 38221,
+          "scans": 929,
+          "hints": 236,
+          "postgres_label_differences": 19
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "unverified": 99
+          },
+          "seconds": 1451.375,
+          "rows": 37390,
+          "scans": 879,
+          "hints": 221,
+          "postgres_label_differences": 0
+        }
+      ],
+      "inventory": {
+        "tables": 24,
+        "files": 362,
+        "rows": 191500208,
+        "row_groups": 3092,
+        "parquet_bytes": 3875543041,
+        "content_sha256": "cde724f5a23e9f7fd59926c0b4f36e7d2c48c6737ea5de59a5e85272622ef132"
+      },
+      "strict": false
+    },
+    {
+      "scale": 10,
+      "reference_binding": "legacy_unverified",
+      "live_checks_sha256": null,
+      "arrow_manifest_sha256": null,
+      "binary_sha256": "3126f3f8f5b28be979c2276503ff386ac7e0fde7fee6c1f3cf3756aa9f518a6d",
+      "assignment_sha256": "7a0515f9e54ec79dca466f3c4804c21235df0e0624275c48582274dcab5f8ad0",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "acbdf2b185e246a29ae8608e5293dbde750cf089dd6666e6f717d7aac52be445",
+      "receipts_sha256": "6ca522b978f760a27d794f348d54bacf5fa09981d4ce690e49373d7494f270c6",
+      "plan_sha256": "bf30f04b63eaf79ed1975c06401a9a96b0671c50c16d2cdd0fd1d34e8479a367",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "unverified": 22
+          },
+          "seconds": 397.49,
+          "rows": 30228,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 1
+        }
+      ],
+      "inventory": {
+        "tables": 8,
+        "files": 247,
+        "rows": 86586082,
+        "row_groups": 1406,
+        "parquet_bytes": 3119563425,
+        "content_sha256": "700d9f31f71c4260add71b5a2cd982f3494b70c6c22bea0af029e5bdfb9717be"
+      },
+      "strict": false
+    }
+  ],
+  "statements_sha256": "a13216ba65e3a9779c867bcba90c4de9cfd4a6a62b1cac8491bc43c37c9f2e84"
+}

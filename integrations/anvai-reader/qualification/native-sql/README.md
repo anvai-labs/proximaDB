@@ -173,6 +173,27 @@ Use `report.py` with a fresh destination to recheck the original files
 without executing any workload statement. Keep all provenance files and
 the original executable together with the fixture.
 
+## Export a portable ledger
+
+Record the full Git revision at build time and keep the binary immutable.
+After both scales finish, verify all four runs again and write a small
+redacted inventory. This command takes no server connection. Use the
+actual source revision of the tested executable.
+
+```bash
+"$py" ledger.py "$run/tpcds" "$run/tpch" "$binary" "$run/ledger" \
+    --revision "$SOURCE_REVISION"
+```
+
+The CSV keeps all 448 attempts, including failures. The JSON contains
+per-run digests and counts, plus a SHA-256 fingerprint of sorted relative
+file names and file digests under the fresh publication roots. The
+fingerprint covers the actual local fixture bytes at export. It cannot
+replace a provider version or an authenticated snapshot during a read.
+Recreating the fixture can generate fresh UUIDs. Compare content hashes
+only between runs over the same publication. The export may succeed with
+incomplete comparisons. Check the four `strict` flags separately.
+
 ## Interpret the counters
 
 `seconds` measures client wall time including connection, transfer and CSV
