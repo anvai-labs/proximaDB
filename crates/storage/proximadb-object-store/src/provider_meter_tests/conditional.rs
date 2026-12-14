@@ -247,6 +247,18 @@ async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatc
             .0,
         ),
         (
+            "s3://bucket/part",
+            provider_store(
+                "s3://bucket",
+                s3_options(Arc::new(fake.clone())).with_config(
+                    "aws_endpoint_url_s3",
+                    "https://other.s3.us-east-1.AMAZONAWS.COM",
+                ),
+            )
+            .unwrap()
+            .0,
+        ),
+        (
             "az://container/part",
             azure(
                 &fake,

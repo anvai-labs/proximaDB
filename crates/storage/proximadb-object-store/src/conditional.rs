@@ -175,7 +175,23 @@ impl RangeGuard {
         uri: &http::Uri,
     ) -> bool {
         use crate::provider_meter::MeteredProvider;
-        if uri.query().is_some() || uri.path().ends_with('/') {
+        // Use the transport's URL parser before classifying the host. In
+        // particular, DNS case and IDNA must not change which rule applies.
+        let Ok(url) = url::Url::parse(&uri.to_string()) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || host.ends_with('.')
+            || url.path() != uri.path()
+            || url.path().ends_with('/')
+        {
             return false;
         }
         let Some((scheme, full)) = self.target.split_once("://") else {
@@ -192,12 +208,6 @@ impl RangeGuard {
             (MeteredProvider::S3, "s3" | "s3a") => {
                 // A path alone cannot establish the bucket on a virtual host.
                 // Require exactly one interpretation, including for dotted buckets.
-                let Some(host) = uri.host() else {
-                    return false;
-                };
-                if host.ends_with('.') {
-                    return false;
-                }
                 let name = host
                     .strip_suffix(".amazonaws.com")
                     .or_else(|| host.strip_suffix(".amazonaws.com.cn"));
@@ -228,7 +238,7 @@ impl RangeGuard {
                 // Azurite prefixes the emulator account. Arbitrary prefix
                 // removal could select a blob in another container.
                 path == full
-                    || (matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                    || (matches!(host, "127.0.0.1" | "localhost" | "[::1]")
                         && path.strip_prefix("devstoreaccount1/") == Some(full))
             }
             _ => false,
