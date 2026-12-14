@@ -263,6 +263,65 @@ pub(crate) async fn read_only_plan(ctx: &SessionContext, sql: &str) -> Result<Lo
     parse_plan(ctx, sql, true).await
 }
 
+// This check belongs before AST lowering. A plan alone cannot distinguish
+// a lock or sample from an ordinary scan if the SQL planner discarded it.
+#[cfg(feature = "native-sql-tiles")]
+struct PublishedClauses;
+
+#[cfg(feature = "native-sql-tiles")]
+impl VisitorMut for PublishedClauses {
+    type Break = &'static str;
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        if !query.locks.is_empty() || query.for_clause.is_some() {
+            return ControlFlow::Break("locking and FOR clauses");
+        }
+        if !query.pipe_operators.is_empty()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+        {
+            return ControlFlow::Break("query modifiers");
+        }
+        if query
+            .fetch
+            .as_ref()
+            .is_some_and(|f| f.with_ties || f.percent)
+        {
+            return ControlFlow::Break("FETCH WITH TIES or PERCENT");
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<Self::Break> {
+        match table {
+            ast::TableFactor::Table {
+                sample: Some(_), ..
+            }
+            | ast::TableFactor::Derived {
+                sample: Some(_), ..
+            } => ControlFlow::Break("TABLESAMPLE"),
+            ast::TableFactor::Table {
+                args,
+                version,
+                partitions,
+                with_ordinality,
+                json_path,
+                with_hints,
+                index_hints,
+                ..
+            } if args.is_some()
+                || version.is_some()
+                || !partitions.is_empty()
+                || *with_ordinality
+                || json_path.is_some()
+                || !with_hints.is_empty()
+                || !index_hints.is_empty() =>
+            {
+                ControlFlow::Break("external table modifiers")
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
 async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
@@ -280,6 +339,12 @@ async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result
         inner = &mut explain.statement;
     }
     if let Statement::Statement(stmt) = inner {
+        #[cfg(feature = "native-sql-tiles")]
+        if query_only && let ControlFlow::Break(reason) = stmt.visit(&mut PublishedClauses) {
+            return Err(DataFusionError::NotImplemented(format!(
+                "published SQL does not implement {reason}"
+            )));
+        }
         let _ = stmt.visit(&mut sets);
     }
     let plan = state.statement_to_plan(statement).await?;

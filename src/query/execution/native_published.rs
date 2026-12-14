@@ -72,6 +72,9 @@ pub(crate) async fn execute(
                     field.name() != &col.name
                         || field.is_nullable() != col.nullable
                         || arrow_type_to_proxima(field.data_type()) != col.data_type
+                        || &crate::datafusion::schema_inference::proxima_to_arrow_type(
+                            &col.data_type,
+                        ) != field.data_type()
                 })
         {
             return Err("enrolled schema differs from the catalog".to_string());
@@ -90,8 +93,11 @@ pub(crate) async fn execute(
     crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis() as u64);
     crate::observability::io_trace::record_route("external-pinned", "Native");
     let compute = Instant::now();
-    let output = query.run(limits).await?;
+    let execution = query.run(limits).await;
+    // Preserve the PGWire SQLSTATE for a client cancellation even if the
+    // reader noticed it before the next connection-level check.
     controls.check_cancelled().map_err(|e| e.to_string())?;
+    let output = execution?;
     let rows = record_batches_to_pipeline_result(&schema, &output.batches);
     controls.check_cancelled().map_err(|e| e.to_string())?;
     crate::observability::io_trace::record_compute_ms(

@@ -6,7 +6,7 @@ use arrow::compute::{filter_record_batch, take};
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::error::{DataFusionError as Error, Result};
 use datafusion::physical_plan::{
-    ExecutionPlan, WindowExpr,
+    ExecutionPlan, ExecutionPlanProperties, WindowExpr,
     aggregates::AggregateExec,
     coalesce_partitions::CoalescePartitionsExec,
     filter::FilterExec,
@@ -135,6 +135,7 @@ fn classify(plan: &Plan) -> Result<Tile<'_>> {
     if let Some(p) = plan.downcast_ref::<HashJoinExec>()
         && !p.contains_projection()
     {
+        super::join::validate_membership(p)?;
         return Ok(Tile::Join(super::join::Join {
             left: p.left(),
             right: p.right(),
@@ -224,6 +225,33 @@ pub(super) fn detach(input: &RecordBatch, hold: &mut Permit) -> Result<RecordBat
     batch(input.schema(), columns, input.num_rows())
 }
 
+// PostgreSQL groups all NaNs together, regardless of sign or payload.
+// Normalize them on ingress so comparison, window and set keys agree.
+// Signed zeros retain their sign for arithmetic and projection.
+fn canonical_nan(input: RecordBatch, hold: &mut Permit) -> Result<RecordBatch> {
+    use arrow_array::{Float32Array, Float64Array};
+    let mut columns = None;
+    for (i, v) in input.columns().iter().enumerate() {
+        macro_rules! canonical {
+            ($array:ty,$t:ty,$dt:ty) => {
+                if let Some(a) = v.as_any().downcast_ref::<$array>()
+                    && a.values().iter().any(|x| x.is_nan())
+                {
+                    hold.grow(a.get_array_memory_size())?;
+                    columns.get_or_insert_with(|| input.columns().to_vec())[i] =
+                        Arc::new(a.unary::<_, $dt>(|x| if x.is_nan() { <$t>::NAN } else { x }));
+                }
+            };
+        }
+        canonical!(Float32Array, f32, arrow_array::types::Float32Type);
+        canonical!(Float64Array, f64, arrow_array::types::Float64Type);
+    }
+    match columns {
+        None => Ok(input),
+        Some(cols) => batch(input.schema(), cols, input.num_rows()),
+    }
+}
+
 pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
     Box::pin(async_stream::try_stream! {
         state.check()?;
@@ -258,8 +286,18 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 while let Some(b)=data.try_next().await?{yield b;}
             }
             Tile::Join(op)=>{
-                let mut joined=super::join::run(op,state.clone(),schema);
-                while let Some(b)=joined.try_next().await?{yield b;}
+                let mut joined=super::join::run(op,state.clone(),schema.clone());
+                // The template can advertise preserved probe order. Build
+                // side selection and deferred outer rows invalidate that
+                // assumption. Restore it before a window, limit or client
+                // can observe a different order.
+                if let Some(keys)=plan.output_ordering(){
+                    state.enter("restore_join_order");
+                    let b=super::order::sorted(joined,&state,schema,keys,None).await?;
+                    if b.num_rows()!=0{yield b;}
+                }else{
+                    while let Some(b)=joined.try_next().await?{yield b;}
+                }
             }
             Tile::Serial(child)=>{
                 state.enter("serial");
@@ -326,7 +364,10 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                     }
                     if b.num_rows()!=0{
                         if schema.fields().is_empty(){yield batch(schema.clone(),vec![],b.num_rows())?;}
-                        else {yield b;}
+                        else {
+                            let mut hold=state.permit();
+                            yield canonical_nan(b,&mut hold)?;
+                        }
                     }
                 }
             }
@@ -355,6 +396,23 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
 }
 
 pub(super) async fn run(plan: Plan, limits: Limits) -> Result<Output> {
+    // One timer per statement, independent of scan and batch counts.
+    // Dropping the losing future releases even a stalled input stream.
+    let stop = limits.cancelled.clone();
+    let watch = async move {
+        while !stop() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(fail("native statement cancelled"))
+    };
+    tokio::select! {
+        biased;
+        result=collect(plan,limits)=>result,
+        cancelled=watch=>cancelled,
+    }
+}
+
+async fn collect(plan: Plan, limits: Limits) -> Result<Output> {
     let state = Arc::new(State {
         limits,
         usage: Mutex::new(Usage {

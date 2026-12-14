@@ -144,12 +144,10 @@ async fn pair_facts_on_both_keys_before_materializing_item_fanout() {
         let results = &out.batches[0];
         for (i, n) in [101 * 64, 64].into_iter().enumerate() {
             assert_eq!(
-                results
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
+                arrow::util::display::array_value_to_string(results.column(i), 0)
                     .unwrap()
-                    .value(0),
+                    .parse::<i64>()
+                    .unwrap(),
                 n
             );
         }
@@ -210,7 +208,12 @@ async fn values(sql: &str) -> Vec<Vec<Option<i64>>> {
                         {
                             Some(i64::try_from(v.value(i)).unwrap())
                         } else {
-                            Some(c.as_any().downcast_ref::<Int64Array>().unwrap().value(i))
+                            Some(
+                                arrow::util::display::array_value_to_string(c, i)
+                                    .unwrap()
+                                    .parse::<i64>()
+                                    .unwrap(),
+                            )
                         }
                     })
                     .collect(),
@@ -335,13 +338,41 @@ async fn anti_and_semi_joins_count_each_retained_row_once() {
 }
 
 #[tokio::test]
-async fn null_aware_anti_never_runs_as_plain_anti() {
-    let src = Arc::new(Source::default());
-    let sql = "SELECT amount FROM t a WHERE k NOT IN (SELECT k FROM t b)";
-    match plan(&src, sql).await {
-        Ok(q) => assert!(q.run(Limits::default()).await.unwrap().batches.is_empty()),
-        Err(e) => assert!(e.contains("null-aware"), "{e}"),
+async fn scalar_not_in_distinguishes_empty_null_and_duplicate_rhs() {
+    for (predicate, expected) in [
+        ("amount>=99", vec![]),
+        ("amount <> 11", vec![]),
+        ("amount < 10", vec![Some(11), Some(13)]),
+        (
+            "amount > 99",
+            vec![Some(5), Some(7), Some(11), Some(13), Some(99)],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT a.amount FROM t a WHERE a.k NOT IN (SELECT b.k FROM t b WHERE b.{predicate}) ORDER BY a.amount"
+        );
+        assert_eq!(
+            values(&sql).await,
+            expected.into_iter().map(|v| vec![v]).collect::<Vec<_>>(),
+            "{sql}"
+        );
     }
+    // An ordinary NOT EXISTS must still retain the outer NULL.
+    assert_eq!(
+        values("SELECT a.amount FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE a.k=b.k)").await,
+        vec![vec![Some(99)]]
+    );
+    // Unproven tuple semantics must be refused before opening either input.
+    let source = Arc::new(Source::default());
+    assert!(
+        plan(
+            &source,
+            "SELECT a.amount FROM t a WHERE (a.k,a.amount) NOT IN (SELECT b.k,b.amount FROM t b)"
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -613,4 +644,343 @@ async fn errors_decline_before_any_input_opens() {
         assert!(plan(&source, sql).await.is_err(), "admitted {sql}");
     }
     assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn signed_zero_and_nan_payloads_have_one_match_class_across_join_and_sets() {
+    fn floats(keys: Vec<Option<f64>>) -> Arc<dyn BoundInput> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Float64, true)]));
+        let estimated = keys.len();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::Float64Array::from(keys))],
+        )
+        .unwrap();
+        Arc::new(Sequence {
+            chunks: vec![batch],
+            estimated,
+        })
+    }
+    let a = floats(vec![Some(0.), Some(-0.), Some(f64::NAN), None, Some(2.0)]);
+    let b = floats(vec![
+        Some(-0.),
+        Some(f64::from_bits(0x7ff8_0000_0000_00ad)),
+        None,
+    ]);
+    for (sql, n) in [
+        ("SELECT a.k FROM a JOIN b ON a.k=b.k", 3),
+        (
+            "SELECT k FROM a WHERE EXISTS (SELECT k FROM b WHERE b.k=a.k)",
+            3,
+        ),
+        (
+            "SELECT k FROM a WHERE NOT EXISTS (SELECT k FROM b WHERE b.k=a.k)",
+            2,
+        ),
+        ("SELECT k FROM a INTERSECT ALL SELECT k FROM b", 3),
+        ("SELECT k FROM a EXCEPT ALL SELECT k FROM b", 2),
+        (
+            "SELECT a.k FROM a JOIN b ON a.k IS NOT DISTINCT FROM b.k",
+            4,
+        ),
+    ] {
+        let q = NativeQuery::prepare(sql, [("a".into(), a.clone()), ("b".into(), b.clone())])
+            .await
+            .unwrap();
+        let out = q.run(Limits::default()).await.unwrap();
+        assert_eq!(
+            out.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            n,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_grouping_sets_emit_only_grand_totals_including_duplicate_sets() {
+    for (group, totals) in [
+        ("ROLLUP(k)", 1),
+        ("GROUPING SETS ((k),())", 1),
+        ("GROUPING SETS ((k),(),())", 2),
+        ("CUBE(k)", 1),
+        ("k", 0),
+    ] {
+        let sql = format!("SELECT k,count(*),sum(amount) FROM t WHERE k=77 GROUP BY {group}");
+        assert_eq!(
+            values(&sql).await,
+            vec![vec![None, Some(0), None]; totals],
+            "{group}"
+        );
+    }
+    assert_eq!(values("SELECT k,count(DISTINCT amount) FILTER (WHERE k IS NULL) FROM t WHERE k>100 GROUP BY ROLLUP(k)").await,
+        vec![vec![None,Some(0)]]);
+}
+
+#[tokio::test]
+async fn no_floating_roundoff_for_untyped_exact_literals() {
+    assert_eq!(
+        values("SELECT count(*) FROM t WHERE cast(amount AS decimal(7,2))*0.07=0.35").await,
+        vec![vec![Some(1)]]
+    );
+    assert_eq!(
+        decimal_row("SELECT CAST(1 AS DECIMAL(7,2))/3/7 AS x FROM t LIMIT 1").await,
+        [Some("0.04761904761904761905".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn integer_sums_never_wrap() {
+    for clause in ["", " OVER ()"] {
+        let q = NativeQuery::prepare(
+            &format!("SELECT sum(k){clause} AS total FROM t LIMIT 1"),
+            [("t".into(), seq(&[Some(i64::MAX), Some(1)], 1, 2))],
+        )
+        .await
+        .unwrap();
+        let out = q.run(Limits::default()).await.unwrap();
+        assert_eq!(
+            arrow::util::display::array_value_to_string(out.batches[0].column(0), 0).unwrap(),
+            "9223372036854775808"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unrepresentable_totals_and_unbounded_expansion_decline_cleanly() {
+    for sql in [
+        "SELECT SUM(CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) FROM t",
+        "SELECT SUM(CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) OVER () FROM t",
+        "SELECT sum(length(s)) FROM (SELECT repeat('x',CAST(amount AS INTEGER)*1024) AS s FROM t)",
+        "SELECT amount FROM t WHERE length((SELECT repeat('x', CAST(amount AS INTEGER)*1024) FROM t WHERE amount=99))=101376",
+    ] {
+        let s = Arc::new(Source::default());
+        if let Ok(q) = plan(&s, sql).await {
+            assert!(
+                q.run(Limits {
+                    max_bytes: 1024,
+                    ..Limits::default()
+                })
+                .await
+                .is_err(),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn join_swaps_must_preserve_advertised_order_and_partition_peers() {
+    let src = "FROM t a JOIN (SELECT k,amount FROM t ORDER BY amount LIMIT 5) b ON a.k=b.k";
+    let top = format!("SELECT a.amount AS m,b.amount AS n {src} ORDER BY b.amount LIMIT 2");
+    let rows = values(&top).await;
+    assert_eq!(
+        rows.iter().map(|r| r[1]).collect::<Vec<_>>(),
+        vec![Some(5), Some(5)]
+    );
+    let win = format!(
+        "SELECT b.amount,sum(a.amount) OVER(PARTITION BY b.amount) AS s {src} ORDER BY b.amount"
+    );
+    assert_eq!(
+        values(&win).await,
+        vec![
+            vec![Some(5), Some(12)],
+            vec![Some(5), Some(12)],
+            vec![Some(7), Some(12)],
+            vec![Some(7), Some(12)],
+            vec![Some(11), Some(11)],
+            vec![Some(13), Some(13)]
+        ]
+    );
+    let right = src
+        .replace("a JOIN", "a RIGHT JOIN")
+        .replace("ORDER BY amount", "ORDER BY amount DESC");
+    let sql = format!("SELECT a.amount AS m,b.amount AS n {right} ORDER BY b.amount DESC LIMIT 1");
+    assert_eq!(values(&sql).await, [vec![None, Some(99)]]);
+}
+
+#[tokio::test]
+async fn unimplemented_sql_semantics_are_never_ignored() {
+    for sql in [
+        "SELECT k FROM t TABLESAMPLE SYSTEM (0)",
+        "SELECT k FROM t TABLESAMPLE BERNOULLI (0)",
+        "SELECT k FROM t FOR SHARE",
+        "SELECT k FROM (SELECT k FROM t FOR UPDATE SKIP LOCKED) ref",
+        "WITH a AS (SELECT k FROM t FOR UPDATE) SELECT k FROM a",
+        "SELECT k FROM t UNION ALL SELECT k FROM t TABLESAMPLE BERNOULLI (1)",
+        "SELECT k,avg(DISTINCT cast(amount AS decimal(7,2))) FROM t GROUP BY k",
+        "SELECT k,avg(DISTINCT cast(amount AS decimal(7,2))) OVER(PARTITION BY k) FROM t",
+        "SELECT k FROM t WHERE k < (SELECT avg(DISTINCT cast(amount AS decimal(7,2))) FROM t)",
+    ] {
+        let source = Arc::new(Source::default());
+        assert!(plan(&source, sql).await.is_err(), "admitted {sql}");
+        assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn wide_averages_and_checked_sums_agree_for_groups_and_windows() {
+    for p in [7, 25, 26, 38] {
+        for clause in ["", " OVER ()"] {
+            let q = format!(
+                "SELECT avg(cast(amount AS decimal({p},2))){clause} AS m FROM t WHERE k IS NOT NULL AND amount<>7 LIMIT 1"
+            );
+            assert_eq!(
+                decimal_row(&q).await,
+                [Some("9.6666666666666667".into())],
+                "{q}"
+            );
+        }
+    }
+    let q = NativeQuery::prepare(
+        "SELECT k>0,sum(k) FROM t GROUP BY k>0",
+        [("t".into(), seq(&[Some(i64::MAX), Some(1)], 1, 2))],
+    )
+    .await
+    .unwrap();
+    let out = q.run(Limits::default()).await.unwrap();
+    assert_eq!(
+        arrow::util::display::array_value_to_string(out.batches[0].column(1), 0).unwrap(),
+        "9223372036854775808"
+    );
+}
+#[derive(Debug)]
+struct SlowReader {
+    schema: SchemaRef,
+    pulled: Arc<std::sync::atomic::AtomicBool>,
+}
+#[async_trait::async_trait]
+impl ExecutionOperator for SlowReader {
+    fn output_schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    async fn execute(&self, _: BatchStream) -> Result<BatchStream, ExecutionError> {
+        let stop = self.pulled.clone();
+        Ok(Box::pin(futures::stream::poll_fn(move |_cx| {
+            stop.store(true, Ordering::SeqCst);
+            std::task::Poll::Pending
+        })))
+    }
+}
+impl BoundInput for SlowReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    fn scan(&self, req: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String> {
+        Ok(Box::new(Self {
+            schema: req.transport,
+            pulled: self.pulled.clone(),
+        }))
+    }
+}
+#[derive(Debug)]
+struct SingleSlot(SchemaRef);
+#[async_trait::async_trait]
+impl ExecutionOperator for SingleSlot {
+    fn output_schema(&self) -> SchemaRef {
+        self.0.clone()
+    }
+    async fn execute(&self, _: BatchStream) -> Result<BatchStream, ExecutionError> {
+        let schema = self.0.clone();
+        let mut buffers = Vec::<arrow::buffer::Buffer>::new();
+        let mut i = 0;
+        Ok(Box::pin(futures::stream::poll_fn(move |_cx| {
+            if buffers.iter().any(|b| b.strong_count() > 1) {
+                return std::task::Poll::Ready(Some(Err(ExecutionError::Execution(format!(
+                    "slot occupied {:?}",
+                    buffers.iter().map(|b| b.strong_count()).collect::<Vec<_>>()
+                )))));
+            }
+            if i == 2 {
+                return std::task::Poll::Ready(None);
+            }
+            buffers.clear();
+            i += 1;
+            let cols = schema
+                .fields()
+                .iter()
+                .map(|_| {
+                    let a = Int64Array::from(vec![i, i + 1, i + 2]);
+                    buffers.push(a.values().inner().clone());
+                    Arc::new(a) as arrow_array::ArrayRef
+                })
+                .collect();
+            std::task::Poll::Ready(Some(
+                Ok(RecordBatch::try_new(schema.clone(), cols).unwrap()),
+            ))
+        })))
+    }
+}
+impl BoundInput for SingleSlot {
+    fn schema(&self) -> SchemaRef {
+        self.0.clone()
+    }
+    fn count_field(&self) -> Option<usize> {
+        Some(1)
+    }
+    fn scan(&self, req: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String> {
+        Ok(Box::new(Self(req.transport)))
+    }
+}
+
+#[tokio::test]
+async fn cancellation_releases_a_pending_reader() {
+    let pulled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = Arc::new(SlowReader {
+        schema: input_schema(),
+        pulled: pulled.clone(),
+    });
+    let q = NativeQuery::prepare(
+        "SELECT k FROM t",
+        [("t".into(), reader as Arc<dyn BoundInput>)],
+    )
+    .await
+    .unwrap();
+    let watch = pulled.clone();
+    let limits = Limits {
+        cancelled: Arc::new(move || watch.load(Ordering::Acquire)),
+        ..Default::default()
+    };
+    let r = tokio::time::timeout(std::time::Duration::from_secs(1), q.run(limits)).await;
+    assert!(pulled.load(Ordering::Acquire));
+    assert!(matches!(r,Ok(Err(e)) if e.contains("cancel")));
+}
+
+#[tokio::test]
+async fn scalar_filters_return_single_slot_before_next_pull() {
+    let q=NativeQuery::prepare("SELECT sum(amount) FILTER (WHERE k>0), min(amount) FILTER (WHERE k>0), count(*) FILTER (WHERE k>0) FROM t",
+        [("t".into(),Arc::new(SingleSlot(input_schema())) as Arc<dyn BoundInput>)]).await.unwrap();
+    let out = q.run(Limits::default()).await.unwrap();
+    for (col, value) in ["15", "1", "6"].iter().enumerate() {
+        assert_eq!(
+            arrow::util::display::array_value_to_string(out.batches[0].column(col), 0).unwrap(),
+            *value
+        );
+    }
+    let src = Arc::new(Source::default());
+    for sql in [
+        "SELECT array_agg(amount) FROM t",
+        "WITH c AS (SELECT amount,random() AS r FROM t) SELECT count(*) FROM c a JOIN c b ON a.amount=b.amount WHERE a.r=b.r",
+    ] {
+        assert!(plan(&src, sql).await.is_err());
+    }
+    assert_eq!(src.opens.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn bigint_average_and_ratios_of_sums_use_postgres_numeric() {
+    // The type of the first division is fixed before the decimal
+    // multiplier is encountered. SUM(bigint) must already be numeric.
+    let r=decimal_row("SELECT avg(amount) AS mean_n, sum(amount)/sum(amount+1)/3.0*100 AS pct FROM t WHERE k IS NOT NULL AND amount<>7").await;
+    assert_eq!(
+        r,
+        [
+            Some("9.6666666666666667".into()),
+            Some("30.208333333333333333".into())
+        ]
+    );
+    let w = decimal_row(
+        "SELECT avg(amount) OVER () AS mean_n FROM t WHERE k IS NOT NULL AND amount<>7 LIMIT 1",
+    )
+    .await;
+    assert_eq!(w, [Some("9.6666666666666667".into())]);
 }

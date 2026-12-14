@@ -107,6 +107,9 @@ pub(super) async fn reduce(
                         scratch.push(filter(value, mask)?);
                     }
                     acc.update_batch(&scratch)?;
+                    // An all-true filter may be a slice of the original
+                    // arrays. Return that lease before the next pull.
+                    scratch.clear();
                 } else if raw {
                     acc.update_batch(&values[i])?;
                 } else {
@@ -123,6 +126,40 @@ pub(super) async fn reduce(
         }
     }
     let arrays = if let Some(mut groups) = groups {
+        if raw && groups.is_empty() && op.group_expr().has_grouping_set() {
+            // Use the planner's typed nulls to get the same grouping ID
+            // (including duplicate set ordinals) as a nonempty batch.
+            // No user expression is evaluated on a synthetic data row.
+            use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+            let by = op.group_expr();
+            let nulls = by.null_expr().to_vec();
+            if nulls.len() != by.expr().len() {
+                return Err(fail("invalid grouping-set nulls"));
+            }
+            let markers = PhysicalGroupBy::new(nulls.clone(), nulls, by.groups().to_vec(), true);
+            let row =
+                super::schedule::batch(Arc::new(arrow_schema::Schema::empty()), Vec::new(), 1)?;
+            hold.grow(by.groups().len().saturating_mul(64 * n))?;
+            for (pattern, columns) in by.groups().iter().zip(evaluate_group_by(&markers, &row)?) {
+                if pattern.iter().all(|absent| *absent) {
+                    group_ids.clear();
+                    groups.intern(&columns, &mut group_ids)?;
+                }
+            }
+            if !groups.is_empty() {
+                for (acc, exprs) in reducers.iter_mut().zip(&args) {
+                    let empty = exprs
+                        .iter()
+                        .map(|e| {
+                            Ok(arrow_array::new_empty_array(
+                                &e.data_type(&op.input().schema())?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    acc.update_batch(&empty, &[], None, groups.len())?;
+                }
+            }
+        }
         if groups.is_empty() {
             return Ok(RecordBatch::new_empty(op.schema()));
         }

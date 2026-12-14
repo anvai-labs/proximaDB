@@ -6,13 +6,14 @@
 //! monetary expression into a floating-point expression to gain precision.
 
 use arrow::datatypes::i256;
-use arrow_array::{Array, ArrayRef, Decimal128Array};
+use arrow_array::{Array, Decimal128Array};
 use arrow_schema::DataType;
 use datafusion::{
     common::{DFSchema, ScalarValue},
     error::{DataFusionError, Result},
     logical_expr::{
-        ColumnarValue, ExprSchemable, Volatility, create_udf,
+        ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+        Signature, Volatility,
         planner::{ExprPlanner, PlannerResult, RawBinaryExpr},
     },
     sql::sqlparser::ast::BinaryOperator,
@@ -54,12 +55,12 @@ fn narrow(v: i256) -> Result<i128> {
 
 /// Use PostgreSQL's minimum of 16 significant digits and round halfway
 /// away from zero. Work on magnitudes so a negative divisor is symmetric.
-pub(super) fn divide(a: i128, sa: i8, b: i128, sb: i8) -> Result<i128> {
+fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
     if b == 0 {
         return Err(DataFusionError::Execution("division by zero".into()));
     }
     if a == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let (wa, da) = leading(a.unsigned_abs(), sa);
     let (wb, db) = leading(b.unsigned_abs(), sb);
@@ -81,12 +82,8 @@ pub(super) fn divide(a: i128, sa: i8, b: i128, sb: i8) -> Result<i128> {
     if r >= d.checked_sub(r).ok_or_else(overflow)? {
         q = q.checked_add(i256::ONE).ok_or_else(overflow)?;
     }
-    let coefficient = scale_up(q, (i32::from(SCALE) - digits) as u32)?;
-    narrow(if (a < 0) ^ (b < 0) {
-        coefficient.checked_neg().ok_or_else(overflow)?
-    } else {
-        coefficient
-    })
+    let abs = narrow(q)?;
+    Ok((if (a < 0) ^ (b < 0) { -abs } else { abs }, digits as i8))
 }
 
 fn decimal_input(t: &DataType) -> Option<DataType> {
@@ -97,41 +94,138 @@ fn decimal_input(t: &DataType) -> Option<DataType> {
     }
 }
 
-fn calculate(args: &[ColumnarValue], multiply: bool) -> Result<ColumnarValue> {
-    let scalar = args.iter().all(|v| matches!(v, ColumnarValue::Scalar(_)));
-    let arrays = ColumnarValue::values_to_arrays(args)?;
-    let [a, b] = arrays.as_slice() else {
-        return Err(overflow());
-    };
-    let as_decimal = |v: &ArrayRef| {
-        v.as_any()
-            .downcast_ref::<Decimal128Array>()
-            .cloned()
-            .ok_or_else(overflow)
-    };
-    let (a, b) = (as_decimal(a)?, as_decimal(b)?);
-    let (sa, sb) = (a.scale(), b.scale());
-    let mut out = Decimal128Array::builder(a.len()).with_data_type(OUTPUT);
-    for (x, y) in a.iter().zip(b.iter()) {
-        match (x, y) {
-            (Some(x), Some(y)) if multiply => {
-                let p = i256::from_i128(x)
-                    .checked_mul(i256::from_i128(y))
-                    .ok_or_else(overflow)?;
-                out.append_value(narrow(p)?);
+// Fuse a chain before the optimizer folds constants. Each intermediate
+// carries its actual display scale in the evaluator. Padding a 20-place
+// quotient to 24 places before another division changes its rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Step {
+    Input,
+    Divide,
+    Multiply,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Arithmetic {
+    signature: Signature,
+    code: Vec<Step>,
+    name: String,
+}
+
+impl ScalarUDFImpl for Arithmetic {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(OUTPUT)
+    }
+    fn invoke_with_args(&self, input: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = input
+            .args
+            .iter()
+            .all(|v| matches!(v, ColumnarValue::Scalar(_)));
+        let arrays = ColumnarValue::values_to_arrays(&input.args)?;
+        let fields = arrays
+            .iter()
+            .map(|a| {
+                a.as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .ok_or_else(overflow)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let len = fields.first().ok_or_else(overflow)?.len();
+        if fields.iter().any(|f| f.len() != len) {
+            return Err(overflow());
+        }
+        let mut out = Decimal128Array::builder(len).with_data_type(OUTPUT);
+        let mut stack = Vec::with_capacity(fields.len());
+        for row in 0..len {
+            let mut values = fields.iter();
+            stack.clear();
+            for step in &self.code {
+                if *step == Step::Input {
+                    let a = values.next().ok_or_else(overflow)?;
+                    stack.push(a.is_valid(row).then(|| (a.value(row), a.scale())));
+                    continue;
+                }
+                let rhs = stack.pop().ok_or_else(overflow)?;
+                let lhs = stack.pop().ok_or_else(overflow)?;
+                let result = match (lhs, rhs) {
+                    (Some((x, sx)), Some((y, sy))) if *step == Step::Divide => {
+                        Some(quotient(x, sx, y, sy)?)
+                    }
+                    (Some((x, sx)), Some((y, sy))) => Some((
+                        x.checked_mul(y).ok_or_else(overflow)?,
+                        sx.checked_add(sy)
+                            .filter(|s| *s <= SCALE)
+                            .ok_or_else(overflow)?,
+                    )),
+                    _ => None,
+                };
+                stack.push(result);
             }
-            (Some(x), Some(y)) => out.append_value(divide(x, sa, y, sb)?),
-            _ => out.append_null(),
+            let [value] = stack.as_slice() else {
+                return Err(overflow());
+            };
+            out.append_option(value.map(pad).transpose()?);
+        }
+        let result = out.finish();
+        if scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &result, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(Arc::new(result)))
         }
     }
-    let values = out.finish();
-    if scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &values, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(Arc::new(values)))
+}
+
+fn pad((coefficient, scale): (i128, i8)) -> Result<i128> {
+    narrow(scale_up(
+        i256::from_i128(coefficient),
+        u32::try_from(SCALE - scale).map_err(|_| overflow())?,
+    )?)
+}
+
+pub(super) fn divide(a: i128, sa: i8, b: i128, sb: i8) -> Result<i128> {
+    pad(quotient(a, sa, b, sb)?)
+}
+
+fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result<Expr> {
+    let mut args = Vec::new();
+    let mut code = Vec::new();
+    for (expr, ty) in operands {
+        if let Expr::ScalarFunction(f) = &expr
+            && let Some(inner) = f.func.inner().downcast_ref::<Arithmetic>()
+        {
+            args.extend(f.args.iter().cloned());
+            code.extend_from_slice(&inner.code);
+        } else {
+            args.push(expr.cast_to(&ty, schema)?);
+            code.push(Step::Input);
+        }
     }
+    code.push(op);
+    let types = args
+        .iter()
+        .map(|e| e.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    // Distinguish (a / b) / c from a / (b / c) in name-based
+    // expression resolution even when all the leaves are identical.
+    let mut name = String::from("__px_decimal_");
+    name.extend(code.iter().map(|s| match s {
+        Step::Input => 'v',
+        Step::Divide => 'd',
+        Step::Multiply => 'm',
+    }));
+    let f = ScalarUDF::from(Arithmetic {
+        signature: Signature::exact(types, Volatility::Immutable),
+        code,
+        name,
+    });
+    Ok(f.call(args))
 }
 
 #[derive(Debug)]
@@ -159,20 +253,15 @@ impl ExprPlanner for ExactNumbers {
         let (Some(l), Some(r)) = (decimal_input(&lt), decimal_input(&rt)) else {
             return Ok(PlannerResult::Original(expr));
         };
-        let f = create_udf(
-            if multiply {
-                "__px_scale_integer"
-            } else {
-                "__px_numeric_divide"
-            },
-            vec![l.clone(), r.clone()],
-            OUTPUT,
-            Volatility::Immutable,
-            Arc::new(move |args| calculate(args, multiply)),
-        );
-        Ok(PlannerResult::Planned(f.call(vec![
-            expr.left.cast_to(&l, schema)?,
-            expr.right.cast_to(&r, schema)?,
-        ])))
+        let op = if multiply {
+            Step::Multiply
+        } else {
+            Step::Divide
+        };
+        Ok(PlannerResult::Planned(build(
+            schema,
+            [(expr.left, l), (expr.right, r)],
+            op,
+        )?))
     }
 }

@@ -20,6 +20,24 @@ use std::sync::Arc;
 
 const PAIRS: usize = 8192;
 
+/// A scalar, uncorrelated NOT IN needs just an empty bit and a NULL bit.
+/// With tuples or a correlated predicate, UNKNOWN depends on the left
+/// row. Never use the scalar truth table for those or for a mark column.
+pub(super) fn validate_membership(join: &HashJoinExec) -> Result<()> {
+    if join.null_aware
+        && (!matches!(join.join_type(), JoinType::LeftAnti | JoinType::RightAnti)
+            || join.on().len() != 1
+            || join.null_aware_value_keys > 1
+            || join.null_equality() == NullEquality::NullEqualsNull
+            || join.filter().is_some())
+    {
+        return Err(fail(
+            "null-aware membership requires an uncorrelated scalar anti join",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct Join<'a> {
     pub left: &'a Plan,
     pub right: &'a Plan,
@@ -192,7 +210,10 @@ pub(super) fn run<'a>(
     Box::pin(async_stream::try_stream! {
         let kind=op.keys.map_or(JoinType::Inner,|p|*p.join_type());
         let (left_out,right_out,pairs)=outputs(kind);
-        let build_left=estimate(op.left)<estimate(op.right);
+        // Build the subquery regardless of its estimate. The complete
+        // NULL state must be known before emitting the first outer row.
+        let membership=op.keys.is_some_and(|k|k.null_aware);
+        let build_left=if membership{kind==JoinType::RightAnti}else{estimate(op.left)<estimate(op.right)};
         let (build,probe,build_out,probe_out)=if build_left {
             (op.left,op.right,left_out,right_out)
         }else{(op.right,op.left,right_out,left_out)};
@@ -207,7 +228,15 @@ pub(super) fn run<'a>(
         drop(material);
         if table.num_rows()>=END as usize{Err(fail("join build too large"))?;}
         let index=if let Some(keys)=op.keys{
-            let index=Index::build(&columns(keys,&table,build_left)?,keys.null_equality()==NullEquality::NullEqualsNull,&mut held)?;
+            let cols=columns(keys,&table,build_left)?;
+            if membership{
+                state.enter("null_aware_anti");
+                if cols[0].logical_null_count()!=0 {
+                    // Matching probes are FALSE and misses are UNKNOWN.
+                    return;
+                }
+            }
+            let index=Index::build(&cols,keys.null_equality()==NullEquality::NullEqualsNull,&mut held)?;
             state.enter(index.method());
             Some(index)
         }else{state.enter("cross_join");None};
@@ -222,7 +251,18 @@ pub(super) fn run<'a>(
             work.grow(b.num_rows())?;
             let mut seen_probe=vec![false;b.num_rows()];
             let heads=match (&index,op.keys) {
-                (Some(idx),Some(keys))=>idx.lookup(&columns(keys,&b,!build_left)?,&mut work)?,
+                (Some(idx),Some(keys))=>{
+                    let cols=columns(keys,&b,!build_left)?;
+                    // NULL NOT IN (empty) is TRUE. With any subquery row
+                    // it is UNKNOWN and WHERE must discard it.
+                    if membership && table.num_rows()!=0
+                        && let Some(nulls)=cols[0].logical_nulls() {
+                        for i in nulls.iter().enumerate().filter_map(|(i,valid)|(!valid).then_some(i)){
+                            seen_probe[i]=true;
+                        }
+                    }
+                    idx.lookup(&cols,&mut work)?
+                },
                 _=>vec![if table.num_rows()==0{END}else{0};b.num_rows()],
             };
             let mut matches=Matches{schema:&schema,filter,pairs,build_left,build:&table,probe:&b,seen_build:&mut seen_build,seen_probe:&mut seen_probe};

@@ -44,11 +44,19 @@ fn valid(keys: &[ArrayRef], i: usize) -> bool {
 }
 
 fn rows(converter: &RowConverter, keys: &[ArrayRef], permit: &mut Permit) -> Result<Rows> {
+    use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
     let bytes = keys
         .iter()
         .map(|a| a.get_array_memory_size())
         .sum::<usize>();
     permit.grow(bytes.saturating_mul(2))?;
+    // RowConverter preserves raw float bits. SQL equality coalesces both
+    // signed zeros and all NaN payloads. Keep original result arrays intact.
+    if keys.iter().any(|v| has_float_leaf(v.data_type())) {
+        permit.grow(bytes)?;
+        let normalized = keys.iter().map(normalize_floats).collect::<Vec<_>>();
+        return Ok(converter.convert_columns(&normalized)?);
+    }
     Ok(converter.convert_columns(keys)?)
 }
 

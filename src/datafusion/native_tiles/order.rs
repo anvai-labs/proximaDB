@@ -2,7 +2,7 @@
 //! contribute at most k winners. Compact periodically to bound candidate
 //! memory independently of the number of batches. Ties use the SQL keys.
 
-use super::schedule::{State, Stream, detach};
+use super::schedule::{State, detach};
 use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use std::sync::Arc;
 
 pub(super) async fn sorted(
-    mut input: Stream,
+    mut input: futures::stream::BoxStream<'_, Result<RecordBatch>>,
     state: &Arc<State>,
     schema: SchemaRef,
     keys: &LexOrdering,

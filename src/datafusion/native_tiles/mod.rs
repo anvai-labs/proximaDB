@@ -4,6 +4,7 @@
 //! No DataFusion physical iterator is opened by this module. The physical
 //! template is inspected in full before acquiring the first reader permit.
 
+mod admission;
 mod average;
 mod join;
 mod join_index;
@@ -124,8 +125,10 @@ async fn lower(
         .expr_planners()
         .get_or_insert_with(Vec::new)
         .push(Arc::new(numeric::ExactNumbers));
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().sql_parser.parse_float_as_decimal = true;
     let state = builder
-        .with_config(SessionConfig::new().with_target_partitions(1))
+        .with_config(config)
         .with_table_function_list(vec![])
         .with_physical_optimizer_rules(vec![
             Arc::new(EnsureRequirements::new()),
@@ -134,7 +137,10 @@ async fn lower(
         .build();
     let ctx = SessionContext::new_with_state(state);
     ctx.register_udaf(datafusion::logical_expr::AggregateUDF::from(
-        average::Average(datafusion::functions_aggregate::average::Avg::new()),
+        average::Average::new(),
+    ));
+    ctx.register_udaf(datafusion::logical_expr::AggregateUDF::from(
+        average::CheckedSum::new(),
     ));
     for (name, source) in inputs {
         if ctx
@@ -146,6 +152,7 @@ async fn lower(
         }
     }
     let plan = read_only_plan(&ctx, sql).await.map_err(|e| e.to_string())?;
+    admission::validate(&plan).map_err(|e| e.to_string())?;
     Ok((ctx, plan))
 }
 
@@ -182,15 +189,8 @@ impl NativeQuery {
         } else {
             reordered.data
         };
-        plan.apply_with_subqueries(|op| {
-            if matches!(op,datafusion::logical_expr::LogicalPlan::Join(j) if j.null_aware) {
-                return Err(datafusion::error::DataFusionError::NotImplemented(
-                    "null-aware join needs three-valued membership".into(),
-                ));
-            }
-            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-        })
-        .map_err(|e| e.to_string())?;
+        // JoinSelection may swap a left anti into a right anti. Validate
+        // membership on the final physical keys, before opening any scan.
         let template = state
             .query_planner()
             .create_physical_plan(&plan, &state)
