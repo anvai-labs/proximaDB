@@ -8720,8 +8720,12 @@ impl PostgresProtocol {
             if crate::query::execution::native_published::current().is_some() {
                 match Box::pin(self.describe_select_shape(inner, param_types, supplied)).await {
                     DescribedShape::Published(_) => return DescribedShape::Published(fields),
-                    refused @ (DescribedShape::PublishedDeclined
-                    | DescribedShape::Indeterminate(_)) => return refused,
+                    DescribedShape::PublishedDeclined => return DescribedShape::PublishedDeclined,
+                    DescribedShape::Indeterminate(_) => {
+                        return DescribedShape::Indeterminate(
+                            "could not determine published inspection parameter type".into(),
+                        );
+                    }
                     _ => {}
                 }
             }
