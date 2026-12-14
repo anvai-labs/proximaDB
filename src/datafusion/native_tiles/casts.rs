@@ -4,6 +4,7 @@
 //! Keep these SQL decisions in the binder so Describe and Execute agree.
 use arrow_array::{Array, Decimal128Array, Float32Array, Float64Array};
 use arrow_schema::DataType;
+use datafusion::logical_expr::Expr::Placeholder as BindParameter;
 use datafusion::{
     common::{
         DFSchema, ScalarValue,
@@ -218,7 +219,7 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
             return Ok(updated);
         }
         Expr::ScalarFunction(f) if f.name() == "__px_unbounded_numeric" => {
-            if let Expr::Placeholder(p) = &mut f.args[0]
+            if let BindParameter(p) = &mut f.args[0]
                 && p.field.is_none()
             {
                 p.field = Some(Arc::new(arrow_schema::Field::new(
@@ -231,7 +232,7 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
             return decimal_literal(&mut f.args[0]);
         }
         Expr::Cast(c) => {
-            if let Expr::Placeholder(p) = c.expr.as_mut()
+            if let BindParameter(p) = c.expr.as_mut()
                 && p.field.is_none()
             {
                 p.field = Some(c.field.clone());
@@ -239,7 +240,7 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
             }
             if let Expr::ScalarFunction(f) = c.expr.as_mut()
                 && f.name() == "__px_round_integer"
-                && let Expr::Placeholder(p) = &mut f.args[0]
+                && let BindParameter(p) = &mut f.args[0]
                 && p.field.is_none()
             {
                 p.field = Some(c.field.clone());

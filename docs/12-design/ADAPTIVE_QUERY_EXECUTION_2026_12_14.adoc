@@ -102,6 +102,14 @@ The separate local SF1 qualification at `596cdd3cd` recorded 879 scan
 occurrences in the 99-statement DS stream and 221 offered scan hints.
 The stream matched 99 fixed reference answers. Among the 103 PostgreSQL
 statements one result differed (`pg103.022`). Keep that regression visible.
+In the link:../../bench_results/native_sql_20261214/baseline/statements.csv[following value baseline]
+at `4cc46d836` the conditional sum preserved its input width and that
+case matched. At SF1 the two DS streams and H all matched their answer
+sets. At SF10 two of the 103 PostgreSQL reference statements timed out.
+Independent arithmetic on the pinned Iceberg rows agreed with the native
+results. Neither comparison restores a missing PostgreSQL execution.
+The baseline predates the separate PGWire name and OID gate.
+
 These local counts measure opportunity. Neither an offered hint nor a
 small final result measures object-store savings.
 

@@ -194,7 +194,7 @@ async fn lower(
     Ok((ctx, plan, labels))
 }
 
-/// Resolve value placeholders against the bound names before rendering
+/// Resolve SQL parameter types against the bound names before rendering
 /// any untyped parameter as text. A missing type must not be guessed.
 pub(crate) async fn parameter_types(
     sql: &str,

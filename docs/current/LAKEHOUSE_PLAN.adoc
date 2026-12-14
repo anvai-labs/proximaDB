@@ -638,7 +638,30 @@ The link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[physical design d
 separates an authorized scan, a unit of parallel work, an Arrow batch and an
 exchange. The link:../12-design/CLOUD_DATA_SYSTEMS_2026_12_14.adoc[workload review]
 proposes consistency, cost and recovery tests for shared deployments.
-Both are proposals. The acceptance gates below remain in force.
+The single-partition slice has an opt-in implementation. Keep the
+distributed, adaptive and mixed-transaction proposals separate. The
+acceptance gates below remain in force.
+
+*Implemented boundary.* Enable `native-sql-tiles` and attach a published
+host to the server. The
+link:../../integrations/anvai-reader/qualification/native-sql/README.md[PGWire exercise]
+uses the same planner and tile classifier as the embedded path. Without
+a published host, ordinary qualified names keep their normal catalog
+path. A failed description of a published projection with known inputs
+must fail at Parse. Binding substituted text through an unrelated path
+can change OIDs and binary encodings.
+
+*Representation.* A fixed-width Arrow decimal can pad a quotient with
+zeroes. Reusing that storage scale in later arithmetic can change a
+comparison, including a ratio of yearly totals in DS query 4. Track the
+SQL scale only when a downstream expression needs it. Carry it through
+projections, branches, joins, scalar subqueries and each arm of UNION ALL.
+SUM needs the largest contributing scale. The AVG and statistic
+accumulators can emit a value and scale together. Keep private columns
+out of grouping and comparison keys. Decline dependent arithmetic when
+a set or an extremum cannot identify the surviving representation.
+Do not infer precision by stripping zeroes. Apply a window aggregate's
+FILTER to argument evaluation while retaining the original frame rows.
 
 The first objective is a correct result for each SQL input through pgwire.
 Only then compare latency, requests and resources. Keep the experiment

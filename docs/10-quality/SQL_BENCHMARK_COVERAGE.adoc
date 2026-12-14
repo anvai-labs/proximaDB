@@ -103,6 +103,17 @@ license notices. Keep the kits outside the repository.
 
 == Execution contract
 
+The link:../../integrations/anvai-reader/qualification/native-sql/README.md[one-pass PGWire host]
+builds the fixtures, obtains the reference values and checks the received
+column names and type OIDs independently. The
+link:../../bench_results/native_sql_20261214/baseline/statements.csv[initial value baseline]
+records one row per statement and scale. Its
+link:../../bench_results/native_sql_20261214/baseline/summary.json[fixture inventory]
+keeps the reader and binary digests. The first baseline omitted protocol
+metadata and a completion seal tying the comparison inputs to each result.
+Preserve its `unverified` status. A later successful run cannot certify an
+earlier binary.
+
 . Key each attempt by suite, position, SQL digest, data digest, snapshot, engine,
   build, host policy and declared cache state. Record a redacted execution
   profile. Preserve the exact data types, decimal widths, file sizes, row
