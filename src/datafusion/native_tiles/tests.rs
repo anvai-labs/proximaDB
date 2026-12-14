@@ -1572,3 +1572,14 @@ async fn repeated_typed_parameter_values_can_share_a_postgres_label() {
         }
     }
 }
+
+#[test]
+fn prepared_names_apply_the_original_slots_around_one_expanding_wildcard() {
+    use crate::datafusion::logical_lowering::result_labels::Labels;
+    let mut names = ["int4", "k", "amount", "int4"].map(String::from);
+    let labels = Labels::from_prepared("SELECT $1,t.*,$2 FROM t").unwrap();
+    assert!(labels.assign(names.len(), |i, name| names[i] = name.into()));
+    assert_eq!(names, ["?column?", "k", "amount", "?column?"]);
+    let ambiguous = Labels::from_prepared("SELECT a.*,$1,b.* FROM a,b").unwrap();
+    assert!(!ambiguous.assign(names.len(), |_, _| panic!("partial renaming")));
+}

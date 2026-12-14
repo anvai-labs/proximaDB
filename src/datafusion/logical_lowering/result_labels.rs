@@ -128,29 +128,49 @@ impl Labels {
         }
     }
 
-    pub(crate) fn apply(&self, schema: arrow_schema::SchemaRef) -> arrow_schema::SchemaRef {
-        use std::sync::Arc;
+    // Preserve the names the client wrote before Bind substitutes values.
+    // Use the same slot expansion as the native Arrow result.
+    pub(crate) fn from_prepared(sql: &str) -> Option<Self> {
+        use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+        let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+        let [ast::Statement::Query(query)] = statements.as_slice() else {
+            return None;
+        };
+        let select = leftmost_select(&query.body)?;
+        Some(Self(select.projection.iter().map(select_name).collect()))
+    }
+
+    pub(crate) fn assign(&self, size: usize, mut apply: impl FnMut(usize, &str)) -> bool {
         let gaps = self.0.iter().filter(|x| x.is_none()).count();
-        let size = schema.fields().len();
         if self.0.is_empty()
             || gaps > 1
             || size < self.0.len()
             || (gaps == 0 && self.0.len() != size)
         {
-            return schema;
+            return false;
         }
-        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
         let mut at = 0;
         for label in &self.0 {
             if let Some(name) = label {
-                let column = &mut fields[at];
-                if column.name() != name {
-                    *column = Arc::new(column.as_ref().clone().with_name(name.clone()));
-                }
+                apply(at, name);
                 at += 1;
             } else {
                 at += size + 1 - self.0.len();
             }
+        }
+        true
+    }
+
+    pub(crate) fn apply(&self, schema: arrow_schema::SchemaRef) -> arrow_schema::SchemaRef {
+        use std::sync::Arc;
+        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+        if !self.assign(fields.len(), |at, name| {
+            let column = &mut fields[at];
+            if column.name() != name {
+                *column = Arc::new(column.as_ref().clone().with_name(name));
+            }
+        }) {
+            return schema;
         }
         Arc::new(arrow_schema::Schema::new_with_metadata(
             fields,

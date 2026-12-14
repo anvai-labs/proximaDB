@@ -8771,9 +8771,15 @@ impl PostgresProtocol {
                     }
                 }
                 #[cfg(feature = "native-sql-tiles")]
-                let written_names = (published && !param_types.is_empty())
-                    .then(|| super::relational_pipeline::postgresql_column_names(query))
-                    .flatten();
+                let written_names = if published && !param_types.is_empty() {
+                    use crate::datafusion::logical_lowering::result_labels::Labels;
+                    let Some(names) = Labels::from_prepared(query) else {
+                        return DescribedShape::PublishedDeclined;
+                    };
+                    Some(names)
+                } else {
+                    None
+                };
                 #[cfg(feature = "native-sql-tiles")]
                 let template;
                 #[cfg(feature = "native-sql-tiles")]
@@ -8815,11 +8821,11 @@ impl PostgresProtocol {
                 #[cfg(feature = "native-sql-tiles")]
                 let columns = {
                     let mut columns = columns;
-                    if let Some(labels) = written_names.filter(|names| names.len() == columns.len())
+                    if let Some(labels) = written_names
+                        && !labels
+                            .assign(columns.len(), |i, name| name.clone_into(&mut columns[i].0))
                     {
-                        for ((name, _), label) in columns.iter_mut().zip(labels) {
-                            *name = label;
-                        }
+                        return DescribedShape::PublishedDeclined;
                     }
                     columns
                 };

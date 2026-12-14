@@ -45,6 +45,15 @@ def cases():
     yield Case("qualified", "d_date_sk", table="public.date_dim")
     yield Case("param_name", "$1", (23,), (b"3",), binary=True, unaliased=True)
     yield Case(
+        "around_star",
+        "$1,d.*,$2",
+        (23, 23),
+        (b"3", b"4"),
+        binary=True,
+        table="(SELECT d_date_sk FROM public.date_dim) d",
+        unaliased=True,
+    )
+    yield Case(
         "same_type",
         "$1,$2",
         (23, 23),
