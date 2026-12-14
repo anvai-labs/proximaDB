@@ -664,7 +664,8 @@ proof in this mode or a failed condition terminates the attempt. Pass
 the required policy on every open, independently of proof recovery.
 The host bounds input decoding. After a live grant check, the reader
 bounds file count and owned string capacity, then rechecks the grant
-before observation. A refused admission leaves both cache owners intact.
+before observation. These early refusals leave both cache owners intact.
+Later validation failures can invalidate stale inventory.
 Never learn an expected generation from a cache miss. Retain the immutable
 contract for metadata and deletes. See the
 link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-original-files[adapter contract].

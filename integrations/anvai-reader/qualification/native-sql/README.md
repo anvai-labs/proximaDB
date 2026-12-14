@@ -277,9 +277,11 @@ response. No later HEAD, SQL client or cache entry supplies a tag. Keep
 the frozen publication private. Its local SHA-256 detects changes during
 this run. Hosted enrollment still requires independent authentication.
 
-The loopback host limits the encoded fixture to 64 KiB before parsing
-and rejects duplicate URIs and more than 256 data entries during decoding.
-It sets the required policy on each new scan with a 32 KiB limit for
+The driver and loopback host limit the encoded fixture to 64 KiB before
+parsing. Both reject duplicate URIs and more than 256 data entries. The
+driver checks the original before making a negative control and bounds
+subsequent reads for digest checks. The host sets the required policy on
+each new scan with a 32 KiB limit for
 owned evidence strings. These bounds cover the measured SF10 fixture
 (123 files and 14,079 encoded bytes). They apply to this fixed test
 publication. They are separate from the inventory, range and Arrow budgets.

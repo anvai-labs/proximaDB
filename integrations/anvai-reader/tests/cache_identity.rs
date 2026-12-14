@@ -55,6 +55,7 @@ fn source(
     inventory: &InventoryCache,
     meter: S3RequestMeter,
     grants: Arc<AtomicUsize>,
+    resolutions: Arc<AtomicUsize>,
 ) -> AnvaiReaderScan {
     let direct = case.profile == "direct-s3";
     let endpoint = format!("http://127.0.0.1:{}", case.garage_port);
@@ -129,7 +130,10 @@ fn source(
                     run,
                     credentials,
                     grant,
-                    || Ok(format!("{}/metadata/v1.metadata.json", case.root)),
+                    || {
+                        resolutions.fetch_add(1, Ordering::Relaxed);
+                        Ok(format!("{}/metadata/v1.metadata.json", case.root))
+                    },
                     || {},
                 );
             }
@@ -219,6 +223,8 @@ fn independent_operators_revalidate_cached_files() {
     for (i, case) in cases.into_iter().enumerate() {
         let meter = S3RequestMeter::default();
         let grants = Arc::new(AtomicUsize::new(0));
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let direct = case.profile == "direct-s3";
         let no_origin = case.no_origin;
         let name = case.name.clone();
         let disposition = case.inventory.clone();
@@ -238,6 +244,7 @@ fn independent_operators_revalidate_cached_files() {
             &inventory,
             meter.clone(),
             grants.clone(),
+            resolutions.clone(),
         ))]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
@@ -286,6 +293,11 @@ fn independent_operators_revalidate_cached_files() {
             .map(|n| n.attempts())
             .sum();
         assert_eq!(attempts == 0, no_origin, "{name}");
+        assert_eq!(
+            resolutions.load(Ordering::Relaxed),
+            usize::from(direct && !no_origin),
+            "{name} direct pointer resolutions"
+        );
         if no_origin {
             let expected_checks = if name == "grant-revoked" { 2 } else { 1 };
             assert_eq!(grants.load(Ordering::Relaxed), expected_checks, "{name}");

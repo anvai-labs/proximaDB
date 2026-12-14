@@ -5,11 +5,33 @@ import json
 import re
 from pathlib import Path
 
+MAX_INPUT_BYTES = 64 << 10
+MAX_DATA_FILES = 256
+
+
+def read_input(path):
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("oversized Garage input")
+    return raw
+
+
+def distinct_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate Garage input key")
+        result[key] = value
+    return result
+
 
 def upload_once(client, tags, bucket, key, path):
     uri = f"s3://{bucket}/{key}"
     if uri in tags:
         raise ValueError("duplicate data key")
+    if "/data/" in key and len(tags) >= MAX_DATA_FILES:
+        raise ValueError("too many Garage data files")
     with path.open("rb") as body:
         receipt = client.put_object(Bucket=bucket, Key=key, Body=body, IfNoneMatch="*")
     if "/data/" in key:
@@ -33,7 +55,7 @@ def main():
     p.add_argument("client", type=Path)
     p.add_argument("scale", type=int, choices=(1, 10))
     args = p.parse_args()
-    cfg = json.loads(args.client.read_bytes())
+    cfg = json.loads(read_input(args.client), object_pairs_hook=distinct_keys)
     endpoint = cfg["endpoint"]
     bucket = cfg["bucket"]
     port = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", endpoint)
@@ -62,8 +84,11 @@ def main():
     if len(validators) != fixture["files"] or not validators:
         raise ValueError("incomplete data publication")
     fixture.update(storage_endpoint=endpoint, data_validators=validators)
-    with (args.output / "fixture.json").open("x") as stream:
-        json.dump(fixture, stream, indent=2)
+    raw = json.dumps(fixture, indent=2).encode()
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("oversized Garage publication")
+    with (args.output / "fixture.json").open("xb") as stream:
+        stream.write(raw)
     print("published", len(validators), "validated data files")
 
 
