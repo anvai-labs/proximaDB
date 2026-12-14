@@ -55,8 +55,14 @@ def plan_map(rows, cases):
     return plans
 
 
+def verify_live(output, expected, records):
+    path = output / "live-checks.jsonl"
+    require(sha(path) == expected, "altered live reference checks")
+    require(lines(path) == records, "live and replayed reference checks differ")
+
+
 class References:
-    def __init__(self, root, scale, arrow):
+    def __init__(self, root, scale, arrow, *, legacy=False):
         self.scale = scale
         self.root = root
         self.arrow = arrow
@@ -72,6 +78,12 @@ class References:
             and set(self.queries) == set(range(1, count + 1)),
             "incomplete Arrow answers",
         )
+        if not legacy:
+            for row in self.queries.values():
+                require(
+                    row.get("answer_sha256") == sha(arrow / row["answer"]),
+                    "missing or altered Arrow reference",
+                )
         # Only result rows and order expressions are evaluated by DuckDB.
         self.connection = duckdb.connect(
             config={"enable_external_access": False, "threads": 1}
@@ -236,6 +248,21 @@ def check_sql(text, receipt):
     )
 
 
+def reference_result(evidence):
+    require(bool(evidence), "absent reference")
+    if "independent" in evidence:
+        require(
+            set(evidence) == {"postgres", "independent"}
+            and evidence["postgres"]["result"] == "reference_timeout",
+            "independent answer without the original PostgreSQL timeout",
+        )
+        return "independent_" + evidence["independent"]["result"]
+    return next(
+        (ref["result"] for ref in evidence.values() if ref["result"] != "match"),
+        "match",
+    )
+
+
 def review(case, attempt, plan, output, refs, expected=None, observed=None):
     entry = {
         "key": key(case),
@@ -266,13 +293,7 @@ def review(case, attempt, plan, output, refs, expected=None, observed=None):
         return entry
     evidence = refs.check(case, plan, actual)
     entry["references"] = evidence
-    problems = [
-        value["result"] for value in evidence.values() if value["result"] != "match"
-    ]
-    if problems == ["reference_timeout"] and "independent" in evidence:
-        entry["result"] = "independent_match"
-    else:
-        entry["result"] = next(iter(problems), "match")
+    entry["result"] = reference_result(evidence)
     return entry
 
 
@@ -305,8 +326,19 @@ def report(root, output, binary, scale, arrow):
     by_key = attempts_by_key(attempts, cases)
     plans = plan_map(lines(output / "plan-record.jsonl"), cases)
     expected, observed = {}, {}
-    if ctx.get("format") == 2:
+    sealed = ctx.get("format") == 3
+    if ctx.get("format") == 2 or sealed:
         complete = json.loads((output / "complete.json").read_bytes())
+        if sealed:
+            require(
+                sha(output / "context.json") == complete["context"], "altered context"
+            )
+            require(
+                sha(arrow / "manifest.json") == ctx["arrow_manifest"],
+                "different Arrow manifest",
+            )
+        else:
+            require("live_checks" not in complete, "inconsistent evidence format")
         require(complete["count"] == len(cases), "incomplete run")
         for field, file in [
             ("descriptions", "native-schema"),
@@ -328,7 +360,7 @@ def report(root, output, binary, scale, arrow):
         )
     else:
         require("format" not in ctx, "unrecognized evidence format")
-    refs = References(root, scale, arrow)
+    refs = References(root, scale, arrow, legacy=not sealed)
     try:
         records = [
             review(
@@ -344,8 +376,13 @@ def report(root, output, binary, scale, arrow):
         ]
     finally:
         refs.connection.close()
+    if sealed:
+        verify_live(output, complete["live_checks"], records)
     return {
         "scale": scale,
+        "reference_binding": "live" if sealed else "legacy_unverified",
+        "live_checks_sha256": complete["live_checks"] if sealed else None,
+        "arrow_manifest_sha256": ctx.get("arrow_manifest"),
         "binary_sha256": ctx["program"],
         "assignment_sha256": ctx["assignments"],
         "reader": sql_corpus.READER,
@@ -378,4 +415,8 @@ if __name__ == "__main__":
         stream.write("\n")
     for row in out["summary"]:
         print(json.dumps(row))
-    sys.exit(0 if summary_status(out["records"]) else 1)
+    sys.exit(
+        0
+        if out["reference_binding"] == "live" and summary_status(out["records"])
+        else 1
+    )

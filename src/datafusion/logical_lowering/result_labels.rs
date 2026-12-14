@@ -110,11 +110,21 @@ pub(crate) struct Labels(Vec<Option<String>>);
 
 #[cfg(feature = "native-sql-tiles")]
 impl Labels {
-    pub(crate) fn capture(&mut self, statement: &ast::Statement) {
+    pub(crate) fn capture(&mut self, statement: &mut ast::Statement, sql: &str) {
         if let ast::Statement::Query(query) = statement
             && let Some(select) = leftmost_select(&query.body)
         {
             self.0 = select.projection.iter().map(select_name).collect();
+            // Prepare renders same-type parameters as identical typed
+            // NULLs. Bind may render identical values. The planner requires
+            // distinct names even though PostgreSQL allows duplicate labels.
+            // Only the outer expression list can receive private names.
+            // A derived table may be referenced by its own output names.
+            if let ast::SetExpr::Select(outer) = query.body.as_mut()
+                && self.0.iter().filter(|name| name.is_none()).count() <= 1
+            {
+                name_literal_slots(&mut outer.projection, sql);
+            }
         }
     }
 
@@ -146,5 +156,46 @@ impl Labels {
             fields,
             schema.metadata().clone(),
         ))
+    }
+}
+
+#[cfg(feature = "native-sql-tiles")]
+fn name_literal_slots(projection: &mut [ast::SelectItem], sql: &str) {
+    fn literal(item: &ast::SelectItem) -> bool {
+        let ast::SelectItem::UnnamedExpr(mut_expr) = item else {
+            return false;
+        };
+        let mut e = mut_expr;
+        while let ast::Expr::Cast { expr, .. }
+        | ast::Expr::Nested(expr)
+        | ast::Expr::UnaryOp { expr, .. } = e
+        {
+            e = expr;
+        }
+        matches!(e, ast::Expr::Value(_))
+    }
+    if projection
+        .iter()
+        .filter(|item| literal(item))
+        .take(2)
+        .count()
+        < 2
+    {
+        return;
+    }
+    let written = sql.to_ascii_lowercase();
+    let mut prefix = String::from("__px_literal_");
+    while written.contains(&prefix) {
+        prefix.extend_from_within(..);
+    }
+    for (i, item) in projection.iter_mut().enumerate() {
+        if literal(item)
+            && let ast::SelectItem::UnnamedExpr(expr) = item
+        {
+            *item = ast::SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: ast::Ident::with_quote('"', format!("{prefix}{i}")),
+            };
+        }
     }
 }

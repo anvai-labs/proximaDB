@@ -46,8 +46,10 @@ unchanged. No deployment setting redirects existing queries to this package.
    consumers return errors to the host. Zero-column projections are
    declined because their Arrow clones cannot carry the retention charge.
 
-The two runnable host examples are [Linux directory](tests/published.rs)
-and [metered catalog](tests/garage.rs). The adapter exposes the exact reader
+The runnable examples cover a [Linux directory](tests/published.rs),
+a [metered catalog](tests/garage.rs) and the
+[PGWire native SQL qualification host](qualification/native-sql/README.md).
+The adapter exposes the exact reader
 dependency as `proximadb_anvai_reader::reader`.
 
 ## Bound scan predicates

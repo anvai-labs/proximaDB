@@ -269,7 +269,7 @@ pub(super) async fn parse_plan(
     ctx: &SessionContext,
     sql: &str,
     query_only: bool,
-    before_lowering: impl FnOnce(&ast::Statement),
+    before_lowering: impl FnOnce(&mut ast::Statement),
 ) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;

@@ -11,8 +11,9 @@ from pathlib import Path
 from evidence import route, sha
 from pg_schema import connection, postgres
 from psycopg import pq
-from report import check_sql
 from runner import Server, append, fresh, port_environment, require, write_json
+
+from report import check_sql
 
 
 @dataclass(frozen=True)
@@ -25,9 +26,11 @@ class Case:
     binary: bool = False
     expected_error: str = ""
     table: str = "date_dim"
+    unaliased: bool = False
 
     def sql(self):
-        return f"SELECT {self.expr} AS v FROM {self.table} WHERE d_date_sk = 2450815"
+        projection = self.expr if self.unaliased else f"{self.expr} AS v"
+        return f"SELECT {projection} FROM {self.table} WHERE d_date_sk = 2450815"
 
 
 def cases():
@@ -40,6 +43,24 @@ def cases():
     yield Case("textnum", "$1", (1700,), (b"-12.3400",))
     yield Case("binout", "CAST(-12.3400 AS DECIMAL(7,4))", binary=True)
     yield Case("qualified", "d_date_sk", table="public.date_dim")
+    yield Case("param_name", "$1", (23,), (b"3",), binary=True, unaliased=True)
+    yield Case(
+        "same_type",
+        "$1,$2",
+        (23, 23),
+        (b"1", b"2"),
+        binary=True,
+        table="public.date_dim",
+        unaliased=True,
+    )
+    yield Case(
+        "equal_values", "$1,$2", (23, 23), (b"7", b"7"), binary=True, unaliased=True
+    )
+    yield Case(
+        "minus_overflow",
+        "-(d_date_sk-2450815+'-9223372036854775808'::bigint)",
+        expected_error="22003",
+    )
     for kind, oid in [("missing", ()), ("unspecified", (0,)), ("known", (1700,))]:
         yield Case(
             "compare_" + kind, "CAST(1.00 AS DECIMAL(8,2)) = $1", oid, (b"1.001",)
@@ -111,11 +132,16 @@ def execute(conn, case):
         return error(res, "Bind/Execute")
     values = []
     for i in range(res.ntuples):
-        value = res.get_value(i, 0)
-        if value is not None:
-            value = value.hex() if case.binary else value.decode()
-        values.append(value)
-    return {"result": details(res), "values": values, "format": res.fformat(0)}
+        for j in range(res.nfields):
+            value = res.get_value(i, j)
+            if value is not None:
+                value = value.hex() if case.binary else value.decode()
+            values.append(value)
+    return {
+        "result": details(res),
+        "values": values,
+        "format": [res.fformat(i) for i in range(res.nfields)],
+    }
 
 
 def query(conn, case):
@@ -146,8 +172,9 @@ def agrees(case, ref, got, receipts):
             ref["descriptor"] == got["descriptor"] == ref["result"] == got["result"]
         )
         or ref["format"] != got["format"]
-        or len(ref["values"]) != 1
-        or len(got["values"]) != 1
+        or not ref["result"]["types"]
+        or len(ref["values"]) != len(ref["result"]["types"])
+        or len(got["values"]) != len(ref["result"]["types"])
     ):
         return False
     if not case.binary and ref["result"]["types"] == [1700]:
@@ -218,6 +245,25 @@ def revoked(server, child, conn, log):
     )
 
 
+def unsupported(conn, log, out):
+    # This host declines these shapes at Parse. A NoData description
+    # would lose the typed route when the same handle is later bound.
+    for case in (
+        Case("unsupported_timestamp", "$1", (1114,), unaliased=True),
+        Case("unsupported_stats", "stddev(DISTINCT d_date_sk) OVER ()"),
+    ):
+        log.seek(0, 2)
+        result = prepare(conn, case)
+        require(
+            result.get("step") == "Parse"
+            and result.get("state") == "0A000"
+            and not log.readlines(),
+            f"{case.name} lost the published route at Parse",
+        )
+        append(out / "declined.jsonl", {"name": case.name, "native": result})
+        print(case.name, result["state"], "pass", flush=True)
+
+
 def controls(fixture, out, binary, stock):
     fresh(out)
     server = Server(fixture, out, binary, 1, stock)
@@ -254,6 +300,7 @@ def controls(fixture, out, binary, stock):
             )
             verdicts.append(good)
         revoked(server, child, conn, log)
+        unsupported(conn, log, out)
     print("controls", sum(verdicts), "of", len(verdicts), flush=True)
     return all(verdicts)
 

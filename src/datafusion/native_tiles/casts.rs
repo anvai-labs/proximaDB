@@ -183,6 +183,13 @@ fn literal_like(value: &mut Expr, reference: &Expr, schema: &DFSchema) -> Result
 fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     use datafusion::logical_expr::Operator as O;
     match expr {
+        Expr::Negative(value) => {
+            let ty = value.get_type(schema)?;
+            if ty.is_signed_integer() {
+                *expr = super::checked::negate(value, ty)?;
+                return Ok(true);
+            }
+        }
         Expr::BinaryExpr(b)
             if matches!(
                 b.op,

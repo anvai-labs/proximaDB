@@ -304,7 +304,8 @@ def run(fixture, output, binary, stock, scale, expected, arrow, timeout):
     fresh(output)
     server = Server(fixture, output, binary, scale, stock)
     context = {
-        "format": 2,
+        "format": 3,
+        "arrow_manifest": sha(arrow / "manifest.json"),
         "scale": scale,
         "program": sha(binary),
         "assignments": sha(server.pins),
@@ -353,6 +354,8 @@ def run(fixture, output, binary, stock, scale, expected, arrow, timeout):
         output / "complete.json",
         {
             "count": len(cases),
+            "context": sha(output / "context.json"),
+            "live_checks": sha(output / "live-checks.jsonl"),
             "receipts": sha(server.receipts),
             "descriptions": sha(output / "native-schema.jsonl"),
             "plans": sha(output / "plan-record.jsonl"),

@@ -148,7 +148,7 @@ fn companion(e: &mut Expr, sources: &Sources<'_>) -> Result<Option<Companion>> {
         Expr::AggregateFunction(f) => (&mut f.func, &f.params.args, f.params.distinct),
         Expr::WindowFunction(f) => {
             let W::AggregateUDF(func) = &mut f.fun else {
-                return Ok(None);
+                return Err(unknown_scale());
             };
             (func, &f.params.args, f.params.distinct)
         }
@@ -186,10 +186,20 @@ fn companion(e: &mut Expr, sources: &Sources<'_>) -> Result<Option<Companion>> {
             _ => unreachable!(),
         }
         return Ok(Some(Companion::Maximum(Box::new(maximum))));
+    } else if matches!(func.name(), "min" | "max") {
+        // An extremum must retain the winning value's scale. MAX(scale)
+        // would choose an unrelated row when input scales differ.
+        return Err(unknown_scale());
     } else {
         return Ok(None);
     }
     Ok(Some(Companion::Pair))
+}
+
+fn unknown_scale() -> DataFusionError {
+    DataFusionError::NotImplemented(
+        "cannot prove the selected decimal display scale before arithmetic".into(),
+    )
 }
 
 // The two node types differ only in which columns precede the new
@@ -244,7 +254,7 @@ fn pack(
         }
         let display = if i < off {
             if !window {
-                continue;
+                return Err(unknown_scale());
             }
             let Some(&j) = provided.get(&i) else { continue };
             column(input.schema(), j)
@@ -333,6 +343,9 @@ impl Sources<'_> {
         }
         if let Expr::Alias(a) = e {
             return self.scale(&a.expr);
+        }
+        if let Expr::Negative(value) = e {
+            return self.scale(value);
         }
         if numeric::operands(e).is_some() {
             return numeric::rebind(e, self.schema, |_| Ok(None), true);
@@ -498,6 +511,47 @@ fn arithmetic_inputs(e: &Expr, schema: &DFSchema, needs: &mut Need) -> Result<bo
     Ok(arithmetic)
 }
 
+// UNION ALL preserves branch identity. Append scales in the same ordinal
+// order on every input before common-type coercion. A DISTINCT parent
+// must reject a scale consumer instead of including private fields in its
+// duplicate key. Different representations of the same value can compare
+// equal and still round differently in subsequent arithmetic.
+fn union_all(
+    union: datafusion::logical_expr::Union,
+    wanted: &Need,
+    names: &mut Names,
+) -> Result<(LogicalPlan, Provided)> {
+    let width = union.schema.fields().len();
+    let extra: Provided = wanted
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| (i, width + j))
+        .collect();
+    let mut arms = Vec::with_capacity(union.inputs.len());
+    for input in union.inputs {
+        if input.schema().fields().len() != width {
+            return Err(unknown_scale());
+        }
+        let (plan, provided) = lower((*input).clone(), wanted, names)?;
+        let schema = plan.schema();
+        let sources = Sources {
+            schema,
+            provided: &provided,
+        };
+        let mut fields = (0..width).map(|i| column(schema, i)).collect::<Vec<_>>();
+        for &i in wanted {
+            fields.push(sources.branch(&fields[i])?.alias(names.next()));
+        }
+        arms.push(Arc::new(project(plan, fields)?));
+    }
+    Ok((
+        LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(
+            arms,
+        )?),
+        extra,
+    ))
+}
+
 fn rewrite(e: Expr, sources: &Sources<'_>, names: &mut Names) -> Result<Transformed<Expr>> {
     e.transform_up(|e| {
         if let Some(bound) = numeric::rebind(&e, sources.schema, |v| sources.bind(v, names), false)?
@@ -524,6 +578,10 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
         }
         P::Window(w) => return pack(Reduction::Window(w), wanted, names),
         P::Aggregate(a) => return pack(Reduction::Group(a), wanted, names),
+        P::Union(u) if !wanted.is_empty() => return union_all(u, wanted, names),
+        P::Distinct(_) | P::Join(_) if !wanted.is_empty() => {
+            return Err(unknown_scale());
+        }
         other => other,
     };
     if !matches!(

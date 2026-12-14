@@ -16,7 +16,7 @@ pub(crate) async fn read_only_plan(
     sql: &str,
 ) -> Result<(LogicalPlan, Labels)> {
     let mut labels = Labels::default();
-    let plan = parse_plan(ctx, sql, true, |stmt| labels.capture(stmt)).await?;
+    let plan = parse_plan(ctx, sql, true, |stmt| labels.capture(stmt, sql)).await?;
     Ok((normalize_order(plan)?, labels))
 }
 
@@ -55,6 +55,30 @@ fn normalize_order(plan: LogicalPlan) -> Result<LogicalPlan> {
                         continue;
                     };
                     let mut updated = false;
+                    // A window evaluator materializes its arguments before a
+                    // FILTER bitmap. For strict unary aggregates the guarded
+                    // argument is equivalent and excludes failing expressions
+                    // from evaluation without changing peer or frame rows.
+                    if let Some(predicate) = fun.params.filter.take() {
+                        use datafusion::logical_expr::{WindowFunctionDefinition, expr_fn::when};
+                        if !matches!(fun.fun, WindowFunctionDefinition::AggregateUDF(_))
+                            || fun.params.args.len() != 1
+                        {
+                            return Err(datafusion::error::DataFusionError::NotImplemented(
+                                "FILTER requires a unary window aggregate".into(),
+                            ));
+                        }
+                        let arg = &mut fun.params.args[0];
+                        #[allow(deprecated)]
+                        let value =
+                            if matches!(arg, Expr::Wildcard { .. }) && fun.fun.name() == "count" {
+                                datafusion::prelude::lit(1i64)
+                            } else {
+                                arg.clone()
+                            };
+                        *arg = when(*predicate, value).end()?;
+                        updated = true;
+                    }
                     for key in &mut fun.params.partition_by {
                         updated |= normalize(key, window.input.schema())?;
                     }

@@ -1614,6 +1614,9 @@ enum DescribedShape {
     /// Use typed parameters for this enrolled native projection only.
     #[cfg(feature = "native-sql-tiles")]
     Published(Vec<(FieldDescription, PgType)>),
+    /// Enrolled inputs must never revert to untyped Bind on planning failure.
+    #[cfg(feature = "native-sql-tiles")]
+    PublishedDeclined,
     #[cfg(feature = "native-sql-tiles")]
     Indeterminate(String),
     /// The shape cannot be known without executing: describe it as empty,
@@ -8768,9 +8771,19 @@ impl PostgresProtocol {
                     }
                 }
                 #[cfg(feature = "native-sql-tiles")]
+                let written_names = (published && !param_types.is_empty())
+                    .then(|| super::relational_pipeline::postgresql_column_names(query))
+                    .flatten();
+                #[cfg(feature = "native-sql-tiles")]
                 let template;
                 #[cfg(feature = "native-sql-tiles")]
                 let query = if published && !param_types.is_empty() {
+                    if param_types
+                        .iter()
+                        .any(|ty| *ty != PgType::Numeric && Self::sql_type_of(ty).is_none())
+                    {
+                        return DescribedShape::PublishedDeclined;
+                    }
                     match self.bind_parameters_typed(
                         query,
                         &vec![None; param_types.len()],
@@ -8781,7 +8794,7 @@ impl PostgresProtocol {
                             template = text;
                             template.as_str()
                         }
-                        Err(error) => return DescribedShape::Declined(error.to_string()),
+                        Err(_) => return DescribedShape::PublishedDeclined,
                     }
                 } else {
                     query
@@ -8793,7 +8806,22 @@ impl PostgresProtocol {
                 )
                 .await
                 else {
+                    #[cfg(feature = "native-sql-tiles")]
+                    if published {
+                        return DescribedShape::PublishedDeclined;
+                    }
                     return DescribedShape::Unknown;
+                };
+                #[cfg(feature = "native-sql-tiles")]
+                let columns = {
+                    let mut columns = columns;
+                    if let Some(labels) = written_names.filter(|names| names.len() == columns.len())
+                    {
+                        for ((name, _), label) in columns.iter_mut().zip(labels) {
+                            *name = label;
+                        }
+                    }
+                    columns
                 };
                 let fields = columns
                     .into_iter()
@@ -9132,6 +9160,16 @@ impl PostgresProtocol {
             #[cfg(feature = "native-sql-tiles")]
             DescribedShape::Indeterminate(message) => {
                 return self.send_error("ERROR", "42P18", &message).await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::PublishedDeclined => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "unsupported published statement or parameter type",
+                    )
+                    .await;
             }
             #[cfg(feature = "native-sql-tiles")]
             DescribedShape::Published(fields) => {

@@ -10,9 +10,9 @@ use datafusion::{
 
 fn aggregate(name: &str, distinct: bool) -> bool {
     match name {
-        "avg" | "mean" => !distinct,
-        "min" | "max" | "sum" | "count" | "grouping" | "stddev_samp" | "stddev_pop" | "stddev"
-        | "var_pop" | "var_samp" | "variance" | "bool_and" | "bool_or" => true,
+        "avg" | "mean" | "stddev_samp" | "stddev_pop" | "stddev" | "var_pop" | "var_samp"
+        | "variance" => !distinct,
+        "min" | "max" | "sum" | "count" | "grouping" | "bool_and" | "bool_or" => true,
         _ => false,
     }
 }

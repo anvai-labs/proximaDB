@@ -807,6 +807,8 @@ async fn unimplemented_sql_semantics_are_never_ignored() {
         "SELECT k FROM (SELECT k FROM t FOR UPDATE SKIP LOCKED) ref",
         "WITH a AS (SELECT k FROM t FOR UPDATE) SELECT k FROM a",
         "SELECT k FROM t UNION ALL SELECT k FROM t TABLESAMPLE BERNOULLI (1)",
+        "SELECT stddev(DISTINCT k) OVER () FROM t",
+        "SELECT k>1,stddev(DISTINCT k),avg(amount) FROM t GROUP BY k>1",
         "SELECT k,avg(DISTINCT cast(amount AS decimal(7,2))) FROM t GROUP BY k",
         "SELECT k,avg(DISTINCT cast(amount AS decimal(7,2))) OVER(PARTITION BY k) FROM t",
         "SELECT k FROM t WHERE k < (SELECT avg(DISTINCT cast(amount AS decimal(7,2))) FROM t)",
@@ -1489,5 +1491,84 @@ async fn sum_carries_the_maximum_nonnull_scale_through_grouping_and_filters() {
             [Some("0.23809523809523809524".into())],
             "{sql}"
         );
+    }
+}
+
+#[tokio::test]
+async fn negating_a_derived_numeric_keeps_its_scale() {
+    assert_eq!(
+        decimal_row("SELECT count(*) FROM t HAVING -avg(amount)/7 + avg(amount)/7 = 0").await,
+        [Some("5".into())]
+    );
+}
+
+#[tokio::test]
+async fn reject_unproven_scale_survivors_before_scanning() {
+    let source = Arc::new(Source::default());
+    for sql in [
+        "SELECT count(*) FROM t HAVING min(1.0/3)/7=1.0/3/7",
+        "SELECT count(*) FROM t HAVING max(1.0/3)/7=1.0/3/7",
+        "SELECT x/7 FROM (SELECT DISTINCT 1.0/3 AS x FROM t) q",
+        "SELECT x/7 FROM (SELECT 1.0/3 AS x FROM t GROUP BY x) q",
+        "SELECT x/7 FROM (SELECT 1.0/3 AS x FROM t UNION SELECT 1.0/3 FROM t) q",
+        "SELECT x/7 FROM (SELECT first_value(1.0/3) OVER() AS x FROM t) q",
+        "SELECT x/7 FROM (SELECT lag(1.0/3) OVER() AS x FROM t) q",
+    ] {
+        assert!(
+            plan(&source, sql).await.is_err(),
+            "would use a padded value for {sql}"
+        );
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn window_filter_protects_its_arguments_and_counts_only_included_rows() {
+    for (expr, want) in [
+        ("sum(amount/(k-1)) FILTER(WHERE k>1) OVER()", "18"),
+        ("count(*) FILTER(WHERE amount>50) OVER()", "1"),
+        ("count(k) FILTER(WHERE amount>50) OVER()", "0"),
+    ] {
+        let sql = format!("SELECT {expr} FROM t LIMIT 1");
+        assert_eq!(decimal_row(&sql).await, [Some(want.to_string())], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn union_all_retains_per_branch_scales_for_year_total_ratios() {
+    let sql = "WITH y AS (SELECT sum(CAST(amount AS DECIMAL(7,2))/2) s FROM t UNION ALL SELECT sum(CAST(amount AS DECIMAL(7,2))/2) s FROM t) SELECT count(*) FROM y WHERE s/7 = 9.6428571428571429";
+    assert_eq!(decimal_row(sql).await, [Some("2".into())]);
+    let sql = "WITH y AS (SELECT 1.0/3 AS s FROM t UNION ALL SELECT CAST(7 AS decimal(8,1)) FROM t) SELECT count(*) FROM y WHERE s/7 = 1.0/3/7 OR s/3 = 7.0/3";
+    assert_eq!(decimal_row(sql).await, [Some("10".into())]);
+}
+
+#[tokio::test]
+async fn signed_array_negation_never_wraps_the_minimum() {
+    let source = Arc::new(Source::default());
+    for sql in [
+        "SELECT -(amount - 5 + '-9223372036854775808'::bigint) FROM t WHERE amount=5",
+        "SELECT -(amount::int-5+'-2147483648'::int) FROM t",
+    ] {
+        let query = plan(&source, sql).await.unwrap();
+        assert!(
+            query.run(Limits::default()).await.is_err(),
+            "silent wrap {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_typed_parameter_values_can_share_a_postgres_label() {
+    let source = Arc::new(Source::default());
+    for val in ["NULL", "'1'"] {
+        let sql = format!("SELECT CAST({val} AS INTEGER), CAST({val} AS INTEGER) FROM t LIMIT 1");
+        let q = plan(&source, &sql).await.unwrap();
+        let out = q.run(Limits::default()).await.unwrap();
+        let b = &out.batches[0];
+        assert_eq!(b.num_columns(), 2);
+        for col in b.schema().fields() {
+            assert_eq!(col.data_type(), &DataType::Int32);
+            assert_eq!(col.name(), "int4");
+        }
     }
 }

@@ -14,6 +14,19 @@ use datafusion::{
     sql::sqlparser::ast::BinaryOperator,
 };
 
+// The physical unary integer array kernel wraps MIN. Use the same
+// overflow-checked subtraction as binary SQL, retaining the operand type.
+pub(super) fn negate(value: &Expr, ty: DataType) -> Result<Expr> {
+    let zero = Expr::Literal(ScalarValue::new_zero(&ty)?, None);
+    let signature = Signature::exact(vec![ty.clone(), ty.clone()], Volatility::Immutable);
+    Ok(ScalarUDF::from(Checked {
+        op: Operator::Minus,
+        ty,
+        signature,
+    })
+    .call(vec![zero, value.clone()]))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Checked {
     op: Operator,
