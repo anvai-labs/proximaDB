@@ -592,6 +592,19 @@ impl MeteringHttpService {
             uri.query().unwrap_or(""),
             &has_header,
         );
+        // A guarded object GET must never fall through to the operator's
+        // credential line, even if the SDK changes its routing rules.
+        if kind != ProviderRequestKind::GetRange
+            && req
+                .extensions()
+                .get::<Arc<crate::conditional::RangeGuard>>()
+                .is_some()
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("conditional GET outside metered storage authority"),
+            ));
+        }
         let tier = headers
             .get(tier_header(self.provider))
             .and_then(|v| v.to_str().ok())

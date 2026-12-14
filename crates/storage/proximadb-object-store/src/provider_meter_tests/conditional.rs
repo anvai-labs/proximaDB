@@ -185,6 +185,33 @@ async fn signed_get_never_follows_a_redirect_to_another_key() {
 }
 
 #[tokio::test]
+async fn virtual_host_aliases_preserve_strict_range_attribution() {
+    let fake = FakeProvider::new();
+    fake.seed("/part", Bytes::from_static(b"abcdefgh"));
+    let sink = Arc::new(TestSink::default());
+    let opts = ProviderStoreOptions::new()
+        .with_config("aws_virtual_hosted_style_request", "1")
+        .with_config("aws_access_key_id", "k")
+        .with_config("aws_secret_access_key", "s")
+        .with_config("aws_region", "us-east-1")
+        .with_connector(Arc::new(fake.clone()))
+        .with_sink(sink.clone())
+        .with_strict(true);
+    let fs = TestFs {
+        store: provider_store("s3://bucket", opts).unwrap().0,
+        inner: SyncRecorder::default(),
+    };
+    let pin = PinnedObject::etag("s3://bucket/part", 8, "\"e8\"").unwrap();
+    assert_eq!(
+        &owned("tenant", pin.read(&fs, 2..5)).await.unwrap()[..],
+        b"cde"
+    );
+    assert_eq!(sink.requests(), [("tenant".into(), K::GetRange)]);
+    assert!(pin.read(&fs, 2..5).await.is_err());
+    assert_eq!(fake.received().len(), 1);
+}
+
+#[tokio::test]
 async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatch() {
     let fake = FakeProvider::new();
     let sink = Arc::new(TestSink::default());
@@ -202,6 +229,10 @@ async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatc
         (
             "s3://bucket/part",
             virtual_store("http://other.fake-s3.local"),
+        ),
+        (
+            "s3://bucket/part",
+            virtual_store("https://bucket.extra.s3.us-east-1.amazonaws.com"),
         ),
         (
             "az://container/part",
@@ -228,7 +259,7 @@ async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatc
     }
     fake.seed("/part", Bytes::from_static(b"abcdefgh"));
     let fs = TestFs {
-        store: virtual_store("http://bucket.fake-s3.local"),
+        store: virtual_store("https://bucket.s3.us-east-1.amazonaws.com"),
         inner: SyncRecorder::default(),
     };
     let pin = PinnedObject::etag("s3://bucket/part", 8, "\"e8\"").unwrap();

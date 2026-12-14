@@ -81,11 +81,7 @@ impl ProviderTransport {
         let value = |key| self.options.get_config_value(&key);
         // ClientOptions retains deferred spellings from object_store's config.
         // Unknown spellings cannot safely weaken the guarded transport.
-        let enabled = |key| match value(key)?.to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" | "y" => Some(true),
-            "0" | "false" | "off" | "no" | "n" => Some(false),
-            _ => None,
-        };
+        let enabled = |key| crate::provider_store::sdk_bool(&value(key)?);
         // Do not silently drop a custom trust policy or bypass an explicit proxy.
         if enabled(Key::NoSystemCertificates)?
             || enabled(Key::AllowInvalidCertificates)?
@@ -196,12 +192,25 @@ impl RangeGuard {
             (MeteredProvider::S3, "s3" | "s3a") => {
                 // An explicit virtual-host endpoint can cause the SDK to
                 // omit the configured bucket entirely. Require it on the wire.
-                path == full
-                    || (path == key
-                        && uri
-                            .host()
-                            .and_then(|h| h.strip_prefix(bucket))
-                            .is_some_and(|s| s.starts_with('.')))
+                if path == full {
+                    return true;
+                }
+                let service = uri
+                    .host()
+                    .and_then(|h| h.strip_prefix(bucket))
+                    .and_then(|suffix| suffix.strip_prefix(".s3."));
+                path == key
+                    && service.is_some_and(|service| {
+                        service == "amazonaws.com"
+                            || service
+                                .strip_suffix(".amazonaws.com")
+                                .is_some_and(|region| {
+                                    !region.is_empty()
+                                        && region
+                                            .bytes()
+                                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                                })
+                    })
             }
             (MeteredProvider::Azure, "az" | "azure" | "abfs" | "adls") => {
                 path == full || path.split_once('/').is_some_and(|(_, rest)| rest == full)

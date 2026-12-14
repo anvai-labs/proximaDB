@@ -79,6 +79,10 @@ a new reader per authorized scan. A pin does not confer access.
   HTTP retries and transparent decoding disabled. Unsupported custom
   proxy, trust and default-header settings fail closed. A retry must
   repeat the guarded range. A changed suffix is refused before dispatch.
+  S3 accepts the exact bucket and key in the path or an unambiguous AWS
+  virtual host. Use path-style addressing on custom S3 endpoints. The
+  signed target cannot add a historical selector. The metered authority
+  and transport interpret deferred SDK boolean settings identically.
   Reject keys the ordinary SDK path constructor rewrites, including
   tilde and non-ASCII keys, until raw-key semantics agree across verbs.
 * [GCS](../../src/storage/persistence/filesystem/gcs_store.rs) reuses
