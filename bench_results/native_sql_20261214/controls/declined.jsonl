@@ -1,0 +1,2 @@
+{"name":"unsupported_timestamp","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_stats","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
