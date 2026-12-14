@@ -146,6 +146,15 @@ fn decimal_literal(value: &mut Expr) -> Result<bool> {
 }
 
 fn literal_like(value: &mut Expr, reference: &Expr, schema: &DFSchema) -> Result<bool> {
+    // An explicit text type is different from a SQL string literal of
+    // unknown type. Do not silently apply a rounded numeric conversion.
+    if matches!(value, Expr::Cast(c) if matches!(c.field.data_type(),DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View))
+        && matches!(reference.get_type(schema), Ok(DataType::Decimal128(_, _)))
+    {
+        return Err(DataFusionError::Plan(
+            "comparison of NUMERIC with explicit text needs a numeric cast".into(),
+        ));
+    }
     if !matches!(value, Expr::Literal(_, _)) {
         return Ok(false);
     }
@@ -202,7 +211,33 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
             return Ok(updated);
         }
         Expr::ScalarFunction(f) if f.name() == "__px_unbounded_numeric" => {
+            if let Expr::Placeholder(p) = &mut f.args[0]
+                && p.field.is_none()
+            {
+                p.field = Some(Arc::new(arrow_schema::Field::new(
+                    "",
+                    DataType::Decimal128(38, 0),
+                    true,
+                )));
+                return Ok(true);
+            }
             return decimal_literal(&mut f.args[0]);
+        }
+        Expr::Cast(c) => {
+            if let Expr::Placeholder(p) = c.expr.as_mut()
+                && p.field.is_none()
+            {
+                p.field = Some(c.field.clone());
+                return Ok(true);
+            }
+            if let Expr::ScalarFunction(f) = c.expr.as_mut()
+                && f.name() == "__px_round_integer"
+                && let Expr::Placeholder(p) = &mut f.args[0]
+                && p.field.is_none()
+            {
+                p.field = Some(c.field.clone());
+                return Ok(true);
+            }
         }
         _ => {}
     }

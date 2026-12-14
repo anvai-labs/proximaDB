@@ -7,6 +7,8 @@
 // - Extended query protocol
 // - COPY protocol (for bulk data)
 
+mod bind_shape;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -1612,6 +1614,8 @@ enum DescribedShape {
     /// Use typed parameters for this enrolled native projection only.
     #[cfg(feature = "native-sql-tiles")]
     Published(Vec<(FieldDescription, PgType)>),
+    #[cfg(feature = "native-sql-tiles")]
+    Indeterminate(String),
     /// The shape cannot be known without executing: describe it as empty,
     /// the pre-TD-PGEXT-1 behavior, rather than guess.
     Unknown,
@@ -8602,9 +8606,14 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
-    // `param_types` is read where the engine evaluates FROM-less SELECTs.
-    #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
-    async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
+    // Only a published statement may refine missing client types.
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    async fn describe_select_shape(
+        &self,
+        query: &str,
+        param_types: &mut [PgType],
+        supplied: usize,
+    ) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
@@ -8734,6 +8743,33 @@ impl PostgresProtocol {
                 }
                 #[cfg(feature = "native-sql-tiles")]
                 let published = crate::query::execution::native_published::current().is_some();
+                #[cfg(feature = "native-sql-tiles")]
+                if published
+                    && (supplied < param_types.len() || param_types.contains(&PgType::Unknown))
+                {
+                    let resolved = match Box::pin(
+                        crate::query::execution::datafusion_engine::pinned_parameters(
+                            query, &pinned,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(types) => types,
+                        Err(error) => return DescribedShape::Indeterminate(error),
+                    };
+                    for (i, ty) in param_types.iter_mut().enumerate() {
+                        if i < supplied && *ty != PgType::Unknown {
+                            continue;
+                        }
+                        let name = format!("${}", i + 1);
+                        let Some(inferred) = resolved.get(&name) else {
+                            return DescribedShape::Indeterminate(format!(
+                                "could not determine data type of parameter {name}"
+                            ));
+                        };
+                        *ty = super::relational_pipeline::pg_type_for(inferred);
+                    }
+                }
                 #[cfg(feature = "native-sql-tiles")]
                 let template;
                 #[cfg(feature = "native-sql-tiles")]
@@ -8974,7 +9010,7 @@ impl PostgresProtocol {
             return None;
         }
         let fields = match self
-            .describe_select_shape(dispatchable_statement(bound_query), &[])
+            .describe_select_shape(dispatchable_statement(bound_query), &mut [], 0)
             .await
         {
             #[cfg(feature = "native-sql-tiles")]
@@ -9092,20 +9128,26 @@ impl PostgresProtocol {
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
-        let (parsed_fields, parsed_field_types, describe_error, published) =
-            match self.describe_select_shape(&query, &param_types).await {
-                #[cfg(feature = "native-sql-tiles")]
-                DescribedShape::Published(fields) => {
-                    let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-                    (fields, types, None, true)
-                }
-                DescribedShape::Fields(fields) => {
-                    let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-                    (fields, types, None, false)
-                }
-                DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
-                DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
-            };
+        let (parsed_fields, parsed_field_types, describe_error, published) = match self
+            .describe_select_shape(&query, &mut param_types, param_count)
+            .await
+        {
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Indeterminate(message) => {
+                return self.send_error("ERROR", "42P18", &message).await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Published(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, true)
+            }
+            DescribedShape::Fields(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, false)
+            }
+            DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
+            DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
+        };
 
         // Translate and store prepared statement
         match self.translator.translate(&query) {
@@ -9208,15 +9250,6 @@ impl PostgresProtocol {
             }
         };
 
-        // Normalize parameter format codes to one-per-parameter.
-        let param_formats: Vec<i16> = (0..param_count)
-            .map(|i| match format_codes.len() {
-                0 => 0,
-                1 => format_codes[0],
-                _ => format_codes.get(i).copied().unwrap_or(0),
-            })
-            .collect();
-
         // Get the prepared statement data (extract to avoid borrow conflicts)
         let stmt_data = self.prepared_statements.get(&statement_name).map(|s| {
             (
@@ -9254,6 +9287,20 @@ impl PostgresProtocol {
             }
         };
 
+        if let Err((code, reason)) = bind_shape::validate(
+            stmt_param_types.len(),
+            param_count,
+            &format_codes,
+            cursor.remaining(),
+        ) {
+            return self.send_error("ERROR", code, reason).await;
+        }
+        let param_formats = match format_codes.as_slice() {
+            [] => vec![0; param_count],
+            [code] => vec![*code; param_count],
+            _ => format_codes,
+        };
+
         // PostgreSQL reads a text-format parameter in the client encoding,
         // UTF8, at Bind: a NUL byte or bytes that are not UTF-8 are 22021
         // there, before the statement sees the value. Read lossily, a NUL went
@@ -9272,6 +9319,27 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
+                Ok(text)
+                    if *format == 0
+                        && published
+                        && stmt_param_types[i] == PgType::Numeric
+                        && !text.contains('\0') =>
+                {
+                    if let Err(reason) = proximadb_pgwire_translator::numeric::precision_scale(text)
+                    {
+                        return self
+                            .send_error(
+                                "ERROR",
+                                "22P02",
+                                &format!(
+                                    "invalid numeric input for parameter ${}: {reason}",
+                                    i + 1
+                                ),
+                            )
+                            .await;
+                    }
+                    None
+                }
                 Ok(text) => text.bytes().position(|b| b == 0),
                 Err(error) => Some(error.valid_up_to()),
             };

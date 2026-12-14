@@ -4,6 +4,7 @@
 //! host. The host authorizes the entire binding again for every statement.
 //! No table, grant, result or execution plan lives in the task local.
 
+use super::datafusion_engine::constant_select::DataFusionSqlError;
 use super::datafusion_engine::{arrow_type_to_proxima, record_batches_to_pipeline_result};
 use super::engine::{ExecutionControls, ExecutionPipelineResult};
 use crate::datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt};
@@ -88,16 +89,18 @@ pub(crate) async fn execute(
     let cancelled = limits.cancelled.clone();
     let request = controls.clone();
     limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
-    let query = NativeQuery::prepare(sql, inputs).await?;
+    let query = NativeQuery::prepare_typed(sql, inputs)
+        .await
+        .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
     let schema = query.schema();
     crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis() as u64);
     crate::observability::io_trace::record_route("external-pinned", "Native");
     let compute = Instant::now();
-    let execution = query.run(limits).await;
+    let execution = query.run_typed(limits).await;
     // Preserve the PGWire SQLSTATE for a client cancellation even if the
     // reader noticed it before the next connection-level check.
     controls.check_cancelled().map_err(|e| e.to_string())?;
-    let output = execution?;
+    let output = execution.map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
     let rows = record_batches_to_pipeline_result(&schema, &output.batches);
     controls.check_cancelled().map_err(|e| e.to_string())?;
     crate::observability::io_trace::record_compute_ms(

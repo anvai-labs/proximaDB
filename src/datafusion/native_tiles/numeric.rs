@@ -23,7 +23,10 @@ use std::sync::Arc;
 pub(super) const SCALE: i8 = 24;
 pub(super) const OUTPUT: DataType = DataType::Decimal128(38, SCALE);
 fn overflow() -> DataFusionError {
-    DataFusionError::Execution("numeric value outside the native decimal envelope".into())
+    arrow_schema::ArrowError::ArithmeticOverflow(
+        "numeric value outside the native decimal envelope".into(),
+    )
+    .into()
 }
 
 // Weight and leading digit in radix 10,000. A fractional leading group
@@ -57,7 +60,7 @@ fn narrow(v: i256) -> Result<i128> {
 /// away from zero. Work on magnitudes so a negative divisor is symmetric.
 fn quotient(a: i128, sa: i8, b: i128, sb: i8) -> Result<(i128, i8)> {
     if b == 0 {
-        return Err(DataFusionError::Execution("division by zero".into()));
+        return Err(arrow_schema::ArrowError::DivideByZero.into());
     }
     if a == 0 {
         return Ok((0, 0));

@@ -1066,3 +1066,89 @@ async fn conditional_sum_division_respects_the_declared_integer_width() {
 }
 
 mod semantics;
+
+#[tokio::test]
+async fn parameter_types_come_from_the_bound_columns_before_text_substitution() {
+    use datafusion::catalog::empty::EmptyTable;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("d", DataType::Decimal128(8, 2), true),
+        Field::new("i", DataType::Int32, true),
+        Field::new("day", DataType::Date32, false),
+    ]));
+    for (sql, wanted) in [
+        (
+            "SELECT d FROM t WHERE d=$1",
+            vec![DataType::Decimal128(8, 2)],
+        ),
+        (
+            "SELECT d FROM t WHERE $1=d AND i=$2",
+            vec![DataType::Decimal128(8, 2), DataType::Int32],
+        ),
+        (
+            "SELECT d FROM t WHERE d IN ($1,$2)",
+            vec![DataType::Decimal128(8, 2); 2],
+        ),
+        (
+            "SELECT d FROM t WHERE d BETWEEN $1 AND $2",
+            vec![DataType::Decimal128(8, 2); 2],
+        ),
+        (
+            "SELECT x.d FROM public.t x WHERE x.day=$1",
+            vec![DataType::Date32],
+        ),
+        (
+            "SELECT $1::numeric AS price FROM t",
+            vec![DataType::Decimal128(38, 0)],
+        ),
+        ("SELECT d FROM t WHERE i=$1::bigint", vec![DataType::Int64]),
+        (
+            "SELECT d FROM t WHERE i BETWEEN $1::bigint AND $2::bigint",
+            vec![DataType::Int64; 2],
+        ),
+        ("SELECT d FROM t WHERE day=$1::date", vec![DataType::Date32]),
+    ] {
+        let source = Arc::new(EmptyTable::new(schema.clone())) as Arc<dyn TableProvider>;
+        let got = super::parameter_types(sql, vec![("t".to_owned(), source)])
+            .await
+            .unwrap();
+        for (i, t) in wanted.into_iter().enumerate() {
+            assert_eq!(got.get(&format!("${}", i + 1)), Some(&Some(t)), "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_text_is_not_a_lossy_decimal_predicate() {
+    for sql in [
+        "SELECT amount FROM t WHERE cast(amount AS decimal(8,2))=CAST('5.001' AS text)",
+        "SELECT amount FROM t WHERE cast(amount AS decimal(8,2)) IN (CAST('5.001' AS varchar))",
+    ] {
+        let source = Arc::new(Source::default());
+        assert!(plan(&source, sql).await.is_err(), "{sql}");
+        assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_and_scalar_cardinality_keep_typed_causes() {
+    for (sql, cancelled, cause) in [
+        (
+            "SELECT (SELECT amount FROM t) FROM t LIMIT 1",
+            false,
+            NativeFailure::Cardinality,
+        ),
+        ("SELECT k FROM t", true, NativeFailure::Cancelled),
+    ] {
+        let q = plan(&Arc::new(Source::default()), sql).await.unwrap();
+        let res = q
+            .run_typed(Limits {
+                cancelled: Arc::new(move || cancelled),
+                ..Limits::default()
+            })
+            .await;
+        let Err(datafusion::error::DataFusionError::External(error)) = res else {
+            panic!("missing typed error for {sql}")
+        };
+        assert_eq!(error.downcast_ref::<NativeFailure>(), Some(&cause));
+    }
+}

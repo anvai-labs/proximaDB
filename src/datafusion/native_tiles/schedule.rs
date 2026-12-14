@@ -83,7 +83,7 @@ impl Drop for Permit {
 impl State {
     pub fn check(&self) -> Result<()> {
         if (self.limits.cancelled)() {
-            return Err(fail("native statement cancelled"));
+            return Err(super::NativeFailure::Cancelled.error());
         }
         Ok(())
     }
@@ -296,7 +296,7 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                     let mut data=pull(sq.plan.clone(),state.clone());
                     while let Some(b)=data.try_next().await?{
                         if b.num_rows()==0{continue;}
-                        if value.is_some()||b.num_rows()>1{Err(fail("scalar subquery returned more than one row"))?;}
+                        if value.is_some()||b.num_rows()>1{Err(super::NativeFailure::Cardinality.error())?;}
                         slot.grow(super::budget::selected(b.column(0),&UInt32Array::from(vec![0])))?;
                         value=Some(ScalarValue::try_from_array(b.column(0),0)?);
                     }
@@ -458,7 +458,7 @@ pub(super) async fn run(plan: Plan, limits: Limits) -> Result<Output> {
         while !stop() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        Err(fail("native statement cancelled"))
+        Err(super::NativeFailure::Cancelled.error())
     };
     tokio::select! {
         biased;

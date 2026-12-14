@@ -63,7 +63,7 @@ impl ScalarUDFImpl for Checked {
                     false
                 };
                 if zero {
-                    return Err(DataFusionError::Execution("division by zero".into()));
+                    return Err(arrow_schema::ArrowError::DivideByZero.into());
                 }
                 div(lhs, rhs)?
             }

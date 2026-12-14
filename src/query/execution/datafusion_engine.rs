@@ -34,17 +34,19 @@ fn pinned_table_uses_exact_identifier(name: &str) -> bool {
 }
 
 #[cfg(feature = "datafusion-integration")]
-pub(crate) async fn describe_pinned_projection(
-    sql: &str,
-    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
-) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+fn empty_pinned_tables(
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Vec<(
+    String,
+    std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+)> {
     use datafusion::{catalog::empty::EmptyTable, datasource::TableProvider};
     use std::sync::Arc;
 
     // Describe uses the same planner as Execute. Register catalog schemas
     // only, so describing a prepared statement cannot open external data.
-    let pinned_external_tables = tables
-        .into_iter()
+    tables
+        .iter()
         .map(|(name, table)| {
             let schema = arrow_schema::Schema::new(
                 table
@@ -62,9 +64,32 @@ pub(crate) async fn describe_pinned_projection(
                     .collect::<Vec<_>>(),
             );
             let provider: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::new(schema)));
-            (name, provider)
+            (name.clone(), provider)
         })
-        .collect();
+        .collect()
+}
+
+/// Infer only input types. Describe will plan the typed NULL substitution
+/// against the same catalog schemas, without opening storage.
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) async fn pinned_parameters(
+    sql: &str,
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Result<HashMap<String, proximadb_data_model::ProximaType>, String> {
+    let types =
+        crate::datafusion::native_tiles::parameter_types(sql, empty_pinned_tables(tables)).await?;
+    Ok(types
+        .into_iter()
+        .filter_map(|(k, ty)| ty.map(|t| (k, arrow_type_to_proxima(&t))))
+        .collect())
+}
+
+#[cfg(feature = "datafusion-integration")]
+pub(crate) async fn describe_pinned_projection(
+    sql: &str,
+    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
+) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+    let pinned_external_tables = empty_pinned_tables(&tables);
     #[cfg(feature = "native-sql-tiles")]
     if super::native_published::current().is_some() {
         let schema = crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
@@ -2381,7 +2406,7 @@ pub(crate) mod constant_select {
         /// character: an undefined function (`Invalid function '…'`, 42883) and
         /// an unknown column (42703). Anything else is XX000, with the engine's
         /// own message.
-        fn classify(error: &DataFusionError) -> Self {
+        pub(crate) fn classify(error: &DataFusionError) -> Self {
             match error {
                 DataFusionError::Context(_, inner) => Self::classify(inner),
                 DataFusionError::Diagnostic(_, inner) => Self::classify(inner),
@@ -2396,6 +2421,17 @@ pub(crate) mod constant_select {
                 DataFusionError::Plan(message) => Self::classify_plan(message, error),
                 DataFusionError::NotImplemented(message) => Self::feature_not_supported(message),
                 DataFusionError::ExecutionJoin(join) if join.is_cancelled() => Self::cancelled(),
+                #[cfg(feature = "native-sql-tiles")]
+                DataFusionError::External(cause) => {
+                    use crate::datafusion::native_tiles::NativeFailure;
+                    match cause.downcast_ref::<NativeFailure>() {
+                        Some(NativeFailure::Cancelled) => Self::cancelled(),
+                        Some(NativeFailure::Cardinality) => {
+                            Self::with_message("21000", &cause.to_string())
+                        }
+                        None => Self::unclassified(error),
+                    }
+                }
                 DataFusionError::ResourcesExhausted(message) => {
                     Self::with_message("53200", message)
                 }

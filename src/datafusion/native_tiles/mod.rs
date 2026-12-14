@@ -119,10 +119,33 @@ pub struct NativeQuery {
     template: Arc<dyn ExecutionPlan>,
 }
 
+/// Local faults without an Arrow equivalent. The transport chooses the
+/// corresponding error code from the cause, never from user-supplied text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeFailure {
+    Cancelled,
+    Cardinality,
+}
+
+impl std::fmt::Display for NativeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "native statement cancelled",
+            Self::Cardinality => "scalar subquery returned more than one row",
+        })
+    }
+}
+impl std::error::Error for NativeFailure {}
+impl NativeFailure {
+    fn error(self) -> datafusion::error::DataFusionError {
+        datafusion::error::DataFusionError::External(Box::new(self))
+    }
+}
+
 async fn lower(
     sql: &str,
     inputs: impl IntoIterator<Item = (String, Arc<dyn TableProvider>)>,
-) -> Result<(SessionContext, LogicalPlan), String> {
+) -> datafusion::error::Result<(SessionContext, LogicalPlan)> {
     let mut builder = SessionStateBuilder::new_with_default_features();
     builder
         .expr_planners()
@@ -150,17 +173,28 @@ async fn lower(
     ));
     for (name, source) in inputs {
         if ctx
-            .register_table(datafusion::common::TableReference::bare(name), source)
-            .map_err(|e| e.to_string())?
+            .register_table(datafusion::common::TableReference::bare(name), source)?
             .is_some()
         {
-            return Err("duplicate input".to_string());
+            return Err(datafusion::error::DataFusionError::Plan(
+                "duplicate input".to_string(),
+            ));
         }
     }
-    let plan = read_only_plan(&ctx, sql).await.map_err(|e| e.to_string())?;
-    let plan = casts::bind_literals(plan).map_err(|e| e.to_string())?;
-    admission::validate(&plan).map_err(|e| e.to_string())?;
+    let plan = read_only_plan(&ctx, sql).await?;
+    let plan = casts::bind_literals(plan)?;
+    admission::validate(&plan)?;
     Ok((ctx, plan))
+}
+
+/// Resolve value placeholders against the bound names before rendering
+/// any untyped parameter as text. A missing type must not be guessed.
+pub(crate) async fn parameter_types(
+    sql: &str,
+    inputs: Vec<(String, Arc<dyn TableProvider>)>,
+) -> Result<std::collections::HashMap<String, Option<arrow_schema::DataType>>, String> {
+    let (_, plan) = lower(sql, inputs).await.map_err(|e| e.to_string())?;
+    plan.get_parameter_types().map_err(|e| e.to_string())
 }
 
 /// Plan a wire description using only the catalog's empty tables.
@@ -168,7 +202,7 @@ pub(crate) async fn describe(
     sql: &str,
     inputs: Vec<(String, Arc<dyn TableProvider>)>,
 ) -> Result<SchemaRef, String> {
-    let (_, plan) = lower(sql, inputs).await?;
+    let (_, plan) = lower(sql, inputs).await.map_err(|e| e.to_string())?;
     Ok(Arc::new(plan.schema().as_arrow().clone()))
 }
 
@@ -178,20 +212,28 @@ impl NativeQuery {
         sql: &str,
         inputs: impl IntoIterator<Item = (String, Arc<dyn BoundInput>)>,
     ) -> Result<Self, String> {
+        Self::prepare_typed(sql, inputs)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn prepare_typed(
+        sql: &str,
+        inputs: impl IntoIterator<Item = (String, Arc<dyn BoundInput>)>,
+    ) -> datafusion::error::Result<Self> {
         let sources = inputs
             .into_iter()
             .map(|(n, s)| (n, Arc::new(scan::Provider(s)) as Arc<dyn TableProvider>));
         let (ctx, plan) = lower(sql, sources).await?;
         let state = ctx.state();
-        let plan = state.optimize(&plan).map_err(|e| e.to_string())?;
-        let reordered = join_order::reorder(plan).map_err(|e| e.to_string())?;
+        let plan = state.optimize(&plan)?;
+        let reordered = join_order::reorder(plan)?;
         let plan = if reordered.transformed {
             // Prune newly dead fields without running cross-join
             // elimination again. That pass can linearize a bushy join.
             use datafusion::optimizer::{OptimizerRule, optimize_projections::OptimizeProjections};
             OptimizeProjections::new()
-                .rewrite(reordered.data, &state)
-                .map_err(|e| e.to_string())?
+                .rewrite(reordered.data, &state)?
                 .data
         } else {
             reordered.data
@@ -201,9 +243,8 @@ impl NativeQuery {
         let template = state
             .query_planner()
             .create_physical_plan(&plan, &state)
-            .await
-            .map_err(|e| e.to_string())?;
-        schedule::validate(&template).map_err(|e| e.to_string())?;
+            .await?;
+        schedule::validate(&template)?;
         Ok(Self { template })
     }
 
@@ -222,9 +263,11 @@ impl NativeQuery {
 
     /// Consume the plan exactly once under the supplied limits.
     pub async fn run(self, limits: Limits) -> Result<Output, String> {
-        schedule::run(self.template, limits)
-            .await
-            .map_err(|e| e.to_string())
+        self.run_typed(limits).await.map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn run_typed(self, limits: Limits) -> datafusion::error::Result<Output> {
+        schedule::run(self.template, limits).await
     }
 }
 
