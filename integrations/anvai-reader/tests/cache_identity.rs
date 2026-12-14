@@ -8,13 +8,16 @@ use proximadb_anvai_reader::reader::{
     published_reader::{
         PublishedTable, PublishedTableConfig, S3RequestMeter, StorageCredentials, VisibleReadError,
         catalog_run::CatalogRunBinding,
-        run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidators},
+        run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidatorLimits, S3DataValidators},
         s3_run::S3PublishedTable,
     },
 };
 use proximadb_anvai_reader::{AnvaiReaderScan, S3RunBinding};
 use proximadb_execution_contracts::Pipeline;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(serde::Deserialize)]
 struct Proof {
@@ -29,6 +32,8 @@ struct Proof {
 struct Attempt {
     name: String,
     owner: String,
+    limits: Option<[usize; 2]>,
+    no_origin: bool,
     proof: Option<Proof>,
     profile: String,
     inventory: String,
@@ -49,7 +54,9 @@ fn source(
     cache: Option<&ReaderCache>,
     inventory: &InventoryCache,
     meter: S3RequestMeter,
+    grants: Arc<AtomicUsize>,
 ) -> AnvaiReaderScan {
+    let direct = case.profile == "direct-s3";
     let endpoint = format!("http://127.0.0.1:{}", case.garage_port);
     let proof = case.proof.map(|p| S3DataValidators {
         installation: "trial".into(),
@@ -93,14 +100,15 @@ fn source(
                 secret_access_key: "fixture-secret".into(),
             };
             let grant = || {
-                if case.name == "grant-denied" {
+                let n = grants.fetch_add(1, Ordering::Relaxed) + 1;
+                if case.name == "grant-denied" || (case.name == "grant-revoked" && n > 1) {
                     return Err(VisibleReadError::PermissionDenied("fixture".into()));
                 }
                 Ok(RunAccess::Direct {
                     generation: case.generation,
                 })
             };
-            if case.profile == "direct-s3" {
+            if direct {
                 let table = S3PublishedTable::new(case.root.clone(), &endpoint, "garage".into())?
                     .with_catalog_identity(&["benchmark", "store_sales"])
                     .with_request_meter(meter);
@@ -173,8 +181,21 @@ fn source(
             right: Box::new(Expr::literal(ProximaValue::Int64(5000))),
         });
     }
+    // Exercise both builder orders on valid and oversized evidence.
+    let mut after = case
+        .limits
+        .map(|[max_files, max_string_bytes]| S3DataValidatorLimits {
+            max_files,
+            max_string_bytes,
+        });
+    if direct && let Some(bounds) = after.take() {
+        scan = scan.require_data_validators(bounds).unwrap();
+    }
     if let Some(proof) = proof {
         scan = scan.with_data_validators(proof).unwrap();
+    }
+    if let Some(bounds) = after {
+        scan = scan.require_data_validators(bounds).unwrap();
     }
     scan
 }
@@ -197,6 +218,8 @@ fn independent_operators_revalidate_cached_files() {
     let pressure = ReaderCache::new(6 << 10, 0);
     for (i, case) in cases.into_iter().enumerate() {
         let meter = S3RequestMeter::default();
+        let grants = Arc::new(AtomicUsize::new(0));
+        let no_origin = case.no_origin;
         let name = case.name.clone();
         let disposition = case.inventory.clone();
         let expected = case.expected.clone();
@@ -214,6 +237,7 @@ fn independent_operators_revalidate_cached_files() {
             owner.as_ref(),
             &inventory,
             meter.clone(),
+            grants.clone(),
         ))]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
@@ -261,7 +285,11 @@ fn independent_operators_revalidate_cached_files() {
             .iter()
             .map(|n| n.attempts())
             .sum();
-        assert_eq!(attempts == 0, name == "grant-denied", "{name}");
+        assert_eq!(attempts == 0, no_origin, "{name}");
+        if no_origin {
+            let expected_checks = if name == "grant-revoked" { 2 } else { 1 };
+            assert_eq!(grants.load(Ordering::Relaxed), expected_checks, "{name}");
+        }
         if attempts > 0 {
             println!(
                 "meter,{i},{},{},{},{}",

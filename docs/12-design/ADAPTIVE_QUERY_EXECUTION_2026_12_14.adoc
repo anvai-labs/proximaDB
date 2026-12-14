@@ -645,10 +645,10 @@ the attempt. Restart with empty caches must remain correct.
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L284-L409[current pin],
+https://github.com/anvai-labs/pgdatalake/blob/18da9cc615708f03b0ebff03b632b75334990339/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L350-L471[current pin],
 `plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
 cache cannot remove those planning calls. The separate
-https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+https://github.com/anvai-labs/pgdatalake/blob/18da9cc615708f03b0ebff03b632b75334990339/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
 retains unpruned tasks. Every new assignment still checks the current
 grant, resolves the pointer, verifies the list witness and validates each
 child. A cache hit reduces decoding work. Reducing the number of child
@@ -660,14 +660,18 @@ the trusted host to bind one strong validator per unique live URI at
 publication. Bind the complete map to the grant generation, enrolled
 route and exact snapshot before applying pruning. The reader conditions
 both cold ranges and warm probes on the recorded generation. A missing
-proof in this mode or a failed condition terminates the attempt. Never
-learn an expected generation from a cache miss. Retain the immutable
+proof in this mode or a failed condition terminates the attempt. Pass
+the required policy on every open, independently of proof recovery.
+The host bounds input decoding. After a live grant check, the reader
+bounds file count and owned string capacity, then rechecks the grant
+before observation. A refused admission leaves both cache owners intact.
+Never learn an expected generation from a cache miss. Retain the immutable
 contract for metadata and deletes. See the
 link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-original-files[adapter contract].
 
 link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
 on the same files and keep the range budget independent. The
-https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+https://github.com/anvai-labs/pgdatalake/blob/18da9cc615708f03b0ebff03b632b75334990339/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
 can promote a disk hit while retaining cold coverage.
 link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
 has its own integrity and restart contract. Measure both before sharing

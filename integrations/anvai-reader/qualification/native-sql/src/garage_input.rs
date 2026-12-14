@@ -10,7 +10,7 @@ use proximadb_anvai_reader::{
         catalog::run_input::{RunRecord, RunRequest},
         published_reader::{
             StorageCredentials, VisibleReadError,
-            run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidators},
+            run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidatorLimits, S3DataValidators},
             s3_run::S3PublishedTable,
         },
         storage::S3RequestMeter,
@@ -23,13 +23,61 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+// Limits for the two fixed Garage publications. Keep them independent
+// of the counts, paths and tags recovered from an input file.
+const MAX_ENCODED_BYTES: usize = 64 << 10;
+const REQUIRED: S3DataValidatorLimits = S3DataValidatorLimits {
+    max_files: 256,
+    max_string_bytes: 32 << 10,
+};
+
+fn read_input(path: &Path) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(MAX_ENCODED_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(raw.len() <= MAX_ENCODED_BYTES, "oversized Garage input");
+    Ok(raw)
+}
+
+// A plain map decoder silently replaces a duplicate URI. Check the limit
+// before inserting a new entry, even for a forged, smaller file count.
+fn validators<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Validators;
+    impl<'de> Visitor<'de> for Validators {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded map of distinct data URIs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut files = BTreeMap::new();
+            while let Some(uri) = map.next_key::<String>()? {
+                if files.len() >= REQUIRED.max_files {
+                    return Err(A::Error::custom("too many Garage data files"));
+                }
+                let std::collections::btree_map::Entry::Vacant(entry) = files.entry(uri) else {
+                    return Err(A::Error::custom("duplicate Garage data URI"));
+                };
+                entry.insert(map.next_value()?);
+            }
+            Ok(files)
+        }
+    }
+    decoder.deserialize_map(Validators)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +102,7 @@ struct Fixture {
     metadata: String,
     storage_endpoint: String,
     files: usize,
+    #[serde(deserialize_with = "validators")]
     data_validators: BTreeMap<String, String>,
     rows: usize,
     field: i32,
@@ -89,14 +138,14 @@ pub(super) fn load(
     report: &Path,
     live: Arc<AtomicBool>,
 ) -> Result<BTreeMap<String, Enrollment>> {
-    let spec: Spec = serde_json::from_reader(File::open(path)?)?;
-    let client: Client = serde_json::from_reader(File::open(spec.client)?)?;
+    let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
+    let client: Client = serde_json::from_slice(&read_input(&spec.client)?)?;
     let port = client
         .endpoint
         .strip_prefix("http://127.0.0.1:")
         .and_then(|p| p.parse::<u16>().ok());
     ensure!(port.is_some_and(|p| p != 0), "loopback Garage required");
-    let raw = std::fs::read(spec.fixture)?;
+    let raw = read_input(&spec.fixture)?;
     ensure!(
         format!("{:x}", Sha256::digest(&raw)) == spec.fixture_sha256,
         "publication changed"
@@ -304,6 +353,7 @@ impl BoundInput for Input {
             result
         };
         let mut source = AnvaiReaderScan::new(r.transport, 2, 128 << 20, open)
+            .and_then(|scan| scan.require_data_validators(REQUIRED))
             .and_then(|scan| scan.with_data_validators(proof))
             .map_err(|e| e.to_string())?;
         if let Some(c) = &self.inventory {

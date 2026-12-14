@@ -21,6 +21,7 @@ from cache_loopback import assignment
 SHARED_TAG = '"0123456789abcdef0123456789abcdef"'
 ROOT = "s3://warehouse/orders"
 DATA = ("/warehouse/orders/data/old.parquet", "/warehouse/orders/data/new.parquet")
+NO_ORIGIN = {"grant-denied", "grant-revoked", "lost-proof", "file-limit", "byte-limit"}
 
 
 def objects(core, tmp, *, wide=False, bounded=False):
@@ -183,6 +184,7 @@ def exercise(core, tmp, policy):
         storage=None,
         inventory=None,
         owner="shared",
+        required=True,
         **changes,
     ):
         identity = {
@@ -194,7 +196,12 @@ def exercise(core, tmp, policy):
         case = assignment(vector, base, ROOT, catalog or port_a, **identity)
         # Freeze expected tags from the synthetic publication. The handler
         # can now replace a same-length object without changing this proof.
-        if pinned and name != "immutable":
+        if pinned and name != "immutable" and required:
+            case["limits"] = [
+                1 if name == "file-limit" else 2,
+                1 if name == "byte-limit" else 4096,
+            ]
+        if pinned and name not in ("immutable", "lost-proof"):
             source = json.loads(case["record"])["inputs"]["sales"]
             tags = {"s3:/" + path: tag for path, tag in tags_by_path.items()}
             if name == "missing-file":
@@ -221,10 +228,11 @@ def exercise(core, tmp, policy):
                 "name": name,
                 "owner": owner,
                 "inventory": inventory or ("fill" if expected == "cold" else "hit"),
+                "no_origin": name in NO_ORIGIN,
                 "expected": None if expected == "error" else score,
             }
         )
-        if name != "grant-denied":
+        if name not in NO_ORIGIN:
             scenarios.append(name)
             checks.append(expected)
 
@@ -236,6 +244,12 @@ def exercise(core, tmp, policy):
         if pinned:
             add("replacement", "error", inventory="fill")
             add("A", "cold", inventory="hit")
+            add("A", "warm")
+            # Both owners are warm. Lose the map or reduce one admission
+            # limit, then retry with intact evidence under the same grant.
+            for name in ("lost-proof", "file-limit", "byte-limit", "grant-revoked"):
+                add(name, "error", inventory="unchanged")
+                add(name, "error", inventory="bypass", owner="absent")
             add("A", "warm")
             add("grant-denied", "error", inventory="unchanged")
             add("wrong-grant", "error", inventory="unchanged")
@@ -250,6 +264,8 @@ def exercise(core, tmp, policy):
             add("A", "cold", inventory="hit", owner="absent")
             add("A", "cold", inventory="bypass", owner="absent")
             add("replacement", "error", inventory="bypass", owner="absent")
+            # Supplying proof still conditions the read without a required policy.
+            add("replacement", "error", inventory="bypass", owner="absent", required=False)
             add("A", "cold", inventory="hit", owner="pressure")
             add("B", "cold", storage=port_b, owner="pressure")
             add("replacement", "error", owner="pressure")
@@ -336,13 +352,15 @@ def exercise(core, tmp, policy):
     expected_meters = []
     seen = iter(traffic)
     for i, case in enumerate(cases):
-        if case["name"] != "grant-denied":
+        if not case["no_origin"]:
             calls = next(seen)
             expected_meters.append(
                 [i, calls["whole"], calls["range"], calls["head"], calls.total()]
             )
     assert meters == expected_meters, (meters, expected_meters)
-    active = [case for case in cases if case["name"] != "grant-denied"]
+    active = [case for case in cases if not case["no_origin"]]
+    if pinned:
+        print(policy, len(cases) - len(active), "refusals before provider IO")
     for i, (case, children) in enumerate(zip(active, manifests, strict=True)):
         names = sorted(Path(c[0]).name for c in children)
         if case["name"] == "manifest-changed":
