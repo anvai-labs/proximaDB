@@ -17,8 +17,8 @@ use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperat
 use reader::published_reader::{
     IntegerPredicate, ReadCancellation, StorageCredentials, VisibleReadError,
     catalog_run::CatalogRunBinding,
-    run::{RecordedRun, RunAccess},
-    run::{RunReadLimits, RunReadOptions, RunStream},
+    run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream},
+    s3_run::S3PublishedTable,
 };
 use std::{
     fmt,
@@ -33,12 +33,20 @@ fn failed() -> ExecutionError {
     ExecutionError::Execution("published reader declined or stopped".into())
 }
 
+/// Only host-owned retention policies survive a scan. The credential,
+/// resolver, access decision and meter all belong to the fresh open.
+#[derive(Clone, Default)]
+struct PublishedCaches {
+    ranges: Option<reader::ReaderCache>,
+    inventory: Option<reader::InventoryCache>,
+}
+
 /// One physical scan per admitted run. Build a fresh source for a rescan.
 /// Each stream has at most one pending pull. The host limits active scans.
 pub struct AnvaiReaderScan {
     schema: SchemaRef,
     pruning: Vec<IntegerPredicate>,
-    catalog_cache: Option<reader::ReaderCache>,
+    caches: PublishedCaches,
     outstanding: usize,
     bytes: usize,
     open: Mutex<Option<Open>>,
@@ -49,7 +57,7 @@ impl fmt::Debug for AnvaiReaderScan {
     }
 }
 impl AnvaiReaderScan {
-    /// The trusted host calls NativeRun::local or NativeRun::catalog on a
+    /// The trusted host calls NativeRun::local, NativeRun::s3 or NativeRun::catalog on a
     /// blocking worker. Derive the full schema from the verified enrollment,
     /// including field metadata. Empty scans have no batches to cross-check.
     pub fn new(
@@ -66,7 +74,7 @@ impl AnvaiReaderScan {
         Ok(Self {
             schema,
             pruning: Vec::new(),
-            catalog_cache: None,
+            caches: PublishedCaches::default(),
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
             open: Mutex::new(Some(Box::new(open))),
@@ -77,7 +85,16 @@ impl AnvaiReaderScan {
     /// host authorization domain. Directory scans never use this handle.
     #[must_use]
     pub fn with_catalog_cache(mut self, cache: &reader::ReaderCache) -> Self {
-        self.catalog_cache = Some(cache.clone());
+        self.caches.ranges = Some(cache.clone());
+        self
+    }
+
+    /// Reuse an unpruned inventory only after the new reader validates
+    /// the pointer, list and each manifest under the current grant.
+    /// Local directory scans never use an S3 inventory owner.
+    #[must_use]
+    pub fn with_inventory_cache(mut self, cache: &reader::InventoryCache) -> Self {
+        self.caches.inventory = Some(cache.clone());
         self
     }
 
@@ -91,13 +108,20 @@ impl AnvaiReaderScan {
     }
 }
 
+/// A trusted catalog binding for one direct S3 attempt. Create a fresh
+/// metered table for each attempt even when reusing a cache owner.
+pub struct S3RunBinding<'a> {
+    pub table: &'a S3PublishedTable,
+    pub enrollment: RunEnrollment<'a>,
+}
+
 /// Restricted interface to the blocking reader. The callback cannot inject
 /// arbitrary batches. Retained Arrow buffers carry the reader's reservation.
 pub struct NativeRun {
     schema: SchemaRef,
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
-    catalog_cache: Option<reader::ReaderCache>,
+    caches: PublishedCaches,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
@@ -123,6 +147,21 @@ impl NativeRun {
             .with_expected_schema(self.schema.clone())
     }
 
+    fn catalog_options(&self) -> RunReadOptions {
+        let mut options = self.options();
+        if let Some(cache) = &self.caches.ranges {
+            options = options.with_reader_cache(cache);
+        }
+        if let Some(cache) = &self.caches.inventory {
+            // Validate even an empty projection before the reader commits
+            // a cache hit or fill. A batch check cannot detect empty EOF.
+            options = options
+                .with_inventory_cache(cache)
+                .with_expected_schema(self.schema.clone());
+        }
+        options
+    }
+
     /// Run one direct, host-enrolled REST/S3 input. The host supplies a
     /// metered published table, scoped credentials and a live grant check.
     pub fn catalog(
@@ -133,11 +172,36 @@ impl NativeRun {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
         self.begin()?;
-        let mut options = self.options();
-        if let Some(cache) = &self.catalog_cache {
-            options = options.with_reader_cache(cache);
-        }
-        let mut reader = binding.open(assignment, credentials, options, |_| grant())?;
+        let mut reader =
+            binding.open(assignment, credentials, self.catalog_options(), |_| grant())?;
+        self.serve(&mut reader)
+    }
+
+    /// Direct S3 catalog resolution. Supply the enrolled storage root,
+    /// catalog identity and a distinct meter on a table for this open.
+    /// The resolver is called only after the assignment and grant checks.
+    /// Take the admission meter snapshot in `on_open`, before the first
+    /// pull. Admission can include deletes on tables with delete files.
+    pub fn s3(
+        &mut self,
+        binding: S3RunBinding<'_>,
+        assignment: RecordedRun<'_>,
+        credentials: StorageCredentials,
+        grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
+        resolve_metadata: impl FnOnce() -> Result<String, VisibleReadError>,
+        on_open: impl FnOnce(),
+    ) -> Result<(), VisibleReadError> {
+        self.begin()?;
+        let mut reader = binding.table.open(
+            &binding.enrollment,
+            assignment,
+            credentials,
+            self.catalog_options()
+                .with_expected_schema(self.schema.clone()),
+            grant,
+            resolve_metadata,
+        )?;
+        on_open();
         self.serve(&mut reader)
     }
 
@@ -254,7 +318,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let mut run = NativeRun {
             schema: self.output_schema(),
             pruning: self.pruning.clone(),
-            catalog_cache: self.catalog_cache.clone(),
+            caches: self.caches.clone(),
             requests,
             reply: None,
             served: false,

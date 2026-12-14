@@ -1,0 +1,285 @@
+//! Disposable loopback qualification of signed S3 requests across real statements.
+use super::Enrollment;
+use anyhow::{Result, ensure};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use proximadb::datafusion::native_tiles::{BoundInput, ScanRequest};
+use proximadb_anvai_reader::{
+    AnvaiReaderScan, S3RunBinding,
+    reader::{
+        InventoryCache, ReaderCache, ValidationProbe,
+        catalog::run_input::{RunRecord, RunRequest},
+        published_reader::{
+            StorageCredentials, VisibleReadError,
+            run::{RecordedRun, RunAccess, RunEnrollment},
+            s3_run::S3PublishedTable,
+        },
+        storage::S3RequestMeter,
+    },
+};
+use proximadb_execution_contracts::ExecutionOperator;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    fixture: PathBuf,
+    fixture_sha256: String,
+    client: PathBuf,
+    pin: i64,
+    inventory: bool,
+    ranges: bool,
+}
+#[derive(Deserialize)]
+struct Client {
+    endpoint: String,
+    key: String,
+    secret: String,
+}
+#[derive(Deserialize)]
+struct Fixture {
+    table_uuid: uuid::Uuid,
+    root: String,
+    metadata: String,
+    rows: usize,
+    field: i32,
+    layouts: Vec<Layout>,
+}
+#[derive(Deserialize)]
+struct Layout {
+    pin: i64,
+    list_sha256: String,
+}
+struct Input {
+    schema: SchemaRef,
+    fixture: Arc<Fixture>,
+    client: Arc<Client>,
+    live: Arc<AtomicBool>,
+    slot: usize,
+    sequence: AtomicU64,
+    meters: Arc<Mutex<File>>,
+    inventory: Option<InventoryCache>,
+    ranges: Option<ReaderCache>,
+}
+
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Garage")
+            .field("table", &self.fixture.table_uuid)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) fn load(
+    path: &Path,
+    report: &Path,
+    live: Arc<AtomicBool>,
+) -> Result<BTreeMap<String, Enrollment>> {
+    let spec: Spec = serde_json::from_reader(File::open(path)?)?;
+    let client: Client = serde_json::from_reader(File::open(spec.client)?)?;
+    let port = client
+        .endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|p| p.parse::<u16>().ok());
+    ensure!(port.is_some_and(|p| p != 0), "loopback Garage required");
+    let raw = std::fs::read(spec.fixture)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&raw)) == spec.fixture_sha256,
+        "publication changed"
+    );
+    let f: Fixture = serde_json::from_slice(&raw)?;
+    ensure!(
+        matches!(
+            f.root.as_str(),
+            "s3://published-inventory/scale-1a" | "s3://published-inventory/scale-10a"
+        ) && f.metadata == format!("{}/metadata/table.metadata.json", f.root)
+            && f.rows > 0
+            && f.field == 10,
+        "unexpected published inventory"
+    );
+    let slots = f
+        .layouts
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.pin == spec.pin)
+        .collect::<Vec<_>>();
+    ensure!(spec.pin > 0 && slots.len() == 1, "ambiguous layout");
+    let slot = slots[0].0;
+    let digest = &slots[0].1.list_sha256;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|v| v.is_ascii_hexdigit()),
+        "missing list digest"
+    );
+    let field = Field::new("ss_ticket_number", DataType::Int64, true).with_metadata(
+        std::collections::HashMap::from([("PARQUET:field_id".to_string(), f.field.to_string())]),
+    );
+    let probe = ValidationProbe::from_prefix(true);
+    let root = f.root.clone();
+    let metadata_uri = f.metadata.clone();
+    let source = Arc::new(Input {
+        schema: Arc::new(Schema::new(vec![field])),
+        fixture: Arc::new(f),
+        client: Arc::new(client),
+        live,
+        slot,
+        sequence: AtomicU64::new(0),
+        meters: Arc::new(Mutex::new(File::create_new(
+            report.with_file_name("meters.jsonl"),
+        )?)),
+        inventory: spec.inventory.then(|| {
+            InventoryCache::new_with_probe(32 << 20, probe).with_validation_concurrency(
+                std::num::NonZeroUsize::new(4).expect("positive concurrency"),
+            )
+        }),
+        ranges: spec
+            .ranges
+            .then(|| ReaderCache::new_with_probe(256 << 20, 0, probe)),
+    });
+    Ok([(
+        "sales".to_owned(),
+        Enrollment {
+            root,
+            metadata_uri,
+            source,
+        },
+    )]
+    .into())
+}
+
+impl BoundInput for Input {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    fn estimated_rows(&self) -> Option<usize> {
+        Some(self.fixture.rows)
+    }
+    fn count_field(&self) -> Option<usize> {
+        Some(0)
+    }
+    fn scan(&self, r: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String> {
+        if !self.live.load(Ordering::Acquire) || r.projection != [0] || r.transport != self.schema {
+            return Err("unexpected grant or projection".into());
+        }
+        let f = self.fixture.clone();
+        let layout = &f.layouts[self.slot];
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let run_id = format!("read-{seq}");
+        let mut target = json!({
+            "resolved_by":"catalog","authority":"local","profile":"direct-s3",
+            "binding_id":"sales","generation":1,"table_uuid":f.table_uuid,
+            "ref":"main","field_ids":[f.field],"snapshot_id":layout.pin.to_string()
+        });
+        let selection = json!({"kind":"exact"});
+        let intent = json!({"version":1,"selection":selection,"inputs":{"sales":target}});
+        let request =
+            RunRequest::decode(intent.to_string().as_bytes()).map_err(|e| format!("{e:?}"))?;
+        target["schema_id"] = json!(0);
+        target["metadata_identity"] =
+            json!({"kind":"manifest_list_sha256","value":layout.list_sha256});
+        let doc = json!({"version":1,"installation":"trial","run_id":run_id,
+            "intent_sha256":request.intent_sha256(),"selection":selection,"inputs":{"sales":target}});
+        let record = RunRecord::decode(doc.to_string().as_bytes()).map_err(|e| format!("{e:?}"))?;
+        let live = self.live.clone();
+        let client = self.client.clone();
+        let meters = self.meters.clone();
+        let inventory = self.inventory.clone();
+        let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
+            let run = RecordedRun {
+                request: &request,
+                record: &record,
+                run_id: &run_id,
+                alias: "sales",
+            };
+            let enrollment = RunEnrollment {
+                installation: "trial",
+                authority: "local",
+                profile: "direct-s3",
+                binding_id: "sales",
+                generation: 1,
+                reference: "main",
+                table_uuid: f.table_uuid,
+            };
+            let meter = S3RequestMeter::default();
+            let table =
+                S3PublishedTable::new(f.root.clone(), &client.endpoint, "garage".to_string())?
+                    .with_catalog_identity(&["fixture", "sales"])
+                    .with_request_meter(meter.clone());
+            let credential = StorageCredentials {
+                access_key_id: client.key.clone(),
+                secret_access_key: client.secret.clone(),
+            };
+            let mut grants = 0u64;
+            let mut resolutions = 0u64;
+            let mut admission = None;
+            let start = std::time::Instant::now();
+            let result = sink.s3(
+                S3RunBinding {
+                    table: &table,
+                    enrollment,
+                },
+                run,
+                credential,
+                || {
+                    grants += 1;
+                    if live.load(Ordering::Acquire) {
+                        Ok(RunAccess::Direct { generation: 1 })
+                    } else {
+                        Err(VisibleReadError::PermissionDenied("grant revoked".into()))
+                    }
+                },
+                || {
+                    resolutions += 1;
+                    Ok(f.metadata.clone())
+                },
+                || admission = Some((start.elapsed(), meter.snapshot())),
+            );
+            let (duration, before) = admission.unwrap_or_default();
+            let stats = meter.snapshot();
+            let whole = stats.whole_get.http_2xx;
+            let ranges = stats.range_get.http_2xx;
+            let bad = stats.head.attempts()
+                + stats.list.attempts()
+                + stats.other.attempts()
+                + stats.range_get.attempts()
+                + stats.whole_get.attempts()
+                - whole
+                - ranges;
+            let retained = inventory
+                .as_ref()
+                .map_or_else(Default::default, InventoryCache::stats);
+            let row = json!({"run":seq,"grants":grants,"resolutions":resolutions,"whole":whole,
+                "open_us":duration.as_micros(),"open_whole":before.whole_get.http_2xx,
+                "open_ranges":before.range_get.http_2xx,
+                "ranges":ranges,"bad":bad,"hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            let failure = || VisibleReadError::Unavailable("meter write failed".into());
+            let mut out = meters.lock().map_err(|_| failure())?;
+            writeln!(out, "{row}")
+                .and_then(|_| out.flush())
+                .map_err(|_| failure())?;
+            result
+        };
+        let mut source =
+            AnvaiReaderScan::new(r.transport, 2, 128 << 20, open).map_err(|e| e.to_string())?;
+        if let Some(c) = &self.inventory {
+            source = source.with_inventory_cache(c);
+        }
+        if let Some(c) = &self.ranges {
+            source = source.with_catalog_cache(c);
+        }
+        if let Some(hint) = r.pruning {
+            source = source.with_scan_filter(&hint);
+        }
+        Ok(Box::new(source))
+    }
+}

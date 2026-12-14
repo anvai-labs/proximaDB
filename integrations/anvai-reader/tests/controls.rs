@@ -34,7 +34,8 @@ fn no_demand_no_open_and_no_second_attempt() {
         Ok(())
     })
     .unwrap()
-    .with_catalog_cache(&cache);
+    .with_catalog_cache(&cache)
+    .with_inventory_cache(&pgdatalake_core::InventoryCache::new(1 << 20));
     let cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
     drop(cursor);
     assert_eq!(

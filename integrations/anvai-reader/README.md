@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e. It builds
+pins pgdatalake-core at 06df1ddb89b076b3aae2f19b67e26b927db82207. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -25,8 +25,12 @@ unchanged. No deployment setting redirects existing queries to this package.
    Supply an engine-owned work permit and restrict simultaneous scans.
 2. Construct `AnvaiReaderScan::new(schema, outstanding_batches, retained_bytes,
    move |host| ...)`. Move the permit and enrolled values into the callback.
-   Use `host.local` for a Linux immutable directory or `host.catalog` with a
-   metered PublishedTable and scoped REST/S3 credentials. The reader checks
+   Use `host.local` for a Linux immutable directory, `host.catalog` with a
+   metered PublishedTable and scoped REST/S3 credentials, or `host.s3`
+   with an enrolled `S3RunBinding` and a fresh metadata resolver.
+   Give the S3 table a host-owned catalog identity and a separate meter
+   per attempt. Use the admission callback to snapshot counters before
+   the first pull. Admission can include delete reads. The reader checks
    authorization before and after every pull. Supply a real current-grant
    callback. Governed access requiring a row policy or mask must use a
    separately qualified route. The fixture callbacks only model direct grants.
@@ -129,14 +133,27 @@ Do not use its reduction assertion on arbitrarily rewritten SF1 data.
 The paired comparison measures requests. It does not establish an elapsed
 time, cost or hosted S3 performance guarantee.
 
-## Optional catalog range reuse
+## Optional published inventory and range reuse
+
+Use separate budgets per authorization domain. A host may bind
+`scan.with_inventory_cache(&inventory)` with a bounded
+`reader::InventoryCache::new(bytes)` for REST or direct S3. The inventory
+holds unfiltered file tasks. It cannot supply answers, grants or storage
+credentials. Bind it before the first pull. A hit still needs a current
+pointer, list, validated child manifests, the expected schema and a fresh
+grant. The reader reapplies predicates and loads deletes for each scan.
+A smaller manifest count reduces validation requests. Reusing decoded
+tasks can reduce metadata payload at the same request count.
+The [Garage SQL drill](qualification/native-sql/README.md#garage-qualification)
+varies packing and reuse separately and records signed request counts
+and stream-open time. The upstream reader trial measures body bytes.
 
 The host can create one bounded `reader::ReaderCache::new(memory_bytes, disk_bytes)`
 for a single authorization domain and pass `scan.with_catalog_cache(&cache)`
 to each new operator in that domain. Keep the owner alive across scans. Do
 not share it across principals. Each fresh scan still verifies the assignment,
 grant, snapshot, deletes and storage access. The optional handle is passed
-only to the REST/S3 catalog path. Linux directory scans are unchanged.
+only to REST and direct S3 catalog paths. Linux directory scans are unchanged.
 
 The default owner validates a warm Parquet data file with one conditional byte. Hosts
 that have measured high latency for tiny ranges can opt in per owner with
@@ -154,12 +171,14 @@ warm scans must each validate both Parquet data files with one conditional
 byte apiece. The denied attempt must make zero storage requests.
 
 Run `python3 tests/cache_identity.py /path/to/pgdatalake` to check identity
-isolation across 28 operators using the same cache. Two synthetic S3
+isolation across 32 operators using the same owners. Two synthetic S3
 origins serve the same manifest and paths, with equal-size Parquet files
 and different projected values under one shared ETag. The fixture also
 changes the catalog endpoint, authority, binding ID or grant generation
 one at a time while keeping the data identical. It checks cold and warm
-requests per object, grant refusal,
+requests per object, per-attempt fill and hit deltas, grant refusal,
+stale schema rejection, invalidation of one manifest inventory after a
+failed conditional read and continued reuse at the other origin,
 conditional failure on an equal-size replacement, an HTTP 206 response
 with an unexpected validator, provider refusal and independent recovery
 of the affected file.
@@ -168,7 +187,7 @@ For the CI profile run `python3 tests/fixture.py --catalog-cache` on
 Linux with a disk-backed TMPDIR and at least 1 GiB of free headroom.
 The test locates the exact Cargo checkout. In addition to the memory
 pass, four A/B/A/B opens with a 6 KiB resident limit and no spill must
-all start cold. Repeat the 28 opens with 6 KiB resident plus 1 MiB disk.
+all start cold. Repeat the 32 opens with 6 KiB resident plus 1 MiB disk.
 Identical paths from different storage endpoints must retain their own
 values across eviction and promotion. Only the file whose conditional
 read failed should need refilling. Failure of this check can also mean

@@ -51,3 +51,55 @@ fn enrollment_is_for_one_local_snapshot_and_one_field_namespace() {
         assert!(schema(pin).is_err(), "{key}");
     }
 }
+
+#[test]
+fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::write,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let fixture = path.join("layout.json");
+    let client = path.join("client.json");
+    let args = path.join("inputs.json");
+    let report = path.join("report");
+    let publication = json!({
+        "table_uuid": "00000000-0000-0000-0000-000000000001",
+        "root": "s3://published-inventory/scale-1a",
+        "metadata": "s3://published-inventory/scale-1a/metadata/table.metadata.json",
+        "rows": 5, "field": 10, "layouts": [{"pin": 1, "list_sha256": "a".repeat(64)}]
+    })
+    .to_string();
+    let fixture_sha256 = format!("{:x}", Sha256::digest(publication.as_bytes()));
+    write(
+        &args,
+        json!({"fixture":fixture,"fixture_sha256":fixture_sha256,"client":client,
+        "pin":1,"inventory":true,"ranges":false})
+        .to_string(),
+    )
+    .unwrap();
+    let open = || super::garage_input::load(&args, &report, Arc::new(AtomicBool::new(true)));
+    let endpoint = |port: &str| {
+        write(
+            &client,
+            json!({"endpoint":port,"key":"","secret":""}).to_string(),
+        )
+        .unwrap();
+    };
+    endpoint("http://127.0.0.1:10000");
+    write(&fixture, format!("{publication} ")).unwrap();
+    assert!(open().is_err());
+    write(&fixture, publication).unwrap();
+    endpoint("http://example.invalid:10000");
+    assert!(open().is_err());
+    assert!(!path.join("meters.jsonl").exists());
+    endpoint("http://127.0.0.1:10000");
+    assert!(open().unwrap().contains_key("sales"));
+    assert_eq!(
+        std::fs::metadata(path.join("meters.jsonl")).unwrap().len(),
+        0
+    );
+}

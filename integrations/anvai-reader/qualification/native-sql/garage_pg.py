@@ -1,0 +1,335 @@
+"""Loopback-only PGWire evidence on the published inventory fixture."""
+
+import argparse
+import json
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+from controls import toggle
+from derive_fee import snapshot_reader
+from evidence import csv_rows, route, sha
+from pg_schema import connection
+from psycopg import pq
+from runner import Server, append, fresh, port_environment, psql, write_json
+
+from report import check_sql, require
+
+
+def validate_meters(samples, scans, first, expected_metadata, reuse=True):
+    require(
+        scans > 0 and expected_metadata >= 3 and first > 0 and len(samples) == scans,
+        "missing or duplicated scan meter",
+    )
+    ids = {s["run"] for s in samples}
+    require(ids == set(range(first, first + scans)), "unaccounted scan")
+    for s in samples:
+        require(
+            s["ok"] is True and s["grants"] >= 2 and s["resolutions"] == 1,
+            "missing grant or resolution",
+        )
+        require(
+            s["bad"] == 0 and min(s["whole"], s["ranges"]) >= 0, "provider failures"
+        )
+        # This fixture has no deletes. All admission GETs here are for
+        # metadata. Never let data traffic mask a missing child check.
+        require(
+            s["open_us"] >= 0
+            and s["open_whole"] + s["open_ranges"] == expected_metadata,
+            "incomplete or extra admission reads",
+        )
+        # Pin metadata and the manifest list use range reads even on a miss.
+        # Child manifests alone use whole GETs on a cold or uncached read.
+        expected_whole = expected_metadata - 2 if not reuse or first == 1 else 0
+        require(
+            s["open_whole"] == s["whole"] == expected_whole
+            and s["ranges"] > s["open_ranges"],
+            "unexpected manifest mode or missing Parquet read",
+        )
+        require(s["fill"] == int(reuse), "unexpected inventory fills")
+        # Two sides of a self-join can finish concurrently and both
+        # observe the final owner total. Neither may predate this statement.
+        require(s["hit"] >= (first - 1 if reuse else 0), "stale hit counter")
+    require(
+        max(s["hit"] for s in samples) == (first + scans - 2 if reuse else 0),
+        "missing or unexpected receipt for inventory hits",
+    )
+
+
+def validate_data(key, samples, files, ranges, cold):
+    reads = [s["ranges"] - s["open_ranges"] for s in samples]
+    require(files > 1 and min(reads) > 0, "missing Parquet reads")
+    if key == "cold":
+        require(reads[0] > files, "cold scan unexpectedly warm")
+    elif key == "warm":
+        require(reads == [files if ranges else cold], "wrong full-scan range policy")
+    else:
+        # All selected tickets in this fixture are in one file.
+        require(
+            all(n == 1 if ranges else 1 < n < cold for n in reads),
+            "wrong selective range policy",
+        )
+    return sum(reads)
+
+
+def freeze_fixture(path, out):
+    raw = path.read_bytes()
+    fixture = json.loads(raw)
+    layouts = fixture["layouts"]
+    require(
+        len(layouts) >= 2
+        and layouts[0]["manifests"] == fixture["files"] > 1
+        and layouts[-1]["manifests"] == 1
+        and len({layout["pin"] for layout in layouts}) == len(layouts)
+        and layouts[0]["list_sha256"] != layouts[-1]["list_sha256"],
+        "expected distinct fragmented and packed snapshots",
+    )
+    with (out / "fixture.json").open("xb") as frozen:
+        frozen.write(raw)
+    return fixture, sha256(raw).hexdigest()
+
+
+class GarageServer(Server):
+    def __init__(
+        self,
+        fixture,
+        output,
+        binary,
+        scale,
+        stock,
+        folder,
+        digest,
+        layout,
+        inventory,
+        ranges,
+    ):
+        super().__init__(fixture, output, binary, scale, stock)
+        local = output.resolve().parent / "fixture.json"
+        raw = local.read_bytes()
+        require(sha256(raw).hexdigest() == digest, "changed publication")
+        f = json.loads(raw)
+        self.location = f"s3://published-inventory/scale-{scale}a"
+        require(
+            self.location == f["root"]
+            and f["metadata"] == self.location + "/metadata/table.metadata.json",
+            "unrecognized public shape",
+        )
+        self.env["PROXIMADB_EXTERNAL_TABLE_ROOTS"] = self.location + "/"
+        self.pins = self.path / "garage-qualification.json"
+        write_json(
+            self.pins,
+            {
+                "fixture": str(local),
+                "fixture_sha256": digest,
+                "client": str(folder / "garage" / "client.json"),
+                "pin": layout["pin"],
+                "inventory": inventory,
+                "ranges": ranges,
+            },
+        )
+        self.meters = self.path / "meters.jsonl"
+
+    def command(self):
+        binary, *args = super().command()
+        return [binary, "--garage", *args]
+
+    def register(self):
+        uri = self.location
+        sql = f"CREATE TABLE sales (ss_ticket_number BIGINT) WITH (authority='external',format='iceberg',external_location='{uri}',iceberg_metadata_location='{uri}/metadata/table.metadata.json')"
+        rc, _, err, _ = psql(self.stock, self.port, sql, 60)
+        require(rc == 0, f"rejected Garage DDL {err[:260]}")
+        require(
+            not self.receipts.stat().st_size and not self.meters.stat().st_size,
+            "registration read a table",
+        )
+
+
+def independent(root, layout, scale):
+    pin = json.loads((root / f"sf{scale}-bindings.json").read_bytes())["store_sales"]
+    digest = sha256()
+    counts = Counter()
+    total = present = amount = 0
+    minimum = maximum = None
+    with snapshot_reader(pin, ("ss_ticket_number",)) as batches:
+        for batch in batches:
+            col = batch.column(0)
+            encoded = np.zeros(len(col), dtype=[("present", "u1"), ("value", "<i8")])
+            encoded["present"] = col.is_valid().to_numpy(zero_copy_only=False)
+            encoded["value"] = col.fill_null(0).to_numpy(zero_copy_only=False)
+            digest.update(encoded.tobytes())
+            valid = encoded["value"][encoded["present"] == 1]
+            if len(valid):
+                lo, hi = int(valid.min()), int(valid.max())
+                minimum = lo if minimum is None else min(minimum, lo)
+                maximum = hi if maximum is None else max(maximum, hi)
+                require(
+                    0 <= lo <= hi <= 100_000_000, "outside reference summation bounds"
+                )
+                counts.update(map(int, valid[valid <= 100]))
+            total += len(col)
+            present += len(valid)
+            amount += int(valid.sum())
+    require(
+        total == pin["rows"] == layout["rows"]
+        and digest.hexdigest() == layout["digest"],
+        "wrong ticket snapshot",
+    )
+    require(all(counts[k] for k in [1, 10, 20, 90]), "unpopulated selective control")
+    c = "ss_ticket_number"
+    yield (
+        "cold",
+        f"select count(*) as n, count({c}) as present, min({c}) as lo, max({c}) as hi, sum({c}) as total from sales",
+        [total, present, minimum, maximum, amount],
+        1,
+    )
+    yield (
+        "warm",
+        f"select sum({c}) as total, count(*) as n from sales",
+        [amount, total],
+        1,
+    )
+    yield (
+        "selective",
+        f"select count(*) as n, sum({c}) as total from sales where {c} between 10 and 20",
+        [
+            sum(counts[k] for k in range(10, 21)),
+            sum(counts[k] * k for k in range(10, 21)),
+        ],
+        1,
+    )
+    yield (
+        "join",
+        f"select count(*) as n from sales a join sales b on a.{c}=b.{c} where a.{c} between 10 and 20 and b.{c} between 10 and 20",
+        [sum(counts[k] ** 2 for k in range(10, 21))],
+        2,
+    )
+    yield (
+        "restored",
+        f"select count(*) as n from sales where {c} in (1,20,90)",
+        [sum(counts[k] for k in (1, 20, 90))],
+        1,
+    )
+
+
+def denied(server, child):
+    sizes = (server.meters.stat().st_size, server.receipts.stat().st_size)
+    toggle(server, child, False)
+    with connection(port_environment(server.port)) as conn:
+        result = conn.exec_(b"SELECT count(*) AS n FROM sales")
+        require(
+            result.error_field(pq.DiagnosticField.SQLSTATE) == b"42501",
+            "denial missing SQLSTATE",
+        )
+    require(
+        sizes == (server.meters.stat().st_size, server.receipts.stat().st_size),
+        "denied read got meter or receipt",
+    )
+    toggle(server, child, True)
+
+
+def run(root, folder, binary, stock, scale, out, smoke):
+    folder = folder.resolve()
+    fresh(out)
+    f, digest = freeze_fixture(folder / f"layout-{scale}a" / "fixture.json", out)
+    cases = list(independent(root, f, scale))
+    layouts = [f["layouts"][0], f["layouts"][-1]]
+    program = sha(binary)
+    write_json(
+        out / "identity.json",
+        {
+            "program": program,
+            "tickets": f["digest"],
+            "scale": scale,
+            "smoke": smoke,
+            "fixture_sha256": digest,
+            "table_uuid": f["table_uuid"],
+            "layouts": layouts,
+            "files": f["files"],
+            "rows": f["rows"],
+        },
+    )
+    for layout in layouts:
+        need = layout["manifests"] + 2
+        for reuse, ranges in [
+            (True, True),
+            (False, True),
+            (True, False),
+            (False, False),
+        ]:
+            label = f"pin-{layout['pin']}-inventory-{int(reuse)}-ranges-{int(ranges)}"
+            arm = out / label
+            fresh(arm)
+            require(sha(binary) == program, "qualification binary changed")
+            host = GarageServer(
+                root, arm, binary, scale, stock, folder, digest, layout, reuse, ranges
+            )
+            with host.running() as child, host.meters.open() as log:
+                first = 1
+                cold = None
+                for key, sql, want, scans in cases:
+                    if key == "restored":
+                        denied(host, child)
+                    row = host.run(
+                        key, {"sql": sql, "sha": sha256(sql.encode()).hexdigest()}, 1800
+                    )
+                    require(route(row) == "native", "missing native route")
+                    ev = row["evidence"][0]
+                    check_sql(sql, ev)
+                    require(ev["receipt"]["scans"] == scans, "scan count drift")
+                    filtered = key not in {"cold", "warm"}
+                    require(
+                        ev["receipt"]["hinted_scans"] == (scans if filtered else 0),
+                        "unexpected predicate coverage",
+                    )
+                    delivered = ev["receipt"]["rows_read"]
+                    require(
+                        0 < delivered < f["rows"] * scans
+                        if filtered
+                        else delivered == f["rows"],
+                        "unexpected delivered rows",
+                    )
+                    answers = csv_rows(arm / f"{key}.csv")[1]
+                    require(
+                        answers == [[str(v) for v in want]], "wrong native aggregate"
+                    )
+                    meters = [json.loads(line) for line in log]
+                    validate_meters(meters, scans, first, need, reuse)
+                    data = validate_data(key, meters, f["files"], ranges, cold)
+                    if key == "cold":
+                        cold = data
+                    first += scans
+                    gets = sum(m["whole"] + m["ranges"] for m in meters)
+                    append(
+                        out / "summary.jsonl",
+                        {
+                            "arm": label,
+                            "fixture_sha256": digest,
+                            "pin": layout["pin"],
+                            "list_sha256": layout["list_sha256"],
+                            "key": key,
+                            "seconds": row["s"],
+                            "metadata_requests": gets - data,
+                            "data_requests": data,
+                            "requests": gets,
+                            "meters": meters,
+                            "native": ev,
+                            "csv": row["csv_sha"],
+                        },
+                    )
+                    print(label, key, gets, flush=True)
+            require(
+                sha(binary) == program and sha(out / "fixture.json") == digest,
+                "input changed during measurement",
+            )
+            if smoke:
+                return
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("root", "folder", "binary", "stock", "out"):
+        parser.add_argument(arg, type=Path)
+    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser.add_argument("--smoke", action="store_true")
+    run(**vars(parser.parse_args()))

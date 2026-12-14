@@ -70,7 +70,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 06df1ddb89b076b3aae2f19b67e26b927db82207
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -258,3 +258,78 @@ physical pruning. This local host opens files under the enrolled directory.
 Use the [catalog integration](../../tests/garage.rs) for object request
 accounting and cache experiments. Qualify cold starts, cache state, tenant
 isolation and remote request cost separately.
+
+## Garage qualification
+
+Keep this experiment separate from the full local workload. It reuses
+only the published `store_sales` files. The native host requires an
+explicit `--garage` argument and a loopback endpoint. The driver reads
+the pinned local ticket column independently with PyIceberg. It checks
+the ordered digest against the publication, then checks aggregate answers
+through `psql` on two Iceberg snapshots. The snapshots change manifest
+packing and retain the same data files. The driver freezes the fixture
+before starting any host. Each host verifies its SHA-256 and opens only
+the requested snapshot and manifest-list digest.
+
+Start from the shell used above after preparing both DS scales. Use the
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/06df1ddb89b076b3aae2f19b67e26b927db82207/scripts/perf/published_inventory)
+at the locked revision. It requires Docker and a bridge outside
+`192.168.1.0/24`. Use a private directory and keep the credentials, raw
+host logs and server inputs local. Run inside a subshell so the disposable
+node gets cleaned up after either success or failure.
+
+```bash
+(
+    set -euo pipefail
+    umask 077
+    tools=$PGDATALAKE/scripts/perf/published_inventory
+    trial=$run/garage-sql
+    mkdir "$trial"
+    "$py" -m pip install -r "$tools/requirements.txt"
+    cd "$tools"
+    docker pull "$("$py" -c 'from garage_fixture import IMAGE; print(IMAGE)')"
+    "$py" garage_fixture.py start "$trial/garage"
+    trap '"$py" "$tools/garage_fixture.py" stop "$trial/garage"' EXIT
+    for sf in 1 10; do
+        metadata=$("$py" - "$run/tpcds/sf$sf-bindings.json" <<'PY'
+import json, sys
+from urllib.parse import unquote, urlsplit
+with open(sys.argv[1]) as stream:
+    pin = json.load(stream)["store_sales"]
+uri = urlsplit(pin["metadata_uri"])
+assert uri.scheme == "file" and not uri.netloc
+print(unquote(uri.path))
+PY
+        )
+        "$py" "$tools/layouts.py" "$metadata" "$trial/layout-${sf}a" \
+            "$trial/garage/client.json" --prefix "scale-${sf}a"
+        "$py" "$qualification/garage_pg.py" "$run/tpcds" "$trial" \
+            "$binary" "$STOCK19" "$trial/measure-$sf" "$sf"
+    done
+)
+```
+
+Each scale has eight separate hosts. Cross fragmented and packed layouts
+with a 32 MiB inventory owner on or off and a 256 MiB in-memory range
+owner on or off. Use four concurrent manifest validations and a 2 KiB
+prefix probe where eligible. Each host measures one cold aggregate, one
+different full scan, a range, a two-scan self-join and a membership query
+after restoring the grant. A denied statement must return `42501` without
+a scan meter or completion. Each admitted scan must check its live grant,
+resolve metadata once and own an independent signed-request meter.
+
+The fixture has no deletes. Admission here must read the pointer, the
+manifest list and every child before any data pull. A cold inventory uses
+whole child GETs. A hit validates each child with a range GET. Compare
+these separately with data GETs. A warm full scan with the range owner
+must validate each file once. The selected tickets fit in one file in
+this layout. The driver rejects a changed layout that violates these
+assumptions. Keep the exact SQL residual in the native plan.
+
+`identity.json` and `summary.jsonl` contain the public measurement inputs
+and per-statement receipts. Require 40 native answers and 48 scan meters
+per scale. The `--smoke` option stops after one arm. These single observations
+measure request behavior in a disposable node. The resolver is local,
+the client measures end-to-end time, and only the separate reader trial
+measures transferred payload bytes. Do not convert the timings into cloud
+latency or billing claims.

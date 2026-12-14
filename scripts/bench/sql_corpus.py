@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 DUCKDB = "1.4.4"
-READER = "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e"
+READER = "06df1ddb89b076b3aae2f19b67e26b927db82207"
 SETS = {"h22": ("tpch", 22), "px99": ("tpcds", 99), "pg103": ("tpcds", 99)}
 SPLITS = {14, 23, 24, 39}
 LOCK = Path(__file__).with_name("sql_corpus.lock.json")

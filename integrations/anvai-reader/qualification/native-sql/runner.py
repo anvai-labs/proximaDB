@@ -215,9 +215,12 @@ class Server:
             time.sleep(0.1)
         raise TimeoutError("startup timeout")
 
+    def command(self):
+        return [self.binary, self.pins, self.receipts, *map(str, self.ports)]
+
     @contextmanager
     def running(self):
-        args = [self.binary, self.pins, self.receipts, *map(str, self.ports)]
+        args = self.command()
         with (
             (self.path / "server.out").open("xb") as out,
             (self.path / "server.err").open("xb") as err,

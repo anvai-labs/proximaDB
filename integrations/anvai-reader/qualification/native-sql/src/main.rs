@@ -1,11 +1,12 @@
 //! Loopback-only, single-client test host. A fresh catalog and empty data
 //! directory are created for each run. This is never a deployment profile.
+mod garage_input;
 mod local_input;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, bail};
-use local_input::{Input, load};
+use local_input::load;
 use proximadb::{
     core::{Config, config::StorageLocation},
     database::ProximaDB,
@@ -28,8 +29,14 @@ use std::{
     },
 };
 
+struct Enrollment {
+    root: String,
+    metadata_uri: String,
+    source: Arc<dyn BoundInput>,
+}
+
 struct Lab {
-    inputs: BTreeMap<String, Arc<Input>>,
+    inputs: BTreeMap<String, Enrollment>,
     live: Arc<AtomicBool>,
     report: Mutex<File>,
     report_failed: AtomicBool,
@@ -49,19 +56,18 @@ impl PublishedHost for Lab {
             return Err(BindingError::Denied);
         }
         let source = self.inputs.get(name).ok_or(BindingError::Unknown)?;
-        let pin = &source.pin;
         let mut layouts = table
             .storage_layouts
             .iter()
             .filter(|l| l.properties.contains_key("iceberg_metadata_location"));
         let layout = layouts.next().ok_or(BindingError::Stale)?;
         if layouts.next().is_some()
-            || layout.location.as_deref() != Some(pin.published_root.as_str())
-            || layout.properties.get("iceberg_metadata_location") != Some(&pin.metadata_uri)
+            || layout.location.as_deref() != Some(source.root.as_str())
+            || layout.properties.get("iceberg_metadata_location") != Some(&source.metadata_uri)
         {
             return Err(BindingError::Stale);
         }
-        Ok(source.clone())
+        Ok(source.source.clone())
     }
 
     fn limits(&self, _: &OwnedPortIdentity) -> Limits {
@@ -127,12 +133,28 @@ async fn explain(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn serve(pins: &Path, output: &Path, ports: [u16; 4]) -> Result<()> {
+async fn serve(pins: &Path, output: &Path, ports: [u16; 4], garage: bool) -> Result<()> {
     let temp = tempfile::tempdir_in(".")?;
     let tmp = temp.path().canonicalize()?;
     let live = Arc::new(AtomicBool::new(true));
     let host = Arc::new(Lab {
-        inputs: load(pins, live.clone())?,
+        inputs: if garage {
+            garage_input::load(pins, output, live.clone())?
+        } else {
+            load(pins, live.clone())?
+                .into_iter()
+                .map(|(name, input)| {
+                    (
+                        name,
+                        Enrollment {
+                            root: input.pin.published_root.clone(),
+                            metadata_uri: input.pin.metadata_uri.clone(),
+                            source: input,
+                        },
+                    )
+                })
+                .collect()
+        },
         live: live.clone(),
         report: Mutex::new(File::create_new(output)?),
         report_failed: AtomicBool::new(false),
@@ -180,17 +202,22 @@ async fn serve(pins: &Path, output: &Path, ports: [u16; 4]) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 6)]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
-        [mode, pins] if mode == "--plan" => explain(Path::new(pins)).await,
+    let (garage, args) = match args.split_first() {
+        Some((mode, rest)) if mode == "--garage" => (true, rest),
+        _ => (false, args.as_slice()),
+    };
+    match args {
+        [mode, pins] if mode == "--plan" && !garage => explain(Path::new(pins)).await,
         [pins, report, pg, rest, grpc, flight] => {
             let port = |value: &str| value.parse::<u16>().context("invalid port");
             serve(
                 Path::new(pins),
                 Path::new(report),
                 [port(pg)?, port(rest)?, port(grpc)?, port(flight)?],
+                garage,
             )
             .await
         }
-        _ => bail!("expected --plan PINS or PINS RECEIPTS PG REST GRPC FLIGHT"),
+        _ => bail!("expected --plan PINS or [--garage] PINS RECEIPTS PG REST GRPC FLIGHT"),
     }
 }

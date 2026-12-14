@@ -645,10 +645,17 @@ the attempt. Restart with empty caches must remain correct.
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L229-L265[current pin],
-`plan_recorded` precedes `set_recorded_cache`. Merely increasing the
-Parquet cache does not remove those planning calls. The
-https://github.com/anvai-labs/pgdatalake/blob/3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+https://github.com/anvai-labs/pgdatalake/blob/06df1ddb89b076b3aae2f19b67e26b927db82207/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L229-L288[current pin],
+`plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
+cache cannot remove those planning calls. The separate
+https://github.com/anvai-labs/pgdatalake/blob/06df1ddb89b076b3aae2f19b67e26b927db82207/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+retains unpruned tasks. Every new assignment still checks the current
+grant, resolves the pointer, verifies the list witness and validates each
+child. A cache hit reduces decoding work. Reducing the number of child
+requests requires a publication change under this validation contract.
+link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
+on the same files and keep the range budget independent. The
+https://github.com/anvai-labs/pgdatalake/blob/06df1ddb89b076b3aae2f19b67e26b927db82207/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
 can promote a disk hit while retaining cold coverage.
 link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
 has its own integrity and restart contract. Measure both before sharing
