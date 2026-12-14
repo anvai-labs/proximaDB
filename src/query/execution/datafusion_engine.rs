@@ -2899,7 +2899,7 @@ pub(super) fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<Rela
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn record_batches_to_pipeline_result(
+pub(super) fn record_batches_to_pipeline_result(
     arrow_schema: &arrow_schema::Schema,
     batches: &[arrow_array::RecordBatch],
 ) -> ExecutionPipelineResult {

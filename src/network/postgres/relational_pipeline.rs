@@ -2468,6 +2468,13 @@ async fn execute_pinned_external_select(
     use crate::datafusion::engine_adapters::pinned_external;
     use crate::query::table_write_plan::ComputeBackend;
 
+    #[cfg(feature = "native-sql-tiles")]
+    if let Some(host) = crate::query::execution::native_published::current() {
+        return crate::query::execution::native_published::execute(
+            host, sql, pinned, identity, controls, setup_start,
+        ).await;
+    }
+
     #[cfg(feature = "duckdb")]
     let benchmark = {
         use crate::services::ddl::pinned_external::PinnedExternalFormat;

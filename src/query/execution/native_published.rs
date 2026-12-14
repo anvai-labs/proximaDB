@@ -1,0 +1,77 @@
+//! Trusted-host attachment for native SQL over immutable published tables.
+//!
+//! Configuration is per server. A connection inherits only that server's
+//! host. The host authorizes the entire binding again for every statement.
+//! No table, grant, result or execution plan lives in the task local.
+
+use super::engine::{ExecutionControls, ExecutionPipelineResult};
+use super::datafusion_engine::{arrow_type_to_proxima,record_batches_to_pipeline_result};
+use crate::datafusion::native_tiles::{BoundInput,Limits,NativeQuery,Receipt};
+use crate::services::ddl::pinned_external::PinnedExternalFormat;
+use proximadb_catalog::CatalogTableSchema;
+use proximadb_runtime::OwnedPortIdentity;
+use std::{collections::HashMap,sync::Arc,time::Instant};
+
+/// A deployment supplies a resolver for *already enrolled* Iceberg tables.
+/// A SQL-supplied location is never credentials, enrollment or authorization.
+/// Reject an unknown principal, storage root, identity, policy or generation.
+/// The scan must also retain its own live checks and provider meter.
+pub trait PublishedHost: Send + Sync {
+    fn bind(&self, identity:&OwnedPortIdentity, name:&str, table:&CatalogTableSchema)
+        -> Result<Arc<dyn BoundInput>,String>;
+    fn limits(&self, identity:&OwnedPortIdentity) -> Limits;
+    /// Called only after successful native execution. Host diagnostics
+    /// must stay separate from billable provider traffic.
+    fn completed(&self,identity:&OwnedPortIdentity,receipt:&Receipt);
+}
+
+pub type Host = Arc<dyn PublishedHost>;
+
+tokio::task_local! {
+    pub(crate) static CONNECTION: Option<Host>;
+}
+
+pub(crate) fn current()->Option<Host>{
+    CONNECTION.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) async fn execute(
+    host:Host,sql:&str,tables:HashMap<String,CatalogTableSchema>,identity:OwnedPortIdentity,
+    controls:ExecutionControls,start:Instant
+)->Result<ExecutionPipelineResult,String>{
+    let mut inputs=Vec::with_capacity(tables.len());
+    for (name,table) in tables {
+        controls.check_cancelled().map_err(|e|e.to_string())?;
+        let mut layouts=table.storage_layouts.iter().filter_map(PinnedExternalFormat::for_layout);
+        if layouts.next()!=Some(PinnedExternalFormat::Iceberg)||layouts.next().is_some(){
+            return Err("native published SQL requires one pinned Iceberg layout per input".into());
+        }
+        let source=host.bind(&identity,&name,&table)?;
+        let fields=source.schema();
+        if fields.fields().len()!=table.columns.len() ||
+            fields.fields().iter().zip(&table.columns).any(|(field,col)|{
+                field.name()!=&col.name || field.is_nullable()!=col.nullable ||
+                arrow_type_to_proxima(field.data_type())!=col.data_type
+            }){
+            return Err("enrolled schema differs from the catalog".to_string());
+        }
+        inputs.push((name,source));
+    }
+    let mut limits=host.limits(&identity);
+    if let Some(rows)=controls.max_rows{limits.max_rows=limits.max_rows.min(rows);}
+    let cancelled=limits.cancelled.clone();
+    let request=controls.clone();
+    limits.cancelled=Arc::new(move||cancelled()||request.check_cancelled().is_err());
+    let query=NativeQuery::prepare(sql,inputs).await?;
+    let schema=query.schema();
+    crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis()as u64);
+    crate::observability::io_trace::record_route("external-pinned","Native");
+    let compute=Instant::now();
+    let output=query.run(limits).await?;
+    controls.check_cancelled().map_err(|e|e.to_string())?;
+    let rows=record_batches_to_pipeline_result(&schema,&output.batches);
+    controls.check_cancelled().map_err(|e|e.to_string())?;
+    crate::observability::io_trace::record_compute_ms("Native",compute.elapsed().as_millis()as u64);
+    host.completed(&identity,&output.receipt);
+    Ok(rows)
+}

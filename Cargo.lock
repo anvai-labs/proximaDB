@@ -6458,6 +6458,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-recursion",
+ "async-stream",
  "async-trait",
  "axum",
  "axum-server",

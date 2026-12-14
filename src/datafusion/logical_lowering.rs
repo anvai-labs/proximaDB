@@ -39,6 +39,8 @@ use proximadb_relational_types::{BinaryOp as RBinOp, Expr as RExpr, UnaryOp as R
 
 mod set_operations;
 pub(crate) use set_operations::engine_sql;
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) use set_operations::read_only_plan;
 
 fn unsupported(what: impl Into<String>) -> DataFusionError {
     DataFusionError::NotImplemented(format!("logical_lowering: {}", what.into()))

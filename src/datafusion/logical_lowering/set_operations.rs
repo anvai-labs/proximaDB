@@ -253,9 +253,22 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         return ctx.sql(sql).await;
     }
 
+    ctx.execute_logical_plan(parse_plan(ctx, sql, false).await?).await
+}
+
+/// Prepare a query without invoking DDL, DML, COPY or another physical engine.
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) async fn read_only_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan> {
+    parse_plan(ctx, sql, true).await
+}
+
+async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
+    if query_only && !matches!(&statement, Statement::Statement(s) if matches!(s.as_ref(), ast::Statement::Query(_))) {
+        return Err(DataFusionError::Plan("expected a single read-only query".into()));
+    }
     let mut sets = AllSets::default();
     let mut inner = &mut statement;
     while let Statement::Explain(explain) = inner {
@@ -265,13 +278,17 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         let _ = stmt.visit(&mut sets);
     }
     let plan = state.statement_to_plan(statement).await?;
-    SQLOptions::new().verify_plan(&plan)?;
-    ctx.execute_logical_plan(if sets.found {
+    SQLOptions::new()
+        .with_allow_ddl(!query_only)
+        .with_allow_dml(!query_only)
+        .with_allow_copy(!query_only)
+        .with_allow_statements(!query_only)
+        .verify_plan(&plan)?;
+    Ok(if sets.found {
         multiset_plan(plan)?
     } else {
         plan
     })
-    .await
 }
 
 fn multiset_plan(plan: LogicalPlan) -> Result<LogicalPlan> {

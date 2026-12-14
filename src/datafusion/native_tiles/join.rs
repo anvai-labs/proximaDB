@@ -1,0 +1,194 @@
+//! Native join scheduling and output. Matching pairs are consumed in
+//! bounded batches so one hot key cannot materialize a Cartesian product.
+//! A row counts as matched only after the entire ON filter has passed.
+
+use super::{
+    join_index::{Index,END}, scan::Scan,
+    schedule::{Plan,State,pull,detach,fail,batch},
+};
+use arrow::compute::{concat_batches,take,take_arrays};
+use arrow_array::{Array,ArrayRef,BooleanArray,RecordBatch,UInt32Array,new_null_array};
+use arrow_schema::SchemaRef;
+use datafusion::{
+    common::{JoinType, JoinSide,NullEquality},
+    error::Result,
+    physical_plan::joins::{HashJoinExec,utils::JoinFilter},
+};
+use futures::{stream::BoxStream,TryStreamExt};
+use std::sync::Arc;
+
+const PAIRS:usize=8192;
+
+pub(super) struct Join<'a>{
+    pub left:&'a Plan,
+    pub right:&'a Plan,
+    pub keys:Option<&'a HashJoinExec>,
+}
+
+fn estimate(p:&Plan)->usize{
+    if let Some(scan)=p.downcast_ref::<Scan>(){
+        return scan.input.estimated_rows().unwrap_or(100_000);
+    }
+    let n=p.children().into_iter().map(estimate).max().unwrap_or(1);
+    match p.name(){
+        "FilterExec"=>n/3,
+        "AggregateExec"=>n/4,
+        _=>p.fetch().map_or(n, |k|n.min(k)),
+    }
+}
+
+fn columns(op:&HashJoinExec,b:&RecordBatch,left:bool)->Result<Vec<ArrayRef>>{
+    op.on().iter().map(|(l,r)|{
+        let key=if left{l}else{r};
+        key.evaluate(b)?.into_array(b.num_rows())
+    }).collect()
+}
+
+#[derive(Clone,Copy)]
+enum Emit{Pairs,Misses,Hits,Mark,Nothing}
+
+fn outputs(kind:JoinType)->(Emit,Emit,bool){
+    use Emit::*;
+    use JoinType::*;
+    match kind{
+        Inner=>(Pairs,Pairs,true),
+        Left=>(Misses,Pairs,true),
+        Right=>(Pairs,Misses,true),
+        Full=>(Misses,Misses,true),
+        LeftSemi=>(Hits,Nothing,false),
+        LeftAnti=>(Misses,Nothing,false),
+        RightSemi=>(Nothing,Hits,false),
+        RightAnti=>(Nothing,Misses,false),
+        LeftMark=>(Mark,Nothing,false),
+        RightMark=>(Nothing,Mark,false),
+    }
+}
+
+fn rest(
+    emit:Emit,outer:bool,left:bool,seen:&[bool],input:&RecordBatch,schema:&SchemaRef
+)->Result<Option<RecordBatch>>{
+    if matches!(emit,Emit::Pairs|Emit::Nothing){return Ok(None);}
+    if matches!(emit,Emit::Mark){
+        let mut cols=input.columns().to_vec();
+        cols.push(Arc::new(BooleanArray::from_iter(seen.iter().copied().map(Some))));
+        return batch(schema.clone(),cols,input.num_rows()).map(Some);
+    }
+    let keep=matches!(emit,Emit::Hits);
+    let rows=UInt32Array::from_iter_values(seen.iter().enumerate().filter(|(_,seen)|**seen==keep).map(|(i,_)|i as u32));
+    if rows.is_empty(){return Ok(None);}
+    let mut cols=take_arrays(input.columns(),&rows,None)?;
+    if outer {
+        let width=cols.len();
+        let (start,end)=if left{(width,schema.fields().len())}else{(0,schema.fields().len()-width)};
+        let extra=schema.fields()[start..end].iter().map(|f|new_null_array(f.data_type(),rows.len()));
+        if left{cols.extend(extra);}else{cols=extra.chain(cols).collect();}
+    }
+    batch(schema.clone(),cols,rows.len()).map(Some)
+}
+
+struct Matches<'a>{
+    schema:&'a SchemaRef,
+    filter:Option<&'a JoinFilter>,
+    pairs:bool,
+    build_left:bool,
+    build:&'a RecordBatch,
+    probe:&'a RecordBatch,
+    seen_build:&'a mut [bool],
+    seen_probe:&'a mut [bool],
+}
+
+impl Matches<'_>{
+    fn flush(&mut self,build_ids:&[u32],probe_ids:&[u32])->Result<Option<RecordBatch>>{
+        let (mut a,mut b)=(UInt32Array::from(build_ids.to_vec()),UInt32Array::from(probe_ids.to_vec()));
+        let (left,right)=if self.build_left {(self.build,self.probe)}else{(self.probe,self.build)};
+        if let Some(filter)=self.filter{
+            let mut cols=vec![];
+            for col in filter.column_indices(){
+                let (input,ids)=match col.side{
+                    JoinSide::Left=>(left,if self.build_left{&a}else{&b}),
+                    JoinSide::Right=>(right,if self.build_left{&b}else{&a}),
+                    JoinSide::None=>return Err(fail("join residual has unbound column")),
+                };
+                cols.push(take(input.column(col.index),ids,None)?);
+            }
+            let f=batch(filter.schema().clone(),cols,a.len())?;
+            let value=filter.expression().evaluate(&f)?.into_array(f.num_rows())?;
+            let mask=value.as_any().downcast_ref::<BooleanArray>().ok_or_else(||fail("join residual needs boolean"))?;
+            let keep=|v:&UInt32Array|UInt32Array::from_iter_values(
+                (0..v.len()).filter(|i|mask.is_valid(*i)&&mask.value(*i)).map(|i|v.value(i)));
+            a=keep(&a);b=keep(&b);
+        }
+        for (&i,&j) in a.values().iter().zip(b.values()){
+            self.seen_build[i as usize]=true;
+            self.seen_probe[j as usize]=true;
+        }
+        if !self.pairs || a.is_empty(){return Ok(None);}
+        let (l,r)=if self.build_left{(&a,&b)}else{(&b,&a)};
+        let mut out=take_arrays(left.columns(),l,None)?;
+        out.extend(take_arrays(right.columns(),r,None)?);
+        batch(self.schema.clone(),out,l.len()).map(Some)
+    }
+}
+
+pub(super) fn run<'a>(op:Join<'a>,state:Arc<State>,schema:SchemaRef)->BoxStream<'a,Result<RecordBatch>>{
+    Box::pin(async_stream::try_stream!{
+        let kind=op.keys.map_or(JoinType::Inner,|p|*p.join_type());
+        let (left_out,right_out,pairs)=outputs(kind);
+        let build_left=estimate(op.left)<estimate(op.right);
+        let (build,probe,build_out,probe_out)=if build_left {
+            (op.left,op.right,left_out,right_out)
+        }else{(op.right,op.left,right_out,left_out)};
+        let mut data=pull(build.clone(),state.clone());
+        let mut material=state.permit();
+        let mut parts=vec![];
+        while let Some(b)=data.try_next().await?{parts.push(detach(&b,&mut material)?);}
+        let mut held=state.permit();
+        for p in &parts{held.grow(p.get_array_memory_size())?;}
+        let table=concat_batches(&build.schema(),&parts)?;
+        drop(parts);
+        drop(material);
+        if table.num_rows()>=END as usize{Err(fail("join build too large"))?;}
+        let index=if let Some(keys)=op.keys{
+            let index=Index::build(&columns(keys,&table,build_left)?,keys.null_equality()==NullEquality::NullEqualsNull,&mut held)?;
+            state.enter(index.method());
+            Some(index)
+        }else{state.enter("cross_join");None};
+        let filter=op.keys.and_then(HashJoinExec::filter);
+        let exists_only=matches!(build_out,Emit::Nothing) && filter.is_none();
+        held.grow(table.num_rows().saturating_add(PAIRS*16))?;
+        let mut seen_build=vec![false;table.num_rows()];
+        let mut probe_data=pull(probe.clone(),state.clone());
+        while let Some(b)=probe_data.try_next().await?{
+            state.check()?;
+            let mut work=state.permit();
+            work.grow(b.num_rows())?;
+            let mut seen_probe=vec![false;b.num_rows()];
+            let heads=match (&index,op.keys) {
+                (Some(idx),Some(keys))=>idx.lookup(&columns(keys,&b,!build_left)?,&mut work)?,
+                _=>vec![if table.num_rows()==0{END}else{0};b.num_rows()],
+            };
+            let mut matches=Matches{schema:&schema,filter,pairs,build_left,build:&table,probe:&b,seen_build:&mut seen_build,seen_probe:&mut seen_probe};
+            let mut ai=Vec::with_capacity(PAIRS);
+            let mut bi=Vec::with_capacity(PAIRS);
+            for (probe_index,mut key) in heads.into_iter().enumerate(){
+                while key!=END{
+                    ai.push(key);
+                    bi.push(probe_index as u32);
+                    if ai.len()==PAIRS{
+                        state.check()?;
+                        if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
+                        ai.clear();bi.clear();
+                    }
+                    if exists_only{break;}
+                    key=if let Some(ref idx)=index{idx.next[key as usize]}
+                        else if key as usize+1<table.num_rows(){key+1}else{END};
+                }
+            }
+            if !ai.is_empty(){
+                if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
+            }
+            if let Some(result)=rest(probe_out,pairs,!build_left,&seen_probe,&b,&schema)?{yield result;}
+        }
+        if let Some(result)=rest(build_out,pairs,build_left,&seen_build,&table,&schema)?{yield result;}
+    })
+}
