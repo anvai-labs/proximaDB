@@ -1690,7 +1690,24 @@ pub async fn try_run_select(
     let mut tables: HashMap<String, PreparedTable> = HashMap::new();
     let mut seen_sql_names = std::collections::HashSet::new();
     let mut unresolved = None;
+    #[cfg(feature = "native-sql-tiles")]
+    let mut pinned = if namespace == Some("public") {
+        published_public_inputs(&sql_names, dml, tenant)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    #[cfg(not(feature = "native-sql-tiles"))]
     let mut pinned = HashMap::new();
+    // Qualified inputs are resolved as a set. Never mix a public alias
+    // with an unresolved table or a conventional catalog read.
+    let explicit_public = !pinned.is_empty();
+    let sql_names = if explicit_public {
+        Vec::new()
+    } else {
+        sql_names
+    };
     // P1: per-table Parquet location (object-store backed), populated only under the
     // `datafusion-integration` feature so the OLAP DataFusion route is never taken
     // (nor advertised) when the build can't honor it.
@@ -1845,7 +1862,7 @@ pub async fn try_run_select(
         if namespace.is_some_and(|ns| ns != "public")
             || !tables.is_empty()
             || unresolved.is_some()
-            || names.iter().any(|name| name.contains('.'))
+            || (!explicit_public && names.iter().any(|name| name.contains('.')))
             || !query_reads_only_bound_relations(query)
         {
             return Some(Err(
@@ -3824,6 +3841,7 @@ pub fn pg_type_for(t: &ProximaType) -> PgType {
         ProximaType::UInt32 | ProximaType::UInt64 => PgType::Int8,
         ProximaType::Float16 | ProximaType::Float32 => PgType::Float4,
         ProximaType::Float64 => PgType::Float8,
+        ProximaType::Decimal { .. } => PgType::Numeric,
         ProximaType::String | ProximaType::Symbol => PgType::Text,
         ProximaType::Binary => PgType::Bytea,
         ProximaType::Date => PgType::Date,
@@ -5077,6 +5095,54 @@ async fn build_snapshot(
     })
 }
 
+/// The scope-aware collector has already excluded CTE references and
+/// retained quotes around indivisible identifiers containing a dot.
+/// Accept only a bare name or an explicit, normalized public schema.
+#[cfg(feature = "native-sql-tiles")]
+fn public_bare_names(names: &[String]) -> Option<Vec<&str>> {
+    if !names.iter().any(|n| n.starts_with("public.")) {
+        return None;
+    }
+    names
+        .iter()
+        .map(|name| {
+            let bare = name.strip_prefix("public.").unwrap_or(name);
+            (!bare.is_empty() && !bare.contains('.')).then_some(bare)
+        })
+        .collect()
+}
+
+/// PGWire exposes the default schema as public. A catalog can also
+/// have a literal namespace of that name. Never shadow it, broaden
+/// search_path, case-fold a quoted identifier, or rewrite SQL text.
+#[cfg(feature = "native-sql-tiles")]
+pub(super) async fn published_public_inputs(
+    names: &[String],
+    dml: &DmlService,
+    tenant: Option<&str>,
+) -> Option<HashMap<String, proximadb_catalog::CatalogTableSchema>> {
+    let bare = public_bare_names(names)?;
+    crate::query::execution::native_published::current()?;
+    let mut tables = HashMap::new();
+    for (name, original) in bare.into_iter().zip(names) {
+        if name != original && dml.table_visible_for_tenant(original, tenant).await.ok()? {
+            return None;
+        }
+        if tables.contains_key(name) {
+            continue;
+        }
+        let table = dml
+            .resolve_relational_schema_exact(name, tenant)
+            .await
+            .ok()?;
+        if !table.storage_layouts.iter().any(is_pinned_external_layout) {
+            return None;
+        }
+        tables.insert(name.to_owned(), table);
+    }
+    Some(tables)
+}
+
 /// Name the exact scoped inputs for the restricted pinned pgwire route.
 #[cfg(feature = "datafusion-integration")]
 pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
@@ -5088,7 +5154,7 @@ pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let (_, mut names) = crate::core::utils::collect_query_binding_names(query);
-    if names.is_empty() || names.iter().any(|name| name.contains('.')) {
+    if names.is_empty() {
         return None;
     }
     names.sort_unstable();
@@ -8233,6 +8299,28 @@ mod tests {
         assert!(!query_reads_only_bound_relations(&parse_query(
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM timeseries_range('x', 0, 1))"
         )));
+    }
+
+    #[cfg(feature = "native-sql-tiles")]
+    #[test]
+    fn explicitly_public_references_respect_cte_scope_and_quoting() {
+        let names =
+            |sql: &str| crate::core::utils::collect_query_binding_names(&parse_query(sql)).1;
+        let sql = r#"WITH t AS (SELECT * FROM public."Sales") SELECT * FROM t UNION ALL SELECT * FROM PUBLIC.t"#;
+        let n = names(sql);
+        assert_eq!(n, ["public.Sales", "public.t"]);
+        assert_eq!(public_bare_names(&n).unwrap(), ["Sales", "t"]);
+        for sql in [
+            r#"SELECT * FROM "public.t""#,
+            r#"SELECT * FROM "PUBLIC".t"#,
+            "SELECT * FROM private.t",
+            "SELECT * FROM db.public.t",
+            "SELECT * FROM public.t JOIN private.t other ON true",
+            r#"SELECT * FROM public."other.t""#,
+            "SELECT * FROM t",
+        ] {
+            assert!(public_bare_names(&names(sql)).is_none(), "{sql}");
+        }
     }
 
     #[test]

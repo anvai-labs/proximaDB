@@ -23,6 +23,8 @@ pub enum PgType {
     Float4,
     /// Double-precision float
     Float8,
+    /// PostgreSQL exact decimal.
+    Numeric,
     /// Timestamp with time zone
     Timestamptz,
     /// Timestamp without time zone
@@ -56,6 +58,7 @@ impl PgType {
             PgType::Varchar => 1043,
             PgType::Float4 => 700,
             PgType::Float8 => 701,
+            PgType::Numeric => 1700,
             PgType::Timestamptz => 1184,
             PgType::Timestamp => 1114,
             PgType::Date => 1082,
@@ -79,6 +82,7 @@ impl PgType {
             PgType::Varchar => 1015,
             PgType::Float4 => 1021,
             PgType::Float8 => 1022,
+            PgType::Numeric => 1231,
             _ => 0,
         }
     }
@@ -112,6 +116,7 @@ impl PgType {
             114 => PgType::Json,
             700 => PgType::Float4,
             701 => PgType::Float8,
+            1700 => PgType::Numeric,
             1043 => PgType::Varchar,
             1082 => PgType::Date,
             1114 => PgType::Timestamp,
@@ -127,6 +132,7 @@ impl PgType {
             1016 => PgType::Array(Box::new(PgType::Int8)),
             1021 => PgType::Array(Box::new(PgType::Float4)),
             1022 => PgType::Array(Box::new(PgType::Float8)),
+            1231 => PgType::Array(Box::new(PgType::Numeric)),
             _ => PgType::Unknown,
         }
     }
@@ -143,6 +149,7 @@ impl PgType {
             PgType::Varchar => "varchar",
             PgType::Float4 => "float4",
             PgType::Float8 => "float8",
+            PgType::Numeric => "numeric",
             PgType::Timestamptz => "timestamptz",
             PgType::Timestamp => "timestamp",
             PgType::Date => "date",
