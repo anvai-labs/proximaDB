@@ -1,0 +1,606 @@
+{
+  "revision": "2c864b2ade707a6e669b8efe9566ef3a4f1a4d40",
+  "binary_sha256": "46a7f10580f4ca539d1e917f52e123e71835d1ca0d408da14808fda87b6448f9",
+  "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+  "notice": "Derived engineering workloads. Results cannot be compared with published TPC results.",
+  "runs": [
+    {
+      "scale": 1,
+      "reference_binding": "live",
+      "live_checks_sha256": "da1e6116ab31dd584a6481ce1052538d5ca0286c61e3006179de4db5ae7bb47e",
+      "arrow_manifest_sha256": "43198f5ae3421acc8a83855b0d6aef7f04593c414b151486542ed0c621af3f8a",
+      "binary_sha256": "46a7f10580f4ca539d1e917f52e123e71835d1ca0d408da14808fda87b6448f9",
+      "assignment_sha256": "b6cadff4a11b7056ecc6e36c397657514ba061a1567b4b08462119ad3a3b54e1",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "e3dcf795cae8cff19f0a14f3ec63be4860ee00ed5c2bb93eb9cf089d54ae78d4",
+      "receipts_sha256": "bbb83b08545ea33fa31a5c8b08eb75dec0600da8f95284d39fa87439231f767c",
+      "plan_sha256": "82100e21c9b2ac37af9d79121b64feaba268b687b0d1e49c3a4b1dd0426253bb",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "match": 103
+          },
+          "metadata": {
+            "match": 103
+          },
+          "seconds": 145.752,
+          "rows": 11775,
+          "scans": 930,
+          "hints": 237,
+          "postgres_label_differences": 0
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "match": 99
+          },
+          "seconds": 140.927,
+          "rows": 11850,
+          "scans": 880,
+          "hints": 222,
+          "postgres_label_differences": 0
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "px99",
+        "classified_fields": 618,
+        "floating_fields": 104,
+        "numeric_with_float_reference": {
+          "px99.002": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "px99.007": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.009": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.012": [
+            7
+          ],
+          "px99.013": [
+            1,
+            2,
+            3
+          ],
+          "px99.017": [
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            14,
+            15
+          ],
+          "px99.018": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "px99.020": [
+            7
+          ],
+          "px99.022": [
+            5
+          ],
+          "px99.026": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.027": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "px99.028": [
+            1,
+            4,
+            7,
+            10,
+            13,
+            16
+          ],
+          "px99.031": [
+            3,
+            4,
+            5,
+            6
+          ],
+          "px99.035": [
+            8,
+            13,
+            18
+          ],
+          "px99.036": [
+            1
+          ],
+          "px99.039": [
+            4,
+            5,
+            9,
+            10
+          ],
+          "px99.047": [
+            7
+          ],
+          "px99.049": [
+            3
+          ],
+          "px99.053": [
+            3
+          ],
+          "px99.057": [
+            6
+          ],
+          "px99.058": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.059": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "px99.061": [
+            3
+          ],
+          "px99.063": [
+            3
+          ],
+          "px99.066": [
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "px99.078": [
+            4
+          ],
+          "px99.083": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.085": [
+            2,
+            3,
+            4
+          ],
+          "px99.089": [
+            8
+          ],
+          "px99.090": [
+            1
+          ],
+          "px99.098": [
+            7
+          ]
+        },
+        "numeric_without_postgres_match": 104,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 24,
+        "files": 56,
+        "rows": 19557579,
+        "row_groups": 331,
+        "parquet_bytes": 356480804,
+        "content_sha256": "aceffccfd198ad8a1c8073c3620084e9e0720b57382c4492ea19a520a59d7ac2"
+      },
+      "strict": true
+    },
+    {
+      "scale": 1,
+      "reference_binding": "live",
+      "live_checks_sha256": "22c33e5e0695723f70fc29b064e4ef6615ef843a2f067a7817969e2a3af189b7",
+      "arrow_manifest_sha256": "4241c0b72cca44c2a8ed161b3f40413bba74396cc46ab4011106689abbe15393",
+      "binary_sha256": "46a7f10580f4ca539d1e917f52e123e71835d1ca0d408da14808fda87b6448f9",
+      "assignment_sha256": "7b862658d2deb78e2304d636393a446c70683b4a3b6c657569a364e236f16723",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "814e73dd46132190112b06d59fcccffb8cad69029dae983aa2047795ba69f958",
+      "receipts_sha256": "522c0e21d110e2b7bbf34f804c48bc0b22d01af7f7de6e93bfeb7e4f40368d00",
+      "plan_sha256": "e7676e472470cc633ea2a1ef20df63826c159bc9012488ce9f1c6ddd72ee74d6",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "match": 22
+          },
+          "seconds": 31.973,
+          "rows": 20086,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 0
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "h22",
+        "classified_fields": 76,
+        "floating_fields": 6,
+        "numeric_with_float_reference": {
+          "h22.001": [
+            7,
+            8,
+            9
+          ],
+          "h22.008": [
+            2
+          ],
+          "h22.014": [
+            1
+          ],
+          "h22.017": [
+            1
+          ]
+        },
+        "numeric_without_postgres_match": 0,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 8,
+        "files": 29,
+        "rows": 8661245,
+        "row_groups": 145,
+        "parquet_bytes": 291049343,
+        "content_sha256": "7c59aff8f2899783965dd6e3346d7d178bb5bf0b55eccd88117e110b6f30cc9f"
+      },
+      "strict": true
+    },
+    {
+      "scale": 10,
+      "reference_binding": "live",
+      "live_checks_sha256": "8d4d368d531b95fec543104e9d01a740fea4dafb042227299f8f3fd5a0e21474",
+      "arrow_manifest_sha256": "1c19502dcdff4f34065d02b7187ec9fef1f121e22b419e955f62cec61f50a23d",
+      "binary_sha256": "46a7f10580f4ca539d1e917f52e123e71835d1ca0d408da14808fda87b6448f9",
+      "assignment_sha256": "e41b74fad5111f3ea3807fb8b5cbe27d6ffeef881fa619287f3f2fc023d8af89",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "a98d146dea4f0417871e687189d7956c2bd375da93debdf696ea1b80bcb6e08b",
+      "receipts_sha256": "e7fe5fe947fcaf85e98bd27c24d4356dab9a80928784339807f804ebcde4b9bc",
+      "plan_sha256": "82100e21c9b2ac37af9d79121b64feaba268b687b0d1e49c3a4b1dd0426253bb",
+      "summary": [
+        {
+          "suite": "pg103",
+          "statements": 103,
+          "routes": {
+            "native": 103
+          },
+          "results": {
+            "independent_match": 2,
+            "match": 101
+          },
+          "metadata": {
+            "match": 103
+          },
+          "seconds": 1499.91,
+          "rows": 38221,
+          "scans": 930,
+          "hints": 237,
+          "postgres_label_differences": 0
+        },
+        {
+          "suite": "px99",
+          "statements": 99,
+          "routes": {
+            "native": 99
+          },
+          "results": {
+            "match": 99
+          },
+          "metadata": {
+            "match": 99
+          },
+          "seconds": 1448.224,
+          "rows": 37390,
+          "scans": 880,
+          "hints": 222,
+          "postgres_label_differences": 0
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "px99",
+        "classified_fields": 618,
+        "floating_fields": 104,
+        "numeric_with_float_reference": {
+          "px99.002": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "px99.007": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.009": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.012": [
+            7
+          ],
+          "px99.013": [
+            1,
+            2,
+            3
+          ],
+          "px99.017": [
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            14,
+            15
+          ],
+          "px99.018": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "px99.020": [
+            7
+          ],
+          "px99.022": [
+            5
+          ],
+          "px99.026": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "px99.027": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "px99.028": [
+            1,
+            4,
+            7,
+            10,
+            13,
+            16
+          ],
+          "px99.031": [
+            3,
+            4,
+            5,
+            6
+          ],
+          "px99.035": [
+            8,
+            13,
+            18
+          ],
+          "px99.036": [
+            1
+          ],
+          "px99.039": [
+            4,
+            5,
+            9,
+            10
+          ],
+          "px99.047": [
+            7
+          ],
+          "px99.049": [
+            3
+          ],
+          "px99.053": [
+            3
+          ],
+          "px99.057": [
+            6
+          ],
+          "px99.058": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.059": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "px99.061": [
+            3
+          ],
+          "px99.063": [
+            3
+          ],
+          "px99.066": [
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ],
+          "px99.078": [
+            4
+          ],
+          "px99.083": [
+            3,
+            5,
+            7,
+            8
+          ],
+          "px99.085": [
+            2,
+            3,
+            4
+          ],
+          "px99.089": [
+            8
+          ],
+          "px99.090": [
+            1
+          ],
+          "px99.098": [
+            7
+          ]
+        },
+        "numeric_without_postgres_match": 104,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 24,
+        "files": 362,
+        "rows": 191500208,
+        "row_groups": 3092,
+        "parquet_bytes": 3875543041,
+        "content_sha256": "cde724f5a23e9f7fd59926c0b4f36e7d2c48c6737ea5de59a5e85272622ef132"
+      },
+      "strict": false
+    },
+    {
+      "scale": 10,
+      "reference_binding": "live",
+      "live_checks_sha256": "a4bcf069d7ae3e8f4f9e1b7f894061d2c2c87c3e011bca2e5ac60c1577b383e0",
+      "arrow_manifest_sha256": "3a3b9512a03fe5141002962409409d0de97ea5a1bdeb23577141a5c84bb257d7",
+      "binary_sha256": "46a7f10580f4ca539d1e917f52e123e71835d1ca0d408da14808fda87b6448f9",
+      "assignment_sha256": "7a0515f9e54ec79dca466f3c4804c21235df0e0624275c48582274dcab5f8ad0",
+      "reader": "3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e",
+      "attempts_sha256": "27edc7fa517ab799555058c408c85a855f0691aa8fbc9a9fc32d08fdc90e9e79",
+      "receipts_sha256": "63514f89d1bdbe175ad017aaa18dc0a995c3cc21c5ba78f99d83b49a54d95c5b",
+      "plan_sha256": "e7676e472470cc633ea2a1ef20df63826c159bc9012488ce9f1c6ddd72ee74d6",
+      "summary": [
+        {
+          "suite": "h22",
+          "statements": 22,
+          "routes": {
+            "native": 22
+          },
+          "results": {
+            "match": 22
+          },
+          "metadata": {
+            "match": 22
+          },
+          "seconds": 374.828,
+          "rows": 30228,
+          "scans": 87,
+          "hints": 3,
+          "postgres_label_differences": 0
+        }
+      ],
+      "arrow_comparisons": {
+        "suite": "h22",
+        "classified_fields": 76,
+        "floating_fields": 6,
+        "numeric_with_float_reference": {
+          "h22.001": [
+            7,
+            8,
+            9
+          ],
+          "h22.008": [
+            2
+          ],
+          "h22.014": [
+            1
+          ],
+          "h22.017": [
+            1
+          ]
+        },
+        "numeric_without_postgres_match": 0,
+        "unclassified": []
+      },
+      "inventory": {
+        "tables": 8,
+        "files": 247,
+        "rows": 86586082,
+        "row_groups": 1406,
+        "parquet_bytes": 3119563425,
+        "content_sha256": "700d9f31f71c4260add71b5a2cd982f3494b70c6c22bea0af029e5bdfb9717be"
+      },
+      "strict": true
+    }
+  ],
+  "statements_sha256": "672c6962e10dfa88dfc354fdc9fd59d440b2730636fa6c9b9efa85f9d1aae400"
+}
