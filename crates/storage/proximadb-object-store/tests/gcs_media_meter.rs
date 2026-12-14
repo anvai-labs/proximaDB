@@ -31,6 +31,14 @@ impl ProviderMeterSink for Ledger {
 }
 
 #[tokio::test]
+async fn gcs_media_endpoint_cannot_supply_a_historical_selector() {
+    for suffix in ["?generation=99", "#fragment"] {
+        let endpoint = format!("http://127.0.0.1:5555/{suffix}");
+        assert!(metered_gcs_media_client(reqwest::Client::new(), &endpoint).is_none());
+    }
+}
+
+#[tokio::test]
 async fn gcs_media_accounts_for_each_success_and_rejection_once() {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", server.local_addr().unwrap());

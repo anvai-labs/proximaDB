@@ -9,6 +9,35 @@ use object_store::{GetOptions, GetRange, ObjectStore, path::Path};
 use proximadb_storage_filesystem_types::{FilesystemError, FsResult, ObjectCondition, PinnedRange};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::{ClientConfigKey, ClientOptions};
+
+    #[test]
+    fn guarded_get_cannot_reenable_system_roots_with_deferred_flags() {
+        let mut transport = ProviderTransport {
+            ordinary: HttpClient::new(reqwest::Client::new()),
+            options: ClientOptions::default(),
+            exact: std::sync::OnceLock::new(),
+        };
+        for (value, allowed) in [
+            ("1", false),
+            ("TRUE", false),
+            ("On", false),
+            ("YES", false),
+            ("y", false),
+            ("unknown", false),
+            ("0", true),
+            ("no", true),
+        ] {
+            transport.options =
+                ClientOptions::default().with_config(ClientConfigKey::NoSystemCertificates, value);
+            assert_eq!(transport.exact_client().is_some(), allowed, "{value}");
+        }
+    }
+}
+
 fn one(headers: &HeaderMap, name: &'static str, expected: &str) -> bool {
     let mut values = headers.get_all(name).iter();
     values
@@ -50,10 +79,16 @@ impl ProviderTransport {
     fn exact_client(&self) -> Option<HttpClient> {
         use object_store::ClientConfigKey as Key;
         let value = |key| self.options.get_config_value(&key);
-        let enabled = |key| value(key).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        // ClientOptions retains deferred spellings from object_store's config.
+        // Unknown spellings cannot safely weaken the guarded transport.
+        let enabled = |key| match value(key)?.to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" | "y" => Some(true),
+            "0" | "false" | "off" | "no" | "n" => Some(false),
+            _ => None,
+        };
         // Do not silently drop a custom trust policy or bypass an explicit proxy.
-        if enabled(Key::NoSystemCertificates)
-            || enabled(Key::AllowInvalidCertificates)
+        if enabled(Key::NoSystemCertificates)?
+            || enabled(Key::AllowInvalidCertificates)?
             || [Key::ProxyUrl, Key::ProxyCaCertificate, Key::ProxyExcludes]
                 .into_iter()
                 .any(|k| value(k).is_some())
@@ -64,7 +99,7 @@ impl ProviderTransport {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .https_only(!enabled(Key::AllowHttp))
+            .https_only(!enabled(Key::AllowHttp)?)
             .no_gzip()
             .no_brotli()
             .no_zstd()
@@ -78,10 +113,10 @@ impl ProviderTransport {
         if let Some(v) = value(Key::ReadTimeout) {
             builder = builder.read_timeout(humantime::parse_duration(&v).ok()?);
         }
-        if enabled(Key::Http1Only) {
+        if enabled(Key::Http1Only)? {
             builder = builder.http1_only();
         }
-        if enabled(Key::Http2Only) {
+        if enabled(Key::Http2Only)? {
             builder = builder.http2_prior_knowledge();
         }
         if let Some(v) = value(Key::UserAgent) {
@@ -113,6 +148,7 @@ impl object_store::client::HttpService for ProviderTransport {
 
 /// The same wire checks apply to signed SDK requests and GCS JSON media GETs.
 pub struct RangeGuard {
+    target: String,
     range: String,
     content_range: String,
     length: String,
@@ -129,10 +165,48 @@ impl RangeGuard {
         };
         let range = request.range();
         Self {
+            target: request.pin().path().into(),
             range: request.range_header(),
             content_range: request.content_range(),
             length: (range.end - range.start).to_string(),
             identity,
+        }
+    }
+
+    fn targets_current_object(
+        &self,
+        provider: crate::provider_meter::MeteredProvider,
+        uri: &http::Uri,
+    ) -> bool {
+        use crate::provider_meter::MeteredProvider;
+        if uri.query().is_some() || uri.path().ends_with('/') {
+            return false;
+        }
+        let Some((scheme, full)) = self.target.split_once("://") else {
+            return false;
+        };
+        let Some((bucket, key)) = full.split_once('/') else {
+            return false;
+        };
+        let Ok(path) = Path::from_url_path(uri.path()) else {
+            return false;
+        };
+        let path = path.as_ref();
+        match (provider, scheme) {
+            (MeteredProvider::S3, "s3" | "s3a") => {
+                // An explicit virtual-host endpoint can cause the SDK to
+                // omit the configured bucket entirely. Require it on the wire.
+                path == full
+                    || (path == key
+                        && uri
+                            .host()
+                            .and_then(|h| h.strip_prefix(bucket))
+                            .is_some_and(|s| s.starts_with('.')))
+            }
+            (MeteredProvider::Azure, "az" | "azure" | "abfs" | "adls") => {
+                path == full || path.split_once('/').is_some_and(|(_, rest)| rest == full)
+            }
+            _ => false,
         }
     }
 
@@ -149,7 +223,11 @@ struct Verified;
 
 // Validate above metering so even a malformed successful response is charged
 // once with its real status. Leave provider errors to the existing SDK policy.
-pub(crate) async fn guarded<F, Fut>(req: HttpRequest, send: F) -> Result<HttpResponse, HttpError>
+pub(crate) async fn guarded<F, Fut>(
+    req: HttpRequest,
+    provider: crate::provider_meter::MeteredProvider,
+    send: F,
+) -> Result<HttpResponse, HttpError>
 where
     F: FnOnce(HttpRequest) -> Fut,
     Fut: std::future::Future<Output = Result<HttpResponse, HttpError>>,
@@ -164,6 +242,7 @@ where
         )
     };
     if req.method() != "GET"
+        || !guard.targets_current_object(provider, req.uri())
         || !one(req.headers(), "if-match", &guard.identity.1)
         || !one(req.headers(), "range", &guard.range)
     {

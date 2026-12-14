@@ -185,6 +185,57 @@ async fn signed_get_never_follows_a_redirect_to_another_key() {
 }
 
 #[tokio::test]
+async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatch() {
+    let fake = FakeProvider::new();
+    let sink = Arc::new(TestSink::default());
+    let virtual_store = |endpoint: &str| {
+        provider_store(
+            "s3://bucket",
+            s3_options(Arc::new(fake.clone()))
+                .with_config("aws_endpoint_url_s3", endpoint)
+                .with_config("aws_virtual_hosted_style_request", "true"),
+        )
+        .unwrap()
+        .0
+    };
+    for (path, store) in [
+        (
+            "s3://bucket/part",
+            virtual_store("http://other.fake-s3.local"),
+        ),
+        (
+            "az://container/part",
+            azure(
+                &fake,
+                &sink,
+                &[
+                    ("azure_storage_access_key", "a2V5"),
+                    (
+                        "azure_storage_endpoint",
+                        "http://fake-azure.local:10000?versionid=old",
+                    ),
+                ],
+            ),
+        ),
+    ] {
+        let fs = TestFs {
+            store,
+            inner: SyncRecorder::default(),
+        };
+        let pin = PinnedObject::etag(path, 8, "\"e8\"").unwrap();
+        assert!(pin.read(&fs, 2..5).await.is_err());
+        assert!(fake.received().is_empty(), "{path}");
+    }
+    fake.seed("/part", Bytes::from_static(b"abcdefgh"));
+    let fs = TestFs {
+        store: virtual_store("http://bucket.fake-s3.local"),
+        inner: SyncRecorder::default(),
+    };
+    let pin = PinnedObject::etag("s3://bucket/part", 8, "\"e8\"").unwrap();
+    assert_eq!(&pin.read(&fs, 2..5).await.unwrap()[..], b"cde");
+}
+
+#[tokio::test]
 async fn never_dispatch_a_rewritten_object_key() {
     let fake = FakeProvider::new();
     let sink = Arc::new(TestSink::default());
