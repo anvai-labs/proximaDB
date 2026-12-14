@@ -316,29 +316,27 @@ def exercise(core, tmp, policy):
                 scenarios = scenarios[:4]
                 checks = ["cold"] * 4
         path = tmp / "cases.json"
+        command = ["cargo", "test", "--locked", "--test", "cache_identity", "--",
+                   "--ignored", "--nocapture", "--exact"]
+        environment = dict(os.environ, NATIVE_IDENTITY_CASES=str(path), NATIVE_IDENTITY_POLICY=policy)
+        if pinned:
+            # Commit the publisher's digest with the assignment before the
+            # reader process starts. Give it no fallback copy of those tags.
+            path.write_text(json.dumps(next(c for c in cases if c["name"] == "A")))
+            subprocess.run(command + ["publish_sidecar"], env=environment, check=True)
+            digest = list(path.read_bytes())
+            assert len(digest) == 32
+            for case in cases:
+                if case["name"] in ("A", "replacement") and "limits" in case:
+                    del case["proof"]
+                    case["digest"] = digest
         path.write_text(json.dumps(cases))
         for server in (a, b):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             summary = subprocess.run(
-                [
-                    "cargo",
-                    "test",
-                    "--locked",
-                    "--test",
-                    "cache_identity",
-                    "--",
-                    "--ignored",
-                    "--nocapture",
-                ],
-                check=True,
-                stdout=subprocess.PIPE,
-                text=True,
-                env=dict(
-                    os.environ,
-                    NATIVE_IDENTITY_CASES=str(path),
-                    NATIVE_IDENTITY_POLICY=policy,
-                ),
+                command + ["independent_operators_revalidate_cached_files"],
+                check=True, stdout=subprocess.PIPE, text=True, env=environment,
             )
         finally:
             a.shutdown()

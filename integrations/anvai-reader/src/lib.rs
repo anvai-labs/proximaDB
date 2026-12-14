@@ -25,6 +25,7 @@ use reader::published_reader::{
 };
 use std::{
     fmt,
+    io::Read,
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -141,6 +142,31 @@ impl AnvaiReaderScan {
         }
         evidence.required = Some(limits);
         Ok(self)
+    }
+
+    /// Restore a persisted map before submitting the scan. The blocking
+    /// source has a host deadline and the digest comes from the trusted
+    /// winning record. Require the enrolled policy first on every attempt.
+    pub fn recover_data_validators(
+        mut self,
+        trusted_sha256: [u8; 32],
+        source: impl Read,
+    ) -> Result<Self, ExecutionError> {
+        let evidence = self.evidence_mut()?;
+        let limits = evidence.required.ok_or_else(failed)?;
+        if evidence.proof.is_some() {
+            return Err(failed());
+        }
+        let ceiling = limits.max_sidecar_bytes();
+        let read_limit = ceiling.checked_add(1).ok_or_else(failed)?;
+        let mut bytes = Vec::new();
+        source
+            .take(read_limit as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| failed())?;
+        let proof = S3DataValidators::recover_sidecar(&bytes, trusted_sha256, limits)
+            .map_err(|_| failed())?;
+        self.with_data_validators(proof)
     }
 
     /// Bind the publication's independently authenticated strong validators

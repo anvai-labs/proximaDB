@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 18da9cc615708f03b0ebff03b632b75334990339. It builds
+pins pgdatalake-core at 525526cfd54864f8def154206ff59b3e976c4dbe. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -145,6 +145,54 @@ See [physical read ownership](PHYSICAL_READS.md) for the existing local,
 mapped and cached filesystem paths, the conditional range contract and
 the proposed Azure Blob and GCS adapters.
 
+## Recovering a recorded S3 validator sidecar
+
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/525526cfd54864f8def154206ff59b3e976c4dbe/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+on either REST or identified direct S3. On publication, persist the
+encoded bytes before committing their SHA-256 with the winning run and
+alias, principal, route, generation and policy in the trusted run store.
+Commit once. Never recover a digest from the untrusted sidecar location.
+
+```rust
+let scan = scan.require_data_validators(enrolled_limits)?
+    .recover_data_validators(winner.digest, sidecar_file)?;
+```
+
+Reopen the exact source on every attempt. Supply a finite blocking reader
+with host-managed timeouts, on a blocking thread before submitting the
+scan. The adapter reads at most the Reader's wire ceiling plus one byte
+and requires EOF. Budget the input buffer and decoded map separately.
+An absent policy, repeated proof, read error, oversized input or mismatch
+terminates construction before an operator is available. A host may still
+use an already authenticated typed map. Neither path changes data access,
+the live grant, inventory checks or conditional reads. A missing file or
+pin must terminate a required run. Never rebuild the scan in optional
+mode. A restored assignment must independently pass the host's freshness
+and enrollment checks, even when the byte digest matches.
+
+### Local recovery controls
+
+Run `python3 tests/fixture.py --catalog-cache` from this adapter with
+the locked dependencies. In both pinned tiers a publisher process
+writes the sidecar. The fixture host saves the digest with the winning
+test assignment before a separate native pipeline process reads it.
+For the primary source's required reads and replacements the worker
+receives only the reference and sidecar, with no inline fallback map.
+The other controls include the typed API and the immutable policy.
+
+On Linux on 2026-12-14 the unimplemented builder first failed to compile
+with E0599. The completed REST and direct S3 runs each refused nine
+attempts before provider I/O. Conditional reads refused same-length
+replacement under cold, retained and absent owners. The directory
+fixture also rejects duplicate proofs, a missing policy, a wrong digest
+and a valid prefix followed by an I/O failure. Four independent mutations
+failed the fixture when removing the acquisition cap, ignoring the
+late error, substituting a zero digest or inventing a missing policy.
+
+This exercises fresh native processes and a private synthetic host.
+The tests do not qualify a deployed winner store, provider or failover
+procedure. The native SQL fixture continues to use its typed publication.
+
 ## Binding an S3 publication to the original files
 
 Select the policy from the trusted enrollment on **every attempt**,
@@ -156,7 +204,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/18da9cc615708f03b0ebff03b632b75334990339/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/525526cfd54864f8def154206ff59b3e976c4dbe/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
