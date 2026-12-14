@@ -9310,6 +9310,12 @@ impl PostgresProtocol {
         // Binary TEXT and VARCHAR use the same encoding as text-format values.
         for (i, (value, format)) in param_values.iter().zip(&param_formats).enumerate() {
             let Some(bytes) = value else { continue };
+            if *format == 1
+                && let Err((code, reason)) =
+                    bind_shape::binary_width(&stmt_param_types[i], bytes.len())
+            {
+                return self.send_error("ERROR", code, reason).await;
+            }
             if *format != 0
                 && !matches!(
                     stmt_param_types.get(i),

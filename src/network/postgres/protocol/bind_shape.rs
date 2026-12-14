@@ -1,6 +1,25 @@
 //! Validate the Bind counts before expanding formats or rendering values.
 //! The prepared statement defines arity even for NULL or binary parameters.
 
+use super::PgType;
+
+/// A PostgreSQL receive function that could not consume its fixed-width
+/// value reports a protocol violation. Leftover bytes after a valid value
+/// are an invalid binary representation. Variable-length types have their
+/// own decoders. Never apply binary widths to text or NULL values.
+pub(super) fn binary_width(ty: &PgType, length: usize) -> Result<(), (&'static str, &'static str)> {
+    let Ok(required) = usize::try_from(ty.size()) else {
+        return Ok(());
+    };
+    match length.cmp(&required) {
+        std::cmp::Ordering::Less => Err(("08P01", "insufficient data left in message")),
+        std::cmp::Ordering::Greater => {
+            Err(("22P03", "incorrect binary data format in bind parameter"))
+        }
+        std::cmp::Ordering::Equal => Ok(()),
+    }
+}
+
 pub(crate) fn validate(
     expected: usize,
     supplied: usize,
@@ -30,7 +49,35 @@ pub(crate) fn validate(
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{PgType, binary_width, validate};
+
+    #[test]
+    fn receive_underflow_and_leftover_bytes_have_different_sqlstates() {
+        for ty in [
+            PgType::Bool,
+            PgType::Int2,
+            PgType::Int4,
+            PgType::Int8,
+            PgType::Float4,
+            PgType::Float8,
+            PgType::Date,
+            PgType::Timestamp,
+            PgType::Uuid,
+        ] {
+            let n = ty.size() as usize;
+            assert_eq!(binary_width(&ty, n - 1).unwrap_err().0, "08P01");
+            assert!(binary_width(&ty, n).is_ok());
+            assert_eq!(binary_width(&ty, n + 1).unwrap_err().0, "22P03");
+        }
+        for ty in [
+            PgType::Text,
+            PgType::Varchar,
+            PgType::Numeric,
+            PgType::Vector,
+        ] {
+            assert!(binary_width(&ty, 0).is_ok());
+        }
+    }
 
     #[test]
     fn zero_single_and_per_parameter_formats_share_the_parse_arity() {

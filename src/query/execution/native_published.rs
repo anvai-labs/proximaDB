@@ -25,12 +25,29 @@ pub trait PublishedHost: Send + Sync {
         identity: &OwnedPortIdentity,
         name: &str,
         table: &CatalogTableSchema,
-    ) -> Result<Arc<dyn BoundInput>, String>;
+    ) -> Result<Arc<dyn BoundInput>, BindingError>;
     /// Apply the deployment and tenant quotas to this statement.
     fn limits(&self, identity: &OwnedPortIdentity) -> Limits;
     /// Called only after successful native execution. Host diagnostics
     /// must stay separate from billable provider traffic.
-    fn completed(&self, identity: &OwnedPortIdentity, receipt: &Receipt);
+    /// The digest covers the actual dispatched SQL after trimming whitespace
+    /// and a final statement separator. Treat it as sensitive query metadata.
+    fn completed(&self, identity: &OwnedPortIdentity, sql_digest: [u8; 32], receipt: &Receipt);
+}
+
+/// Typed host failures. Denial never reveals the storage layout, current
+/// enrollment or any other principal's grant.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BindingError {
+    /// The principal has no current grant for the requested operation.
+    #[error("42501: permission denied for published table")]
+    Denied,
+    /// No host entry corresponds to the table in this catalog.
+    #[error("42P01: unknown published table")]
+    Unknown,
+    /// The authorized enrollment no longer matches the pinned catalog.
+    #[error("55000: published snapshot is no longer enrolled")]
+    Stale,
 }
 
 /// A trusted resolver shared by connections of a single server.
@@ -62,7 +79,9 @@ pub(crate) async fn execute(
         if layouts.next() != Some(PinnedExternalFormat::Iceberg) || layouts.next().is_some() {
             return Err("native published SQL requires one pinned Iceberg layout per input".into());
         }
-        let source = host.bind(&identity, &name, &table)?;
+        let source = host
+            .bind(&identity, &name, &table)
+            .map_err(|err| err.to_string())?;
         let fields = source.schema();
         if fields.fields().len() != table.columns.len()
             || fields
@@ -107,6 +126,12 @@ pub(crate) async fn execute(
         "Native",
         compute.elapsed().as_millis() as u64,
     );
-    host.completed(&identity, &output.receipt);
+    use sha2::{Digest, Sha256};
+    let normalized = sql.trim().trim_end_matches(';').trim_end();
+    host.completed(
+        &identity,
+        Sha256::digest(normalized.as_bytes()).into(),
+        &output.receipt,
+    );
     Ok(rows)
 }
