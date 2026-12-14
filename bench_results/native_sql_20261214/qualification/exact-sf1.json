@@ -1,0 +1,426 @@
+{
+  "scale": 1,
+  "binary": "dc3d063102035a6211c9b6924e407934af127fccec77ed91462fe091701754cd",
+  "reference": "PostgreSQL 19.local",
+  "assignments": "b6cadff4a11b7056ecc6e36c397657514ba061a1567b4b08462119ad3a3b54e1",
+  "inputs": "14959c4784b5e31643e8874ccf24254dc0ed9ac54d6d3bf226cdc63a4157b318",
+  "fields_by_statement_outcome": {
+    "match": 104
+  },
+  "records": [
+    {
+      "key": "px99.002",
+      "sql_sha256": "20de387d99e0ea6ef34cc333d29021862887e413fb29f492d6f4d79f86817d1c",
+      "native_sha256": "b4994cb39f903273d291f05c40751ddb6e10b02913a649b3cc8c40dc5a813a2a",
+      "numeric_positions": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "reference_sha256": "b4994cb39f903273d291f05c40751ddb6e10b02913a649b3cc8c40dc5a813a2a",
+      "rows": 2513,
+      "result": "match"
+    },
+    {
+      "key": "px99.007",
+      "sql_sha256": "3a43a0860a86b6f0d6ee182d05b41b1b8422d267e8c35a3fc8d8f9907d406b98",
+      "native_sha256": "77864b58915d9207b430c8c6ec71720b4566985677bddb25ab9125fa37efbca3",
+      "numeric_positions": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "reference_sha256": "77864b58915d9207b430c8c6ec71720b4566985677bddb25ab9125fa37efbca3",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.009",
+      "sql_sha256": "2ee44aea575f87c2eaa014b7091974475aa8949b0248e3ee674358b78ac4d386",
+      "native_sha256": "08f3be89272c8b40f5b610d68beeb4e21c0643e431138556c9a51a57ea342ced",
+      "numeric_positions": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "reference_sha256": "08f3be89272c8b40f5b610d68beeb4e21c0643e431138556c9a51a57ea342ced",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.012",
+      "sql_sha256": "4f31a294bbb2fb066e918361e86f524271871ceb635e10ac9afa9b72a068068b",
+      "native_sha256": "f1069699c94868a095743694ec09565768b3111a8f0c5f5f94d9c7614c146957",
+      "numeric_positions": [
+        7
+      ],
+      "reference_sha256": "f1069699c94868a095743694ec09565768b3111a8f0c5f5f94d9c7614c146957",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.013",
+      "sql_sha256": "3146ad643f6bb4b9fcdf32fe77da440205653c3871003909cd728b0100fe437d",
+      "native_sha256": "e60bb9667a5d79915024dea7a878a1240a315c2429ee70c3b4cc79b1b2977ba9",
+      "numeric_positions": [
+        1,
+        2,
+        3
+      ],
+      "reference_sha256": "e60bb9667a5d79915024dea7a878a1240a315c2429ee70c3b4cc79b1b2977ba9",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.017",
+      "sql_sha256": "311a7271a53d72e07acd829f09c2a17bc090d5af4773e7de399f066f94d8c35b",
+      "native_sha256": "f4cddba7950bfb3e343b9e1c7eafa105d4d222999758dd5e63d01a7269387eb5",
+      "numeric_positions": [
+        5,
+        6,
+        7,
+        9,
+        10,
+        11,
+        13,
+        14,
+        15
+      ],
+      "reference_sha256": "f4cddba7950bfb3e343b9e1c7eafa105d4d222999758dd5e63d01a7269387eb5",
+      "rows": 0,
+      "result": "match"
+    },
+    {
+      "key": "px99.018",
+      "sql_sha256": "ebc1e6cc069902abc3ac87b637b5b02e3f08f076cd3d9dd15303327e8c6b225c",
+      "native_sha256": "96183b8ec0ed6cc10e38a16204e8cb1e5a3f1e6464b0c276329830ca4c6ca1b5",
+      "numeric_positions": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "reference_sha256": "96183b8ec0ed6cc10e38a16204e8cb1e5a3f1e6464b0c276329830ca4c6ca1b5",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.020",
+      "sql_sha256": "cad0d675d7acb5dae53950a38501b5ac2ce23e9fa3c95e1b606b6b2efd4d7b4e",
+      "native_sha256": "57ac7c7e621228daae5d5f1efaf2834b8abe05c877307a4ae6a580ed0324dccc",
+      "numeric_positions": [
+        7
+      ],
+      "reference_sha256": "57ac7c7e621228daae5d5f1efaf2834b8abe05c877307a4ae6a580ed0324dccc",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.022",
+      "sql_sha256": "935579b8b9b82fc3065f504af045e4e7e1e87185a26e7bc36a98bd3eee5ec1df",
+      "native_sha256": "3bf8231c5ddf47ef7d2ca1163c5c5d4965f161a8f1727b94b27d0253b901509f",
+      "numeric_positions": [
+        5
+      ],
+      "reference_sha256": "3bf8231c5ddf47ef7d2ca1163c5c5d4965f161a8f1727b94b27d0253b901509f",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.026",
+      "sql_sha256": "32d208d11cc5a1663528a81abd4168ec9c46c39e591ab5f80e37d0b98da190bb",
+      "native_sha256": "fd3c4759725fca27ec4eda404eba5a24ef8db98d2d543e52fec311d4e2879d4b",
+      "numeric_positions": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "reference_sha256": "fd3c4759725fca27ec4eda404eba5a24ef8db98d2d543e52fec311d4e2879d4b",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.027",
+      "sql_sha256": "bb7928b546f36d99bad2d369ddfcef13d43b5b30ecb10a63e688628e876eb115",
+      "native_sha256": "8dca45e31f8368a58137150e4be930a2cec8361eb25db4df3a3592a81897714a",
+      "numeric_positions": [
+        4,
+        5,
+        6,
+        7
+      ],
+      "reference_sha256": "8dca45e31f8368a58137150e4be930a2cec8361eb25db4df3a3592a81897714a",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.028",
+      "sql_sha256": "231f3723e527b0a1855253f7e399b4b54c14e5bbdf49c2218416aaf6b533a28c",
+      "native_sha256": "f1c1bb65184d9268712d4bb9fe0513ce6090322e5a167ff788d921d7e5ad6432",
+      "numeric_positions": [
+        1,
+        4,
+        7,
+        10,
+        13,
+        16
+      ],
+      "reference_sha256": "f1c1bb65184d9268712d4bb9fe0513ce6090322e5a167ff788d921d7e5ad6432",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.031",
+      "sql_sha256": "37801a48a2277a3618d39b4bf621397b53da45d9b0f384f03b3f8a6532d53924",
+      "native_sha256": "6a902ed3ef452c14db8ce36c8289b9675ef1a6e828df8c2facfa1bb9e6e7ad79",
+      "numeric_positions": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "reference_sha256": "6a902ed3ef452c14db8ce36c8289b9675ef1a6e828df8c2facfa1bb9e6e7ad79",
+      "rows": 44,
+      "result": "match"
+    },
+    {
+      "key": "px99.035",
+      "sql_sha256": "0ea20c6c2e25c56d1b256aaa531318661b907d839d2925d2bb48d3345346065d",
+      "native_sha256": "7186b63933a54d9dfd773961452e4ddc2a2878e1f5da5cad29f306d3479db8d1",
+      "numeric_positions": [
+        8,
+        13,
+        18
+      ],
+      "reference_sha256": "7186b63933a54d9dfd773961452e4ddc2a2878e1f5da5cad29f306d3479db8d1",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.036",
+      "sql_sha256": "188c47bcba1bf229310ba36622c37c9c632af5f6950b83cb5fff29d59b8a732e",
+      "native_sha256": "fe0f3fcba1fd70aba00c5c7a5edb4e4ca9cfeaa7307da7bde8c82ec59358f871",
+      "numeric_positions": [
+        1
+      ],
+      "reference_sha256": "fe0f3fcba1fd70aba00c5c7a5edb4e4ca9cfeaa7307da7bde8c82ec59358f871",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.039",
+      "sql_sha256": "a8b5c4867a595122e52f3823ceb116729c8ea4ad80cb446bab230982e96bd6be",
+      "native_sha256": "162ce62fa0c22326a04136daf714a32f44f4edfd524b29eb0623193294f484c2",
+      "numeric_positions": [
+        4,
+        5,
+        9,
+        10
+      ],
+      "reference_sha256": "162ce62fa0c22326a04136daf714a32f44f4edfd524b29eb0623193294f484c2",
+      "rows": 243,
+      "result": "match"
+    },
+    {
+      "key": "px99.047",
+      "sql_sha256": "52a53fd26b6e8a4e0ef6bdc3f87799338f8c161af0b4cc31e23d68ca6072a9f3",
+      "native_sha256": "777b5cc4673307fd941bec37851eac349a331266d3e9e2722d0372b3a08ce1fe",
+      "numeric_positions": [
+        7
+      ],
+      "reference_sha256": "777b5cc4673307fd941bec37851eac349a331266d3e9e2722d0372b3a08ce1fe",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.049",
+      "sql_sha256": "cc63838caa7eff20a130494b4f8d12ec29de4b2b861bb84748ecd0edd01d7bb3",
+      "native_sha256": "240d9396f5a2779af25c40f7e25bdc51cf32eeffecbe67fd89a13fe61af0fb99",
+      "numeric_positions": [
+        3
+      ],
+      "reference_sha256": "240d9396f5a2779af25c40f7e25bdc51cf32eeffecbe67fd89a13fe61af0fb99",
+      "rows": 34,
+      "result": "match"
+    },
+    {
+      "key": "px99.053",
+      "sql_sha256": "5410b708d2de9a86b9ecb8579fa6b9d24c2a00c378524e9071c18871f63b5271",
+      "native_sha256": "917a52da90aae68779bdd1b9d1c9749e3147ada25a70318d7fcc8425406eb090",
+      "numeric_positions": [
+        3
+      ],
+      "reference_sha256": "917a52da90aae68779bdd1b9d1c9749e3147ada25a70318d7fcc8425406eb090",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.057",
+      "sql_sha256": "3b72788cb9bd70911e7e4d1ab9bb2f5c47ce5b7f3bcaa1b004e200419de6c20e",
+      "native_sha256": "1b7d7c3d4e6b3f9c834166a0090c7a395da947b12a19b56b6895dd2561f6f953",
+      "numeric_positions": [
+        6
+      ],
+      "reference_sha256": "1b7d7c3d4e6b3f9c834166a0090c7a395da947b12a19b56b6895dd2561f6f953",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.058",
+      "sql_sha256": "e1ca660c8b703f29d5124de6c4cf6e0f38ce1baeac56c08dd8c0201a2a6e56c3",
+      "native_sha256": "98781cd48bca4c67aa151b8b01cc6c5b266907223ee3e02cfa55a55d21788cf2",
+      "numeric_positions": [
+        3,
+        5,
+        7,
+        8
+      ],
+      "reference_sha256": "98781cd48bca4c67aa151b8b01cc6c5b266907223ee3e02cfa55a55d21788cf2",
+      "rows": 5,
+      "result": "match"
+    },
+    {
+      "key": "px99.059",
+      "sql_sha256": "2137eef7a8171764cf930f56bfc119b1033502880f89e912c9486ebef0a1f794",
+      "native_sha256": "8e233eab7c6130fc61a1d031220d48b0da229fa65d5a5c447ee478380cfb8195",
+      "numeric_positions": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "reference_sha256": "8e233eab7c6130fc61a1d031220d48b0da229fa65d5a5c447ee478380cfb8195",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.061",
+      "sql_sha256": "96069e73d3bae7d90a76eef2e5e40f2c441100096865cd42c3ee6068e631b7ac",
+      "native_sha256": "6617f79670bde55f2a31a62c41cba12f398f228954420f85d10d42c0085920fd",
+      "numeric_positions": [
+        3
+      ],
+      "reference_sha256": "6617f79670bde55f2a31a62c41cba12f398f228954420f85d10d42c0085920fd",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.063",
+      "sql_sha256": "30a83cd8e11a9d4b52d8c25694a2d578a187e1d75a8f32c3ac8fd12083a32ceb",
+      "native_sha256": "6f742550738b7216fd2c87d927f4c2073ed689a00639c42be00f327f2d9e4f62",
+      "numeric_positions": [
+        3
+      ],
+      "reference_sha256": "6f742550738b7216fd2c87d927f4c2073ed689a00639c42be00f327f2d9e4f62",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.066",
+      "sql_sha256": "a3a07df1572b10ca5da7db0170b54045ffbfc60f73afe1a40d4d83d4ba3d573f",
+      "native_sha256": "a2da81adbe8d840ef5db1bdb02fbe7fbd7a5c4ad7d93f244d075940d589dbf7d",
+      "numeric_positions": [
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32
+      ],
+      "reference_sha256": "a2da81adbe8d840ef5db1bdb02fbe7fbd7a5c4ad7d93f244d075940d589dbf7d",
+      "rows": 5,
+      "result": "match"
+    },
+    {
+      "key": "px99.078",
+      "sql_sha256": "f2842fed01b2936d5dddb0afefe84f4309147664930f97f38515aff7f2819416",
+      "native_sha256": "6f15242b2cb158839335fa81687c9df5d983a524eaa2bf2130a86f1060ccfb45",
+      "numeric_positions": [
+        4
+      ],
+      "reference_sha256": "6f15242b2cb158839335fa81687c9df5d983a524eaa2bf2130a86f1060ccfb45",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.083",
+      "sql_sha256": "a518b319097f0f9cde099e550b03dc020d075b886d052d326fcef75bea88e030",
+      "native_sha256": "7dd95cabcf2af67aaa9bc0caf45a9abb27b8ac4fb4d49b3ec9040206e2648244",
+      "numeric_positions": [
+        3,
+        5,
+        7,
+        8
+      ],
+      "reference_sha256": "7dd95cabcf2af67aaa9bc0caf45a9abb27b8ac4fb4d49b3ec9040206e2648244",
+      "rows": 24,
+      "result": "match"
+    },
+    {
+      "key": "px99.085",
+      "sql_sha256": "09f2031d466106cfe8a42db595bf2184d0db3144f1d323b74556b02911bde766",
+      "native_sha256": "019bc87e63d674ba1fc0c87137c7f43e4cab922500fc58c0ff4c9f196f8ff218",
+      "numeric_positions": [
+        2,
+        3,
+        4
+      ],
+      "reference_sha256": "019bc87e63d674ba1fc0c87137c7f43e4cab922500fc58c0ff4c9f196f8ff218",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.089",
+      "sql_sha256": "3a53eb42db11990dc11cab4183724b9328af6285cc9181dfb797440ba116ff2a",
+      "native_sha256": "9e9f501bf0ac5ac4ef7223622eaadd849d8df740be2651815811e415e9368aec",
+      "numeric_positions": [
+        8
+      ],
+      "reference_sha256": "9e9f501bf0ac5ac4ef7223622eaadd849d8df740be2651815811e415e9368aec",
+      "rows": 100,
+      "result": "match"
+    },
+    {
+      "key": "px99.090",
+      "sql_sha256": "866f422328ea50014e2704a9514ea537f3d93376e3941d39859a293f4c1b67e6",
+      "native_sha256": "8e708620fd2d2e064b39b51c70e48e7f7533420dc9f1fff1e5379417cfd32b8d",
+      "numeric_positions": [
+        1
+      ],
+      "reference_sha256": "8e708620fd2d2e064b39b51c70e48e7f7533420dc9f1fff1e5379417cfd32b8d",
+      "rows": 1,
+      "result": "match"
+    },
+    {
+      "key": "px99.098",
+      "sql_sha256": "46e75e78e81a5d3bfb88da05b18b63a00e929042d8e8c2c075af3464d6cc1900",
+      "native_sha256": "dc432255ebb244fb885ffc51054a2a90d1bdf2a03ae33f7b7da491238ce8f8c1",
+      "numeric_positions": [
+        7
+      ],
+      "reference_sha256": "dc432255ebb244fb885ffc51054a2a90d1bdf2a03ae33f7b7da491238ce8f8c1",
+      "rows": 2521,
+      "result": "match"
+    }
+  ]
+}

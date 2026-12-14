@@ -444,6 +444,35 @@ fn decode_binary_param_integers_and_floats_are_big_endian() {
 }
 
 #[test]
+fn numeric_and_date_params_round_trip_postgres_binary_shapes() {
+    let decimal = ProximaType::Decimal {
+        precision: 7,
+        scale: 4,
+    };
+    assert_eq!(pg_type_for_catalog_data_type(&decimal).oid(), 1700);
+    assert_eq!(
+        super::super::relational_pipeline::pg_type_for(&decimal).oid(),
+        1700
+    );
+    assert_eq!(
+        PgType::from_oid(1231),
+        PgType::Array(Box::new(PgType::Numeric))
+    );
+    for (oid, text) in [
+        (1700, "-12.3400"),
+        (1082, "1999-12-31"),
+        (1082, "2000-01-01"),
+    ] {
+        let ty = PgType::from_oid(oid);
+        let bytes = PostgresProtocol::encode_binary_cell(text, &ty).unwrap();
+        assert_eq!(decode_binary_param(&bytes, &ty).unwrap(), text);
+    }
+    assert!(decode_binary_param(&i32::MAX.to_be_bytes(), &PgType::Date).is_err());
+    assert!(decode_binary_param(&[0; 3], &PgType::Date).is_err());
+    assert!(decode_binary_param(&[0; 3], &PgType::Numeric).is_err());
+}
+
+#[test]
 fn decode_binary_param_rejects_bad_width_and_unsupported() {
     // Wrong byte width is rejected rather than mis-decoded.
     assert!(decode_binary_param(&[0, 0, 0], &PgType::Int4).is_err());

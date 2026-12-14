@@ -4,6 +4,7 @@
 |===
 |Status|Proposed
 |Date|2026-06-30
+|Evidence refresh|2026-12-14. Still proposed. See the link:../CLOUD_DATA_SYSTEMS_2026_12_14.adoc#freshness[read semantics and workload gates].
 |Deciders|Vijaykumar Singh
 |Relates to|ADR-020 (WAL authority), ADR-033 (dual-path), ADR-039 (OLAP engine boundary), ADR-045 (durable core), ADR-010 (ANN freshness gap), ADR-035 (catalog cache)
 |Supersedes|—
@@ -13,85 +14,70 @@
 
 == Context
 
-Lakebase LTAP's headline: transactions and analytics on **one copy**, real-time, no CDC. Its
-mechanism is an analytical query that asks Postgres for the current LSN, reads the materialized
-majority from object storage, then merges the recent un-materialized WAL-tail delta. The
-reconstruction primitive is verified directly: the Neon PageServer "reconstructs [a page] by
-finding the most recent materialized image of that page and replaying any WAL deltas on top"
-(Lakebase blog; Jack Vanlightly ASDS Ch.3 — 3-0 verified).
+Databricks documents https://docs.databricks.com/aws/en/oltp/projects/ltap-overview[LTAP]
+as a storage architecture supporting specialized compute. The AWS documentation for
+https://docs.databricks.com/aws/en/oltp/projects/query-lakehouse-rt[Lakehouse//RT on Lakebase]
+describes consistent direct reads on separate compute in Beta. The change feed is another
+path for downstream history. Its refresh interval cannot establish a freshness advantage
+over direct reads.
 
-**Crucially, the research found Lakebase's *shipping* analytics freshness (CDF) is actually CDC,
-not single-copy:** "wal2delta tails the WAL and flushes captured changes into Delta tables every
-~15 seconds" — a second, periodically-synced copy. A true single-copy LSN-merge read is therefore
-*genuinely better* than Lakebase's current analytics freshness.
-
-ProximaDB already has every piece:
-
-* ADR-020: WAL is the single durable authority (the delta source).
-* ADR-033: the Parquet/VIPER arm = the materialized lake copy.
-* MVCC `valid_from_ns`/`valid_to_ns` = the visibility merge logic.
-* `search_unflushed_vectors()` already merges memtable (unflushed) + engine (flushed) on the
-  *vector* read path.
-
-What is missing is an explicit **cross-format, LSN-coherent merge read for analytics** —
-Parquet-arm-as-of-LSN + WAL-tail-since-LSN. Hudi Merge-on-Read independently corroborates the
-shape: "immutable columnar base files are the source of truth; updates/deletes recorded in a
-separate append-only delta, merged only at read time."
+The link:../../../src/query/execution/olap_delta_merge.rs[existing merge helper] suppresses
+changed base identities and adds live replacements. The
+link:../PUBLICATION_WAL_VISIBILITY_FENCE_2026_10_27.adoc[publication fence] limits when
+a materialized input is safe. The remaining question is whether all participating inputs
+can prove the same committed view with a bounded cost under concurrent writes.
 
 == Decision
 
 Implement an LSN-coherent merge read over the dual-path (ADR-033):
 
-1. An analytical query obtains the current WAL LSN (cheap metadata lookup) — the read timestamp.
-2. Read the materialized majority directly from the Parquet/VIPER arm in object storage (the
-   durable open core per ADR-045), as-of the last materialized snapshot ≤ LSN.
-3. Merge the un-materialized delta: replay WAL-tail records with LSN ∈ (materialized, query-LSN],
-   applying MVCC visibility, on top of the materialized base.
+1. Bind one complete, committed transaction snapshot S under a single authority. A physical
+   log tail may include uncommitted work. Honor isolation and private writes.
+2. For each eligible input pin a compatible complete publication at B ≤ S. Resolve schema,
+   stable identities, deletes and current access. An external snapshot has its own authority.
+3. Prove complete committed coverage in (B, S]. Suppress superseded identities, apply MVCC
+   and expiry at the required cut, and include replacements once. Apply residuals to the
+   visible values. Preserve updates that move into or out of a pruned range.
+4. If coverage, visibility, policy or resources are insufficient, use another proven path
+   for the same cut, wait within the budget or refuse. Never silently relax freshness.
 
-Result: a consistent, fully-up-to-date analytical read as-of LSN, from a **single governed copy**,
-with zero transactional-workload impact (the tx path serves no analytical traffic beyond the LSN
-lookup). This is the ProximaDB-native LTAP — it unifies at the *storage* layer (one WAL authority
-+ one durable core) while keeping specialized compute (ADR-039 OLAP engine boundary) — matching
-Lakebase's meta-principle **without** their second CDC copy.
-
-Contracts:
-
-* **LSN-coherent:** materialized base + WAL-tail replay = exactly the state a tx read at the same
-  LSN would see (modulo declared projection lag, à la ADR-010's ANN Freshness Gap).
-* **Small-table skip:** tiny collections serve straight from memtable / Layer-B row-directory; no
-  Parquet materialization (bookkeeping > savings — the Lakebase tactic).
-* **Zero tx impact:** analytics never contends with tx compute (separate engine, ADR-039).
+The acceptance condition is equivalence to a transactionally visible read at S. An explicitly
+stale or approximate query has a separate contract. Small tables may use an authoritative
+row path directly. Isolate analytical work and measure residual contention at fixed load.
 
 == Alternatives considered
 
 === Option: CDC / "mirroring" / "zero-ETL" (Lakebase CDF — a second periodically-synced copy) — REJECTED
 
-Two copies → governance drift, replication lag, the exact problem LTAP exists to avoid.
+Change feeds remain useful for history and independent downstream consumers. A feed with
+unverified lag cannot establish a current read.
 
 === Option: single-engine HTAP — REJECTED
 
-Verified (Lakebase blog): incomplete feature set, no ecosystem, no performance isolation. ProximaDB
-keeps the best engine for each job and unifies at storage.
+Use specialized physical paths under one logical plan. A single-node deployment can still
+run both workload classes with separate budgets.
 
 == Consequences
 
 === Positive
 
-* Single-copy real-time analytics; no ETL pipeline to build/monitor/unbreak; views never drift.
+* A customer-managed synchronization job can be avoided for an eligible read.
 * Reuses ADR-020 WAL authority + ADR-033 dual-path + ADR-039 engine boundary — additive, no new
   durable truth.
 
 === Negative / Trade-offs
 
-* WAL-tail replay cost on every fresh analytical read (bounded by materialization cadence;
-  amortized by columnar compression — Lakebase cites ~10×).
+* Replay cost depends on change rate, overlap, projection coverage and publication progress.
+  Bound the tail by observed bytes and work. A cadence alone cannot guarantee a bound.
 * Needs a defined materialization cadence + an LSN-merge correctness ratchet.
 
 == Verification
 
 * **Correctness ratchet:** analytics read at LSN ≡ tx read at LSN (differential), across a range of
   LSNs straddling materialization boundaries.
-* **Freshness bench:** analytical-query freshness vs materialization cadence.
+* *Freshness bench.* Measure lag, transaction p99, aborts, recovery and analytical goodput
+  across publication stalls, deletes, expiry, policy changes and multi-table commits.
+  Exercise cold replacement of a reader and fencing of a stale writer.
 
 == References
 

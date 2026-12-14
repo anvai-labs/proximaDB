@@ -1,0 +1,44 @@
+{
+  "denied": {
+    "step": "Bind/Execute",
+    "state": "42501",
+    "why": "ERROR:  permission denied for published table\n"
+  },
+  "restored": {
+    "result": {
+      "names": [
+        "v"
+      ],
+      "types": [
+        20
+      ]
+    },
+    "values": [
+      "2450815"
+    ],
+    "format": [
+      0
+    ]
+  },
+  "receipts": [
+    {
+      "route": "native",
+      "backend": "ProximaDB",
+      "sql": "46723ae35075c8653977cbfbcbeff454ef2e48e1fedad6db41f7dbd6a21d462b",
+      "receipt": {
+        "operators": {
+          "filter": 1,
+          "project": 1,
+          "scan": 1
+        },
+        "scans": 1,
+        "hinted_scans": 1,
+        "candidate_pairs": 0,
+        "fields": 1,
+        "rows_read": 65536,
+        "delivered_arrow_bytes": 530432,
+        "peak_reserved": 74200
+      }
+    }
+  ]
+}

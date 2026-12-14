@@ -22,6 +22,8 @@ pub mod native_engine;
 pub mod native_join_ops;
 pub mod native_ops;
 pub mod native_parquet_scan;
+#[cfg(feature = "native-sql-tiles")]
+pub mod native_published;
 pub mod native_scan;
 pub mod native_shadow;
 pub mod native_table_provider;

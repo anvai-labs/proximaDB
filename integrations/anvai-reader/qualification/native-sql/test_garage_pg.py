@@ -1,0 +1,112 @@
+"""No cache hit qualifies without a fresh, independent scan meter."""
+
+import json
+import tempfile
+import unittest
+from hashlib import sha256
+from pathlib import Path
+
+from garage_pg import freeze_fixture, validate_data, validate_meters
+
+
+class TestMeter(unittest.TestCase):
+    def test_publication_is_fixed_before_starting_any_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.json"
+            pin = {"pin": 1, "manifests": 5, "list_sha256": "1" * 64}
+            packed = {"pin": 2, "manifests": 1, "list_sha256": "2" * 64}
+            data = {"files": 5, "layouts": [pin, packed]}
+            raw = json.dumps(data).encode()
+            path.write_bytes(raw)
+            fixture, digest = freeze_fixture(path, root)
+            path.write_text("{}")
+            self.assertEqual(fixture, data)
+            self.assertEqual(digest, sha256(raw).hexdigest())
+            self.assertEqual((root / "fixture.json").read_bytes(), raw)
+            path.write_text(json.dumps({**data, "layouts": [pin, pin]}))
+            with self.assertRaises(ValueError):
+                freeze_fixture(path, root)
+
+    def setUp(self):
+        self.sample = {
+            "ok": True,
+            "run": 2,
+            "grants": 2,
+            "resolutions": 1,
+            "whole": 0,
+            "ranges": 4,
+            "open_whole": 0,
+            "open_ranges": 3,
+            "open_us": 128,
+            "bad": 0,
+            "hit": 1,
+            "fill": 1,
+        }
+
+    def test_only_complete_fresh_attempts(self):
+        validate_meters([self.sample], 1, 2, 3)
+        for k, v in [
+            ("run", 1),
+            ("resolutions", 0),
+            ("grants", 0),
+            ("bad", 1),
+            ("ok", False),
+            ("grants", 1),
+            ("ranges", 2),
+            ("open_us", -1),
+            ("open_ranges", 4),
+            ("fill", 0),
+            ("hit", 0),
+        ]:
+            with self.assertRaises(ValueError, msg=k):
+                validate_meters([{**self.sample, k: v}], 1, 2, 3)
+        for samples in [[], [self.sample, self.sample]]:
+            with self.assertRaises(ValueError):
+                validate_meters(samples, 1, 2, 3)
+
+    def test_cold_and_uncached_cannot_claim_saved_requests(self):
+        cold = {
+            **self.sample,
+            "run": 1,
+            "hit": 0,
+            "whole": 1,
+            "open_whole": 1,
+            "open_ranges": 2,
+            "ranges": 4,
+        }
+        validate_meters([cold], 1, 1, 3)
+        off = {**cold, "run": 2, "fill": 0}
+        validate_meters([off], 1, 2, 3, False)
+        with self.assertRaises(ValueError):
+            validate_meters([off], 1, 2, 3, True)
+
+    def test_data_reads_cannot_hide_a_missing_manifest_validation(self):
+        warm = {**self.sample, "ranges": 120, "open_ranges": 2}
+        with self.assertRaises(ValueError):
+            validate_meters([warm], 1, 2, 3)
+        with self.assertRaises(ValueError):
+            validate_meters([{**warm, "open_whole": 1}], 1, 2, 3)
+        with self.assertRaises(ValueError):
+            validate_meters([{**self.sample, "ranges": 3}], 1, 2, 3)
+
+    def test_warm_full_scan_requires_the_requested_cache_mode(self):
+        hot = [{**self.sample, "ranges": 16}]
+        remote = [{**self.sample, "ranges": 127}]
+        validate_data("warm", hot, 13, True, 124)
+        validate_data("warm", remote, 13, False, 124)
+        for meters, enabled in [(hot, False), (remote, True)]:
+            with self.assertRaises(ValueError):
+                validate_data("warm", meters, 13, enabled, 124)
+        with self.assertRaises(ValueError):
+            validate_data("cold", hot, 13, True, None)
+        with self.assertRaises(ValueError):
+            validate_data("join", hot, 13, True, 124)
+
+    def test_self_join_checks_two_meter_ids_without_assuming_order(self):
+        warm = {**self.sample, "run": 3, "hit": 2}
+        validate_meters([warm, self.sample], 2, 2, 3)
+        with self.assertRaises(ValueError):
+            validate_meters([warm, warm], 2, 2, 3)
+        with self.assertRaises(ValueError):
+            validate_meters([warm, {**self.sample, "hit": 0}], 2, 2, 3)

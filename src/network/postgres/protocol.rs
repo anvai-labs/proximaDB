@@ -7,6 +7,10 @@
 // - Extended query protocol
 // - COPY protocol (for bulk data)
 
+mod bind_shape;
+
+use super::relational_pipeline::WireProjection;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -1609,6 +1613,14 @@ impl std::error::Error for DescribeMismatch {}
 enum DescribedShape {
     /// Execute will stream exactly these columns (field + its `PgType`).
     Fields(Vec<(FieldDescription, PgType)>),
+    /// Use typed parameters for this enrolled native projection only.
+    #[cfg(feature = "native-sql-tiles")]
+    Published(Vec<(FieldDescription, PgType)>),
+    /// Enrolled inputs must never revert to untyped Bind on planning failure.
+    #[cfg(feature = "native-sql-tiles")]
+    PublishedDeclined,
+    #[cfg(feature = "native-sql-tiles")]
+    Indeterminate(String),
     /// The shape cannot be known without executing: describe it as empty,
     /// the pre-TD-PGEXT-1 behavior, rather than guess.
     Unknown,
@@ -1625,6 +1637,8 @@ struct PreparedStatement {
     translated: String,
     /// Parameter types
     param_types: Vec<PgType>,
+    /// A parse-time binding rule. Never reuse it for authorization.
+    published: bool,
     /// Result columns resolved at Parse time (TD-PGEXT-1): Describe is the
     /// authority for the extended protocol (Execute suppresses its own
     /// RowDescription), so the shape must be computed without executing.
@@ -1712,6 +1726,7 @@ fn pg_type_for_catalog_column(column_type: &str) -> PgType {
         "int8" | "int64" => PgType::Int8,
         "float4" | "float32" => PgType::Float4,
         "float8" | "float64" => PgType::Float8,
+        "numeric" | "decimal" => PgType::Numeric,
         "json" => PgType::Json,
         "jsonb" => PgType::Jsonb,
         "uuid" => PgType::Uuid,
@@ -1802,6 +1817,7 @@ fn pg_type_for_catalog_data_type(data_type: &ProximaType) -> PgType {
         ProximaType::Int64 => PgType::Int8,
         ProximaType::Float32 => PgType::Float4,
         ProximaType::Float64 => PgType::Float8,
+        ProximaType::Decimal { .. } => PgType::Numeric,
         ProximaType::Binary => PgType::Bytea,
         ProximaType::Date => PgType::Date,
         ProximaType::Timestamp(_) => PgType::Timestamp,
@@ -1811,7 +1827,7 @@ fn pg_type_for_catalog_data_type(data_type: &ProximaType) -> PgType {
         ProximaType::DenseVector { .. }
         | ProximaType::SparseVector { .. }
         | ProximaType::BinaryVector { .. } => PgType::Vector,
-        // String / Time / Decimal and any richer ProximaType variant → text.
+        // String / Time and any richer ProximaType variant → text.
         _ => PgType::Text,
     }
 }
@@ -4262,7 +4278,7 @@ impl PostgresProtocol {
             let pipeline = self.pinned_duckdb.scope(pipeline);
             if let Some(result) = pipeline.await {
                 return match result {
-                    Ok(pr) => self.emit_pipeline_result(pr).await,
+                    Ok((pr, projection)) => self.emit_pipeline_result(pr, projection).await,
                     Err(msg) => self.send_relational_error(&msg).await,
                 };
             }
@@ -4783,20 +4799,13 @@ impl PostgresProtocol {
     async fn emit_pipeline_result(
         &mut self,
         result: ExecutionPipelineResult,
+        projection: WireProjection,
     ) -> anyhow::Result<()> {
         // TD-OLAP-4 result-path probe: time the row encode + socket write, the
         // last unmeasured span of the per-query wall floor.
         let emit_start = std::time::Instant::now();
         // RowDescription.
-        let fields: Vec<crate::network::postgres::types::FieldDescription> = result
-            .schema
-            .columns
-            .iter()
-            .map(|c| {
-                let pg = super::relational_pipeline::pg_type_for(&c.ty);
-                crate::network::postgres::types::FieldDescription::new(&c.name, pg)
-            })
-            .collect();
+        let fields = projection.fields(&result.schema);
         self.send_row_description(&fields).await?;
         // DataRows.
         let n = result.rows.len();
@@ -4832,7 +4841,7 @@ impl PostgresProtocol {
         &self,
         query: &str,
         controls: ExecutionControls,
-    ) -> Option<Result<ExecutionPipelineResult, String>> {
+    ) -> Option<Result<(ExecutionPipelineResult, WireProjection), String>> {
         // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
         // structural key component / a short-circuit. The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
@@ -4840,7 +4849,8 @@ impl PostgresProtocol {
         let namespace = self.session.read().await.current_schema();
         let olap_cache = super::relational_pipeline::olap_result_cache();
         let identity = self.select_identity().await;
-        super::relational_pipeline::try_run_select(
+        let mut projection = WireProjection::default();
+        super::relational_pipeline::try_run_select_typed(
             query,
             self.dml_service.as_ref(),
             // F4: hand the OLAP route the live vector service so a cross-modal
@@ -4858,8 +4868,10 @@ impl PostgresProtocol {
             true,
             Some(namespace.as_str()),
             olap_cache.as_deref(),
+            &mut projection,
         )
         .await
+        .map(|outcome| outcome.map(|result| (result, projection)))
     }
 
     /// Send a DataRow that supports `NULL` (length = -1) cells.
@@ -8445,6 +8457,7 @@ impl PostgresProtocol {
             PgType::Int8 => parse::<i64>(text, "int8").map(|v| v.to_be_bytes().to_vec()),
             PgType::Float4 => parse::<f32>(text, "float4").map(|v| v.to_be_bytes().to_vec()),
             PgType::Float8 => parse::<f64>(text, "float8").map(|v| v.to_be_bytes().to_vec()),
+            PgType::Numeric => proximadb_pgwire_translator::numeric::encode(text),
             // Text-like and JSON: the binary form is the UTF-8 text; jsonb adds
             // its version byte (1).
             PgType::Text | PgType::Varchar | PgType::Unknown | PgType::Json => {
@@ -8594,9 +8607,14 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
-    // `param_types` is read where the engine evaluates FROM-less SELECTs.
-    #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
-    async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
+    // Only a published statement may refine missing client types.
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    async fn describe_select_shape(
+        &self,
+        query: &str,
+        param_types: &mut [PgType],
+        supplied: usize,
+    ) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
@@ -8693,8 +8711,18 @@ impl PostgresProtocol {
         if self.session.read().await.current_schema() == "public"
             && let Some(names) = super::relational_pipeline::pinned_query_table_names(query)
         {
-            let count = names.len();
+            let qualified = names.iter().any(|name| name.contains('.'));
+            #[cfg(feature = "native-sql-tiles")]
+            let mut pinned =
+                super::relational_pipeline::published_public_inputs(&names, &dml_service, tenant)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+            #[cfg(not(feature = "native-sql-tiles"))]
             let mut pinned = Vec::new();
+            let count = if qualified { pinned.len() } else { names.len() };
+            let names = if qualified { Vec::new() } else { names };
             for name in names {
                 if let Ok(schema) = dml_service
                     .resolve_relational_schema_exact(&name, tenant)
@@ -8711,22 +8739,113 @@ impl PostgresProtocol {
                 if pinned.len() != count {
                     return DescribedShape::Unknown;
                 }
-                let Ok(columns) = Box::pin(
+                #[cfg(feature = "native-sql-tiles")]
+                let published = crate::query::execution::native_published::current().is_some();
+                #[cfg(feature = "native-sql-tiles")]
+                let written_names = if published && !param_types.is_empty() {
+                    use crate::datafusion::logical_lowering::result_labels::Labels;
+                    let Some(names) = Labels::from_prepared(query) else {
+                        return DescribedShape::PublishedDeclined;
+                    };
+                    Some(names)
+                } else {
+                    None
+                };
+                #[cfg(feature = "native-sql-tiles")]
+                if published
+                    && (supplied < param_types.len() || param_types.contains(&PgType::Unknown))
+                {
+                    let resolved = match Box::pin(
+                        crate::query::execution::datafusion_engine::pinned_parameters(
+                            query, &pinned,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(types) => types,
+                        Err(error) => return DescribedShape::Indeterminate(error),
+                    };
+                    for (i, ty) in param_types.iter_mut().enumerate() {
+                        if i < supplied && *ty != PgType::Unknown {
+                            continue;
+                        }
+                        let name = format!("${}", i + 1);
+                        let Some(inferred) = resolved.get(&name) else {
+                            return DescribedShape::Indeterminate(format!(
+                                "could not determine data type of parameter {name}"
+                            ));
+                        };
+                        *ty = super::relational_pipeline::pg_type_for(inferred);
+                        if *ty == PgType::Text
+                            && written_names
+                                .as_ref()
+                                .is_some_and(|labels| labels.varchar_params.contains(&name))
+                        {
+                            *ty = PgType::Varchar;
+                        }
+                    }
+                }
+                #[cfg(feature = "native-sql-tiles")]
+                let template;
+                #[cfg(feature = "native-sql-tiles")]
+                let query = if published && !param_types.is_empty() {
+                    if param_types
+                        .iter()
+                        .any(|ty| *ty != PgType::Numeric && Self::sql_type_of(ty).is_none())
+                    {
+                        return DescribedShape::PublishedDeclined;
+                    }
+                    match self.bind_parameters_typed(
+                        query,
+                        &vec![None; param_types.len()],
+                        &[],
+                        param_types,
+                        true,
+                    ) {
+                        Ok(text) => {
+                            template = text;
+                            template.as_str()
+                        }
+                        Err(_) => return DescribedShape::PublishedDeclined,
+                    }
+                } else {
+                    query
+                };
+                let Ok(described) = Box::pin(
                     crate::query::execution::datafusion_engine::describe_pinned_projection(
                         query, pinned,
                     ),
                 )
                 .await
                 else {
+                    #[cfg(feature = "native-sql-tiles")]
+                    if published {
+                        return DescribedShape::PublishedDeclined;
+                    }
                     return DescribedShape::Unknown;
+                };
+                let columns = described.columns;
+                let projection = WireProjection(described.varchar);
+                #[cfg(feature = "native-sql-tiles")]
+                let columns = {
+                    let mut columns = columns;
+                    if let Some(labels) = written_names
+                        && !labels
+                            .assign(columns.len(), |i, name| name.clone_into(&mut columns[i].0))
+                    {
+                        return DescribedShape::PublishedDeclined;
+                    }
+                    columns
                 };
                 let fields = columns
                     .into_iter()
-                    .map(|(name, column_type)| {
-                        let ty = super::relational_pipeline::pg_type_for(&column_type);
-                        (FieldDescription::new(&name, ty.clone()), ty)
-                    })
+                    .enumerate()
+                    .map(|(i, (name, column_type))| projection.field(i, &name, &column_type))
                     .collect();
+                #[cfg(feature = "native-sql-tiles")]
+                if published {
+                    return DescribedShape::Published(fields);
+                }
                 return DescribedShape::Fields(fields);
             }
         }
@@ -8835,7 +8954,7 @@ impl PostgresProtocol {
     /// the types the engine infers around it (`$1::INTEGER + 1` is a number).
     /// Bind renders each value as a literal of the same type, so the bound
     /// statement has the same column types; its column names are the portal's
-    /// (`bound_constant_select_shape`). A statement that does not plan is
+    /// (`bound_select_shape`). A statement that does not plan is
     /// described as unknown; Execute sends the engine's error.
     #[cfg(feature = "datafusion-integration")]
     async fn describe_constant_select(
@@ -8851,6 +8970,7 @@ impl PostgresProtocol {
                 &vec![None; param_types.len()],
                 &[],
                 param_types,
+                false,
             ) {
                 Ok(planned) => planned,
                 Err(_) => return DescribedShape::Unknown,
@@ -8910,40 +9030,48 @@ impl PostgresProtocol {
     /// an enclosing pair of parentheses removed. Describe planned that form
     /// at Parse, and Execute runs it; a statement written `(SELECT $1)` is the
     /// same statement to all three.
-    async fn bound_constant_select_shape(
+    async fn bound_select_shape(
         &self,
         statement_query: &str,
         bound_query: &str,
         param_values: &[Option<Vec<u8>>],
         described_at_parse: &[FieldDescription],
+        published: bool,
     ) -> Option<std::result::Result<(Vec<FieldDescription>, Vec<PgType>), String>> {
         let statement = dispatchable_statement(statement_query);
         if param_values.is_empty()
             || described_at_parse.is_empty()
-            || !super::relational_pipeline::constant_selects_are_evaluated()
-            || !super::relational_pipeline::is_constant_select(statement)
+            || (!published
+                && (!super::relational_pipeline::constant_selects_are_evaluated()
+                    || !super::relational_pipeline::is_constant_select(statement)))
         {
             return None;
         }
-        match self
-            .describe_select_shape(dispatchable_statement(bound_query), &[])
+        let fields = match self
+            .describe_select_shape(dispatchable_statement(bound_query), &mut [], 0)
             .await
         {
-            DescribedShape::Fields(fields) => {
-                let types: Vec<PgType> = fields.into_iter().map(|(_, ty)| ty).collect();
-                let same_types = types.len() == described_at_parse.len()
-                    && types
-                        .iter()
-                        .zip(described_at_parse)
-                        .all(|(ty, field)| ty.oid() == field.type_oid);
-                Some(if same_types {
-                    Ok((described_at_parse.to_vec(), types))
-                } else {
-                    Err("cached plan must not change result type".to_string())
-                })
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Published(fields) if published => fields,
+            DescribedShape::Fields(fields) if !published => fields,
+            _ if published => {
+                return Some(Err(
+                    "prepared published projection could not be revalidated".into(),
+                ));
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let types: Vec<PgType> = fields.into_iter().map(|(_, ty)| ty).collect();
+        let same_types = types.len() == described_at_parse.len()
+            && types
+                .iter()
+                .zip(described_at_parse)
+                .all(|(ty, field)| ty.oid() == field.type_oid);
+        Some(if same_types {
+            Ok((described_at_parse.to_vec(), types))
+        } else {
+            Err("cached plan must not change result type".to_string())
+        })
     }
 
     /// Handle Parse message (extended query)
@@ -9038,15 +9166,36 @@ impl PostgresProtocol {
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
-        let (parsed_fields, parsed_field_types, describe_error) =
-            match self.describe_select_shape(&query, &param_types).await {
-                DescribedShape::Fields(fields) => {
-                    let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-                    (fields, types, None)
-                }
-                DescribedShape::Unknown => (Vec::new(), Vec::new(), None),
-                DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error)),
-            };
+        let (parsed_fields, parsed_field_types, describe_error, published) = match self
+            .describe_select_shape(&query, &mut param_types, param_count)
+            .await
+        {
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Indeterminate(message) => {
+                return self.send_error("ERROR", "42P18", &message).await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::PublishedDeclined => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "unsupported published statement or parameter type",
+                    )
+                    .await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Published(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, true)
+            }
+            DescribedShape::Fields(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, false)
+            }
+            DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
+            DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
+        };
 
         // Translate and store prepared statement
         match self.translator.translate(&query) {
@@ -9057,6 +9206,7 @@ impl PostgresProtocol {
                         query: query.clone(),
                         translated,
                         param_types,
+                        published,
                         fields: parsed_fields,
                         field_types: parsed_field_types,
                         describe_error,
@@ -9148,21 +9298,13 @@ impl PostgresProtocol {
             }
         };
 
-        // Normalize parameter format codes to one-per-parameter.
-        let param_formats: Vec<i16> = (0..param_count)
-            .map(|i| match format_codes.len() {
-                0 => 0,
-                1 => format_codes[0],
-                _ => format_codes.get(i).copied().unwrap_or(0),
-            })
-            .collect();
-
         // Get the prepared statement data (extract to avoid borrow conflicts)
         let stmt_data = self.prepared_statements.get(&statement_name).map(|s| {
             (
                 s.query.clone(),
                 s.translated.clone(),
                 s.param_types.clone(),
+                s.published,
                 (
                     s.fields.clone(),
                     s.field_types.clone(),
@@ -9175,6 +9317,7 @@ impl PostgresProtocol {
             stmt_query,
             stmt_translated,
             stmt_param_types,
+            published,
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
             Some(data) => data,
@@ -9192,6 +9335,20 @@ impl PostgresProtocol {
             }
         };
 
+        if let Err((code, reason)) = bind_shape::validate(
+            stmt_param_types.len(),
+            param_count,
+            &format_codes,
+            cursor.remaining(),
+        ) {
+            return self.send_error("ERROR", code, reason).await;
+        }
+        let param_formats = match format_codes.as_slice() {
+            [] => vec![0; param_count],
+            [code] => vec![*code; param_count],
+            _ => format_codes,
+        };
+
         // PostgreSQL reads a text-format parameter in the client encoding,
         // UTF8, at Bind: a NUL byte or bytes that are not UTF-8 are 22021
         // there, before the statement sees the value. Read lossily, a NUL went
@@ -9201,6 +9358,12 @@ impl PostgresProtocol {
         // Binary TEXT and VARCHAR use the same encoding as text-format values.
         for (i, (value, format)) in param_values.iter().zip(&param_formats).enumerate() {
             let Some(bytes) = value else { continue };
+            if *format == 1
+                && let Err((code, reason)) =
+                    bind_shape::binary_width(&stmt_param_types[i], bytes.len())
+            {
+                return self.send_error("ERROR", code, reason).await;
+            }
             if *format != 0
                 && !matches!(
                     stmt_param_types.get(i),
@@ -9210,6 +9373,40 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
+                Ok(text)
+                    if *format == 0
+                        && published
+                        && bind_shape::integer_overflow(&stmt_param_types[i], text) =>
+                {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "22003",
+                            &format!("integer out of range for parameter ${}", i + 1),
+                        )
+                        .await;
+                }
+                Ok(text)
+                    if *format == 0
+                        && published
+                        && stmt_param_types[i] == PgType::Numeric
+                        && !text.contains('\0') =>
+                {
+                    if let Err(reason) = proximadb_pgwire_translator::numeric::precision_scale(text)
+                    {
+                        return self
+                            .send_error(
+                                "ERROR",
+                                "22P02",
+                                &format!(
+                                    "invalid numeric input for parameter ${}: {reason}",
+                                    i + 1
+                                ),
+                            )
+                            .await;
+                    }
+                    None
+                }
                 Ok(text) => text.bytes().position(|b| b == 0),
                 Err(error) => Some(error.valid_up_to()),
             };
@@ -9247,12 +9444,13 @@ impl PostgresProtocol {
         // SELECT binds them as literals of their types.
         let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
             && super::relational_pipeline::is_constant_select(dispatchable_statement(&stmt_query));
-        let bound = if constant_select {
+        let bound = if constant_select || published {
             self.bind_parameters_typed(
                 &stmt_query,
                 &param_values,
                 &param_formats,
                 &stmt_param_types,
+                published,
             )
         } else {
             self.bind_parameters(
@@ -9274,7 +9472,13 @@ impl PostgresProtocol {
         // parameter NULL. Describe(portal) and the binary cell encoding follow
         // the bound statement: its columns are what Execute emits.
         let (stmt_fields, stmt_field_types, execute_refusal, names_from_text) = match self
-            .bound_constant_select_shape(&stmt_query, &bound_query, &param_values, &stmt_fields)
+            .bound_select_shape(
+                &stmt_query,
+                &bound_query,
+                &param_values,
+                &stmt_fields,
+                published,
+            )
             .await
         {
             Some(Ok((fields, types))) => (fields, types, None, true),
@@ -9383,11 +9587,33 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         param_formats: &[i16],
         param_types: &[PgType],
+        published: bool,
     ) -> Result<String> {
         let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        let casts: Vec<Option<&'static str>> = (0..rendered.len())
-            .map(|index| param_types.get(index).and_then(Self::sql_type_of))
-            .collect();
+        let mut exact = Vec::with_capacity(rendered.len());
+        for (ty, value) in param_types.iter().zip(&rendered) {
+            exact.push(if *ty == PgType::Numeric {
+                let (precision, scale) = match value {
+                    Some(v) => proximadb_pgwire_translator::numeric::precision_scale(v)
+                        .map_err(anyhow::Error::msg)?,
+                    None => (38, 0),
+                };
+                Some(format!("DECIMAL({precision},{scale})"))
+            } else {
+                None
+            });
+        }
+        let casts = param_types
+            .iter()
+            .zip(&exact)
+            .map(|(ty, decimal)| {
+                if published && *ty == PgType::Varchar {
+                    Some("VARCHAR")
+                } else {
+                    decimal.as_deref().or_else(|| Self::sql_type_of(ty))
+                }
+            })
+            .collect::<Vec<_>>();
         Ok(substitute_placeholders(query, &rendered, &casts))
     }
 
@@ -9401,6 +9627,7 @@ impl PostgresProtocol {
             PgType::Int8 => Some("BIGINT"),
             PgType::Float4 => Some("REAL"),
             PgType::Float8 => Some("DOUBLE PRECISION"),
+            PgType::Numeric => None, // parameter-specific precision and scale
             PgType::Text | PgType::Varchar | PgType::Unknown => Some("TEXT"),
             PgType::Date => Some("DATE"),
             PgType::Timestamp => Some("TIMESTAMP"),
@@ -9677,7 +9904,7 @@ impl PostgresProtocol {
                 .await
             }
         {
-            let result = match result {
+            let (result, projection) = match result {
                 Ok(result) => result,
                 Err(msg) => {
                     self.send_relational_error(&msg).await?;
@@ -9686,14 +9913,7 @@ impl PostgresProtocol {
             };
             // This route never sends a RowDescription, so check the shape
             // against Describe here (TD-PGEXT-1).
-            let fields: Vec<FieldDescription> = result
-                .schema
-                .columns
-                .iter()
-                .map(|c| {
-                    FieldDescription::new(&c.name, super::relational_pipeline::pg_type_for(&c.ty))
-                })
-                .collect();
+            let fields = projection.fields(&result.schema);
             if let Some(mismatch) = self.described_shape_mismatch(&fields) {
                 return Err(anyhow::Error::new(DescribeMismatch(mismatch)));
             }
@@ -10289,7 +10509,7 @@ impl PostgresProtocol {
 fn substitute_placeholders(
     query: &str,
     rendered: &[Option<String>],
-    casts: &[Option<&'static str>],
+    casts: &[Option<&str>],
 ) -> String {
     use sqlparser::tokenizer::Token;
 
@@ -10400,6 +10620,15 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             Ok(String::from_utf8_lossy(bytes).into_owned())
         }
         PgType::Vector => decode_binary_vector(bytes),
+        PgType::Numeric => proximadb_pgwire_translator::numeric::decode(bytes),
+        PgType::Date => {
+            fixed(4)?;
+            let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                .and_then(|d| d.checked_add_signed(chrono::TimeDelta::days(i64::from(days))))
+                .map(|d| d.to_string())
+                .ok_or_else(|| "date parameter is out of range".into())
+        }
         other => Err(format!(
             "binary format for parameter type '{}' is not supported",
             other.name()

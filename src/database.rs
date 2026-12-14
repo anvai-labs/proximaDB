@@ -901,6 +901,22 @@ impl ProximaDB {
             .and_then(|ms| ms.shared_services.canonical_record_store.clone())
     }
 
+    /// Opt in to strict native execution of admitted published Iceberg SQL
+    /// over pgwire. The resolver is scoped to this server instance.
+    #[cfg(feature = "native-sql-tiles")]
+    pub async fn new_with_published_host(
+        config: core::Config,
+        host: crate::query::execution::native_published::Host,
+    ) -> anyhow::Result<Self> {
+        let mut db = Self::new(config).await?;
+        let server = db
+            .multi_server
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("pgwire server is unavailable"))?;
+        server.published_host = Some(host);
+        Ok(db)
+    }
+
     /// Start all database services (network listeners, background tasks, WAL recovery).
     pub async fn start(&mut self) -> anyhow::Result<()> {
         tracing::info!("🚀 ProximaDB::start - Starting database services...");

@@ -34,17 +34,19 @@ fn pinned_table_uses_exact_identifier(name: &str) -> bool {
 }
 
 #[cfg(feature = "datafusion-integration")]
-pub(crate) async fn describe_pinned_projection(
-    sql: &str,
-    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
-) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+fn empty_pinned_tables(
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Vec<(
+    String,
+    std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+)> {
     use datafusion::{catalog::empty::EmptyTable, datasource::TableProvider};
     use std::sync::Arc;
 
     // Describe uses the same planner as Execute. Register catalog schemas
     // only, so describing a prepared statement cannot open external data.
-    let pinned_external_tables = tables
-        .into_iter()
+    tables
+        .iter()
         .map(|(name, table)| {
             let schema = arrow_schema::Schema::new(
                 table
@@ -62,9 +64,59 @@ pub(crate) async fn describe_pinned_projection(
                     .collect::<Vec<_>>(),
             );
             let provider: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::new(schema)));
-            (name, provider)
+            (name.clone(), provider)
         })
-        .collect();
+        .collect()
+}
+
+/// Infer only input types. Describe will plan the typed NULL substitution
+/// against the same catalog schemas, without opening storage.
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) async fn pinned_parameters(
+    sql: &str,
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Result<HashMap<String, proximadb_data_model::ProximaType>, String> {
+    let types =
+        crate::datafusion::native_tiles::parameter_types(sql, empty_pinned_tables(tables)).await?;
+    Ok(types
+        .into_iter()
+        .filter_map(|(k, ty)| ty.map(|t| (k, arrow_type_to_proxima(&t))))
+        .collect())
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[derive(Debug)]
+pub(crate) struct PinnedProjection {
+    pub columns: Vec<(String, proximadb_data_model::ProximaType)>,
+    pub varchar: Vec<bool>,
+}
+
+#[cfg(feature = "datafusion-integration")]
+pub(crate) async fn describe_pinned_projection(
+    sql: &str,
+    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
+) -> Result<PinnedProjection, ExecutionError> {
+    let pinned_external_tables = empty_pinned_tables(&tables);
+    #[cfg(feature = "native-sql-tiles")]
+    if super::native_published::current().is_some() {
+        let (schema, varchar) =
+            crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
+                .await
+                .map_err(ExecutionError::Planning)?;
+        return Ok(PinnedProjection {
+            varchar,
+            columns: schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    (
+                        field.name().clone(),
+                        arrow_type_to_proxima(field.data_type()),
+                    )
+                })
+                .collect(),
+        });
+    }
     let context = QueryExecutionContext {
         pinned_external_tables,
         allow_engine_sql_fallback: true,
@@ -77,18 +129,21 @@ pub(crate) async fn describe_pinned_projection(
     let (_, frame) = DataFusionLocalEngine
         .prepare_dataframe(sql, &context)
         .await?;
-    Ok(frame
-        .schema()
-        .as_arrow()
-        .fields()
-        .iter()
-        .map(|field| {
-            (
-                field.name().clone(),
-                arrow_type_to_proxima(field.data_type()),
-            )
-        })
-        .collect())
+    Ok(PinnedProjection {
+        varchar: Vec::new(),
+        columns: frame
+            .schema()
+            .as_arrow()
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    arrow_type_to_proxima(field.data_type()),
+                )
+            })
+            .collect(),
+    })
 }
 
 #[async_trait]
@@ -1816,21 +1871,9 @@ pub(crate) mod constant_select {
         }
     }
 
-    /// The first `SELECT` of a set operation: its leftmost operand, past
-    /// parenthesised wrappers. A loop, not a recursion: the spine of a set
-    /// operation is as long as the statement has operands.
-    fn leftmost_select(mut body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Select> {
-        use sqlparser::ast::SetExpr;
-
-        loop {
-            match body {
-                SetExpr::Select(select) => return Some(select),
-                SetExpr::SetOperation { left, .. } => body = left,
-                SetExpr::Query(query) => body = query.body.as_ref(),
-                _ => return None,
-            }
-        }
-    }
+    use crate::datafusion::logical_lowering::result_labels::{
+        leftmost_select, result_identifier, select_name,
+    };
 
     /// A FROM-less SELECT the engine refused because two of its columns derive
     /// one name, written again so that it plans, with the names PostgreSQL gives
@@ -1839,14 +1882,6 @@ pub(crate) mod constant_select {
         sql: String,
         /// One name per result column, in order.
         columns: Vec<String>,
-    }
-
-    fn result_identifier(ident: &sqlparser::ast::Ident) -> String {
-        if ident.quote_style.is_some() {
-            ident.value.clone()
-        } else {
-            ident.value.to_ascii_lowercase()
-        }
     }
 
     /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
@@ -1860,29 +1895,6 @@ pub(crate) mod constant_select {
     /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
     /// error. `None` where the text is not one query with a `SELECT` first.
     fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
-        use sqlparser::ast::{DataType, Expr, ObjectNamePart, SelectItem};
-
-        /// The name PostgreSQL gives the type a column is cast to.
-        fn type_name(data_type: &DataType) -> String {
-            match data_type.to_string().as_str() {
-                "INT" | "INTEGER" | "INT4" => "int4",
-                "SMALLINT" | "INT2" => "int2",
-                "BIGINT" | "INT8" => "int8",
-                "REAL" | "FLOAT4" => "float4",
-                "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => "float8",
-                "BOOLEAN" => "bool",
-                "CHARACTER VARYING" | "VARCHAR" => "varchar",
-                "CHARACTER" | "CHAR" => "bpchar",
-                "TIMESTAMP WITH TIME ZONE" => "timestamptz",
-                "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => "timestamp",
-                "TIME WITH TIME ZONE" => "timetz",
-                "TIME" | "TIME WITHOUT TIME ZONE" => "time",
-                "DECIMAL" | "DEC" | "NUMERIC" => "numeric",
-                other => return other.to_lowercase(),
-            }
-            .to_string()
-        }
-
         let mut statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
                 .ok()?;
@@ -1892,16 +1904,7 @@ pub(crate) mod constant_select {
         let select = leftmost_select(&query.body)?;
         let mut columns = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
-            let name = match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(result_identifier(alias)),
-                SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
-                    Some(ObjectNamePart::Identifier(name)) => Some(result_identifier(name)),
-                    _ => None,
-                },
-                SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
-                SelectItem::UnnamedExpr(_) => Some("?column?".to_string()),
-                _ => None,
-            }?;
+            let name = select_name(item)?;
             columns.push(name);
         }
         if !alias_unnamed_in_set_expr(&mut query.body) {
@@ -2365,7 +2368,7 @@ pub(crate) mod constant_select {
         /// character: an undefined function (`Invalid function '…'`, 42883) and
         /// an unknown column (42703). Anything else is XX000, with the engine's
         /// own message.
-        fn classify(error: &DataFusionError) -> Self {
+        pub(crate) fn classify(error: &DataFusionError) -> Self {
             match error {
                 DataFusionError::Context(_, inner) => Self::classify(inner),
                 DataFusionError::Diagnostic(_, inner) => Self::classify(inner),
@@ -2380,6 +2383,17 @@ pub(crate) mod constant_select {
                 DataFusionError::Plan(message) => Self::classify_plan(message, error),
                 DataFusionError::NotImplemented(message) => Self::feature_not_supported(message),
                 DataFusionError::ExecutionJoin(join) if join.is_cancelled() => Self::cancelled(),
+                #[cfg(feature = "native-sql-tiles")]
+                DataFusionError::External(cause) => {
+                    use crate::datafusion::native_tiles::NativeFailure;
+                    match cause.downcast_ref::<NativeFailure>() {
+                        Some(NativeFailure::Cancelled) => Self::cancelled(),
+                        Some(NativeFailure::Cardinality) => {
+                            Self::with_message("21000", &cause.to_string())
+                        }
+                        None => Self::unclassified(error),
+                    }
+                }
                 DataFusionError::ResourcesExhausted(message) => {
                     Self::with_message("53200", message)
                 }
@@ -2899,7 +2913,7 @@ pub(super) fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<Rela
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn record_batches_to_pipeline_result(
+pub(super) fn record_batches_to_pipeline_result(
     arrow_schema: &arrow_schema::Schema,
     batches: &[arrow_array::RecordBatch],
 ) -> ExecutionPipelineResult {
@@ -2912,7 +2926,7 @@ fn record_batches_to_pipeline_result(
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn arrow_cell_to_proxima(
+pub(super) fn arrow_cell_to_proxima(
     array: &dyn arrow_array::Array,
     row: usize,
 ) -> proximadb_data_model::ProximaValue {

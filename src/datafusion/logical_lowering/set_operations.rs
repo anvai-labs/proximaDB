@@ -57,23 +57,31 @@ fn enumerate(input: Arc<LogicalPlan>, keys: Vec<Expr>, name: &str) -> Result<Arc
 // Windows sort using Arrow total order, while joins coalesce signed zero.
 // Normalize only the window key so a hidden number never resets within a
 // match class. Leave the user-visible values and the SQL function registry alone.
-fn partition_key(key: Expr, ty: &arrow_schema::DataType) -> Expr {
+pub(super) fn partition_key(key: Expr, ty: &arrow_schema::DataType) -> Expr {
     use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     if !has_float_leaf(ty) {
         return key;
     }
+    // The planner compares simple function implementations by pointer.
+    // Share this pure closure so multiple windows see identical sort keys.
+    static NORMALIZE: std::sync::LazyLock<datafusion::logical_expr::ScalarFunctionImplementation> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(|values| {
+                Ok(match &values[0] {
+                    ColumnarValue::Scalar(scalar) => {
+                        ColumnarValue::Scalar(scalar.clone().normalize())
+                    }
+                    ColumnarValue::Array(array) => ColumnarValue::Array(normalize_floats(array)),
+                })
+            })
+        });
     let group = create_udf(
         "__px_set_group_key",
         vec![ty.clone()],
         ty.clone(),
         Volatility::Immutable,
-        Arc::new(|values| {
-            Ok(match &values[0] {
-                ColumnarValue::Scalar(scalar) => ColumnarValue::Scalar(scalar.clone().normalize()),
-                ColumnarValue::Array(array) => ColumnarValue::Array(normalize_floats(array)),
-            })
-        }),
+        NORMALIZE.clone(),
     );
     group.call(vec![key])
 }
@@ -253,25 +261,76 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         return ctx.sql(sql).await;
     }
 
+    ctx.execute_logical_plan(parse_plan(ctx, sql, false, |_| {}).await?)
+        .await
+}
+
+pub(super) async fn parse_plan(
+    ctx: &SessionContext,
+    sql: &str,
+    query_only: bool,
+    before_lowering: impl FnOnce(&mut ast::Statement),
+) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
+    if query_only
+        && !matches!(&statement, Statement::Statement(s) if matches!(s.as_ref(), ast::Statement::Query(_)))
+    {
+        return Err(DataFusionError::Plan(
+            "expected a single read-only query".into(),
+        ));
+    }
     let mut sets = AllSets::default();
     let mut inner = &mut statement;
     while let Statement::Explain(explain) = inner {
         inner = &mut explain.statement;
     }
     if let Statement::Statement(stmt) = inner {
+        before_lowering(stmt);
+        #[cfg(feature = "native-sql-tiles")]
+        if query_only
+            && let ControlFlow::Break(reason) = stmt.visit(&mut super::published::PublishedClauses)
+        {
+            return Err(DataFusionError::NotImplemented(format!(
+                "published SQL does not implement {reason}"
+            )));
+        }
         let _ = stmt.visit(&mut sets);
     }
     let plan = state.statement_to_plan(statement).await?;
-    SQLOptions::new().verify_plan(&plan)?;
-    ctx.execute_logical_plan(if sets.found {
+    if query_only {
+        // This planner coerces comparison keys, but returns the left
+        // schema for INTERSECT/EXCEPT. The parent may already have chosen
+        // integer arithmetic. Decline until output coercion precedes binding.
+        plan.apply_with_subqueries(|op| {
+            if let LogicalPlan::Join(j) = op
+                && is_positional_set(j)
+                && j.left
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(j.right.schema().fields())
+                    .any(|(a, b)| a.data_type() != b.data_type())
+            {
+                return Err(DataFusionError::NotImplemented(
+                    "mixed-type INTERSECT or EXCEPT requires output coercion".into(),
+                ));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+    }
+    SQLOptions::new()
+        .with_allow_ddl(!query_only)
+        .with_allow_dml(!query_only)
+        .with_allow_copy(!query_only)
+        .with_allow_statements(!query_only)
+        .verify_plan(&plan)?;
+    Ok(if sets.found {
         multiset_plan(plan)?
     } else {
         plan
     })
-    .await
 }
 
 fn multiset_plan(plan: LogicalPlan) -> Result<LogicalPlan> {

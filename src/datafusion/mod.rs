@@ -70,6 +70,9 @@ pub mod udf;
 // P4: shared logical lowering — relational LogicalNode -> DataFusion LogicalPlan
 pub mod logical_lowering;
 
+#[cfg(feature = "native-sql-tiles")]
+pub mod native_tiles;
+
 // Track B (§8 moat): cross-modal source bridge — vector-search results as a
 // DataFusion-joinable table so one SQL plan joins vector similarity with relational data.
 pub mod cross_modal;

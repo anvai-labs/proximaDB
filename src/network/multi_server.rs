@@ -115,6 +115,8 @@ pub struct MultiServer {
     /// TD-PGWIRE-AUTH-1: the resolved pgwire authentication posture (resolved
     /// once in `database.rs`, threaded to every pgwire server start path).
     pgwire_auth: crate::network::postgres::protocol::PgwireAuthMode,
+    #[cfg(feature = "native-sql-tiles")]
+    pub(crate) published_host: Option<crate::query::execution::native_published::Host>,
     tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode,
     authentication_required: bool,
     server_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -314,6 +316,8 @@ impl MultiServer {
             security_coordinator,
             authentication_required: rest_auth_enabled,
             pgwire_auth: crate::network::postgres::protocol::PgwireAuthMode::Trust,
+            #[cfg(feature = "native-sql-tiles")]
+            published_host: None,
             tenant_deployment_mode,
             server_handles: Arc::new(Mutex::new(Vec::new())),
             llm_engine,
@@ -985,6 +989,8 @@ impl MultiServer {
             let tenant_header_trust = self.tenant_header_trust;
             let pgwire_coordinator = self.security_coordinator.clone();
             let pgwire_auth_mode = self.pgwire_auth;
+            #[cfg(feature = "native-sql-tiles")]
+            let published_host = self.published_host.clone();
             let tier_header_trust = self.tier_header_trust;
             let tenant_deployment_mode = self.tenant_deployment_mode.clone();
             let postgres_handle = tokio::spawn(async move {
@@ -998,6 +1004,10 @@ impl MultiServer {
                     graph_service,
                     observability_service,
                 );
+                #[cfg(feature = "native-sql-tiles")]
+                {
+                    server.published_host = published_host;
+                }
                 if let Some(direct_write_services) = direct_write_services {
                     server = server.with_direct_write_services(direct_write_services);
                 }
@@ -1395,6 +1405,8 @@ impl MultiServer {
             let tenant_header_trust = self.tenant_header_trust;
             let pgwire_coordinator = self.security_coordinator.clone();
             let pgwire_auth_mode = self.pgwire_auth;
+            #[cfg(feature = "native-sql-tiles")]
+            let published_host = self.published_host.clone();
             let tier_header_trust = self.tier_header_trust;
             let tenant_deployment_mode = self.tenant_deployment_mode.clone();
             let postgres_handle = tokio::spawn(async move {
@@ -1410,6 +1422,10 @@ impl MultiServer {
                     Some(services.graph_service.clone()),
                     Some(services.observability_service.clone()),
                 );
+                #[cfg(feature = "native-sql-tiles")]
+                {
+                    server.published_host = published_host;
+                }
                 if let Some(direct_write_services) = direct_write_services {
                     server = server.with_direct_write_services(direct_write_services);
                 }

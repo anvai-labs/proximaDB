@@ -631,6 +631,185 @@ Unsupported operators require a disclosed composition or UNSUPPORTED, never an i
   fault tests and managed-service cost experiments in dedicated environments, not every PR.
   No performance promotion until a chosen case and its losing/crossover controls both run.
 
+[[native-sql-tiles]]
+=== Native SQL tiles for published snapshots (NE-0 and TD-OLAP-4)
+
+The link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[physical design draft]
+separates an authorized scan, a unit of parallel work, an Arrow batch and an
+exchange. The link:../12-design/CLOUD_DATA_SYSTEMS_2026_12_14.adoc[workload review]
+proposes consistency, cost and recovery tests for shared deployments.
+The single-partition slice has an opt-in implementation. Keep the
+distributed, adaptive and mixed-transaction proposals separate. The
+acceptance gates below remain in force.
+
+*Implemented boundary.* Enable `native-sql-tiles` and attach a published
+host to the server. The
+link:../../integrations/anvai-reader/qualification/native-sql/README.md[PGWire exercise]
+uses the same planner and tile classifier as the embedded path. Without
+a published host, ordinary qualified names keep their normal catalog
+path. A failed description of a published projection with known inputs
+must fail at Parse. Binding substituted text through an unrelated path
+can change OIDs and binary encodings.
+
+*Representation.* A fixed-width Arrow decimal can pad a quotient with
+zeroes. Reusing that storage scale in later arithmetic can change a
+comparison, including a ratio of yearly totals in DS query 4. Track the
+SQL scale only when a downstream expression needs it. Carry it through
+projections, branches, joins, scalar subqueries and each arm of UNION ALL.
+SUM needs the largest contributing scale. The AVG and statistic
+accumulators can emit a value and scale together. Keep private columns
+out of grouping and comparison keys. Decline dependent arithmetic when
+a set or an extremum cannot identify the surviving representation.
+Do not infer precision by stripping zeroes. Apply a window aggregate's
+FILTER to argument evaluation while retaining the original frame rows.
+
+A mean over variable-scale inputs computes SUM, COUNT and the maximum
+scale of contributing values in the same group or frame. Divide once
+after removing only the verified transport padding. A text cast observes
+that row's SQL scale, including significant zeroes. Fixed DECIMAL casts
+retain the declared scale. For floating ROUND use nearest-even. For
+fractional DATE_PART resolve microseconds before converting to double.
+Unsupported units and ambiguous caret exponentiation fail admission.
+Apply signed-zero normalization to DISTINCT aggregate comparison keys.
+
+Before evaluating a string-valued window, reserve room for the widest
+argument repeated for every peer plus concatenation. A LEAD or LAG with
+an unaccounted variable-width default is ineligible. Preserve direct
+VARCHAR projection OIDs across typed Bind rendering. Report a syntactically
+valid out-of-range integer parameter as 22003. An Arrow floating answer
+can only support a tolerance comparison, even if NUMERIC is on the wire.
+Retain the affected output ordinals in the qualification ledger.
+
+The first objective is a correct result for each SQL input through pgwire.
+Only then compare latency, requests and resources. Keep the experiment
+opt-in under ADR-054. ADR-097 gives both backends the same SQL meaning.
+A tile is one supported region of the physical plan. A tile never selects
+by query text, benchmark ID, table name or scale.
+
+....
+simple Query     Parse + Describe + Bind + Execute     embedded SQL
+      |                          |                        |
+      +--------------------------+------------------------+
+                                 |
+                     typed, read-only logical plan
+                       with per-use authorization
+                                 |
+                 derive order, distribution and projections
+                                 |
+                  validate every tile before opening data
+                     /                          \
+            covered and admitted             unsupported
+                    |                         |         |
+       snapshot + fresh reader grant      strict error   explicit hybrid
+                    |                                     with reason
+       AnvaiReader -> exact filter -> probe -> reduce -> order -> rows
+                        ^               ^          |
+                 candidate hints    build input    +-> completion receipt
+....
+
+*Protocol and binding.* The server owns wire types, parameter binding,
+transaction state, cancellation and portals. A description opens no files.
+Binding supplies values before extracting scan constraints. Resolve every
+relation in its namespace including aliases, subqueries and CTEs. Freeze
+one authorized binding per distinct input at statement start. Revalidate
+the effective policy and generation for each new use and on reader pulls.
+Do not execute an unresolved table, managed delta or unauthorized projection
+as a different source. Denial and data errors stop the query.
+
+*Compiler.* Reuse the shared SQL lowering, typed expressions and optimizer,
+including the multiset correction. Derive ordering and partitioning before
+classifying the plan. A closed set of Rust variants describes physical
+requirements. A capability check traverses all branches including scalar
+subqueries. Each arm owns its shape, type and resource checks. Unknown
+shapes decline before work. A physical template may provide typed
+expression kernels. Calling another engine's physical iterator is a mixed
+route and must be visible in the receipt.
+
+[cols="1,2,2",options="header"]
+|===
+| Region | Fast path | Stop or preserve
+| Scan, filter, project
+| Resolve Iceberg IDs once. Read output, residual, join and policy fields.
+Offer pure bound integer comparisons and IN members to the shared reader.
+| Missing bounds, optional indexes or unsupported types retain candidates.
+Keep exact SQL checks. Never use a LIMIT before residual, delete or policy evaluation.
+| Join and subquery
+| Build the smaller legal side. Use typed keys, batched probing and a
+bounded set or range on an eligible probe. Materialize scalar subqueries once per statement.
+| Preserve every duplicate, SQL NULL equality mode, join filter, mark,
+unmatched side and scalar cardinality. Do not push through a preserved
+side. No shared mutable scalar slots across executions.
+| Aggregation, UNION and grouping sets
+| Combine partial states only for compatible functions and partition keys.
+Use a separate group ID for a rolled-up NULL.
+| Preserve decimal width and scale, empty-input counts, DISTINCT,
+filter masks and signed values. Use UNION ALL only where multiplicity permits.
+| Windows, order and limit
+| Sort by partition and ordering keys. Group peers before frame evaluation.
+Use bounded top-k only with an equivalent final order.
+| Preserve frame boundaries, ties, direction, null placement and offset.
+An input partition's order alone does not prove global order.
+|===
+
+*Join-driven scan hints.* After building an equality index, an unpreserved
+probe can ignore keys absent from that build. Begin with inner and semi
+joins whose probe is a direct scan or a column-only projection. Map the
+physical column index back to the transport field before binding the
+Iceberg field ID. Use a bounded set of at most 64 non-null signed integer
+keys, otherwise offer the inclusive minimum and maximum. Stop on a cast,
+unsafe filter, limit, aggregation, window, null-equal join, mark, anti or
+preserved side. Never mutate a shared plan or the host input. Keep the
+exact probe, residual and policy checks. An offered hint proves no bytes
+were skipped. Measure candidate pairs, actual delivered rows and provider
+requests separately. Compare clustered, shuffled and disjoint layouts.
+
+*Working memory.* A source owns its lease. The native scheduler charges
+copies, expression buffers, exact scalar values and repeated gather payloads.
+The charge follows the consumer across a yield. Charge build string bytes
+once per copied pair, even when every pair references the same value.
+Use separate physical memory and cgroup measurements for allocator overhead,
+reader pools and library scratch. A reservation counter cannot measure RSS.
+
+*Admission and scheduling.* For the first local proof use one logical
+partition. Pipeline streaming operators, split at build, grouping and
+global order. Charge a statement before allocation. Bound retained batches,
+in-flight reads and intermediate rows including skewed matches. Drop reader
+leases on cancellation. Track peak bytes, queue delay, CPU, provider wait
+and spill separately. A limit must return a terminal resource error without
+partial success. Prefer one partition when work is small. Introduce
+parallel file assignments only with complete disjoint coverage, per-worker
+meter propagation and either compatible partition keys or a charged
+exchange. Test starvation with concurrent small and large requests before
+changing defaults.
+
+*Reuse and cost.* Distinguish a reusable logical shape, a statement's
+snapshot binding and immutable bytes. The shape contains no grants,
+parameters, tenant data or task-local meter. A new statement resolves
+authority, current metadata and snapshot identity again. Child bytes are
+eligible only under a matching isolation domain, storage identity, table
+UUID, snapshot, schema, delete sequence, object key and proven version or
+digest. A list digest alone does not authenticate its children. Invalidate
+on changes, expiry or revoke. Bound memory and avoid a global lock around
+I/O. Attribute each actual read once to its originating statement and
+record coalesced waiters separately. Measure cold, same-statement and
+cross-statement reads. Break out LIST, HEAD, metadata and data GETs, useful
+and excess bytes and dependent waves. Verify a denied retry opens no data.
+
+*Acceptance.* Hash each SQL file. Use the
+link:../10-quality/SQL_BENCHMARK_COVERAGE.adoc[complete SQL inventory].
+Run all 22 H queries, the 99 DS queries and the 103 pgdatalake DS
+statements as separate suites. Record parse, bind, lowering,
+planning, actual operators, output, comparator and failure stage per input.
+Run SF1 first. Correct each failing shape with a small regression and
+qualify only passing shapes for SF10. One execution per configuration with
+a 30 minute statement limit. Preserve all attempts. Use independent
+answers including duplicate counts, NULLs, dates, exact amounts, ordered
+columns and explicit tie or approximate-number rules. No substitutions for
+unsupported statements. Local files test semantics. Object-store runs
+measure requests. Neither a plan nor a mixed route counts as native
+execution. A release claim also needs TD-OLAP-4 resource and repeatability
+gates.
+
 === Small implementation sequence and stop rules
 
 . *NE-0: evidence harness and route audit.* Reuse P6 ledgers, io_trace and native execution

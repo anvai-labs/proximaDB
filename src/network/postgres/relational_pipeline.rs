@@ -1550,6 +1550,62 @@ fn is_sqlstate_class(class: &str) -> bool {
 pub async fn try_run_select(
     sql: &str,
     dml: Option<&Arc<DmlService>>,
+    vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
+    graph_ops: Option<Arc<dyn proximadb_graph_query::service::GraphQueryReadService>>,
+    identity: PortIdentity<'_>,
+    controls: ExecutionControls,
+    require_engagement: bool,
+    namespace: Option<&str>,
+    result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+) -> Option<Result<ExecutionPipelineResult, String>> {
+    try_run_select_typed(
+        sql,
+        dml,
+        vector_ops,
+        graph_ops,
+        identity,
+        controls,
+        require_engagement,
+        namespace,
+        result_cache,
+        &mut WireProjection::default(),
+    )
+    .await
+}
+
+/// Only the winning execution path can refine its output types. An ordinary
+/// pipeline, a cache hit or another engine always uses the default mapping.
+/// Kept query-local and separate from grants and cached result rows.
+#[derive(Default)]
+pub(super) struct WireProjection(pub Vec<bool>);
+
+impl WireProjection {
+    pub(super) fn field(
+        &self,
+        slot: usize,
+        name: &str,
+        ty: &ProximaType,
+    ) -> (super::types::FieldDescription, PgType) {
+        let ty = match (pg_type_for(ty), self.0.get(slot)) {
+            (PgType::Text, Some(true)) => PgType::Varchar,
+            (ty, _) => ty,
+        };
+        (super::types::FieldDescription::new(name, ty.clone()), ty)
+    }
+
+    pub(super) fn fields(&self, schema: &RelationalSchema) -> Vec<super::types::FieldDescription> {
+        schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| self.field(i, &c.name, &c.ty).0)
+            .collect()
+    }
+}
+
+pub(super) async fn try_run_select_typed(
+    sql: &str,
+    dml: Option<&Arc<DmlService>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
     vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))] graph_ops: Option<
@@ -1573,6 +1629,8 @@ pub async fn try_run_select(
     // execution; a miss falls through normally and the result is stamped on the
     // real-data success paths.
     result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    projection: &mut WireProjection,
 ) -> Option<Result<ExecutionPipelineResult, String>> {
     let identity = identity.into_owned();
     let tenant = identity.tenant_id.as_deref();
@@ -1690,7 +1748,24 @@ pub async fn try_run_select(
     let mut tables: HashMap<String, PreparedTable> = HashMap::new();
     let mut seen_sql_names = std::collections::HashSet::new();
     let mut unresolved = None;
+    #[cfg(feature = "native-sql-tiles")]
+    let mut pinned = if namespace == Some("public") {
+        published_public_inputs(&sql_names, dml, tenant)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    #[cfg(not(feature = "native-sql-tiles"))]
     let mut pinned = HashMap::new();
+    // Qualified inputs are resolved as a set. Never mix a public alias
+    // with an unresolved table or a conventional catalog read.
+    let explicit_public = !pinned.is_empty();
+    let sql_names = if explicit_public {
+        Vec::new()
+    } else {
+        sql_names
+    };
     // P1: per-table Parquet location (object-store backed), populated only under the
     // `datafusion-integration` feature so the OLAP DataFusion route is never taken
     // (nor advertised) when the build can't honor it.
@@ -1845,7 +1920,7 @@ pub async fn try_run_select(
         if namespace.is_some_and(|ns| ns != "public")
             || !tables.is_empty()
             || unresolved.is_some()
-            || names.iter().any(|name| name.contains('.'))
+            || (!explicit_public && names.iter().any(|name| name.contains('.')))
             || !query_reads_only_bound_relations(query)
         {
             return Some(Err(
@@ -1856,6 +1931,22 @@ pub async fn try_run_select(
         return Some(Err(
             "pinned external reads require datafusion-integration".into()
         ));
+        #[cfg(feature = "native-sql-tiles")]
+        if let Some(host) = crate::query::execution::native_published::current() {
+            let native = crate::query::execution::native_published::execute(
+                host,
+                sql,
+                pinned,
+                identity,
+                controls,
+                setup_start,
+            )
+            .await;
+            return Some(native.map(|(rows, varchar)| {
+                projection.0 = varchar;
+                rows
+            }));
+        }
         #[cfg(feature = "datafusion-integration")]
         return Some(
             execute_pinned_external_select(sql, pinned, identity, controls, setup_start).await,
@@ -3811,6 +3902,7 @@ pub fn pg_type_for(t: &ProximaType) -> PgType {
         ProximaType::UInt32 | ProximaType::UInt64 => PgType::Int8,
         ProximaType::Float16 | ProximaType::Float32 => PgType::Float4,
         ProximaType::Float64 => PgType::Float8,
+        ProximaType::Decimal { .. } => PgType::Numeric,
         ProximaType::String | ProximaType::Symbol => PgType::Text,
         ProximaType::Binary => PgType::Bytea,
         ProximaType::Date => PgType::Date,
@@ -3886,6 +3978,24 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
             datetime(*t, *unit)
                 .map(|d| pg_time_of_day(d.time()))
                 .unwrap_or_else(|| t.to_string()),
+        ),
+        // PostgreSQL spells infinity in full. Preserve the existing
+        // canonical encoding for secondary index and lookup keys.
+        V::Float16(x) | V::Float32(x) if x.is_infinite() => Some(
+            if x.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into(),
+        ),
+        V::Float64(x) if x.is_infinite() => Some(
+            if x.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into(),
         ),
         other => text_encode(other),
     }
@@ -5064,6 +5174,54 @@ async fn build_snapshot(
     })
 }
 
+/// The scope-aware collector has already excluded CTE references and
+/// retained quotes around indivisible identifiers containing a dot.
+/// Accept only a bare name or an explicit, normalized public schema.
+#[cfg(feature = "native-sql-tiles")]
+fn public_bare_names(names: &[String]) -> Option<Vec<&str>> {
+    if !names.iter().any(|n| n.starts_with("public.")) {
+        return None;
+    }
+    names
+        .iter()
+        .map(|name| {
+            let bare = name.strip_prefix("public.").unwrap_or(name);
+            (!bare.is_empty() && !bare.contains('.')).then_some(bare)
+        })
+        .collect()
+}
+
+/// PGWire exposes the default schema as public. A catalog can also
+/// have a literal namespace of that name. Never shadow it, broaden
+/// search_path, case-fold a quoted identifier, or rewrite SQL text.
+#[cfg(feature = "native-sql-tiles")]
+pub(super) async fn published_public_inputs(
+    names: &[String],
+    dml: &DmlService,
+    tenant: Option<&str>,
+) -> Option<HashMap<String, proximadb_catalog::CatalogTableSchema>> {
+    let bare = public_bare_names(names)?;
+    crate::query::execution::native_published::current()?;
+    let mut tables = HashMap::new();
+    for (name, original) in bare.into_iter().zip(names) {
+        if name != original && dml.table_visible_for_tenant(original, tenant).await.ok()? {
+            return None;
+        }
+        if tables.contains_key(name) {
+            continue;
+        }
+        let table = dml
+            .resolve_relational_schema_exact(name, tenant)
+            .await
+            .ok()?;
+        if !table.storage_layouts.iter().any(is_pinned_external_layout) {
+            return None;
+        }
+        tables.insert(name.to_owned(), table);
+    }
+    Some(tables)
+}
+
 /// Name the exact scoped inputs for the restricted pinned pgwire route.
 #[cfg(feature = "datafusion-integration")]
 pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
@@ -5075,7 +5233,19 @@ pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let (_, mut names) = crate::core::utils::collect_query_binding_names(query);
-    if names.is_empty() || names.iter().any(|name| name.contains('.')) {
+    if names.is_empty() {
+        return None;
+    }
+    if names.iter().any(|name| name.contains('.')) {
+        // Qualified names belong to regular catalog Describe unless the
+        // published host is resolving an explicit default-schema reference.
+        #[cfg(feature = "native-sql-tiles")]
+        if crate::query::execution::native_published::current().is_none()
+            || public_bare_names(&names).is_none()
+        {
+            return None;
+        }
+        #[cfg(not(feature = "native-sql-tiles"))]
         return None;
     }
     names.sort_unstable();
@@ -7109,6 +7279,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn statement_local_casts_only_refine_text_at_their_own_positions() {
+        let schema = RelationalSchema::new(vec![
+            ColumnInfo::new("varchar", ProximaType::String, true),
+            ColumnInfo::new("a", ProximaType::String, true),
+            ColumnInfo::new("b", ProximaType::Int32, true),
+        ]);
+        let oids = |shape: WireProjection| {
+            shape
+                .fields(&schema)
+                .iter()
+                .map(|field| field.type_oid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            oids(WireProjection(vec![false, true, true])),
+            [25, 1043, 23]
+        );
+        assert_eq!(oids(WireProjection::default()), [25, 25, 23]);
+    }
+
+    #[test]
     fn pgvector_operator_lowers_to_typed_vector_plan() {
         let plan = lower_pgvector_select(
             "SELECT id, payload FROM public.memories \
@@ -8222,6 +8413,41 @@ mod tests {
         )));
     }
 
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn ordinary_qualified_names_keep_catalog_describe_without_a_published_host() {
+        for sql in [
+            "SELECT count(*) FROM sales.orders",
+            "SELECT k FROM public.t",
+            r#"SELECT * FROM "a.b""#,
+        ] {
+            assert!(pinned_query_table_names(sql).is_none(), "{sql}");
+        }
+        assert_eq!(pinned_query_table_names("SELECT k FROM t").unwrap(), ["t"]);
+    }
+
+    #[cfg(feature = "native-sql-tiles")]
+    #[test]
+    fn explicitly_public_references_respect_cte_scope_and_quoting() {
+        let names =
+            |sql: &str| crate::core::utils::collect_query_binding_names(&parse_query(sql)).1;
+        let sql = r#"WITH t AS (SELECT * FROM public."Sales") SELECT * FROM t UNION ALL SELECT * FROM PUBLIC.t"#;
+        let n = names(sql);
+        assert_eq!(n, ["public.Sales", "public.t"]);
+        assert_eq!(public_bare_names(&n).unwrap(), ["Sales", "t"]);
+        for sql in [
+            r#"SELECT * FROM "public.t""#,
+            r#"SELECT * FROM "PUBLIC".t"#,
+            "SELECT * FROM private.t",
+            "SELECT * FROM db.public.t",
+            "SELECT * FROM public.t JOIN private.t other ON true",
+            r#"SELECT * FROM public."other.t""#,
+            "SELECT * FROM t",
+        ] {
+            assert!(public_bare_names(&names(sql)).is_none(), "{sql}");
+        }
+    }
+
     #[test]
     fn collect_table_names_treats_cte_names_as_engine_local_not_catalog_tables() {
         // TD-185a: the CTE name must not be collected as a catalog table (that
@@ -8344,7 +8570,19 @@ mod tests {
             wire_text(&ProximaValue::Time(3_723_500_000, TimeUnit::Microsecond)),
             Some("01:02:03.5".into())
         );
-        // Non-temporal values are unchanged, and the KEY form stays the raw count.
+        assert_eq!(
+            wire_text(&ProximaValue::Float64(f64::INFINITY)),
+            Some("Infinity".into())
+        );
+        assert_eq!(
+            wire_text(&ProximaValue::Float32(f32::NEG_INFINITY)),
+            Some("-Infinity".into())
+        );
+        assert_eq!(
+            text_encode(&ProximaValue::Float64(f64::INFINITY)),
+            Some("inf".into())
+        );
+        // Key encoding remains independent of client text formatting.
         assert_eq!(wire_text(&ProximaValue::Int64(7)), Some("7".into()));
         assert_eq!(wire_text(&ProximaValue::Null), None);
         assert_eq!(

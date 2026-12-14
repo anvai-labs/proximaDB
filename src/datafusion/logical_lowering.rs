@@ -37,7 +37,12 @@ use proximadb_relational_algebra::{
 };
 use proximadb_relational_types::{BinaryOp as RBinOp, Expr as RExpr, UnaryOp as RUnOp};
 
+#[cfg(feature = "native-sql-tiles")]
+mod published;
+pub(crate) mod result_labels;
 mod set_operations;
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) use published::{normalize_float_comparisons, read_only_plan};
 pub(crate) use set_operations::engine_sql;
 
 fn unsupported(what: impl Into<String>) -> DataFusionError {

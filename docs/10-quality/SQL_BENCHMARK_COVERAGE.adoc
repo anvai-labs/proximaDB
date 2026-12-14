@@ -1,0 +1,243 @@
+= SQL benchmark coverage and qualification
+:toc:
+:toclevels: 2
+
+This engineering workload is derived from TPC-H and TPC-DS and is not comparable to published TPC-H or TPC-DS results.
+
+== Which questions does each run answer?
+
+First verify every row through the actual protocol and storage path. Then measure
+the cost of producing the matching answers. Optimizing the total alone can hide
+a regression in joins, a missing result or a change in which engine did the work.
+The first decision is whether the experimental operator plane can run the complete
+fixed read workload over published Iceberg snapshots. Production admission stays
+with link:TPC_PERF_LEDGER.adoc[TD-OLAP-4] and ADR-054.
+
+[cols="1,1,1,3,3",options="header"]
+|===
+| Input | Templates | Statements | Source | Oracle
+| h22 | 22 | 22
+| https://github.com/duckdb/duckdb/tree/v1.4.4/extension/tpch/dbgen/queries[DuckDB 1.4.4 H SQL] and eight tables
+| Fixed SQL on the generator's source tables, typed Arrow answers and a separate PostgreSQL check. Q15 uses a CTE.
+| px99 | 99 | 99
+| https://github.com/duckdb/duckdb/tree/v1.4.4/extension/tpcds/dsdgen/queries[DuckDB 1.4.4 DS SQL] and 24 tables
+| Typed Arrow answers over the same generated source. Retain explicit null placement in the input.
+| pg103 | 99 | 103
+| https://github.com/anvai-labs/pgdatalake/tree/06df1ddb89b076b3aae2f19b67e26b927db82207/scripts/perf/tpcds/queries99[pgdatalake PostgreSQL SQL] on the same DS rows
+| Stock PostgreSQL with an independent copy of the source, no native reader and no foreign wrapper. Capture its version and planner settings.
+|===
+
+The two DS streams cover the same template numbers. The arithmetic is 95 single
+templates plus four pairs, giving 103 statements in the second stream.
+Across both families there are 121 template numbers when qualified by family.
+There are 224 fixed SQL inputs. Never add the success counts of the DS streams
+to report unique coverage. Declare a paired template successful only when both
+parts pass. Parameter choices, dialect and even projected expressions can differ
+between versions of a template. Never compare outputs by ordinal across streams.
+
+[cols="1,3,3",options="header"]
+|===
+| DS template | pg103 positions | Distinguishing shape
+| Q14 | 14, 15 | Channel rollup and adjacent-year join
+| Q23 | 24, 25 | Grand total and totals by customer
+| Q24 | 26, 27 | Different item color predicates
+| Q39 | 42, 43 | Paired inventory months with a second variability condition
+| Q72 | 76 | Composite fact joins
+| Q83 | 87 | Exact ratios of sums across return channels
+| Q99 | 103 | Last template
+|===
+
+Cross-check the split numbering against
+https://github.com/apache/spark/blob/master/sql/core/src/test/scala/org/apache/spark/sql/TPCDSBase.scala[Spark's query identifiers].
+Template names in a generator's separate variant directory are a different
+concept. Do not count an alternate rewrite as one of the required pair members.
+
+== Reproduce the corpus independently of engine execution
+
+Use a virtual environment, install the two signed DuckDB extensions for the
+pinned version, and provide the PostgreSQL query directory from the indicated
+reader revision. The materializer issues no workload queries. It validates
+every source position against a committed SHA-256 and checks for one SELECT
+per input with a PostgreSQL parser. It fails on missing files, drift, duplicate
+texts and pre-existing output directories. Its per-statement digests describe
+the exact bytes, including comments and whitespace. Review any change to the
+lock and replace corresponding answers as a separate experiment.
+
+[source,bash]
+----
+python -m pip install duckdb==1.4.4 pglast==8.9
+python -c 'import duckdb; c=duckdb.connect(); c.install_extension("tpch"); c.install_extension("tpcds")'
+python -m unittest discover -s scripts/bench -p test_sql_corpus.py
+python scripts/bench/sql_corpus.py --postgres "$PGDATALAKE/scripts/perf/tpcds/queries99" --output target/query-reference
+----
+
+Use `index.csv` for navigation and `manifest.json` for joins to results.
+The index is independent of the small pgwire test profiles and of any
+selected scan probe. Running just the ten statements in the separate
+pgdatalake H example directory cannot qualify h22.
+
+=== Standards and generated streams
+
+The https://www.tpc.org/tpc_documents_current_versions/current_specifications5.asp?mode=CURRENT-ONLY[TPC specification and kit register]
+lists H 3.0.1 and DS 4.0.0 at the time of this study. Use those sources for
+new generated streams. Do not relabel fixed extension queries as output of
+these kit revisions. When the licensed kits are available locally, add
+`--h-templates "$QGEN/queries" --ds-templates "$DSQGEN/query_templates"`
+to the command. This fingerprints all 22 base H files and 99 DS templates.
+It checks completeness only. Record kit archive digests and preserve their
+license notices. Keep the kits outside the repository.
+
+* https://www.tpc.org/TPC_Documents_Current_Versions/pdf/TPC-H_v3.0.1.pdf[H, clauses 2 through 5].
+  Track dbgen data, qgen substitutions and stream order, qualification
+  answers and approved variants. Measure both refresh functions in addition
+  to the 22 read queries. Preserve the lifecycle of any temporary view.
+* https://www.tpc.org/TPC_Documents_Current_Versions/pdf/TPC-DS_v4.0.0.pdf[DS, clauses 3 through 7].
+  Track dsdgen, dsqgen, dialect, substitutions, seeds and stream permutation.
+  Use a separate qualification database. Exercise concurrent read streams and
+  maintenance on a writable system, with load, validation and maintenance
+  evidence. Preserve the pairing of both statements in the four templates.
+* Keep the complete disclosure, rules of operation, availability, pricing
+  and audit gates separate. Read-only SF1 and SF10 results here use engineering
+  metrics only. Apply the https://www.tpc.org/TPC_Documents_Current_Versions/pdf/Fair_Use_Quick_Reference_v1.0.0.pdf[TPC usage guidance]
+  to any external publication.
+
+== Execution contract
+
+The link:../../integrations/anvai-reader/qualification/native-sql/README.md[one-pass PGWire host]
+builds the fixtures, obtains the reference values and checks the received
+column names and type OIDs independently. The
+link:../../bench_results/native_sql_20261214/baseline/statements.csv[initial value baseline]
+records one row per statement and scale. Its
+link:../../bench_results/native_sql_20261214/baseline/summary.json[fixture inventory]
+keeps the reader and binary digests. The first baseline omitted protocol
+metadata and a completion seal tying the comparison inputs to each result.
+Preserve its `unverified` status. A later successful run cannot certify an
+earlier binary.
+
+. Key each attempt by suite, position, SQL digest, data digest, snapshot, engine,
+  build, host policy and declared cache state. Record a redacted execution
+  profile. Preserve the exact data types, decimal widths, file sizes, row
+  groups, object store, region and client placement. Disable query result reuse.
+. Establish a local SF1 baseline. Test each identified defect with a minimal
+  fixture. Qualify SF10 only after the SF1 controls pass. Execute each
+  statement once per designated configuration, with a 30-minute cap.
+  Preserve an error or timeout as an attempt. A changed planner profile or
+  new binary gets a separate record. Never overwrite a failure with a retry.
+. Use the same psql options and SQL bytes for supported PGWire arms. Include
+  Describe, typed binary Bind and cancellation controls separately. Native
+  execution requires one successful completion record and proof of an
+  authorized reader scan for these read workloads. Log physical fallback,
+  missing receipt, wrong answer and missing oracle independently.
+. Compare types, width, NULL, duplicate multiplicity and all values. Compare
+  exact decimals as numbers. Apply a declared finite float tolerance only to
+  approximate reference output. When a PGWire NUMERIC result has a floating
+  Arrow oracle, record the statement and field position as approximate.
+  Report any independent exact check separately. Preserve ORDER BY directions
+  and NULL position. Permit
+  tie permutations only when their ordered key sequence and full row bag agree.
+  A tie crossing LIMIT still requires the selected rows to agree for this gate.
+. Record planning, first row, final row, emitted rows, peak retained memory,
+  I/O wait, cancellations, spills, files considered, row groups skipped, useful
+  bytes, extra range bytes, cache tiers and physical object requests by kind.
+  Never infer a cache hit from a faster second statement. A single observation
+  supplies a duration. Percentiles require a distribution of independent trials
+  with an explicit workload model.
+. Keep embedded, stock PostgreSQL, FDW, managed, DataFusion, DuckDB and Trino
+  arms distinct. Publish a paired timing only on the matched subset, alongside
+  attempted, complete and excluded counts. Isolate correctness oracles from
+  timed runs. Never infer storage fees or a cloud speed ranking from local files.
+
+== Which additional suites should we test?
+
+There is no closed registry of all SQL workloads. Scope the matrix by the
+hypothesis, the supported access path and what a failure would change.
+Only h22, px99 and pg103 above have pinned complete SQL manifests in this
+change. Every other row below is a proposed experiment with its own data,
+license, runner and correctness requirements. Keep separate scorecards.
+Include all queries from each chosen upstream revision. A translated dialect
+is a separate arm with a source-to-output mapping and independent answers.
+
+[cols="2,2,3,3",options="header"]
+|===
+| Source | Failure mode | First experiment | Acceptance and next decision
+| https://cs.umb.edu/~poneil/TPC_Talk082409.pdf[Star Schema Benchmark]
+| Missed pruning or poor join direction
+| All 13 queries in four flights. Generate clustered and shuffled layouts with identical rows.
+| Compare projected bytes, row groups, candidate pairs, false positives and elapsed time at each selectivity. Choose range or membership hints from observed density.
+| https://github.com/gregrahn/join-order-benchmark[JOB] and https://vldb.org/pvldb/vol9/p204-leis.pdf[its evaluation]
+| Correlated filters and a bad build side
+| Pin the IMDB data vintage. Compare all 113 joins under identical indexes or an explicit no-index profile.
+| Record join order, per-edge cardinality, maximum intermediate, build bytes and runtime against a fixed plan baseline.
+| https://arxiv.org/abs/2507.07471[JOB-Complex], https://github.com/learnedsystems/ceb[CEB] and https://arxiv.org/abs/2109.05877[Stats-CEB]
+| Unseen shapes and estimates with very different runtime consequences
+| Use separate tuning and held-out query families. Store exact intermediate cardinalities when affordable.
+| Compare estimation error with actual plan regret, CPU and memory. Never promote based on average estimation accuracy alone.
+| https://github.com/microsoft/dsb[DSB]
+| Skew, correlation and parameter sensitivity
+| Use its own generator, seeds, workload distribution and parameter samples. Freeze predicates before tuning.
+| Report heavy hitters, spills, worst-case fanout, selectivity and time by parameter range. Revisit dense-key admission.
+| https://github.com/ClickHouse/ClickBench[ClickBench]
+| Wide scans, high-cardinality groups, strings and top-k
+| Preserve its 43 SQL statements and source rows. Run one-pass diagnostics first. Its multi-run cold and hot protocol is a separate experiment.
+| Separate cold object reads, OS cache, disk cache and RAM. Do not submit a one-pass diagnostic to its leaderboard.
+| https://github.com/duckdblabs/db-benchmark[db-benchmark], https://github.com/duckdb/duckdb/tree/v1.4.4/benchmark/micro[DuckDB microbenchmarks], https://github.com/apache/datafusion/tree/main/benchmarks[DataFusion benchmarks]
+| One slow kernel hidden by end-to-end work
+| Vary group cardinality, width, key density, duplicate fanout, NULLs and sort order. Include scan-only and preloaded Arrow controls.
+| Require a crossover curve with CPU, allocations, bytes and correctness for each specialization.
+| https://github.com/microsoft/LakeBench[LakeBench] and https://benchbox.dev/docs/benchmarks/index.html[BenchBox]
+| Ingest, format or metadata amplification
+| Treat these as sources of workload definitions and drivers. Include AMPLab, metadata and read primitives. Use a shared input and separate local, Garage and remote profiles.
+| Collect GETs per answer, list and HEAD operations, overfetch, decode, metadata waves and changing snapshots. Run writable ELT separately.
+| https://arxiv.org/abs/2506.12488[Redbench] and https://github.com/amazon-science/redset[Redset]
+| Bursty queues and noisy neighbors
+| Redbench supplies workload mixes. Redset supplies anonymized query metadata. Replay an explicit arrival trace with small and large statements in isolation and then together.
+| Measure queue and service delay, timeouts, per-tenant slowdown, throughput and resource shares. Preserve the sample's limits when generalizing.
+| https://sqlite.org/sqllogictest/doc/trunk/about.wiki[SQLLogicTest] and https://www.postgresql.org/docs/current/regress.htm[PostgreSQL regression tests]
+| Wrong answers and error states
+| Run relevant read semantics against a fresh reference. Group dialect differences, wire types, decimal arithmetic, window frames, subquery cardinality and transaction failures.
+| Compare result sets and expected SQLSTATE. Record parser exclusions by feature. These are correctness tests.
+| https://www.postgresql.org/docs/current/pgbench.html[pgbench], https://github.com/akopytov/sysbench[sysbench] and https://www.hammerdb.com/docs/ch03s04.html[HammerDB]
+| Wire overhead, transaction contention and prepared plan churn
+| Measure simple, extended and prepared modes with the same client placement. Start with read-only scripts and an explicit connection count.
+| Compare client saturation, failed transactions and latency distributions. Require actual commit, rollback, durability and recovery before enabling writes.
+| https://github.com/cmu-db/benchbase[BenchBase]
+| Mixed reads and writes, hot keys, isolation
+| Plan independent profiles for SmallBank, SEATS, TATP, AuctionMark, Voter, Wikipedia, Twitter, Epinions, YCSB and CH-benCHmark. Check JDBC types and transaction capabilities first.
+| Verify balances and invariants after load, commit, abort and restart. Report analytical slowdown at fixed transactional load for HTAP.
+| https://www.tpc.org/tpcc/default5.asp[Order entry] and https://www.tpc.org/tpce/default5.asp[brokerage]
+| Multi-transaction OLTP and recovery
+| Place generated workloads on a writable transactional backend. Keep warehouse and customer scale, transaction mix and concurrency independent.
+| Require isolation and durability evidence. A read-only reader cannot certify transaction behavior.
+| https://www.tpc.org/tpcx-bb/default5.asp[Big data], https://www.tpc.org/tpcx-ai/default5.asp[AI] and https://www.tpc.org/tpcx-iot/default5.asp[IoT]
+| End-to-end pipelines outside a single SELECT
+| Assign ingestion, non-relational processing, training and serving to their actual owners. Mark any SQL-only slices explicitly.
+| Evaluate each end-to-end kit independently. Infrastructure and virtualization kits also have system-level gates.
+| https://github.com/timescale/tsbs[TSBS], https://github.com/ldbc/ldbc_snb_bi[SNB BI] and https://github.com/zilliztech/VectorDBBench[VectorDBBench]
+| Time buckets, graph paths and filtered nearest neighbors
+| Run a timestamped ingest and query profile, then graph analytics and a separate vector workload with exact ground truth.
+| Track lateness, graph multiplicity and vector recall at fixed k and concurrency. Use separate units from relational latency.
+|===
+
+=== Testable design decisions from the research
+
+. Prioritize SSB and JOB before adding another join strategy. In
+  https://arxiv.org/abs/2311.17293[the study of plans with and without estimates],
+  index and parallelism profiles matter. Keep them fixed within an arm.
+  Compare actual build-side bytes and candidate pairs before and after reordering.
+. https://arxiv.org/abs/2502.15181[Robust predicate transfer] motivates a
+  controlled experiment on acyclic joins. Transfer bounded key sets or ranges
+  only to unpreserved sides, measure the cost of constructing the filter and
+  recheck the join exactly. Its acyclic argument does not establish optimality
+  for a cyclic fact join. Include DS Q72 in the counterexamples.
+. https://arxiv.org/abs/2109.05877[The cardinality evaluation] motivates
+  weighting a bad estimate by its effect on execution. A 10x error before a
+  join that materializes millions of rows can dominate a larger error on a
+  tiny final group. Keep latency and physical work in the decision.
+. https://arxiv.org/abs/2004.05437[Adaptive HTAP scheduling] motivates a
+  separate concurrency test. Compare admission by estimated bytes with FIFO
+  at equal CPU, memory and storage limits. Include an isolated single-client
+  control, a burst, a steady stream and a sustained large query. Promote
+  only if small requests improve without starvation or unbounded spill.
+. No optimizer rule can depend on a benchmark name. Feed tests through the
+  same parser, scoped catalog, reader, execution controls and meter as user
+  SQL. Persist unexpected shapes as small semantic regression tests.

@@ -1,21 +1,20 @@
 """Fresh native operators with one host cache and two in-memory origins."""
 
-from collections import Counter
-from copy import deepcopy
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
 import threading
+from collections import Counter
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from cache_loopback import assignment
-
 
 # Strong validators identify a generation within one object. Distinct
 # objects may share the same validator, even at different storage endpoints.
@@ -25,7 +24,9 @@ DATA = ("/warehouse/orders/data/old.parquet", "/warehouse/orders/data/new.parque
 
 
 def objects(core, tmp, *, wide=False):
-    fixture = runpy.run_path(core / "src/test/lakehouse/fixtures/embedded_reader_fixture.py")
+    fixture = runpy.run_path(
+        core / "src/test/lakehouse/fixtures/embedded_reader_fixture.py"
+    )
     vector = json.loads(fixture["VECTOR_PATH"].read_bytes())
     # Deliberately align lengths, offsets, physical schema and snapshot. The
     # second file should still supply different values after both delete types.
@@ -42,13 +43,17 @@ def objects(core, tmp, *, wide=False):
     table = tmp / "orders"
     fixture["materialize"](vector, table, ROOT)
     base = {
-        f"/warehouse/{p.relative_to(tmp)}": p.read_bytes() for p in table.rglob("*") if p.is_file()
+        f"/warehouse/{p.relative_to(tmp)}": p.read_bytes()
+        for p in table.rglob("*")
+        if p.is_file()
     }
     # Keep the exact same metadata and manifest bytes on origin B.
     other = dict(base)
     fields = [vector["schema"][1], vector["schema"][0] | {"name": "old_score"}]
-    for name, path in zip(vector["data_files"], DATA):
-        rows = [(key, None if value is None else value + 100) for key, value in name["rows"]]
+    for name, path in zip(vector["data_files"], DATA, strict=True):
+        rows = [
+            (key, None if value is None else value + 100) for key, value in name["rows"]
+        ]
         fixture["write_parquet"](tmp / "alternate.parquet", fields, rows)
         other[path] = (tmp / "alternate.parquet").read_bytes()
     bodies = [store[path] for store in (base, other) for path in DATA]
@@ -63,6 +68,8 @@ def exercise(core, tmp, policy):
     probe = "bytes=0-2047" if policy == "prefix" else "bytes=0-0"
     scenarios = []
     observed = []
+    manifests = []
+    traffic = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -74,7 +81,11 @@ def exercise(core, tmp, policy):
         def do_GET(self):
             if self.path == "/v1/namespaces/benchmark/tables/store_sales":
                 observed.append([])
-                body = json.dumps({"metadata-location": ROOT + "/metadata/v1.metadata.json"}).encode()
+                manifests.append([])
+                traffic.append(Counter())
+                body = json.dumps(
+                    {"metadata-location": ROOT + "/metadata/v1.metadata.json"}
+                ).encode()
             elif self.path in base:
                 scenario = scenarios[len(observed) - 1]
                 store = other if self.server.server_port == port_b else base
@@ -92,6 +103,21 @@ def exercise(core, tmp, policy):
                 tag = SHARED_TAG
             check = self.headers.get("If-Match")
             request = self.headers.get("Range")
+            if self.path in base:
+                kind = (
+                    "head"
+                    if self.command == "HEAD"
+                    else ("range" if request else "whole")
+                )
+                traffic[-1][kind] += 1
+            if self.path in {
+                "/warehouse/orders/metadata/data.avro",
+                "/warehouse/orders/metadata/deletes.avro",
+            }:
+                manifests[-1].append((self.path, request, check, tag))
+                if scenario == "manifest-changed" and self.path.endswith("/data.avro"):
+                    self.send_error(412)
+                    return
             if self.path in DATA and self.command == "GET":
                 status = 206
                 if scenario == "storage-denied":
@@ -103,7 +129,9 @@ def exercise(core, tmp, policy):
                     self.send_error(status)
                     return
             if request:
-                start, end = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", request).groups())
+                start, end = map(
+                    int, re.fullmatch(r"bytes=(\d+)-(\d+)", request).groups()
+                )
                 end = min(size - 1, end)
                 body = body[start : end + 1]
             self.send_response(206 if request else 200)
@@ -114,7 +142,11 @@ def exercise(core, tmp, policy):
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
             if self.command == "GET":
-                if self.path == DATA[0] and scenario == "interrupted" and request == probe:
+                if (
+                    self.path == DATA[0]
+                    and scenario == "interrupted"
+                    and request == probe
+                ):
                     self.wfile.write(body[:1024])
                     self.close_connection = True
                     return
@@ -123,16 +155,25 @@ def exercise(core, tmp, policy):
     cases = []
     checks = []
 
-    def add(name, expected, *, catalog=None, storage=None, **changes):
-        identity = {"authority": "smoke", "binding_id": "sales", "generation": 1} | changes
+    def add(name, expected, *, catalog=None, storage=None, inventory=None, **changes):
+        identity = {
+            "authority": "smoke",
+            "binding_id": "sales",
+            "generation": 1,
+        } | changes
         case = assignment(vector, base, ROOT, catalog or port_a, **identity)
-        score = [None, None, 110, 120, 130, 140] if storage else [None, None, 10, 20, 30, 40]
+        score = (
+            [None, None, 110, 120, 130, 140]
+            if storage
+            else [None, None, 10, 20, 30, 40]
+        )
         cases.append(
             case
             | identity
             | {
                 "garage_port": storage or port_a,
                 "name": name,
+                "inventory": inventory or ("fill" if expected == "cold" else "hit"),
                 "expected": None if expected == "error" else score,
             }
         )
@@ -158,7 +199,11 @@ def exercise(core, tmp, policy):
             add(axis, "cold", **change)
             add("A", "warm")
             add(axis, "warm", **change)
-        add("grant-denied", "error")
+        add("grant-denied", "error", inventory="unchanged")
+        add("stale-schema", "error", inventory="unchanged")
+        add("manifest-changed", "error", inventory="invalidate")
+        add("B", "warm", storage=port_b)
+        add("restored-manifest", "warm", inventory="fill")
         add("A", "warm")
         add("replacement", "error")
         add("B", "warm", storage=port_b)
@@ -190,7 +235,7 @@ def exercise(core, tmp, policy):
         for server in (a, b):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            subprocess.run(
+            summary = subprocess.run(
                 [
                     "cargo",
                     "test",
@@ -202,15 +247,50 @@ def exercise(core, tmp, policy):
                     "--nocapture",
                 ],
                 check=True,
-                env=dict(os.environ, NATIVE_IDENTITY_CASES=str(path), NATIVE_IDENTITY_POLICY=policy),
+                stdout=subprocess.PIPE,
+                text=True,
+                env=dict(
+                    os.environ,
+                    NATIVE_IDENTITY_CASES=str(path),
+                    NATIVE_IDENTITY_POLICY=policy,
+                ),
             )
         finally:
             a.shutdown()
             b.shutdown()
     assert len(observed) == len(checks), (len(observed), len(checks))
-    for name, expected, actual in zip(scenarios, checks, observed):
+    meters = [
+        list(map(int, row.split(",")[1:]))
+        for row in summary.stdout.splitlines()
+        if row.startswith("meter,")
+    ]
+    expected_meters = []
+    seen = iter(traffic)
+    for i, case in enumerate(cases):
+        if case["name"] != "grant-denied":
+            calls = next(seen)
+            expected_meters.append(
+                [i, calls["whole"], calls["range"], calls["head"], calls.total()]
+            )
+    assert meters == expected_meters, (meters, expected_meters)
+    active = [case for case in cases if case["name"] != "grant-denied"]
+    for i, (case, children) in enumerate(zip(active, manifests, strict=True)):
+        names = sorted(Path(c[0]).name for c in children)
+        if case["name"] == "manifest-changed":
+            assert "data.avro" in names
+        else:
+            assert names == ["data.avro", "deletes.avro"]
+        for path, span, validator, tag in children:
+            expected = (
+                (None, None) if case["inventory"] == "fill" else ("bytes=0-0", tag)
+            )
+            assert (span, validator) == expected, (i, path, span, validator)
+    for name, expected, actual in zip(scenarios, checks, observed, strict=True):
         print(policy, name, expected, len(actual), "data GETs")
         if expected == "error":
+            if name in {"manifest-changed", "stale-schema"}:
+                assert not actual, (name, actual)
+                continue
             status = {
                 "bad-206": 206,
                 "replacement": 412,

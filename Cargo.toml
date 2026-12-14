@@ -549,6 +549,7 @@ sqlparser.workspace = true
 
 # Async recursion support
 async-recursion = "1.0"
+async-stream = { version = "0.3", optional = true }
 
 # Checksums
 crc32fast = "1.4"  # Used for SST codebook checksum
@@ -949,6 +950,8 @@ canonical-document-store = []
 
 # DataFusion SQL and compute plus pinned external readers.
 datafusion-integration = ["dep:datafusion", "dep:datafusion-common", "dep:delta_kernel", "dep:delta_kernel_default_engine", "dep:tokio-util"]
+# Opt-in qualification of native physical kernels on the shared SQL plan.
+native-sql-tiles = ["datafusion-integration", "dep:async-stream"]
 # ADR-059: in-process DuckDB OLAP engine (default OFF — adds the libduckdb C++
 # build). Enables the perf-ledger harnesses to run DuckDB in-process (io-traced,
 # same parquet/SQL) instead of the CLI subprocess. Needs the DataFusion
