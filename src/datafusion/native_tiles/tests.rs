@@ -1316,3 +1316,178 @@ async fn hidden_scale_never_affects_visibility_or_group_keys() {
     assert_eq!(out.batches[0].num_rows(), 1);
     assert_eq!(decimal_row("SELECT d/m FROM (SELECT avg(amount) FILTER(WHERE k IS NULL) m, stddev(amount) FILTER(WHERE k IS NULL) d FROM t) x").await,[None]);
 }
+
+#[tokio::test]
+async fn high_scale_division_never_loses_digits_and_fixed_width_text_cannot_be_ignored() {
+    let source = Arc::new(Source::default());
+    for sql in [
+        "SELECT 1.0/3::decimal(38,25) FROM t LIMIT 1",
+        "SELECT count(*) FROM t WHERE cast(amount AS varchar(1))='1'",
+        "SELECT 'abc'::varchar(2) FROM t",
+        "SELECT 'a'::character(3)='a  ' FROM t",
+        "SELECT cast('a' AS CHAR) FROM t",
+    ] {
+        assert!(plan(&source, sql).await.is_err(), "admitted {sql}");
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn integer_literals_are_width_stable_under_parens_and_signs() {
+    for value in ["(1)", "+1", "+(1)", "((+1))", "(-1)", "-(1)"] {
+        let sql = format!("SELECT sum({value})/2 FROM t");
+        let expected = if value.contains('-') { "-2" } else { "2" };
+        assert_eq!(
+            decimal_row(&sql).await,
+            [Some(expected.to_string())],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scale_follows_the_selected_branch_and_unconstrained_numeric_casts() {
+    for expr in [
+        "coalesce(avg(amount),0)",
+        "(avg(amount))::numeric",
+        "CASE WHEN min(amount)>0 THEN avg(amount) ELSE 1.00 END",
+        "coalesce(avg(amount) FILTER(WHERE amount>500),avg(amount))",
+        "nullif(avg(amount),1)",
+    ] {
+        let sql = format!("SELECT count(*) FROM t HAVING avg(amount)/7={expr}/7");
+        assert_eq!(decimal_row(&sql).await, [Some("5".into())], "{sql}");
+    }
+    for expr in [
+        "coalesce(avg(amount) FILTER(WHERE amount>500),7)",
+        "CASE WHEN min(amount)<0 THEN avg(amount) ELSE 7 END",
+    ] {
+        let sql = format!("SELECT {expr}/3 FROM t");
+        assert_eq!(
+            decimal_row(&sql).await,
+            [Some("2.3333333333333333".into())],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scalar_subquery_mean_does_not_multiply_twenty_four_padding_places() {
+    let sql = "SELECT count(*) FROM t WHERE amount>1.2*(SELECT avg(amount) FROM t)";
+    assert_eq!(decimal_row(sql).await, [Some("1".into())]);
+    let sql =
+        "SELECT count(*) FROM t i WHERE i.amount>0.9*(SELECT avg(j.amount) FROM t j WHERE i.k=j.k)";
+    assert_eq!(decimal_row(sql).await, [Some("3".into())]);
+    let sql = "SELECT count(*) FROM (SELECT 1.0/3 AS x FROM t) q WHERE x/7 = 1.0/3/7";
+    assert_eq!(decimal_row(sql).await, [Some("5".into())]);
+    let sql = "SELECT (SELECT avg(amount) FROM t)/7 FROM t LIMIT 1";
+    assert_eq!(decimal_row(sql).await, [Some("3.8571428571428571".into())]);
+}
+
+#[tokio::test]
+async fn exact_statistics_reject_nontransportable_inputs_and_timestamp_precision() {
+    let source = Arc::new(Source::default());
+    for sql in [
+        "SELECT avg(cast(amount AS decimal(38,25))) FROM t",
+        "SELECT timestamp '2024-01-01 00:00:00.123456789' FROM t",
+        "SELECT CAST('2024-01-01 00:00:00.123456789' AS timestamp) FROM t",
+    ] {
+        assert!(plan(&source, sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn date_subtraction_and_date_part_keep_postgres_widths() {
+    assert_eq!(
+        decimal_row("SELECT sum(date '2022-02-01'-date '2022-01-01')/2 FROM t").await,
+        [Some("77".into())]
+    );
+    assert_eq!(
+        decimal_row("SELECT date_part('year',date '1999-01-01')/2 FROM t LIMIT 1").await,
+        [Some("999.5".into())]
+    );
+}
+
+#[tokio::test]
+async fn aggregate_filter_excludes_rows_before_argument_evaluation() {
+    for sql in [
+        "SELECT sum(amount/(k-1)) FILTER (WHERE k>1) FROM t",
+        "SELECT sum(amount/(k-1)) FILTER (WHERE k>1) FROM t GROUP BY amount>0",
+    ] {
+        assert_eq!(decimal_row(sql).await, [Some("18".into())], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn concat_ws_charges_each_possible_delimiter_copy() {
+    let args = std::iter::repeat_n("k::text", 16)
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT sum(length(concat_ws(s,{args}))) FROM y");
+    let q = NativeQuery::prepare(&sql, [("y".into(), text_source(10, 1024, 10))])
+        .await
+        .unwrap();
+    assert!(
+        q.run(Limits {
+            max_bytes: 65536,
+            ..Limits::default()
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn mixed_sets_decline_before_the_outer_expression_can_use_the_left_type() {
+    let source = Arc::new(Source::default());
+    for op in ["EXCEPT", "INTERSECT", "INTERSECT ALL", "EXCEPT ALL"] {
+        let sql = format!("SELECT x/2 FROM (SELECT 1 AS x FROM t {op} SELECT 1.0 AS y FROM t) q");
+        assert!(plan(&source, &sql).await.is_err(), "{sql}");
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn display_scale_can_cross_a_join_and_a_window() {
+    for sql in [
+        "SELECT x/7 FROM (SELECT 1.0/3 x FROM t) q JOIN t b ON q.x>0 AND b.k>0 LIMIT 1",
+        "SELECT x/7 FROM (SELECT 1.0/3 x FROM t) q JOIN t b ON b.k=1 LIMIT 1",
+        "SELECT x/7 FROM (SELECT row_number() OVER(ORDER BY k) i, x FROM (SELECT k, 1.0/3 x FROM t) q) w WHERE i=1",
+    ] {
+        assert_eq!(
+            decimal_row(sql).await,
+            [Some("0.04761904761904761905".to_string())],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_window_and_grouped_numeric_results_keep_their_scale() {
+    for sql in [
+        "SELECT m/7 FROM (SELECT avg(amount) OVER() m FROM t) x LIMIT 1",
+        "SELECT m/7 FROM (SELECT avg(amount) OVER(PARTITION BY amount>0) m FROM t) x LIMIT 1",
+    ] {
+        assert_eq!(
+            decimal_row(sql).await,
+            [Some("3.8571428571428571".into())],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sum_carries_the_maximum_nonnull_scale_through_grouping_and_filters() {
+    for sql in [
+        "SELECT m/7 FROM (SELECT sum(1.0/3) OVER () AS m FROM t) q LIMIT 1",
+        "SELECT sum(1.0/3)/7 FROM t",
+        "SELECT sum(x)/7 FROM (SELECT 1.0/3 AS x FROM t) q",
+        "SELECT sum(x)/7 FROM (SELECT 1.0/3 AS x FROM t) q GROUP BY x>0",
+        "SELECT sum(1.0/3) FILTER(WHERE amount>0)/7 FROM t",
+    ] {
+        assert_eq!(
+            decimal_row(sql).await,
+            [Some("0.23809523809523809524".into())],
+            "{sql}"
+        );
+    }
+}

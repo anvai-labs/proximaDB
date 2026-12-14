@@ -11,6 +11,7 @@ use super::{
 };
 use arrow_array::{ArrayRef, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field, Fields};
+use datafusion::logical_expr::ExprSchemable;
 use datafusion::{
     common::{
         Column, DFSchema, ScalarValue,
@@ -125,47 +126,387 @@ fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan> {
     Projection::try_new(exprs, Arc::new(input)).map(LogicalPlan::Projection)
 }
 
-fn pack(mut agg: Aggregate, wanted: &Need, names: &mut Names) -> Result<(LogicalPlan, Provided)> {
-    let mut extra = Provided::new();
-    let width = agg.schema.fields().len();
-    let off = width - agg.aggr_expr.len();
-    let mut output = (0..width)
-        .map(|i| column(&agg.schema, i))
-        .collect::<Vec<_>>();
+// Aggregation and windows have the same SQL display-scale rules. A
+// statistical accumulator provides its pair in one pass. SUM carries the
+// maximum input scale over its actual non-null rows, using an identical
+// group or frame and FILTER. The private scale is never a grouping key.
+enum Companion {
+    Pair,
+    Maximum(Box<Expr>),
+}
+
+fn unalias_mut(mut e: &mut Expr) -> &mut Expr {
+    while let Expr::Alias(a) = e {
+        e = &mut a.expr;
+    }
+    e
+}
+
+fn companion(e: &mut Expr, sources: &Sources<'_>) -> Result<Option<Companion>> {
+    use datafusion::logical_expr::{WindowFunctionDefinition as W, expr_fn::when};
+    let (func, args, distinct) = match unalias_mut(e) {
+        Expr::AggregateFunction(f) => (&mut f.func, &f.params.args, f.params.distinct),
+        Expr::WindowFunction(f) => {
+            let W::AggregateUDF(func) = &mut f.fun else {
+                return Ok(None);
+            };
+            (func, &f.params.args, f.params.distinct)
+        }
+        _ => return Ok(None),
+    };
+    if func.inner().is::<Average>() {
+        let mut avg = Average::new();
+        avg.2 = Format::Pair;
+        *func = Arc::new(AggregateUDF::from(avg));
+    } else if let Some(old) = func.inner().downcast_ref::<Statistic>() {
+        let mut stat = old.clone();
+        stat.format = Format::Pair;
+        *func = Arc::new(AggregateUDF::from(stat));
+    } else if let [arg] = args.as_slice()
+        && func.name() == "sum"
+        && let Some(s) = sources.scale(arg)?
+    {
+        if distinct {
+            return Err(DataFusionError::NotImplemented(
+                "display scale of distinct derived decimals".into(),
+            ));
+        }
+        let scale = when(arg.clone().is_not_null(), s).end()?;
+        let mut maximum = unalias_mut(e).clone();
+        let max = datafusion::functions_aggregate::min_max::max_udaf();
+        match &mut maximum {
+            Expr::AggregateFunction(f) => {
+                f.func = max;
+                f.params.args = vec![scale];
+            }
+            Expr::WindowFunction(f) => {
+                f.fun = W::AggregateUDF(max);
+                f.params.args = vec![scale];
+            }
+            _ => unreachable!(),
+        }
+        return Ok(Some(Companion::Maximum(Box::new(maximum))));
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(Companion::Pair))
+}
+
+// The two node types differ only in which columns precede the new
+// expressions. Windows preserve their input, groups expose their keys.
+enum Reduction {
+    Group(Aggregate),
+    Window(datafusion::logical_expr::Window),
+}
+
+fn pack(
+    mut reduction: Reduction,
+    wanted: &Need,
+    names: &mut Names,
+) -> Result<(LogicalPlan, Provided)> {
+    let (input, exprs, schema, window) = match &mut reduction {
+        Reduction::Group(g) => (&mut g.input, &mut g.aggr_expr, &g.schema, false),
+        Reduction::Window(w) => (&mut w.input, &mut w.window_expr, &w.schema, true),
+    };
+    let width = schema.fields().len();
+    let off = width - exprs.len();
+    let mut needs = Need::new();
     for &i in wanted {
-        if i < off || agg.schema.field(i).data_type() != &OUTPUT {
+        if i >= off {
+            dependencies(&exprs[i - off], input.schema(), &mut needs)?;
+        } else if window {
+            needs.insert(i);
+        }
+    }
+    let mut arithmetic = false;
+    for e in exprs.iter() {
+        arithmetic |= arithmetic_inputs(e, input.schema(), &mut needs)?;
+    }
+    let (child, provided) = lower((**input).clone(), &needs, names)?;
+    *input = Arc::new(child);
+    let sources = Sources {
+        schema: input.schema(),
+        provided: &provided,
+    };
+    let mut output = (0..width).map(|i| column(schema, i)).collect::<Vec<_>>();
+    let mut extra = Provided::new();
+    if arithmetic {
+        for e in exprs.iter_mut() {
+            let update = rewrite(e.clone(), &sources, names)?;
+            if update.transformed {
+                *e = update.data.alias_if_changed(e.name_for_alias()?)?;
+            }
+        }
+    }
+    for &i in wanted {
+        if schema.field(i).data_type() != &OUTPUT {
             continue;
         }
-        let mut e = &mut agg.aggr_expr[i - off];
-        while let Expr::Alias(a) = e {
-            e = &mut a.expr;
-        }
-        let Expr::AggregateFunction(f) = e else {
-            continue;
-        };
-        if f.func.inner().is::<Average>() {
-            let mut avg = Average::new();
-            avg.2 = Format::Pair;
-            f.func = Arc::new(AggregateUDF::from(avg));
-        } else if let Some(old) = f.func.inner().downcast_ref::<Statistic>() {
-            let mut stat = old.clone();
-            stat.format = Format::Pair;
-            f.func = Arc::new(AggregateUDF::from(stat));
+        let display = if i < off {
+            if !window {
+                continue;
+            }
+            let Some(&j) = provided.get(&i) else { continue };
+            column(input.schema(), j)
         } else {
-            continue;
-        }
-        let (q, field) = agg.schema.qualified_field(i);
-        let source = output[i].clone();
-        output[i] =
-            get_field(source.clone(), "value").alias_qualified(q.cloned(), field.name().clone());
+            match companion(&mut exprs[i - off], &sources)? {
+                Some(Companion::Pair) => {
+                    let (q, field) = schema.qualified_field(i);
+                    let source = output[i].clone();
+                    output[i] = get_field(source.clone(), "value")
+                        .alias_qualified(q.cloned(), field.name().clone());
+                    get_field(source, "scale")
+                }
+                Some(Companion::Maximum(max)) => {
+                    let name = names.next();
+                    exprs.push(max.alias(name.clone()));
+                    Expr::Column(Column::new_unqualified(name))
+                }
+                None => continue,
+            }
+        };
         extra.insert(i, output.len());
-        output.push(get_field(source, "scale").alias(names.next()));
+        output.push(display.alias(names.next()));
     }
-    if extra.is_empty() {
-        return Ok((LogicalPlan::Aggregate(agg), extra));
+    let needs_projection = !extra.is_empty() || (window && !provided.is_empty());
+    let plan = match reduction {
+        Reduction::Group(a) => {
+            LogicalPlan::Aggregate(Aggregate::try_new(a.input, a.group_expr, a.aggr_expr)?)
+        }
+        Reduction::Window(w) => LogicalPlan::Window(datafusion::logical_expr::Window::try_new(
+            w.window_expr,
+            w.input,
+        )?),
+    };
+    if needs_projection {
+        Ok((project(plan, output)?, extra))
+    } else {
+        Ok((plan, extra))
     }
-    let rebuilt = Aggregate::try_new(agg.input, agg.group_expr, agg.aggr_expr)?;
-    Ok((project(LogicalPlan::Aggregate(rebuilt), output)?, extra))
+}
+
+pub(super) enum Display {
+    Scale(Expr),
+    Pair(Expr),
+}
+
+fn dependencies(e: &Expr, schema: &DFSchema, out: &mut Need) -> Result<()> {
+    e.apply(|part| {
+        if let Some(i) = index(part, schema) {
+            out.insert(i);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+// SQL's CASE and COALESCE return the selected value with its own
+// display scale. Keep the discriminator identical, including NULL.
+struct Sources<'a> {
+    schema: &'a DFSchema,
+    provided: &'a Provided,
+}
+
+impl Sources<'_> {
+    fn branch(&self, e: &Expr) -> Result<Expr> {
+        if let Some(s) = self.scale(e)? {
+            return Ok(s);
+        }
+        let s = match e.get_type(self.schema)? {
+            DataType::Decimal128(_, s) if (0..=SCALE).contains(&s) => s,
+            DataType::Null => 0,
+            ty if ty.is_integer() => 0,
+            _ => {
+                return Err(DataFusionError::NotImplemented(
+                    "no bounded display scale for branch".into(),
+                ));
+            }
+        };
+        Ok(Expr::Literal(
+            ScalarValue::Decimal128(Some(i128::from(s)), 2, 0),
+            None,
+        ))
+    }
+    fn scale(&self, e: &Expr) -> Result<Option<Expr>> {
+        if let Some(i) = index(e, self.schema) {
+            return Ok(self.provided.get(&i).map(|&j| column(self.schema, j)));
+        }
+        if let Expr::Alias(a) = e {
+            return self.scale(&a.expr);
+        }
+        if numeric::operands(e).is_some() {
+            return numeric::rebind(e, self.schema, |_| Ok(None), true);
+        }
+        if !matches!(e, Expr::Case(_) | Expr::ScalarFunction(_))
+            || e.get_type(self.schema)? != OUTPUT
+        {
+            return Ok(None);
+        }
+        use datafusion::logical_expr::expr::Case;
+        match e {
+            Expr::Case(c) => {
+                let mut scaled = c.clone();
+                for (_, r) in &mut scaled.when_then_expr {
+                    **r = self.branch(r)?;
+                }
+                if let Some(r) = &mut scaled.else_expr {
+                    **r = self.branch(r)?;
+                }
+                Ok(Some(Expr::Case(scaled)))
+            }
+            Expr::ScalarFunction(f) if f.name() == "coalesce" => {
+                let alternatives = f
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        Ok((
+                            Box::new(arg.clone().is_not_null()),
+                            Box::new(self.branch(arg)?),
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Some(Expr::Case(Case::new(None, alternatives, None))))
+            }
+            Expr::ScalarFunction(f)
+                if matches!(f.name(), "abs" | "nullif" | "__px_unbounded_numeric")
+                    && !f.args.is_empty() =>
+            {
+                self.scale(&f.args[0])
+            }
+            _ => Ok(None),
+        }
+    }
+    fn bind(&self, e: &Expr, names: &mut Names) -> Result<Option<Display>> {
+        if let Expr::ScalarSubquery(sq) = e
+            && sq.subquery.schema().fields().len() == 1
+            && sq.subquery.schema().field(0).data_type() == &OUTPUT
+        {
+            let (child, extra) = lower((*sq.subquery).clone(), &Need::from([0]), names)?;
+            let Some(&i) = extra.get(&0) else {
+                return Ok(None);
+            };
+            let mut sq = sq.clone();
+            let pair = datafusion::functions::core::named_struct()
+                .call(vec![
+                    datafusion::prelude::lit("value"),
+                    column(child.schema(), 0),
+                    datafusion::prelude::lit("scale"),
+                    column(child.schema(), i),
+                ])
+                .alias(names.next());
+            sq.subquery = Arc::new(project(child, vec![pair])?);
+            return Ok(Some(Display::Pair(Expr::ScalarSubquery(sq))));
+        }
+        self.scale(e).map(|s| s.map(Display::Scale))
+    }
+}
+
+// A producer's private fields go at the end. A join or window appends
+// public columns *after* those fields. Restore the exact public ordinal
+// order and expose only what the parent requested, outside join predicates.
+fn restore(
+    plan: LogicalPlan,
+    positions: Vec<usize>,
+    values: Provided,
+    wanted: &Need,
+) -> Result<(LogicalPlan, Provided)> {
+    let mut fields = positions
+        .into_iter()
+        .map(|i| column(plan.schema(), i))
+        .collect::<Vec<_>>();
+    let mut extra = Provided::new();
+    for (i, j) in values {
+        if wanted.contains(&i) {
+            extra.insert(i, fields.len());
+            fields.push(column(plan.schema(), j));
+        }
+    }
+    Ok((project(plan, fields)?, extra))
+}
+
+fn join(
+    mut join: datafusion::logical_expr::Join,
+    wanted: &Need,
+    names: &mut Names,
+) -> Result<(LogicalPlan, Provided)> {
+    let n = join.left.schema().fields().len();
+    let m = join.right.schema().fields().len();
+    let mut needs = wanted.clone();
+    let mut predicates = false;
+    for expr in join
+        .on
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .chain(join.filter.iter())
+    {
+        expr.apply(|part| {
+            if let Some(args) = numeric::operands(part) {
+                predicates = true;
+                for v in args {
+                    dependencies(v, &join.schema, &mut needs)?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    let for_left = needs.iter().filter(|i| **i < n).copied().collect();
+    let for_right = needs.iter().filter_map(|i| i.checked_sub(n)).collect();
+    let (left, l) = lower((*join.left).clone(), &for_left, names)?;
+    let (right, r) = lower((*join.right).clone(), &for_right, names)?;
+    let offset = left.schema().fields().len();
+    join.left = Arc::new(left);
+    join.right = Arc::new(right);
+    let mut plan = LogicalPlan::Join(join).recompute_schema()?;
+    if predicates {
+        let mut available = l.clone();
+        for (&i, &j) in &r {
+            available.insert(i + offset, j + offset);
+        }
+        let schema = plan.schema().clone();
+        let inputs = Sources {
+            schema: &schema,
+            provided: &available,
+        };
+        plan = plan.map_expressions(|e| rewrite(e, &inputs, names))?.data;
+    }
+    if l.is_empty() && r.is_empty() {
+        return Ok((plan, Provided::new()));
+    }
+    let mut sidecars = l;
+    for (i, j) in r {
+        sidecars.insert(i + n, j + offset);
+    }
+    restore(
+        plan,
+        (0..n).chain(offset..offset + m).collect(),
+        sidecars,
+        wanted,
+    )
+}
+
+fn arithmetic_inputs(e: &Expr, schema: &DFSchema, needs: &mut Need) -> Result<bool> {
+    let mut arithmetic = false;
+    e.apply(|part| {
+        if let Some(args) = numeric::operands(part) {
+            arithmetic = true;
+            for v in args {
+                dependencies(v, schema, needs)?;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(arithmetic)
+}
+
+fn rewrite(e: Expr, sources: &Sources<'_>, names: &mut Names) -> Result<Transformed<Expr>> {
+    e.transform_up(|e| {
+        if let Some(bound) = numeric::rebind(&e, sources.schema, |v| sources.bind(v, names), false)?
+        {
+            Ok(Transformed::yes(bound))
+        } else {
+            Ok(Transformed::no(e))
+        }
+    })
 }
 
 // Only a direct value dependency carries scale through a projection.
@@ -176,6 +517,15 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
     let plan = plan
         .map_subqueries(|p| Ok(Transformed::yes(lower(p, &Need::new(), names)?.0)))?
         .data;
+    use datafusion::logical_expr::JoinType as J;
+    let plan = match plan {
+        P::Join(j) if matches!(j.join_type, J::Inner | J::Left | J::Right | J::Full) => {
+            return join(j, wanted, names);
+        }
+        P::Window(w) => return pack(Reduction::Window(w), wanted, names),
+        P::Aggregate(a) => return pack(Reduction::Group(a), wanted, names),
+        other => other,
+    };
     if !matches!(
         &plan,
         P::Projection(_) | P::SubqueryAlias(_) | P::Filter(_) | P::Sort(_) | P::Limit(_)
@@ -183,9 +533,6 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
         let p = plan
             .map_children(|p| Ok(Transformed::yes(lower(p, &Need::new(), names)?.0)))?
             .data;
-        if let P::Aggregate(a) = p {
-            return pack(a, wanted, names);
-        }
         return Ok((p, Provided::new()));
     }
     let input = plan.inputs()[0];
@@ -193,43 +540,30 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
     let mut needs = Need::new();
     if let P::Projection(p) = &plan {
         for &i in wanted {
-            if let Some(j) = index(&p.expr[i].clone().unalias(), &schema) {
-                needs.insert(j);
-            }
+            dependencies(&p.expr[i], &schema, &mut needs)?;
         }
     } else {
         needs.extend(wanted);
     }
     let exprs = plan.expressions();
+    let mut arithmetic = false;
     for e in &exprs {
-        e.apply(|part| {
-            if let Some(args) = numeric::operands(part) {
-                needs.extend(args.iter().filter_map(|v| index(v, &schema)));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        arithmetic |= arithmetic_inputs(e, &schema, &mut needs)?;
     }
     let (child, provided) = lower(input.clone(), &needs, names)?;
-    if provided.is_empty() {
+    if provided.is_empty() && !arithmetic && wanted.is_empty() {
         return Ok((plan.with_new_exprs(exprs, vec![child])?, provided));
     }
     let extended = child.schema();
-    let lookup = |e: &Expr| {
-        index(e, &schema)
-            .and_then(|i| provided.get(&i))
-            .map(|&j| column(extended, j))
+    let sources = Sources {
+        schema: extended,
+        provided: &provided,
     };
     let mut rewritten = Vec::new();
     let projection = matches!(plan, P::Projection(_));
     for expr in exprs {
         let name = projection.then(|| expr.name_for_alias()).transpose()?;
-        let update = expr.transform_up(|e| {
-            if let Some(bound) = numeric::rebind(&e, extended, lookup, false)? {
-                Ok(Transformed::yes(bound))
-            } else {
-                Ok(Transformed::no(e))
-            }
-        })?;
+        let update = rewrite(expr, &sources, names)?;
         let mut e = update.data;
         if update.transformed
             && let Some(name) = name
@@ -242,11 +576,7 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
     if projection {
         for &i in wanted {
             let raw = rewritten[i].clone().unalias();
-            let scale = if let Some(s) = lookup(&raw) {
-                Some(s)
-            } else {
-                numeric::rebind(&raw, extended, lookup, true)?
-            };
+            let scale = sources.scale(&raw)?;
             if let Some(e) = scale {
                 extra.insert(i, rewritten.len());
                 rewritten.push(e.alias(names.next()));
@@ -280,11 +610,7 @@ pub(super) fn bind(plan: LogicalPlan) -> Result<LogicalPlan> {
             .extend(p.schema().fields().iter().map(|f| f.name().clone()));
         for expr in p.expressions() {
             expr.apply(|e| {
-                if let Some(args) = numeric::operands(e)
-                    && args
-                        .iter()
-                        .any(|a| matches!(a, Expr::Column(_) | Expr::Alias(_)))
-                {
+                if numeric::operands(e).is_some() {
                     needed = true;
                 }
                 Ok(TreeNodeRecursion::Continue)

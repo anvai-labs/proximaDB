@@ -101,6 +101,7 @@ fn decimal_input(t: &DataType) -> Option<DataType> {
 enum Step {
     Input,
     Scaled,
+    Packed,
     Divide,
     Multiply,
     Add,
@@ -134,7 +135,20 @@ impl ScalarUDFImpl for Arithmetic {
             .args
             .iter()
             .all(|v| matches!(v, ColumnarValue::Scalar(_)));
-        let arrays = ColumnarValue::values_to_arrays(&input.args)?;
+        // A scalar subquery must still return exactly one column and be
+        // evaluated once. Bring its fields back into the input stream here,
+        // preserving NULL parents introduced by an unmatched LEFT join.
+        let mut arrays = Vec::with_capacity(input.args.len());
+        for array in ColumnarValue::values_to_arrays(&input.args)? {
+            if let Some(pair) = array.as_any().downcast_ref::<arrow_array::StructArray>() {
+                if pair.num_columns() != 2 {
+                    return Err(overflow());
+                }
+                arrays.extend(pair.flatten().1);
+            } else {
+                arrays.push(array)
+            }
+        }
         let fields = arrays
             .iter()
             .map(|a| {
@@ -153,12 +167,12 @@ impl ScalarUDFImpl for Arithmetic {
             let mut values = fields.iter();
             stack.clear();
             for step in &self.code {
-                if matches!(*step, Step::Input | Step::Scaled) {
+                if matches!(*step, Step::Input | Step::Scaled | Step::Packed) {
                     let a = values.next().ok_or_else(overflow)?;
                     let mut v = a.is_valid(row).then(|| (a.value(row), a.scale()));
-                    if *step == Step::Scaled {
+                    if *step != Step::Input {
                         let d = values.next().ok_or_else(overflow)?;
-                        if a.is_valid(row) != d.is_valid(row) {
+                        if a.is_valid(row) && !d.is_valid(row) {
                             return Err(overflow());
                         }
                         if let Some((value, padded)) = v {
@@ -247,7 +261,7 @@ pub(super) fn operands(e: &Expr) -> Option<&[Expr]> {
 pub(super) fn rebind(
     e: &Expr,
     schema: &DFSchema,
-    mut find: impl FnMut(&Expr) -> Option<Expr>,
+    mut find: impl FnMut(&Expr) -> Result<Option<super::scales::Display>>,
     display: bool,
 ) -> Result<Option<Expr>> {
     let Expr::ScalarFunction(f) = e else {
@@ -261,15 +275,29 @@ pub(super) fn rebind(
     let mut operands = f.args.iter();
     let mut changed = display;
     for step in &mut code {
-        if matches!(*step, Step::Input | Step::Scaled) {
+        if matches!(*step, Step::Input | Step::Scaled | Step::Packed) {
             let arg = operands.next().ok_or_else(overflow)?;
-            args.push(arg.clone());
+            use super::scales::Display;
             if *step == Step::Scaled {
+                args.push(arg.clone());
                 args.push(operands.next().ok_or_else(overflow)?.clone());
-            } else if let Some(scale) = find(arg) {
-                args.push(scale);
-                *step = Step::Scaled;
+            } else if *step == Step::Packed {
+                args.push(arg.clone());
+            } else if let Some(mode) = find(arg)? {
+                match mode {
+                    Display::Scale(s) => {
+                        args.push(arg.clone());
+                        args.push(s);
+                        *step = Step::Scaled;
+                    }
+                    Display::Pair(pair) => {
+                        args.push(pair);
+                        *step = Step::Packed;
+                    }
+                }
                 changed = true;
+            } else {
+                args.push(arg.clone());
             }
         }
     }
@@ -353,6 +381,7 @@ fn program(schema: &DFSchema, args: Vec<Expr>, code: Vec<Step>, display: bool) -
     }
     name.extend(code.iter().map(|s| match s {
         Step::Scaled => 'p',
+        Step::Packed => 'q',
         Step::Input => 'v',
         Step::Divide => 'd',
         Step::Multiply => 'm',
@@ -411,6 +440,11 @@ impl ExprPlanner for ExactNumbers {
             return Ok(PlannerResult::Original(expr));
         }
         let (Some(l), Some(r)) = (decimal_input(&lt), decimal_input(&rt)) else {
+            if (lt.is_decimal() || lt.is_integer()) && (rt.is_decimal() || rt.is_integer()) {
+                return Err(DataFusionError::NotImplemented(
+                    "expression exceeds the native exact numeric scale".into(),
+                ));
+            }
             return Ok(PlannerResult::Original(expr));
         };
         Ok(PlannerResult::Planned(build(

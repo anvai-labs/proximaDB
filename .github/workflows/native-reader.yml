@@ -7,9 +7,19 @@ on:
       - 'integrations/anvai-reader/**'
       - 'src/datafusion/native_tiles/**'
       - 'src/datafusion/logical_lowering/**'
+      - 'src/database.rs'
+      - 'src/network/multi_server.rs'
+      - 'src/network/postgres/mod.rs'
+      - 'src/network/postgres/protocol.rs'
+      - 'src/network/postgres/protocol_tests.rs'
+      - 'src/network/postgres/relational_pipeline.rs'
+      - 'src/query/execution/datafusion_engine.rs'
+      - 'src/query/execution/mod.rs'
       - 'src/query/execution/native_published.rs'
       - 'src/network/postgres/protocol/bind_shape.rs'
       - 'scripts/bench/sql_corpus*'
+      - 'scripts/bench/test_sql_corpus.py'
+      - 'crates/horizontal/proximadb-pgwire-translator/**'
       - 'crates/query/proximadb-execution-contracts/**'
       - 'crates/query/proximadb-relational-algebra/src/lib.rs'
       - 'crates/query/proximadb-relational-planner/src/lib.rs'
@@ -22,6 +32,7 @@ on:
       - '.github/actions/rust-setup/**'
       - '.cargo/**'
       - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'rust-toolchain*'
 
 permissions:
@@ -74,6 +85,32 @@ jobs:
           cargo nextest run --locked -p proximadb --lib --features native-sql-tiles \
             --profile unit --test-threads=2 \
             -E 'test(datafusion::native_tiles) | test(datafusion::logical_lowering) | test(network::postgres::protocol::) | test(network::postgres::relational_pipeline::tests) | test(query::execution::datafusion_engine::constant_select::tests)'
+
+  qualification-host:
+    name: Link PGWire to the pinned reader and test the qualification host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: cargo
+          use-cache: 'false'
+          apt-packages: 'g++ libssl-dev pkg-config protobuf-compiler'
+      - name: Reserve swap for linking the server and reader
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-host
+          sudo chmod 600 /mnt/swapfile-host
+          sudo mkswap /mnt/swapfile-host
+          sudo swapon /mnt/swapfile-host
+      - run: cargo test --locked --manifest-path integrations/anvai-reader/qualification/native-sql/Cargo.toml
 
   local-reader:
     name: Native reader controls and published Iceberg fixture

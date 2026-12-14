@@ -87,17 +87,28 @@ pub(super) struct PublishedClauses;
 // explicit casts, ORDER/GROUP ordinals, LIMIT and frame bounds
 // alone. SUM(INT4) is BIGINT whereas SUM(BIGINT) is NUMERIC.
 fn integer_literal(value: &mut ast::Expr) {
-    let integral = match value {
-        ast::Expr::Value(v) => {
-            matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
+    let mut raw = &*value;
+    let mut negative = false;
+    loop {
+        match raw {
+            ast::Expr::Nested(inner)
+            | ast::Expr::UnaryOp {
+                op: ast::UnaryOperator::Plus,
+                expr: inner,
+            } => raw = inner,
+            ast::Expr::UnaryOp {
+                op: ast::UnaryOperator::Minus,
+                expr: inner,
+            } => {
+                negative = !negative;
+                raw = inner;
+            }
+            _ => break,
         }
-        ast::Expr::UnaryOp {
-            op: ast::UnaryOperator::Minus,
-            expr,
-        } => matches!(expr.as_ref(),ast::Expr::Value(v)
-                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
-        _ => false,
-    };
+    }
+    let integral = matches!(raw,ast::Expr::Value(v)
+       if matches!(&v.value,ast::Value::Number(s,false)
+            if s.parse::<u32>().is_ok_and(|n|n<=i32::MAX as u32+u32::from(negative))));
     if integral {
         *value = ast::Expr::Cast {
             kind: ast::CastKind::Cast,
@@ -187,6 +198,37 @@ impl VisitorMut for PublishedClauses {
             })
         }
         use ast::{DataType as T, ExactNumberInfo as E};
+        let target = match expr {
+            ast::Expr::Cast { data_type, .. } => Some(&*data_type),
+            ast::Expr::TypedString(t) => Some(&t.data_type),
+            _ => None,
+        };
+        match target {
+            Some(
+                T::Char(_)
+                | T::Character(_)
+                | T::Varchar(Some(_))
+                | T::Nvarchar(Some(_))
+                | T::CharVarying(Some(_))
+                | T::CharacterVarying(Some(_)),
+            ) => {
+                return ControlFlow::Break(
+                    "fixed or length-constrained strings require PostgreSQL typmods",
+                );
+            }
+            Some(T::Timestamp(..)) => {
+                return ControlFlow::Break(
+                    "explicit timestamp precision requires PostgreSQL rounding",
+                );
+            }
+            Some(T::Decimal(n) | T::Dec(n) | T::Numeric(n))
+                if matches!(n,E::PrecisionAndScale(p,s) if !(0..=24).contains(s) || *p>38 || s.unsigned_abs()>*p)
+                    || matches!(n,E::Precision(p) if *p>38) =>
+            {
+                return ControlFlow::Break("decimal outside the exact execution envelope");
+            }
+            _ => {}
+        }
         match expr {
             ast::Expr::Cast {
                 expr: value,
@@ -247,6 +289,15 @@ impl VisitorMut for PublishedClauses {
                 }
             }
             ast::Expr::Function(fun) => {
+                if fun.name.to_string().eq_ignore_ascii_case("date_part") {
+                    *expr = ast::Expr::Cast {
+                        kind: ast::CastKind::Cast,
+                        expr: Box::new(expr.clone()),
+                        data_type: T::DoublePrecision,
+                        format: None,
+                    };
+                    return ControlFlow::Continue(());
+                }
                 if let ast::FunctionArguments::List(list) = &mut fun.args {
                     for arg in &mut list.args {
                         if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) = arg {

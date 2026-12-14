@@ -299,6 +299,27 @@ pub(super) async fn parse_plan(
         let _ = stmt.visit(&mut sets);
     }
     let plan = state.statement_to_plan(statement).await?;
+    if query_only {
+        // This planner coerces comparison keys, but returns the left
+        // schema for INTERSECT/EXCEPT. The parent may already have chosen
+        // integer arithmetic. Decline until output coercion precedes binding.
+        plan.apply_with_subqueries(|op| {
+            if let LogicalPlan::Join(j) = op
+                && is_positional_set(j)
+                && j.left
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(j.right.schema().fields())
+                    .any(|(a, b)| a.data_type() != b.data_type())
+            {
+                return Err(DataFusionError::NotImplemented(
+                    "mixed-type INTERSECT or EXCEPT requires output coercion".into(),
+                ));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+    }
     SQLOptions::new()
         .with_allow_ddl(!query_only)
         .with_allow_dml(!query_only)

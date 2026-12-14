@@ -104,12 +104,19 @@ pub(super) fn binary(
             expr.right = expr.right.clone().cast_to(&timestamp, schema)?;
         }
     }
-    if !(left.is_signed_integer() && right.is_signed_integer()
+    let dates = op == Operator::Minus && left == &DataType::Date32 && right == left;
+    if !(dates
+        || left.is_signed_integer() && right.is_signed_integer()
         || op == Operator::Divide && (left.is_floating() || right.is_floating()))
     {
         return Ok(None);
     }
-    let ty = BinaryTypeCoercer::new(left, &op, right).get_result_type()?;
+    // PostgreSQL date - date counts days in int4, affecting SUM and division.
+    let ty = if dates {
+        DataType::Int32
+    } else {
+        BinaryTypeCoercer::new(left, &op, right).get_result_type()?
+    };
     let mut args = vec![];
     for e in [&expr.left, &expr.right] {
         args.push(e.clone().cast_to(&ty, schema)?);

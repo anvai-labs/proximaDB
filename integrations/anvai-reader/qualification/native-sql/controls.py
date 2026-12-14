@@ -11,6 +11,7 @@ from pathlib import Path
 from evidence import route, sha
 from pg_schema import connection, postgres
 from psycopg import pq
+from report import check_sql
 from runner import Server, append, fresh, port_environment, require, write_json
 
 
@@ -133,6 +134,10 @@ def agrees(case, ref, got, receipts):
         )
     if route({"rc": 0, "evidence": receipts}) != "native":
         return False
+    # Bound SQL includes typed literals. For statements without parameters
+    # the host must have completed exactly the prepared text.
+    if not case.values and not case.oids:
+        check_sql(case.sql(), receipts[0])
     if (
         "state" in ref
         or "state" in got
@@ -200,6 +205,7 @@ def revoked(server, child, conn, log):
         and route({"rc": 0, "evidence": rows}) == "native",
         "grant restoration did not recover native access",
     )
+    check_sql(case.sql(), rows[0])
     write_json(
         server.path / "revoke.json",
         {"denied": denied, "restored": success, "receipts": rows},

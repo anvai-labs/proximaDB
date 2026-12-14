@@ -8720,9 +8720,6 @@ impl PostgresProtocol {
                     .collect::<Vec<_>>();
             #[cfg(not(feature = "native-sql-tiles"))]
             let mut pinned = Vec::new();
-            if qualified && pinned.is_empty() {
-                return DescribedShape::Unknown;
-            }
             let count = if qualified { pinned.len() } else { names.len() };
             let names = if qualified { Vec::new() } else { names };
             for name in names {

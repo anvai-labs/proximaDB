@@ -44,9 +44,9 @@ pub(super) fn expression(
         return Ok(());
     }
     let rows = batch.num_rows();
-    let mut stack = vec![expr];
+    let mut stack = vec![(expr, 1usize)];
     let mut bytes = 0usize;
-    while let Some(e) = stack.pop() {
+    while let Some((e, copies)) = stack.pop() {
         if let Some(col) = e.downcast_ref::<Column>() {
             let input = batch
                 .columns()
@@ -54,7 +54,12 @@ pub(super) fn expression(
                 .ok_or_else(|| fail("expression column outside input"))?;
             if variable(input.data_type()) {
                 // Case conversion may increase the UTF-8 byte count.
-                bytes = bytes.saturating_add(input.get_buffer_memory_size().saturating_mul(3));
+                bytes = bytes.saturating_add(
+                    input
+                        .get_buffer_memory_size()
+                        .saturating_mul(3)
+                        .saturating_mul(copies),
+                );
             }
             continue;
         }
@@ -75,9 +80,23 @@ pub(super) fn expression(
                 .ok_or_else(|| fail("scalar not bound"))?;
             width = width.saturating_add(payload(&value).saturating_mul(3));
         } else {
-            stack.extend(e.children());
+            let children = e.children();
+            // A delimiter expression may be repeated for every gap. Carry
+            // the multiplier down through nested expressions without
+            // growing the traversal stack once per occurrence.
+            let delimiter = e
+                .downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>()
+                .is_some_and(|f| f.name() == "concat_ws");
+            for (i, child) in children.iter().enumerate() {
+                let uses = if delimiter && i == 0 {
+                    children.len().saturating_sub(2).max(1)
+                } else {
+                    1
+                };
+                stack.push((*child, copies.saturating_mul(uses)));
+            }
         }
-        bytes = bytes.saturating_add(rows.saturating_mul(width));
+        bytes = bytes.saturating_add(rows.saturating_mul(width).saturating_mul(copies));
     }
     hold.grow(bytes)
 }
@@ -105,6 +124,14 @@ pub(super) fn selected(column: &ArrayRef, ids: &UInt32Array) -> usize {
     variable_payload!(LargeStringArray, 8);
     variable_payload!(BinaryArray, 4);
     variable_payload!(LargeBinaryArray, 8);
+    // A single-column scalar subquery can pack a fixed-point value and
+    // its per-row display scale. Both children participate in a gather.
+    if let Some(pair) = column.as_any().downcast_ref::<arrow_array::StructArray>() {
+        return pair
+            .columns()
+            .iter()
+            .fold(bytes, |n, c| n.saturating_add(selected(c, ids)));
+    }
     match column.data_type() {
         DataType::Null | DataType::Boolean => bytes.saturating_add(n.div_ceil(8)),
         DataType::Utf8View | DataType::BinaryView => bytes

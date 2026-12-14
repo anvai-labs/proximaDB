@@ -51,6 +51,9 @@ impl AggregateUDFImpl for Average {
     fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
         match args {
             [ty] if ty.is_integer() => Ok(vec![DataType::Decimal128(20, 0)]),
+            [ty] if ty.is_decimal() && !precise(ty) => Err(DataFusionError::NotImplemented(
+                "AVG exceeds the native exact numeric scale".into(),
+            )),
             _ => ordinary_type(args, &datafusion::functions_aggregate::average::avg_udaf()),
         }
     }
@@ -199,7 +202,7 @@ impl AggregateUDFImpl for CheckedSum {
         &self,
         mut args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        let ty = wide_output(&args.expr_fields, &mut args.return_field);
+        let ty = wide_output(args.expr_fields, &mut args.return_field);
         let g = Sum::new().create_groups_accumulator(args)?;
         if let Some(t) = ty {
             Ok(Box::new(Grouped(g, Finish::Narrow(t))))
@@ -208,7 +211,7 @@ impl AggregateUDFImpl for CheckedSum {
         }
     }
     fn accumulator(&self, mut args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let ty = wide_output(&args.expr_fields, &mut args.return_field);
+        let ty = wide_output(args.expr_fields, &mut args.return_field);
         let acc = Sum::new().accumulator(args)?;
         if let Some(t) = ty {
             Ok(Box::new(Scalar(acc, Finish::Narrow(t))))
@@ -220,7 +223,7 @@ impl AggregateUDFImpl for CheckedSum {
         &self,
         mut args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        let ty = wide_output(&args.expr_fields, &mut args.return_field);
+        let ty = wide_output(args.expr_fields, &mut args.return_field);
         let acc = Sum::new().create_sliding_accumulator(args)?;
         if let Some(t) = ty {
             Ok(Box::new(Scalar(acc, Finish::Narrow(t))))

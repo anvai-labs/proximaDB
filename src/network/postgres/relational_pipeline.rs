@@ -5157,6 +5157,18 @@ pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
     if names.is_empty() {
         return None;
     }
+    if names.iter().any(|name| name.contains('.')) {
+        // Qualified names belong to regular catalog Describe unless the
+        // published host is resolving an explicit default-schema reference.
+        #[cfg(feature = "native-sql-tiles")]
+        if crate::query::execution::native_published::current().is_none()
+            || public_bare_names(&names).is_none()
+        {
+            return None;
+        }
+        #[cfg(not(feature = "native-sql-tiles"))]
+        return None;
+    }
     names.sort_unstable();
     names.dedup();
     Some(names)
@@ -8299,6 +8311,19 @@ mod tests {
         assert!(!query_reads_only_bound_relations(&parse_query(
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM timeseries_range('x', 0, 1))"
         )));
+    }
+
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn ordinary_qualified_names_keep_catalog_describe_without_a_published_host() {
+        for sql in [
+            "SELECT count(*) FROM sales.orders",
+            "SELECT k FROM public.t",
+            r#"SELECT * FROM "a.b""#,
+        ] {
+            assert!(pinned_query_table_names(sql).is_none(), "{sql}");
+        }
+        assert_eq!(pinned_query_table_names("SELECT k FROM t").unwrap(), ["t"]);
     }
 
     #[cfg(feature = "native-sql-tiles")]

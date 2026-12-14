@@ -124,7 +124,7 @@ impl AggregateUDFImpl for Statistic {
         .into())
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let Some(s) = scale(&args.expr_fields) else {
+        let Some(s) = scale(args.expr_fields) else {
             return self.ordinary.accumulator(args);
         };
         if args.is_distinct {
@@ -146,7 +146,7 @@ impl AggregateUDFImpl for Statistic {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        let Some(s) = scale(&args.expr_fields) else {
+        let Some(s) = scale(args.expr_fields) else {
             return self.ordinary.create_groups_accumulator(args);
         };
         Ok(Box::new(Moments {

@@ -72,7 +72,6 @@ pub(super) async fn reduce(
         for (expr, _) in op.group_expr().expr() {
             super::budget::expression(expr, &batch, &mut batch_work)?;
         }
-        let values = evaluate_many(&args, &batch)?;
         let predicates = op
             .filter_expr()
             .iter()
@@ -96,6 +95,28 @@ pub(super) async fn reduce(
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
+        // FILTER is a guard on argument evaluation. A masked-off row can
+        // contain a zero divisor. Keep selected values aligned with the
+        // original group IDs and still pass the mask to COUNT(*).
+        let values = if masks.iter().all(Option::is_none) {
+            evaluate_many(&args, &batch)?
+        } else {
+            batch_work.grow(batch.get_array_memory_size())?;
+            args.iter()
+                .enumerate()
+                .map(|(i, args)| {
+                    args.iter()
+                        .map(|expr| {
+                            let v = match masks[i] {
+                                Some(mask) => expr.evaluate_selection(&batch, mask)?,
+                                None => expr.evaluate(&batch)?,
+                            };
+                            v.into_array(batch.num_rows())
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         if let Some(intern) = &mut groups {
             for keys in evaluate_group_by(op.group_expr(), &batch)? {
                 state.check()?;

@@ -59,7 +59,8 @@ def port_environment(port):
         "PGSSLMODE": "disable",
         "PGCONNECT_TIMEOUT": "15",
         "LC_ALL": "C",
-        "PGPASSFILE": "/dev/null",
+        # Disable ambient password discovery, including libpq's home lookup.
+        "PGPASSFILE": "/dev/null/no-passfile",
     }
 
 
