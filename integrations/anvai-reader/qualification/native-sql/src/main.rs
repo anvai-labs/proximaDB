@@ -1,0 +1,196 @@
+//! Loopback-only, single-client test host. A fresh catalog and empty data
+//! directory are created for each run. This is never a deployment profile.
+mod local_input;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, bail};
+use local_input::{Input, load};
+use proximadb::{
+    core::{Config, config::StorageLocation},
+    database::ProximaDB,
+    datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt},
+    query::execution::native_published::{BindingError, PublishedHost},
+};
+use proximadb_catalog::CatalogTableSchema;
+use proximadb_runtime::OwnedPortIdentity;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+struct Lab {
+    inputs: BTreeMap<String, Arc<Input>>,
+    live: Arc<AtomicBool>,
+    report: Mutex<File>,
+    report_failed: AtomicBool,
+}
+
+impl PublishedHost for Lab {
+    fn bind(
+        &self,
+        who: &OwnedPortIdentity,
+        name: &str,
+        table: &CatalogTableSchema,
+    ) -> Result<Arc<dyn BoundInput>, BindingError> {
+        if !self.live.load(Ordering::Acquire)
+            || who.tenant_id.as_deref() != Some("default")
+            || who.subject.as_deref() != Some("postgres")
+        {
+            return Err(BindingError::Denied);
+        }
+        let source = self.inputs.get(name).ok_or(BindingError::Unknown)?;
+        let pin = &source.pin;
+        let mut layouts = table
+            .storage_layouts
+            .iter()
+            .filter(|l| l.properties.contains_key("iceberg_metadata_location"));
+        let layout = layouts.next().ok_or(BindingError::Stale)?;
+        if layouts.next().is_some()
+            || layout.location.as_deref() != Some(pin.published_root.as_str())
+            || layout.properties.get("iceberg_metadata_location") != Some(&pin.metadata_uri)
+        {
+            return Err(BindingError::Stale);
+        }
+        Ok(source.clone())
+    }
+
+    fn limits(&self, _: &OwnedPortIdentity) -> Limits {
+        let live = self.live.clone();
+        Limits {
+            max_bytes: 12usize << 30,
+            max_rows: 2_000_000,
+            cancelled: Arc::new(move || !live.load(Ordering::Acquire)),
+        }
+    }
+
+    fn completed(&self, _: &OwnedPortIdentity, digest: [u8; 32], r: &Receipt) {
+        use std::fmt::Write as _;
+        let mut sql = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut sql, "{b:02x}");
+        }
+        let row = json!({"route":"native","backend":"ProximaDB","sql":sql,"receipt":r});
+        let saved = self
+            .report
+            .lock()
+            .is_ok_and(|mut f| writeln!(f, "{row}").and_then(|()| f.flush()).is_ok());
+        if !saved {
+            self.report_failed.store(true, Ordering::Release);
+            self.live.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Statement {
+    suite: String,
+    id: usize,
+    sql: String,
+}
+
+// The physical explanations support investigation, never execution proof.
+// Only the native completion callback can write a receipt.
+async fn explain(path: &Path) -> Result<()> {
+    let sources = load(path, Arc::new(AtomicBool::new(true)))?;
+    for line in io::stdin().lines() {
+        let statement: Statement = serde_json::from_str(&line?)?;
+        let input = sources
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone() as Arc<dyn BoundInput>));
+        let digest = format!("{:x}", Sha256::digest(statement.sql.as_bytes()));
+        let mut row = json!({"suite":statement.suite,"id":statement.id,"sha":digest});
+        match NativeQuery::prepare(&statement.sql, input).await {
+            Ok(q) => {
+                row["schema"] = json!(
+                    q.schema()
+                        .fields()
+                        .iter()
+                        .map(|f| format!("{}:{}", f.name(), f.data_type()))
+                        .collect::<Vec<_>>()
+                );
+                row["plan"] = json!(q.explain());
+            }
+            Err(error) => row["error"] = json!(error),
+        }
+        println!("{row}");
+    }
+    Ok(())
+}
+
+async fn serve(pins: &Path, output: &Path, ports: [u16; 4]) -> Result<()> {
+    let temp = tempfile::tempdir_in(".")?;
+    let tmp = temp.path().canonicalize()?;
+    let live = Arc::new(AtomicBool::new(true));
+    let host = Arc::new(Lab {
+        inputs: load(pins, live.clone())?,
+        live: live.clone(),
+        report: Mutex::new(File::create_new(output)?),
+        report_failed: AtomicBool::new(false),
+    });
+    let mut config = Config::default();
+    config.server.bind_address = "127.0.0.1".into();
+    let [pg, rest, grpc, flight] = ports;
+    config.server.port = rest;
+    config.server.data_dir = tmp.clone();
+    config.api.rest_port = rest;
+    config.api.pg_port = Some(pg);
+    config.api.grpc_port = grpc;
+    config.api.unified_mode = false;
+    config.api.arrow_flight_port = flight;
+    config.storage.storage_locations = vec![StorageLocation {
+        url: format!("file://{}", tmp.display()),
+        ..Default::default()
+    }];
+    config.storage.wal_config.write_buffer_directory = format!("file://{}/wal", tmp.display());
+    config.storage.metadata_url = format!("file://{}/metadata", tmp.display());
+    let mut db = ProximaDB::new_with_published_host(config, host.clone()).await?;
+    db.start().await?;
+    println!("SERVER_STARTED");
+    io::stdout().flush()?;
+    tokio::task::spawn_blocking(move || {
+        for line in io::stdin().lines() {
+            match line.as_deref() {
+                Ok("off") => live.store(false, Ordering::Release),
+                Ok("on") => live.store(true, Ordering::Release),
+                _ => break,
+            }
+            println!("GRANT_CHANGED");
+            let _ = io::stdout().flush();
+        }
+        live.store(false, Ordering::Release);
+    })
+    .await?;
+    db.shutdown().await?;
+    if host.report_failed.load(Ordering::Acquire) {
+        bail!("failed to persist a completion receipt");
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 6)]
+async fn main() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [mode, pins] if mode == "--plan" => explain(Path::new(pins)).await,
+        [pins, report, pg, rest, grpc, flight] => {
+            let port = |value: &str| value.parse::<u16>().context("invalid port");
+            serve(
+                Path::new(pins),
+                Path::new(report),
+                [port(pg)?, port(rest)?, port(grpc)?, port(flight)?],
+            )
+            .await
+        }
+        _ => bail!("expected --plan PINS or PINS RECEIPTS PG REST GRPC FLIGHT"),
+    }
+}
