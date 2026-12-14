@@ -57,23 +57,31 @@ fn enumerate(input: Arc<LogicalPlan>, keys: Vec<Expr>, name: &str) -> Result<Arc
 // Windows sort using Arrow total order, while joins coalesce signed zero.
 // Normalize only the window key so a hidden number never resets within a
 // match class. Leave the user-visible values and the SQL function registry alone.
-fn partition_key(key: Expr, ty: &arrow_schema::DataType) -> Expr {
+pub(super) fn partition_key(key: Expr, ty: &arrow_schema::DataType) -> Expr {
     use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     if !has_float_leaf(ty) {
         return key;
     }
+    // The planner compares simple function implementations by pointer.
+    // Share this pure closure so multiple windows see identical sort keys.
+    static NORMALIZE: std::sync::LazyLock<datafusion::logical_expr::ScalarFunctionImplementation> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(|values| {
+                Ok(match &values[0] {
+                    ColumnarValue::Scalar(scalar) => {
+                        ColumnarValue::Scalar(scalar.clone().normalize())
+                    }
+                    ColumnarValue::Array(array) => ColumnarValue::Array(normalize_floats(array)),
+                })
+            })
+        });
     let group = create_udf(
         "__px_set_group_key",
         vec![ty.clone()],
         ty.clone(),
         Volatility::Immutable,
-        Arc::new(|values| {
-            Ok(match &values[0] {
-                ColumnarValue::Scalar(scalar) => ColumnarValue::Scalar(scalar.clone().normalize()),
-                ColumnarValue::Array(array) => ColumnarValue::Array(normalize_floats(array)),
-            })
-        }),
+        NORMALIZE.clone(),
     );
     group.call(vec![key])
 }
@@ -257,116 +265,11 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         .await
 }
 
-/// Prepare a query without invoking DDL, DML, COPY or another physical engine.
-#[cfg(feature = "native-sql-tiles")]
-pub(crate) async fn read_only_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan> {
-    parse_plan(ctx, sql, true).await
-}
-
-// This check belongs before AST lowering. A plan alone cannot distinguish
-// a lock or sample from an ordinary scan if the SQL planner discarded it.
-#[cfg(feature = "native-sql-tiles")]
-struct PublishedClauses;
-
-#[cfg(feature = "native-sql-tiles")]
-impl VisitorMut for PublishedClauses {
-    type Break = &'static str;
-
-    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
-        // The generic SQL parser starts all integer constants at Int64.
-        // PostgreSQL starts integral CASE arms at INT4 when they fit.
-        // Normalize the syntax before the common branch type is chosen:
-        // SUM(INT4) is BIGINT, whereas SUM(BIGINT) is NUMERIC. Rewriting
-        // an already bound i64 would incorrectly narrow explicit casts.
-        fn arm(value: &mut ast::Expr) {
-            let integral = match value {
-                ast::Expr::Value(v) => {
-                    matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
-                }
-                ast::Expr::UnaryOp {
-                    op: ast::UnaryOperator::Minus,
-                    expr,
-                } => matches!(expr.as_ref(),ast::Expr::Value(v)
-                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
-                _ => false,
-            };
-            if integral {
-                *value = ast::Expr::Cast {
-                    kind: ast::CastKind::Cast,
-                    expr: Box::new(value.clone()),
-                    data_type: ast::DataType::Integer(None),
-                    format: None,
-                };
-            }
-        }
-        if let ast::Expr::Case {
-            conditions,
-            else_result,
-            ..
-        } = expr
-        {
-            for branch in conditions {
-                arm(&mut branch.result);
-            }
-            if let Some(value) = else_result {
-                arm(value);
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        if !query.locks.is_empty() || query.for_clause.is_some() {
-            return ControlFlow::Break("locking and FOR clauses");
-        }
-        if !query.pipe_operators.is_empty()
-            || query.settings.is_some()
-            || query.format_clause.is_some()
-        {
-            return ControlFlow::Break("query modifiers");
-        }
-        if query
-            .fetch
-            .as_ref()
-            .is_some_and(|f| f.with_ties || f.percent)
-        {
-            return ControlFlow::Break("FETCH WITH TIES or PERCENT");
-        }
-        ControlFlow::Continue(())
-    }
-    fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<Self::Break> {
-        match table {
-            ast::TableFactor::Table {
-                sample: Some(_), ..
-            }
-            | ast::TableFactor::Derived {
-                sample: Some(_), ..
-            } => ControlFlow::Break("TABLESAMPLE"),
-            ast::TableFactor::Table {
-                args,
-                version,
-                partitions,
-                with_ordinality,
-                json_path,
-                with_hints,
-                index_hints,
-                ..
-            } if args.is_some()
-                || version.is_some()
-                || !partitions.is_empty()
-                || *with_ordinality
-                || json_path.is_some()
-                || !with_hints.is_empty()
-                || !index_hints.is_empty() =>
-            {
-                ControlFlow::Break("external table modifiers")
-            }
-            _ => ControlFlow::Continue(()),
-        }
-    }
-}
-
-async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result<LogicalPlan> {
+pub(super) async fn parse_plan(
+    ctx: &SessionContext,
+    sql: &str,
+    query_only: bool,
+) -> Result<LogicalPlan> {
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
@@ -384,7 +287,9 @@ async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result
     }
     if let Statement::Statement(stmt) = inner {
         #[cfg(feature = "native-sql-tiles")]
-        if query_only && let ControlFlow::Break(reason) = stmt.visit(&mut PublishedClauses) {
+        if query_only
+            && let ControlFlow::Break(reason) = stmt.visit(&mut super::published::PublishedClauses)
+        {
             return Err(DataFusionError::NotImplemented(format!(
                 "published SQL does not implement {reason}"
             )));

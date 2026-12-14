@@ -9,6 +9,7 @@ use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, WindowExpr,
     aggregates::AggregateExec,
     coalesce_partitions::CoalescePartitionsExec,
+    empty::EmptyExec,
     filter::FilterExec,
     joins::{CrossJoinExec, HashJoinExec},
     limit::{GlobalLimitExec, LocalLimitExec},
@@ -103,6 +104,7 @@ impl State {
 
 /// Classification is shared by preflight and the actual dispatcher.
 enum Tile<'a> {
+    Empty,
     Scalar(&'a ScalarSubqueryExec),
     Window(
         &'a Plan,
@@ -125,6 +127,9 @@ enum Tile<'a> {
 }
 
 fn classify(plan: &Plan) -> Result<Tile<'_>> {
+    if plan.downcast_ref::<EmptyExec>().is_some() {
+        return Ok(Tile::Empty);
+    }
     if let Some(p) = plan.downcast_ref::<ScalarSubqueryExec>() {
         return Ok(Tile::Scalar(p));
     }
@@ -267,6 +272,9 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
         state.check()?;
         let schema=plan.schema();
         match classify(&plan)? {
+            // Constant predicates and LIMIT 0 can remove a whole subtree.
+            // Keep the plan schema and let global aggregates finalize it.
+            Tile::Empty=>state.enter("empty"),
             Tile::Window(input,functions,order)=>{
                 state.enter("window");
                 let data=pull(input.clone(),state.clone());

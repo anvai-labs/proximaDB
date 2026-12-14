@@ -39,6 +39,9 @@ pub(super) async fn window(
         all.num_rows()
             .saturating_mul(32usize.saturating_mul(functions.len())),
     )?;
+    for key in order {
+        super::budget::expression(&key.expr, &all, &mut output)?;
+    }
     let keys = order
         .iter()
         .map(|k| k.evaluate_to_sort_column(&all))
@@ -46,6 +49,15 @@ pub(super) async fn window(
     let groups = evaluate_partition_ranges(all.num_rows(), &keys)?;
     let mut columns = all.columns().to_vec();
     for fun in functions {
+        // Only one function runs at a time. Its inputs and sort keys can
+        // expand strings even when it produces a single integer per row.
+        let mut work = state.permit();
+        for expr in fun.expressions() {
+            super::budget::expression(&expr, &all, &mut work)?;
+        }
+        for key in fun.order_by() {
+            super::budget::expression(&key.expr, &all, &mut work)?;
+        }
         let mut pieces = Vec::<ArrayRef>::new();
         for range in &groups {
             state.check()?;
@@ -53,6 +65,9 @@ pub(super) async fn window(
             let values = fun.evaluate(&view)?;
             if values.len() != range.len() {
                 return Err(fail("window produced a different row count"));
+            }
+            if values.data_type().primitive_width().is_none() {
+                output.grow(values.get_array_memory_size().saturating_mul(2))?;
             }
             pieces.push(values);
         }

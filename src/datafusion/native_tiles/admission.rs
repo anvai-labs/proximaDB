@@ -18,12 +18,14 @@ fn aggregate(name: &str, distinct: bool) -> bool {
 }
 
 fn scalar(name: &str) -> bool {
-    if name.starts_with("__px_decimal_") {
+    if name.starts_with("__px_decimal_") || name.starts_with("__px_checked_") {
         return true;
     }
     matches!(
         name,
         "__px_set_group_key"
+            | "__px_round_integer"
+            | "__px_unbounded_numeric"
             | "__px_numeric_divide"
             | "__px_scale_integer"
             | "abs"

@@ -102,6 +102,8 @@ enum Step {
     Input,
     Divide,
     Multiply,
+    Add,
+    Subtract,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -156,6 +158,19 @@ impl ScalarUDFImpl for Arithmetic {
                     (Some((x, sx)), Some((y, sy))) if *step == Step::Divide => {
                         Some(quotient(x, sx, y, sy)?)
                     }
+                    (Some((x, sx)), Some((y, sy)))
+                        if matches!(step, Step::Add | Step::Subtract) =>
+                    {
+                        let scale = sx.max(sy);
+                        let a = scale_up(i256::from_i128(x), (scale - sx) as u32)?;
+                        let b = scale_up(i256::from_i128(y), (scale - sy) as u32)?;
+                        let z = if *step == Step::Add {
+                            a.checked_add(b)
+                        } else {
+                            a.checked_sub(b)
+                        };
+                        Some((narrow(z.ok_or_else(overflow)?)?, scale))
+                    }
                     (Some((x, sx)), Some((y, sy))) => Some((
                         x.checked_mul(y).ok_or_else(overflow)?,
                         sx.checked_add(sy)
@@ -193,6 +208,41 @@ pub(super) fn divide(a: i128, sa: i8, b: i128, sb: i8) -> Result<i128> {
     pad(quotient(a, sa, b, sb)?)
 }
 
+// A padded average alone no longer contains its SQL display scale. When
+// a parent expression needs that scale, expose the same two components
+// to the arithmetic program. Both aggregates see the original FILTER,
+// partition and frame. A NULL sum on an empty set suppresses division.
+fn mean_parts(expr: &Expr) -> Option<[Expr; 2]> {
+    use datafusion::logical_expr::{AggregateUDF, WindowFunctionDefinition};
+    let functions = || {
+        [
+            Arc::new(AggregateUDF::from(super::average::CheckedSum::new())),
+            datafusion::functions_aggregate::count::count_udaf(),
+        ]
+    };
+    match expr {
+        Expr::AggregateFunction(avg)
+            if matches!(avg.func.name(), "avg" | "mean") && !avg.params.distinct =>
+        {
+            Some(functions().map(|func| {
+                let mut f = avg.clone();
+                f.func = func;
+                Expr::AggregateFunction(f)
+            }))
+        }
+        Expr::WindowFunction(avg)
+            if matches!(avg.fun.name(), "avg" | "mean") && !avg.params.distinct =>
+        {
+            Some(functions().map(|func| {
+                let mut f = avg.clone();
+                f.fun = WindowFunctionDefinition::AggregateUDF(func);
+                Expr::WindowFunction(f)
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result<Expr> {
     let mut args = Vec::new();
     let mut code = Vec::new();
@@ -202,6 +252,15 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
         {
             args.extend(f.args.iter().cloned());
             code.extend_from_slice(&inner.code);
+        } else if ty == OUTPUT
+            && let Some(parts) = mean_parts(&expr)
+        {
+            for part in parts {
+                let dtype = decimal_input(&part.get_type(schema)?).ok_or_else(overflow)?;
+                args.push(part.cast_to(&dtype, schema)?);
+                code.push(Step::Input);
+            }
+            code.push(Step::Divide);
         } else {
             args.push(expr.cast_to(&ty, schema)?);
             code.push(Step::Input);
@@ -219,6 +278,8 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
         Step::Input => 'v',
         Step::Divide => 'd',
         Step::Multiply => 'm',
+        Step::Add => 'a',
+        Step::Subtract => 's',
     }));
     let f = ScalarUDF::from(Arithmetic {
         signature: Signature::exact(types, Volatility::Immutable),
@@ -231,32 +292,51 @@ fn build(schema: &DFSchema, operands: [(Expr, DataType); 2], op: Step) -> Result
 #[derive(Debug)]
 pub(super) struct ExactNumbers;
 impl ExprPlanner for ExactNumbers {
+    fn plan_aggregate(
+        &self,
+        mut expr: datafusion::logical_expr::planner::RawAggregateExpr,
+    ) -> Result<PlannerResult<datafusion::logical_expr::planner::RawAggregateExpr>> {
+        // CAST is omitted from a default aggregate field name. Bind the
+        // literal itself so SUM(1) and SUM(1::bigint) stay distinct.
+        for value in &mut expr.args {
+            if let Expr::Cast(cast) = value
+                && cast.field.data_type() == &DataType::Int32
+                && let Expr::Literal(ScalarValue::Int64(Some(n)), _) = cast.expr.as_ref()
+                && let Ok(n) = i32::try_from(*n)
+            {
+                *value = datafusion::prelude::lit(n);
+            }
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_binary_op(
         &self,
-        expr: RawBinaryExpr,
+        mut expr: RawBinaryExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
-        let multiply = match expr.op {
-            BinaryOperator::Divide => false,
-            BinaryOperator::Multiply => true,
-            _ => return Ok(PlannerResult::Original(expr)),
-        };
         let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema)) else {
             return Ok(PlannerResult::Original(expr));
+        };
+        if let Some(checked) = super::checked::binary(&mut expr, schema, &lt, &rt)? {
+            return Ok(PlannerResult::Planned(checked));
+        }
+        let op = match expr.op {
+            BinaryOperator::Divide => Step::Divide,
+            BinaryOperator::Multiply
+                if (lt == OUTPUT && rt.is_integer()) || (rt == OUTPUT && lt.is_integer()) =>
+            {
+                Step::Multiply
+            }
+            BinaryOperator::Plus if lt == OUTPUT || rt == OUTPUT => Step::Add,
+            BinaryOperator::Minus if lt == OUTPUT || rt == OUTPUT => Step::Subtract,
+            _ => return Ok(PlannerResult::Original(expr)),
         };
         if lt.is_integer() && rt.is_integer() {
             return Ok(PlannerResult::Original(expr));
         }
-        if multiply && !((lt == OUTPUT && rt.is_integer()) || (rt == OUTPUT && lt.is_integer())) {
-            return Ok(PlannerResult::Original(expr));
-        }
         let (Some(l), Some(r)) = (decimal_input(&lt), decimal_input(&rt)) else {
             return Ok(PlannerResult::Original(expr));
-        };
-        let op = if multiply {
-            Step::Multiply
-        } else {
-            Step::Divide
         };
         Ok(PlannerResult::Planned(build(
             schema,

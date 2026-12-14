@@ -7,6 +7,8 @@
 mod admission;
 mod average;
 mod budget;
+mod casts;
+mod checked;
 mod join;
 mod join_index;
 mod join_order;
@@ -137,6 +139,9 @@ async fn lower(
         ])
         .build();
     let ctx = SessionContext::new_with_state(state);
+    for function in casts::functions() {
+        ctx.register_udf(function);
+    }
     ctx.register_udaf(datafusion::logical_expr::AggregateUDF::from(
         average::Average::new(),
     ));
@@ -153,6 +158,7 @@ async fn lower(
         }
     }
     let plan = read_only_plan(&ctx, sql).await.map_err(|e| e.to_string())?;
+    let plan = casts::bind_literals(plan).map_err(|e| e.to_string())?;
     admission::validate(&plan).map_err(|e| e.to_string())?;
     Ok((ctx, plan))
 }

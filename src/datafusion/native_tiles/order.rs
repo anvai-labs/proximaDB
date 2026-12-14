@@ -2,7 +2,7 @@
 //! contribute at most k winners. Compact periodically to bound candidate
 //! memory independently of the number of batches. Ties use the SQL keys.
 
-use super::schedule::{State, detach};
+use super::schedule::{Permit, State, detach};
 use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -27,7 +27,7 @@ pub(super) async fn sorted(
         let mut scratch = state.permit();
         let piece = if fetch.is_some_and(|k| k < b.num_rows()) {
             scratch.grow(b.get_array_memory_size().saturating_mul(2))?;
-            let top = sort_batch(&b, keys, fetch)?;
+            let top = ordered(&b, keys, fetch, &mut scratch)?;
             kept.grow(top.get_array_memory_size())?;
             top
         } else {
@@ -63,5 +63,17 @@ fn merge(
     }
     let all = concat_batches(schema, chunks)?;
     state.check()?;
-    sort_batch(&all, keys, fetch)
+    ordered(&all, keys, fetch, &mut work)
+}
+
+fn ordered(
+    input: &RecordBatch,
+    keys: &LexOrdering,
+    fetch: Option<usize>,
+    work: &mut Permit,
+) -> Result<RecordBatch> {
+    for key in keys {
+        super::budget::expression(&key.expr, input, work)?;
+    }
+    sort_batch(input, keys, fetch)
 }

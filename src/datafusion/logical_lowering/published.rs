@@ -1,0 +1,309 @@
+//! Preflight and type rules for the opt-in PostgreSQL published-table dialect.
+//! Keep syntax checks ahead of SQL lowering and normalize typed comparison
+//! keys ahead of optimization. Both protocol paths use this same entry point.
+use super::set_operations::{parse_plan, partition_key};
+use datafusion::common::tree_node::Transformed;
+use datafusion::error::Result;
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{self, Query, VisitorMut};
+use std::ops::ControlFlow;
+
+/// Prepare a query without invoking DDL, DML, COPY or another physical engine.
+pub(crate) async fn read_only_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan> {
+    normalize_order(parse_plan(ctx, sql, true).await?)
+}
+
+// An Arrow total-order key distinguishes +0 from -0. SQL orders these as
+// peers. Canonicalize only comparison keys, before the optimizer infers
+// equivalent orderings. The public payload, frame argument and field name
+// must survive, including through a dependent projection or subquery.
+fn normalize_order(plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::common::{DFSchema, float_semantics::has_float_leaf};
+    fn normalize(key: &mut Expr, schema: &DFSchema) -> Result<bool> {
+        let ty = key.get_type(schema)?;
+        if has_float_leaf(&ty)
+            && !matches!(key, Expr::ScalarFunction(f) if f.name()=="__px_set_group_key")
+        {
+            *key = partition_key(key.clone(), &ty);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    let result = plan.transform_up_with_subqueries(|mut plan| {
+        let mut changed = false;
+        match &mut plan {
+            LogicalPlan::Sort(sort) => {
+                for key in &mut sort.expr {
+                    changed |= normalize(&mut key.expr, sort.input.schema())?;
+                }
+            }
+            LogicalPlan::Window(window) => {
+                for expr in &mut window.window_expr {
+                    let original = expr.name_for_alias()?;
+                    let mut raw = &mut *expr;
+                    while let Expr::Alias(alias) = raw {
+                        raw = &mut alias.expr;
+                    }
+                    let Expr::WindowFunction(fun) = raw else {
+                        continue;
+                    };
+                    let mut updated = false;
+                    for key in &mut fun.params.partition_by {
+                        updated |= normalize(key, window.input.schema())?;
+                    }
+                    for key in &mut fun.params.order_by {
+                        updated |= normalize(&mut key.expr, window.input.schema())?;
+                    }
+                    if updated {
+                        *expr = expr.clone().alias_if_changed(original)?;
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(if changed {
+            Transformed::yes(plan)
+        } else {
+            Transformed::no(plan)
+        })
+    })?;
+    Ok(result.data)
+}
+
+// This check belongs before AST lowering. A plan alone cannot distinguish
+// a lock or sample from an ordinary scan if the SQL planner discarded it.
+pub(super) struct PublishedClauses;
+
+impl VisitorMut for PublishedClauses {
+    type Break = &'static str;
+
+    fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<Self::Break> {
+        use ast::{GroupByExpr, JoinConstraint, JoinOperator as J};
+        let (GroupByExpr::All(modifiers) | GroupByExpr::Expressions(_, modifiers)) =
+            &select.group_by;
+        if select.prewhere.is_some()
+            || !select.connect_by.is_empty()
+            || !modifiers.is_empty()
+            || !select.lateral_views.is_empty()
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || select.into.is_some()
+            || select.select_modifiers.is_some()
+            || select.value_table_mode.is_some()
+        {
+            return ControlFlow::Break("SELECT modifiers");
+        }
+        // The common planner drops right-only values of a USING key on
+        // null-extended rows. Require explicit ON and projection until a
+        // merged key plus PostgreSQL's star ordering can be represented.
+        for join in select.from.iter().flat_map(|t| &t.joins) {
+            let constraint = match &join.join_operator {
+                J::Join(c)
+                | J::Inner(c)
+                | J::Left(c)
+                | J::LeftOuter(c)
+                | J::Right(c)
+                | J::RightOuter(c)
+                | J::FullOuter(c)
+                | J::CrossJoin(c)
+                | J::Semi(c)
+                | J::LeftSemi(c)
+                | J::RightSemi(c)
+                | J::Anti(c)
+                | J::LeftAnti(c)
+                | J::RightAnti(c) => c,
+                _ => return ControlFlow::Break("specialized join"),
+            };
+            if matches!(
+                constraint,
+                JoinConstraint::Using(_) | JoinConstraint::Natural
+            ) {
+                return ControlFlow::Break("USING or NATURAL join");
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
+        fn special(name: &str, value: ast::Expr) -> ast::Expr {
+            ast::Expr::Function(ast::Function {
+                name: ast::ObjectName::from(vec![ast::Ident::new(name)]),
+                uses_odbc_syntax: false,
+                parameters: ast::FunctionArguments::None,
+                args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args: vec![ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value))],
+                    clauses: vec![],
+                }),
+                within_group: vec![],
+                filter: None,
+                null_treatment: None,
+                over: None,
+            })
+        }
+        use ast::{DataType as T, ExactNumberInfo as E};
+        match expr {
+            ast::Expr::Cast {
+                expr: value,
+                data_type: T::Numeric(E::None) | T::Decimal(E::None) | T::Dec(E::None),
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                ..
+            } => {
+                *expr = special("__px_unbounded_numeric", value.as_ref().clone());
+            }
+            ast::Expr::Cast {
+                expr: value,
+                data_type:
+                    T::Integer(_)
+                    | T::Int(_)
+                    | T::Int4(_)
+                    | T::Int2(_)
+                    | T::Int8(_)
+                    | T::SmallInt(_)
+                    | T::BigInt(_),
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                ..
+            } => {
+                // Integer literals and typed bind strings already have a
+                // lossless conversion. Keep their original display names.
+                if !matches!(value.as_ref(), ast::Expr::Value(v) if !matches!(&v.value,ast::Value::Number(n,_) if n.parse::<i64>().is_err()))
+                {
+                    **value = special("__px_round_integer", value.as_ref().clone());
+                }
+            }
+            ast::Expr::Extract { field, .. } => {
+                use ast::DateTimeField as F;
+                if !matches!(
+                    field,
+                    F::Year | F::Month | F::Day | F::Hour | F::Minute | F::Quarter | F::Week(_)
+                ) {
+                    return ControlFlow::Break("EXTRACT field without exact NUMERIC lowering");
+                }
+                *expr = ast::Expr::Cast {
+                    kind: ast::CastKind::Cast,
+                    expr: Box::new(expr.clone()),
+                    data_type: T::Decimal(E::PrecisionAndScale(20, 0)),
+                    format: None,
+                };
+            }
+            _ => {}
+        }
+        // PostgreSQL starts integer constants at INT4 when they fit.
+        // Normalize value positions before finding a common type. Leave
+        // explicit casts, ORDER/GROUP ordinals, LIMIT and frame bounds
+        // alone. SUM(INT4) is BIGINT whereas SUM(BIGINT) is NUMERIC.
+        fn arm(value: &mut ast::Expr) {
+            let integral = match value {
+                ast::Expr::Value(v) => {
+                    matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
+                }
+                ast::Expr::UnaryOp {
+                    op: ast::UnaryOperator::Minus,
+                    expr,
+                } => matches!(expr.as_ref(),ast::Expr::Value(v)
+                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
+                _ => false,
+            };
+            if integral {
+                *value = ast::Expr::Cast {
+                    kind: ast::CastKind::Cast,
+                    expr: Box::new(value.clone()),
+                    data_type: ast::DataType::Integer(None),
+                    format: None,
+                };
+            }
+        }
+        match expr {
+            ast::Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                for branch in conditions {
+                    arm(&mut branch.result);
+                }
+                if let Some(value) = else_result {
+                    arm(value);
+                }
+            }
+            ast::Expr::Function(fun) => {
+                if let ast::FunctionArguments::List(list) = &mut fun.args {
+                    for arg in &mut list.args {
+                        if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) = arg {
+                            arm(value);
+                        }
+                    }
+                }
+            }
+            ast::Expr::BinaryOp {
+                left,
+                op:
+                    ast::BinaryOperator::Plus
+                    | ast::BinaryOperator::Minus
+                    | ast::BinaryOperator::Multiply
+                    | ast::BinaryOperator::Divide
+                    | ast::BinaryOperator::Modulo,
+                right,
+            } => {
+                arm(left);
+                arm(right);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        if !query.locks.is_empty() || query.for_clause.is_some() {
+            return ControlFlow::Break("locking and FOR clauses");
+        }
+        if !query.pipe_operators.is_empty()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+        {
+            return ControlFlow::Break("query modifiers");
+        }
+        if query
+            .fetch
+            .as_ref()
+            .is_some_and(|f| f.with_ties || f.percent)
+        {
+            return ControlFlow::Break("FETCH WITH TIES or PERCENT");
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<Self::Break> {
+        match table {
+            ast::TableFactor::NestedJoin { .. } => ControlFlow::Break("parenthesized join groups"),
+            ast::TableFactor::Table {
+                sample: Some(_), ..
+            }
+            | ast::TableFactor::Derived {
+                sample: Some(_), ..
+            } => ControlFlow::Break("TABLESAMPLE"),
+            ast::TableFactor::Table {
+                args,
+                version,
+                partitions,
+                with_ordinality,
+                json_path,
+                with_hints,
+                index_hints,
+                ..
+            } if args.is_some()
+                || version.is_some()
+                || !partitions.is_empty()
+                || *with_ordinality
+                || json_path.is_some()
+                || !with_hints.is_empty()
+                || !index_hints.is_empty() =>
+            {
+                ControlFlow::Break("external table modifiers")
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
