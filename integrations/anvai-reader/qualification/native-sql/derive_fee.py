@@ -137,7 +137,7 @@ def catalog_answer(dates, addresses, returns, customers):
     }
 
 
-def snapshot_rows(pin, fields):
+def snapshot_reader(pin, fields):
     from pyiceberg.table import StaticTable
 
     uri = urlparse(pin["metadata_uri"])
@@ -150,8 +150,12 @@ def snapshot_rows(pin, fields):
     if str(table.metadata.table_uuid) != pin["table_uuid"]:
         raise ValueError("unexpected table UUID")
     scan = table.scan(snapshot_id=int(pin["snapshot_id"]), selected_fields=fields)
+    return scan.to_arrow_batch_reader()
+
+
+def snapshot_rows(pin, fields):
     count = 0
-    for batch in scan.to_arrow_batch_reader():
+    for batch in snapshot_reader(pin, fields):
         columns = [batch.column(name).to_pylist() for name in fields]
         yield from zip(*columns, strict=True)
         count += batch.num_rows
