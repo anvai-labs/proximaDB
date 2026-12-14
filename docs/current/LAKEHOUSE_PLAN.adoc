@@ -730,8 +730,10 @@ record coalesced waiters separately. Measure cold, same-statement and
 cross-statement reads. Break out LIST, HEAD, metadata and data GETs, useful
 and excess bytes and dependent waves. Verify a denied retry opens no data.
 
-*Acceptance.* Hash each SQL file. Run the 99 ProximaDB queries and the 103
-pgdatalake statements as separate suites. Record parse, bind, lowering,
+*Acceptance.* Hash each SQL file. Use the
+link:../10-quality/SQL_BENCHMARK_COVERAGE.adoc[complete SQL inventory].
+Run all 22 H queries, the 99 DS queries and the 103 pgdatalake DS
+statements as separate suites. Record parse, bind, lowering,
 planning, actual operators, output, comparator and failure stage per input.
 Run SF1 first. Correct each failing shape with a small regression and
 qualify only passing shapes for SF10. One execution per configuration with

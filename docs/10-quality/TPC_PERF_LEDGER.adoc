@@ -30,6 +30,10 @@ validation requirements.
 
 == Full open-table SQL qualification
 
+See link:SQL_BENCHMARK_COVERAGE.adoc[the complete query index and benchmark plan]
+for the fixed SQL hashes, split PostgreSQL statements, oracle rules and
+separate generated-stream requirements.
+
 Generate both suites with the DuckDB extensions for the same release. Use the
 extension's fixed parameters. The fixture contains all 22 TPC-H or 99 TPC-DS
 query IDs, each SQL file and its SHA-256, and typed Arrow IPC reference answers
