@@ -95,14 +95,29 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         .unwrap();
     };
     endpoint("http://127.0.0.1:10000");
+    let key = "s3://published-inventory/scale-1a/data/000000.parquet";
+    let mut many: serde_json::Value = serde_json::from_str(&publication).unwrap();
+    let tags = many["data_validators"].as_object_mut().unwrap();
+    let tag = tags[key].clone();
+    for i in 1..257 {
+        tags.insert(key.replace("000000", &format!("{i:06}")), tag.clone());
+    }
+    many["files"] = json!(257);
+    assert!(many.to_string().len() < 64 << 10);
     for malformed in [
         publication.replace("000000.parquet", "000001.parquet"),
         publication.replace("\"files\":1", "\"files\":2"),
         publication.replace("data_validators", "missing"),
+        publication.replace(key, &format!(r#"{key}":"duplicate","{key}"#)),
+        many.to_string(),
+        format!("{}{}", publication, " ".repeat(64 << 10)),
     ] {
         assert_ne!(publication, malformed);
         freeze(&malformed);
-        assert!(open().is_err());
+        assert!(
+            open().is_err(),
+            "accepted malformed or unbounded publication"
+        );
     }
     freeze(&publication);
     write(&fixture, format!("{publication} ")).unwrap();
@@ -118,5 +133,25 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
     assert_eq!(
         std::fs::metadata(path.join("meters.jsonl")).unwrap().len(),
         0
+    );
+    // Exactly 256 distinct keys and 64 KiB still fit. Only JSON whitespace
+    // is used for padding so the decoded evidence stays below its own cap.
+    many["data_validators"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&key.replace("000000", "000256"));
+    many["files"] = json!(256);
+    let mut boundary = many.to_string();
+    boundary.push_str(&" ".repeat((64 << 10) - boundary.len()));
+    freeze(&boundary);
+    let boundary_report = path.join("limit");
+    std::fs::create_dir(&boundary_report).unwrap();
+    assert!(
+        super::garage_input::load(
+            &args,
+            &boundary_report.join("report"),
+            Arc::new(AtomicBool::new(true))
+        )
+        .is_ok()
     );
 }

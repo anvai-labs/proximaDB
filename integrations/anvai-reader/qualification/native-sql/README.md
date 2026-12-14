@@ -70,7 +70,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 9151b93f2abd4443ddfb1eea42927470de5620e8
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 18da9cc615708f03b0ebff03b632b75334990339
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -277,8 +277,18 @@ response. No later HEAD, SQL client or cache entry supplies a tag. Keep
 the frozen publication private. Its local SHA-256 detects changes during
 this run. Hosted enrollment still requires independent authentication.
 
+The driver and loopback host limit the encoded fixture to 64 KiB before
+parsing. Both reject duplicate URIs and more than 256 data entries. The
+driver checks the original before making a negative control and bounds
+subsequent reads for digest checks. The host sets the required policy on
+each new scan with a 32 KiB limit for
+owned evidence strings. These bounds cover the measured SF10 fixture
+(123 files and 14,079 encoded bytes). They apply to this fixed test
+publication. They are separate from the inventory, range and Arrow budgets.
+Larger deployments must budget their own publications and concurrency.
+
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/9151b93f2abd4443ddfb1eea42927470de5620e8/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/18da9cc615708f03b0ebff03b632b75334990339/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable

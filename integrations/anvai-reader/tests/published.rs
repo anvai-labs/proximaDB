@@ -404,7 +404,7 @@ fn local_pruning_is_a_superset_and_never_masks_denial() {
 #[test]
 #[ignore = "run python3 tests/fixture.py <pgdatalake-checkout>"]
 fn s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory() {
-    use pgdatalake_core::published_reader::run::S3DataValidators;
+    use pgdatalake_core::published_reader::run::{S3DataValidatorLimits, S3DataValidators};
     use proximadb_execution_contracts::ExecutionOperator;
     let proof = || S3DataValidators {
         installation: "trial".into(),
@@ -433,11 +433,24 @@ fn s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory() {
     };
     let scan = new().with_data_validators(proof()).unwrap();
     assert!(scan.with_data_validators(proof()).is_err());
-    let scan = new().with_data_validators(proof()).unwrap();
-    block_on(async {
-        let mut out = scan.execute(stream::empty().boxed()).await.unwrap();
-        assert!(out.try_next().await.is_err());
-        assert!(out.next().await.is_none());
-    });
+    let limits = S3DataValidatorLimits {
+        max_files: 0,
+        max_string_bytes: 4096,
+    };
+    let required = new().require_data_validators(limits).unwrap();
+    assert!(required.require_data_validators(limits).is_err());
+    for scan in [
+        new().with_data_validators(proof()).unwrap(),
+        new().require_data_validators(limits).unwrap(),
+    ] {
+        block_on(async {
+            let mut out = scan.execute(stream::empty().boxed()).await.unwrap();
+            assert!(out.try_next().await.is_err());
+            assert!(out.next().await.is_none());
+        });
+        assert!(scan.require_data_validators(limits).is_err());
+    }
+    let scan = new();
+    drop(block_on(scan.execute(stream::empty().boxed())).unwrap());
     assert!(scan.with_data_validators(proof()).is_err());
 }

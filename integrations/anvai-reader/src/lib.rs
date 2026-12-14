@@ -19,7 +19,7 @@ use reader::published_reader::{
     catalog_run::CatalogRunBinding,
     run::{
         RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream,
-        S3DataValidators,
+        S3DataValidatorLimits, S3DataValidators,
     },
     s3_run::S3PublishedTable,
 };
@@ -36,7 +36,31 @@ type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Sen
 // Neither is shared with another attempt via a host cache owner.
 struct Admission {
     open: Open,
-    validators: Option<S3DataValidators>,
+    evidence: DataEvidence,
+}
+
+/// Enrollment policy must survive a retry even when proof recovery fails.
+/// The shared reader owns grant ordering, budget checks and identity checks.
+#[derive(Default)]
+struct DataEvidence {
+    required: Option<S3DataValidatorLimits>,
+    proof: Option<S3DataValidators>,
+}
+
+impl DataEvidence {
+    fn configured(&self) -> bool {
+        self.required.is_some() || self.proof.is_some()
+    }
+
+    fn apply(self, mut options: RunReadOptions) -> RunReadOptions {
+        if let Some(limits) = self.required {
+            options = options.require_data_validators(limits);
+        }
+        if let Some(proof) = self.proof {
+            options = options.with_data_validators(proof);
+        }
+        options
+    }
 }
 
 fn failed() -> ExecutionError {
@@ -89,9 +113,34 @@ impl AnvaiReaderScan {
             bytes: max_retained_bytes,
             admission: Mutex::new(Some(Admission {
                 open: Box::new(open),
-                validators: None,
+                evidence: DataEvidence::default(),
             })),
         })
+    }
+
+    fn evidence_mut(&mut self) -> Result<&mut DataEvidence, ExecutionError> {
+        self.admission
+            .get_mut()
+            .map_err(|_| failed())?
+            .as_mut()
+            .map(|a| &mut a.evidence)
+            .ok_or_else(failed)
+    }
+
+    /// Set from trusted enrollment on every attempt, independently of
+    /// whether the proof was recovered. Bound decoding in the host too.
+    pub fn require_data_validators(
+        mut self,
+        limits: S3DataValidatorLimits,
+    ) -> Result<Self, ExecutionError> {
+        let evidence = self.evidence_mut()?;
+        if evidence.required.is_some() {
+            return Err(ExecutionError::Schema(
+                "duplicate published data validator policy".into(),
+            ));
+        }
+        evidence.required = Some(limits);
+        Ok(self)
     }
 
     /// Bind the publication's independently authenticated strong validators
@@ -99,18 +148,13 @@ impl AnvaiReaderScan {
     /// Both catalog paths require conditional data reads, even on bypass.
     /// This option cannot be replaced or applied to directory scans.
     pub fn with_data_validators(mut self, proof: S3DataValidators) -> Result<Self, ExecutionError> {
-        let admission = self
-            .admission
-            .get_mut()
-            .map_err(|_| failed())?
-            .as_mut()
-            .ok_or_else(failed)?;
-        if admission.validators.is_some() {
+        let evidence = self.evidence_mut()?;
+        if evidence.proof.is_some() {
             return Err(ExecutionError::Schema(
                 "duplicate published data validators".into(),
             ));
         }
-        admission.validators = Some(proof);
+        evidence.proof = Some(proof);
         Ok(self)
     }
 
@@ -151,7 +195,7 @@ pub struct S3RunBinding<'a> {
 /// Restricted interface to the blocking reader. The callback cannot inject
 /// arbitrary batches. Retained Arrow buffers carry the reader's reservation.
 pub struct NativeRun {
-    validators: Option<S3DataValidators>,
+    evidence: DataEvidence,
     schema: SchemaRef,
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
@@ -196,7 +240,7 @@ impl NativeRun {
         // returning empty EOF or committing an inventory hit or fill.
         let check_schema = !self.pruning.is_empty()
             || matches!(source, ReadSource::DirectS3)
-            || (catalog && (self.validators.is_some() || self.caches.inventory.is_some()));
+            || (catalog && (self.evidence.configured() || self.caches.inventory.is_some()));
         let mut options = self
             .limits()
             .with_integer_pruning(std::mem::take(&mut self.pruning));
@@ -204,16 +248,14 @@ impl NativeRun {
             options = options.with_expected_schema(self.schema.clone());
         }
         if !catalog {
-            if self.validators.is_some() {
+            if self.evidence.configured() {
                 return Err(VisibleReadError::Unsupported(
                     "S3 data validators require an S3 catalog".into(),
                 ));
             }
             return Ok(options);
         }
-        if let Some(proof) = self.validators.take() {
-            options = options.with_data_validators(proof);
-        }
+        options = std::mem::take(&mut self.evidence).apply(options);
         if let Some(cache) = &self.caches.ranges {
             options = options.with_reader_cache(cache);
         }
@@ -355,7 +397,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             value?;
             return Err(ExecutionError::Execution("reader must be a source".into()));
         }
-        let Admission { open, validators } = self
+        let Admission { open, evidence } = self
             .admission
             .lock()
             .map_err(|_| failed())?
@@ -364,7 +406,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let (sender, requests) = mpsc::sync_channel(1);
         let cancel = ReadCancellation::default();
         let mut run = NativeRun {
-            validators,
+            evidence,
             schema: self.output_schema(),
             pruning: self.pruning.clone(),
             caches: self.caches.clone(),

@@ -41,6 +41,10 @@ class TestMeter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upload_once(client, tags, bucket, key, source)
             self.assertEqual(client.writes, 4)
+            full = {str(i): tag for i in range(256)}
+            with self.assertRaises(ValueError):
+                upload_once(client, full, bucket, key, source)
+            self.assertEqual(client.writes, 4)
 
     def test_publication_is_fixed_before_starting_any_arm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -48,7 +52,11 @@ class TestMeter(unittest.TestCase):
             path = root / "input.json"
             pin = {"pin": 1, "manifests": 5, "list_sha256": "1" * 64}
             packed = {"pin": 2, "manifests": 1, "list_sha256": "2" * 64}
-            data = {"files": 5, "layouts": [pin, packed]}
+            data = {
+                "files": 5,
+                "layouts": [pin, packed],
+                "data_validators": {str(i): "tag" for i in range(5)},
+            }
             raw = json.dumps(data).encode()
             path.write_bytes(raw)
             fixture, digest = freeze_fixture(path, root)
@@ -59,6 +67,43 @@ class TestMeter(unittest.TestCase):
             path.write_text(json.dumps({**data, "layouts": [pin, pin]}))
             with self.assertRaises(ValueError):
                 freeze_fixture(path, root)
+
+    def test_freeze_rejects_ambiguous_or_oversized_input_before_any_arm(self):
+        def publication(n):
+            return json.dumps(
+                {
+                    "files": n,
+                    "layouts": [
+                        {"pin": 1, "manifests": n, "list_sha256": "a" * 64},
+                        {"pin": 2, "manifests": 1, "list_sha256": "b" * 64},
+                    ],
+                    "data_validators": {str(i): "tag" for i in range(n)},
+                }
+            ).encode()
+
+        raw = publication(256).ljust(65536)
+        small = publication(2)
+        for bad in (
+            raw + b" ",
+            publication(257),
+            small.replace(b'"0":', b'"0": "first", "0":'),
+            small.replace(
+                b'"data_validators":', b'"data_validators": {}, "data_validators":'
+            ),
+            small.replace(b'"1": "tag"', b'"0": "tag"'),
+        ):
+            with self.subTest(size=len(bad)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "publication.json"
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    freeze_fixture(path, root)
+                self.assertFalse((root / "fixture.json").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "publication.json"
+            path.write_bytes(raw)
+            self.assertEqual(freeze_fixture(path, root)[1], sha256(raw).hexdigest())
 
     def setUp(self):
         self.sample = {

@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 9151b93f2abd4443ddfb1eea42927470de5620e8. It builds
+pins pgdatalake-core at 18da9cc615708f03b0ebff03b632b75334990339. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -147,15 +147,24 @@ the proposed Azure Blob and GCS adapters.
 
 ## Binding an S3 publication to the original files
 
-For a recorded S3 scan, a trusted host can call
-`scan.with_data_validators(proof)?` exactly once before installing the
-operator. Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+Select the policy from the trusted enrollment on **every attempt**,
+including after a restart. For mutable S3 data, call
+`scan.require_data_validators(limits)?` even if evidence recovery failed.
+Supply recovered evidence separately with `scan.with_data_validators(proof)?`.
+Each setting is single-use and either order works. Neither setting belongs
+to a cache owner. Only an enrollment that enforces immutable keys can
+omit the requirement. Never infer that policy from an absent map.
+
+Use the reader's
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/18da9cc615708f03b0ebff03b632b75334990339/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
-fresh HEAD or the cache. If a policy requires a proof and it is missing,
-decline before constructing the scan. Without a proof the host must
-guarantee immutable source keys for the life of the pin.
+fresh HEAD or the cache. Bound acquisition and decoding before building
+the map. The reader checks the live grant, required evidence, file count
+and owned string capacity before consulting inventory or fetching metadata.
+An absent map, a zero-entry map and an over-budget map are distinct.
+The per-attempt limits exclude map nodes and allocator overhead. Hosts
+must budget concurrent admissions separately.
 
 Both REST and identified direct S3 opens pass the owned map into the
 reader before pruning. The reader verifies the enrollment, generation,

@@ -10,6 +10,7 @@ import numpy as np
 from controls import toggle
 from derive_fee import snapshot_reader
 from evidence import csv_rows, route, sha
+from garage_publish import MAX_DATA_FILES, distinct_keys, read_input
 from pg_schema import connection
 from psycopg import pq
 from runner import Server, append, fresh, port_environment, psql, write_json
@@ -73,9 +74,19 @@ def validate_data(key, samples, files, ranges, cold):
     return sum(reads)
 
 
+def publication(raw):
+    fixture = json.loads(raw.decode("utf-8"), object_pairs_hook=distinct_keys)
+    tags = fixture.get("data_validators")
+    require(
+        isinstance(tags, dict) and len(tags) == fixture["files"] <= MAX_DATA_FILES,
+        "missing, incomplete or oversized Garage data proof",
+    )
+    return fixture
+
+
 def freeze_fixture(path, out):
-    raw = path.read_bytes()
-    fixture = json.loads(raw)
+    raw = read_input(path)
+    fixture = publication(raw)
     layouts = fixture["layouts"]
     require(
         len(layouts) >= 2
@@ -106,9 +117,9 @@ class GarageServer(Server):
     ):
         super().__init__(fixture, output, binary, scale, stock)
         local = output.resolve().parent / "fixture.json"
-        raw = local.read_bytes()
+        raw = read_input(local)
         require(sha256(raw).hexdigest() == digest, "changed publication")
-        f = json.loads(raw)
+        f = publication(raw)
         self.location = f"s3://published-inventory/scale-{scale}a"
         require(
             self.location == f["root"]
@@ -263,8 +274,9 @@ def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
     write_json(path, dict(fixture, data_validators=wrong))
     arm = negative / "cold"
     fresh(arm)
+    digest = sha256(read_input(path)).hexdigest()
     host = GarageServer(
-        root, arm, binary, scale, stock, folder, sha(path), layout, False, False
+        root, arm, binary, scale, stock, folder, digest, layout, False, False
     )
     sql = "select count(*) as n from sales"
     with host.running():
@@ -273,11 +285,12 @@ def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
         )
     samples = [json.loads(line) for line in host.meters.read_text().splitlines()]
     validate_mismatch(row, samples)
+    require(sha256(read_input(path)).hexdigest() == digest, "changed control input")
     write_json(
         out / "mismatch.json",
         {
             "program": sha(binary),
-            "fixture_sha256": sha(path),
+            "fixture_sha256": digest,
             "scale": scale,
             "meter": samples[0],
             "rc": row["rc"],
@@ -380,7 +393,8 @@ def run(root, folder, binary, stock, scale, out, smoke):
                     )
                     print(label, key, gets, flush=True)
             require(
-                sha(binary) == program and sha(out / "fixture.json") == digest,
+                sha(binary) == program
+                and sha256(read_input(out / "fixture.json")).hexdigest() == digest,
                 "input changed during measurement",
             )
             if smoke:
