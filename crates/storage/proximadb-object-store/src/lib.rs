@@ -472,7 +472,8 @@ impl ProximaObjectStore {
 
     /// Ordered GETs for already authorized paths, in groups of at most
     /// `min(width, 16)`. A serial read retains ordinary whole-object
-    /// behavior. Concurrent reads reject objects over [Self::SMALL_GET_BYTES].
+    /// behavior. Concurrent reads cap both the reported response size and
+    /// the collected body at [Self::SMALL_GET_BYTES].
     /// Finish every body in a group before handing control to the decoder:
     /// an idle response would consume the provider client's timeout budget.
     /// All work stays on the caller's task, including provider attribution.
@@ -519,12 +520,11 @@ impl ProximaObjectStore {
 
     async fn get_small(&self, path: &Path) -> Result<Bytes, StorageError> {
         let result = self
-            .store
-            .get(&self.full_path(path))
+            .whole_response(path)
             .await
             .map_err(|e| os_err("get", e))?;
-        // Check the actual response, including every chunk. The producer's
-        // manifest_length is only a planning hint, never a memory bound.
+        // Check every chunk. The producer's manifest_length is verified
+        // separately by the planner and cannot serve as a memory bound.
         let size = result.meta.size;
         let invalid = || StorageError::DiskIO(std::io::Error::other("invalid small GET length"));
         if size > Self::SMALL_GET_BYTES as u64 {
@@ -548,6 +548,23 @@ impl ProximaObjectStore {
         Ok(bytes.freeze())
     }
 
+    async fn whole_response(&self, path: &Path) -> object_store::Result<object_store::GetResult> {
+        let response = self.store.get(&self.full_path(path)).await?;
+        // A 206 without a Range request is not a complete object, even
+        // when its Content-Length agrees with a valid Avro prefix.
+        if response
+            .extensions
+            .get::<provider_meter::UnsolicitedS3Partial>()
+            .is_some()
+        {
+            return Err(object_store::Error::Generic {
+                store: "S3",
+                source: "unexpected partial response to a whole-object GET".into(),
+            });
+        }
+        Ok(response)
+    }
+
     /// Read body and metadata from the SAME backend GET, retaining both opaque
     /// revision fields for conditional publication. A separate HEAD then GET is
     /// not a consistent basis for a read/modify/conditional-write transition.
@@ -557,7 +574,7 @@ impl ProximaObjectStore {
     /// one full read only after the body is successfully consumed. Metadata locations retain
     /// upstream semantics; use the original caller-relative path for updates.
     pub async fn get_with_meta(&self, path: &Path) -> object_store::Result<(Bytes, ObjectMeta)> {
-        let result = self.store.get(&self.full_path(path)).await?;
+        let result = self.whole_response(path).await?;
         let meta = result.meta.clone();
         let bytes = result.bytes().await?;
         if let Some(recorder) = io_recorder() {

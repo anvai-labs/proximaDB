@@ -91,7 +91,16 @@ fn s3_connector(
     sink: &Arc<TestSink>,
     strict: bool,
 ) -> Arc<dyn ObjectStore> {
-    let opts = ProviderStoreOptions::new()
+    let opts = s3_options(connector)
+        .with_sink(sink.clone())
+        .with_strict(strict);
+    provider_store("s3://bucket", opts)
+        .expect("build s3 store")
+        .0
+}
+
+fn s3_options(connector: Arc<dyn object_store::client::HttpConnector>) -> ProviderStoreOptions {
+    ProviderStoreOptions::new()
         .with_config("aws_endpoint", S3_ENDPOINT)
         .with_config("aws_access_key_id", "k")
         .with_config("aws_secret_access_key", "s")
@@ -99,11 +108,6 @@ fn s3_connector(
         .with_config("aws_virtual_hosted_style_request", "false")
         .with_config("allow_http", "true")
         .with_connector(connector)
-        .with_sink(sink.clone())
-        .with_strict(strict);
-    provider_store("s3://bucket", opts)
-        .expect("build s3 store")
-        .0
 }
 
 fn azure(
@@ -135,11 +139,99 @@ fn owned<F: std::future::Future>(
 }
 
 #[tokio::test]
-async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
+async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_without_a_sink() {
     use futures::StreamExt;
     use object_store::client::{
         HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
     };
+
+    #[derive(Clone, Debug)]
+    struct ShortReply(HttpClient);
+    impl HttpConnector for ShortReply {
+        fn connect(&self, _: &object_store::ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+    #[async_trait::async_trait]
+    impl HttpService for ShortReply {
+        async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let whole = !req.headers().contains_key("range");
+            let mut response = self.0.execute(req).await?;
+            if whole {
+                *response.status_mut() = http::StatusCode::PARTIAL_CONTENT;
+                response
+                    .headers_mut()
+                    .insert("content-range", "bytes 0-5/65536".parse().unwrap());
+            }
+            Ok(response)
+        }
+    }
+    let fake = FakeProvider::new();
+    fake.seed("/bucket/obj", Bytes::from_static(b"prefix"));
+    let sink = Arc::new(TestSink::default());
+    let connector = Arc::new(ShortReply(fake.connect(&Default::default()).unwrap()));
+    for opts in [
+        s3_options(connector.clone())
+            .with_strict(true)
+            .with_sink(sink.clone()),
+        s3_options(connector).with_strict(false),
+    ] {
+        let (inner, path) = provider_store("s3://bucket", opts).unwrap();
+        let store = ProximaObjectStore::from_factory("s3://bucket", inner, path);
+        owned("partial", async {
+            let obj = Path::from("obj");
+            for width in [1, 4] {
+                let stream = store.get_ordered(vec![obj.clone()], width.try_into().unwrap());
+                futures::pin_mut!(stream);
+                let err = stream
+                    .next()
+                    .await
+                    .unwrap()
+                    .expect_err("partial GET returned as whole");
+                assert!(err.to_string().contains("partial"), "{err}");
+                assert!(stream.next().await.is_none());
+            }
+            assert_eq!(store.get_range(&obj, 1..4).await.unwrap(), "ref");
+        })
+        .await;
+    }
+    // Transport receipts still belong to the original caller, even if
+    // the storage layer cannot accept the response as a whole object.
+    assert_eq!(fake.received().len(), 6);
+    assert_eq!(sink.count("partial", K::Get), 2);
+    assert_eq!(sink.count("partial", K::GetRange), 1);
+}
+
+#[tokio::test]
+async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
+    use futures::StreamExt;
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody,
+        HttpService,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct HeldBody {
+        pause: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+        body: HttpResponseBody,
+    }
+    impl http_body::Body for HeldBody {
+        type Data = Bytes;
+        type Error = HttpError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, HttpError>>> {
+            let this = self.get_mut();
+            if let Some(pause) = &mut this.pause {
+                std::task::ready!(pause.as_mut().poll(cx));
+                this.pause = None;
+            }
+            Pin::new(&mut this.body).poll_frame(cx)
+        }
+    }
 
     #[derive(Debug, Clone)]
     struct Gate(HttpClient, Arc<tokio::sync::Notify>);
@@ -157,9 +249,18 @@ async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
             // This response has reached the provider but its headers
             // have not returned through the metered connector.
             let held = req.uri().path().ends_with("/held");
+            let hold_body = req.uri().path().ends_with("/body");
             let response = self.0.execute(req).await?;
             if held {
                 self.1.notified().await;
+            }
+            if hold_body {
+                return Ok(response.map(|body| {
+                    HttpResponseBody::new(HeldBody {
+                        pause: Some(Box::pin(self.1.clone().notified_owned())),
+                        body,
+                    })
+                }));
             }
             Ok(response)
         }
@@ -248,6 +349,7 @@ async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
     // same group waiting on Avro decoding. No third request starts
     // before both bodies in the first group are delivered.
     let slow = Arc::new(tokio::sync::Notify::new());
+    fake.seed("/bucket/body", Bytes::from_static(b"body"));
     let gate = Gate(fake.connect(&Default::default()).unwrap(), slow.clone());
     let direct = ProximaObjectStore::from_factory(
         "s3://bucket",
@@ -255,14 +357,17 @@ async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
         Path::ROOT,
     );
     owned("consumer", async {
-        let paths = ["second", "held", "third"].map(Path::from).to_vec();
+        let paths = ["second", "body", "third"].map(Path::from).to_vec();
         let stream = direct.get_ordered(paths, 2.try_into().unwrap());
         futures::pin_mut!(stream);
         assert!(futures::poll!(stream.next()).is_pending());
         assert_eq!(fake.received().len(), 8);
+        // Both content lengths are already metered. The pending second
+        // body must hold the first result back from the decoder.
+        assert_eq!(sink.count("consumer", K::Get), 2);
         slow.notify_one();
         assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"second");
-        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"held");
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"body");
         assert_eq!(fake.received().len(), 8);
     })
     .await;

@@ -528,11 +528,29 @@ impl Drop for PendingHead<'_> {
     }
 }
 
+/// Preserve the evidence erased by object_store's unbounded GET decoder.
+/// The HTTP layer still reports the provider's actual status and byte count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnsolicitedS3Partial;
+
+impl MeteringHttpService {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let whole = self.provider == MeteredProvider::S3
+            && req.method() == "GET"
+            && !req.headers().contains_key("range");
+        let mut response = self.inner.execute(req).await?;
+        if whole && response.status().as_u16() == 206 {
+            response.extensions_mut().insert(UnsolicitedS3Partial);
+        }
+        Ok(response)
+    }
+}
+
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let Some(sink) = self.sink.resolve() else {
-            return self.inner.execute(req).await;
+            return self.send(req).await;
         };
         let uri = req.uri();
         let request_authority = Authority::new(
@@ -590,7 +608,7 @@ impl HttpService for MeteringHttpService {
                 entry: &entry,
                 received: false,
             };
-            let response = self.inner.execute(req).await?;
+            let response = self.send(req).await?;
             pending.received = true;
             response
         };

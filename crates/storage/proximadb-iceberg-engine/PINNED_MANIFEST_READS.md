@@ -23,8 +23,10 @@ include retries, and invalid plans can terminate partway through a group.
    relative references, injected stores, local files, Azure and GCS also
    stay serial.
 4. Finish a group on the caller's task before starting Avro decoding.
-   Enforce the small-read limit on the actual object size and check
-   collected bytes against that size. A response exceeding the small
+   Enforce the small-read limit on the reported response length and
+   on collected bytes. Require both lengths to match. Factory S3 whole
+   reads reject an unsolicited HTTP 206, even with metering disabled.
+   Explicit range reads retain their usual semantics. A response exceeding the small
    budget fails the concurrent plan. At most 128 KiB of raw manifest
    bodies accumulate per production group. This excludes transport
    buffers, the manifest list and decoded structures.
