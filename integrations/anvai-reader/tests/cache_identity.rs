@@ -2,8 +2,9 @@
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
-use pgdatalake_core::{
-    ReaderCache,
+use proximadb_anvai_reader::AnvaiReaderScan;
+use proximadb_anvai_reader::reader::{
+    ReaderCache, ValidationProbe,
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
         PublishedTable, PublishedTableConfig, S3RequestMeter, StorageCredentials, VisibleReadError,
@@ -11,7 +12,6 @@ use pgdatalake_core::{
         run::{RecordedRun, RunAccess},
     },
 };
-use proximadb_anvai_reader::AnvaiReaderScan;
 use proximadb_execution_contracts::Pipeline;
 use std::sync::Arc;
 
@@ -95,7 +95,10 @@ fn independent_operators_revalidate_cached_files() {
     let bytes = std::fs::read(std::env::var_os("NATIVE_IDENTITY_CASES").unwrap()).unwrap();
     let cases: Vec<Attempt> = serde_json::from_slice(&bytes).unwrap();
     let cache = match std::env::var("NATIVE_IDENTITY_POLICY").unwrap().as_str() {
-        "hot" => ReaderCache::new(1 << 20, 0),
+        "hot" | "wide-default" => ReaderCache::new(1 << 20, 0),
+        "prefix" | "small-prefix" => {
+            ReaderCache::new_with_probe(1 << 20, 0, ValidationProbe::Prefix2KiB)
+        }
         "pressure" => ReaderCache::new(6 << 10, 0),
         "spill" => ReaderCache::new(6 << 10, 1 << 20),
         _ => panic!("unknown cache policy"),

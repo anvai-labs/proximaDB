@@ -24,12 +24,16 @@ ROOT = "s3://warehouse/orders"
 DATA = ("/warehouse/orders/data/old.parquet", "/warehouse/orders/data/new.parquet")
 
 
-def objects(core, tmp):
+def objects(core, tmp, *, wide=False):
     fixture = runpy.run_path(core / "src/test/lakehouse/fixtures/embedded_reader_fixture.py")
     vector = json.loads(fixture["VECTOR_PATH"].read_bytes())
     # Deliberately align lengths, offsets, physical schema and snapshot. The
     # second file should still supply different values after both delete types.
     first, second = vector["data_files"]
+    if wide:
+        # Pad a position-deleted row so that a prefix check cannot consume
+        # a whole object. Keep the live values and both file sizes aligned.
+        first["rows"][1][0] = "position" * 450
     second.update(deepcopy(first) | {"id": second["id"]})
     for row in second["rows"]:
         if row[1] is not None:
@@ -49,11 +53,14 @@ def objects(core, tmp):
         other[path] = (tmp / "alternate.parquet").read_bytes()
     bodies = [store[path] for store in (base, other) for path in DATA]
     assert len(set(map(len, bodies))) == 1 and len(set(bodies)) == 4
+    assert all((len(body) > 2048) == wide for body in bodies)
     return vector, base, other
 
 
 def exercise(core, tmp, policy):
-    vector, base, other = objects(core, tmp)
+    wide = policy in ("prefix", "wide-default")
+    vector, base, other = objects(core, tmp, wide=wide)
+    probe = "bytes=0-2047" if policy == "prefix" else "bytes=0-0"
     scenarios = []
     observed = []
 
@@ -107,6 +114,10 @@ def exercise(core, tmp, policy):
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
             if self.command == "GET":
+                if self.path == DATA[0] and scenario == "interrupted" and request == probe:
+                    self.wfile.write(body[:1024])
+                    self.close_connection = True
+                    return
                 self.wfile.write(body)
 
     cases = []
@@ -160,6 +171,14 @@ def exercise(core, tmp, policy):
         add("B", "warm", storage=port_b)
         add("restored", "partial")
         add("A", "warm")
+        if policy == "prefix":
+            add("interrupted", "error")
+            add("B", "warm", storage=port_b)
+            add("restored", "partial")
+        if policy in ("wide-default", "small-prefix"):
+            # Isolate file size from opt-in. Both controls must validate
+            # the two warm origins using one byte each.
+            cases, scenarios, checks = cases[:4], scenarios[:4], checks[:4]
         if policy == "pressure":
             # A, B, A, B cannot all stay resident. Prove that the spill
             # pass below really does need the second tier on this layout.
@@ -192,20 +211,26 @@ def exercise(core, tmp, policy):
     for name, expected, actual in zip(scenarios, checks, observed):
         print(policy, name, expected, len(actual), "data GETs")
         if expected == "error":
-            status = {"bad-206": 206, "replacement": 412, "storage-denied": 403}[name]
-            assert actual == [(DATA[0], "bytes=0-0", SHARED_TAG, status)], (name, actual)
+            status = {
+                "bad-206": 206,
+                "replacement": 412,
+                "storage-denied": 403,
+                "interrupted": 206,
+            }[name]
+            assert actual == [(DATA[0], probe, SHARED_TAG, status)], (name, actual)
             continue
         counts = Counter(event[0] for event in actual)
         assert set(counts) == set(DATA), (name, actual)
         for path in DATA:
             requests = [e[1:] for e in actual if e[0] == path]
             if expected == "warm" or (expected == "partial" and path == DATA[1]):
-                assert requests == [("bytes=0-0", SHARED_TAG, 206)], (name, actual)
+                assert requests == [(probe, SHARED_TAG, 206)], (name, actual)
             else:
                 assert len(requests) > 1 and not requests[0][1], (name, actual)
 
 
 if __name__ == "__main__":
-    for policy in ["hot", "pressure", "spill"] if "--tiers" in sys.argv else ["hot"]:
+    tiers = ["hot", "pressure", "spill", "wide-default", "small-prefix", "prefix"]
+    for policy in tiers if "--tiers" in sys.argv else ["hot"]:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(sys.argv[1]).resolve(), Path(tmp), policy)

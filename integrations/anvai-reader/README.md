@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 8986bce8cc959d59bbd67d0ae888ebf49b780230. It builds
+pins pgdatalake-core at 13cdc52e0fdb3215cf5455e82dfc822e036450be. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -136,6 +136,15 @@ not share it across principals. Each fresh scan still verifies the assignment,
 grant, snapshot, deletes and storage access. The optional handle is passed
 only to the REST/S3 catalog path. Linux directory scans are unchanged.
 
+The default owner validates a warm Parquet data file with one conditional byte. Hosts
+that have measured high latency for tiny ranges can opt in per owner with
+`reader::ReaderCache::new_with_probe(memory_bytes, disk_bytes, reader::ValidationProbe::Prefix2KiB)`.
+This requests bytes 0 through 2047 only on data files larger than 2 KiB.
+Smaller data files retain the one-byte check. The option leaves metadata
+and delete reads unchanged. A warm data file still needs a complete
+matching response. This option adds up to 2047 bytes per validation
+and saves no requests.
+
 Run `python3 tests/cache_loopback.py /path/to/pgdatalake` with the same
 checkout used by Cargo. It runs the metered catalog adapter on a disposable
 loopback fixture with a 1 MiB memory budget and no spill. Two independent
@@ -162,6 +171,13 @@ Identical paths from different storage endpoints must retain their own
 values across eviction and promotion. Only the file whose conditional
 read failed should need refilling. Failure of this check can also mean
 the temporary filesystem declined disk admission.
+
+The same profile checks the default on padded files, the prefix option
+on small files and the prefix option on padded files. Only the third
+combination can request a wider validation range. A connection
+closing halfway through a 206 response must stop that scan after one
+attempt. The other origin must stay warm, and the next successful scan
+must refill only the affected file.
 
 The cache key belongs to the pinned reader. Do not key a second cache
 by block number, file basename, query ID or local plan ID here. A new

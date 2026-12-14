@@ -137,7 +137,7 @@ pub enum ProviderStatusClass {
     Redirect,
     ClientError,
     ServerError,
-    /// The request never produced a response head.
+    /// The connector failed or was cancelled before receiving a response head.
     Transport,
 }
 
@@ -510,11 +510,50 @@ struct MeteringHttpService {
     strict: bool,
 }
 
+/// Once dispatched, a transport attempt still counts if its caller drops
+/// the future before the response head (e.g. a sibling manifest failed).
+/// Use the owner captured at dispatch, even if the cancelling task differs.
+struct PendingHead<'a> {
+    sink: &'a dyn ProviderMeterSink,
+    attribution: &'a MeterAttribution,
+    entry: &'a ProviderRequestEntry,
+    received: bool,
+}
+
+impl Drop for PendingHead<'_> {
+    fn drop(&mut self) {
+        if !self.received {
+            self.sink.record(self.attribution, self.entry);
+        }
+    }
+}
+
+/// Preserve the evidence erased by object_store's unbounded GET decoder.
+/// The HTTP layer still reports the provider's actual status and byte count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnsolicitedS3Partial;
+
+impl MeteringHttpService {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let whole = self.provider == MeteredProvider::S3
+            && req.method() == "GET"
+            && !req.headers().contains_key("range");
+        let mut response = self.inner.execute(req).await?;
+        if whole
+            && (response.status().as_u16() == 206
+                || response.headers().contains_key("content-range"))
+        {
+            response.extensions_mut().insert(UnsolicitedS3Partial);
+        }
+        Ok(response)
+    }
+}
+
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let Some(sink) = self.sink.resolve() else {
-            return self.inner.execute(req).await;
+            return self.send(req).await;
         };
         let uri = req.uri();
         let request_authority = Authority::new(
@@ -565,12 +604,16 @@ impl HttpService for MeteringHttpService {
             bytes_in: 0,
             tier,
         };
-        let response = match self.inner.execute(req).await {
-            Ok(response) => response,
-            Err(e) => {
-                sink.record(&attribution, &entry);
-                return Err(e);
-            }
+        let response = {
+            let mut pending = PendingHead {
+                sink: sink.as_ref(),
+                attribution: &attribution,
+                entry: &entry,
+                received: false,
+            };
+            let response = self.send(req).await?;
+            pending.received = true;
+            response
         };
         entry.status = ProviderStatusClass::from_status(response.status().as_u16());
         // A HEAD response's Content-Length describes the object, not bytes sent.

@@ -1705,7 +1705,7 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=8986bce8cc959d59bbd67d0ae888ebf49b780230#8986bce8cc959d59bbd67d0ae888ebf49b780230"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=13cdc52e0fdb3215cf5455e82dfc822e036450be#13cdc52e0fdb3215cf5455e82dfc822e036450be"
 dependencies = [
  "apache-avro",
  "arrow",

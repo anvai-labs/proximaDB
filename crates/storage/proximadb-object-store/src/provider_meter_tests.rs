@@ -83,19 +83,31 @@ const S3_ENDPOINT: &str = "http://fake-s3.local:9000";
 const AZURE_ENDPOINT: &str = "http://fake-azure.local:10000";
 
 fn s3(fake: &FakeProvider, sink: &Arc<TestSink>, strict: bool) -> Arc<dyn ObjectStore> {
-    let opts = ProviderStoreOptions::new()
+    s3_connector(Arc::new(fake.clone()), sink, strict)
+}
+
+fn s3_connector(
+    connector: Arc<dyn object_store::client::HttpConnector>,
+    sink: &Arc<TestSink>,
+    strict: bool,
+) -> Arc<dyn ObjectStore> {
+    let opts = s3_options(connector)
+        .with_sink(sink.clone())
+        .with_strict(strict);
+    provider_store("s3://bucket", opts)
+        .expect("build s3 store")
+        .0
+}
+
+fn s3_options(connector: Arc<dyn object_store::client::HttpConnector>) -> ProviderStoreOptions {
+    ProviderStoreOptions::new()
         .with_config("aws_endpoint", S3_ENDPOINT)
         .with_config("aws_access_key_id", "k")
         .with_config("aws_secret_access_key", "s")
         .with_config("aws_region", "us-east-1")
         .with_config("aws_virtual_hosted_style_request", "false")
         .with_config("allow_http", "true")
-        .with_connector(Arc::new(fake.clone()))
-        .with_sink(sink.clone())
-        .with_strict(strict);
-    provider_store("s3://bucket", opts)
-        .expect("build s3 store")
-        .0
+        .with_connector(connector)
 }
 
 fn azure(
@@ -124,6 +136,319 @@ fn owned<F: std::future::Future>(
     fut: F,
 ) -> tokio::task::futures::TaskLocalFuture<Arc<String>, F> {
     OWNER.scope(Arc::new(name.to_string()), fut)
+}
+
+#[tokio::test]
+async fn ordered_s3_whole_get_rejects_unsolicited_partial_responses_with_or_without_a_sink() {
+    use futures::StreamExt;
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+    };
+
+    #[derive(Clone, Debug)]
+    struct ShortReply(HttpClient);
+    impl HttpConnector for ShortReply {
+        fn connect(&self, _: &object_store::ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+    #[async_trait::async_trait]
+    impl HttpService for ShortReply {
+        async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let whole = !req.headers().contains_key("range");
+            let header_only = req.uri().path().ends_with("/header");
+            let status_only = req.uri().path().ends_with("/status");
+            let mut response = self.0.execute(req).await?;
+            if whole && !header_only {
+                *response.status_mut() = http::StatusCode::PARTIAL_CONTENT;
+            }
+            if whole && !status_only {
+                response
+                    .headers_mut()
+                    .insert("content-range", "bytes 0-5/65536".parse().unwrap());
+            }
+            Ok(response)
+        }
+    }
+    let fake = FakeProvider::new();
+    for name in ["obj", "header", "status"] {
+        fake.seed(&format!("/bucket/{name}"), Bytes::from_static(b"prefix"));
+    }
+    let sink = Arc::new(TestSink::default());
+    let connector = Arc::new(ShortReply(fake.connect(&Default::default()).unwrap()));
+    for opts in [
+        s3_options(connector.clone())
+            .with_strict(true)
+            .with_sink(sink.clone()),
+        s3_options(connector).with_strict(false),
+    ] {
+        let (inner, path) = provider_store("s3://bucket", opts).unwrap();
+        let store = ProximaObjectStore::from_factory("s3://bucket", inner, path);
+        owned("partial", async {
+            for (name, width) in ["obj", "header", "status"]
+                .into_iter()
+                .flat_map(|name| [1, 4].map(|w| (name, w)))
+            {
+                let stream = store.get_ordered(vec![Path::from(name)], width.try_into().unwrap());
+                futures::pin_mut!(stream);
+                let err = stream
+                    .next()
+                    .await
+                    .unwrap()
+                    .expect_err("partial GET returned as whole");
+                assert!(err.to_string().contains("partial"), "{err}");
+                assert!(stream.next().await.is_none());
+            }
+            assert_eq!(
+                store.get_range(&Path::from("obj"), 1..4).await.unwrap(),
+                "ref"
+            );
+        })
+        .await;
+    }
+    // Transport receipts still belong to the original caller, even if
+    // the storage layer cannot accept the response as a whole object.
+    assert_eq!(fake.received().len(), 14);
+    assert_eq!(sink.count("partial", K::Get), 6);
+    assert_eq!(sink.count("partial", K::GetRange), 1);
+}
+
+#[tokio::test]
+async fn ordered_get_overlaps_headers_preserving_order_and_owner() {
+    use futures::StreamExt;
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody,
+        HttpService,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct HeldBody {
+        pause: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+        body: HttpResponseBody,
+    }
+    impl http_body::Body for HeldBody {
+        type Data = Bytes;
+        type Error = HttpError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, HttpError>>> {
+            let this = self.get_mut();
+            if let Some(pause) = &mut this.pause {
+                std::task::ready!(pause.as_mut().poll(cx));
+                this.pause = None;
+            }
+            Pin::new(&mut this.body).poll_frame(cx)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct Gate(HttpClient, Arc<tokio::sync::Notify>);
+    impl HttpConnector for Gate {
+        fn connect(&self, _: &object_store::ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+    #[async_trait::async_trait]
+    impl HttpService for Gate {
+        async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            if req.uri().path().ends_with("/first") {
+                self.1.notified().await;
+            }
+            // This response has reached the provider but its headers
+            // have not returned through the metered connector.
+            let held = req.uri().path().ends_with("/held");
+            let hold_body = req.uri().path().ends_with("/body");
+            let response = self.0.execute(req).await?;
+            if held {
+                self.1.notified().await;
+            }
+            if hold_body {
+                return Ok(response.map(|body| {
+                    HttpResponseBody::new(HeldBody {
+                        pause: Some(Box::pin(self.1.clone().notified_owned())),
+                        body,
+                    })
+                }));
+            }
+            Ok(response)
+        }
+    }
+    let fake = FakeProvider::new();
+    let keys = ["first", "second", "third", "fourth"];
+    for key in keys {
+        fake.seed(
+            &format!("/bucket/{key}"),
+            Bytes::from_static(key.as_bytes()),
+        );
+    }
+    let release = Arc::new(tokio::sync::Notify::new());
+    let connector = Gate(fake.connect(&Default::default()).unwrap(), release.clone());
+    // An injected handle can limit open bodies, even when it identifies
+    // as S3. It must stay serial. Dropping a pending first call must never
+    // release work for the following paths.
+    let injected_sink = Arc::new(TestSink::default());
+    let injected = ProximaObjectStore::new(s3_connector(
+        Arc::new(connector.clone()),
+        &injected_sink,
+        true,
+    ));
+    owned("injected", async {
+        let stream = injected.get_ordered(keys.map(Path::from).to_vec(), 4.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert!(futures::poll!(stream.next()).is_pending());
+    })
+    .await;
+    tokio::task::yield_now().await;
+    assert!(fake.received().is_empty());
+    let sink = Arc::new(TestSink::default());
+    let store = ProximaObjectStore::from_factory(
+        "s3://bucket",
+        s3_connector(Arc::new(connector), &sink, true),
+        Path::ROOT,
+    );
+    owned("catalog", async {
+        let stream = store.get_ordered(keys.map(Path::from).to_vec(), 2.try_into().unwrap());
+        futures::pin_mut!(stream);
+        // The first reply is blocked. Only the second request may get through.
+        assert!(futures::poll!(stream.next()).is_pending());
+        let received = fake.received();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].path, "/bucket/second");
+        release.notify_one();
+        for key in keys {
+            assert_eq!(
+                stream.next().await.unwrap().unwrap().as_ref(),
+                key.as_bytes()
+            );
+        }
+        assert!(stream.next().await.is_none());
+    })
+    .await;
+    assert_eq!(fake.received().len(), 4);
+    assert_eq!(sink.count("catalog", K::Get), 4);
+    assert_eq!(
+        sink.entries().iter().map(|(_, e)| e.bytes_in).sum::<u64>(),
+        22
+    );
+    fake.seed("/bucket/held", Bytes::from_static(b"held"));
+    owned("cancelled", async {
+        let paths = ["held", "second", "third", "fourth"]
+            .map(Path::from)
+            .to_vec();
+        let stream = store.get_ordered(paths, 2.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert!(futures::poll!(stream.next()).is_pending());
+    })
+    .await;
+    release.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(fake.received().len(), 6);
+    assert_eq!(sink.count("cancelled", K::Get), 2);
+    let entries = sink.entries();
+    let held = entries
+        .iter()
+        .filter(|(_, entry)| entry.status == crate::provider_meter::ProviderStatusClass::Transport)
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, "cancelled");
+    assert_eq!(held[0].1.bytes_in, 0);
+
+    // A slow consumer must never leave an active response from the
+    // same group waiting on Avro decoding. No third request starts
+    // before both bodies in the first group are delivered.
+    let slow = Arc::new(tokio::sync::Notify::new());
+    fake.seed("/bucket/body", Bytes::from_static(b"body"));
+    let gate = Gate(fake.connect(&Default::default()).unwrap(), slow.clone());
+    let direct = ProximaObjectStore::from_factory(
+        "s3://bucket",
+        s3_connector(Arc::new(gate), &sink, true),
+        Path::ROOT,
+    );
+    owned("consumer", async {
+        let paths = ["second", "body", "third"].map(Path::from).to_vec();
+        let stream = direct.get_ordered(paths, 2.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert_eq!(fake.received().len(), 8);
+        // Both content lengths are already metered. The pending second
+        // body must hold the first result back from the decoder.
+        assert_eq!(sink.count("consumer", K::Get), 2);
+        slow.notify_one();
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"second");
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"body");
+        assert_eq!(fake.received().len(), 8);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ordered_get_limits_actual_response_size_and_keeps_large_serial_reads() {
+    use futures::StreamExt;
+    let fake = FakeProvider::new();
+    fake.seed("/bucket/wide", Bytes::from(vec![3; 32_769]));
+    fake.seed("/bucket/fit", Bytes::from(vec![2; 32_768]));
+    let sink = Arc::new(TestSink::default());
+    let store = ProximaObjectStore::from_factory("s3://bucket", s3(&fake, &sink, true), Path::ROOT);
+    owned("sizes", async {
+        let paths = ["fit", "wide"].map(Path::from).to_vec();
+        let stream = store.get_ordered(paths, 2.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap().len(), 32_768);
+        assert!(stream.next().await.unwrap().is_err());
+        let serial = store.get_ordered(vec![Path::from("wide")], std::num::NonZeroUsize::MIN);
+        futures::pin_mut!(serial);
+        assert_eq!(serial.next().await.unwrap().unwrap().len(), 32_769);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ordered_get_error_ends_serial_reads_without_drop() {
+    use futures::StreamExt;
+    let fake = FakeProvider::new();
+    fake.seed("/bucket/good", Bytes::from_static(b"ok"));
+    let sink = Arc::new(TestSink::default());
+    let store = ProximaObjectStore::new(s3(&fake, &sink, true));
+    owned("catalog", async {
+        let paths = ["good", "missing", "good", "good"].map(Path::from).to_vec();
+        let stream = store.get_ordered(paths, 1.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"ok");
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
+    })
+    .await;
+    tokio::task::yield_now().await;
+    assert_eq!(fake.received().len(), 2);
+    assert_eq!(sink.count("catalog", K::Get), 2);
+}
+
+#[tokio::test]
+async fn ordered_get_error_ends_concurrent_reads_without_skip_or_new_group() {
+    use futures::StreamExt;
+    let fake = FakeProvider::new();
+    fake.seed("/bucket/good", Bytes::from_static(b"ok"));
+    fake.seed("/bucket/later", Bytes::from_static(b"not this group"));
+    let sink = Arc::new(TestSink::default());
+    let store = ProximaObjectStore::from_factory("s3://bucket", s3(&fake, &sink, true), Path::ROOT);
+    owned("catalog", async {
+        let paths = ["good", "missing", "good", "good", "later"]
+            .map(Path::from)
+            .to_vec();
+        let stream = store.get_ordered(paths, 4.try_into().unwrap());
+        futures::pin_mut!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"ok");
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
+    })
+    .await;
+    let received = fake.received();
+    assert!((2..=4).contains(&received.len()));
+    assert!(received.iter().all(|r| r.path != "/bucket/later"));
+    assert_eq!(sink.count("catalog", K::Get), received.len());
 }
 
 #[tokio::test]
