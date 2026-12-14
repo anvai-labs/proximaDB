@@ -1,0 +1,23 @@
+{
+  "program": "f70f7a731d49291c6d93517685911a6f383b3bef999cac5f407ea7191902db9c",
+  "fixture_sha256": "8ddbb979701a1653d37a46814138fb9b6bde2082512b799f4f9c41a402caae52",
+  "scale": 10,
+  "meter": {
+    "run": 1,
+    "grants": 7,
+    "resolutions": 1,
+    "whole": 1,
+    "open_us": 12932,
+    "open_whole": 1,
+    "open_ranges": 2,
+    "ranges": 2,
+    "bad": 1,
+    "range_4xx": 1,
+    "hit": 0,
+    "fill": 0,
+    "ok": false
+  },
+  "rc": 1,
+  "csv": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "receipts": 0
+}

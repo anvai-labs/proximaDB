@@ -645,7 +645,7 @@ the attempt. Restart with empty caches must remain correct.
 
 Make direct authority checks and metadata reuse available before planning
 the recorded read. At the
-https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L265-L394[current pin],
+https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L284-L409[current pin],
 `plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
 cache cannot remove those planning calls. The separate
 https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]

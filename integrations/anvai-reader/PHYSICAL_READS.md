@@ -32,7 +32,8 @@ flowchart TD
   supports mappings. [CachingFileSystem](../../src/storage/persistence/filesystem/caching_filesystem.rs)
   delegates mappings and can serve ranges from a disk entry keyed by path.
   Those paths remain useful for suitably immutable data.
-* A recorded scan pins the table, schema, snapshot, manifest list,
+* A recorded S3 scan with publication validators pins the table,
+  schema, snapshot, manifest list,
   storage route, authorization domain and expected object identity.
   The current `read_range` returns bytes without the provider response
   evidence. Its default can fetch the entire object and slice it. A

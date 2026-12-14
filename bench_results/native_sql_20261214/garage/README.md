@@ -1,5 +1,10 @@
 # What avoided requests in the native PGWire trial?
 
+The [publication validator follow-up](validators/README.md) repeats the
+matrix with the isolated reader build, including cold conditional reads
+and deliberately wrong validators. The results below use the earlier
+immutable-key contract.
+
 On the SF10 ticket projection, the second full scan used **126 GETs**
 with packed manifests and warm data ranges, down from **1,343** with a
 fragmented publication and no range reuse. Changing only the inventory
