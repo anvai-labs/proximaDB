@@ -2471,8 +2471,14 @@ async fn execute_pinned_external_select(
     #[cfg(feature = "native-sql-tiles")]
     if let Some(host) = crate::query::execution::native_published::current() {
         return crate::query::execution::native_published::execute(
-            host, sql, pinned, identity, controls, setup_start,
-        ).await;
+            host,
+            sql,
+            pinned,
+            identity,
+            controls,
+            setup_start,
+        )
+        .await;
     }
 
     #[cfg(feature = "duckdb")]

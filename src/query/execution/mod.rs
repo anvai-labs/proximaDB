@@ -19,11 +19,11 @@ pub mod layer_a;
 pub mod low_latency_executor;
 pub mod morsel_scheduler;
 pub mod native_engine;
-#[cfg(feature = "native-sql-tiles")]
-pub mod native_published;
 pub mod native_join_ops;
 pub mod native_ops;
 pub mod native_parquet_scan;
+#[cfg(feature = "native-sql-tiles")]
+pub mod native_published;
 pub mod native_scan;
 pub mod native_shadow;
 pub mod native_table_provider;

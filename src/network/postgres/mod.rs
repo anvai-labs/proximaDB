@@ -413,7 +413,7 @@ impl PostgresServer {
                         );
                         #[cfg(feature = "native-sql-tiles")]
                         let connection = crate::query::execution::native_published::CONNECTION
-                            .scope(published_host,connection);
+                            .scope(published_host, connection);
                         if let Err(e) = connection.await {
                             error!("Connection error from {}: {}", addr, e);
                         }

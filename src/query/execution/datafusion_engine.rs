@@ -65,6 +65,22 @@ pub(crate) async fn describe_pinned_projection(
             (name, provider)
         })
         .collect();
+    #[cfg(feature = "native-sql-tiles")]
+    if super::native_published::current().is_some() {
+        let schema = crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
+            .await
+            .map_err(ExecutionError::Planning)?;
+        return Ok(schema
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    arrow_type_to_proxima(field.data_type()),
+                )
+            })
+            .collect());
+    }
     let context = QueryExecutionContext {
         pinned_external_tables,
         allow_engine_sql_fallback: true,

@@ -3,135 +3,193 @@
 //! A row counts as matched only after the entire ON filter has passed.
 
 use super::{
-    join_index::{Index,END}, scan::Scan,
-    schedule::{Plan,State,pull,detach,fail,batch},
+    join_index::{END, Index},
+    scan::Scan,
+    schedule::{Plan, State, batch, detach, fail, pull},
 };
-use arrow::compute::{concat_batches,take,take_arrays};
-use arrow_array::{Array,ArrayRef,BooleanArray,RecordBatch,UInt32Array,new_null_array};
+use arrow::compute::{concat_batches, take, take_arrays};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::SchemaRef;
 use datafusion::{
-    common::{JoinType, JoinSide,NullEquality},
+    common::{JoinSide, JoinType, NullEquality},
     error::Result,
-    physical_plan::joins::{HashJoinExec,utils::JoinFilter},
+    physical_plan::joins::{HashJoinExec, utils::JoinFilter},
 };
-use futures::{stream::BoxStream,TryStreamExt};
+use futures::{TryStreamExt, stream::BoxStream};
 use std::sync::Arc;
 
-const PAIRS:usize=8192;
+const PAIRS: usize = 8192;
 
-pub(super) struct Join<'a>{
-    pub left:&'a Plan,
-    pub right:&'a Plan,
-    pub keys:Option<&'a HashJoinExec>,
+pub(super) struct Join<'a> {
+    pub left: &'a Plan,
+    pub right: &'a Plan,
+    pub keys: Option<&'a HashJoinExec>,
 }
 
-fn estimate(p:&Plan)->usize{
-    if let Some(scan)=p.downcast_ref::<Scan>(){
+fn estimate(p: &Plan) -> usize {
+    if let Some(scan) = p.downcast_ref::<Scan>() {
         return scan.input.estimated_rows().unwrap_or(100_000);
     }
-    let n=p.children().into_iter().map(estimate).max().unwrap_or(1);
-    match p.name(){
-        "FilterExec"=>n/3,
-        "AggregateExec"=>n/4,
-        _=>p.fetch().map_or(n, |k|n.min(k)),
+    let n = p.children().into_iter().map(estimate).max().unwrap_or(1);
+    match p.name() {
+        "FilterExec" => n / 3,
+        "AggregateExec" => n / 4,
+        _ => p.fetch().map_or(n, |k| n.min(k)),
     }
 }
 
-fn columns(op:&HashJoinExec,b:&RecordBatch,left:bool)->Result<Vec<ArrayRef>>{
-    op.on().iter().map(|(l,r)|{
-        let key=if left{l}else{r};
-        key.evaluate(b)?.into_array(b.num_rows())
-    }).collect()
+fn columns(op: &HashJoinExec, b: &RecordBatch, left: bool) -> Result<Vec<ArrayRef>> {
+    op.on()
+        .iter()
+        .map(|(l, r)| {
+            let key = if left { l } else { r };
+            key.evaluate(b)?.into_array(b.num_rows())
+        })
+        .collect()
 }
 
-#[derive(Clone,Copy)]
-enum Emit{Pairs,Misses,Hits,Mark,Nothing}
+#[derive(Clone, Copy)]
+enum Emit {
+    Pairs,
+    Misses,
+    Hits,
+    Mark,
+    Nothing,
+}
 
-fn outputs(kind:JoinType)->(Emit,Emit,bool){
+fn outputs(kind: JoinType) -> (Emit, Emit, bool) {
     use Emit::*;
     use JoinType::*;
-    match kind{
-        Inner=>(Pairs,Pairs,true),
-        Left=>(Misses,Pairs,true),
-        Right=>(Pairs,Misses,true),
-        Full=>(Misses,Misses,true),
-        LeftSemi=>(Hits,Nothing,false),
-        LeftAnti=>(Misses,Nothing,false),
-        RightSemi=>(Nothing,Hits,false),
-        RightAnti=>(Nothing,Misses,false),
-        LeftMark=>(Mark,Nothing,false),
-        RightMark=>(Nothing,Mark,false),
+    match kind {
+        Inner => (Pairs, Pairs, true),
+        Left => (Misses, Pairs, true),
+        Right => (Pairs, Misses, true),
+        Full => (Misses, Misses, true),
+        LeftSemi => (Hits, Nothing, false),
+        LeftAnti => (Misses, Nothing, false),
+        RightSemi => (Nothing, Hits, false),
+        RightAnti => (Nothing, Misses, false),
+        LeftMark => (Mark, Nothing, false),
+        RightMark => (Nothing, Mark, false),
     }
 }
 
 fn rest(
-    emit:Emit,outer:bool,left:bool,seen:&[bool],input:&RecordBatch,schema:&SchemaRef
-)->Result<Option<RecordBatch>>{
-    if matches!(emit,Emit::Pairs|Emit::Nothing){return Ok(None);}
-    if matches!(emit,Emit::Mark){
-        let mut cols=input.columns().to_vec();
-        cols.push(Arc::new(BooleanArray::from_iter(seen.iter().copied().map(Some))));
-        return batch(schema.clone(),cols,input.num_rows()).map(Some);
+    emit: Emit,
+    outer: bool,
+    left: bool,
+    seen: &[bool],
+    input: &RecordBatch,
+    schema: &SchemaRef,
+) -> Result<Option<RecordBatch>> {
+    if matches!(emit, Emit::Pairs | Emit::Nothing) {
+        return Ok(None);
     }
-    let keep=matches!(emit,Emit::Hits);
-    let rows=UInt32Array::from_iter_values(seen.iter().enumerate().filter(|(_,seen)|**seen==keep).map(|(i,_)|i as u32));
-    if rows.is_empty(){return Ok(None);}
-    let mut cols=take_arrays(input.columns(),&rows,None)?;
+    if matches!(emit, Emit::Mark) {
+        let mut cols = input.columns().to_vec();
+        cols.push(Arc::new(BooleanArray::from_iter(
+            seen.iter().copied().map(Some),
+        )));
+        return batch(schema.clone(), cols, input.num_rows()).map(Some);
+    }
+    let keep = matches!(emit, Emit::Hits);
+    let rows = UInt32Array::from_iter_values(
+        seen.iter()
+            .enumerate()
+            .filter(|(_, seen)| **seen == keep)
+            .map(|(i, _)| i as u32),
+    );
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut cols = take_arrays(input.columns(), &rows, None)?;
     if outer {
-        let width=cols.len();
-        let (start,end)=if left{(width,schema.fields().len())}else{(0,schema.fields().len()-width)};
-        let extra=schema.fields()[start..end].iter().map(|f|new_null_array(f.data_type(),rows.len()));
-        if left{cols.extend(extra);}else{cols=extra.chain(cols).collect();}
+        let width = cols.len();
+        let (start, end) = if left {
+            (width, schema.fields().len())
+        } else {
+            (0, schema.fields().len() - width)
+        };
+        let extra = schema.fields()[start..end]
+            .iter()
+            .map(|f| new_null_array(f.data_type(), rows.len()));
+        if left {
+            cols.extend(extra);
+        } else {
+            cols = extra.chain(cols).collect();
+        }
     }
-    batch(schema.clone(),cols,rows.len()).map(Some)
+    batch(schema.clone(), cols, rows.len()).map(Some)
 }
 
-struct Matches<'a>{
-    schema:&'a SchemaRef,
-    filter:Option<&'a JoinFilter>,
-    pairs:bool,
-    build_left:bool,
-    build:&'a RecordBatch,
-    probe:&'a RecordBatch,
-    seen_build:&'a mut [bool],
-    seen_probe:&'a mut [bool],
+struct Matches<'a> {
+    schema: &'a SchemaRef,
+    filter: Option<&'a JoinFilter>,
+    pairs: bool,
+    build_left: bool,
+    build: &'a RecordBatch,
+    probe: &'a RecordBatch,
+    seen_build: &'a mut [bool],
+    seen_probe: &'a mut [bool],
 }
 
-impl Matches<'_>{
-    fn flush(&mut self,build_ids:&[u32],probe_ids:&[u32])->Result<Option<RecordBatch>>{
-        let (mut a,mut b)=(UInt32Array::from(build_ids.to_vec()),UInt32Array::from(probe_ids.to_vec()));
-        let (left,right)=if self.build_left {(self.build,self.probe)}else{(self.probe,self.build)};
-        if let Some(filter)=self.filter{
-            let mut cols=vec![];
-            for col in filter.column_indices(){
-                let (input,ids)=match col.side{
-                    JoinSide::Left=>(left,if self.build_left{&a}else{&b}),
-                    JoinSide::Right=>(right,if self.build_left{&b}else{&a}),
-                    JoinSide::None=>return Err(fail("join residual has unbound column")),
+impl Matches<'_> {
+    fn flush(&mut self, build_ids: &[u32], probe_ids: &[u32]) -> Result<Option<RecordBatch>> {
+        let (mut a, mut b) = (
+            UInt32Array::from(build_ids.to_vec()),
+            UInt32Array::from(probe_ids.to_vec()),
+        );
+        let (left, right) = if self.build_left {
+            (self.build, self.probe)
+        } else {
+            (self.probe, self.build)
+        };
+        if let Some(filter) = self.filter {
+            let mut cols = vec![];
+            for col in filter.column_indices() {
+                let (input, ids) = match col.side {
+                    JoinSide::Left => (left, if self.build_left { &a } else { &b }),
+                    JoinSide::Right => (right, if self.build_left { &b } else { &a }),
+                    JoinSide::None => return Err(fail("join residual has unbound column")),
                 };
-                cols.push(take(input.column(col.index),ids,None)?);
+                cols.push(take(input.column(col.index), ids, None)?);
             }
-            let f=batch(filter.schema().clone(),cols,a.len())?;
-            let value=filter.expression().evaluate(&f)?.into_array(f.num_rows())?;
-            let mask=value.as_any().downcast_ref::<BooleanArray>().ok_or_else(||fail("join residual needs boolean"))?;
-            let keep=|v:&UInt32Array|UInt32Array::from_iter_values(
-                (0..v.len()).filter(|i|mask.is_valid(*i)&&mask.value(*i)).map(|i|v.value(i)));
-            a=keep(&a);b=keep(&b);
+            let f = batch(filter.schema().clone(), cols, a.len())?;
+            let value = filter.expression().evaluate(&f)?.into_array(f.num_rows())?;
+            let mask = value
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| fail("join residual needs boolean"))?;
+            let keep = |v: &UInt32Array| {
+                UInt32Array::from_iter_values(
+                    (0..v.len())
+                        .filter(|i| mask.is_valid(*i) && mask.value(*i))
+                        .map(|i| v.value(i)),
+                )
+            };
+            a = keep(&a);
+            b = keep(&b);
         }
-        for (&i,&j) in a.values().iter().zip(b.values()){
-            self.seen_build[i as usize]=true;
-            self.seen_probe[j as usize]=true;
+        for (&i, &j) in a.values().iter().zip(b.values()) {
+            self.seen_build[i as usize] = true;
+            self.seen_probe[j as usize] = true;
         }
-        if !self.pairs || a.is_empty(){return Ok(None);}
-        let (l,r)=if self.build_left{(&a,&b)}else{(&b,&a)};
-        let mut out=take_arrays(left.columns(),l,None)?;
-        out.extend(take_arrays(right.columns(),r,None)?);
-        batch(self.schema.clone(),out,l.len()).map(Some)
+        if !self.pairs || a.is_empty() {
+            return Ok(None);
+        }
+        let (l, r) = if self.build_left { (&a, &b) } else { (&b, &a) };
+        let mut out = take_arrays(left.columns(), l, None)?;
+        out.extend(take_arrays(right.columns(), r, None)?);
+        batch(self.schema.clone(), out, l.len()).map(Some)
     }
 }
 
-pub(super) fn run<'a>(op:Join<'a>,state:Arc<State>,schema:SchemaRef)->BoxStream<'a,Result<RecordBatch>>{
-    Box::pin(async_stream::try_stream!{
+pub(super) fn run<'a>(
+    op: Join<'a>,
+    state: Arc<State>,
+    schema: SchemaRef,
+) -> BoxStream<'a, Result<RecordBatch>> {
+    Box::pin(async_stream::try_stream! {
         let kind=op.keys.map_or(JoinType::Inner,|p|*p.join_type());
         let (left_out,right_out,pairs)=outputs(kind);
         let build_left=estimate(op.left)<estimate(op.right);
@@ -176,6 +234,7 @@ pub(super) fn run<'a>(op:Join<'a>,state:Arc<State>,schema:SchemaRef)->BoxStream<
                     bi.push(probe_index as u32);
                     if ai.len()==PAIRS{
                         state.check()?;
+                        state.pairs(ai.len());
                         if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
                         ai.clear();bi.clear();
                     }
@@ -185,6 +244,7 @@ pub(super) fn run<'a>(op:Join<'a>,state:Arc<State>,schema:SchemaRef)->BoxStream<
                 }
             }
             if !ai.is_empty(){
+                state.pairs(ai.len());
                 if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
             }
             if let Some(result)=rest(probe_out,pairs,!build_left,&seen_probe,&b,&schema)?{yield result;}

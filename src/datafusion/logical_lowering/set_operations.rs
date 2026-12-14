@@ -253,7 +253,8 @@ pub(crate) async fn engine_sql(ctx: &SessionContext, sql: &str) -> Result<DataFr
         return ctx.sql(sql).await;
     }
 
-    ctx.execute_logical_plan(parse_plan(ctx, sql, false).await?).await
+    ctx.execute_logical_plan(parse_plan(ctx, sql, false).await?)
+        .await
 }
 
 /// Prepare a query without invoking DDL, DML, COPY or another physical engine.
@@ -266,8 +267,12 @@ async fn parse_plan(ctx: &SessionContext, sql: &str, query_only: bool) -> Result
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
-    if query_only && !matches!(&statement, Statement::Statement(s) if matches!(s.as_ref(), ast::Statement::Query(_))) {
-        return Err(DataFusionError::Plan("expected a single read-only query".into()));
+    if query_only
+        && !matches!(&statement, Statement::Statement(s) if matches!(s.as_ref(), ast::Statement::Query(_)))
+    {
+        return Err(DataFusionError::Plan(
+            "expected a single read-only query".into(),
+        ));
     }
     let mut sets = AllSets::default();
     let mut inner = &mut statement;

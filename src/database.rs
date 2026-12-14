@@ -909,7 +909,10 @@ impl ProximaDB {
         host: crate::query::execution::native_published::Host,
     ) -> anyhow::Result<Self> {
         let mut db = Self::new(config).await?;
-        let server = db.multi_server.as_mut().ok_or_else(||anyhow::anyhow!("pgwire server is unavailable"))?;
+        let server = db
+            .multi_server
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("pgwire server is unavailable"))?;
         server.published_host = Some(host);
         Ok(db)
     }

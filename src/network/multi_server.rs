@@ -1005,7 +1005,9 @@ impl MultiServer {
                     observability_service,
                 );
                 #[cfg(feature = "native-sql-tiles")]
-                { server.published_host = published_host; }
+                {
+                    server.published_host = published_host;
+                }
                 if let Some(direct_write_services) = direct_write_services {
                     server = server.with_direct_write_services(direct_write_services);
                 }
@@ -1421,7 +1423,9 @@ impl MultiServer {
                     Some(services.observability_service.clone()),
                 );
                 #[cfg(feature = "native-sql-tiles")]
-                { server.published_host = published_host; }
+                {
+                    server.published_host = published_host;
+                }
                 if let Some(direct_write_services) = direct_write_services {
                     server = server.with_direct_write_services(direct_write_services);
                 }

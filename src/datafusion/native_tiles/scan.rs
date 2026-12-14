@@ -11,12 +11,12 @@ use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, Tabl
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream,
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    ReplaceChildrenOptions, SendableRecordBatchStream,
 };
 use datafusion::scalar::ScalarValue;
-use proximadb_data_model::{ProximaValue, ProximaType};
-use proximadb_relational_types::{Expr as Hint, BinaryOp, ColumnRef};
+use proximadb_data_model::{ProximaType, ProximaValue};
+use proximadb_relational_types::{BinaryOp, ColumnRef, Expr as Hint};
 use std::{fmt, sync::Arc};
 
 #[derive(Debug)]
@@ -34,13 +34,20 @@ fn hint(e: &Expr, schema: &Schema) -> Option<Hint> {
                     DataType::Int64 => ProximaType::Int64,
                     _ => return None,
                 };
-                Some(Hint::Column(ColumnRef{ordinal, name:c.name.clone(),ty,nullable:field.is_nullable()}))
+                Some(Hint::Column(ColumnRef {
+                    ordinal,
+                    name: c.name.clone(),
+                    ty,
+                    nullable: field.is_nullable(),
+                }))
             }
             Expr::Literal(ScalarValue::Int64(Some(v)), _) => Some(Hint::Literal {
-                value:ProximaValue::Int64(*v),ty:ProximaType::Int64
+                value: ProximaValue::Int64(*v),
+                ty: ProximaType::Int64,
             }),
             Expr::Literal(ScalarValue::Int32(Some(v)), _) => Some(Hint::Literal {
-                value:ProximaValue::Int32(*v),ty:ProximaType::Int32
+                value: ProximaValue::Int32(*v),
+                ty: ProximaType::Int32,
             }),
             _ => None,
         }
@@ -57,89 +64,174 @@ fn hint(e: &Expr, schema: &Schema) -> Option<Hint> {
             };
             let left = leaf(&b.left, schema)?;
             let right = leaf(&b.right, schema)?;
-            match (&left,&right) {
-                (Hint::Column(c),Hint::Literal{ty,..}) |
-                (Hint::Literal{ty,..}, Hint::Column(c)) if &c.ty==ty => Some(Hint::BinaryOp {
-                    left:Box::new(left),op,right:Box::new(right),
-                }),
+            match (&left, &right) {
+                (Hint::Column(c), Hint::Literal { ty, .. })
+                | (Hint::Literal { ty, .. }, Hint::Column(c))
+                    if &c.ty == ty =>
+                {
+                    Some(Hint::BinaryOp {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    })
+                }
                 _ => None,
             }
         }
         Expr::InList(list) if !list.negated && (1..=64).contains(&list.list.len()) => {
-            let Hint::Column(c) = leaf(&list.expr,schema)? else { return None };
+            let Hint::Column(c) = leaf(&list.expr, schema)? else {
+                return None;
+            };
             let list = list.list.iter().map(|v| match leaf(v,schema)? {
                 value @ Hint::Literal{..} if matches!(&value, Hint::Literal{ty,..} if ty == &c.ty) => Some(value),
                 _=>None
             }).collect::<Option<Vec<_>>>()?;
-            Some(Hint::In{expr:Box::new(Hint::Column(c)),list,not:false})
+            Some(Hint::In {
+                expr: Box::new(Hint::Column(c)),
+                list,
+                not: false,
+            })
         }
-        _=>None,
+        _ => None,
     }
 }
 
 #[async_trait::async_trait]
 impl TableProvider for Provider {
-    fn schema(&self) -> SchemaRef { self.0.schema() }
-    fn table_type(&self)->TableType {TableType::Base}
-
-    fn supports_filters_pushdown(&self, filters:&[&Expr])->Result<Vec<TableProviderFilterPushDown>> {
-        let schema = self.schema();
-        Ok(filters.iter().map(|f| {
-            if hint(f,&schema).is_some() {TableProviderFilterPushDown::Inexact}
-            else {TableProviderFilterPushDown::Unsupported}
-        }).collect())
+    fn schema(&self) -> SchemaRef {
+        self.0.schema()
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
     }
 
-    async fn scan(&self, _: &dyn Session, projection:Option<&[usize]>, filters:&[Expr], _:Option<usize>)->Result<Arc<dyn ExecutionPlan>>{
-        let full=self.schema();
-        let mut projection=projection.map_or_else(||(0..full.fields().len()).collect(), |v| v.to_vec());
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        let schema = self.schema();
+        Ok(filters
+            .iter()
+            .map(|f| {
+                if hint(f, &schema).is_some() {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
+    async fn scan(
+        &self,
+        _: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        _: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let full = self.schema();
+        let mut projection =
+            projection.map_or_else(|| (0..full.fields().len()).collect(), |v| v.to_vec());
         let output = Arc::new(full.project(&projection)?);
         if projection.is_empty() {
-            let field = self.0.count_field().ok_or_else(||DataFusionError::NotImplemented("row count needs an authorized transport field".into()))?;
+            let field = self.0.count_field().ok_or_else(|| {
+                DataFusionError::NotImplemented(
+                    "row count needs an authorized transport field".into(),
+                )
+            })?;
             projection.push(field);
         }
         let transport = Arc::new(full.project(&projection)?);
-        let pruning=filters.iter().filter_map(|f|hint(f,&transport)).take(16)
-            .reduce(|l,r| Hint::BinaryOp{left:Box::new(l),op:BinaryOp::And,right:Box::new(r)});
+        let pruning = filters
+            .iter()
+            .filter_map(|f| hint(f, &transport))
+            .take(16)
+            .reduce(|l, r| Hint::BinaryOp {
+                left: Box::new(l),
+                op: BinaryOp::And,
+                right: Box::new(r),
+            });
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(output), Partitioning::UnknownPartitioning(1),
-            EmissionType::Incremental, Boundedness::Bounded,
+            EquivalenceProperties::new(output),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
         ));
-        Ok(Arc::new(Scan{input:self.0.clone(),request:ScanRequest{projection,pruning,transport},properties}))
+        Ok(Arc::new(Scan {
+            input: self.0.clone(),
+            request: ScanRequest {
+                projection,
+                pruning,
+                transport,
+            },
+            properties,
+        }))
     }
 }
 
-pub(super) struct Scan{
-    pub input:Arc<dyn BoundInput>,
-    pub request:ScanRequest,
-    properties:Arc<PlanProperties>,
+pub(super) struct Scan {
+    pub input: Arc<dyn BoundInput>,
+    pub request: ScanRequest,
+    properties: Arc<PlanProperties>,
 }
 
 impl fmt::Debug for Scan {
-    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("PublishedScan")}
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PublishedScan")
+    }
 }
 
-impl DisplayAs for Scan{
-    fn fmt_as(&self,_:DisplayFormatType, f:&mut fmt::Formatter<'_>)->fmt::Result{
-        write!(f,"PublishedScan fields={} pruning={}",self.request.projection.len(),self.request.pruning.is_some())
+impl DisplayAs for Scan {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublishedScan fields={} pruning={}",
+            self.request.projection.len(),
+            self.request.pruning.is_some()
+        )
     }
 }
 
 impl ExecutionPlan for Scan {
-    fn name(&self)->&'static str{"PublishedScan"}
-    fn properties(&self)->&Arc<PlanProperties>{&self.properties}
-    fn children(&self)->Vec<&Arc<dyn ExecutionPlan>>{vec![]}
-    fn with_new_children(self:Arc<Self>,children:Vec<Arc<dyn ExecutionPlan>>)->Result<Arc<dyn ExecutionPlan>>{
-        self.replace_children(children,ReplaceChildrenOptions::new(datafusion::physical_plan::ChildrenPropertiesMode::Recompute))
+    fn name(&self) -> &'static str {
+        "PublishedScan"
     }
-    fn replace_children(self:Arc<Self>, children:Vec<Arc<dyn ExecutionPlan>>, _:ReplaceChildrenOptions)->Result<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {return Err(DataFusionError::Plan("a scan has no children".into()));}
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(
+                datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+            ),
+        )
+    }
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Plan("a scan has no children".into()));
+        }
         Ok(self)
     }
-    fn apply_expressions(&self, _:&mut dyn FnMut(&Arc<dyn PhysicalExpr>)->Result<TreeNodeRecursion>)->Result<TreeNodeRecursion>{
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
-    fn execute(&self,_:usize,_:Arc<TaskContext>)->Result<SendableRecordBatchStream>{
-        Err(DataFusionError::Execution("native scan cannot run through another executor".into()))
+    fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        Err(DataFusionError::Execution(
+            "native scan cannot run through another executor".into(),
+        ))
     }
 }
