@@ -180,6 +180,77 @@ async fn manifest_list_scope_and_v2_content_are_checked_before_any_child_get() {
 }
 
 #[tokio::test]
+async fn pinned_plans_reject_valid_avro_prefixes_that_omit_a_manifest_block() {
+    // Flush between records to create two complete, independently decodable
+    // blocks. A response ending at the first sync marker is valid Avro.
+    let files = ["first", "last"].map(|name| iceberg::DataFileMeta {
+        file_path: format!("t/{name}.parquet"),
+        record_count: 1,
+        file_size_in_bytes: 128,
+        column_stats: vec![],
+    });
+    let encoded = iceberg::write_manifest(&files, 7, None).unwrap();
+    let mut input = apache_avro::Reader::new(encoded.as_slice()).unwrap();
+    let schema = input.writer_schema().clone();
+    let mut output = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+    output
+        .append_value_ref(&input.next().unwrap().unwrap())
+        .unwrap();
+    output.flush().unwrap();
+    let boundary = output.get_ref().len();
+    output
+        .append_value_ref(&input.next().unwrap().unwrap())
+        .unwrap();
+    let whole = output.into_inner().unwrap();
+    let prefix = &whole[..boundary];
+    assert_eq!(iceberg::read_manifest(prefix).unwrap().len(), 1);
+    assert_eq!(iceberg::read_manifest(&whole).unwrap().len(), 2);
+
+    let b = bridge();
+    let resolve = |name: &str| Ok(Path::from(name));
+    let full = whole.len() as i64;
+    for (length, payload, complete) in [
+        (full, whole.as_slice(), true),
+        (full, prefix, false),
+        (full - 1, whole.as_slice(), false),
+        (32_769, prefix, false),
+        (0, whole.as_slice(), true),
+    ] {
+        let entry = iceberg::ManifestFileMeta {
+            manifest_path: "t/m".into(),
+            manifest_length: length,
+            sequence_number: 1,
+            added_snapshot_id: 7,
+            added_rows_count: 2,
+            added_files_count: 2,
+            ..Default::default()
+        };
+        b.store
+            .put(
+                &Path::from("t/list"),
+                iceberg::write_manifest_list(&[entry]).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        b.store
+            .put(&Path::from("t/m"), bytes::Bytes::copy_from_slice(payload))
+            .await
+            .unwrap();
+        for source in [ManifestSource::PinnedV2, ManifestSource::PinnedV3(None)] {
+            let plan = b
+                .read_manifest_plan("t/list", fields(), 7, source, resolve)
+                .await;
+            if complete {
+                assert_eq!(plan.unwrap().files.data_files.len(), 2);
+            } else {
+                let err = plan.expect_err("accepted a mismatched manifest length");
+                assert!(err.to_string().contains("manifest length"), "{err}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn manifest_order_retains_each_files_metrics_and_rejects_duplicates() {
     let b = bridge();
     let mut entries = Vec::new();

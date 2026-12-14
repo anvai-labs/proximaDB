@@ -27,8 +27,14 @@ include retries, and invalid plans can terminate partway through a group.
    collected bytes against that size. A response exceeding the small
    budget fails the concurrent plan. At most 128 KiB of raw manifest
    bodies accumulate per production group. This excludes transport
-   buffers, the manifest list and decoded structures. Serial reads retain
-   ordinary whole-object behavior.
+   buffers, the manifest list and decoded structures.
+   For both serial and concurrent pinned reads, check each positive
+   [Iceberg manifest length](https://iceberg.apache.org/spec/#manifest-lists)
+   against the collected body before decoding. This detects a truncated
+   multi-block Avro response even when its first block parses successfully
+   and its HTTP length agrees with the prefix. A nonpositive declaration
+   gives no independent length check. The warehouse reader keeps its
+   existing behavior. A length check cannot detect same-size replacements.
 5. Resolve data and deletion-vector references, verify sequence inheritance,
    reject duplicates and check applicability before returning the plan.
    This adds no manifest cache, reusable grant or detached worker.

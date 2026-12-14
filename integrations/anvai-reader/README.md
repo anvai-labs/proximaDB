@@ -136,13 +136,14 @@ not share it across principals. Each fresh scan still verifies the assignment,
 grant, snapshot, deletes and storage access. The optional handle is passed
 only to the REST/S3 catalog path. Linux directory scans are unchanged.
 
-The default owner validates a warm file with one conditional byte. Hosts
+The default owner validates a warm Parquet data file with one conditional byte. Hosts
 that have measured high latency for tiny ranges can opt in per owner with
 `reader::ReaderCache::new_with_probe(memory_bytes, disk_bytes, reader::ValidationProbe::Prefix2KiB)`.
 This requests bytes 0 through 2047 only on data files larger than 2 KiB.
-Small files and metadata retain the one-byte check. A warm file still
-needs a complete matching response. This option adds up to 2047 bytes
-per validation and saves no requests.
+Smaller data files retain the one-byte check. The option leaves metadata
+and delete reads unchanged. A warm data file still needs a complete
+matching response. This option adds up to 2047 bytes per validation
+and saves no requests.
 
 Run `python3 tests/cache_loopback.py /path/to/pgdatalake` with the same
 checkout used by Cargo. It runs the metered catalog adapter on a disposable

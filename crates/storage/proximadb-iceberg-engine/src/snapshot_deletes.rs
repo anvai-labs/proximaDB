@@ -471,6 +471,17 @@ impl IcebergObjectStoreBridge {
                 .next()
                 .await
                 .ok_or_else(|| invalid("incomplete manifest reads"))??;
+            // A whole-object GET can end cleanly at an Avro sync marker.
+            // Neither decoding nor Content-Length detects a missing block
+            // if the server reported only the length of that prefix. Check
+            // Iceberg field 501 for every sized pinned child, even in a
+            // serial list, before accepting either data or delete entries.
+            if !matches!(source, ManifestSource::Warehouse)
+                && m.manifest_length > 0
+                && usize::try_from(m.manifest_length).ok() != Some(bytes.len())
+            {
+                return Err(invalid("manifest length disagrees with the pinned list"));
+            }
             match m.content {
                 iceberg::ManifestContent::Data => {
                     for entry in iceberg::read_data_entries(&bytes, summary_spec)? {
