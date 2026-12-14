@@ -5308,7 +5308,10 @@ pub(super) async fn inspect_published(
     // Never re-interpret that SQL as a typed published statement, even
     // after a search_path change between Bind and Execute.
     if !compatible_binding {
-        return Some(Err("0A000:published inspection requires reprepare".into()));
+        return Some(Err(coded_error(
+            "0A000",
+            "published inspection requires reprepare",
+        )));
     }
     let explicit_public = public_bare_names(&sql_names).is_some();
     #[cfg(feature = "abac-policy")]
