@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 13cdc52e0fdb3215cf5455e82dfc822e036450be. It builds
+pins pgdatalake-core at 3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
