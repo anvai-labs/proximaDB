@@ -70,7 +70,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 06df1ddb89b076b3aae2f19b67e26b927db82207
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 9151b93f2abd4443ddfb1eea42927470de5620e8
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -269,10 +269,16 @@ the ordered digest against the publication, then checks aggregate answers
 through `psql` on two Iceberg snapshots. The snapshots change manifest
 packing and retain the same data files. The driver freezes the fixture
 before starting any host. Each host verifies its SHA-256 and opens only
-the requested snapshot and manifest-list digest.
+the requested snapshot and manifest-list digest. The private fixture
+records the endpoint and a strong tag for every unique live data URI.
+`garage_publish.py` uses the locked reader's Iceberg publisher with a
+create-only PUT callback. It takes each tag from that single-part PUT
+response. No later HEAD, SQL client or cache entry supplies a tag. Keep
+the frozen publication private. Its local SHA-256 detects changes during
+this run. Hosted enrollment still requires independent authentication.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/06df1ddb89b076b3aae2f19b67e26b927db82207/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/9151b93f2abd4443ddfb1eea42927470de5620e8/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -301,15 +307,22 @@ assert uri.scheme == "file" and not uri.netloc
 print(unquote(uri.path))
 PY
         )
-        "$py" "$tools/layouts.py" "$metadata" "$trial/layout-${sf}a" \
-            "$trial/garage/client.json" --prefix "scale-${sf}a"
+        PYTHONPATH="$tools${PYTHONPATH:+:$PYTHONPATH}" \
+            "$py" "$qualification/garage_publish.py" "$metadata" \
+            "$trial/layout-${sf}a" "$trial/garage/client.json" "$sf"
         "$py" "$qualification/garage_pg.py" "$run/tpcds" "$trial" \
             "$binary" "$STOCK19" "$trial/measure-$sf" "$sf"
     done
 )
 ```
 
-Each scale has eight separate hosts. Cross fragmented and packed layouts
+Each scale first runs a separate negative control. Supply incorrect tags
+on a new packed-snapshot host with both caches absent. Require successful
+metadata admission followed by one refused range (4xx), no successful
+data reads, no retry, no answer and no completion. This attempt has its
+own files under `mismatch/` and is excluded from timed comparisons.
+
+Each scale then has eight measurement hosts. Cross fragmented and packed layouts
 with a 32 MiB inventory owner on or off and a 256 MiB in-memory range
 owner on or off. Use four concurrent manifest validations and a 2 KiB
 prefix probe where eligible. Each host measures one cold aggregate, one

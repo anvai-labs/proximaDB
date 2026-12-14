@@ -2,9 +2,17 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 06df1ddb89b076b3aae2f19b67e26b927db82207. It builds
+pins pgdatalake-core at 9151b93f2abd4443ddfb1eea42927470de5620e8. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
+
+Build this workspace and the PGWire qualification workspace separately.
+Both consume the embedded reader with `default-features = false`.
+Keep PostgreSQL host integration, publication and mutation APIs out of
+these builds. Check the resolved feature set in each workspace with
+`cargo tree --locked -p pgdatalake-core --depth 0 --format '{p} | {f}'`.
+The fixture also checks the resolved adapter graph. A second dependency
+can enable host features through Cargo feature unification.
 
 Use this path for a published Iceberg snapshot. The embedded reader owns
 field-ID projection, position and equality deletes, the live grant checks,
@@ -132,6 +140,38 @@ the requested ticket numbers. The ticket drill expects this clustering.
 Do not use its reduction assertion on arbitrarily rewritten SF1 data.
 The paired comparison measures requests. It does not establish an elapsed
 time, cost or hosted S3 performance guarantee.
+
+See [physical read ownership](PHYSICAL_READS.md) for the existing local,
+mapped and cached filesystem paths, the conditional range contract and
+the proposed Azure Blob and GCS adapters.
+
+## Binding an S3 publication to the original files
+
+For a recorded S3 scan, a trusted host can call
+`scan.with_data_validators(proof)?` exactly once before installing the
+operator. Use the reader's
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/9151b93f2abd4443ddfb1eea42927470de5620e8/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+The host authenticates the proof independently at publication, budgets
+its file map and keeps it across restarts. Never reconstruct it from a
+fresh HEAD or the cache. If a policy requires a proof and it is missing,
+decline before constructing the scan. Without a proof the host must
+guarantee immutable source keys for the life of the pin.
+
+Both REST and identified direct S3 opens pass the owned map into the
+reader before pruning. The reader verifies the enrollment, generation,
+storage endpoint, region, table UUID, snapshot, schema, list digest and
+complete set of data URIs. It binds each read to the expected strong
+validator even with no range owner. A failed condition ends the attempt.
+There is no retry with a weaker read. Never expose the map via SQL or
+share a cache owner across principals. Rotate the binding generation on
+route or grant changes. The S3 provider must honor conditional reads and
+assign distinct strong validators to distinct representations. Metadata,
+manifests and deletes still require immutable sources. Local directories
+reject S3 proof. Require one distinct URI per live file task at publication.
+The [Garage qualification](qualification/native-sql/README.md#garage-qualification)
+uses unique, create-only object keys and the ETags returned by Garage.
+The [earlier measurements](../../bench_results/native_sql_20261214/garage/README.md)
+used the immutable-key contract without publication tags.
 
 ## Optional published inventory and range reuse
 

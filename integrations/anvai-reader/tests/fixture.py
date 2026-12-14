@@ -25,11 +25,18 @@ def pinned_checkout():
             ]
         )
     )
-    (manifest,) = (
-        Path(pkg["manifest_path"])
-        for pkg in meta["packages"]
-        if pkg["name"] == "pgdatalake-core"
+    (reader,) = (pkg for pkg in meta["packages"] if pkg["name"] == "pgdatalake-core")
+    (resolved,) = (
+        node for node in meta["resolve"]["nodes"] if node["id"] == reader["id"]
     )
+    # A transitive dependent can re-enable the host feature even when the
+    # adapter asks for the embedded build. Check the actual resolved graph.
+    if (
+        "host-integration" not in reader["features"]
+        or "host-integration" in resolved["features"]
+    ):
+        raise RuntimeError("expected the isolated pgdatalake reader profile")
+    manifest = Path(reader["manifest_path"])
     return next(
         parent
         for parent in manifest.parents
@@ -81,5 +88,10 @@ with tempfile.TemporaryDirectory(dir="target") as directory:
 # Exercise the catalog adapter against the very same Iceberg generator
 # and dependency pin as the local directory fixture.
 if args.catalog_cache:
-    for script, flags in [("cache_loopback.py", []), ("cache_identity.py", ["--tiers"])]:
-        subprocess.run([sys.executable, Path(__file__).with_name(script), root, *flags], check=True)
+    for script, flags in [
+        ("cache_loopback.py", []),
+        ("cache_identity.py", ["--tiers"]),
+    ]:
+        subprocess.run(
+            [sys.executable, Path(__file__).with_name(script), root, *flags], check=True
+        )
