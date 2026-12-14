@@ -125,16 +125,13 @@ impl CheckedSum {
     }
 }
 fn wide_output(fields: &[FieldRef], target: &mut FieldRef) -> Option<DataType> {
-    let DataType::Decimal256(_, s) = fields.first()?.data_type() else {
-        return None;
+    let state = match fields.first()?.data_type() {
+        DataType::Decimal256(_, s) => DataType::Decimal256(76, *s),
+        DataType::Int8 | DataType::Int16 | DataType::Int32 => DataType::Decimal128(38, 0),
+        _ => return None,
     };
     let output = target.data_type().clone();
-    *target = Arc::new(
-        target
-            .as_ref()
-            .clone()
-            .with_data_type(DataType::Decimal256(76, *s)),
-    );
+    *target = Arc::new(target.as_ref().clone().with_data_type(state));
     Some(output)
 }
 
@@ -168,6 +165,9 @@ impl AggregateUDFImpl for CheckedSum {
     }
     fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
         match args {
+            // Keep the input width stable across repeated optimizer passes.
+            // Coercing INT4 to INT8 here would promote SUM a second time.
+            [DataType::Int8 | DataType::Int16 | DataType::Int32] => Ok(args.to_vec()),
             [DataType::Int64 | DataType::UInt64] => Ok(vec![DataType::Decimal256(76, 0)]),
             [DataType::Decimal128(19..=38, s)] => Ok(vec![DataType::Decimal256(76, *s)]),
             [DataType::Decimal256(76, _)] => Ok(args.to_vec()),
@@ -176,6 +176,7 @@ impl AggregateUDFImpl for CheckedSum {
     }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
+            [DataType::Int8 | DataType::Int16 | DataType::Int32] => Ok(DataType::Int64),
             [DataType::Decimal256(_, s)] => Ok(DataType::Decimal128(38, *s)),
             _ => Sum::new().return_type(args),
         }
@@ -228,6 +229,25 @@ enum Finish {
     Narrow(DataType),
 }
 
+impl Finish {
+    // Use the existing vectorized decimal kernel with enough headroom
+    // to hold any i32 sum. Cast only the final answer back to BIGINT.
+    fn inputs<'a>(&self, values: &'a [ArrayRef]) -> Result<std::borrow::Cow<'a, [ArrayRef]>> {
+        use std::borrow::Cow;
+        if matches!(self, Self::Narrow(DataType::Int64)) {
+            let [v] = values else {
+                return Err(invalid());
+            };
+            return Ok(Cow::Owned(vec![arrow::compute::cast_with_options(
+                v,
+                &DataType::Decimal128(38, 0),
+                &strict_cast(),
+            )?]));
+        }
+        Ok(Cow::Borrowed(values))
+    }
+}
+
 fn strict_cast() -> arrow::compute::CastOptions<'static> {
     arrow::compute::CastOptions {
         safe: false,
@@ -242,7 +262,7 @@ impl GroupsAccumulator for Grouped {
         v: &[ArrayRef],
         mask: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        self.0.convert_to_state(v, mask)
+        self.0.convert_to_state(&self.1.inputs(v)?, mask)
     }
     fn update_batch(
         &mut self,
@@ -251,7 +271,7 @@ impl GroupsAccumulator for Grouped {
         mask: Option<&BooleanArray>,
         n: usize,
     ) -> Result<()> {
-        self.0.update_batch(v, ids, mask, n)
+        self.0.update_batch(&self.1.inputs(v)?, ids, mask, n)
     }
     fn merge_batch(&mut self, v: &[ArrayRef], ids: &[usize], n: usize) -> Result<()> {
         self.0.merge_batch(v, ids, n)
@@ -316,7 +336,7 @@ fn finish(count: Option<u64>, sum: Option<i128>, scale: i8) -> Result<Option<i12
 struct Scalar(Box<dyn Accumulator>, Finish);
 impl Accumulator for Scalar {
     fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
-        self.0.update_batch(v)
+        self.0.update_batch(&self.1.inputs(v)?)
     }
     fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
         self.0.merge_batch(v)
@@ -331,7 +351,7 @@ impl Accumulator for Scalar {
         self.0.supports_retract_batch()
     }
     fn retract_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
-        self.0.retract_batch(v)
+        self.0.retract_batch(&self.1.inputs(v)?)
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if let Finish::Narrow(t) = &self.1 {

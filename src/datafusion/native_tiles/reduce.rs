@@ -62,6 +62,16 @@ pub(super) async fn reduce(
         state.check()?;
         let mut batch_work = state.permit();
         batch_work.grow(batch.num_rows().saturating_mul(8 + 16 * (args.len() + n)))?;
+        for expr in args
+            .iter()
+            .flatten()
+            .chain(op.filter_expr().iter().flatten())
+        {
+            super::budget::expression(expr, &batch, &mut batch_work)?;
+        }
+        for (expr, _) in op.group_expr().expr() {
+            super::budget::expression(expr, &batch, &mut batch_work)?;
+        }
         let values = evaluate_many(&args, &batch)?;
         let predicates = op
             .filter_expr()

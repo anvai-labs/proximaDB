@@ -48,6 +48,16 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    pub(super) fn cover(&mut self, bytes: usize) -> Result<()> {
+        self.grow(bytes.saturating_sub(self.bytes))
+    }
+
+    /// ScalarSubqueryResults lives on the plan through statement drop.
+    /// Keep the ledger debit even after the producing stream is exhausted.
+    fn retain_for_statement(mut self) {
+        self.bytes = 0;
+    }
+
     pub fn grow(&mut self, bytes: usize) -> Result<()> {
         self.state.check()?;
         let mut u = self.state.usage.lock();
@@ -261,7 +271,11 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 state.enter("window");
                 let data=pull(input.clone(),state.clone());
                 let output=super::window::window(&input.schema(),schema,data,&order,functions,&state).await?;
-                if output.num_rows()!=0{yield output;}
+                if output.num_rows()!=0{
+                    let mut hold=state.permit();
+                    hold.grow(output.get_array_memory_size())?;
+                    yield output;
+                }
             }
             Tile::Scalar(op)=>{
                 use datafusion::scalar::ScalarValue;
@@ -270,17 +284,21 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                     let shape=sq.plan.schema();
                     if shape.fields().len()!=1{Err(fail("scalar subquery must return one column"))?;}
                     let mut value=None;
+                    let mut slot=state.permit();
                     let mut data=pull(sq.plan.clone(),state.clone());
                     while let Some(b)=data.try_next().await?{
                         if b.num_rows()==0{continue;}
                         if value.is_some()||b.num_rows()>1{Err(fail("scalar subquery returned more than one row"))?;}
+                        slot.grow(super::budget::selected(b.column(0),&UInt32Array::from(vec![0])))?;
                         value=Some(ScalarValue::try_from_array(b.column(0),0)?);
                     }
                     let scalar=match value{
                         Some(v)=>v,
                         None=>ScalarValue::try_from(shape.field(0).data_type())?,
                     };
+                    slot.cover(scalar.size())?;
                     op.results().set(sq.index,scalar)?;
+                    slot.retain_for_statement();
                 }
                 let mut data=pull(op.input().clone(),state.clone());
                 while let Some(b)=data.try_next().await?{yield b;}
@@ -294,7 +312,11 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 if let Some(keys)=plan.output_ordering(){
                     state.enter("restore_join_order");
                     let b=super::order::sorted(joined,&state,schema,keys,None).await?;
-                    if b.num_rows()!=0{yield b;}
+                    if b.num_rows()!=0{
+                        let mut hold=state.permit();
+                        hold.grow(b.get_array_memory_size())?;
+                        yield b;
+                    }
                 }else{
                     while let Some(b)=joined.try_next().await?{yield b;}
                 }
@@ -330,13 +352,21 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 state.enter(if fetch.is_some(){"top_k"}else{"sort"});
                 let data=pull(child.clone(),state.clone());
                 let sorted=super::order::sorted(data,&state,schema,keys,fetch).await?;
-                if sorted.num_rows()!=0{yield sorted;}
+                if sorted.num_rows()!=0{
+                    let mut hold=state.permit();
+                    hold.grow(sorted.get_array_memory_size())?;
+                    yield sorted;
+                }
             }
             Tile::Aggregate(op)=>{
                 state.enter(if op.group_expr().num_group_exprs()==0{"aggregate"}else{"group"});
                 let input=pull(op.input().clone(),state.clone());
                 let result=super::reduce::reduce(op,input,&state).await?;
-                if result.num_rows()!=0{yield result;}
+                if result.num_rows()!=0{
+                    let mut hold=state.permit();
+                    hold.grow(result.get_array_memory_size())?;
+                    yield result;
+                }
             }
             Tile::Read(op)=>{
                 state.enter("scan");
@@ -376,8 +406,14 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 let mut data=pull(op.input().clone(),state.clone());
                 while let Some(b)=data.try_next().await?{
                     state.check()?;
+                    let mut hold=state.permit();
+                    super::budget::expression(op.predicate(),&b,&mut hold)?;
                     let pred=op.predicate().evaluate(&b)?.into_array(b.num_rows())?;
                     let mask=pred.as_any().downcast_ref::<BooleanArray>().ok_or_else(||fail("filter needs boolean"))?;
+                    hold.grow(pred.get_array_memory_size())?;
+                    if mask.true_count()==0 {continue;}
+                    if mask.true_count()==b.num_rows(){yield b;continue;}
+                    hold.grow(b.get_array_memory_size())?;
                     let filtered=filter_record_batch(&b,mask)?;
                     if filtered.num_rows()!=0{yield filtered;}
                 }
@@ -387,7 +423,18 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 let mut data=pull(op.input().clone(),state.clone());
                 while let Some(b)=data.try_next().await?{
                     state.check()?;
-                    let arrays=op.expr().iter().map(|e|e.expr.evaluate(&b)?.into_array(b.num_rows())).collect::<Result<Vec<_>>>()?;
+                    let mut hold=state.permit();
+                    let mut arrays=Vec::with_capacity(op.expr().len());
+                    let mut allocated=0usize;
+                    for e in op.expr(){
+                        super::budget::expression(&e.expr,&b,&mut hold)?;
+                        let col=e.expr.evaluate(&b)?.into_array(b.num_rows())?;
+                        if e.expr.downcast_ref::<datafusion::physical_expr::expressions::Column>().is_none(){
+                            allocated=allocated.saturating_add(col.get_array_memory_size());
+                            hold.cover(allocated)?;
+                        }
+                        arrays.push(col);
+                    }
                     yield batch(schema.clone(),arrays,b.num_rows())?;
                 }
             }

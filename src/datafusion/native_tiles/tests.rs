@@ -984,3 +984,83 @@ async fn bigint_average_and_ratios_of_sums_use_postgres_numeric() {
     .await;
     assert_eq!(w, [Some("9.6666666666666667".into())]);
 }
+
+fn text_source(rows: usize, width: usize, estimate: usize) -> Arc<dyn BoundInput> {
+    let text = "x".repeat(width);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let chunk = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1; rows])),
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                std::iter::repeat_n(text, rows),
+            )),
+        ],
+    )
+    .unwrap();
+    Arc::new(Sequence {
+        chunks: vec![chunk],
+        estimated: estimate,
+    })
+}
+
+#[tokio::test]
+async fn scalar_and_streamed_results_are_charged_while_consumers_run() {
+    // The final count is small. The scalar string, computed projection,
+    // and fanout of the build-side string all have live intermediate bytes.
+    for (sql, bytes) in [
+        (
+            "SELECT count(*) FROM a WHERE length((SELECT s FROM b))>100",
+            32 * 1024,
+        ),
+        (
+            "SELECT count(*) FROM (SELECT upper(s) AS string_value FROM b) d WHERE length(string_value)>1",
+            32 * 1024,
+        ),
+        (
+            "SELECT sum(length(b.s)) FROM a JOIN b ON a.k=b.k",
+            1024 * 1024,
+        ),
+    ] {
+        let q = NativeQuery::prepare(
+            sql,
+            [
+                ("a".into(), seq(&[Some(1); 32], 32, 32)),
+                ("b".into(), text_source(1, 100 * 1024, 1)),
+            ],
+        )
+        .await
+        .unwrap();
+        let result = q
+            .run(Limits {
+                max_bytes: bytes,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result,Err(e) if e.contains("memory budget")),
+            "uncharged {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conditional_sum_division_respects_the_declared_integer_width() {
+    let sql = "SELECT a/b AS whole, a*1.000/b AS fraction, wide/b AS from_bigint FROM (
+        SELECT SUM(CASE WHEN k=1 THEN CAST(amount AS INTEGER) ELSE 0 END) a,
+               SUM(CASE WHEN k=3 THEN CAST(amount AS INTEGER) ELSE 0 END) b,
+               SUM(CASE WHEN amount=11 THEN CAST(amount AS INTEGER) ELSE CAST(0 AS BIGINT) END) wide
+        FROM t) AS group_sums";
+    let r = decimal_row(sql).await;
+    assert_eq!(
+        r,
+        [
+            Some("0".into()),
+            Some("0.84615384615384615385".into()),
+            Some("0.84615384615384615385".into())
+        ]
+    );
+}

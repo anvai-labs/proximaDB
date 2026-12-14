@@ -271,6 +271,50 @@ struct PublishedClauses;
 #[cfg(feature = "native-sql-tiles")]
 impl VisitorMut for PublishedClauses {
     type Break = &'static str;
+
+    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
+        // The generic SQL parser starts all integer constants at Int64.
+        // PostgreSQL starts integral CASE arms at INT4 when they fit.
+        // Normalize the syntax before the common branch type is chosen:
+        // SUM(INT4) is BIGINT, whereas SUM(BIGINT) is NUMERIC. Rewriting
+        // an already bound i64 would incorrectly narrow explicit casts.
+        fn arm(value: &mut ast::Expr) {
+            let integral = match value {
+                ast::Expr::Value(v) => {
+                    matches!(&v.value,ast::Value::Number(s,false) if s.parse::<i32>().is_ok())
+                }
+                ast::Expr::UnaryOp {
+                    op: ast::UnaryOperator::Minus,
+                    expr,
+                } => matches!(expr.as_ref(),ast::Expr::Value(v)
+                    if matches!(&v.value,ast::Value::Number(s,false) if s.parse::<u32>().is_ok_and(|n|n<=i32::MIN.unsigned_abs()))),
+                _ => false,
+            };
+            if integral {
+                *value = ast::Expr::Cast {
+                    kind: ast::CastKind::Cast,
+                    expr: Box::new(value.clone()),
+                    data_type: ast::DataType::Integer(None),
+                    format: None,
+                };
+            }
+        }
+        if let ast::Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } = expr
+        {
+            for branch in conditions {
+                arm(&mut branch.result);
+            }
+            if let Some(value) = else_result {
+                arm(value);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         if !query.locks.is_empty() || query.for_clause.is_some() {
             return ControlFlow::Break("locking and FOR clauses");

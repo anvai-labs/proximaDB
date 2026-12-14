@@ -5,7 +5,7 @@
 use super::{
     join_index::{END, Index},
     scan::Scan,
-    schedule::{Plan, State, batch, detach, fail, pull},
+    schedule::{Permit, Plan, State, batch, detach, fail, pull},
 };
 use arrow::compute::{concat_batches, take, take_arrays};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, new_null_array};
@@ -56,11 +56,17 @@ fn estimate(p: &Plan) -> usize {
     }
 }
 
-fn columns(op: &HashJoinExec, b: &RecordBatch, left: bool) -> Result<Vec<ArrayRef>> {
+fn columns(
+    op: &HashJoinExec,
+    b: &RecordBatch,
+    left: bool,
+    work: &mut Permit,
+) -> Result<Vec<ArrayRef>> {
     op.on()
         .iter()
         .map(|(l, r)| {
             let key = if left { l } else { r };
+            super::budget::expression(key, b, work)?;
             key.evaluate(b)?.into_array(b.num_rows())
         })
         .collect()
@@ -99,11 +105,13 @@ fn rest(
     seen: &[bool],
     input: &RecordBatch,
     schema: &SchemaRef,
+    hold: &mut Permit,
 ) -> Result<Option<RecordBatch>> {
     if matches!(emit, Emit::Pairs | Emit::Nothing) {
         return Ok(None);
     }
     if matches!(emit, Emit::Mark) {
+        hold.grow(seen.len().div_ceil(8).saturating_mul(2))?;
         let mut cols = input.columns().to_vec();
         cols.push(Arc::new(BooleanArray::from_iter(
             seen.iter().copied().map(Some),
@@ -111,6 +119,7 @@ fn rest(
         return batch(schema.clone(), cols, input.num_rows()).map(Some);
     }
     let keep = matches!(emit, Emit::Hits);
+    hold.grow(seen.len().saturating_mul(4))?;
     let rows = UInt32Array::from_iter_values(
         seen.iter()
             .enumerate()
@@ -120,6 +129,7 @@ fn rest(
     if rows.is_empty() {
         return Ok(None);
     }
+    super::budget::selection(input, &rows, hold)?;
     let mut cols = take_arrays(input.columns(), &rows, None)?;
     if outer {
         let width = cols.len();
@@ -128,6 +138,7 @@ fn rest(
         } else {
             (0, schema.fields().len() - width)
         };
+        hold.grow((end - start).saturating_mul(32).saturating_mul(rows.len()))?;
         let extra = schema.fields()[start..end]
             .iter()
             .map(|f| new_null_array(f.data_type(), rows.len()));
@@ -152,7 +163,13 @@ struct Matches<'a> {
 }
 
 impl Matches<'_> {
-    fn flush(&mut self, build_ids: &[u32], probe_ids: &[u32]) -> Result<Option<RecordBatch>> {
+    fn flush(
+        &mut self,
+        build_ids: &[u32],
+        probe_ids: &[u32],
+        hold: &mut Permit,
+    ) -> Result<Option<RecordBatch>> {
+        hold.grow(build_ids.len().saturating_mul(16))?;
         let (mut a, mut b) = (
             UInt32Array::from(build_ids.to_vec()),
             UInt32Array::from(probe_ids.to_vec()),
@@ -170,9 +187,11 @@ impl Matches<'_> {
                     JoinSide::Right => (right, if self.build_left { &b } else { &a }),
                     JoinSide::None => return Err(fail("join residual has unbound column")),
                 };
+                hold.grow(super::budget::selected(input.column(col.index), ids))?;
                 cols.push(take(input.column(col.index), ids, None)?);
             }
             let f = batch(filter.schema().clone(), cols, a.len())?;
+            super::budget::expression(filter.expression(), &f, hold)?;
             let value = filter.expression().evaluate(&f)?.into_array(f.num_rows())?;
             let mask = value
                 .as_any()
@@ -196,6 +215,8 @@ impl Matches<'_> {
             return Ok(None);
         }
         let (l, r) = if self.build_left { (&a, &b) } else { (&b, &a) };
+        super::budget::selection(left, l, hold)?;
+        super::budget::selection(right, r, hold)?;
         let mut out = take_arrays(left.columns(), l, None)?;
         out.extend(take_arrays(right.columns(), r, None)?);
         batch(self.schema.clone(), out, l.len()).map(Some)
@@ -228,7 +249,8 @@ pub(super) fn run<'a>(
         drop(material);
         if table.num_rows()>=END as usize{Err(fail("join build too large"))?;}
         let index=if let Some(keys)=op.keys{
-            let cols=columns(keys,&table,build_left)?;
+            let mut computed=state.permit();
+            let cols=columns(keys,&table,build_left,&mut computed)?;
             if membership{
                 state.enter("null_aware_anti");
                 if cols[0].logical_null_count()!=0 {
@@ -252,7 +274,7 @@ pub(super) fn run<'a>(
             let mut seen_probe=vec![false;b.num_rows()];
             let heads=match (&index,op.keys) {
                 (Some(idx),Some(keys))=>{
-                    let cols=columns(keys,&b,!build_left)?;
+                    let cols=columns(keys,&b,!build_left,&mut work)?;
                     // NULL NOT IN (empty) is TRUE. With any subquery row
                     // it is UNKNOWN and WHERE must discard it.
                     if membership && table.num_rows()!=0
@@ -275,7 +297,11 @@ pub(super) fn run<'a>(
                     if ai.len()==PAIRS{
                         state.check()?;
                         state.pairs(ai.len());
-                        if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
+                        let mut hold=state.permit();
+                        if let Some(result)=matches.flush(&ai,&bi,&mut hold)?{
+                            hold.cover(result.get_array_memory_size())?;
+                            yield result;
+                        }
                         ai.clear();bi.clear();
                     }
                     if exists_only{break;}
@@ -285,10 +311,22 @@ pub(super) fn run<'a>(
             }
             if !ai.is_empty(){
                 state.pairs(ai.len());
-                if let Some(result)=matches.flush(&ai,&bi)?{yield result;}
+                let mut hold=state.permit();
+                if let Some(result)=matches.flush(&ai,&bi,&mut hold)?{
+                    hold.cover(result.get_array_memory_size())?;
+                    yield result;
+                }
             }
-            if let Some(result)=rest(probe_out,pairs,!build_left,&seen_probe,&b,&schema)?{yield result;}
+            let mut tail=state.permit();
+            if let Some(result)=rest(probe_out,pairs,!build_left,&seen_probe,&b,&schema,&mut tail)?{
+                tail.cover(result.get_array_memory_size())?;
+                yield result;
+            }
         }
-        if let Some(result)=rest(build_out,pairs,build_left,&seen_build,&table,&schema)?{yield result;}
+        let mut tail=state.permit();
+        if let Some(result)=rest(build_out,pairs,build_left,&seen_build,&table,&schema,&mut tail)?{
+            tail.cover(result.get_array_memory_size())?;
+            yield result;
+        }
     })
 }

@@ -6,6 +6,7 @@
 
 mod admission;
 mod average;
+mod budget;
 mod join;
 mod join_index;
 mod join_order;
