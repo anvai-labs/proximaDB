@@ -60,6 +60,12 @@ The design choice that matters across these systems is where a pipeline may bloc
 
 === Execution representations and Volcano
 
+The link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[adaptive execution review]
+details the proposed physical contracts, including extension placement,
+property checks and the distinction between scan coverage and scheduling.
+The link:../12-design/CLOUD_DATA_SYSTEMS_2026_12_14.adoc[cloud workload study]
+defines experiments for transactional isolation and programmable analytics.
+
 Trino supplies column blocks through its page-source SPI and negotiates split discovery and pushdown at the connector. Hive's vectorized operators consume `VectorizedRowBatch` and benefit from ORC stripe and row-group indexes. Impala's C++ runtime passes batches of tuple rows with attached memory, and can distribute runtime join filters to scan nodes. Redshift documents columnar storage, distributed slices and compiled query segments. This describes different execution and storage choices even where engines can all read Parquet. Redshift's published performance design leaves its internal batch ABI unspecified. https://trino.io/docs/current/develop/connectors.html[Trino connector SPI], https://github.com/apache/hive/blob/master/ql/src/java/org/apache/hadoop/hive/ql/exec/vector/VectorGroupByOperator.java[Hive vectorized aggregation], https://hive.apache.org/docs/latest/language/languagemanual-orc/[Hive ORC], https://github.com/apache/impala/blob/master/be/src/runtime/row-batch.h[Impala RowBatch], https://impala.apache.org/docs/build/html/topics/impala_runtime_filtering.html[Impala runtime filtering], https://docs.aws.amazon.com/redshift/latest/dg/c_challenges_achieving_high_performance_queries.html[Redshift performance]
 
 Use *Volcano* as the working product name for the native executor. Keep the bound scan contract independent of a DataFusion `TableProvider` or `ExecutionPlan`. A format-specific binder owns version and feature negotiation. The resulting scan describes the visible schema, projections, exact and residual predicates, replayable splits, deletes and placement. Both executors consume that contract. Start with Arrow batches at the local source boundary. A Volcano operator may retain dictionaries, carry a selection vector, or fuse operators within one fragment if the boundary preserves values, order guarantees, cancellation and memory accounting. Count conversion and exchange bytes before adopting another representation.

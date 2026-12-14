@@ -634,6 +634,12 @@ Unsupported operators require a disclosed composition or UNSUPPORTED, never an i
 [[native-sql-tiles]]
 === Native SQL tiles for published snapshots (NE-0 and TD-OLAP-4)
 
+The link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[physical design draft]
+separates an authorized scan, a unit of parallel work, an Arrow batch and an
+exchange. The link:../12-design/CLOUD_DATA_SYSTEMS_2026_12_14.adoc[workload review]
+proposes consistency, cost and recovery tests for shared deployments.
+Both are proposals. The acceptance gates below remain in force.
+
 The first objective is a correct result for each SQL input through pgwire.
 Only then compare latency, requests and resources. Keep the experiment
 opt-in under ADR-054. ADR-097 gives both backends the same SQL meaning.
@@ -704,6 +710,25 @@ Use bounded top-k only with an equivalent final order.
 | Preserve frame boundaries, ties, direction, null placement and offset.
 An input partition's order alone does not prove global order.
 |===
+
+*Join-driven scan hints.* After building an equality index, an unpreserved
+probe can ignore keys absent from that build. Begin with inner and semi
+joins whose probe is a direct scan or a column-only projection. Map the
+physical column index back to the transport field before binding the
+Iceberg field ID. Use a bounded set of at most 64 non-null signed integer
+keys, otherwise offer the inclusive minimum and maximum. Stop on a cast,
+unsafe filter, limit, aggregation, window, null-equal join, mark, anti or
+preserved side. Never mutate a shared plan or the host input. Keep the
+exact probe, residual and policy checks. An offered hint proves no bytes
+were skipped. Measure candidate pairs, actual delivered rows and provider
+requests separately. Compare clustered, shuffled and disjoint layouts.
+
+*Working memory.* A source owns its lease. The native scheduler charges
+copies, expression buffers, exact scalar values and repeated gather payloads.
+The charge follows the consumer across a yield. Charge build string bytes
+once per copied pair, even when every pair references the same value.
+Use separate physical memory and cgroup measurements for allocator overhead,
+reader pools and library scratch. A reservation counter cannot measure RSS.
 
 *Admission and scheduling.* For the first local proof use one logical
 partition. Pipeline streaming operators, split at build, grouping and
