@@ -599,6 +599,23 @@ impl FileSystem for UnifiedCachingFilesystem {
         self.underlying_fs.open_file(path, create).await
     }
 
+    fn plan_read_ranges(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> FsResult<super::read_ranges_plan::RangePlan> {
+        self.underlying_fs.plan_read_ranges(ranges)
+    }
+
+    fn range_coalesce_policy(&self) -> Option<super::RangeCoalescePolicy> {
+        self.underlying_fs.range_coalesce_policy()
+    }
+
+    /// Path-only entries cannot satisfy a validator. Access training would
+    /// also launch unconditioned prefetches outside the pinned read budget.
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        self.underlying_fs.read_pinned_range(request).await
+    }
+
     /// Override default read_range to delegate to underlying filesystem properly
     /// CRITICAL: This must be in the FileSystem trait impl, not the inherent impl,
     /// otherwise the default trait implementation is used when calling through `&dyn FileSystem`.
@@ -805,6 +822,17 @@ mod tests {
         );
         assert_eq!(fs.disk_cache.stats().bytes_saved, 13);
         assert_eq!(fs.get_metrics().await.disk_cache_size, 10);
+        let prior = fs.metrics.get_report().await.total_accesses;
+        let pin =
+            crate::storage::persistence::filesystem::PinnedObject::etag(key, 10, "\"current\"")
+                .unwrap();
+        assert!(pin.read(&fs, 2..5).await.is_err());
+        assert_eq!(fs.disk_cache.stats().bytes_saved, 13);
+        assert_eq!(
+            fs.metrics.get_report().await.total_accesses,
+            prior,
+            "conditional reads must not train unguarded prefetch"
+        );
         fs.disk_cache.invalidate(key).await;
         assert!(
             fs.read(key).await.is_err(),

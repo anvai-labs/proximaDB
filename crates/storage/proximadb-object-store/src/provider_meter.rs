@@ -501,6 +501,22 @@ impl HttpConnector for MeteringHttpConnector {
     }
 }
 
+/// Wrap the GCS JSON client's existing connection pool. The JSON media path
+/// needs the raw generation and 206 span, which the high-level SDK discards.
+pub fn metered_gcs_media_client(client: reqwest::Client, endpoint: &str) -> Option<HttpClient> {
+    let url = Url::parse(endpoint).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    Some(HttpClient::new(MeteringHttpService {
+        inner: HttpClient::new(client),
+        provider: MeteredProvider::Gcs,
+        storage: Authority::from_url(&url)?,
+        sink: MeterSinkSource::Installed,
+        strict: strict_unscoped_from_env(),
+    }))
+}
+
 #[derive(Debug)]
 struct MeteringHttpService {
     inner: HttpClient,
@@ -552,6 +568,12 @@ impl MeteringHttpService {
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        crate::conditional::guarded(req, self.provider, |req| self.meter(req)).await
+    }
+}
+
+impl MeteringHttpService {
+    async fn meter(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let Some(sink) = self.sink.resolve() else {
             return self.send(req).await;
         };
@@ -570,6 +592,19 @@ impl HttpService for MeteringHttpService {
             uri.query().unwrap_or(""),
             &has_header,
         );
+        // A guarded object GET must never fall through to the operator's
+        // credential line, even if the SDK changes its routing rules.
+        if kind != ProviderRequestKind::GetRange
+            && req
+                .extensions()
+                .get::<Arc<crate::conditional::RangeGuard>>()
+                .is_some()
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("conditional GET outside metered storage authority"),
+            ));
+        }
         let tier = headers
             .get(tier_header(self.provider))
             .and_then(|v| v.to_str().ok())

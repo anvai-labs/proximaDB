@@ -209,6 +209,20 @@ impl FileSystem for AzureBlobFileSystem {
         Ok(bytes)
     }
 
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        let (container, blob) = Self::parse(request.pin().path())?;
+        let store = self.store_for(&container)?;
+        let started = std::time::Instant::now();
+        let bytes = proximadb_object_store::conditional::get_range(
+            store.as_ref(),
+            &ObjPath::from(blob),
+            request,
+        )
+        .await?;
+        super::record_physical_range_read(bytes.len() as u64, started);
+        Ok(bytes)
+    }
+
     /// ADR-023 cold path: a TRUE ranged blob GET — fetches only `[offset, +length)`.
     async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
         let started = std::time::Instant::now();

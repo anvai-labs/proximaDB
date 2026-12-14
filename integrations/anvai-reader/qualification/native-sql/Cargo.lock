@@ -6105,10 +6105,13 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "http",
  "http-body",
+ "humantime",
  "object_store",
  "proximadb-kernel",
  "proximadb-storage-filesystem-types",
+ "reqwest 0.13.5",
  "url",
 ]
 
@@ -6795,6 +6798,7 @@ name = "proximadb-storage-filesystem-types"
 version = "0.7.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "futures",
  "memmap2",

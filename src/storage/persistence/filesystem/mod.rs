@@ -1473,7 +1473,7 @@ impl FilesystemFactory {
         fs: Arc<dyn FileSystem>,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> FsResult<Vec<Vec<u8>>> {
-        let Some(policy) = Self::range_coalesce_policy_for(url) else {
+        let Some((policy, budget, inflight)) = Self::range_wave_for(url) else {
             return fs.read_ranges(path, ranges).await;
         };
 
@@ -1492,11 +1492,6 @@ impl FilesystemFactory {
         // A wave is one set of already-pruned extents for the same object.
         // Keep legacy execution serial unless the operator opts into bounded
         // growth. In particular, a missing or invalid budget must not opt in.
-        let budget = range_growth_budget(
-            std::env::var("PROXIMADB_FS_READ_RANGES_GROWTH_BYTES")
-                .ok()
-                .as_deref(),
-        );
         // An encrypted ranged read can materialize the whole object. Use
         // the backend's one-decryption batch path instead of parallel copies.
         if budget.is_some() && self.config.global_options.encryption.is_some() {
@@ -1507,9 +1502,6 @@ impl FilesystemFactory {
             }
             return fs.read_ranges(path, ranges).await;
         }
-        let inflight = budget.map_or(1, |_| {
-            proximadb_storage_filesystem_types::read_ranges_prefetch_inflight(url)
-        });
         proximadb_storage_filesystem_types::read_budgeted_ranges(
             fs.as_ref(),
             path,
@@ -1543,6 +1535,19 @@ impl FilesystemFactory {
                 .as_deref(),
             budget.max,
         )
+    }
+
+    /// One policy for ordinary and conditional reads, including the legacy
+    /// serial path when the operator has not configured a growth budget.
+    fn range_wave_for(url: &str) -> Option<(RangeCoalescePolicy, Option<u64>, usize)> {
+        let policy = Self::range_coalesce_policy_for(url)?;
+        let budget = range_growth_budget(
+            std::env::var("PROXIMADB_FS_READ_RANGES_GROWTH_BYTES")
+                .ok()
+                .as_deref(),
+        );
+        let inflight = budget.map_or(1, |_| read_ranges_prefetch_inflight(url));
+        Some((policy, budget, inflight))
     }
 
     pub async fn write(

@@ -111,7 +111,11 @@ impl AwsS3FileSystem {
                     .with_bucket_name(bucket)
                     .with_region(config.region.clone());
                 if let Some(ep) = &config.endpoint_url {
-                    builder = builder.with_endpoint(ep.clone()).with_allow_http(true);
+                    // The SDK prioritizes AWS_ENDPOINT_URL_S3 over with_endpoint.
+                    // Keep an explicitly configured store on its own endpoint.
+                    builder = builder
+                        .with_config(object_store::aws::AmazonS3ConfigKey::S3Endpoint, ep.clone())
+                        .with_allow_http(true);
                 }
                 if config.force_path_style {
                     // Path-style addressing: http://host:port/bucket/key (MinIO).
@@ -157,6 +161,20 @@ impl FileSystem for AwsS3FileSystem {
         let bytes = result.bytes().await.map_err(|e| Self::net("S3 body", e))?;
         let bytes = bytes.to_vec();
         super::record_physical_full_read(bytes.len() as u64, started);
+        Ok(bytes)
+    }
+
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        let (bucket, key) = Self::parse(request.pin().path())?;
+        let store = self.store_for(&bucket)?;
+        let started = std::time::Instant::now();
+        let bytes = proximadb_object_store::conditional::get_range(
+            store.as_ref(),
+            &ObjPath::from(key),
+            request,
+        )
+        .await?;
+        super::record_physical_range_read(bytes.len() as u64, started);
         Ok(bytes)
     }
 

@@ -81,6 +81,7 @@ impl std::fmt::Debug for GcsFileSystem {
 /// client is gRPC-only, which the fake-gcs verification path cannot serve.
 struct MetadataClient {
     http: reqwest::Client,
+    media: object_store::client::HttpClient,
     /// JSON API base: custom endpoint (fake-gcs) or the production host.
     base: String,
     /// ADC credentials for real GCS; `None` = anonymous (fake-gcs).
@@ -93,12 +94,25 @@ const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 impl MetadataClient {
     fn new(endpoint_url: Option<String>, creds: Option<Credentials>) -> FsResult<Self> {
         let http = reqwest::Client::builder()
+            // Keep conditional media requests on the configured authority
+            // and preserve physical bytes even with Cargo feature unification.
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .timeout(METADATA_TIMEOUT)
             .build()
             .map_err(|e| FilesystemError::Auth(format!("GCS metadata client: {e}")))?;
+        let base = endpoint_url.unwrap_or_else(|| "https://storage.googleapis.com".to_string());
+        let media =
+            proximadb_object_store::provider_meter::metered_gcs_media_client(http.clone(), &base)
+                .ok_or_else(|| FilesystemError::Config("invalid GCS endpoint".into()))?;
         Ok(Self {
             http,
-            base: endpoint_url.unwrap_or_else(|| "https://storage.googleapis.com".to_string()),
+            media,
+            base,
             creds,
         })
     }
@@ -151,7 +165,7 @@ impl MetadataClient {
             "{}/storage/v1/b/{}/o/{}",
             self.base,
             percent_encode(bucket, true),
-            percent_encode(object, true)
+            percent_encode(object, false)
         )
     }
 
@@ -449,6 +463,67 @@ impl FileSystem for GcsFileSystem {
             .read_all("GCS read_object", &bucket, &object, None)
             .await?;
         super::record_physical_full_read(bytes.len() as u64, started);
+        Ok(bytes)
+    }
+
+    /// The SDK's decoded body omits the raw 206 span. Reuse the existing
+    /// authenticated JSON client for media GETs that need wire evidence.
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        let (bucket, object) = Self::parse(request.pin().path())?;
+        let super::ObjectCondition::GcsGeneration(generation) = request.pin().condition() else {
+            return Err(FilesystemError::InvalidOperation(
+                "expected GCS generation".into(),
+            ));
+        };
+        let url = format!(
+            "{}?alt=media&ifGenerationMatch={generation}",
+            self.json.object_url(&bucket, &object)
+        );
+        let get = self
+            .json
+            .authorized(
+                self.json
+                    .http
+                    .get(url)
+                    .header("Range", request.range_header())
+                    .header("Accept-Encoding", "gzip"),
+            )
+            .await?;
+        let build_error = || FilesystemError::InvalidOperation("invalid GCS media request".into());
+        let wire: http::Request<reqwest::Body> = get
+            .build()
+            .map_err(|_| build_error())?
+            .try_into()
+            .map_err(|_| build_error())?;
+        let started = std::time::Instant::now();
+        let response = self
+            .json
+            .media
+            .execute(wire.map(|_| object_store::client::HttpRequestBody::empty()))
+            .await
+            .map_err(|_| FilesystemError::Network("GCS conditional GET failed".into()))?;
+        match response.status().as_u16() {
+            401 | 403 => {
+                return Err(FilesystemError::PermissionDenied(
+                    "GCS conditional GET denied".into(),
+                ));
+            }
+            404 => return Err(FilesystemError::NotFound("GCS conditional object".into())),
+            _ => {}
+        }
+        if !proximadb_object_store::conditional::RangeGuard::new(request)
+            .accepts(response.status(), response.headers())
+        {
+            return Err(FilesystemError::InvalidOperation(
+                "unverified GCS conditional range".into(),
+            ));
+        }
+        let bytes = response
+            .into_body()
+            .bytes()
+            .await
+            .map_err(|_| FilesystemError::Network("GCS conditional body failed".into()))?;
+        super::record_physical_range_read(bytes.len() as u64, started);
         Ok(bytes)
     }
 
@@ -825,6 +900,53 @@ fn status_error(ctx: &str, status: Option<u16>, detail: impl std::fmt::Display) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generation_match_checks_same_response_even_when_server_ignores_condition() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let service = tokio::spawn(async move {
+            for generation in ["42", "43", "42\r\nx-goog-generation: 42"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = tokio::io::BufReader::new(&mut stream).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "GET /storage/v1/b/bucket/o/dir%2Fpart?alt=media&ifGenerationMatch=42 HTTP/1.1"
+                );
+                let mut headers = Vec::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push(line.to_ascii_lowercase());
+                }
+                assert!(headers.iter().any(|line| line == "range: bytes=2-4"));
+                assert!(headers.iter().any(|line| line == "accept-encoding: gzip"));
+                let reply = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/8\r\nContent-Length: 3\r\nx-goog-generation: {generation}\r\nConnection: close\r\n\r\ncde"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let fs = GcsFileSystem::new(GcsConfig {
+            endpoint_url,
+            anonymous: true,
+            project_id: None,
+        })
+        .await
+        .unwrap();
+        let pin = crate::storage::persistence::filesystem::PinnedObject::generation(
+            "gs://bucket/dir/part",
+            8,
+            42,
+        )
+        .unwrap();
+        assert_eq!(&pin.read(&fs, 2..5).await.unwrap()[..], b"cde");
+        assert!(pin.read(&fs, 2..5).await.is_err());
+        assert!(pin.read(&fs, 2..5).await.is_err());
+        service.await.unwrap();
+    }
 
     #[test]
     fn parse_accepts_gs_and_gcs_schemes() {

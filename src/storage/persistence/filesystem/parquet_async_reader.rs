@@ -29,6 +29,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -38,17 +39,44 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 
-use super::FileSystem;
+use super::{FileSystem, PinnedObject};
 
 /// Bytes read from the end of the object when loading metadata. Covers the
 /// footer and page index of a warehouse-layout spill segment in a single GET.
 pub const DEFAULT_FOOTER_PREFETCH: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct PinnedScan {
+    object: PinnedObject,
+    failed: AtomicBool,
+}
+
+impl PinnedScan {
+    fn check(&self) -> ParquetResult<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(ParquetError::External(
+                "conditional scan invalidated".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish<T>(&self, result: super::FsResult<T>) -> ParquetResult<T> {
+        let value = result.map_err(|err| {
+            self.failed.store(true, Ordering::Release);
+            ParquetError::External(Box::new(err))
+        })?;
+        self.check()?;
+        Ok(value)
+    }
+}
 
 /// A Parquet [`AsyncFileReader`] whose every byte comes from a [`FileSystem`].
 #[derive(Debug, Clone)]
 pub struct FileSystemParquetReader {
     filesystem: Arc<dyn FileSystem>,
     path: String,
+    pin: Option<Arc<PinnedScan>>,
     file_size: Option<u64>,
     footer_prefetch: usize,
     page_index: PageIndexPolicy,
@@ -60,6 +88,7 @@ impl FileSystemParquetReader {
         Self {
             filesystem,
             path: path.into(),
+            pin: None,
             file_size: None,
             footer_prefetch: DEFAULT_FOOTER_PREFETCH,
             page_index: PageIndexPolicy::Skip,
@@ -67,9 +96,23 @@ impl FileSystemParquetReader {
         }
     }
 
-    /// The object's size, when the caller already has it — saves the HEAD.
+    /// Scope this reader and its clones to one authorized scan. All footer,
+    /// page index and column reads use the same current-object condition.
+    pub fn new_pinned(filesystem: Arc<dyn FileSystem>, pin: PinnedObject) -> Self {
+        let mut reader = Self::new(filesystem, pin.path());
+        reader.file_size = Some(pin.size());
+        reader.pin = Some(Arc::new(PinnedScan {
+            object: pin,
+            failed: AtomicBool::new(false),
+        }));
+        reader
+    }
+
+    /// Save a HEAD. The published size takes precedence for pinned readers.
     pub fn with_file_size(mut self, size: u64) -> Self {
-        self.file_size = Some(size);
+        if self.pin.is_none() {
+            self.file_size = Some(size);
+        }
         self
     }
 
@@ -89,8 +132,12 @@ impl FileSystemParquetReader {
 
     /// Serve metadata already decoded for this object (a pruning pass that read
     /// the footer hands it to the scan) instead of reading it again.
+    /// Pinned scans ignore unbound metadata. Clone the validated reader to
+    /// reuse its footer within the same authorized scan.
     pub fn with_metadata(mut self, metadata: Arc<ParquetMetaData>) -> Self {
-        self.metadata = Some(metadata);
+        if self.pin.is_none() {
+            self.metadata = Some(metadata);
+        }
         self
     }
 
@@ -119,6 +166,9 @@ impl FileSystemParquetReader {
         &mut self,
         options: Option<&ArrowReaderOptions>,
     ) -> ParquetResult<Arc<ParquetMetaData>> {
+        if let Some(scan) = &self.pin {
+            scan.check()?;
+        }
         if let Some(metadata) = &self.metadata {
             return Ok(metadata.clone());
         }
@@ -139,6 +189,9 @@ impl FileSystemParquetReader {
             .with_prefetch_hint(Some(self.footer_prefetch))
             .load_and_finish(&mut *self, size)
             .await?;
+        if let Some(scan) = &self.pin {
+            scan.check()?;
+        }
         let metadata = Arc::new(metadata);
         self.metadata = Some(metadata.clone());
         Ok(metadata)
@@ -174,6 +227,10 @@ fn exact(path: &str, range: &Range<u64>, bytes: Vec<u8>) -> ParquetResult<Bytes>
 impl AsyncFileReader for FileSystemParquetReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
+            if let Some(scan) = &self.pin {
+                scan.check()?;
+                return scan.finish(scan.object.read(self.filesystem.as_ref(), range).await);
+            }
             let bytes = self
                 .filesystem
                 .read_range(&self.path, range.start, range.end - range.start)
@@ -189,6 +246,24 @@ impl AsyncFileReader for FileSystemParquetReader {
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
         async move {
+            if let Some(scan) = &self.pin {
+                scan.check()?;
+                let pin = &scan.object;
+                let fs = self.filesystem.as_ref();
+                return scan.finish(match super::FilesystemFactory::range_wave_for(pin.path()) {
+                    Some((policy, budget, inflight)) => {
+                        pin.read_budgeted_ranges(
+                            fs,
+                            &ranges,
+                            policy,
+                            budget.unwrap_or(u64::MAX),
+                            inflight,
+                        )
+                        .await
+                    }
+                    None => pin.read_ranges(fs, &ranges).await,
+                });
+            }
             let buffers = self
                 .filesystem
                 .read_ranges(&self.path, ranges.clone())
@@ -219,6 +294,9 @@ impl AsyncFileReader for FileSystemParquetReader {
     }
 }
 
+#[cfg(all(test, feature = "aws", feature = "azure", feature = "gcp"))]
+mod pinned_wire_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,7 +313,7 @@ mod tests {
     const ROWS: i64 = 10_000;
     const ROW_GROUP: usize = 1_000;
 
-    fn sample_parquet() -> (Vec<u8>, RecordBatch) {
+    pub(super) fn sample_parquet() -> (Vec<u8>, RecordBatch) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8, true),
@@ -284,6 +362,97 @@ mod tests {
         let counters = Arc::new(GetCounters::default());
         let fs: Arc<dyn FileSystem> = Arc::new(CountingFileSystem::new(local, counters.clone()));
         (fs, counters, path, batch, bytes.len() as u64)
+    }
+
+    #[tokio::test]
+    async fn pinned_scan_guards_footer_indexes_and_data_through_cache_and_counters() {
+        use crate::storage::persistence::filesystem::{
+            FilesystemError, FsResult, PinnedObject, PinnedRange, cache_config::UnifiedCacheConfig,
+            caching_filesystem::UnifiedCachingFilesystem, testing::SyncRecorder,
+        };
+        use std::sync::atomic::AtomicBool;
+        #[derive(Debug)]
+        struct Origin {
+            inner: SyncRecorder,
+            data: Bytes,
+            replaced: AtomicBool,
+        }
+        proximadb_storage_filesystem_types::forward_filesystem_impl! {
+            impl FileSystem for Origin => inner;
+            forward [as_any, filesystem_type, write, append, delete, exists, metadata, list,
+                     create_dir, create_dir_all, copy, move_file, sync, open_file];
+            {
+                async fn read(&self, _: &str) -> FsResult<Vec<u8>> {
+                    panic!("unguarded read")
+                }
+                async fn read_pinned_range(&self, request: PinnedRange<'_>) -> FsResult<Bytes> {
+                    assert_eq!(request.pin().path(), "gs://bucket/part");
+                    if self.replaced.load(Ordering::Relaxed) {
+                        return Err(FilesystemError::InvalidOperation("generation changed".into()));
+                    }
+                    let r = request.range();
+                    Ok(self.data.slice(r.start as usize..r.end as usize))
+                }
+            }
+        }
+
+        let (bytes, batch) = sample_parquet();
+        let pin = PinnedObject::generation("gs://bucket/part", bytes.len() as u64, 1).unwrap();
+        let origin = Arc::new(Origin {
+            inner: SyncRecorder::default(),
+            data: bytes.into(),
+            replaced: AtomicBool::new(false),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = UnifiedCacheConfig::default();
+        config.disk.path = tmp.path().to_owned();
+        let cache = Arc::new(UnifiedCachingFilesystem::with_config(
+            origin.clone(),
+            config,
+            "scan".into(),
+            "parquet".into(),
+        ));
+        let counters = Arc::new(GetCounters::default());
+        let fs = Arc::new(CountingFileSystem::new(cache, counters.clone()));
+        let mut reader = FileSystemParquetReader::new_pinned(fs.clone(), pin.clone())
+            .with_file_size(8)
+            .with_footer_prefetch(8)
+            .with_page_index(PageIndexPolicy::Optional);
+        let metadata = reader.load_metadata(None).await.unwrap();
+        let footer_reads = counters.total_gets();
+        assert!(footer_reads >= 2);
+        assert!(Arc::ptr_eq(
+            &metadata,
+            &reader.load_metadata(None).await.unwrap()
+        ));
+        assert_eq!(counters.total_gets(), footer_reads);
+        let batches: Vec<RecordBatch> = ParquetRecordBatchStreamBuilder::new(reader.clone())
+            .await
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            arrow::compute::concat_batches(&batch.schema(), &batches).unwrap(),
+            batch
+        );
+        assert!(counters.total_gets() > footer_reads);
+        assert_eq!(counters.full_reads.load(Ordering::Relaxed), 0);
+        let mut sibling = reader.clone();
+        origin.replaced.store(true, Ordering::Relaxed);
+        assert!(reader.get_byte_ranges(vec![0..4, 5..9]).await.is_err());
+        assert!(reader.load_metadata(None).await.is_err());
+        assert!(sibling.load_metadata(None).await.is_err());
+        // A caller cannot transplant arbitrary decoded metadata into a new pinned scan.
+        assert!(
+            FileSystemParquetReader::new_pinned(fs, pin)
+                .with_metadata(metadata)
+                .load_metadata(None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
