@@ -190,30 +190,46 @@ impl RangeGuard {
         let path = path.as_ref();
         match (provider, scheme) {
             (MeteredProvider::S3, "s3" | "s3a") => {
-                // An explicit virtual-host endpoint can cause the SDK to
-                // omit the configured bucket entirely. Require it on the wire.
-                if path == full {
-                    return true;
+                // A path alone cannot establish the bucket on a virtual host.
+                // Require exactly one interpretation, including for dotted buckets.
+                let Some(host) = uri.host() else {
+                    return false;
+                };
+                if host.ends_with('.') {
+                    return false;
                 }
-                let service = uri
-                    .host()
-                    .and_then(|h| h.strip_prefix(bucket))
-                    .and_then(|suffix| suffix.strip_prefix(".s3."));
-                path == key
-                    && service.is_some_and(|service| {
-                        service == "amazonaws.com"
-                            || service
-                                .strip_suffix(".amazonaws.com")
-                                .is_some_and(|region| {
-                                    !region.is_empty()
-                                        && region
-                                            .bytes()
-                                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                                })
-                    })
+                let name = host
+                    .strip_suffix(".amazonaws.com")
+                    .or_else(|| host.strip_suffix(".amazonaws.com.cn"));
+                let Some(name) = name else {
+                    // A trusted custom endpoint must use path-style addressing.
+                    return path == full;
+                };
+                let is_service = |name: &str| {
+                    name == "s3"
+                        || name.strip_prefix("s3.").is_some_and(|region| {
+                            !region.is_empty()
+                                && region
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        })
+                };
+                if is_service(name) {
+                    path == full
+                } else {
+                    path == key
+                        && name
+                            .strip_prefix(bucket)
+                            .and_then(|s| s.strip_prefix('.'))
+                            .is_some_and(is_service)
+                }
             }
             (MeteredProvider::Azure, "az" | "azure" | "abfs" | "adls") => {
-                path == full || path.split_once('/').is_some_and(|(_, rest)| rest == full)
+                // Azurite prefixes the emulator account. Arbitrary prefix
+                // removal could select a blob in another container.
+                path == full
+                    || (matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                        && path.strip_prefix("devstoreaccount1/") == Some(full))
             }
             _ => false,
         }

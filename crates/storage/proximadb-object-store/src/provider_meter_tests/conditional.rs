@@ -235,6 +235,32 @@ async fn reject_mismatched_virtual_bucket_and_historical_endpoint_before_dispatc
             virtual_store("https://bucket.extra.s3.us-east-1.amazonaws.com"),
         ),
         (
+            "s3://bucket/part",
+            provider_store(
+                "s3://bucket",
+                s3_options(Arc::new(fake.clone())).with_config(
+                    "aws_endpoint_url_s3",
+                    "https://other.s3.us-east-1.amazonaws.com",
+                ),
+            )
+            .unwrap()
+            .0,
+        ),
+        (
+            "az://container/part",
+            azure(
+                &fake,
+                &sink,
+                &[
+                    ("azure_storage_access_key", "a2V5"),
+                    (
+                        "azure_storage_endpoint",
+                        "https://acct.blob.core.windows.net/other",
+                    ),
+                ],
+            ),
+        ),
+        (
             "az://container/part",
             azure(
                 &fake,
