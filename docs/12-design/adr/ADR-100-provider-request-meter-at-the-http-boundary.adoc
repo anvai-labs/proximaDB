@@ -103,7 +103,12 @@ calls `with_http_connector` today (grep of `src`, `crates`, `apps`).
 
 . **The meter is an `HttpConnector`.** `MeteringHttpConnector` wraps the default reqwest
   connector; its `HttpService::call` records one ledger entry per call, after the response
-  head arrives (or the transport fails), and returns the response unchanged. It lives in
+  head arrives (or the transport fails), and returns the response unchanged.
+  A dispatched call cancelled before its response head counts once under
+  `transport` with its original attribution and zero response bytes. For
+  example, a failed Iceberg manifest GET can cancel outstanding requests for
+  later manifests. Unpolled requests have no entry. The count records an
+  attempt and cannot establish whether the provider charged for it. The connector lives in
   `crates/storage/proximadb-object-store` (the crate already depends on the leaf
   `proximadb-storage-filesystem-types`, which holds the recorder trait, `lib.rs:226-231`), and
   records through an injected recorder exactly as `install_io_recorder` does today, so the

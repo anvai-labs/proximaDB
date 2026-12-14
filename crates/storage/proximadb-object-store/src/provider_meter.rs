@@ -137,7 +137,7 @@ pub enum ProviderStatusClass {
     Redirect,
     ClientError,
     ServerError,
-    /// The request never produced a response head.
+    /// The connector failed or was cancelled before receiving a response head.
     Transport,
 }
 
@@ -510,6 +510,24 @@ struct MeteringHttpService {
     strict: bool,
 }
 
+/// Once dispatched, a transport attempt still counts if its caller drops
+/// the future before the response head (e.g. a sibling manifest failed).
+/// Use the owner captured at dispatch, even if the cancelling task differs.
+struct PendingHead<'a> {
+    sink: &'a dyn ProviderMeterSink,
+    attribution: &'a MeterAttribution,
+    entry: &'a ProviderRequestEntry,
+    received: bool,
+}
+
+impl Drop for PendingHead<'_> {
+    fn drop(&mut self) {
+        if !self.received {
+            self.sink.record(self.attribution, self.entry);
+        }
+    }
+}
+
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -565,12 +583,16 @@ impl HttpService for MeteringHttpService {
             bytes_in: 0,
             tier,
         };
-        let response = match self.inner.execute(req).await {
-            Ok(response) => response,
-            Err(e) => {
-                sink.record(&attribution, &entry);
-                return Err(e);
-            }
+        let response = {
+            let mut pending = PendingHead {
+                sink: sink.as_ref(),
+                attribution: &attribution,
+                entry: &entry,
+                received: false,
+            };
+            let response = self.inner.execute(req).await?;
+            pending.received = true;
+            response
         };
         entry.status = ProviderStatusClass::from_status(response.status().as_u16());
         // A HEAD response's Content-Length describes the object, not bytes sent.

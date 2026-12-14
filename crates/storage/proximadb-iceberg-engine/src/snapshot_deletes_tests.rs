@@ -111,6 +111,137 @@ async fn publish(
     .await
 }
 
+#[test]
+fn only_pinned_lists_with_known_small_manifests_allow_speculative_requests() {
+    let width = |source: ManifestSource, length| {
+        let files = [1, length].map(|manifest_length| iceberg::ManifestFileMeta {
+            manifest_length,
+            ..Default::default()
+        });
+        source.width(&files).get()
+    };
+    assert_eq!(width(ManifestSource::Warehouse, 10), 1);
+    for source in [ManifestSource::PinnedV2, ManifestSource::PinnedV3(None)] {
+        for length in [1, 32_768] {
+            assert_eq!(width(source, length), 4);
+        }
+        for length in [-1, 0, 32_769, 1_250_000] {
+            assert_eq!(width(source, length), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn manifest_list_scope_and_v2_content_are_checked_before_any_child_get() {
+    let b = bridge();
+    // The first child does not exist. A GET issued before admission of
+    // the entire list would mask the error in the second reference.
+    for (last, content, error) in [
+        (
+            "outside/bad",
+            iceberg::ManifestContent::Data,
+            "outside table",
+        ),
+        (
+            "t/delete",
+            iceberg::ManifestContent::Deletes,
+            "delete manifests in Iceberg v2",
+        ),
+    ] {
+        let entries = [
+            iceberg::ManifestFileMeta {
+                manifest_path: "t/missing".into(),
+                ..Default::default()
+            },
+            iceberg::ManifestFileMeta {
+                manifest_path: last.into(),
+                content,
+                ..Default::default()
+            },
+        ];
+        b.store
+            .put(
+                &Path::from("t/list"),
+                iceberg::write_manifest_list(&entries).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let result = b
+            .read_manifest_plan("t/list", fields(), 7, ManifestSource::PinnedV2, |name| {
+                if !name.starts_with("t/") {
+                    return Err(invalid("outside table"));
+                }
+                Ok(Path::from(name))
+            })
+            .await;
+        let message = result.expect_err("invalid list accepted").to_string();
+        assert!(message.contains(error), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn manifest_order_retains_each_files_metrics_and_rejects_duplicates() {
+    let b = bridge();
+    let mut entries = Vec::new();
+    let mut expected = Vec::new();
+    for n in (1..=17).rev() {
+        let data = iceberg::DataFileMeta {
+            file_path: format!("t/{n}.parquet"),
+            record_count: n,
+            file_size_in_bytes: 128,
+            column_stats: vec![iceberg::ColumnFileStats {
+                field_id: 1,
+                value_count: Some(n),
+                ..Default::default()
+            }],
+        };
+        let body = iceberg::write_manifest(std::slice::from_ref(&data), 7, None).unwrap();
+        let name = format!("t/m{n}");
+        entries.push(iceberg::ManifestFileMeta {
+            manifest_path: name.clone(),
+            manifest_length: body.len() as i64,
+            sequence_number: 1,
+            added_snapshot_id: 7,
+            added_rows_count: n,
+            added_files_count: 1,
+            ..Default::default()
+        });
+        b.store.put(&Path::from(name), body.into()).await.unwrap();
+        expected.push((Path::from(data.file_path), data.column_stats));
+    }
+    let read = || {
+        b.read_manifest_plan("t/list", fields(), 7, ManifestSource::PinnedV2, |name| {
+            Ok(Path::from(name))
+        })
+    };
+    b.store
+        .put(
+            &Path::from("t/list"),
+            iceberg::write_manifest_list(&entries).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let plan = read().await.unwrap();
+    assert_eq!(plan.file_stats, expected);
+    assert_eq!(
+        plan.files.data_files,
+        expected.into_iter().map(|f| f.0).collect::<Vec<_>>()
+    );
+    entries.push(entries[0].clone());
+    b.store
+        .put(
+            &Path::from("t/list"),
+            iceberg::write_manifest_list(&entries).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    let error = read().await.expect_err("duplicate data file accepted");
+    assert!(
+        error.to_string().contains("duplicate data files"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn a_snapshot_with_deletion_vectors_reads_back_with_them() {
     let b = bridge();
