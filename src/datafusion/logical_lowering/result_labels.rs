@@ -108,7 +108,8 @@ pub(crate) fn select_name(item: &ast::SelectItem) -> Option<String> {
 #[derive(Debug, Default)]
 pub(crate) struct Labels {
     names: Vec<Option<String>>,
-    varchar: Vec<Option<bool>>,
+    pub(crate) varchar: Vec<bool>,
+    pub(crate) varchar_params: std::collections::BTreeSet<String>,
 }
 
 #[cfg(feature = "native-sql-tiles")]
@@ -118,9 +119,6 @@ impl Labels {
             && let Some(select) = leftmost_select(&query.body)
         {
             self.names = select.projection.iter().map(select_name).collect();
-            if matches!(query.body.as_ref(), ast::SetExpr::Select(_)) {
-                self.varchar = Self::varchar_slots(select);
-            }
             // Prepare renders same-type parameters as identical typed
             // NULLs. Bind may render identical values. The planner requires
             // distinct names even though PostgreSQL allows duplicate labels.
@@ -143,61 +141,32 @@ impl Labels {
             return None;
         };
         let select = leftmost_select(&query.body)?;
+        use ast::DataType as T;
+        let mut varchar_params = std::collections::BTreeSet::new();
+        let _: std::ops::ControlFlow<()> = ast::visit_expressions(query.as_ref(), |e| {
+            if let ast::Expr::Cast {
+                expr,
+                data_type: T::Varchar(None) | T::CharacterVarying(None) | T::CharVarying(None),
+                ..
+            } = e
+            {
+                let mut arg = expr.as_ref();
+                while let ast::Expr::Nested(n) = arg {
+                    arg = n;
+                }
+                if let ast::Expr::Value(v) = arg
+                    && let ast::Value::Placeholder(id) = &v.value
+                {
+                    varchar_params.insert(id.clone());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
         Some(Self {
             names: select.projection.iter().map(select_name).collect(),
+            varchar_params,
             ..Self::default()
         })
-    }
-
-    // Arrow string fields alone cannot distinguish VARCHAR from TEXT.
-    // Typed Bind rendering has already substituted CASTs into the SQL.
-    // Keep only an explicit outer cast. A cast inside an expression
-    // (or in a different arm of a set operation) cannot type its result.
-    fn varchar_slots(s: &ast::Select) -> Vec<Option<bool>> {
-        use ast::DataType as T;
-        let slots = s
-            .projection
-            .iter()
-            .map(|item| {
-                let (ast::SelectItem::UnnamedExpr(mut_expr)
-                | ast::SelectItem::ExprWithAlias { expr: mut_expr, .. }) = item
-                else {
-                    return None;
-                };
-                let mut e = mut_expr;
-                while let ast::Expr::Nested(inner) = e {
-                    e = inner;
-                }
-                Some(matches!(
-                    e,
-                    ast::Expr::Cast {
-                        data_type: T::Varchar(None)
-                            | T::CharacterVarying(None)
-                            | T::CharVarying(None),
-                        ..
-                    }
-                ))
-            })
-            .collect::<Vec<_>>();
-        if slots.contains(&Some(true)) {
-            slots
-        } else {
-            Vec::new()
-        }
-    }
-
-    // Preserve the distinction on the bound plan. Neither a column name nor
-    // an untrusted Arrow metadata key supplies a wire type. Empty means
-    // the whole projection uses the ordinary Arrow-to-PostgreSQL mapping.
-    pub(crate) fn varchar_columns(&self, size: usize) -> datafusion::error::Result<Vec<bool>> {
-        if self.varchar.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut columns = vec![false; size];
-        if !Self::expand(&self.varchar, size, |i, &v| columns[i] = v) {
-            return datafusion::common::not_impl_err!("ambiguous VARCHAR projection");
-        }
-        Ok(columns)
     }
 
     pub(crate) fn assign(&self, size: usize, mut apply: impl FnMut(usize, &str)) -> bool {

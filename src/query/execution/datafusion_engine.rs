@@ -2926,7 +2926,7 @@ pub(super) fn record_batches_to_pipeline_result(
 }
 
 #[cfg(feature = "datafusion-integration")]
-fn arrow_cell_to_proxima(
+pub(super) fn arrow_cell_to_proxima(
     array: &dyn arrow_array::Array,
     row: usize,
 ) -> proximadb_data_model::ProximaValue {

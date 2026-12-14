@@ -8742,6 +8742,16 @@ impl PostgresProtocol {
                 #[cfg(feature = "native-sql-tiles")]
                 let published = crate::query::execution::native_published::current().is_some();
                 #[cfg(feature = "native-sql-tiles")]
+                let written_names = if published && !param_types.is_empty() {
+                    use crate::datafusion::logical_lowering::result_labels::Labels;
+                    let Some(names) = Labels::from_prepared(query) else {
+                        return DescribedShape::PublishedDeclined;
+                    };
+                    Some(names)
+                } else {
+                    None
+                };
+                #[cfg(feature = "native-sql-tiles")]
                 if published
                     && (supplied < param_types.len() || param_types.contains(&PgType::Unknown))
                 {
@@ -8766,18 +8776,15 @@ impl PostgresProtocol {
                             ));
                         };
                         *ty = super::relational_pipeline::pg_type_for(inferred);
+                        if *ty == PgType::Text
+                            && written_names
+                                .as_ref()
+                                .is_some_and(|labels| labels.varchar_params.contains(&name))
+                        {
+                            *ty = PgType::Varchar;
+                        }
                     }
                 }
-                #[cfg(feature = "native-sql-tiles")]
-                let written_names = if published && !param_types.is_empty() {
-                    use crate::datafusion::logical_lowering::result_labels::Labels;
-                    let Some(names) = Labels::from_prepared(query) else {
-                        return DescribedShape::PublishedDeclined;
-                    };
-                    Some(names)
-                } else {
-                    None
-                };
                 #[cfg(feature = "native-sql-tiles")]
                 let template;
                 #[cfg(feature = "native-sql-tiles")]

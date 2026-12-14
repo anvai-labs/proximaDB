@@ -3979,6 +3979,24 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
                 .map(|d| pg_time_of_day(d.time()))
                 .unwrap_or_else(|| t.to_string()),
         ),
+        // PostgreSQL spells infinity in full. Preserve the existing
+        // canonical encoding for secondary index and lookup keys.
+        V::Float16(x) | V::Float32(x) if x.is_infinite() => Some(
+            if x.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into(),
+        ),
+        V::Float64(x) if x.is_infinite() => Some(
+            if x.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into(),
+        ),
         other => text_encode(other),
     }
 }
@@ -8552,7 +8570,19 @@ mod tests {
             wire_text(&ProximaValue::Time(3_723_500_000, TimeUnit::Microsecond)),
             Some("01:02:03.5".into())
         );
-        // Non-temporal values are unchanged, and the KEY form stays the raw count.
+        assert_eq!(
+            wire_text(&ProximaValue::Float64(f64::INFINITY)),
+            Some("Infinity".into())
+        );
+        assert_eq!(
+            wire_text(&ProximaValue::Float32(f32::NEG_INFINITY)),
+            Some("-Infinity".into())
+        );
+        assert_eq!(
+            text_encode(&ProximaValue::Float64(f64::INFINITY)),
+            Some("inf".into())
+        );
+        // Key encoding remains independent of client text formatting.
         assert_eq!(wire_text(&ProximaValue::Int64(7)), Some("7".into()));
         assert_eq!(wire_text(&ProximaValue::Null), None);
         assert_eq!(

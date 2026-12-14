@@ -68,8 +68,7 @@ impl ScalarUDFImpl for NumericText {
         let mut out = StringBuilder::with_capacity(values.len(), values.len().saturating_mul(16));
         for (v, s) in values.iter().zip(scales) {
             if let Some(v) = v {
-                let (coefficient, scale) = unpad(v, values.scale(), s.ok_or_else(overflow)?)?;
-                out.append_value(Decimal128Type::format_decimal(coefficient, 38, scale));
+                out.append_value(decimal_string(v, values.scale(), s)?);
             } else {
                 out.append_null();
             }
@@ -83,4 +82,41 @@ impl ScalarUDFImpl for NumericText {
             Ok(ColumnarValue::Array(Arc::new(result)))
         }
     }
+}
+
+fn decimal_string(value: i128, padded: i8, scale: Option<i128>) -> Result<String> {
+    let (coefficient, scale) = unpad(value, padded, scale.ok_or_else(overflow)?)?;
+    Ok(Decimal128Type::format_decimal(coefficient, 38, scale))
+}
+
+/// Decode a public value and a planner-private scale at the PGWire boundary.
+/// Neither text rendering nor binary NUMERIC may expose transport padding.
+pub(crate) fn wire_decimal(
+    batch: &arrow_array::RecordBatch,
+    value: usize,
+    scale: usize,
+    row: usize,
+) -> Result<Option<String>> {
+    let decimals = |i: usize, ty: &DataType| {
+        batch
+            .columns()
+            .get(i)
+            .filter(|a| a.data_type() == ty)
+            .and_then(|a| a.as_any().downcast_ref::<Decimal128Array>())
+            .ok_or_else(overflow)
+    };
+    let values = decimals(value, &OUTPUT)?;
+    let scales = decimals(scale, &DISPLAY)?;
+    if row >= values.len() {
+        return Err(overflow());
+    }
+    if values.is_null(row) {
+        return Ok(None);
+    }
+    decimal_string(
+        values.value(row),
+        values.scale(),
+        scales.is_valid(row).then(|| scales.value(row)),
+    )
+    .map(Some)
 }

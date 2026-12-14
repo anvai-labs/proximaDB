@@ -10,6 +10,7 @@ mod budget;
 mod casts;
 mod checked;
 mod display_text;
+pub(crate) use display_text::wire_decimal;
 mod join;
 mod join_index;
 mod join_order;
@@ -21,6 +22,7 @@ mod scales;
 mod scan;
 mod schedule;
 mod window;
+mod wire_types;
 
 use crate::datafusion::logical_lowering::{read_only_plan, result_labels::Labels};
 use arrow_array::RecordBatch;
@@ -122,6 +124,7 @@ pub struct NativeQuery {
     template: Arc<dyn ExecutionPlan>,
     visible: SchemaRef,
     pub(crate) varchar: Vec<bool>,
+    pub(crate) display: scales::Provided,
 }
 
 /// Local faults without an Arrow equivalent. The transport chooses the
@@ -167,6 +170,7 @@ async fn lower(
         ])
         .build();
     let ctx = SessionContext::new_with_state(state);
+    ctx.register_udf(wire_types::marker());
     for function in casts::functions() {
         ctx.register_udf(function);
     }
@@ -189,10 +193,19 @@ async fn lower(
             ));
         }
     }
-    let (plan, labels) = read_only_plan(&ctx, sql).await?;
+    let (plan, mut labels) = read_only_plan(&ctx, sql).await?;
+    if wire_types::has_marker(&plan)? {
+        labels.varchar = wire_types::columns_of(&plan)?;
+    }
     let plan = casts::bind_literals(plan)?;
     admission::validate(&plan)?;
-    let plan = scales::bind(plan)?;
+    // GROUPING consumes an analyzer-private bitmap. Resolve it before
+    // adding our own projections so no later node reads a removed field.
+    use datafusion::optimizer::analyzer::{
+        AnalyzerRule, resolve_grouping_function::ResolveGroupingFunction,
+    };
+    let plan = ResolveGroupingFunction::new().analyze(plan, ctx.state().config_options())?;
+
     Ok((ctx, plan, labels))
 }
 
@@ -203,6 +216,7 @@ pub(crate) async fn parameter_types(
     inputs: Vec<(String, Arc<dyn TableProvider>)>,
 ) -> Result<std::collections::HashMap<String, Option<arrow_schema::DataType>>, String> {
     let (_, plan, _) = lower(sql, inputs).await.map_err(|e| e.to_string())?;
+    let (plan, _) = scales::bind(plan, false).map_err(|e| e.to_string())?;
     plan.get_parameter_types().map_err(|e| e.to_string())
 }
 
@@ -213,9 +227,8 @@ pub(crate) async fn describe(
 ) -> Result<(SchemaRef, Vec<bool>), String> {
     let (_, plan, labels) = lower(sql, inputs).await.map_err(|e| e.to_string())?;
     let schema = labels.apply(Arc::new(plan.schema().as_arrow().clone()));
-    let varchar = labels
-        .varchar_columns(schema.fields().len())
-        .map_err(|e| e.to_string())?;
+    scales::bind(plan, true).map_err(|e| e.to_string())?;
+    let varchar = labels.varchar;
     Ok((schema, varchar))
 }
 
@@ -225,7 +238,7 @@ impl NativeQuery {
         sql: &str,
         inputs: impl IntoIterator<Item = (String, Arc<dyn BoundInput>)>,
     ) -> Result<Self, String> {
-        Self::prepare_typed(sql, inputs)
+        Self::prepare_typed(sql, inputs, false)
             .await
             .map_err(|e| e.to_string())
     }
@@ -233,11 +246,13 @@ impl NativeQuery {
     pub(crate) async fn prepare_typed(
         sql: &str,
         inputs: impl IntoIterator<Item = (String, Arc<dyn BoundInput>)>,
+        wire: bool,
     ) -> datafusion::error::Result<Self> {
         let sources = inputs
             .into_iter()
             .map(|(n, s)| (n, Arc::new(scan::Provider(s)) as Arc<dyn TableProvider>));
         let (ctx, plan, labels) = lower(sql, sources).await?;
+        let (plan, display) = scales::bind(plan, wire)?;
         let state = ctx.state();
         let plan = state.optimize(&plan)?;
         let reordered = join_order::reorder(plan)?;
@@ -258,12 +273,24 @@ impl NativeQuery {
             .create_physical_plan(&plan, &state)
             .await?;
         schedule::validate(&template)?;
-        let visible = labels.apply(template.schema());
-        let varchar = labels.varchar_columns(visible.fields().len())?;
+        let physical = template.schema();
+        let schema = if display.is_empty() {
+            physical
+        } else {
+            let n = physical
+                .fields()
+                .len()
+                .checked_sub(display.len())
+                .ok_or_else(numeric::overflow)?;
+            Arc::new(physical.project(&(0..n).collect::<Vec<_>>())?)
+        };
+        let visible = labels.apply(schema);
+        let varchar = labels.varchar;
         Ok(Self {
             template,
             visible,
             varchar,
+            display,
         })
     }
 
@@ -287,10 +314,13 @@ impl NativeQuery {
 
     pub(crate) async fn run_typed(self, limits: Limits) -> datafusion::error::Result<Output> {
         let mut out = schedule::run(self.template, limits).await?;
-        if out
-            .batches
-            .first()
-            .is_some_and(|b| b.schema() != self.visible)
+        // Only private PGWire queries request companion scales. The adapter
+        // consumes them positionally and exposes the original schema.
+        if self.display.is_empty()
+            && out
+                .batches
+                .first()
+                .is_some_and(|b| b.schema() != self.visible)
         {
             out.batches = out
                 .batches

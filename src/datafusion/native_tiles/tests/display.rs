@@ -182,3 +182,263 @@ async fn varchar_labels_survive_positional_expansion_and_explicit_text_casts() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn variable_group_keys_are_reserved_before_interning() {
+    let data = RecordBatch::try_from_iter([(
+        "s",
+        Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..128).map(|i| format!("{i:04096}")),
+        )) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    let source = Arc::new(Sequence {
+        chunks: vec![data],
+        estimated: 128,
+    }) as Arc<dyn BoundInput>;
+    for sql in [
+        "SELECT s,count(*) FROM t GROUP BY s",
+        "SELECT min(s) FROM t",
+    ] {
+        let query = NativeQuery::prepare(sql, [("t".into(), source.clone())])
+            .await
+            .unwrap();
+        let result = query
+            .run(Limits {
+                max_bytes: 262144,
+                ..Default::default()
+            })
+            .await;
+        let error = result.err().expect("wide keys or state must be charged");
+        assert!(
+            error.contains("before aggregate retention"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+const DERIVED: &str = "(SELECT amount::numeric/3 AS x FROM t WHERE amount IN (5,7)) q";
+
+#[tokio::test]
+async fn dependent_group_and_join_keep_the_producers_scale() {
+    for join in ["JOIN", "LEFT JOIN"] {
+        let sql = format!(
+            "SELECT count(y) FROM {DERIVED} {join} (SELECT '1.6666666666666667'::text AS y FROM t LIMIT 1) z ON x::text=y"
+        );
+        assert_eq!(values(&sql).await, vec![vec![Some(1)]], "{sql}");
+    }
+    for expr in [
+        "(x+0)::text='1.6666666666666667'",
+        "(x/3)=0.55555555555555556667",
+    ] {
+        let sql = format!("SELECT count(*) FROM {DERIVED} GROUP BY {expr}");
+        assert_eq!(
+            values(&sql).await,
+            vec![vec![Some(1)], vec![Some(1)]],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn string_consumers_receive_numeric_display() {
+    for expr in [
+        "concat(5.0/3,'x')",
+        "(5.0/3)||'x'",
+        "concat_ws('',5.0/3,'x')",
+    ] {
+        assert_eq!(
+            texts(&format!("SELECT {expr} FROM t LIMIT 1")).await,
+            [Some("1.6666666666666667x".into())],
+            "{expr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unproven_scales_and_sub_microsecond_intervals_decline_early() {
+    let source = Arc::new(Source::default());
+    for expr in ["greatest(x,x)", "least(x,x)", "x%10", "trunc(x,17)"] {
+        let sql = format!("SELECT count(*) FROM {DERIVED} WHERE ({expr})/3=x/3");
+        assert!(plan(&source, &sql).await.is_err(), "{sql}");
+    }
+    for expr in [
+        "date_part('second',interval '1.9999998 seconds')",
+        "extract(minute from interval '59.9999997 seconds')",
+        "date_part('microseconds','1.0000001 s'::interval)",
+    ] {
+        assert!(
+            plan(&source, &format!("SELECT {expr} AS v FROM t"))
+                .await
+                .is_err(),
+            "{expr}"
+        );
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn nan_sign_is_not_part_of_postgres_equality() {
+    assert_eq!(
+        values("SELECT count(*) FROM t WHERE 'NaN'::float8='-NaN'::float8").await,
+        vec![vec![Some(5)]]
+    );
+    let key = "CASE WHEN amount=5 THEN 'NaN'::float8 ELSE -('NaN'::float8) END";
+    assert_eq!(
+        values(&format!("SELECT count(DISTINCT {key}) FROM t")).await,
+        vec![vec![Some(1)]]
+    );
+    assert_eq!(
+        values(&format!("SELECT count(*) FROM t GROUP BY {key}")).await,
+        vec![vec![Some(5)]]
+    );
+}
+
+#[tokio::test]
+async fn integral_round_resolves_to_postgres_overloads() {
+    let source = Arc::new(Source::default());
+    let q = plan(&source, "SELECT round(amount) r,round(2,2) d FROM t")
+        .await
+        .unwrap();
+    assert_eq!(q.schema().field(0).data_type(), &DataType::Float64);
+    assert!(q.schema().field(1).data_type().is_decimal());
+}
+
+#[tokio::test]
+async fn projected_varchar_survives_logical_boundaries() {
+    let source = Arc::new(Source::default());
+    for sql in [
+        "SELECT v FROM (SELECT 'x'::varchar AS v FROM t) q",
+        "SELECT 'x'::varchar AS v FROM t UNION ALL SELECT 'y'::varchar FROM t",
+        "SELECT CASE WHEN k>0 THEN 'x'::varchar ELSE 'y'::varchar END FROM t",
+        "SELECT coalesce('x'::varchar,'y'::varchar) FROM t",
+    ] {
+        let q = plan(&source, sql).await.unwrap();
+        assert_eq!(q.varchar, [true], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn wire_output_preserves_per_row_scale_without_private_columns_in_arrow() {
+    for (sql, expected) in [
+        ("SELECT 5.0/3 AS n FROM t LIMIT 1", "1.6666666666666667"),
+        ("SELECT 5.0/2 AS n FROM t LIMIT 1", "2.5000000000000000"),
+        (
+            "SELECT avg(amount::numeric/3) AS n FROM t WHERE amount=5",
+            "1.66666666666666670000",
+        ),
+        (
+            "SELECT (SELECT 5.0/3 AS x FROM t LIMIT 1) AS n FROM t LIMIT 1",
+            "1.6666666666666667",
+        ),
+        (
+            "SELECT 5.0/3 AS n FROM t UNION SELECT 5.0/3 AS n FROM t",
+            "1.6666666666666667",
+        ),
+    ] {
+        let source = Arc::new(Source::default());
+        let query = NativeQuery::prepare_typed(
+            sql,
+            [("t".into(), source.clone() as Arc<dyn BoundInput>)],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(query.schema().fields().len(), 1);
+        let scale = query.display[&0];
+        let out = query.run_typed(Limits::default()).await.unwrap();
+        assert_eq!(
+            wire_decimal(&out.batches[0], 0, scale, 0).unwrap(),
+            Some(expected.to_owned()),
+            "{sql}"
+        );
+        let embedded = plan(&source, sql)
+            .await
+            .unwrap()
+            .run(Limits::default())
+            .await
+            .unwrap();
+        assert_eq!(embedded.batches[0].num_columns(), 1);
+    }
+}
+
+#[tokio::test]
+async fn explicit_precision_extends_numeric_scale() {
+    assert_eq!(texts("SELECT round(2,2)::text r, round(2.5,2)::text d, trunc(2.5,2)::text t, round(2.555,2)::text s, round(-25,-1)::text n FROM t LIMIT 1").await,
+    ["2.00","2.50","2.50","2.56","-30"].map(|v|Some(v.to_string())));
+    let source = Arc::new(Source::default());
+    for expr in ["round(2,30)", "round(2,amount)", "trunc(5,39)"] {
+        assert!(
+            plan(&source, &format!("SELECT {expr} FROM t"))
+                .await
+                .is_err(),
+            "{expr}"
+        );
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn refuse_ambiguous_temporal_window_and_string_results_before_scan() {
+    let source = Arc::new(Source::default());
+    for expr in [
+        "time '16:42:01.125'",
+        "interval '1.23 seconds'",
+        "now()",
+        "date_trunc('day',date '2020-01-01')",
+        "extract(hour from date '2020-01-01')",
+        "date_part('hour',date '2020-01-01')",
+        "count(distinct k) filter(where k<2) over (order by k rows between 1 preceding and current row)",
+        "lag('abc') over(order by k)",
+        "first_value('abc') over(order by k)",
+    ] {
+        let sql = format!("SELECT {expr} AS x FROM t");
+        let query = NativeQuery::prepare_typed(
+            &sql,
+            [("t".into(), source.clone() as Arc<dyn BoundInput>)],
+            true,
+        )
+        .await;
+        assert!(query.is_err(), "unexpected admission {expr}");
+    }
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn checked_floating_arithmetic_rejects_range_errors_and_keeps_explicit_infinity() {
+    for expr in [
+        "'1e308'::float8*2::float8",
+        "'1e-308'::float8*'1e-308'::float8",
+        "'1e308'::float8+'1e308'::float8",
+        "'1e-308'::float8/'1e308'::float8",
+    ] {
+        let source = Arc::new(Source::default());
+        if let Ok(q) = plan(&source, &format!("SELECT {expr} AS x FROM t")).await {
+            assert!(q.run(Limits::default()).await.is_err(), "{expr}");
+        }
+    }
+    assert_eq!(
+        values("SELECT count(*) FROM t WHERE 'Infinity'::float8*2::float8='Infinity'::float8")
+            .await,
+        vec![vec![Some(5)]]
+    );
+}
+
+#[tokio::test]
+async fn trunc_and_nullif_follow_sql_result_types() {
+    assert_eq!(texts("SELECT trunc(2.5000,2)::text t, trunc(2.5,0)::text u, trunc(2.5)::text v FROM t LIMIT 1").await,["2.50","2","2"].map(|s|Some(s.to_string())));
+    let source = Arc::new(Source::default());
+    let q = plan(&source, "SELECT nullif('a'::varchar,'b'::varchar) x FROM t")
+        .await
+        .unwrap();
+    assert_eq!(q.varchar, [false]);
+}
+
+#[tokio::test]
+async fn mixed_case_widths_never_gain_trailing_zeroes_in_text() {
+    for (rhs, want) in [("2.0", "2.0"), ("2", "2")] {
+        let sql = format!(
+            "SELECT (CASE WHEN amount=999 THEN 1.00 ELSE {rhs} END)::text AS txt FROM t LIMIT 1"
+        );
+        assert_eq!(texts(&sql).await, [Some(want.to_string())]);
+    }
+}

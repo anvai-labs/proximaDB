@@ -24,6 +24,8 @@ fn scalar(name: &str) -> bool {
     matches!(
         name,
         "__px_set_group_key"
+            | "__px_canonical_float"
+            | "__px_varchar"
             | "__px_round_integer"
             | "__px_unbounded_numeric"
             | "__px_numeric_divide"
@@ -57,7 +59,6 @@ fn scalar(name: &str) -> bool {
             | "date_part"
             | "date_trunc"
             | "to_date"
-            | "now"
             | "current_date"
     )
 }
@@ -71,6 +72,7 @@ pub(super) fn validate(plan: &LogicalPlan) -> Result<()> {
                     Expr::AggregateFunction(f) if !aggregate(f.func.name(), f.params.distinct) => {
                         Some(f.func.name())
                     }
+                    Expr::WindowFunction(f) if f.params.distinct => Some(f.fun.name()),
                     // The compiled evaluator hides a LEAD/LAG default from
                     // its argument list. A wide default can fill the entire
                     // partition. Decline it until it has a reservation.

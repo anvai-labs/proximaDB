@@ -108,7 +108,7 @@ pub(crate) async fn execute(
     let cancelled = limits.cancelled.clone();
     let request = controls.clone();
     limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
-    let mut query = NativeQuery::prepare_typed(sql, inputs)
+    let mut query = NativeQuery::prepare_typed(sql, inputs, true)
         .await
         .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
     let schema = query.schema();
@@ -116,12 +116,42 @@ pub(crate) async fn execute(
     crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis() as u64);
     crate::observability::io_trace::record_route("external-pinned", "Native");
     let compute = Instant::now();
+    let display = query.display.clone();
     let execution = query.run_typed(limits).await;
     // Preserve the PGWire SQLSTATE for a client cancellation even if the
     // reader noticed it before the next connection-level check.
     controls.check_cancelled().map_err(|e| e.to_string())?;
     let output = execution.map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
-    let rows = record_batches_to_pipeline_result(&schema, &output.batches);
+    let rows = if display.is_empty() {
+        record_batches_to_pipeline_result(&schema, &output.batches)
+    } else {
+        use super::datafusion_engine::{arrow_cell_to_proxima, arrow_schema_to_relational};
+        use crate::datafusion::native_tiles::wire_decimal;
+        use proximadb_data_model::ProximaValue;
+        // Only the public columns cross the result boundary. A private
+        // companion holds each computed NUMERIC's display scale per row.
+        let mut rows = Vec::new();
+        for batch in &output.batches {
+            for r in 0..batch.num_rows() {
+                let mut row = Vec::with_capacity(schema.fields().len());
+                for c in 0..schema.fields().len() {
+                    row.push(if let Some(&scale) = display.get(&c) {
+                        wire_decimal(batch, c, scale, r)
+                            .map_err(|e| DataFusionSqlError::classify(&e).to_string())?
+                            .map(ProximaValue::Decimal)
+                            .unwrap_or(ProximaValue::Null)
+                    } else {
+                        arrow_cell_to_proxima(batch.column(c).as_ref(), r)
+                    });
+                }
+                rows.push(row);
+            }
+        }
+        ExecutionPipelineResult {
+            schema: arrow_schema_to_relational(&schema),
+            rows,
+        }
+    };
     controls.check_cancelled().map_err(|e| e.to_string())?;
     crate::observability::io_trace::record_compute_ms(
         "Native",

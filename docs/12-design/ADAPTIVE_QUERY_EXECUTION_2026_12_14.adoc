@@ -750,6 +750,24 @@ DataFusion physical operators. A DataFusion physical iterator executing
 any part of a claimed all-native run makes it mixed. Record source,
 planner, physical executor and kernel dependencies independently.
 
+=== Preserve the typed contract across tiles
+
+Resolve display types on the bound logical plan before optimizer rewrites
+erase aliases or coerce VARCHAR to the Arrow string representation. A
+supplied parameter type wins. Check the same projection at Describe and
+Execute, including subqueries, CASE and UNION arms. An ambiguous type or
+unrepresentable operation must decline before opening an expensive scan.
+
+Keep decimal arithmetic in a checked fixed-width vector. Carry a private
+per-row scale when later arithmetic, string formatting or a PGWire result
+observes it. A join or grouping expression may need this scale even when
+no projected column does. A private column must never become a DISTINCT
+key or change the embedded Arrow schema. Preserve scale in both text and
+binary NUMERIC. Check ties and decimal precision independently of any
+floating reference values. Canonicalize derived NaNs before comparison
+and hashing. Reserve space for variable-width group keys and accumulator
+values before handing them to a stateful operator.
+
 [[review]]
 == Experiments to decide the design
 

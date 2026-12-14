@@ -93,7 +93,7 @@ impl Format {
 }
 
 type Need = BTreeSet<usize>;
-type Provided = BTreeMap<usize, usize>;
+pub(super) type Provided = BTreeMap<usize, usize>;
 
 fn column(schema: &DFSchema, i: usize) -> Expr {
     let (qualifier, field) = schema.qualified_field(i);
@@ -108,7 +108,7 @@ fn index(mut e: &Expr, schema: &DFSchema) -> Option<usize> {
     (schema.field(i).data_type() == &OUTPUT).then_some(i)
 }
 
-struct Names(BTreeSet<String>);
+struct Names(BTreeSet<String>, bool);
 impl Names {
     fn next(&mut self) -> String {
         let mut id = self.0.len();
@@ -228,9 +228,21 @@ fn pack(
     wanted: &Need,
     names: &mut Names,
 ) -> Result<(LogicalPlan, Provided)> {
-    let (input, exprs, schema, window) = match &mut reduction {
-        Reduction::Group(g) => (&mut g.input, &mut g.aggr_expr, &g.schema, false),
-        Reduction::Window(w) => (&mut w.input, &mut w.window_expr, &w.schema, true),
+    let (input, exprs, groups, schema, window) = match &mut reduction {
+        Reduction::Group(g) => (
+            &mut g.input,
+            &mut g.aggr_expr,
+            g.group_expr.as_mut_slice(),
+            &g.schema,
+            false,
+        ),
+        Reduction::Window(w) => (
+            &mut w.input,
+            &mut w.window_expr,
+            &mut [][..],
+            &w.schema,
+            true,
+        ),
     };
     let width = schema.fields().len();
     let off = width - exprs.len();
@@ -243,7 +255,7 @@ fn pack(
         }
     }
     let mut arithmetic = false;
-    for e in exprs.iter() {
+    for e in exprs.iter().chain(groups.iter()) {
         arithmetic |= arithmetic_inputs(e, input.schema(), &mut needs)?;
         if let Some(arg) = mean_argument(e) {
             dependencies(arg, input.schema(), &mut needs)?;
@@ -258,7 +270,7 @@ fn pack(
     let mut output = (0..width).map(|i| column(schema, i)).collect::<Vec<_>>();
     let mut extra = Provided::new();
     if arithmetic {
-        for e in exprs.iter_mut() {
+        for e in exprs.iter_mut().chain(groups.iter_mut()) {
             let update = rewrite(e.clone(), &sources, names)?;
             if update.transformed {
                 *e = update.data.alias_if_changed(e.name_for_alias()?)?;
@@ -506,15 +518,7 @@ fn join(
         .flat_map(|(a, b)| [a, b])
         .chain(join.filter.iter())
     {
-        expr.apply(|part| {
-            if let Some(args) = numeric::operands(part) {
-                predicates = true;
-                for v in args {
-                    dependencies(v, &join.schema, &mut needs)?;
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        predicates |= arithmetic_inputs(expr, &join.schema, &mut needs)?;
     }
     let for_left = needs.iter().filter(|i| **i < n).copied().collect();
     let for_right = needs.iter().filter_map(|i| i.checked_sub(n)).collect();
@@ -647,6 +651,28 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
         P::Window(w) => return pack(Reduction::Window(w), wanted, names),
         P::Aggregate(a) => return pack(Reduction::Group(a), wanted, names),
         P::Union(u) if !wanted.is_empty() => return union_all(u, wanted, names),
+        // Only the final client rendering may choose a representative
+        // scale for equal numeric rows. Keep all private scales out of the
+        // DISTINCT key. A preceding validation pass rules out any use in
+        // further arithmetic or predicates where that choice could matter.
+        P::Distinct(datafusion::logical_expr::Distinct::All(input))
+            if !wanted.is_empty() && names.1 =>
+        {
+            let width = input.schema().fields().len();
+            let (child, provided) = lower((*input).clone(), wanted, names)?;
+            let keys = (0..width).map(|i| column(child.schema(), i)).collect();
+            let mut extra = Provided::new();
+            let mut aggs = Vec::new();
+            for (&i, &j) in &provided {
+                extra.insert(i, width + aggs.len());
+                aggs.push(
+                    datafusion::functions_aggregate::expr_fn::max(column(child.schema(), j))
+                        .alias(names.next()),
+                );
+            }
+            let group = Aggregate::try_new(Arc::new(child), keys, aggs)?;
+            return Ok((P::Aggregate(group), extra));
+        }
         P::Distinct(_) | P::Join(_) if !wanted.is_empty() => {
             return Err(unknown_scale());
         }
@@ -702,11 +728,17 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
     if projection {
         for &i in wanted {
             let raw = rewritten[i].clone().unalias();
-            let scale = sources.scale(&raw)?;
-            if let Some(e) = scale {
-                extra.insert(i, rewritten.len());
-                rewritten.push(e.alias(names.next()));
-            }
+            let scale = match sources.bind(&raw, names)? {
+                Some(Display::Scale(s)) => s,
+                Some(Display::Pair(p)) => {
+                    let original = rewritten[i].name_for_alias()?;
+                    rewritten[i] = get_field(p.clone(), "value").alias_if_changed(original)?;
+                    get_field(p, "scale")
+                }
+                None => continue,
+            };
+            extra.insert(i, rewritten.len());
+            rewritten.push(scale.alias(names.next()));
         }
         return Ok((project(child, rewritten)?, extra));
     }
@@ -727,10 +759,27 @@ fn lower(plan: LogicalPlan, wanted: &Need, names: &mut Names) -> Result<(Logical
     Ok((project(p, exprs)?, extra))
 }
 
-pub(super) fn bind(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let mut names = Names(BTreeSet::new());
+pub(super) fn bind(plan: LogicalPlan, wire: bool) -> Result<(LogicalPlan, Provided)> {
+    if wire
+        && plan.schema().fields().iter().any(|f| {
+            matches!(
+                f.data_type(),
+                DataType::Time32(_)
+                    | DataType::Time64(_)
+                    | DataType::Interval(_)
+                    | DataType::Timestamp(_, Some(_))
+            )
+        })
+    {
+        return Err(DataFusionError::NotImplemented(
+            "unavailable temporal wire representation".into(),
+        ));
+    }
+    let mut names = Names(BTreeSet::new(), false);
     let mut needed = false;
+    let mut distinct = false;
     plan.apply_with_subqueries(|p| {
+        distinct |= matches!(p, LogicalPlan::Distinct(_));
         names
             .0
             .extend(p.schema().fields().iter().map(|f| f.name().clone()));
@@ -747,15 +796,41 @@ pub(super) fn bind(plan: LogicalPlan) -> Result<LogicalPlan> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    if !needed {
-        return Ok(plan);
-    }
     let schema = plan.schema().clone();
-    let (plan, extra) = lower(plan, &Need::new(), &mut names)?;
-    if !extra.is_empty() || schema.as_arrow() != plan.schema().as_arrow() {
+    let wanted = if wire {
+        schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.data_type() == &OUTPUT).then_some(i))
+            .collect()
+    } else {
+        Need::new()
+    };
+    if !needed && wanted.is_empty() {
+        return Ok((plan, Provided::new()));
+    }
+    if distinct && !wanted.is_empty() {
+        lower(plan.clone(), &Need::new(), &mut names)?;
+        names.1 = true;
+    }
+    let (plan, extra) = lower(plan, &wanted, &mut names)?;
+    if schema.fields().len() + extra.len() != plan.schema().fields().len()
+        || schema
+            .fields()
+            .iter()
+            .zip(plan.schema().fields())
+            .any(|(a, b)| {
+                // GROUPING can become provably non-null when resolved.
+                a != b
+                    && !(a.is_nullable()
+                        && !b.is_nullable()
+                        && a.as_ref().clone().with_nullable(false) == *b.as_ref())
+            })
+    {
         return Err(DataFusionError::Internal(
             "display scale changed output schema".into(),
         ));
     }
-    Ok(plan)
+    Ok((plan, extra))
 }

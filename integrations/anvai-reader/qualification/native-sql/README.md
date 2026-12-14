@@ -175,6 +175,41 @@ Use `report.py` with a fresh destination to recheck the original files
 without executing any workload statement. Keep all provenance files and
 the original executable together with the fixture.
 
+## Check exact decimals and alternate references
+
+For each scale, `precision.py` selects every `px99` statement with a
+NUMERIC result compared against a floating Arrow field. It loads the
+pinned snapshots into stock PostgreSQL and runs each selected statement
+once there. It compares the saved native output with that answer, including
+the complete row, order and duplicates. It checks decimals by value. The
+extended protocol controls separately require the exact text and binary
+representation, including the scale.
+
+`alternate.py` applies only when the SF10 PostgreSQL attempts on both
+returns queries timed out and the two independent derivations matched.
+It runs the byte-identical SQL once in DuckDB on those snapshots and
+requires exact equality of the labels and ordered, unrounded cell strings,
+including NULLs. No alternate answer changes a strict gate or serves as
+evidence of a ProximaDB execution. The input digests and the attempted
+engine remain separate in both supplemental files.
+
+```bash
+fixture=$run/tpcds
+for scale in 1 10; do
+    "$py" precision.py "$fixture" "$fixture/native-sf$scale" "$binary" \
+        "$fixture/pg-num-sf$scale" "$run/precision-sf$scale.json" "$scale" \
+        --capture "$STOCK19" --scratch "$run/pg-scratch"
+done
+"$py" alternate.py "$fixture" "$fixture/native-sf10" "$binary" \
+    "$fixture/alternate-sf10" "$run/alternate.json" --capture
+```
+
+Capture once per immutable fixture. For another binary, pass its native
+output directory, binary and a fresh JSON destination. Keep the saved
+reference directory and omit the capture and scratch options. Replay
+verifies the receipt and input digests without submitting SQL to either
+server. Keep supplemental reports beside the matching ledger.
+
 ## Export a portable ledger
 
 Record the full Git revision at build time and keep the binary immutable.

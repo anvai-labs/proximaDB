@@ -248,11 +248,33 @@ impl VisitorMut for PublishedClauses {
             })
         }
         use ast::{DataType as T, ExactNumberInfo as E};
-        let target = match expr {
-            ast::Expr::Cast { data_type, .. } => Some(&*data_type),
+        let target = match &*expr {
+            ast::Expr::Cast { data_type, .. } => Some(data_type),
             ast::Expr::TypedString(t) => Some(&t.data_type),
             _ => None,
         };
+        // Arrow retains nanoseconds while PostgreSQL rounds the whole
+        // interval to microseconds before extracting individual fields.
+        // Decline finer input until a full interval typmod is available.
+        if matches!(expr, ast::Expr::Interval(_)) || matches!(target, Some(T::Interval { .. })) {
+            let literal = match &*expr {
+                ast::Expr::Interval(i) => i.value.as_ref(),
+                ast::Expr::Cast { expr, .. } => expr.as_ref(),
+                _ => return ControlFlow::Break("unsupported interval source"),
+            };
+            let ast::Expr::Value(v) = literal else {
+                return ControlFlow::Break("nonliteral interval precision");
+            };
+            let ast::Value::SingleQuotedString(s) = &v.value else {
+                return ControlFlow::Break("nonliteral interval precision");
+            };
+            if s.split('.')
+                .skip(1)
+                .any(|s| s.bytes().take_while(u8::is_ascii_digit).count() > 6)
+            {
+                return ControlFlow::Break("sub-microsecond interval precision");
+            }
+        }
         match target {
             Some(
                 T::Char(_)
@@ -280,6 +302,16 @@ impl VisitorMut for PublishedClauses {
             _ => {}
         }
         match expr {
+            ast::Expr::Cast {
+                data_type: T::Varchar(None) | T::CharacterVarying(None) | T::CharVarying(None),
+                ..
+            } => {
+                *expr = special("__px_varchar", expr.clone());
+            }
+            ast::Expr::Function(fun) if matches!(fun.name.0.last(),Some(ast::ObjectNamePart::Identifier(id)) if id.value.eq_ignore_ascii_case("__px_varchar")) =>
+            {
+                return ControlFlow::Break("internal VARCHAR marker");
+            }
             ast::Expr::Cast {
                 expr: value,
                 data_type: T::Numeric(E::None) | T::Decimal(E::None) | T::Dec(E::None),
@@ -339,6 +371,25 @@ impl VisitorMut for PublishedClauses {
                 }
             }
             ast::Expr::Function(fun) => {
+                if fun.over.is_some()
+                    && let Some(ast::ObjectNamePart::Identifier(id)) = fun.name.0.last()
+                    && matches!(
+                        id.value.to_ascii_lowercase().as_str(),
+                        "lead" | "lag" | "first_value" | "last_value"
+                    )
+                    && let ast::FunctionArguments::List(list) = &fun.args
+                    && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(
+                        ast::Expr::Value(v),
+                    ))) = list.args.first()
+                    && matches!(
+                        v.value,
+                        ast::Value::SingleQuotedString(_) | ast::Value::Null
+                    )
+                {
+                    return ControlFlow::Break(
+                        "polymorphic window function needs a typed argument",
+                    );
+                }
                 if matches!(fun.name.0.last(), Some(ast::ObjectNamePart::Identifier(id))
                     if id.value.eq_ignore_ascii_case("date_part"))
                 {

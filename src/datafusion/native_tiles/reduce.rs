@@ -117,10 +117,28 @@ pub(super) async fn reduce(
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        // Group maps and variable-width accumulators may retain the
+        // complete batch before reporting a new state size. Precharge
+        // the possible payload copies while the previous state is held.
+        let mut reserve = |array: &arrow_array::ArrayRef| -> Result<()> {
+            if super::budget::variable(array.data_type()) {
+                let bytes = super::budget::window_bytes(array, array.len())?;
+                batch_work
+                    .grow(bytes)
+                    .map_err(|e| e.context("before aggregate retention"))?;
+            }
+            Ok(())
+        };
+        for array in values.iter().flatten() {
+            reserve(array)?;
+        }
         if let Some(intern) = &mut groups {
             for keys in evaluate_group_by(op.group_expr(), &batch)? {
                 state.check()?;
                 group_ids.clear();
+                for key in &keys {
+                    reserve(key)?;
+                }
                 intern.intern(&keys, &mut group_ids)?;
                 for (i, acc) in reducers.iter_mut().enumerate() {
                     if raw {

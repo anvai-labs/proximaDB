@@ -82,12 +82,70 @@ impl ScalarUDFImpl for Checked {
             }
             _ => return Err(DataFusionError::Internal("invalid checked operator".into())),
         };
+        // Infinity inherited from an input is valid. A new infinity
+        // from finite inputs or a nonzero product/ratio lost to zero
+        // is an arithmetic error, even in a constant-folded expression.
+        if self.ty.is_floating() {
+            use arrow_array::{
+                cast::AsArray,
+                types::{Float32Type, Float64Type},
+            };
+            let ratio = matches!(self.op, Operator::Multiply | Operator::Divide);
+            let out_of_range = match &self.ty {
+                DataType::Float32 => range_error(
+                    lhs.as_primitive::<Float32Type>(),
+                    rhs.as_primitive::<Float32Type>(),
+                    result.as_primitive::<Float32Type>(),
+                    ratio,
+                ),
+                DataType::Float64 => range_error(
+                    lhs.as_primitive::<Float64Type>(),
+                    rhs.as_primitive::<Float64Type>(),
+                    result.as_primitive::<Float64Type>(),
+                    ratio,
+                ),
+                _ => {
+                    return Err(DataFusionError::NotImplemented(
+                        "unavailable floating kernel".into(),
+                    ));
+                }
+            };
+            if out_of_range {
+                return Err(arrow_schema::ArrowError::ArithmeticOverflow(
+                    "floating-point value out of range".into(),
+                )
+                .into());
+            }
+        }
         Ok(if scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&result, 0)?)
         } else {
             ColumnarValue::Array(result)
         })
     }
+}
+
+// Keep both widths monomorphized. The kernel produces a null for
+// any null operand. Widening an f32 to f64 here is exact.
+fn range_error<T: arrow_array::types::ArrowPrimitiveType>(
+    lhs: &arrow_array::PrimitiveArray<T>,
+    rhs: &arrow_array::PrimitiveArray<T>,
+    result: &arrow_array::PrimitiveArray<T>,
+    ratio: bool,
+) -> bool
+where
+    T::Native: Into<f64>,
+{
+    result.iter().enumerate().any(|(i, v)| {
+        let Some(v) = v else { return false };
+        let z = v.into();
+        if !z.is_infinite() && !(ratio && z == 0.) {
+            return false;
+        }
+        let x = lhs.value(i).into();
+        let y = rhs.value(i).into();
+        x.is_finite() && y.is_finite() && (z.is_infinite() || (x != 0. && y != 0.))
+    })
 }
 
 pub(super) fn binary(
@@ -120,7 +178,8 @@ pub(super) fn binary(
     let dates = op == Operator::Minus && left == &DataType::Date32 && right == left;
     if !(dates
         || left.is_signed_integer() && right.is_signed_integer()
-        || op == Operator::Divide && (left.is_floating() || right.is_floating()))
+        || left.is_floating()
+        || right.is_floating())
     {
         return Ok(None);
     }

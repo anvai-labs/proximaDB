@@ -5,7 +5,6 @@ import json
 import sys
 import time
 from dataclasses import dataclass
-from decimal import Decimal
 from pathlib import Path
 
 from evidence import route, sha
@@ -42,6 +41,65 @@ def cases():
     yield Case("binarynum", "$1", (1700,), (numeric,), (1,), True)
     yield Case("textnum", "$1", (1700,), (b"-12.3400",))
     yield Case("varchar", "$1", (1043,), (b"abc",), unaliased=True)
+    yield Case("varchar_inferred", "$1::varchar", (), (b"abc",))
+    yield Case("varchar_nullif", "nullif($1,$1)", (1043,), (b"abc",))
+    yield Case("positive_infinity", "$1", (701,), (b"Infinity",))
+    yield Case("negative_infinity", "$1", (700,), (b"-Infinity",))
+    yield Case("float_overflow", "'1e308'::float8 * 2::float8", expected_error="22003")
+    yield Case(
+        "float_underflow", "'1e-308'::float8 * '1e-308'::float8", expected_error="22003"
+    )
+    yield Case("trunc_scale", "trunc(2.5000,2)::text")
+    yield Case("trunc_integral", "trunc(2.5,0)", binary=True)
+    yield Case("case_scale", "(CASE WHEN d_date_sk=1 THEN 1.00 ELSE 2.0 END)::text")
+    yield Case(
+        "varchar_nested",
+        "v",
+        (1043,),
+        (b"abc",),
+        table="(SELECT d_date_sk,$1 AS v FROM date_dim) q",
+    )
+    yield Case(
+        "varchar_union",
+        "v",
+        (1043,),
+        (b"abc",),
+        table="(SELECT d_date_sk,$1 AS v FROM date_dim UNION ALL SELECT d_date_sk,$1 AS v FROM date_dim WHERE false) q",
+    )
+    yield Case(
+        "varchar_case",
+        "CASE WHEN d_date_sk>0 THEN $1 ELSE $2 END",
+        (1043, 1043),
+        (b"abc", b"xyz"),
+    )
+    yield Case("varchar_coalesce", "coalesce($1,$2)", (1043, 1043), (None, b"abc"))
+    yield Case("numeric_binary_scale", "5.0/3", binary=True)
+    yield Case("numeric_scale", "5.0/3")
+    yield Case("numeric_concat", "concat(5.0/3,'x')")
+    yield Case("numeric_pipe", "(5.0/3)||'x'")
+    yield Case("round_integral", "round(d_date_sk)")
+    yield Case("round_integer_scale", "round(2,2)")
+    yield Case("round_binary_scale", "round(2,2)", binary=True)
+    yield Case("round_fraction_scale", "round(2.5,2)")
+    yield Case("trunc_fraction_scale", "trunc(2.5,2)", binary=True)
+    yield Case(
+        "avg_division_scale",
+        "(SELECT avg((d_date_sk-2450810)::numeric/3) FROM date_dim WHERE d_date_sk=2450815)",
+    )
+    yield Case("nan_equality", "'NaN'::float8 = '-NaN'::float8")
+    yield Case(
+        "nan_distinct",
+        "(SELECT count(DISTINCT CASE WHEN d_date_sk=2450815 THEN 'NaN'::float8 ELSE '-NaN'::float8 END) FROM date_dim)",
+    )
+    derived = "(SELECT (d_date_sk-2450810)::numeric/3 AS x FROM date_dim WHERE d_date_sk IN (2450815,2450816)) q"
+    yield Case(
+        "decimal_join",
+        f"(SELECT count(y) FROM {derived} JOIN (SELECT '1.6666666666666667'::text AS y FROM date_dim LIMIT 1) r ON x::text=y)",
+    )
+    yield Case(
+        "decimal_group",
+        f"(SELECT count(*) FROM (SELECT count(*) FROM {derived} GROUP BY (x/3)=0.55555555555555556667) g)",
+    )
     yield Case(
         "varchar_casts",
         "$1::text AS a,$2::varchar AS b,($1) AS c",
@@ -215,12 +273,6 @@ def agrees(case, ref, got, receipts):
         or len(got["values"]) != len(ref["result"]["types"])
     ):
         return False
-    if not case.binary and ref["result"]["types"] == [1700]:
-
-        def number(v):
-            return None if v is None else Decimal(v)
-
-        return number(got["values"][0]) == number(ref["values"][0])
     return ref["values"] == got["values"]
 
 
@@ -290,6 +342,17 @@ def unsupported(conn, log, out):
         Case("unsupported_timestamp", "$1", (1114,), unaliased=True),
         Case("unsupported_stats", "stddev(DISTINCT d_date_sk) OVER ()"),
         Case("unsupported_caret", "2 ^ 3"),
+        Case(
+            "unsupported_interval_precision",
+            "date_part('second',interval '59.9999997 seconds')",
+        ),
+        Case("unsupported_scale", "greatest(5.0/3,5.0/3)/3"),
+        Case("unsupported_window_distinct", "count(DISTINCT d_date_sk) OVER ()"),
+        Case("unsupported_time", "time '16:42:01.125'"),
+        Case("unsupported_interval", "interval '1.23 seconds'"),
+        Case("unsupported_timezone", "date_trunc('day', date '2020-01-01')"),
+        Case("unsupported_date_hour", "extract(hour from date '2020-01-01')"),
+        Case("unsupported_untyped_lag", "lag('abc') over(order by d_date_sk)"),
     ):
         log.seek(0, 2)
         result = prepare(conn, case)

@@ -149,7 +149,8 @@ fn decimal_literal(value: &mut Expr) -> Result<bool> {
 fn literal_like(value: &mut Expr, reference: &Expr, schema: &DFSchema) -> Result<bool> {
     // An explicit text type is different from a SQL string literal of
     // unknown type. Do not silently apply a rounded numeric conversion.
-    if matches!(value, Expr::Cast(c) if matches!(c.field.data_type(),DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View))
+    if (matches!(value, Expr::Cast(c) if c.field.data_type().is_string())
+        || matches!(value, Expr::ScalarFunction(f) if f.name()=="__px_varchar"))
         && matches!(reference.get_type(schema), Ok(DataType::Decimal128(_, _)))
     {
         return Err(DataFusionError::Plan(
@@ -181,9 +182,150 @@ fn literal_like(value: &mut Expr, reference: &Expr, schema: &DFSchema) -> Result
     }
 }
 
+fn reject_variable<'a>(args: impl IntoIterator<Item = &'a Expr>, schema: &DFSchema) -> Result<()> {
+    for arg in args {
+        if arg.get_type(schema)? == super::numeric::OUTPUT {
+            return Err(DataFusionError::NotImplemented(
+                "operator needs the selected numeric operand's display scale".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn explicit_numeric_text(arg: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    if arg.get_type(schema)? == super::numeric::OUTPUT {
+        *arg = arg.clone().cast_to(&DataType::Utf8, schema)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// Arrow clamps the output scale to the input scale. PostgreSQL can
+// request more digits, including for integers. Widen before rounding,
+// without sacrificing any integral digits or truncating the input.
+fn pad_numeric(arg: &mut Expr, places: &Expr, schema: &DFSchema) -> Result<bool> {
+    let ty = arg.get_type(schema)?;
+    let (precision, scale) = match ty {
+        DataType::Decimal128(p, s) if s >= 0 => (p, s),
+        _ if ty.is_integer() => (20, 0),
+        _ => return Ok(false),
+    };
+    let unknown = || {
+        DataFusionError::NotImplemented(
+            "numeric precision requires a representable constant scale".into(),
+        )
+    };
+    let digits = integer(places).ok_or_else(unknown)?;
+    let requested = i8::try_from(digits.max(0)).map_err(|_| unknown())?;
+    let pad = requested.saturating_sub(scale).max(0) as u8;
+    if pad == 0 && !ty.is_integer() {
+        return Ok(false);
+    }
+    let p = precision
+        .checked_add(pad)
+        .filter(|n| *n <= 38)
+        .ok_or_else(unknown)?;
+    *arg = arg
+        .clone()
+        .cast_to(&DataType::Decimal128(p, scale.max(requested)), schema)?;
+    Ok(true)
+}
+
+fn integer(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Literal(ScalarValue::Int64(n), _) => *n,
+        Expr::Literal(ScalarValue::Int32(n), _) => n.map(i64::from),
+        Expr::Cast(c) if c.field.data_type().is_integer() => integer(&c.expr),
+        Expr::Negative(v) => integer(v)?.checked_neg(),
+        _ => None,
+    }
+}
+
 fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     use datafusion::logical_expr::Operator as O;
     match expr {
+        Expr::ScalarFunction(f) if matches!(f.name(), "date_trunc" | "date_part") => {
+            if let [unit, arg, ..] = f.args.as_slice()
+                && matches!(
+                    arg.get_type(schema),
+                    Ok(DataType::Date32 | DataType::Date64)
+                )
+            {
+                let calendar = matches!(unit,Expr::Literal(ScalarValue::Utf8(Some(v))|ScalarValue::Utf8View(Some(v))|ScalarValue::LargeUtf8(Some(v)),_)
+                if matches!(v.to_ascii_lowercase().as_str(),"year"|"month"|"day"|"quarter"|"week"|"dow"|"doy"|"isodow"|"isoyear"|"epoch"));
+                if f.name() == "date_trunc" || !calendar {
+                    return Err(DataFusionError::NotImplemented(
+                        "date requires a calendar field and explicit timezone handling".into(),
+                    ));
+                }
+            }
+        }
+        Expr::Cast(c) if c.field.data_type().is_string() && matches!(&*c.expr, Expr::Case(_)) => {
+            // Resolve an exact number's text before CASE can pad
+            // every branch to the same Arrow fractional width.
+            if let Expr::Case(case) = c.expr.as_mut()
+                && case
+                    .when_then_expr
+                    .iter()
+                    .map(|(_, v)| v.as_ref())
+                    .chain(case.else_expr.as_deref())
+                    .all(|arg| {
+                        arg.get_type(schema)
+                            .is_ok_and(|ty| ty.is_numeric() && !ty.is_floating() || ty.is_null())
+                    })
+            {
+                for arg in case
+                    .when_then_expr
+                    .iter_mut()
+                    .map(|(_, v)| v.as_mut())
+                    .chain(case.else_expr.as_deref_mut())
+                {
+                    *arg = arg.clone().cast_to(c.field.data_type(), schema)?;
+                }
+                *expr = *c.expr.clone();
+                return Ok(true);
+            }
+        }
+        Expr::BinaryExpr(b) if b.op == O::StringConcat => {
+            let mut changed = false;
+            for arg in [&mut *b.left, &mut *b.right] {
+                changed |= explicit_numeric_text(arg, schema)?;
+            }
+            return Ok(changed);
+        }
+        Expr::BinaryExpr(b) if b.op == O::Modulo => {
+            reject_variable([b.left.as_ref(), b.right.as_ref()], schema)?;
+        }
+        Expr::ScalarFunction(f) if matches!(f.name(), "greatest" | "least" | "trunc") => {
+            reject_variable(&f.args, schema)?;
+            if f.name() == "trunc" {
+                let (digits, changed) = match f.args.as_mut_slice() {
+                    [arg, places] => (integer(places), pad_numeric(arg, places, schema)?),
+                    [_] => (Some(0), false),
+                    _ => return Err(DataFusionError::Plan("malformed trunc".into())),
+                };
+                // The Arrow truncation kernel zeroes discarded digits,
+                // but preserves the original decimal storage scale.
+                if let Some(n) = digits
+                    && let DataType::Decimal128(p, s) = expr.get_type(schema)?
+                    && n.max(0) < i64::from(s)
+                {
+                    *expr = expr
+                        .clone()
+                        .cast_to(&DataType::Decimal128(p, n.max(0) as i8), schema)?;
+                    return Ok(true);
+                }
+                return Ok(changed);
+            }
+        }
+        Expr::ScalarFunction(f) if matches!(f.name(), "concat" | "concat_ws") => {
+            let mut changed = false;
+            for arg in &mut f.args {
+                changed |= explicit_numeric_text(arg, schema)?;
+            }
+            return Ok(changed);
+        }
         Expr::Negative(value) => {
             let ty = value.get_type(schema)?;
             if ty.is_signed_integer() {
@@ -221,15 +363,21 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
         // PostgreSQL floating round uses the same nearest-even rule as
         // a floating cast to integer. Exact decimals keep their own rule.
         Expr::ScalarFunction(f) if f.name() == "round" => {
+            if let [arg, places] = f.args.as_mut_slice()
+                && pad_numeric(arg, places, schema)?
+            {
+                return Ok(true);
+            }
             if let Some(first) = f.args.first()
                 && let Ok(ty) = first.get_type(schema)
-                && ty.is_floating()
+                && (ty.is_floating() || ty.is_integer())
             {
-                if f.args.len() != 1 || ty != DataType::Float64 {
+                if f.args.len() != 1 {
                     return Err(DataFusionError::NotImplemented(
                         "round requires one double or an exact numeric input".into(),
                     ));
                 }
+                f.args[0] = first.clone().cast_to(&DataType::Float64, schema)?;
                 let [round, _] = functions();
                 f.func = Arc::new(round);
                 return Ok(true);
@@ -269,6 +417,56 @@ fn bind(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     Ok(false)
 }
 
+// A cast or negation can introduce a NaN payload after the scan. Arrow
+// total ordering distinguishes those payloads. Normalize producers once
+// before comparison, hashing or sorting, while preserving signed zeros.
+fn nan_output(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    if !matches!(
+        expr,
+        Expr::Cast(_) | Expr::Negative(_) | Expr::BinaryExpr(_) | Expr::ScalarFunction(_)
+    ) {
+        return Ok(None);
+    }
+    let Ok(ty @ (DataType::Float32 | DataType::Float64)) = expr.get_type(schema) else {
+        return Ok(None);
+    };
+    static NORMALIZE: std::sync::LazyLock<datafusion::logical_expr::ScalarFunctionImplementation> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(|args| {
+                let [v] = args else {
+                    return Err(DataFusionError::Internal("expected one float".into()));
+                };
+                let scalar = matches!(v, ColumnarValue::Scalar(_));
+                let a = v.to_array(1)?;
+                let out: arrow_array::ArrayRef =
+                    if let Some(a) = a.as_any().downcast_ref::<Float64Array>() {
+                        Arc::new(a.unary::<_, arrow_array::types::Float64Type>(|x| {
+                            if x.is_nan() { f64::NAN } else { x }
+                        }))
+                    } else if let Some(a) = a.as_any().downcast_ref::<Float32Array>() {
+                        Arc::new(a.unary::<_, arrow_array::types::Float32Type>(|x| {
+                            if x.is_nan() { f32::NAN } else { x }
+                        }))
+                    } else {
+                        return Err(DataFusionError::Internal("expected floating value".into()));
+                    };
+                if scalar {
+                    Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+                } else {
+                    Ok(ColumnarValue::Array(out))
+                }
+            })
+        });
+    let f = datafusion::logical_expr::create_udf(
+        "__px_canonical_float",
+        vec![ty.clone()],
+        ty,
+        Volatility::Immutable,
+        NORMALIZE.clone(),
+    );
+    Ok(Some(f.call(vec![expr.clone()])))
+}
+
 pub(super) fn bind_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan
         .transform_up_with_subqueries(|node| {
@@ -283,7 +481,10 @@ pub(super) fn bind_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
             node.map_expressions(|expr| {
                 let name = output.then(|| expr.name_for_alias()).transpose()?;
                 let mut updated = expr.transform_up(|mut e| {
-                    if bind(&mut e, &schema)? {
+                    let changed = bind(&mut e, &schema)?;
+                    if let Some(value) = nan_output(&e, &schema)? {
+                        Ok(Transformed::yes(value))
+                    } else if changed {
                         Ok(Transformed::yes(e))
                     } else {
                         Ok(Transformed::no(e))
