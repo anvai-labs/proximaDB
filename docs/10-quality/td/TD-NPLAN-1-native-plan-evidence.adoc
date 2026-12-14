@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 = TD-NPLAN-1: Native plan inspection, execution evidence and adaptive decisions
+:status: Partial
 :toc:
 
-*Status* Open, experimental, default off. Part of NE-0 under
+Experimental, default off. Part of NE-0 under
 link:../../12-design/adr/ADR-101-native-plan-evidence.adoc[ADR-101].
 link:../../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#plan-evidence[Specification and baseline].
 link:../../current/TRACKER.adoc[Central pickup].
