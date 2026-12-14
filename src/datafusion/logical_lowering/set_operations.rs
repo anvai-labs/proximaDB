@@ -411,6 +411,12 @@ mod tests {
         ] {
             let sql = format!("{source} {body}");
             assert_eq!(count(&ctx, &sql).await, n, "{sql}");
+            // Exercise the same predicates while a sibling really activates
+            // the ALL rewrite. Otherwise a fast path can mask join rewrites.
+            let paired = format!(
+                "{source} ({body}) UNION ALL (SELECT k FROM t INTERSECT ALL SELECT k FROM b)"
+            );
+            assert_eq!(count(&ctx, &paired).await, n + 1, "{paired}");
         }
     }
 }
