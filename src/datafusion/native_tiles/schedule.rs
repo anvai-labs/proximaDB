@@ -1,7 +1,7 @@
 //! Bind only complete physical regions. Keep the stream pull-driven so
 //! LIMIT, cancellation and errors release every outstanding source.
 
-use super::{Limits, Output, Receipt, scan::Scan};
+use super::{Limits, Output, Receipt, scan::NativeScanTile};
 use arrow::compute::{filter_record_batch, take};
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::error::{DataFusionError as Error, Result};
@@ -111,7 +111,7 @@ enum Tile<'a> {
         &'a [Arc<dyn WindowExpr>],
         Vec<datafusion::physical_expr::PhysicalSortExpr>,
     ),
-    Join(super::join::Join<'a>),
+    Join(super::join::NativeJoinTile<'a>),
     Order(
         &'a Plan,
         &'a datafusion::physical_expr::LexOrdering,
@@ -121,7 +121,7 @@ enum Tile<'a> {
     Union(&'a [Plan]),
     Serial(&'a Plan),
     Aggregate(&'a AggregateExec),
-    Read(&'a Scan),
+    Read(&'a NativeScanTile),
     Filter(&'a FilterExec),
     Project(&'a ProjectionExec),
 }
@@ -151,14 +151,14 @@ fn classify(plan: &Plan) -> Result<Tile<'_>> {
         && !p.contains_projection()
     {
         super::join::validate_membership(p)?;
-        return Ok(Tile::Join(super::join::Join {
+        return Ok(Tile::Join(super::join::NativeJoinTile {
             left: p.left(),
             right: p.right(),
             keys: Some(p),
         }));
     }
     if let Some(p) = plan.downcast_ref::<CrossJoinExec>() {
-        return Ok(Tile::Join(super::join::Join {
+        return Ok(Tile::Join(super::join::NativeJoinTile {
             left: p.left(),
             right: p.right(),
             keys: None,
@@ -187,7 +187,7 @@ fn classify(plan: &Plan) -> Result<Tile<'_>> {
     if let Some(p) = plan.downcast_ref::<AggregateExec>() {
         return Ok(Tile::Aggregate(p));
     }
-    if let Some(p) = plan.downcast_ref::<Scan>() {
+    if let Some(p) = plan.downcast_ref::<NativeScanTile>() {
         return Ok(Tile::Read(p));
     }
     if let Some(p) = plan.downcast_ref::<FilterExec>()

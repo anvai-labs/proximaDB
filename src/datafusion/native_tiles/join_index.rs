@@ -23,7 +23,7 @@ enum Heads {
     },
 }
 
-pub(super) struct Index {
+pub(super) struct NativeJoinIndex {
     heads: Heads,
     pub next: Vec<u32>,
     nulls_equal: bool,
@@ -60,7 +60,7 @@ fn rows(converter: &RowConverter, keys: &[ArrayRef], permit: &mut Permit) -> Res
     Ok(converter.convert_columns(keys)?)
 }
 
-impl Index {
+impl NativeJoinIndex {
     pub fn build(keys: &[ArrayRef], nulls_equal: bool, permit: &mut Permit) -> Result<Self> {
         let k = keys.first().ok_or_else(|| fail("no equality keys"))?;
         let len = k.len();

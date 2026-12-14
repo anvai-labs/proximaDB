@@ -3,8 +3,8 @@
 //! A row counts as matched only after the entire ON filter has passed.
 
 use super::{
-    join_index::{END, Index},
-    scan::Scan,
+    join_index::{END, NativeJoinIndex},
+    scan::NativeScanTile,
     schedule::{Permit, Plan, State, batch, detach, fail, pull},
 };
 use arrow::compute::{concat_batches, take, take_arrays};
@@ -38,14 +38,14 @@ pub(super) fn validate_membership(join: &HashJoinExec) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Join<'a> {
+pub(super) struct NativeJoinTile<'a> {
     pub left: &'a Plan,
     pub right: &'a Plan,
     pub keys: Option<&'a HashJoinExec>,
 }
 
 fn estimate(p: &Plan) -> usize {
-    if let Some(scan) = p.downcast_ref::<Scan>() {
+    if let Some(scan) = p.downcast_ref::<NativeScanTile>() {
         return scan.input.estimated_rows().unwrap_or(100_000);
     }
     let n = p.children().into_iter().map(estimate).max().unwrap_or(1);
@@ -224,7 +224,7 @@ impl Matches<'_> {
 }
 
 pub(super) fn run<'a>(
-    op: Join<'a>,
+    op: NativeJoinTile<'a>,
     state: Arc<State>,
     schema: SchemaRef,
 ) -> BoxStream<'a, Result<RecordBatch>> {
@@ -258,7 +258,7 @@ pub(super) fn run<'a>(
                     return;
                 }
             }
-            let index=Index::build(&cols,keys.null_equality()==NullEquality::NullEqualsNull,&mut held)?;
+            let index=NativeJoinIndex::build(&cols,keys.null_equality()==NullEquality::NullEqualsNull,&mut held)?;
             state.enter(index.method());
             Some(index)
         }else{state.enter("cross_join");None};

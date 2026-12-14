@@ -157,7 +157,7 @@ impl TableProvider for Provider {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Ok(Arc::new(Scan {
+        Ok(Arc::new(NativeScanTile {
             input: self.0.clone(),
             request: ScanRequest {
                 projection,
@@ -169,19 +169,19 @@ impl TableProvider for Provider {
     }
 }
 
-pub(super) struct Scan {
+pub(super) struct NativeScanTile {
     pub input: Arc<dyn BoundInput>,
     pub request: ScanRequest,
     properties: Arc<PlanProperties>,
 }
 
-impl fmt::Debug for Scan {
+impl fmt::Debug for NativeScanTile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PublishedScan")
     }
 }
 
-impl DisplayAs for Scan {
+impl DisplayAs for NativeScanTile {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -192,7 +192,7 @@ impl DisplayAs for Scan {
     }
 }
 
-impl ExecutionPlan for Scan {
+impl ExecutionPlan for NativeScanTile {
     fn name(&self) -> &'static str {
         "PublishedScan"
     }
