@@ -11,6 +11,46 @@ Separate SQL execution from session setup, catalog work and storage. Test whethe
 . Present just the bound sources to the executor through a private, request-scoped table function. Deliver projected Arrow batches lazily. Read the projected columns after source visibility, preserve zero-column row counts and handle repeat scans independently. Reject unsupported inputs. Check cancellation and output limits. Drop the statement connection and all source references on every exit.
 . An attempted DuckDB query must return a DuckDB result or error. Do not retry on a different engine and report it as a DuckDB success. Attribute bind, instance creation, view registration, SQL, result conversion and client wall time separately. Do not infer object requests from latency.
 
+== Duplicate-sensitive controls on the DataFusion route
+
+Verify multiplicities before comparing timings. The original SF100 control
+had 24 left rows and 12 right rows, with twice as many left occurrences of
+each key. DataFusion returned 24 rows for `INTERSECT ALL` and zero for
+`EXCEPT ALL`. Both correct counts are 12. Keep those original measurements
+in the historical report. A passing local regression does not requalify
+the SF100 run.
+
+The pinned DataFusion builder at `7e7ae72` implements both operations as
+null-safe membership joins. In ProximaDB, number occurrences on each side
+with `row_number()` partitioned by the complete comparison key. Cast both
+partition keys to the join comparison type and normalize floating-point
+grouping keys so that signed zeros share a partition. Matching on the
+tuple and its ordinal yields `min(L, R)` matches and `max(L - R, 0)`
+unmatched rows for counts L and R. Keep the original left projection
+and remove the internal ordinals before applying any result cap.
+
+The shared algebra supplies the ALL flag directly. For engine SQL, retain
+the explicit ALL operand boundary when the input itself is distinct.
+Two distinct integers can converge under a floating-point comparison.
+Apply the rewrite before optimization and only to the pinned builder's
+positional set joins. Leave ordinary semi and anti joins, IN predicates,
+UNION and set DISTINCT alone. On a DataFusion upgrade, check both planners
+and the SQL-only fallback against these cases before keeping the rewrite.
+
+The local controls split equal keys across partitions and cover composite
+NULLs, empty inputs, mixed types, reserved-looking aliases, nested sets
+and both simple and prepared pgwire delivery. Use these commands to repeat the checks.
+
+[source,bash]
+----
+cargo test --locked -p proximadb --lib all_set_operations
+cargo test --locked -p proximadb --test pinned_iceberg_pgwire_e2e pgwire_reads_only_the_authorized_pinned_snapshot
+----
+
+The extra windows can sort and repartition both inputs. Measure spill,
+memory and end-to-end time separately on a fresh snapshot-bound run
+before publishing a performance comparison.
+
 == Comparison protocol
 
 Use distinct valid loopback ports for PostgreSQL and each supplied ProximaDB endpoint.

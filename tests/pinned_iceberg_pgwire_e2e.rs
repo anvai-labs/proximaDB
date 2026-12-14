@@ -711,6 +711,31 @@ async fn pgwire_reads_only_the_authorized_pinned_snapshot() {
         })
         .collect();
     assert_eq!(values, ["9", "12"]);
+
+    // Two surviving rows project the same key. Only the row with value 12
+    // contributes a right occurrence. Membership alone gives two or zero.
+    for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+        let sql = format!(
+            "SELECT CAST(7 AS BIGINT) AS k FROM pinned_read {op} \
+             SELECT CAST(7 AS BIGINT) AS other FROM pinned_read WHERE value > 10"
+        );
+        let messages = client.simple_query(&sql).await.unwrap();
+        let observed: Vec<_> = messages
+            .iter()
+            .filter_map(|msg| match msg {
+                SimpleQueryMessage::Row(row) => Some((row.len(), row.get(0))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(observed, [(1, Some("7"))], "{op}");
+        let prepared = client.prepare(&sql).await.unwrap();
+        assert_eq!(prepared.columns().len(), 1);
+        assert_eq!(prepared.columns()[0].name(), "k");
+        let rows = client.query(&prepared, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1, "{op}");
+        assert_eq!(rows[0].get::<_, i64>(0), 7);
+    }
+
     let error = client
         .simple_query(
             "SELECT value FROM pinned_read \
