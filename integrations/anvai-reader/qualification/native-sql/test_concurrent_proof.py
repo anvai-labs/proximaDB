@@ -85,3 +85,88 @@ class OverlapTest(unittest.TestCase):
         meters[0].update(hit=0)
         with self.assertRaisesRegex(ValueError, "inventory"):
             self.check(self.data)
+
+    def test_grants_must_cover_all_reader_pulls(self):
+        for receipt in self.data[1]:
+            receipt["receipt"]["rows_read"] = 65_537
+        for i in (2, 3):
+            row = self.data[0][i]
+            terminal = dict(json.loads(row[4]), rows_read=65_537)
+            self.data[0][i] = (*row[:4], json.dumps(terminal), row[5])
+        for m in self.data[2]:
+            m["grants"] = 139
+        verify(*self.data, "query", 1, 65_537, 15)
+        for m in self.data[2]:
+            m["grants"] = 137
+        with self.assertRaises(ValueError):
+            verify(*self.data, "query", 1, 65_537, 15)
+
+    def test_distinct_principals_are_bound_to_their_own_runs_and_revocation(self):
+        from concurrent_proof import owner, verify_principals
+
+        journal, receipts, meters = self.data
+        for i, subject in enumerate(["postgres", "reader_peer"]):
+            for pos in (i, 3-i):
+                row = journal[pos]
+                journal[pos] = (row[0], owner(subject), *row[2:])
+            meters[1-i]["slot"] = i
+        denied = json.dumps(dict(event="failed", reason="denied", stage="binding"))
+        for n, user, end in [(5, "reader_peer", denied), (7, "postgres", journal[3][4])]:
+            key = UUID(int=n).bytes
+            journal.extend([(n, owner(user), key, 0, journal[0][4], 3),
+                            (n+1, owner(user), key, 1, end, 4)])
+        warm = deepcopy(receipts[0])
+        warm["attempt_id"] = str(UUID(int=7))
+        warm["scan_coverage"][0]["run"] = 3
+        receipts.append(warm)
+        meters.append(dict(meters[0], slot=0, run=3, attempt_id=warm["attempt_id"], hit=2))
+
+        # Only the primary preloads the cache. The peer must be warm
+        # on its first request even if it opens before the primary.
+        seed = deepcopy(receipts[0])
+        seed["attempt_id"] = str(UUID(int=8))
+        receipts.insert(0, seed)
+        for event in receipts[1:]:
+            event["scan_coverage"][0]["run"] += 1
+        meters.insert(0, dict(meters[1], attempt_id=seed["attempt_id"], hit=0))
+        meters[2].update(whole=0, open_whole=0, open_ranges=15, ranges=28)
+        for sample in meters[1:]:
+            sample.update(run=sample["run"]+1, hit=2 if sample is not meters[-1] else 3)
+        journal[:0] = [(0, owner("postgres"), UUID(int=8).bytes, step, journal[pos][4], 0)
+                       for step, pos in [(0, 0), (1, 3)]]
+        journal[:] = [(i, *row[1:]) for i, row in enumerate(journal, 1)]
+
+        def check(j, r, m):
+            verify_principals(j, r, m, "query", 1, 3, 15)
+
+        check(journal, receipts, meters)
+        for positions in [(0, 1), (2,), (3, 4), (6, 7), (8, 9), (2, 3, 4, 5)]:
+            rows = list(journal)
+            for pos in positions:
+                row = rows[pos]
+                other = owner("postgres") if row[1] == owner("reader_peer") else owner("reader_peer")
+                rows[pos] = (row[0], other, *row[2:])
+            with self.assertRaises(ValueError):
+                check(rows, receipts, meters)
+        for change in (
+            lambda j, r, m: m[0].update(slot=1),
+            lambda j, r, m: m[0].update(ranges=15),
+            lambda j, r, m: m[1].update(grants=11),
+            lambda j, r, m: m[1].update(slot=0),
+            lambda j, r, m: m[1].update(slot=True),
+            lambda j, r, m: m[1].update(ranges=29),
+            lambda j, r, m: m[1].update(whole=13, open_whole=13, open_ranges=2),
+            lambda j, r, m: m[2].update(hit=0),
+            lambda j, r, m: m[3].update(slot=1),
+            lambda j, r, m: m[3].update(hit=2),
+            lambda j, r, m: m[3].update(grants=0),
+            lambda j, r, m: m[3].update(ranges=29),
+            lambda j, r, m: m.append(dict(m[3], attempt_id=str(UUID(int=5)))),
+            lambda j, r, m: r[3].update(route="fallback"),
+            lambda j, r, m: j.__setitem__(7, (*j[7][:4], j[9][4], 4)),
+            lambda j, r, m: j.__setitem__(7, (*j[7][:2], j[3][2], *j[7][3:])),
+        ):
+            data = deepcopy(self.data)
+            change(*data)
+            with self.assertRaises(ValueError):
+                check(*data)

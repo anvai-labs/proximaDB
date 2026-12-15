@@ -164,9 +164,14 @@ checks overlapping stream lifetimes on one pinned object-store assignment.
 Require independent live grants even on a warm hit. A cancelled or
 revoked pull cannot produce completion. A consumer retaining an Arrow
 slice still occupies batch and byte capacity after the stream stops.
-This is a prerequisite for the admission work in D. It leaves cross-principal
-PGWire identity, queue fairness, concurrent transport attribution and
-incomplete cache fills open.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#check-two-local-principals[paired PGWire control]
+uses two trust-asserted subjects in the default tenant. Each meter slot
+must agree with both journal events for that attempt. Prime with one
+subject and require warm reuse on the other subject’s first read. Revoke only the peer
+after overlapping identical scans, require a denied bind with no read,
+and verify a fully revalidated warm read for the survivor. This is a
+prerequisite for D. Authenticated tenancy, queue fairness, concurrent
+transport attribution and incomplete cache fills remain open.
 
 == Gate C controls and remaining proof
 
@@ -239,7 +244,7 @@ infer permission, freshness or a completed scan from a cache hit.
 * Attribute future bytes by attempt, task and opening before allowing
   multiple active statements per process. Process snapshots only support
   serial statements. A self-join needs one aggregate delta across siblings.
-* Exercise overlapping principals on one host, revocation during a miss,
+* Exercise authenticated principals across tenants, revocation during a miss,
   client cancellation before EOF, constrained cache space and restart.
   Require release of reservations and no partial fill served as complete.
 * Compare tails and fairness under a fixed host budget. Record pressure,

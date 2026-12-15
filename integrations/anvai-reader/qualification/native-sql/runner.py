@@ -82,9 +82,9 @@ def commands(stock, text):
     ]
 
 
-def psql(stock, port, text, timeout):
+def psql(stock, port, text, timeout, *, user="postgres"):
     env = port_environment(port)
-    env.update(LD_LIBRARY_PATH=str(stock / "lib"))
+    env.update(PGUSER=user, LD_LIBRARY_PATH=str(stock / "lib"))
     start = time.monotonic()
     try:
         result = subprocess.run(

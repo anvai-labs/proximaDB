@@ -86,7 +86,17 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         )
         .unwrap();
     };
-    let open = || super::garage_input::load(&args, &report, Arc::new(AtomicBool::new(true)), None);
+    let open = || {
+        super::garage_input::load(
+            &args,
+            &report,
+            super::Grant {
+                live: Arc::new(AtomicBool::new(true)),
+                peer: None,
+            },
+            None,
+        )
+    };
     let endpoint = |port: &str| {
         write(
             &client,
@@ -150,9 +160,75 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         super::garage_input::load(
             &args,
             &boundary_report.join("report"),
-            Arc::new(AtomicBool::new(true)),
+            super::Grant {
+                live: Arc::new(AtomicBool::new(true)),
+                peer: None
+            },
             None
         )
         .is_ok()
     );
+}
+
+#[test]
+fn peer_requires_an_explicit_live_grant_and_cannot_resume_after_global_toggle() {
+    use super::Grant;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let live = Arc::new(AtomicBool::new(true));
+    let mut grant = Grant {
+        live: live.clone(),
+        peer: None,
+    };
+    assert!(!grant.allows("reader_peer"));
+    assert!(grant.allows("postgres"));
+    let peer = Arc::new(AtomicBool::new(true));
+    grant.peer = Some(peer.clone());
+    assert!(grant.allows("reader_peer"));
+    assert!(!grant.allows("other"));
+    live.store(false, Ordering::Release);
+    assert!(!grant.allows("reader_peer"));
+    assert!(!grant.allows("postgres"));
+    peer.store(false, Ordering::Release);
+    live.store(true, Ordering::Release);
+    assert!(!grant.allows("reader_peer"));
+    assert!(grant.allows("postgres"));
+}
+
+#[test]
+fn already_captured_limits_observe_peer_revocation_independently() {
+    use super::{Grant, Lab, OwnedPortIdentity, PublishedHost};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let peer = Arc::new(AtomicBool::new(true));
+    let host = Lab {
+        journal: None,
+        inputs: Default::default(),
+        grant: Grant {
+            live: Arc::new(AtomicBool::new(true)),
+            peer: Some(peer.clone()),
+        },
+        report: Mutex::new(tempfile::tempfile().unwrap()),
+        report_failed: AtomicBool::new(false),
+    };
+    let limits = |name: &str| {
+        host.limits(&OwnedPortIdentity {
+            tenant_id: Some("default".into()),
+            subject: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    let primary = limits("postgres");
+    let second = limits("reader_peer");
+    assert!(!(primary.cancelled)());
+    assert!(!(second.cancelled)());
+    peer.store(false, Ordering::Release);
+    assert!((second.cancelled)());
+    assert!(!(primary.cancelled)());
+    host.grant.live.store(false, Ordering::Release);
+    assert!((primary.cancelled)());
 }

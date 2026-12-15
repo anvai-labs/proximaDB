@@ -584,3 +584,44 @@ Read `verified.json` only after a successful exit. GET counts are totals
 across both scans. Shared inventory counters may advance during either
 scan. Do not interpret these as per-attempt cache hits, charges, physical
 parallelism, inter-tenant isolation or fair scheduling.
+
+## Check two local principals
+
+Use the same publication and binary as the overlap control. Start a new
+host for each scale. Run SF1 first and stop on any failed check.
+
+```bash
+"$py" "$qualification/concurrent_proof.py" "$run/tpcds" "$trial" \
+    "$binary" "$STOCK19" "$sf" "$trial/principals-$sf" --paired
+```
+
+Only `--garage-pair --scan-coverage DB` enrolls a second subject. On this
+disposable loopback host the two startup names are trust assertions in
+the same default tenant. Never use this mode as an authentication check.
+The reader shares immutable inputs and cache handles. Each binding checks
+its own live grant at bind, scan and each reader callback. A private slot
+in each meter identifies the bound source. Join it to the journal by
+attempt UUID and verify both event owners against the corresponding v1
+scope digest. Either subject can start or finish first.
+
+Prime the fragmented layout with one full aggregate from `postgres`.
+Require cold manifest and data reads. Next run that aggregate concurrently
+under `postgres` and `reader_peer`. Both must hit the inventory and perform
+only the expected validation requests. Require identical grant counts across full scans. For the pinned 1,024-row
+Parquet batch size, check at least seven admission checks plus two for
+every batch and two for EOF. File boundaries can add batches. A count
+alone cannot prove the timing of a callback. The peer has had no prior read,
+so its first warm scan is the control for shared physical reuse.
+
+After both concurrent conversions, open another peer connection and send the host
+`peer-off` on stdin. Execute the identical SQL there and require SQLSTATE
+`42501`, a denied binding terminal and no new scan meter or result receipt.
+The original principal then repeats the full aggregate. Require the same
+answer, a fresh resolution, live grants, a warm inventory hit and exactly
+one data validation range per file. This is revocation between statements.
+Cancellation during a miss, hosted identity and fairness are separate tests.
+
+In paired mode `verified.json` counts requests for four successful reads.
+Timings list the primer, the two concurrent clients in submission order
+and the survivor.
+Keep raw meters and journal owner digests private.
