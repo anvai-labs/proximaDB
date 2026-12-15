@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-NPLAN-1: Native plan inspection, execution evidence and adaptive decisions
+:status: Partial
+:toc:
+
+Experimental, default off. Part of NE-0 under
+link:../../12-design/adr/ADR-101-native-plan-evidence.adoc[ADR-101].
+link:../../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#plan-evidence[Specification and baseline].
+link:../../current/TRACKER.adoc[Central pickup].
+link:TD-OLAP-4-tpcds-performance-evidence-ledger.adoc[TD-OLAP-4] retains the
+strict ledger and release gates. See link:TD-AQE-1-adaptive-execution-roadmap.adoc[TD-AQE-1]
+for existing DataFusion and native work. Existing implementations on another
+route need proof before claiming coverage on the published path.
+
+== Dependencies and stop conditions
+
+The letters identify acceptance gates within this TD. Implementation status
+lives in the tracker. B and C can progress independently after A. Experiments
+can run in isolation before their promotion dependencies are complete.
+
+....
+NE-0 ledger + enrolled host + live grant + pinned AnvaiReader
+                 |
+     A  shared preparation and redacted inspection
+            /                     \
+ B  attempts and actuals        C  scan proof and pruning
+            \                     /
+             D  admission and local parallel stages
+                    |
+             E  advisory learning and evaluation
+                    |
+             F  canaries and optional remote execution
+....
+
+[cols="1,2,4",options="header"]
+|===
+| Gate | Dependencies and existing owners | Exit evidence
+| A / P0
+| ADR-097 S6, S9, S10, ADR-064, TD-OLAP-4
+| Share the authorized prepared object, classify validated operators,
+emit bounded versioned occurrences with parent edges, partition count,
+field counts and hint flags. Repeated subplans get distinct IDs. Plain
+EXPLAIN opens no reader and writes no completion. ANALYZE executes once
+under the same identity, limits and cancellation as SELECT. Verify JSON
+through psql, typed refusal, missing host, schema drift, denied/stale
+binding, mixed inputs, aliases and unsupported namespace. Keep the
+default feature lane unchanged.
+| B / P0
+| A, TD-TRACE-1/2, TD-METERDIR-1, ADR-100, TD-EXEC-2
+| Record private bound identity, attempt, revision and task spans. Reconcile
+one terminal outcome or explicit incomplete evidence after a restart,
+duplicate, late event, lost event, cancellation, grant change, exhausted
+budget and client disconnect. Verify exactly-once cost attribution.
+Provide authorized profile lookup and plan diff without rerunning SQL.
+| C / P1
+| A, TD-PLANSTATS-1, TD-OLAP-2, TD-OLAPFMT-6, TD-AQE-1, shared pgdatalake reader
+| Prove hint acceptance and avoided work by layer. Test DATE, DECIMAL and
+binary-compatible text before widening the predicate matrix. Compare
+unsorted and sorted input, missing optional metadata, empty inputs,
+NULLs, deletes, stale validators and correlated filters. Always recheck
+exact residuals. Keep one grant check and meter per required operation.
+| D / P1
+| B and C, TD-OLAP-12, TD-EXEC-2, AQE-S7/S8, S5 splits, S8 cost
+| Admit bounded CPU, memory, IO, spill and tenant credits. Demonstrate
+disjoint, retry-safe coverage on local 1/2/4/8 worker sweeps. Validate
+ordered merge, hash exchange, backpressure, slow consumers, concurrent
+tenants, skew, deadlock freedom and cleanup. Evaluate safe shared subplans.
+Hold the fixed one-worker route available.
+| E / P2
+| B, C, D, TD-ROUTE-1, TD-RL-1, AQE-S10
+| Replay sealed observations with a frozen policy. Hold out template
+families across dialects, scales and time. Report mispredictions, failure
+and abstention rates, confidence, p95/p99, throughput, physical requests
+and fully attributed cost per correct result. Simulate stale statistics
+and pressure changes. No live override at this gate.
+| F / gated
+| E, service quotas, recovery and publication fences, AQE-S12..14
+| Review opt-in read-only canaries, rollback and auto-disable independently.
+Only propose remote exchange after measuring a single-node limit, retry
+and transfer cost. Demonstrate attempt fencing and no duplicate output
+on worker loss. A canary does not enable distributed scheduling.
+|===
+
+== Gate A implementation scope
+
+The feature implementation gives the PGWire and embedded callers the
+same redacted version 1 occurrence tree. The shape digest is reproducible
+from the ordered node list. Plain inspection and one-shot analyzed reads
+share binding, limits and the scheduler. Use the
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#inspect-a-published-plan-through-postgresql-clients[inspection controls].
+The public profile is bounded to 4,096 nodes. The fixed schema for the
+outer PGWire result is independent of whether the caller will be admitted.
+It contains no input names or privileges. Do not treat a successful
+Describe as evidence of a grant. The boundary tests count the root
+and every child occurrence, including shared inputs. Recompute the
+digest independently. Exercise a named statement across a search path
+change in both directions. Reject a changed parameter binding mode
+before opening the reader, including when an integer would overflow.
+
+The digest deliberately groups queries with different parameters. Private
+bound identity, task spans and audit recovery remain in B. A pre-existing
+hostless external route can still choose another executor. A strict
+require-native session setting and wider hosted policy coverage remain
+separate gates. Do not claim those from the qualification host.
+
+== Pickup instructions
+
+. Read the tracker and the linked design. Fetch develop, check existing
+callers and feature gates. Check `src/datafusion/native_tiles/{mod,schedule,scan}.rs`,
+`src/query/execution/native_published.rs`, the PGWire relational pipeline
+and `integrations/anvai-reader/qualification/native-sql`. Preserve normal
+routing, catalog identity and the pinned reader dependency.
+. Start with a failing deterministic control for the next unproved claim.
+Test narrow cases before the cohort in `.github/workflows/native-reader.yml`.
+Use the link:../../../integrations/anvai-reader/qualification/native-sql/README.md[PGWire harness]
+and its isolated local fixture. Never regenerate missing benchmark evidence
+from a plan preview, or overwrite the baseline.
+. For a newly authorized workload comparison, start at SF1. Advance to SF10
+only after correct values, types, order, multiplicity, route, controls and
+cost attribution. Keep the two unresolved PostgreSQL references separate.
+A sample per cell establishes conformance observations only.
+. At each change record the tested commit, exact reader, controls, pending
+gates, next counterexample and rollback in the existing tracker or linked
+evidence. Keep implementation and measurement claims distinct.

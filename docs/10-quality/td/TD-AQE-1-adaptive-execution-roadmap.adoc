@@ -12,6 +12,11 @@
 | Relates to | TD-OLAP-3 (runtime filters — S1/S3/S4/S11 plug into its seam), TD-OLAP-6 (sort-on-materialize — S5), TD-OLAP-11 (native hash join — S7/S8/S9), TD-OLAP-1 (PAX scan — S6), ADR-050 (cost router — S2 feeds it).
 |===
 
+For the separate native published path follow
+link:TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1]. The DataFusion
+filter and runtime wait controls below do not establish native reader
+coverage. Gate native scheduling on measured admission and disjoint splits.
+
 == Why this TD
 
 ADR-056 commits ProximaDB to the **predicate-pushdown school** as the lead adaptive-execution strategy (re-plan school deferred — needs a stage/materialization abstraction we don't have, and is shuffle-centric/irrelevant single-node). This TD breaks that decision into trackable, sequenced slices so the work can be estimated, dependency-ordered, and progress-tracked across sessions. The research basis (Spark/Trino/DuckDB/ClickHouse/Impala/Hive/Polars/Pandas survey) is preserved in ADR-056 §4+§8.

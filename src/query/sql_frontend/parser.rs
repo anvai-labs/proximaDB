@@ -68,13 +68,21 @@ pub fn parse_explain_kind(query: &str) -> Result<Option<(bool, &str)>> {
     if !upper.starts_with("EXPLAIN") {
         return Ok(None);
     }
+    let after_keyword = |text: &str| {
+        if text.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
+            return Err(anyhow!("expected a complete EXPLAIN keyword"));
+        }
+        Ok(())
+    };
+    after_keyword(&trimmed["EXPLAIN".len()..])?;
     let mut rest = trimmed["EXPLAIN".len()..].trim_start();
     let mut is_analyze = false;
 
     if rest.to_ascii_uppercase().starts_with("ANALYZE") {
         is_analyze = true;
+        after_keyword(&rest["ANALYZE".len()..])?;
         rest = rest["ANALYZE".len()..].trim_start();
-    } else if rest.starts_with('(') {
+    } else if rest.starts_with('(') && !parenthesized_explain_query(rest) {
         let mut depth = 0usize;
         let mut close = None;
         for (index, ch) in rest.char_indices() {
@@ -107,6 +115,17 @@ pub fn parse_explain_kind(query: &str) -> Result<Option<(bool, &str)>> {
         return Err(anyhow!("EXPLAIN requires an inner statement"));
     }
     Ok(Some((is_analyze, rest)))
+}
+
+// The first parenthesis may start the first operand of a set operation.
+// Leave the entire query to the SQL parser, including nested parentheses.
+fn parenthesized_explain_query(rest: &str) -> bool {
+    let word = rest
+        .trim_start_matches(|ch: char| ch == '(' || ch.is_ascii_whitespace())
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$')
+        .next()
+        .unwrap_or_default();
+    word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH")
 }
 
 /// Parse a parenthesized EXPLAIN option list with PostgreSQL's grammar —
@@ -146,8 +165,15 @@ fn parse_explain_options(options: &str) -> Result<bool> {
                 }
             }
             "FORMAT" | "SERIALIZE" => {
-                if value.is_none() {
-                    return Err(anyhow!("EXPLAIN option {name} requires a value"));
+                let value =
+                    value.ok_or_else(|| anyhow!("EXPLAIN option {name} requires a value"))?;
+                let value = unquote_explain_value(value).to_ascii_uppercase();
+                if !matches!(
+                    (name.as_str(), value.as_str()),
+                    ("FORMAT", "TEXT" | "XML" | "JSON" | "YAML")
+                        | ("SERIALIZE", "NONE" | "TEXT" | "BINARY")
+                ) {
+                    return Err(anyhow!("invalid value for EXPLAIN option {name}"));
                 }
             }
             other => return Err(anyhow!("unrecognized EXPLAIN option \"{other}\"")),
@@ -156,14 +182,17 @@ fn parse_explain_options(options: &str) -> Result<bool> {
     Ok(analyze)
 }
 
-/// PostgreSQL's Boolean spellings (quoted or unquoted, case-insensitive).
-fn parse_explain_boolean(value: &str) -> Option<bool> {
-    let unquoted = value
+fn unquote_explain_value(value: &str) -> &str {
+    value
         .strip_prefix('\'')
         .and_then(|v| v.strip_suffix('\''))
         .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
-        .unwrap_or(value);
-    match unquoted.to_ascii_lowercase().as_str() {
+        .unwrap_or(value)
+}
+
+/// PostgreSQL's Boolean spellings (quoted or unquoted, case-insensitive).
+fn parse_explain_boolean(value: &str) -> Option<bool> {
+    match unquote_explain_value(value).to_ascii_lowercase().as_str() {
         "on" | "true" | "1" | "yes" | "y" | "t" => Some(true),
         "off" | "false" | "0" | "no" | "n" | "f" => Some(false),
         _ => None,
@@ -4732,8 +4761,29 @@ mod parse_explain_kind_tests {
         assert_eq!(kind("SELECT * FROM t"), None);
     }
 
-    /// Round 3 (L1): every PostgreSQL Boolean spelling, quoted or not, any
-    /// case — truthy executes, falsy plans only.
+    #[test]
+    fn parse_explain_kind_distinguishes_queries_from_options() {
+        let query = "(SELECT 1) UNION ALL SELECT 2";
+        for (prefix, analyze) in [
+            ("EXPLAIN", false),
+            ("EXPLAIN ANALYZE", true),
+            ("EXPLAIN (FORMAT 'json', ANALYZE, SERIALIZE binary)", true),
+        ] {
+            assert_eq!(kind(&format!("{prefix} {query}")), Some((analyze, query)));
+        }
+    }
+
+    #[test]
+    fn parse_explain_kind_requires_whole_keywords() {
+        for sql in [
+            "EXPLAINANALYZE SELECT 1",
+            "EXPLAIN ANALYZESELECT 1",
+            "EXPLAIN ANALYZEINSERT INTO t VALUES (1)",
+        ] {
+            assert!(parse_explain_kind(sql).is_err(), "{sql}");
+        }
+    }
+
     #[test]
     fn parse_explain_kind_accepts_postgres_boolean_spellings() {
         for truthy in ["on", "TRUE", "1", "yes", "Y", "t", "'on'", "\"True\""] {
@@ -4770,6 +4820,8 @@ mod parse_explain_kind_tests {
             "EXPLAIN (x ANALYZE) DELETE FROM t",
             "EXPLAIN (ANALYZE on off) DELETE FROM t",
             "EXPLAIN (FORMAT) DELETE FROM t",
+            "EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1",
+            "EXPLAIN (ANALYZE, SERIALIZE bogus) SELECT 1",
             "EXPLAIN (, ANALYZE) DELETE FROM t",
             "EXPLAIN (ANALYZE DELETE FROM t",
             "EXPLAIN VERBOSE DELETE FROM t",

@@ -1651,8 +1651,19 @@ struct PreparedStatement {
     describe_error: Option<String>,
 }
 
+/// How the text was produced. Bound text has already lost the original
+/// parameter types. A new catalog lookup cannot change its binding rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgQueryOrigin {
+    Client,
+    TranslatedShow,
+    PublishedBind,
+    OrdinaryParameters,
+}
+
 /// Portal - a bound statement ready for execution
 struct Portal {
+    origin: PgQueryOrigin,
     /// Statement name this portal was bound from
     #[allow(dead_code)]
     statement_name: String,
@@ -4047,7 +4058,12 @@ impl PostgresProtocol {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
-        self.execute_query_with_controls(query, ExecutionControls::default(), from_show)
+        let origin = if from_show {
+            PgQueryOrigin::TranslatedShow
+        } else {
+            PgQueryOrigin::Client
+        };
+        self.execute_query_with_controls(query, ExecutionControls::default(), origin)
             .await
     }
 
@@ -4094,7 +4110,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         mut controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -4108,8 +4124,7 @@ impl PostgresProtocol {
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
-        let execution =
-            Box::pin(self.execute_query_with_controls_inner(query, controls, from_show));
+        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls, origin));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -4127,7 +4142,7 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
@@ -4209,7 +4224,9 @@ impl PostgresProtocol {
         // Handle SHOW commands converted to SELECT, and the other one-value
         // queries drivers send. Describe reports the same column from the same
         // parse-tree classifier, so both protocols agree.
-        if let Some((single, column)) = Self::single_value(query, &upper, from_show) {
+        if let Some((single, column)) =
+            Self::single_value(query, &upper, origin == PgQueryOrigin::TranslatedShow)
+        {
             let value = match single {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
@@ -4241,7 +4258,7 @@ impl PostgresProtocol {
         }
 
         if upper.starts_with("EXPLAIN") {
-            return self.execute_explain(query).await;
+            return self.execute_explain(query, controls, origin).await;
         }
 
         if let Some(tables) = parse_truncate_tables(query) {
@@ -4630,8 +4647,12 @@ impl PostgresProtocol {
                     .to_ascii_uppercase()
                     .starts_with("SELECT")
                 {
-                    Box::pin(self.execute_query_with_controls_inner(&translated, controls, true))
-                        .await
+                    Box::pin(self.execute_query_with_controls_inner(
+                        &translated,
+                        controls,
+                        PgQueryOrigin::TranslatedShow,
+                    ))
+                    .await
                 } else {
                     self.send_error(
                         "ERROR",
@@ -4907,7 +4928,31 @@ impl PostgresProtocol {
         self.flush_write_buffer().await
     }
 
-    async fn execute_explain(&mut self, query: &str) -> Result<()> {
+    async fn send_select_explanation(
+        &mut self,
+        explanation: &impl serde::Serialize,
+        analyze: bool,
+    ) -> Result<()> {
+        let json = serde_json::to_string_pretty(explanation)?;
+        let fields = [FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
+        self.send_row_description(&fields).await?;
+        self.send_data_row(&[&json]).await?;
+        self.send_command_complete(if analyze {
+            "EXPLAIN ANALYZE"
+        } else {
+            "EXPLAIN"
+        })
+        .await
+    }
+
+    async fn execute_explain(
+        &mut self,
+        query: &str,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        controls: ExecutionControls,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        origin: PgQueryOrigin,
+    ) -> Result<()> {
         // TD-SPINE-6 round 3 (MED-1): the ONE shared EXPLAIN parser. pgwire's
         // private copy substring-matched "ANALYZE" in the option list, so
         // `EXPLAIN (ANALYZE off) INSERT …` EXECUTED the write; invalid option
@@ -4932,21 +4977,64 @@ impl PostgresProtocol {
         // SELECT route EXPLAIN (course-correction §5 / ADR-004): surface the
         // ComputeScheduler read-route decision as JSON. Additive — does not execute the
         // query. Catalog-free in P0 (routes on query shape).
-        if inner_upper.starts_with("SELECT") || inner_upper.starts_with("WITH") {
+        if starts_as_select_or_with(&inner_upper) {
             // Catalog-aware when a DmlService is available: discloses the planned
             // physical plan (access method, pushdowns, join/agg strategy) for native
             // PATH B queries, not just the route. EXPLAIN ANALYZE additionally executes
             // the (read-only) plan and reports measured rows + elapsed. Falls back to
             // route-only disclosure when no DmlService is available.
-            // TD-064: resolve EXPLAIN's schema/plan under the connection tenant.
-            let explain_tenant = self.pgwire_resolve_read_tenant().await;
-            // TD-ABAC-10b: EXPLAIN ANALYZE executes, so carry the exact whole
-            // session identity used by normal SELECT execution.
-            let session_identity = self.session.read().await.identity.clone();
-            let explain_identity = session_identity
-                .as_ref()
-                .map(proximadb_runtime::PortIdentity::from)
-                .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&explain_tenant));
+            let caller = self.select_identity().await;
+            #[cfg(feature = "native-sql-tiles")]
+            if let Some(dml) = self.dml_service.as_ref() {
+                let namespace = self.session.read().await.current_schema();
+                // The portal limit counts EXPLAIN rows (always one), not
+                // rows inside the instrumented SELECT. Keep hard error caps.
+                let mut controls = controls;
+                if controls.prepared_statement
+                    && matches!(controls.row_limit_mode, RowLimitMode::Truncate)
+                {
+                    controls.max_rows = None;
+                }
+                if let Some(outcome) = Box::pin(super::relational_pipeline::inspect_published(
+                    inner_query,
+                    dml,
+                    caller.clone(),
+                    &namespace,
+                    controls,
+                    is_analyze,
+                    origin != PgQueryOrigin::OrdinaryParameters,
+                ))
+                .await
+                {
+                    return match outcome {
+                        Ok(profile) => self.send_select_explanation(&profile, is_analyze).await,
+                        Err(message) => {
+                            // The engine or reader error may contain a private
+                            // URI or expression. Only propagate its classification.
+                            let code = super::relational_pipeline::split_coded_error(&message)
+                                .map(|(code, _)| code)
+                                .unwrap_or_else(|| {
+                                    if message.contains("query execution was cancelled") {
+                                        "57014"
+                                    } else {
+                                        "0A000"
+                                    }
+                                });
+                            self.send_error("ERROR", code, "native published inspection failed")
+                                .await
+                        }
+                    };
+                }
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            if origin == PgQueryOrigin::PublishedBind {
+                // A prepared native inspection must never fall through to
+                // another route if its published binding has disappeared.
+                return self
+                    .send_error("ERROR", "0A000", "published inspection requires reprepare")
+                    .await;
+            }
+            let explain_identity = caller.as_borrowed();
             let routing = match self.dml_service.clone() {
                 Some(dml) if is_analyze => {
                     crate::network::postgres::relational_pipeline::explain_analyze_select_with_catalog(
@@ -4969,18 +5057,7 @@ impl PostgresProtocol {
                 ),
             };
             return match routing {
-                Ok(explanation) => {
-                    let json = serde_json::to_string_pretty(&explanation)?;
-                    let fields = vec![FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
-                    self.send_row_description(&fields).await?;
-                    self.send_data_row(&[&json]).await?;
-                    let tag = if is_analyze {
-                        "EXPLAIN ANALYZE"
-                    } else {
-                        "EXPLAIN"
-                    };
-                    self.send_command_complete(tag).await
-                }
+                Ok(explanation) => self.send_select_explanation(&explanation, is_analyze).await,
                 Err(error) => {
                     self.send_error(
                         "ERROR",
@@ -8658,6 +8735,34 @@ impl PostgresProtocol {
                 PgType::Text,
             )]);
         }
+        // The extended protocol suppresses RowDescription during Execute.
+        // This describes the outer result only. Never bind inputs at Parse.
+        if upper.starts_with("EXPLAIN")
+            && let Ok(Some((_, inner))) = crate::query::sql_frontend::parse_explain_kind(query)
+            && starts_as_select_or_with(&inner.trim_start().to_ascii_uppercase())
+        {
+            let fields = vec![(
+                FieldDescription::new("QUERY PLAN", PgType::Jsonb),
+                PgType::Jsonb,
+            )];
+            // Keep the inner SELECT's typed parameter rules at Parse and
+            // revalidation at Bind, including range checks. Its result
+            // columns never replace the outer JSONB description.
+            #[cfg(feature = "native-sql-tiles")]
+            if crate::query::execution::native_published::current().is_some() {
+                match Box::pin(self.describe_select_shape(inner, param_types, supplied)).await {
+                    DescribedShape::Published(_) => return DescribedShape::Published(fields),
+                    DescribedShape::PublishedDeclined => return DescribedShape::PublishedDeclined,
+                    DescribedShape::Indeterminate(_) => {
+                        return DescribedShape::Indeterminate(
+                            "could not determine published inspection parameter type".into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            return DescribedShape::Fields(fields);
+        }
         match crate::network::postgres::pgvector_params::described_result_fields(query) {
             Ok(fields) if !fields.is_empty() => {
                 return DescribedShape::Fields(
@@ -9531,6 +9636,13 @@ impl PostgresProtocol {
             })
             .collect();
         let portal = Portal {
+            origin: if published {
+                PgQueryOrigin::PublishedBind
+            } else if !param_values.is_empty() {
+                PgQueryOrigin::OrdinaryParameters
+            } else {
+                PgQueryOrigin::Client
+            },
             result_formats,
             result_types: stmt_field_types,
             result_fields,
@@ -9683,7 +9795,7 @@ impl PostgresProtocol {
         };
 
         // Get the portal
-        let (portal_bound_query, execute_refusal) = match self.portals.get(&portal_name) {
+        let (portal_bound_query, execute_refusal, origin) = match self.portals.get(&portal_name) {
             Some(p) => {
                 // TD-PGEXT-1: activate this portal's result formats for the
                 // DataRow writers (binary cells for binary-requesting drivers).
@@ -9694,7 +9806,11 @@ impl PostgresProtocol {
                 // Execute dispatches on trimmed text, as the simple protocol
                 // does (`split_sql_statements_checked`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
-                (p.bound_query.trim().to_string(), p.execute_refusal.clone())
+                (
+                    p.bound_query.trim().to_string(),
+                    p.execute_refusal.clone(),
+                    p.origin,
+                )
             }
             // PostgreSQL: 34000, for the unnamed portal too. An Execute for a
             // portal that was never bound answered `SELECT 0`.
@@ -9752,7 +9868,7 @@ impl PostgresProtocol {
         // here is a duplicate the client rejects (TD-102).
         self.suppress_row_description = true;
         let result = self
-            .execute_portal_query(&portal_name, &portal_bound_query, max_rows)
+            .execute_portal_query(&portal_name, &portal_bound_query, max_rows, origin)
             .await;
         self.suppress_row_description = false;
         self.active_result_formats.clear();
@@ -9789,6 +9905,7 @@ impl PostgresProtocol {
         portal_name: &str,
         query: &str,
         max_rows: i32,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         // Hardening: the fast paths below bypass execute_query_with_controls,
         // so enforce the failed-transaction gate here too — a Failed txn must
@@ -9862,7 +9979,7 @@ impl PostgresProtocol {
         self.execute_query_with_controls(
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
-            false,
+            origin,
         )
         .await
     }

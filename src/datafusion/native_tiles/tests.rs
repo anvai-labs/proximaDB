@@ -1068,6 +1068,7 @@ async fn conditional_sum_division_respects_the_declared_integer_width() {
 }
 
 mod display;
+mod inspection;
 mod semantics;
 
 #[tokio::test]
@@ -1583,4 +1584,53 @@ fn prepared_names_apply_the_original_slots_around_one_expanding_wildcard() {
     assert_eq!(names, ["?column?", "k", "amount", "?column?"]);
     let ambiguous = Labels::from_prepared("SELECT a.*,$1,b.* FROM a,b").unwrap();
     assert!(!ambiguous.assign(names.len(), |_, _| panic!("partial renaming")));
+}
+
+#[tokio::test]
+async fn profile_is_redacted_repeatable_and_distinguishes_scan_occurrences() {
+    let source = Arc::new(Source::default());
+    let sql = "SELECT amount AS private_label FROM t WHERE k = 741258963
+               UNION ALL SELECT amount FROM t WHERE k = 741258963";
+    let query = plan(&source, sql).await.unwrap();
+    let profile = query.profile().unwrap();
+    let json = serde_json::to_string(&profile).unwrap();
+    assert!(!json.contains("741258963") && !json.contains("private_label"));
+    assert!(!json.contains("amount"));
+    assert_eq!(profile.version, 1);
+    assert_eq!(profile.shape_sha256.len(), 64);
+    assert_eq!(profile.nodes[0].parent, None);
+    for (index, node) in profile.nodes.iter().enumerate() {
+        assert_eq!(node.id, index);
+        if node.operator == "scan" {
+            assert_eq!(node.partitions, 1);
+        }
+        if index > 0 {
+            assert!(node.parent.unwrap() < index);
+        }
+    }
+    let scans = profile
+        .nodes
+        .iter()
+        .filter(|n| n.operator == "scan")
+        .collect::<Vec<_>>();
+    assert_eq!(scans.len(), 2);
+    assert_ne!(scans[0].id, scans[1].id);
+    let union = profile
+        .nodes
+        .iter()
+        .find(|n| n.operator == "union_all")
+        .unwrap();
+    assert_eq!(union.partitions, 2);
+    assert!(scans.iter().all(|node| node.hint_offered == Some(true)));
+    let changed_literal = plan(&source, &sql.replace("741258963", "2")).await.unwrap();
+    assert_eq!(profile, changed_literal.profile().unwrap());
+    let smaller = plan(&source, "SELECT k FROM t").await.unwrap();
+    assert_ne!(
+        profile.shape_sha256,
+        smaller.profile().unwrap().shape_sha256
+    );
+    assert_eq!(source.opens.load(Ordering::SeqCst), 0);
+    let actual = query.run(Limits::default()).await.unwrap();
+    assert_eq!(actual.receipt.scans, 2);
+    assert_eq!(source.opens.load(Ordering::SeqCst), 2);
 }

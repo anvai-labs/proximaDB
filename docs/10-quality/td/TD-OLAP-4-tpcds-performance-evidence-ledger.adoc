@@ -20,6 +20,11 @@ Close the reader comparison only with verified route and snapshot evidence, stri
 
 == Next evidence
 
+link:TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1] specifies the
+additional inspection and runtime evidence for native published SQL.
+Keep plan-only, actual execution, reference verification and physical
+billing outcomes separate.
+
 Follow the link:../../current/LAKEHOUSE_PLAN.adoc#native-sql-tiles[NE-0 tile qualification]
 for native published SQL. At SF1 and SF10 keep 99-query and 103-statement
 results separate. Preserve original SQL digests, projection and constraint

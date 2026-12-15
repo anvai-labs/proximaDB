@@ -61,6 +61,33 @@ pub(crate) fn current() -> Option<Host> {
     CONNECTION.try_with(Clone::clone).ok().flatten()
 }
 
+/// Inspection never serializes a bound expression, input identity or SQL.
+#[derive(serde::Serialize)]
+pub(crate) struct Inspection {
+    compute_route: &'static str,
+    mode: &'static str,
+    plan: crate::datafusion::native_tiles::PlanProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<Actual>,
+}
+
+#[derive(serde::Serialize)]
+struct Actual {
+    rows: usize,
+    elapsed_us: u128,
+    receipt: Receipt,
+}
+
+struct Prepared<'a> {
+    query: NativeQuery,
+    host: Host,
+    sql: &'a str,
+    identity: OwnedPortIdentity,
+    controls: ExecutionControls,
+    limits: Limits,
+    start: Instant,
+}
+
 pub(crate) async fn execute(
     host: Host,
     sql: &str,
@@ -69,6 +96,53 @@ pub(crate) async fn execute(
     controls: ExecutionControls,
     start: Instant,
 ) -> Result<(ExecutionPipelineResult, Vec<bool>), String> {
+    let request = prepare(host, sql, tables, identity, controls, start).await?;
+    let (rows, varchar, _) = run(request).await?;
+    Ok((rows, varchar))
+}
+
+pub(crate) async fn inspect(
+    host: Host,
+    sql: &str,
+    tables: HashMap<String, CatalogTableSchema>,
+    identity: OwnedPortIdentity,
+    controls: ExecutionControls,
+    start: Instant,
+    analyze: bool,
+) -> Result<Inspection, String> {
+    let request = prepare(host, sql, tables, identity, controls, start).await?;
+    let plan = request
+        .query
+        .profile_typed()
+        .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
+    request
+        .controls
+        .check_cancelled()
+        .map_err(|e| e.to_string())?;
+    if (request.limits.cancelled)() {
+        return Err("57014: published plan inspection cancelled".into());
+    }
+    let actual = if analyze {
+        Some(run(request).await?.2)
+    } else {
+        None
+    };
+    Ok(Inspection {
+        compute_route: "Native(Published)",
+        mode: if analyze { "analyze" } else { "plan" },
+        plan,
+        actual,
+    })
+}
+
+async fn prepare(
+    host: Host,
+    sql: &str,
+    tables: HashMap<String, CatalogTableSchema>,
+    identity: OwnedPortIdentity,
+    controls: ExecutionControls,
+    start: Instant,
+) -> Result<Prepared<'_>, String> {
     let mut inputs = Vec::with_capacity(tables.len());
     for (name, table) in tables {
         controls.check_cancelled().map_err(|e| e.to_string())?;
@@ -108,15 +182,39 @@ pub(crate) async fn execute(
     let cancelled = limits.cancelled.clone();
     let request = controls.clone();
     limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
-    let mut query = NativeQuery::prepare_typed(sql, inputs, true)
+    let query = NativeQuery::prepare_typed(sql, inputs, true)
         .await
         .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
+    Ok(Prepared {
+        query,
+        host,
+        sql,
+        identity,
+        controls,
+        limits,
+        start,
+    })
+}
+
+async fn run(
+    request: Prepared<'_>,
+) -> Result<(ExecutionPipelineResult, Vec<bool>, Actual), String> {
+    let Prepared {
+        mut query,
+        host,
+        sql,
+        identity,
+        controls,
+        limits,
+        start,
+    } = request;
     let schema = query.schema();
     let varchar = std::mem::take(&mut query.varchar);
     crate::observability::io_trace::record_setup_ms(start.elapsed().as_millis() as u64);
     crate::observability::io_trace::record_route("external-pinned", "Native");
     let compute = Instant::now();
     let display = query.display.clone();
+    let cancelled = limits.cancelled.clone();
     let execution = query.run_typed(limits).await;
     // Preserve the PGWire SQLSTATE for a client cancellation even if the
     // reader noticed it before the next connection-level check.
@@ -153,6 +251,11 @@ pub(crate) async fn execute(
         }
     };
     controls.check_cancelled().map_err(|e| e.to_string())?;
+    // Conversion may outlive an enrollment or the connection deadline.
+    if cancelled() {
+        return Err("57014: published execution cancelled".into());
+    }
+    let elapsed_us = compute.elapsed().as_micros();
     crate::observability::io_trace::record_compute_ms(
         "Native",
         compute.elapsed().as_millis() as u64,
@@ -164,5 +267,10 @@ pub(crate) async fn execute(
         Sha256::digest(normalized.as_bytes()).into(),
         &output.receipt,
     );
-    Ok((rows, varchar))
+    let actual = Actual {
+        rows: rows.rows.len(),
+        elapsed_us,
+        receipt: output.receipt,
+    };
+    Ok((rows, varchar, actual))
 }

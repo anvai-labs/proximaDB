@@ -634,11 +634,22 @@ Unsupported operators require a disclosed composition or UNSUPPORTED, never an i
 [[native-sql-tiles]]
 === Native SQL tiles for published snapshots (NE-0 and TD-OLAP-4)
 
+For the inspection and scheduling contract see
+link:../12-design/adr/ADR-101-native-plan-evidence.adoc[ADR-101] and
+link:../10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1].
+The local branch of NE-0 goes from shared plan inspection to durable
+execution evidence and measured pruning, then bounded scheduling and
+shadow evaluation. Remote work and live overrides require separate gates.
+
 The link:../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[physical design draft]
 separates an authorized scan, a unit of parallel work, an Arrow batch and an
 exchange. The link:../12-design/CLOUD_DATA_SYSTEMS_2026_12_14.adoc[workload review]
 proposes consistency, cost and recovery tests for shared deployments.
-The single-partition slice has an opt-in implementation. Keep the
+The single-partition slice has an opt-in implementation. On a server
+with an enrolled host, published EXPLAIN can return a bounded redacted
+physical tree. ANALYZE adds aggregate actuals from one native execution.
+The scan partition target is one. UNION ALL can still advertise the sum
+of child partitions while the current scheduler drains inputs serially. Keep the
 distributed, adaptive and mixed-transaction proposals separate. The
 acceptance gates below remain in force.
 

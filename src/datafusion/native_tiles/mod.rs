@@ -21,6 +21,7 @@ mod reduce;
 mod scales;
 mod scan;
 mod schedule;
+pub use schedule::profile::{NativePlanOccurrence, PlanProfile};
 mod window;
 mod wire_types;
 
@@ -305,6 +306,16 @@ impl NativeQuery {
         datafusion::physical_plan::displayable(self.template.as_ref())
             .indent(false)
             .to_string()
+    }
+
+    /// Collect a bounded, redacted plan without opening a data reader.
+    /// The caller must already be entitled to inspect these inputs.
+    pub fn profile(&self) -> Result<PlanProfile, String> {
+        self.profile_typed().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn profile_typed(&self) -> datafusion::error::Result<PlanProfile> {
+        schedule::profile::profile(&self.template)
     }
 
     /// Consume the plan exactly once under the supplied limits.

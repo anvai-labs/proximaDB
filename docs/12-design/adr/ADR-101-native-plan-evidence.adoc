@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+= ADR-101: Inspect and measure authorized native plans before adapting execution
+:date: 2026-12-14
+:status: Proposed for review
+:toc:
+
+== Context
+
+The opt-in published Iceberg path uses a DataFusion logical and physical
+plan with native operator dispatch. ADR-097 owns logical semantics.
+ADR-054 owns operator eligibility, ADR-056 owns pushdown-first adaptation,
+ADR-064 separates decisions and dispatch, and ADR-100 owns request metering.
+This proposal specializes those decisions for NE-0. Existing catalog,
+Volcano, DataFusion and optional DuckDB routes keep their contracts.
+
+At `6cf0f1f11` the host prepared and validated a single-use NativeQuery.
+The qualification program's separate plan-only invocation could render a
+tree containing SQL literals. Pinned EXPLAIN and EXPLAIN ANALYZE both
+refused through psql. A normal filtered query returned four keys, with
+one hinted scan and twelve rows delivered. Across the two workload scales,
+all 224 paired previews were identical but 38 pairs changed their mix
+of integer join algorithms. The link:../ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#plan-evidence[measurements]
+explain why a rendered preview cannot stand in for an executed plan.
+
+== Decision
+
+. *One preparation path.* Resolve the catalog, namespace, caller, eligible
+layouts and current grant for every attempt. Validate all inputs before
+exposing any plan. Keep Describe metadata-only. Reuse the same preparation,
+schema check, tile classifier and cancellation policy for inspection and
+execution. A required native route must decline if unavailable. Never
+retry a denied or failed native request through a different engine.
+For prepared inspections preserve the parameter binding mode on the
+portal. A live catalog lookup can invalidate that choice, but cannot
+reinterpret already substituted text. Require a fresh Parse on drift.
+. *Separate identities.* A redacted, versioned shape identifies an ordered
+tree of operator occurrences for comparison. A change of literal can leave
+this shape unchanged. Assign distinct occurrence IDs even to repeated
+branches. A private bound plan must also account for the actual expressions,
+types, ordering, snapshots and effective policy. Give each attempt its own
+identity. Append runtime choices as revisions linked to that attempt.
+Never use the shape, display text or a SQL digest as an authorization,
+cache, billing or execution key.
+. *Two modes.* Plain EXPLAIN may resolve metadata but must never open data,
+publish a completion or populate result caches. ANALYZE runs one admitted
+read once with ordinary limits, cancellation and metering, then returns
+actuals from that execution. No implicit second execution to retrieve a
+profile. Expose only structured allowlisted fields to the authorized session.
+Keep raw plans, literals, identities, paths and credentials out of shared
+telemetry. Absent evidence remains unknown.
+. *Account for actual work.* Join outcomes to planned occurrences. Separate
+native completion, result conversion and wire delivery. Reconcile attempts
+and charges durably. Keep lossy operational traces and physical provider
+metering separate. A hint alone proves no eliminated IO.
+. *Bound adaptation.* Start at one partition. Prove disjoint splits, memory
+and IO admission, backpressure and exact results before increasing local
+parallelism. Evaluate learned choices in shadow mode with independent
+holdouts, then bounded canaries and rollback. Access control, freshness,
+correctness and quotas remain hard constraints. Remote execution is deferred.
+
+----
+caller + SQL -> authorize bindings -> validate one physical tree
+                                         |              |
+                                  inspect only     run once under grant
+                                         |              |
+                                   redacted shape    runtime decisions
+                                                        |
+provider meter ------------------> reconcile attempt + outcomes
+                                                        |
+                            held-out evaluation <- eligible observations
+                                      |
+                           versioned advice for later plans
+----
+
+== Alternatives and consequences
+
+* Rendering DataFusion display text is inexpensive to implement. It contains
+sensitive expressions, lacks occurrence identity and can drift between
+versions. Keep it for trusted debugging only.
+* A second planner or an interpreter for plan JSON would require another
+semantics and policy boundary. Keep exported profiles descriptive.
+* Inferring parallelism from thread counts or scan counts misses blocking
+builds, cancellation and memory pressure. Capture task spans instead.
+* Per-attempt measurement has a cost. Bound profile size, measure overhead
+with instrumentation on and off and publish missing coverage. Never sample
+away authoritative charges or denials.
+* No support expansion, hosted integration, automatic policy flip, or
+cross-tenant cache reuse is approved by this record.
+
+== Delivery
+
+link:../../10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1]
+owns the dependency graph and acceptance tests.
+link:../../current/LAKEHOUSE_PLAN.adoc#native-sql-tiles[NE-0] and
+link:../../current/TRACKER.adoc[the central tracker] own scope and pickup.

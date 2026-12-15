@@ -4,14 +4,18 @@
 :toc: left
 :toclevels: 3
 :icons: font
-:last-updated: 2026-08-06
+:last-updated: 2026-12-14
 
 == Status
 
-Accepted (owner decision 2026-10-17, ADR-096 reconcile; its phase gates remain evidence-gated per TD-FPRUNE-1). Formerly: Proposed (2026-08-06). Phases are individually evidence-gated (see TD-FPRUNE-1);
-acceptance follows the P1 measurement, not this filing.
+Accepted on 2026-10-17. The decision stands. Individual phases require
+separate evidence in link:../../10-quality/td/TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1].
 
-*Reconciled 2026-10-15:* P1 (#1520 stage-F row allow-set + row-restricted RaBitQ/SQ8) and P2 shipped; `FILTERED_CASCADE` is **default-ON**, `FOOTER_STATS` default-OFF; open: corridor-benchmark gate, P3, P4 (TD-FPRUNE-1 Partial). The P1 measurement acceptance condition appears met — owner decision needed on Accepted.
+Reconciled 2026-12-14 against develop. The P5 residual-tail writer merged
+in #2272. Filtered cascade and exact residual tails default on. Footer
+statistics and Region E writes remain opt-in. Parallel Stage F decoding
+(#2303) is local to PAX. It does not imply a parallel published SQL plan.
+The filtered cost target and P3/P4/P6/P7 evidence remain open.
 
 == Context
 
@@ -223,4 +227,4 @@ Principles:
   side), ADR-002 (normalized filter/candidate contract), ADR-011 (ANN
   filtering modes — subsumed as policy), TD-073 (selectivity policy),
   TD-064 (post-filter shortfall), TD-FILT-1 (fail-loud filter evaluation).
-* Tracker: TD-FPRUNE-1 (phased arc P1-P4).
+* Tracker: TD-FPRUNE-1 (phased arc P1–P7).

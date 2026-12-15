@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+= December 2026 tracker reconciliation
+
+The 14 December review compared the active queue and F1–F5 with
+`origin/develop` at `6cf0f1f11`, its first-parent history since
+`708c1de80`, remote branch heads and the open PR list. The
+https://github.com/anvai-labs/proximaDB/blob/6cf0f1f11a4b5d7d19d89211dd6d36014a43e022/docs/current/TRACKER.adoc[prior snapshot]
+preserves the detailed local test counts and scope. This review reconciles
+ownership and evidence. It makes no new deployment or conformance claim.
+
+* #2670 was open for recorded S3 sidecar recovery and #2666 was a dependency
+update. Neither was counted as merged. No active QA promotion was in that
+snapshot. Keep current status in link:../../current/TRACKER.adoc[the tracker].
+* The local P5 branch tip `9e6f835b7` was already an ancestor through #2272.
+Consolidated the two P5 rows and corrected ADR-089 and TD-FPRUNE-1.
+PAX filter waves #2298, parallel block decode #2303 and Region E #2312
+are distinct from measured filtered byte savings and native SQL scheduling.
+* Retired old development-branch handoffs for #2386, #2389 and #2648.
+Older local F1–F5 tests do not qualify all endpoint, cloud and recovery
+paths. #2642 and #2652 add catalog protection, not remote query proof.
+* The native qualification #2665 and follow-ups #2667–#2669 cover
+local opt-in SQL, recorded S3 controls and conditional filesystem reads.
+They do not establish hosted SQL on additional providers. Preserve the
+link:../../../bench_results/native_sql_20261214/README.md[reference exceptions].
+* Reviewed P1–P6, metadata, storage classes, identity, platform and
+dependency residuals. #2622, #2635, #2636, #2638–#2640, #2645 and #2647
+close narrower slices. Keep remaining tests and deployment gates open
+when the evidence only proves local behavior.

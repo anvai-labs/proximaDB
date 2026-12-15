@@ -113,6 +113,194 @@ The baseline predates the separate PGWire name and OID gate.
 These local counts measure opportunity. Neither an offered hint nor a
 small final result measures object-store savings.
 
+[[plan-evidence]]
+== Native plan evidence and scheduling contract
+
+link:adr/ADR-101-native-plan-evidence.adoc[ADR-101] proposes the inspection
+and measurement boundary. link:../10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1]
+defines the dependency graph. This section specializes the preceding
+physical design for opt-in native published SQL.
+
+=== Baseline and counterexamples
+
+On develop `6cf0f1f11` the planner targets one partition and each
+`NativeScanTile` reports one. The scheduler pulls batches, drains UNION
+children in order and finishes a join build before probing. UNION ALL can
+advertise the sum of child partitions while still draining them serially. The local
+host's six Tokio workers, the Garage limit of four manifest validations
+and capacity for two outstanding batches are three independent controls.
+None measures simultaneous SQL compute. The final batch collector retains
+output before wire row conversion. Native reservations exclude reader
+leases, allocator overhead and transport. Delivered Arrow bytes may count
+shared buffers repeatedly.
+
+The link:../../bench_results/native_sql_20261214/README.md[qualification ledger]
+covers 99 DS queries, the same templates in 103 PostgreSQL statements,
+and 22 H queries at each scale. The separate reader #337 archive (program
+`f70f7a731d49291c6d93517685911a6f383b3bef999cac5f407ea7191902db9c`
+as identified by the run manifests) has matching plan and receipt digests
+for all four blocks. Preserve its timings separately. Across 448 native
+completions the primary reference matched 446 times. Only alternate SQL
+and independent arithmetic matched SF10 pg103.001 and pg103.085 after
+PostgreSQL hit its 30-minute limit. Three of four strict blocks passed.
+
+[cols="3,1,1",options="header"]
+|===
+| Observations per scale | SF1 | SF10
+| Distinct statements / distinct preflight texts | 224 / 222 | 224 / 222
+| Scan openings / hints | 1,897 / 462 | 1,897 / 462
+| Direct FilterExec parent but no hint | 355 | 355
+| Direct-address / integer hash join entries | 1,049 / 238 | 1,007 / 280
+| Statements with at least 100 million candidate pairs | 0 | 19
+| Statements reserving at least 1 GiB | 0 | 20
+| Of these, fewer than ten scans | 0 | 17
+|===
+
+For each paired statement the preflight text matched exactly across scales.
+38 pairs changed integer join implementation counts. In px99.001 five direct
+joins became four direct and one hash join. The current index may directly
+address supported integer keys when the span is at most three times build
+length and at most 16,777,216 slots. Test both boundaries with NULLs,
+duplicates and sparse ranges. Measure the actual decision per occurrence.
+A preview does not identify which join changed. Repeated texts also occur
+across distinct SQL digests, for example px99.043 and pg103.047.
+
+The ledger can reproduce scan, pair and reservation cohorts by grouping
+`qualification/statements.csv` on scale. In retained `plan-record.jsonl`,
+walk the indentation stack and count PublishedScan children of FilterExec
+with pruning=false. There are 817 direct filters per scale, 355 unhinted
+across 143 statements including 16 each in px99.088 and pg103.092.
+This is a list of candidates. Some are tiny dimensions, scalar subqueries
+or non-pushable disjunctions. Compare the distribution of physical spans,
+including any downstream fact-table reduction, before making a priority
+decision. Hints accepted by the planner can still fail field binding.
+
+[cols="1,2,3",options="header"]
+|===
+| SF10 case | Signal in reader #337 archive | First experiment
+| px99.014 | 45 scans and 254,512,130 delivered rows
+| Fingerprint equivalent deterministic producers. Compare saved bytes
+against retained state and slow-consumer waits. Match projections,
+predicates, snapshot, grant, delete set and occurrence semantics.
+| pg103.068 | 38 scans and two hints
+| Compare runtime filters with early dimension reduction. Log late and
+unsupported filters. Preserve every exact SQL check.
+| pg103.042 | 536,522,533 candidate pairs
+| Record fanout, heavy keys and output per join. Test composite keys,
+safe partial aggregation and build order under skew.
+| px99.078 | 6.12 GiB reserved with nine scans
+| Test smaller grants and concurrent queries. Measure live RSS, spill,
+retained result bytes, cancellation and reader leases. Avoid copying
+build state once per worker.
+|===
+
+55 of 224 statements at SF10 opened ten or more scans. They consumed
+43.1% of client seconds on #337 and 44.0% in the earlier committed ledger.
+A ten-scan trigger alone misses 17 of 20 high-reservation statements.
+The number of scans predicts neither the required memory nor the optimal
+worker count. These are descriptive cohorts, not admission thresholds.
+
+=== Storage controls
+
+The independent https://github.com/anvai-labs/proximaDB/pull/2669[#339 reader integration]
+at `45da462ac038` on top of #2668 (merged tree `65654f9ec788`) compared
+80 native results and 96 successful scan meters with the prior
+link:../../bench_results/native_sql_20261214/garage/validators/README.md[Garage study].
+The host used reader `18da9cc615708f03b0ebff03b632b75334990339`.
+Both wrong-generation controls failed on the first data range. This
+isolated study did not requalify the full SQL workloads.
+
+[cols="2,2,2,2",options="header"]
+|===
+| Same SQL per row | Fragmented, ranges on | Packed, ranges off | Packed, ranges on
+| SF1 full column | 28 GETs / 0.324 s | 127 / 1.291 s | 16 / 0.311 s
+| SF1 selective | 16 / 0.030 s | 7 / 0.078 s | 4 / 0.025 s
+| SF10 full column | 248 / 3.243 s | 1,221 / 12.371 s | 126 / 3.108 s
+| SF10 selective | 126 / 0.086 s | 7 / 0.081 s | 4 / 0.026 s
+|===
+
+Each cell followed a full scan and used inventory reuse. Switching inventory
+reuse alone left GET counts unchanged. Packing dropped SF10 metadata GETs
+from 125 to three. Warm ranges cut full-column data GETs from 1,218 to 123.
+All 123 data files still required validation. The different cold aggregate took
+13.241 s on the packed SF10 layout. These single local timings cannot isolate
+a speedup from upgrading the reader. Keep validation, metadata, payload,
+retries and overread separate. The filesystem has conditional S3, Azure and
+GCS range tests. Only the qualified S3 fixture proves this PGWire path.
+
+=== Profile schema and failure boundaries
+
+* A plan-only response has a format version, route, mode, ordered occurrence
+IDs and parent edges, partition count, operator family and bounded scan
+properties. Use an allowlist of operator labels. A structural
+digest covers this redacted, deterministic representation. Runtime counts
+never affect it. Repeated aliases remain distinct within one tree. Report
+a planned join family separately from its actual runtime index.
+* A private bound identity additionally covers canonical typed expressions,
+casts, parameter types and values, collation, timezone, NULL semantics,
+ordering, limits, schema versions, input identity, manifest and deletes,
+optimizer flags, statistics, engine, reader and policy revision. Keep
+tenant-scoped opaque references externally. Bind fresh grants even on a
+warm cache hit. Reject stale or mismatched enrollment before opening data.
+For parameterized PGWire inspection, retain the binding mode from Parse
+through Bind and compare it to the actual route at Execute. If name
+resolution would change typed parameters into ordinary substituted text
+or the reverse, require a new Parse (SQLSTATE `0A000`). Use the same
+inner query classifier for Describe and Execute, including set operations.
+Do not store normalized SQL or digest guesses in an unscoped log.
+* Every admitted or refused attempt needs a tenant, query, attempt, policy,
+planned and actual route, revisions, admission result and terminal status.
+Use an idempotency key and monotone producer sequence. Append runtime
+choices with input estimates, confidence, actuals and rejected alternatives.
+Link node, stage, split and retry IDs. Preserve one reconciled outcome
+through partial writes, duplicate events, cancellation, crash and restart.
+Distinguish engine completion, encoding and failed delivery. A successful
+socket write cannot prove client consumption.
+* Record queue, runnable, CPU, blocked and spill spans. Derive actual
+overlap and critical path from monotonic intervals. Aggregate parallel CPU
+time separately. Use estimated and actual input, output, fanout, peak
+reservations and blocked bytes per node. The current completion hook
+covers successful conversions only. Reuse the existing trace envelope
+and Iceberg sink for diagnostics. Their lossy ingress cannot authorize a
+charge. Reconcile durable attempts against the existing provider meter.
+* Capture filter offered, accepted, applied and proven exclusion at file,
+group and page granularity. Count coalesced requests once. Missing Bloom,
+dictionary or page index coverage must still give an exact result. Test
+16/17 conjuncts and 64/65 positive IN members around the current native
+Int32/Int64 hint limits. Include DATE bounds, exact decimal scales,
+binary string order, NULLs, truncation, unsupported casts and corrupt
+statistics. A skipped page inside an already issued range saves no GET.
+
+=== Admission, feedback and rollback
+
+Start with one worker for small reads. Derive the upper bound from
+disjoint work, CPU, tenant share, available IO credits and free bytes
+after shared build, reader, result and drain reserves divided by measured
+worker demand. If zero fits, queue, spill where supported or refuse.
+Use local bounded queues, byte backpressure and grant-scoped work
+stealing. Never rescan a whole table in each split. Verify exact coverage
+per occurrence and retry. Preserve ties, peers, outer unmatched rows,
+multiplicity, NULL-aware anti semantics and decimal overflow across
+gather, ordered merge, hash exchange and spill.
+
+The ordinary route cost model has persistent advisory estimates. The
+published handler returns before that selection. Its dynamic join index
+responds to this build, with no historical learning demonstrated. The
+eligible join reorder rule tracks up to 16 inputs with row estimates and
+a Boolean filter indicator. Record distinct counts, overlap, selectivity
+and skew, including skipped rewrites. Test at 15/16/17 inputs.
+
+Extend existing advisors behind deterministic feasibility gates. Record
+latency, CPU, bytes, requests and memory separately, with sample count,
+dispersion, host class, cache warmth and policy version. Use time decay
+and coarser estimates for sparse evidence. Exclude incomplete attempts
+from learning, but include timeouts and failures in policy evaluation.
+Keep price schedules outside the engine. Hold out whole template families
+across dialects and scales in a later time window. Require frozen shadow
+predictions, predefined non-inferiority bounds and isolated canaries.
+Disable and roll back independently on any new wrong answer, privilege
+failure, hidden fallback, missing evidence, or budget regression.
+
 [[layers]]
 == Separate the building blocks
 
