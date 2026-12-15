@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import Counter
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,8 +76,9 @@ def objects(core, tmp, *, wide=False, bounded=False):
 
 
 def exercise(core, tmp, policy):
-    pinned = policy in ("pinned-rest", "pinned-native")
-    native = policy == "pinned-native"
+    shared = policy == "shared"
+    native = shared or policy == "pinned-native"
+    pinned = native or policy == "pinned-rest"
     wide = policy in ("prefix", "wide-default")
     vector, base, other = objects(core, tmp, wide=wide, bounded=pinned)
     tags_by_path = dict.fromkeys(DATA, SHARED_TAG)
@@ -87,6 +89,7 @@ def exercise(core, tmp, policy):
     observed = []
     manifests = []
     traffic = []
+    stalled = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -108,7 +111,7 @@ def exercise(core, tmp, policy):
                     {"metadata-location": ROOT + "/metadata/v1.metadata.json"}
                 ).encode()
             elif self.path in base:
-                scenario = scenarios[len(observed) - 1]
+                scenario = "A" if shared else scenarios[len(observed) - 1]
                 store = other if self.server.server_port == port_b else base
                 if scenario in ("replacement", "bad-206") and self.path == DATA[0]:
                     store = other
@@ -163,6 +166,19 @@ def exercise(core, tmp, policy):
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
             if self.command == "GET":
+                # The fifth admission of each pass is a warm read. Stop
+                # after headers and before the first validation byte.
+                if (shared and len(observed) in (5, 12)
+                        and self.path in DATA and len(observed[-1]) == 1):
+                    arm = len(stalled)
+                    stalled.append((self.path, request))
+                    (tmp / f"waiting-{arm}").touch(exist_ok=False)
+                    deadline = time.monotonic() + 15
+                    while not (tmp / f"release-{arm}").exists():
+                        if time.monotonic() >= deadline:
+                            self.close_connection = True
+                            return
+                        time.sleep(0.005)
                 if (
                     self.path == DATA[0]
                     and scenario == "interrupted"
@@ -241,7 +257,9 @@ def exercise(core, tmp, policy):
         ThreadingHTTPServer(("127.0.0.1", 0), Handler) as b,
     ):
         port_a, port_b = a.server_port, b.server_port
-        if pinned:
+        if shared:
+            add("A", "cold")
+        elif pinned:
             add("replacement", "error", inventory="fill")
             add("A", "cold", inventory="hit")
             add("A", "warm")
@@ -335,19 +353,40 @@ def exercise(core, tmp, policy):
         for server in (a, b):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            test = ("shared::competing_grants" if shared else
+                    "independent_operators_revalidate_cached_files")
             summary = subprocess.run(
-                command + ["independent_operators_revalidate_cached_files"],
+                command + [test],
                 check=True, stdout=subprocess.PIPE, text=True, env=environment,
+                timeout=90 if shared else None,
             )
         finally:
             a.shutdown()
             b.shutdown()
-    assert len(observed) == len(checks), (len(observed), len(checks))
     meters = [
         list(map(int, row.split(",")[1:]))
         for row in summary.stdout.splitlines()
         if row.startswith("meter,")
     ]
+    if shared:
+        # Each admission is serialized at the origin. A stream can remain
+        # open while another reads. A busy and a denied attempt do no IO.
+        assert len(traffic) == len(observed) == len(meters) == 14, (traffic, meters)
+        for i, (calls, meter) in enumerate(zip(traffic, meters, strict=True)):
+            assert meter == [i, calls["whole"], calls["range"], 0, calls.total()]
+        for events in observed:
+            for path, span, tag, status in events:
+                assert span and tag == tags_by_path[path] and status == 206
+        assert stalled == [(DATA[0], probe)] * 2, stalled
+        for offset in (0, 7):
+            assert not observed[offset], "cancelled before first pull"
+            assert observed[offset + 5] == [(DATA[0], probe, tags_by_path[DATA[0]], 206)]
+            assert sorted(observed[offset + 6]) == sorted(
+                (path, probe, tags_by_path[path], 206) for path in DATA
+            )
+        print("shared: batch and byte limits, 14 admissions, 4 refusals before IO")
+        return
+    assert len(observed) == len(checks), (len(observed), len(checks))
     expected_meters = []
     seen = iter(traffic)
     for i, case in enumerate(cases):
@@ -431,7 +470,8 @@ def exercise(core, tmp, policy):
 
 if __name__ == "__main__":
     tiers = ["hot", "pressure", "spill", "wide-default", "small-prefix", "prefix"]
-    tiers.extend(["pinned-rest", "pinned-native"])
-    for policy in tiers if "--tiers" in sys.argv else ["hot"]:
+    tiers.extend(["pinned-rest", "pinned-native", "shared"])
+    policies = tiers if "--tiers" in sys.argv else ["hot"]
+    for policy in ["shared"] if "--shared" in sys.argv else policies:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(sys.argv[1]).resolve(), Path(tmp), policy)

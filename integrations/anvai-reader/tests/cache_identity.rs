@@ -1,4 +1,7 @@
 //! Run via cache_identity.py against generated loopback REST/S3 fixtures.
+#[path = "cache_identity/shared.rs"]
+mod shared;
+
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt, executor::block_on, stream};
@@ -20,7 +23,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Proof {
     tags: std::collections::BTreeMap<String, String>,
     generation: i64,
@@ -29,7 +32,7 @@ struct Proof {
     witness: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Attempt {
     name: String,
     owner: String,
@@ -96,6 +99,7 @@ fn source(
     meter: S3RequestMeter,
     grants: Arc<AtomicUsize>,
     resolutions: Arc<AtomicUsize>,
+    mut control: Option<shared::Control>,
 ) -> AnvaiReaderScan {
     let direct = case.profile == "direct-s3";
     let endpoint = format!("http://127.0.0.1:{}", case.garage_port);
@@ -127,9 +131,15 @@ fn source(
                 access_key_id: "fixture".into(),
                 secret_access_key: "fixture-secret".into(),
             };
+            let on_open = control.as_mut().and_then(|c| c.on_open.take());
             let grant = || {
                 let n = grants.fetch_add(1, Ordering::Relaxed) + 1;
-                if case.name == "grant-denied" || (case.name == "grant-revoked" && n > 1) {
+                if control
+                    .as_ref()
+                    .is_some_and(|c| !c.live.load(Ordering::Acquire))
+                    || case.name == "grant-denied"
+                    || (case.name == "grant-revoked" && n > 1)
+                {
                     return Err(VisibleReadError::PermissionDenied("fixture".into()));
                 }
                 Ok(RunAccess::Direct {
@@ -149,7 +159,7 @@ fn source(
                     reference: "main",
                     table_uuid: case.table_uuid.parse().unwrap(),
                 };
-                return host.s3(
+                let result = host.s3(
                     S3RunBinding {
                         table: &table,
                         enrollment,
@@ -161,8 +171,16 @@ fn source(
                         resolutions.fetch_add(1, Ordering::Relaxed);
                         Ok(format!("{}/metadata/v1.metadata.json", case.root))
                     },
-                    || {},
+                    || {
+                        if let Some(hook) = on_open {
+                            hook();
+                        }
+                    },
                 );
+                if let Some(c) = control {
+                    let _ = c.finished.send(shared::Outcome::classify(&result));
+                }
+                return result;
             }
             let table = PublishedTable::new(
                 PublishedTableConfig {
@@ -289,6 +307,7 @@ fn independent_operators_revalidate_cached_files() {
             meter.clone(),
             grants.clone(),
             resolutions.clone(),
+            None,
         )
         .with_reader_admission(if name == "busy" { &full } else { &pool });
         let completion = op.completion();

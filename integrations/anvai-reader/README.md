@@ -319,6 +319,47 @@ conditional failure on an equal-size replacement, an HTTP 206 response
 with an unexpected validator, provider refusal and independent recovery
 of the affected file.
 
+### Shared reader admission
+
+Run `python3 tests/cache_identity.py /path/to/pgdatalake --shared` from
+this directory. Use the reader checkout identified by the lock file.
+The catalog cache profile below includes this control. It exercises
+the native pipeline against a two-file Iceberg fixture on loopback.
+Operators share the same pinned assignment, inventory and range caches.
+Each has an independent grant callback, request meter and completion
+handle. These operators run in a single reader test process.
+It does not establish SQL tenant isolation or queue fairness.
+
+Both passes share two stream slots. The first limits retention to one
+batch and measures the bytes held by a one-element Arrow slice. The
+second allows two batches but caps retained bytes at that measurement.
+This distinguishes byte exhaustion from an occupied batch slot.
+
+| Condition | Required outcome |
+|---|---|
+| Two live streams | A third fails before resolution or provider IO. |
+| Consumer keeps a slice after stopping | The stream slot returns immediately after worker shutdown. The slice keeps its reservation until the last drop. |
+| One worker paused after admission | A sibling drains both files once capacity returns. The paused worker can be cancelled without producing EOF. |
+| First warm validation response paused after headers | Revoke the grant in one pass. In the other, drop demand and require the reader to report an interrupted read before the origin releases the byte. Neither may publish completion. |
+| Grant revoked after a delivered batch | The next pull fails with no new provider IO. A fresh denied attempt also performs no provider IO. |
+| Independent authorized retry | Both files receive conditional validation. All expected values including NULLs survive. All permits return. |
+
+Each pass checks seven admissions and two refusals before IO. The
+fixture serializes provider request groups while stream lifetimes
+overlap. Each pass must record one inventory fill, six hits and no
+invalidations. Request counts must match the fixture log. The byte
+limit accounts for retained output buffers. Cache occupancy, read
+windows and transport abort latency need separate measurements.
+
+For a local Budgeted control, make an isolated copy and apply
+`with_read_window_growth(ReadWindowGrowth::Budgeted)` to the existing
+read options immediately after `with_integer_pruning` in `NativeRun::begin`.
+Keep the reader revision and lock identical. Use separate, fresh
+`CARGO_TARGET_DIR` paths for the two builds. The small fixture checks
+lifecycle behavior under both settings. It cannot prove growth occurred.
+
+### Full catalog cache profile
+
 For the CI profile run `python3 tests/fixture.py --catalog-cache` on
 Linux with a disk-backed TMPDIR and at least 1 GiB of free headroom.
 The test locates the exact Cargo checkout. In addition to the memory
