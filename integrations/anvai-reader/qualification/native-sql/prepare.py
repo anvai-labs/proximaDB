@@ -119,13 +119,27 @@ def ensure(path, data):
         write_json(path, data)
 
 
-def prepare(corpus, root, family, scale):
+def check_reference_dependencies():
+    requirements = Path(__file__).with_name("requirements.txt")
+    pins = set(requirements.read_text(encoding="utf-8").splitlines())
+    versions = {
+        "duckdb": duckdb.__version__,
+        "pyarrow": pyarrow.__version__,
+        "pyiceberg[sql-sqlite]": pyiceberg.__version__,
+    }
+    for name, installed in versions.items():
+        require(
+            f"{name}=={installed}" in pins,
+            f"{name} {installed} does not match requirements.txt",
+        )
     require(
-        duckdb.__version__ == sql_corpus.DUCKDB
-        and pyiceberg.__version__ == "0.10.0"
-        and pyarrow.__version__ == "20.0.0",
-        "use the pinned reference dependencies",
+        duckdb.__version__ == sql_corpus.DUCKDB,
+        f"the SQL corpus requires DuckDB {sql_corpus.DUCKDB}",
     )
+
+
+def prepare(corpus, root, family, scale):
+    check_reference_dependencies()
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     ensure(root / "statements.json", locked_sql(corpus, family))

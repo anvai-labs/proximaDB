@@ -2,15 +2,29 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import duckdb
 from pyiceberg.catalog.memory import InMemoryCatalog
 
 from derive_fee import snapshot_rows
-from prepare import publish, check_counts, signature
+from prepare import check_counts, check_reference_dependencies, prepare, publish, signature
 
 
 class PrepareTest(unittest.TestCase):
+    def test_installed_reference_dependencies_match_the_generator(self):
+        check_reference_dependencies()
+
+    def test_prepare_rejects_an_unpinned_pyarrow_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fixture"
+            with patch("prepare.pyarrow.__version__", "0.0.0"):
+                with self.assertRaisesRegex(
+                    ValueError, "pyarrow 0[.]0[.]0 does not match requirements[.]txt"
+                ):
+                    prepare(Path(tmp) / "corpus", root, "tpch", 1)
+            self.assertFalse(root.exists())
+
     def test_publish_pins_a_local_immutable_snapshot_and_decimal_type(self):
         with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as db:
             base = Path(tmp)
