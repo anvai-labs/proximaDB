@@ -26,7 +26,7 @@ class CollectionV2Summary:
         dimension (int): Vector dimension
         engine (str): Storage engine
         proxima_record_enabled (bool): Whether ProximaRecord is enabled
-        record_count (int | None | Unset): Record count (if include_stats is true)
+        record_count (int | None | Unset): Last recorded count when include_stats is true and a count is available.
     """
 
     collection_id: str

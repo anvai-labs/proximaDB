@@ -357,18 +357,46 @@ impl<'a> CollectionHandle<'a> {
     /// Get collection info
     #[cfg(feature = "client")]
     pub async fn info(&self) -> Result<CollectionInfo> {
+        self.read_info().await
+    }
+
+    #[cfg(feature = "client")]
+    async fn read_info<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         let client = self.client.expect("Client reference required");
         let url = format!("{}/api/v2/collections/{}", client.url(), self.name);
         client.get(&url).await
     }
 
-    /// Get vector count
+    /// Get the last recorded vector count. Returns an error when the server
+    /// reports that the count is unavailable.
     #[cfg(feature = "client")]
     pub async fn count(&self) -> Result<u64> {
-        let info = self.info().await?;
+        self.recorded_count().await?.ok_or_else(|| {
+            ProximaError::Internal(format!(
+                "server did not report a record count for collection '{}'",
+                self.name
+            ))
+        })
+    }
+
+    /// Get the last recorded vector count, or `None` when unavailable.
+    #[cfg(feature = "client")]
+    pub async fn recorded_count(&self) -> Result<Option<u64>> {
+        #[derive(Deserialize)]
+        struct CountStats {
+            record_count: Option<u64>,
+        }
+
+        #[derive(Deserialize)]
+        struct CountInfo {
+            #[serde(alias = "record_count")]
+            vector_count: Option<u64>,
+            stats: Option<CountStats>,
+        }
+
+        let info: CountInfo = self.read_info().await?;
         Ok(info
             .stats
-            .as_ref()
             .map_or(info.vector_count, |stats| stats.record_count))
     }
 
@@ -573,8 +601,8 @@ pub struct CollectionInfo {
 /// v2 collection statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionStats {
-    /// Total number of records.
-    #[serde(default)]
+    /// Last recorded count. An unknown count decodes to zero in this legacy DTO.
+    #[serde(default, deserialize_with = "crate::serde_compat::null_as_default")]
     pub record_count: u64,
     /// Total storage size in bytes.
     #[serde(default)]

@@ -590,8 +590,8 @@ pub struct CollectionInfo {
 /// v2 collection statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionStats {
-    /// Total number of records.
-    #[serde(default)]
+    /// Last recorded count. An unknown count decodes to zero in this legacy DTO.
+    #[serde(default, deserialize_with = "crate::serde_compat::null_as_default")]
     pub record_count: u64,
     /// Total storage size in bytes.
     #[serde(default)]

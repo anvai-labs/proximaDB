@@ -158,7 +158,7 @@ impl ServerProcess {
         Ok(())
     }
 
-    /// SIGTERM + wait — clean shutdown for the verification server.
+    /// SIGINT and wait for the server to drain.
     fn graceful(mut self) -> anyhow::Result<()> {
         let status = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
@@ -183,8 +183,16 @@ impl ServerProcess {
     }
 }
 
-/// Create a dim-8 SST collection. Idempotent semantics are not required — the
-/// collection name is unique per test invocation.
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Create a dim-8 SST collection.
 async fn create_collection(base: &str, collection: &str) -> anyhow::Result<()> {
     let http = Client::builder()
         .no_proxy()
@@ -288,6 +296,7 @@ async fn assert_records_readable(
             "{phase}: point read for {id} returned the wrong record: {body}"
         );
     }
+
     Ok(())
 }
 
@@ -386,6 +395,66 @@ async fn perbatch_fsync_survives_sigkill_rpo_zero() -> anyhow::Result<()> {
     )
     .await?;
 
+    restarted.graceful()?;
+    Ok(())
+}
+
+/// Collection creation seeds a count, but flush can persist the data and
+/// update storage bytes without observing the live cardinality (#1527).
+#[tokio::test]
+async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = format!("file://{}", temp.path().join("storage").display());
+    let data = temp.path().join("server_data");
+    let config = temp.path().join("server.toml");
+    let collection = "flushed_count";
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    create_collection(&server.base_url, collection).await?;
+    insert_batch(
+        &server.base_url,
+        collection,
+        0,
+        &[("flushed-0".to_string(), vec![0.5; 8])],
+    )
+    .await?;
+    server.graceful()?;
+
+    let restarted = ServerProcess::start(&root, &data, &config).await?;
+    let base = &restarted.base_url;
+    assert_records_readable(base, collection, "post-drain restart", &["flushed-0"]).await?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let details: Value = client
+        .get(format!("{base}/api/v2/collections/{collection}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        details["stats"]["storage_size_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0),
+        "restart must observe the flushed segment before checking its count: {details}"
+    );
+    let list: Value = client
+        .get(format!("{base}/api/v2/collections?include_stats=true"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let listed_count = list["collections"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["name"].as_str() == Some(collection))
+        })
+        .and_then(|row| row.get("record_count"));
+    assert_eq!(details["stats"].get("record_count"), Some(&Value::Null));
+    assert_eq!(listed_count, Some(&Value::Null));
     restarted.graceful()?;
     Ok(())
 }
