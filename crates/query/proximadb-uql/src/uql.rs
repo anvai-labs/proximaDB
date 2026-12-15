@@ -297,7 +297,24 @@ pub struct UQLParser {
     tokens: Vec<Token>,
     /// Current position
     pos: usize,
+    recursion: usize,
 }
+
+const MAX_UQL_BYTES: usize = 1024 * 1024;
+const MAX_UQL_TOKENS: usize = 32 * 1024;
+const MAX_UQL_RECURSION: usize = 128;
+
+/// A UQL request exceeded its lexer or parser budget.
+#[derive(Debug)]
+pub struct UqlResourceLimit;
+
+impl std::fmt::Display for UqlResourceLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UQL query exceeds its byte, token or nesting limit")
+    }
+}
+
+impl std::error::Error for UqlResourceLimit {}
 
 /// Token types
 #[derive(Debug, Clone, PartialEq)]
@@ -392,11 +409,15 @@ impl UQLParser {
         Self {
             tokens: vec![],
             pos: 0,
+            recursion: 0,
         }
     }
 
     /// Parse a UQL query string into a statement
     pub fn parse(&mut self, query: &str) -> Result<UQLStatement> {
+        if query.len() > MAX_UQL_BYTES {
+            return Err(UqlResourceLimit.into());
+        }
         self.tokens = self.tokenize(query)?;
         self.pos = 0;
 
@@ -413,6 +434,16 @@ impl UQLParser {
         }
 
         Ok(stmt)
+    }
+
+    fn parse_nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.recursion >= MAX_UQL_RECURSION {
+            return Err(UqlResourceLimit.into());
+        }
+        self.recursion += 1;
+        let parsed = parse(self);
+        self.recursion -= 1;
+        parsed
     }
 
     /// Parse a UQL query and convert to MultiModelQuery
@@ -448,6 +479,9 @@ impl UQLParser {
                 continue;
             }
 
+            if tokens.len() >= MAX_UQL_TOKENS {
+                return Err(UqlResourceLimit.into());
+            }
             // Single character tokens
             match c {
                 '*' => {
@@ -701,7 +735,7 @@ impl UQLParser {
         match self.current() {
             Token::Explain => {
                 self.advance();
-                let inner = self.parse_statement()?;
+                let inner = self.parse_nested(Self::parse_statement)?;
                 Ok(UQLStatement::Explain(Box::new(inner)))
             }
             Token::Select => {
@@ -1045,7 +1079,7 @@ impl UQLParser {
         // Check for NOT
         if self.current() == Token::Not {
             self.advance();
-            let inner = self.parse_condition()?;
+            let inner = self.parse_nested(Self::parse_condition)?;
             return Ok(Condition::Not(Box::new(inner)));
         }
 
@@ -1053,7 +1087,7 @@ impl UQLParser {
         if self.current() == Token::Exists {
             self.advance();
             self.expect(Token::LParen)?;
-            let subquery = self.parse_select()?;
+            let subquery = self.parse_nested(Self::parse_select)?;
             self.expect(Token::RParen)?;
             return Ok(Condition::Exists(Box::new(subquery)));
         }
@@ -1061,7 +1095,7 @@ impl UQLParser {
         // Check for parenthesized conditions
         if self.current() == Token::LParen {
             self.advance();
-            let where_clause = self.parse_where()?;
+            let where_clause = self.parse_nested(Self::parse_where)?;
             self.expect(Token::RParen)?;
             return Ok(Condition::Nested {
                 conditions: where_clause.conditions,
@@ -1303,7 +1337,7 @@ impl UQLParser {
                 // Parse array of values
                 let mut values = vec![];
                 loop {
-                    values.push(self.parse_value()?);
+                    values.push(self.parse_nested(Self::parse_value)?);
                     if self.current() != Token::Comma {
                         break;
                     }
@@ -1776,6 +1810,23 @@ impl Default for UQLParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursion_refusal_releases_the_parser_budget() {
+        let mut parser = UQLParser::new();
+        parser.recursion = MAX_UQL_RECURSION - 1;
+        assert!(
+            parser
+                .parse("EXPLAIN EXPLAIN SELECT * FROM vectors.products")
+                .unwrap_err()
+                .is::<UqlResourceLimit>()
+        );
+        assert!(
+            parser
+                .parse("EXPLAIN SELECT * FROM vectors.products")
+                .is_ok()
+        );
+    }
 
     #[test]
     fn test_tokenize_simple_select() -> Result<()> {

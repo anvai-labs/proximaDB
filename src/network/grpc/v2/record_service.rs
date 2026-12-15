@@ -2502,8 +2502,11 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
         )
         .await
         .map_err(|e| {
-            // A DML lock conflict → ABORTED (retryable); other errors → INTERNAL.
-            if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
+            if let Some(admission) =
+                e.downcast_ref::<crate::query::sql_frontend::admission::SqlAdmissionError>()
+            {
+                Status::invalid_argument(format!("{admission} (SQLSTATE {})", admission.sqlstate()))
+            } else if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
                 let msg = match holder {
                     Some(h) => format!("DML lock conflict on {resource} held by {h}"),
                     None => format!("DML lock conflict on {resource}"),

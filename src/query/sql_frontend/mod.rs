@@ -1,5 +1,6 @@
 //! SQL frontend module - converts external SQL to internal AST
 
+pub(crate) mod admission;
 pub mod lowering;
 pub mod parser;
 

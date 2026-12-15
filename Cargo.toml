@@ -575,7 +575,7 @@ hyper = "1.0"  # Unified with tonic 0.14 / axum 0.8
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }  # Utilities for hyper 1.x (tonic compatibility)
 http-body-util = "0.1"  # Body utilities for http 1.x (tonic compatibility)
 tower = { version = "0.5", features = ["limit"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-full", "decompression-full", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-full", "decompression-full", "timeout", "limit"] }
 url = "2.4"
 reqwest.workspace = true
 lettre = "0.11"  # Email sending for alert notifications

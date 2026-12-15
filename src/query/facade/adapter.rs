@@ -765,6 +765,7 @@ impl QueryFacadeAdapter {
             >,
         >,
     ) -> anyhow::Result<proximadb_runtime::SqlExecutionResult> {
+        crate::query::sql_frontend::admission::tokenize_admitted(&query)?;
         // The statement runs in the caller's scope: its tenant when the
         // identity carries one (collections resolve within it), else the
         // scope already in force. The full identity also reaches federated
@@ -1001,7 +1002,12 @@ impl QueryFacadeAdapter {
 /// its own: an engine failure the pipeline classified carries its SQLSTATE in
 /// front of its message (`relational_pipeline::coded_error`); name both.
 pub(crate) fn relational_failure(message: &str) -> anyhow::Error {
+    use crate::query::sql_frontend::admission::{STATEMENT_TOO_COMPLEX, SqlAdmissionError};
+
     match crate::network::postgres::relational_pipeline::split_coded_error(message) {
+        Some((STATEMENT_TOO_COMPLEX, message)) => {
+            SqlAdmissionError::ExecutionLimit(message.to_string()).into()
+        }
         Some((code, message)) => {
             anyhow!("Relational query execution failed: {message} (SQLSTATE {code})")
         }

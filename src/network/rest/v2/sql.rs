@@ -16,10 +16,13 @@ use uuid::Uuid;
 
 use crate::errors::{ApiError, ApiResult};
 use crate::network::rest::canonical::handlers::AppState;
+use crate::query::sql_frontend::admission::{MAX_SQL_BYTES, SqlAdmissionError};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
-const MAX_QUERY_BYTES: usize = 1024 * 1024;
+// One JSON-escaped query plus room for the request envelope. A single SQL
+// byte can take six JSON bytes when escaped as a Unicode sequence.
+pub(super) const MAX_SQL_BODY_BYTES: usize = 6 * MAX_SQL_BYTES + 64 * 1024;
 
 /// One SQL statement executed through the shared SQL authority.
 ///
@@ -85,27 +88,13 @@ fn validate_request(request: &SqlRequest) -> ApiResult<u64> {
             "SQL query cannot be empty".to_string(),
         ));
     }
-    if request.query.len() > MAX_QUERY_BYTES {
-        return Err(ApiError::InvalidArgument(format!(
-            "SQL query exceeds the {MAX_QUERY_BYTES}-byte limit"
-        )));
-    }
-    // A SELECT without FROM past pgwire's bounds is refused before the
-    // statement is parsed to count its statements. That parse builds a tree as
-    // deep as the statement is long, and dropping one overflowed a worker's
-    // stack within the cap above. The answer is the one the authority gives a
-    // shorter statement past the same bounds.
-    if let Some(message) =
-        crate::network::postgres::relational_pipeline::from_less_select_is_too_complex(
-            &request.query,
-        )
-    {
-        return Err(map_execution_error(
-            crate::query::facade::adapter::relational_failure(&message),
-        ));
-    }
-    crate::query::sql_frontend::validate_single_statement(&request.query)
-        .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
+    crate::query::sql_frontend::validate_single_statement(&request.query).map_err(|error| {
+        let message = match error.downcast_ref::<SqlAdmissionError>() {
+            Some(admission) => format!("{admission} (SQLSTATE {})", admission.sqlstate()),
+            None => error.to_string(),
+        };
+        ApiError::InvalidArgument(message)
+    })?;
 
     let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
@@ -117,7 +106,9 @@ fn validate_request(request: &SqlRequest) -> ApiResult<u64> {
 }
 
 fn map_execution_error(error: anyhow::Error) -> ApiError {
-    if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&error) {
+    if let Some(error) = error.downcast_ref::<SqlAdmissionError>() {
+        ApiError::InvalidArgument(format!("{error} (SQLSTATE {})", error.sqlstate()))
+    } else if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&error) {
         let message = match holder {
             Some(holder) => format!("resource {resource} is held by {holder}"),
             None => format!("resource {resource} is locked"),
@@ -180,6 +171,7 @@ pub(crate) fn relational_violation_to_api_error(
         (status = 403, description = "Insufficient privilege (SQLSTATE 42501, e.g. a row-level-security denial).", body = crate::network::rest::openapi::ErrorResponse),
         (status = 408, description = "Query deadline exceeded.", body = crate::network::rest::openapi::ErrorResponse),
         (status = 409, description = "Write lock conflict, or an integrity / cardinality violation (SQLSTATE class 23 / 21).", body = crate::network::rest::openapi::ErrorResponse),
+        (status = 413, description = "SQL request body exceeds the JSON envelope limit."),
         (status = 500, description = "SQL execution failure.", body = crate::network::rest::openapi::ErrorResponse),
     ),
 )]

@@ -393,7 +393,7 @@ fn substitute_placeholders_handles_two_digit_indices() {
     // The old ordered str::replace turned "$10" into "<val1>0"; verify each
     // placeholder is matched by its full digit run.
     let rendered: Vec<Option<String>> = (1..=12).map(|n| Some(format!("v{n}"))).collect();
-    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]);
+    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]).unwrap();
     assert_eq!(out, "a='v1' b='v10' c='v11' d='v2' e='v12'");
 }
 
@@ -401,11 +401,11 @@ fn substitute_placeholders_handles_two_digit_indices() {
 fn substitute_placeholders_null_and_escaping_and_literals() {
     let rendered = vec![None, Some("O'Brien".to_string())];
     // $1 -> NULL (unquoted); $2 -> quoted with '' escaping.
-    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]);
+    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]).unwrap();
     assert_eq!(out, "x=NULL, y='O''Brien'");
 
     // A `$1` inside a single-quoted string literal must NOT be substituted.
-    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]);
+    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]).unwrap();
     assert_eq!(out2, "SELECT '$1', 'O''Brien'");
 
     // A substituted value that itself contains `$2` is not re-substituted.
@@ -413,7 +413,7 @@ fn substitute_placeholders_null_and_escaping_and_literals() {
         Some("has $2 inside".to_string()),
         Some("second".to_string()),
     ];
-    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]);
+    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]).unwrap();
     assert_eq!(out3, "'has $2 inside' | 'second'");
 }
 
@@ -2281,11 +2281,11 @@ fn a_token_is_located_after_newlines_and_wide_characters() {
     let one = vec![Some("42".to_string())];
     let cast = vec![Some("INTEGER")];
     assert_eq!(
-        substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast),
+        substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast).unwrap(),
         "SELECT 'héllo wörld — ✓', CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]),
+        substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]).unwrap(),
         "INSERT INTO t\nVALUES\n('a;\nb', '42')"
     );
     assert_eq!(
@@ -2578,19 +2578,19 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     let one = vec![Some("42".to_string())];
     let int_cast = vec![Some("INTEGER")];
     assert_eq!(
-        substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast),
+        substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast).unwrap(),
         "SELECT $$price $1$$, CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast),
+        substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast).unwrap(),
         "SELECT E'it\\'s $1', CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast),
+        substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast).unwrap(),
         "SELECT -- don't\n CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast),
+        substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast).unwrap(),
         "SELECT CAST('42' AS INTEGER) AS \"$1\""
     );
 }
