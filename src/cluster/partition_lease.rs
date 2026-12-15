@@ -2246,12 +2246,12 @@ impl PartitionLeaseStore {
         key: &ResourceKey,
         holder_pod: &str,
         generation: u64,
-        now_ms: i64,
         lease_ms: i64,
+        clock: impl Fn() -> i64,
     ) -> Result<bool> {
         let committer = self.committer_for_key(key)?;
         let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
-        let matches = |lease: &PartitionLease| {
+        let matches = |lease: &PartitionLease, now_ms| {
             lease.holder_pod == holder_pod
                 && lease.generation == generation
                 && !lease.released
@@ -2261,7 +2261,8 @@ impl PartitionLeaseStore {
         else {
             return Ok(false);
         };
-        if !matches(&lease) {
+        let now_ms = clock();
+        if !matches(&lease, now_ms) {
             return Ok(false);
         }
         lease.expires_at_ms = lease.expires_at_ms.max(now_ms.saturating_add(lease_ms));
@@ -2277,7 +2278,7 @@ impl PartitionLeaseStore {
             }
             CommitOutcome::Conflict { .. } => Ok(Self::read_with_committer(&committer, &key_desc)
                 .await?
-                .is_some_and(|(_, latest)| matches(&latest))),
+                .is_some_and(|(_, latest)| matches(&latest, clock()))),
         }
     }
 
@@ -2780,13 +2781,24 @@ impl PartitionLeaseManager {
     }
 
     fn track_dml_lease(&self, key: &ResourceKey, lease: &PartitionLease) {
-        self.held_resource_keys.insert(
-            Self::resource_key_identity(key),
-            HeldResourceLease {
-                key: key.clone(),
-                dml_owner: Some((lease.holder_pod.clone(), lease.generation)),
-            },
-        );
+        let held = HeldResourceLease {
+            key: key.clone(),
+            dml_owner: Some((lease.holder_pod.clone(), lease.generation)),
+        };
+        // A claim can finish post-commit work out of order. Keep the newer
+        // registration when an earlier acquisition resumes.
+        self.held_resource_keys
+            .entry(Self::resource_key_identity(key))
+            .and_modify(|current| {
+                if !current
+                    .dml_owner
+                    .as_ref()
+                    .is_some_and(|(_, generation)| *generation >= lease.generation)
+                {
+                    *current = held.clone();
+                }
+            })
+            .or_insert(held);
     }
 
     /// Explicitly relinquish a generalized resource lease (F7): drop the
@@ -2811,6 +2823,11 @@ impl PartitionLeaseManager {
     /// are renewed from the primary-pod registry; generalized resource leases
     /// are renewed from the full `ResourceKey` registry.
     pub async fn renew_held(&self, now_ms: i64) -> Result<usize> {
+        self.renew_held_with_clock(|| now_ms).await
+    }
+
+    async fn renew_held_with_clock(&self, clock: impl Fn() -> i64) -> Result<usize> {
+        let now_ms = clock();
         let mut still_owned = 0;
         // TD-LEASE-2 (ADR-095 adoption): each authority call is bounded by
         // half the lease — a hung call counts as a renewal failure instead of
@@ -2925,7 +2942,7 @@ impl PartitionLeaseManager {
             let renewal = async {
                 if let Some((holder, generation)) = &held.dml_owner {
                     self.store
-                        .renew_generation(key, holder, *generation, now_ms, ttl_ms)
+                        .renew_generation(key, holder, *generation, ttl_ms, &clock)
                         .await
                 } else {
                     self.store
@@ -3020,7 +3037,7 @@ impl PartitionLeaseManager {
             ticker.tick().await; // consume the immediate first tick
             loop {
                 ticker.tick().await;
-                if let Err(e) = self.renew_held(now_unix_ms()).await {
+                if let Err(e) = self.renew_held_with_clock(now_unix_ms).await {
                     tracing::warn!(error = %e, "partition-lease renew loop pass failed");
                 }
             }
@@ -4647,6 +4664,8 @@ mod tests {
 
     #[tokio::test]
     async fn dml_renewal_cannot_reclaim_an_expired_generation() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let backing = shared_backing();
         let manager = Arc::new(test_manager(&backing, "owner"));
         let lock_service = DmlLockService::new(manager.clone(), "owner");
@@ -4662,7 +4681,19 @@ mod tests {
             anyhow::bail!("initial lock was not acquired");
         };
 
-        assert_eq!(manager.renew_held(lease.expires_at_ms).await?, 0);
+        // Start the pass just before expiry and reach the durable check at
+        // expiry. A pass-wide timestamp would incorrectly extend the lease.
+        let observations = AtomicUsize::new(0);
+        let renewed = manager
+            .renew_held_with_clock(|| {
+                if observations.fetch_add(1, Ordering::Relaxed) == 0 {
+                    lease.expires_at_ms - 1
+                } else {
+                    lease.expires_at_ms
+                }
+            })
+            .await?;
+        assert_eq!(renewed, 0);
         let (_, stored) = manager.store.read_key(&key).await?.context("DML lease")?;
         assert_eq!(stored, lease);
 
@@ -4681,7 +4712,7 @@ mod tests {
         assert!(
             !manager
                 .store
-                .renew_generation(&key, "owner", lease.generation, now_ms + 1, 10_000)
+                .renew_generation(&key, "owner", lease.generation, 10_000, || now_ms + 1)
                 .await?
         );
         let (_, stored) = manager
@@ -4690,6 +4721,17 @@ mod tests {
             .await?
             .context("new DML lease")?;
         assert_eq!(stored, next);
+
+        manager.track_dml_lease(&key, &next);
+        manager.track_dml_lease(&key, &lease);
+        assert_eq!(manager.renew_held(now_ms + 2).await?, 1);
+        let (_, renewed) = manager
+            .store
+            .read_key(&key)
+            .await?
+            .context("renewed DML lease")?;
+        assert_eq!(renewed.generation, next.generation);
+        assert!(renewed.expires_at_ms > next.expires_at_ms);
         Ok(())
     }
 
