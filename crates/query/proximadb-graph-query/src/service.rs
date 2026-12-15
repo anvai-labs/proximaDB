@@ -30,6 +30,85 @@ pub trait GraphQueryReadService: Send + Sync {
         graph_id: &str,
         query: EdgeQuery,
     ) -> GraphQueryResult<Vec<Arc<Edge>>>;
+
+    /// Single-pass bounded BFS reachability traversal from `start_node_id`
+    /// along outgoing edges matching `edge_type` up to `max_depth` hops.
+    ///
+    /// Returns each reachable `(node_id, shortest_depth)` with
+    /// `1 <= shortest_depth <= max_depth` in BFS level order. The default
+    /// implementation performs ONE visited-set-bounded BFS pass over
+    /// `get_node` + `query_edges` (O(V + E) total, expanding each node at
+    /// most once) rather than repeating depth `1..=k` passes.
+    async fn traverse_reachable_with_depths(
+        &self,
+        graph_id: &str,
+        start_node_id: &str,
+        edge_type: &str,
+        max_depth: u32,
+    ) -> GraphQueryResult<Vec<(String, u32)>> {
+        traverse_reachable_with_depths_default(self, graph_id, start_node_id, edge_type, max_depth)
+            .await
+    }
+}
+
+/// Default single-pass bounded BFS reachability implementation for
+/// [`GraphQueryReadService::traverse_reachable_with_depths`].
+pub async fn traverse_reachable_with_depths_default<S: GraphQueryReadService + ?Sized>(
+    service: &S,
+    graph_id: &str,
+    start_node_id: &str,
+    edge_type: &str,
+    max_depth: u32,
+) -> GraphQueryResult<Vec<(String, u32)>> {
+    if max_depth == 0 || start_node_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(start_node) = service.get_node(graph_id, start_node_id).await? else {
+        return Ok(Vec::new());
+    };
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    visited.insert(start_node.id.clone());
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut results: Vec<(String, u32)> = Vec::new();
+    let mut frontier: Vec<String> = vec![start_node.id.clone()];
+
+    for depth in 1..=max_depth {
+        let mut next_frontier: Vec<String> = Vec::new();
+        for node_id in &frontier {
+            let query = EdgeQuery {
+                graph_id: graph_id.to_string(),
+                from_node_id: Some(node_id.clone()),
+                to_node_id: None,
+                edge_types: if edge_type.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![edge_type.to_string()]
+                },
+                ..Default::default()
+            };
+            let edges = service.query_edges(graph_id, query).await?;
+            for edge in edges {
+                let adj_id = edge.to_node_id.clone();
+                if adj_id.is_empty() || emitted.contains(&adj_id) {
+                    continue;
+                }
+                let Some(adj_node) = service.get_node(graph_id, &adj_id).await? else {
+                    continue;
+                };
+                if emitted.insert(adj_node.id.clone()) {
+                    results.push((adj_node.id.clone(), depth));
+                }
+                if depth < max_depth && visited.insert(adj_node.id.clone()) {
+                    next_frontier.push(adj_node.id.clone());
+                }
+            }
+        }
+        frontier = next_frontier;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    Ok(results)
 }
 
 /// Narrow async graph-metadata contract for planning and validation.

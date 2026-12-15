@@ -106,7 +106,8 @@ pub mod retention;
 mod snapshot_deletes;
 mod snapshot_history;
 pub use snapshot_deletes::{
-    IcebergSnapshotFiles, IcebergSnapshotPlan, PinnedIcebergSnapshot, SnapshotDeletionVector,
+    DataFileTotals, IcebergSnapshotFiles, IcebergSnapshotPlan, PinnedIcebergSnapshot,
+    SnapshotDeletionVector,
 };
 /// Puffin files: the container of a v3 table's deletion vectors.
 pub mod puffin;

@@ -415,6 +415,9 @@ pub struct WriteAheadLogManager {
     /// DIP-compliant path resolver (optional). When set, this is used for path
     /// resolution; otherwise paths are resolved through the global xCatalog.
     path_resolver: Option<Arc<dyn CollectionPathResolver>>,
+    /// Counter of `unflushed_snapshot` scans performed through this manager
+    /// (TD-DELTASCAN-1 observability & single-scan regression guard).
+    unflushed_snapshot_scans: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Adaptive WriteAheadLogManager Registry with Pool-based Collection Assignment
@@ -1529,6 +1532,7 @@ impl WriteAheadLogManager {
             strategy_type,
             recovery_manager_cache: Arc::new(tokio::sync::RwLock::new(None)),
             path_resolver,
+            unflushed_snapshot_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -2626,6 +2630,13 @@ impl WriteAheadLogManager {
             .await
     }
 
+    /// Total number of `unflushed_snapshot` scans executed through this manager
+    /// (TD-DELTASCAN-1 observability & regression guard).
+    pub fn unflushed_snapshot_scan_count(&self) -> u64 {
+        self.unflushed_snapshot_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// One consistent snapshot of a collection's unflushed batches (Arc-shared
     /// records — no record copies). A search must score AND reconcile from the
     /// SAME snapshot: two separate reads let a write land between them, so a
@@ -2634,6 +2645,8 @@ impl WriteAheadLogManager {
         &self,
         collection_id: &str,
     ) -> Result<Vec<crate::storage::memtable::specialized::wal_behavior::WALVectorBatch>> {
+        self.unflushed_snapshot_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.default_wal_behavior()
             .get_unflushed_batches(collection_id)
             .await
