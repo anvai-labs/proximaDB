@@ -164,10 +164,9 @@ jobs:
       # Keep Rust Build on every Rust input or edit to its own CI definition.
       # Missing self-definition evidence still runs the build on workflow edits.
       rust_build_changes: ${{ steps.filter.outputs.rust_build_changes == 'true' || steps.selfdef.outputs.rust_build_changes == 'true' || (steps.filter.outputs.ci_workflow == 'true' && steps.selfdef.outputs.rust_build_changes != 'false') }}
-      # Comprehensive code-path superset gating the always-required rust-compile
-      # hard gate (skips ONLY on docs/non-code-only diffs). See the `compile:`
-      # filter definition below and the rust-compile job comment.
-      compile: ${{ steps.filter.outputs.compile }}
+      # Compile workspace changes and edits to the compile job itself.
+      # A missing paths-filter output also triggers the required compile.
+      compile: ${{ steps.filter.outputs.compile != 'false' || steps.selfdef.outputs.compile == 'true' || (steps.filter.outputs.ci_workflow == 'true' && steps.selfdef.outputs.compile != 'false') }}
       python: ${{ steps.filter.outputs.python }}
       sdk_docs: ${{ steps.filter.outputs.sdk_docs }}
       ui: ${{ steps.filter.outputs.ui }}
@@ -288,6 +287,9 @@ jobs:
               # etc. and was caught only by the always-required rust-compile gate.
               - 'crates/**'
               - 'apps/**'
+              # The Rust SDK is a workspace member outside crates/ and apps/.
+              - 'clients/rust/{Cargo.toml,build.rs}'
+              - 'clients/rust/{src,tests,benches,examples}/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
@@ -328,6 +330,9 @@ jobs:
               - 'src/**'
               - 'crates/**'
               - 'apps/**'
+              # The Rust SDK is a workspace member outside crates/ and apps/.
+              - 'clients/rust/{Cargo.toml,build.rs}'
+              - 'clients/rust/{src,tests,benches,examples}/**'
               - 'tests/**'
               - 'benches/**'
               # TD-CI-4: the line a5d4833e6 deleted lived HERE (the compile
@@ -891,9 +896,10 @@ jobs:
               --job openapi-spec-drift=openapi_code_changes \
               --job feature-matrix-enterprise-catalogs=enterprise_catalogs_changes \
               --job rust-integration-test-query=query_changes \
-              --job rust-build=rust_build_changes)"; then
+              --job rust-build=rust_build_changes \
+              --job rust-compile=compile)"; then
             echo "::warning::ci_job_definition_changed.py failed; running every path-scoped suite"
-            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes)"
+            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes compile)"
           fi
           echo "$verdicts" | tee -a "$GITHUB_OUTPUT"
 
@@ -2499,11 +2505,14 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
           add-job-id-key: false
       - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: compiler-cache
         with:
           path: /home/runner/.cache/sccache
-          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-${{ runner.os }}-
+          key: sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-
+            sccache-${{ runner.os }}-
 
       - name: Install Dependencies
         run: |
@@ -2518,9 +2527,19 @@ jobs:
         run: cargo check --workspace --lib --bins --tests
 
       - name: sccache stats
+        if: always()
         env:
           SCCACHE_DIR: /home/runner/.cache/sccache
         run: sccache --show-stats || true
+
+      # A develop cache is readable from later PRs. Both compile lanes restore
+      # this shape, but only this job publishes it after a successful build.
+      - uses: actions/cache/save@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.compiler-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /home/runner/.cache/sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # Benches compile — split from the rust-compile matrix to gate on medium_tier
   # (develop→qa+). Benches aren't shipped or run on feat→develop; catching their
@@ -2543,11 +2562,14 @@ jobs:
           save-if: false
           add-job-id-key: false
       - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: compiler-cache
         with:
           path: /home/runner/.cache/sccache
-          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-${{ runner.os }}-
+          key: sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-
+            sccache-${{ runner.os }}-
       - name: Install Dependencies
         run: |
           sudo apt-get update
@@ -2617,6 +2639,11 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Bound parallel Rust compilation
+        # Apply the limit after rust-cache has restored the shared dev-test key.
+        # These jobs link the server and multiple integration test binaries.
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+
       - name: Build All Binaries
         # TD-079 retired the root-crate lint debt 2026-05-28 — no
         # `-A warnings` override needed. Cargo build doesn't fail on
@@ -2631,28 +2658,16 @@ jobs:
       - name: Verify offline catalog migration using the packaged CLI
         run: cargo test --locked -p proximadb-migrate --test rekey_cli
 
-      - name: Verify critical drainer lifecycle (real server)
+      - name: Verify drainer lifecycle, backup/restore and WAL volume (real server)
         env:
           RUST_MIN_STACK: "8388608"
-        # Subprocess isolation is owned by this suite. Reuse the dev server
-        # build; serialize its process fixtures on memory-constrained runners.
-        run: cargo test -p proximadb-server --test drainer_lifecycle_integration_test -- --test-threads=1
-
-      - name: Verify cold backup/restore round trip (real server)
-        env:
-          RUST_MIN_STACK: "8388608"
-        # Backup refuses under a live server (ownership lease), then a stopped
-        # server's roots round-trip byte-identical through wipe + restore.
-        run: cargo test -p proximadb-server --test cold_backup_restore -- --test-threads=1
-
-      - name: Verify the WAL-mode volume check (real server)
-        env:
-          RUST_MIN_STACK: "8388608"
-        # TD-METERDIR-1 step 13: with collection data on an object store and a
-        # declared local_volume WAL mode, the server refuses to start without a
-        # volume that holds the WAL root; the named override boots with a
-        # warning.
-        run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
+        # All three suites spawn the real server. Keep the fixtures serial and
+        # select them together so Cargo resolves their common build once.
+        run: |
+          cargo test --locked -p proximadb-server \
+            --test drainer_lifecycle_integration_test \
+            --test cold_backup_restore \
+            --test wal_mode_volume_check_e2e -- --test-threads=1
 
       - name: Verify acknowledged PerBatch writes survive server SIGKILL
         env:
@@ -4715,20 +4730,12 @@ jobs:
           echo "::error::Promotion PR is stale — refresh from the source branch before merging (else commits are dropped). See the 'Promotion Freshness' job for the missing commits."
           exit 1
 
-      # HARD GATE — workspace lib+bins+tests compile (rust-compile) must pass
-      # whenever it runs. `rust-compile` is gated on the comprehensive `compile`
-      # path filter (a SUPERSET of all code paths), so it is `skipped` ONLY for a
-      # docs/non-code-only diff — safe to let through (nothing to compile).
-      # Therefore block on `failure`/`cancelled` and treat `skipped` (and
-      # `success`) as pass. A matrix job's `result` is 'success' only when BOTH
-      # legs (lib, test) succeed, and 'failure' if either fails. Enforcement uses
-      # GitHub's `needs.<job>.result` expression — NOT a shell-grep of
-      # `toJSON(needs.*.result)`: the historical grep embedded a multi-line JSON
-      # array with unescaped `"` into `results="..."`, which broke bash quoting so
-      # it NEVER matched — `CI Success` silently passed through every failure (it
-      # let the non-compiling develop of #226 merge). Do NOT restore that grep.
+      # A workspace change must produce an actual successful compile. If the
+      # classifier selects no compile, the skipped job is expected.
       - name: Require Rust compile
-        if: ${{ needs.rust-compile.result == 'failure' || needs.rust-compile.result == 'cancelled' }}
+        if: >-
+          (needs.changes.outputs.compile == 'true' && needs.rust-compile.result != 'success') ||
+          (needs.changes.outputs.compile != 'true' && needs.changes.outputs.compile != 'false')
         run: |
           echo "::error::Rust Compile (workspace lib + bins + tests) did not pass — blocking merge."
           {

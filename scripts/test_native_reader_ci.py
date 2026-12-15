@@ -53,7 +53,7 @@ class NativeReaderCITest(unittest.TestCase):
         )
 
     def test_reader_checks_sources_embedded_by_its_inventory(self):
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[1]
         inventory = root / "integrations/anvai-reader/src/inventory.rs"
         literals = re.findall(r'include_str!\("([^"]+)"\)', inventory.read_text(encoding="utf-8"))
         self.assertTrue(literals)

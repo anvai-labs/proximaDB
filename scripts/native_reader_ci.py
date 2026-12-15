@@ -17,7 +17,7 @@ SHARED_PREFIXES = (".cargo/", ".github/actions/rust-setup/", "rust-toolchain")
 SHARED_FILES = {
     ".github/workflows/native-reader.yml",
     "scripts/native_reader_ci.py",
-    "tests/scripts/test_native_reader_ci.py",
+    "scripts/test_native_reader_ci.py",
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
