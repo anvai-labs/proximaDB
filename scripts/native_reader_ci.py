@@ -45,13 +45,21 @@ ROOT_PREFIXES = (
     "src/datafusion/",
     "src/network/postgres/",
     "src/query/execution/",
+    "src/services/ddl/",
     "crates/control/proximadb-catalog/",
+    "crates/foundation/proximadb-filter-expression/",
+    "crates/foundation/proximadb-functions/",
     "crates/horizontal/proximadb-pgwire-translator/",
     "crates/platform/proximadb-runtime/",
     "crates/query/proximadb-relational-algebra/",
+    "crates/query/proximadb-relational-engine/",
+    "crates/query/proximadb-relational-executor/",
+    "crates/query/proximadb-relational-frontend/",
     "crates/query/proximadb-relational-planner/",
+    "crates/query/proximadb-relational-reader/",
+    "crates/query/proximadb-vector-query/",
 )
-ROOT_FILES = {"src/database.rs", "src/network/multi_server.rs"}
+ROOT_FILES = {"config/tier-config.json", "src/database.rs", "src/network/multi_server.rs"}
 
 
 def select_lanes(paths):

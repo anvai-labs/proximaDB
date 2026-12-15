@@ -62,6 +62,18 @@ class NativeReaderCITest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(READER, select_lanes([path]))
 
+    def test_native_route_dependencies_select_both_server_consumers(self):
+        for path in (
+            "src/services/ddl/pinned_external.rs",
+            "crates/foundation/proximadb-functions/src/lib.rs",
+            "crates/query/proximadb-relational-engine/src/lib.rs",
+            "crates/query/proximadb-relational-frontend/src/lib.rs",
+            "crates/query/proximadb-relational-executor/src/lib.rs",
+            "config/tier-config.json",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(select_lanes([path]), {ROOT, HOST})
+
     def test_catalog_and_runtime_changes_run_their_host_consumer(self):
         for path in ("crates/control/proximadb-catalog/src/lib.rs",
                      "crates/platform/proximadb-runtime/src/lib.rs"):
