@@ -72,25 +72,6 @@ fn cancelled_delivery_preserves_terminal_reply_until_close() {
 }
 
 #[test]
-fn empty_count_is_one_zero_and_only_the_final_pull_completes() {
-    let op = AnvaiReaderScan::count_rows(|run| {
-        run.terminal = empty_terminal();
-        Ok(())
-    });
-    let mut cursor = block_on(op.execute(stream::empty().boxed())).unwrap();
-    let result = block_on(cursor.next()).unwrap().unwrap();
-    assert_eq!(result.schema(), op.output_schema());
-    assert_eq!(result.num_rows(), 1);
-    assert_eq!(
-        result.column(0).as_ref(),
-        &arrow_array::Int64Array::from(vec![0])
-    );
-    assert!(op.completion().get().is_none());
-    assert!(block_on(cursor.next()).is_none());
-    assert!(op.completion().get().is_some());
-}
-
-#[test]
 fn count_declines_even_unbound_filters_before_open() {
     use proximadb_data_model::ProximaValue;
     use proximadb_relational_types::Expr;

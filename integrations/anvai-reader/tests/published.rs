@@ -278,11 +278,19 @@ fn worker_releases_its_charges_before_waking_the_consumer() {
             let _ = self.1.send(());
         }
     }
-    for (projection, slots) in [(Projection::Stale, 1), (Projection::Enrolled, 2)] {
+    for (projection, slots, cancel_queued) in [
+        (Projection::Stale, 1, false),
+        (Projection::Enrolled, 2, false),
+        (Projection::Enrolled, 1, true),
+    ] {
         let owner = pgdatalake_core::published_reader::ReaderAdmission::new(slots, 1, 1 << 20);
         let (start, wait) = mpsc::channel();
+        let (tokens, token) = mpsc::channel();
         let (op, _) = source_after(
-            |_| true,
+            move |t| {
+                tokens.send(t.clone()).unwrap();
+                true
+            },
             projection,
             false,
             false,
@@ -304,6 +312,9 @@ fn worker_releases_its_charges_before_waking_the_consumer() {
         );
         start.send(()).unwrap();
         notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        if cancel_queued {
+            token.recv_timeout(Duration::from_secs(5)).unwrap().cancel();
+        }
         let result = block_on(cursor.try_next());
         if projection == Projection::Stale {
             assert!(matches!(result, Err(ExecutionError::Schema(_))));
@@ -311,6 +322,13 @@ fn worker_releases_its_charges_before_waking_the_consumer() {
         } else {
             drop(result.unwrap().unwrap());
             assert_eq!(owner.active_streams(), 1);
+        }
+        if cancel_queued {
+            // The batch was handed off before cancellation. The next pull
+            // must observe the failure only after the worker releases its permit.
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(block_on(cursor.try_next()).is_err());
+            assert_eq!(owner.active_streams(), 0);
         }
         assert!(completion.get().is_none());
         assert_eq!(owner.retained_batches(), 0);
@@ -326,7 +344,9 @@ fn worker_releases_its_charges_before_waking_the_consumer() {
         let retry = Pipeline::new(vec![Box::new(next.with_reader_admission(&owner))]);
         let mut out = block_on(retry.execute(stream::empty().boxed())).unwrap();
         assert!(block_on(out.try_next()).unwrap().is_some());
-        release.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !cancel_queued {
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
     }
 }
 

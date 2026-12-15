@@ -92,12 +92,28 @@ control["table"]["snapshot_id"] = "9007199254740995"
 (erase,) = (row for row in old["rows"] if row == ["erase", 12])
 erase[1] = 120
 
+# No batch can reveal a projection mismatch when every row is deleted.
+# Require both the genuine zero scalar and rejection of the score assignment.
+empty = deepcopy(vector)
+empty["table"]["snapshot_id"] = "9007199254740997"
+sizes = {file["id"]: len(file["rows"]) for file in empty["data_files"]}
+for delete in empty["position_deletes"]:
+    delete["data_sequence_number"] = 4
+    delete["positions"] = list(range(sizes[delete["data_file"]]))
+for case in empty["cases"]:
+    case["expected"]["row_count"] = 0
+    if "rows_unordered" in case["expected"]:
+        case["expected"]["rows_unordered"] = []
+
 Path("target").mkdir(exist_ok=True)
-for generation in (vector, control):
+for generation in (vector, control, empty):
     with tempfile.TemporaryDirectory(dir="target") as directory:
         table = Path(directory).resolve() / "orders"
         prepare(table, generation)
         print("snapshot", generation["table"]["snapshot_id"], flush=True)
+        filters = []
+        if generation is empty:
+            filters = ["--exact", "visible_count_commits_one_scalar_only_after_successful_close"]
         subprocess.run(
             [
                 "cargo",
@@ -108,6 +124,7 @@ for generation in (vector, control):
                 "--",
                 "--ignored",
                 "--nocapture",
+                *filters,
             ],
             check=True,
             env=dict(os.environ, NATIVE_READER_FIXTURE=str(table)),

@@ -144,3 +144,14 @@ fn scan_predicate_does_not_open_or_authorize_a_run() {
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
 }
+
+#[test]
+fn count_is_a_single_blocking_result_without_parallel_splits() {
+    let op = AnvaiReaderScan::count_rows(|_| unreachable!());
+    assert!(op.is_blocking());
+    assert_eq!(op.estimated_cardinality(), Some(1));
+    assert!(op.split_parallel(4).is_none());
+    let projected = AnvaiReaderScan::new(expected(), 1, 1024, |_| unreachable!()).unwrap();
+    assert!(!projected.is_blocking());
+    assert_eq!(projected.estimated_cardinality(), None);
+}

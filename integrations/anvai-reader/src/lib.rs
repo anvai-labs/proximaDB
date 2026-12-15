@@ -539,6 +539,14 @@ impl Drop for Pulls {
 }
 #[async_trait]
 impl ExecutionOperator for AnvaiReaderScan {
+    fn is_blocking(&self) -> bool {
+        self.counts_rows()
+    }
+
+    fn estimated_cardinality(&self) -> Option<u64> {
+        self.counts_rows().then_some(1)
+    }
+
     fn scan_filter_binding(&self) -> ScanFilterBinding {
         match self.pruning.as_deref() {
             None => ScanFilterBinding::Unreported,
@@ -626,11 +634,12 @@ impl ExecutionOperator for AnvaiReaderScan {
                     state.sender.try_send(tx).map_err(|_| failed())?;
                     rx.await.map_err(|_| failed())??
                 };
-                if state.cancel.is_cancelled() {
-                    return Err(failed());
-                }
                 match delivery {
+                    // A projected batch was handed off at send. The worker
+                    // can still own a permit until the next pull, so only
+                    // a closed source can report a late terminal failure.
                     Delivery::Batch(batch) => Ok(Some((batch, state))),
+                    Delivery::End(..) if state.cancel.is_cancelled() => Err(failed()),
                     Delivery::End(observation, Some(count)) => {
                         let batch = RecordBatch::try_new(
                             count_schema(),

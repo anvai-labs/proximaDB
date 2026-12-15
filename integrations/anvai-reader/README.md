@@ -73,8 +73,9 @@ This constructor leaves SQL planning and routing unchanged.
    a new authorization check for every retry. Each callback may open once,
    even when that attempt fails. A second open is rejected before checking
    grants or acquiring a provider. Schema mismatches and disconnected
-   consumers return errors to the host. Zero-column projections are
-   declined because their Arrow clones cannot carry the retention charge.
+   consumers return errors to the host. The projected source declines
+   zero-column batches because their Arrow clones cannot carry the retention
+   charge. Use the dedicated count source for an unfiltered row count.
 
 The runnable examples cover a [Linux directory](tests/published.rs),
 a [metered catalog](tests/garage.rs) and the
