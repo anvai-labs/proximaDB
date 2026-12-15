@@ -357,7 +357,7 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | G2
 | Collection-level questions read no footers (L1)
 | Cold metadata GETs = 0 with a valid directory
-| **Met.** Azurite 20 → 0 GETs (10 segments) and 40 → 0 (20 segments), `paxmeta1_directory_at_flush_request_counts_azurite`. Local SIFT1M, 50 uncompacted segments: 100 → 0, `sift1m_uncompacted_file_directory_at_flush`. Its CI test runs only in the medium-tier job `sift-object-store-request-counts` (develop→qa promotions and dispatch, never feat→develop). The last run found (`gh run list`, 2026-12-02) is the job's only run so far: run 44788449721, a dispatch on 2026-11-20 (success); no develop→qa promotion has run since the job was added.
+| **Met.** Azurite 20 → 0 GETs (10 segments) and 40 → 0 (20 segments), `paxmeta1_directory_at_flush_request_counts_azurite`. Local SIFT1M, 50 uncompacted segments: 100 → 0, `sift1m_uncompacted_file_directory_at_flush`. The medium-tier SIFT request-count job passed on the #2641 promotion at `ad0fa7a14` on 2026-12-13. https://github.com/anvai-labs/proximaDB/actions/runs/49067881648/job/150936499641[Promotion evidence].
 | TD-PAXMETA-1
 
 | G3
@@ -400,7 +400,7 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | Every I/O boundary is metered per tenant (co-design #5)
 | Every flush and compaction I/O (segment write and directory publish) carries `TenantContext`
 | **Partially met (2026-12-08, `#2594–#2614`).** Landed on develop: live per-tenant bytes-at-rest gauge from SST flush and compaction (`#2594`), catalog publication confirmation before projection settlement (`#2597`), declared WAL mode in server presets (`#2598`), refusal of ownerless collection creates on multi-tenant servers (`#2600`), object-store key-to-owner attribution with operator fallback (`#2601`, `#2612`), and 13 → 9 object-store requests per flush with real flushed-size billing (`#2614`). **Still open:** HELIX compaction bytes-at-rest reporting, plain SQL table Parquet/Iceberg at-rest accounting, safe DROP object cleanup, multi-range GET / GCS page-LIST read-meter parity, and remaining untenanted flush/directory publish `get_filesystem` sites.
-| link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] (P1, active).
+| link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] (P1, active). ADR-100 PR-2 (#2639, `08e10b6eb`) attributes qualified background flush, compaction and recovery requests in the shadow meter. Catalog root commits, AXIS and collection WAL work still need owner propagation. Strict server integration, provider-to-invoice reconciliation and cutover remain open.
 
 | G10
 | One durability contract (D3)
@@ -418,7 +418,7 @@ refer to `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 | One planner
 | Same rows and the same route decision on every surface; owner/reader placement; cache-affine readers
 | **Partial (scoped)** — landed with #2574: read-row parity across pgwire, `/api/v2/sql` and `/api/v2/query` (live server) and canonical `/sql`, gRPC and MCP (in-process; canonical `/sql` is unrouted since TD-V1SUNSET-1). Route-decision parity is structural only (not asserted). Plain SQL on port surfaces is read-only (D5 decision, 2026-11-25). Owner/reader placement and cache-affine readers: not started.
-| link:../../10-quality/td/TD-SPINE-6-one-planner-unified-query-port.adoc[TD-SPINE-6] (Implemented, scoped — see its dated acceptance note). Placement owner: link:../../10-quality/td/TD-PLACE-1-owner-reader-placement-cache-affine-routing.adoc[TD-PLACE-1] (Open).
+| link:../../10-quality/td/TD-SPINE-6-one-planner-unified-query-port.adoc[TD-SPINE-6] (Implemented, scoped — see its dated acceptance note). link:../../10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1] tracks enrolled native dispatch, attempt identity and storage evidence. Placement owner: link:../../10-quality/td/TD-PLACE-1-owner-reader-placement-cache-affine-routing.adoc[TD-PLACE-1] (Open).
 
 | G13
 | Iceberg as an async projection of L1

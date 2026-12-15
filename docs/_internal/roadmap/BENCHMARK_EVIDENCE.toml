@@ -1703,3 +1703,17 @@ hardware = "Linux WSL2 x86_64, 16 vCPU, 125 GiB RAM (103 GiB available), 165 GiB
 date = "2026-12-12"
 version = "worktree bench/sc6-2c-measured-results @ 35f2f7ba5335c4bcfeaaaa18fb80c48efea13096 (develop base 4b2d133a2); binary cargo build --profile release-server --features cloud-full -p proximadb-server"
 notes = "Binary SHA-256 f3971a9a0a43f5bf2f2abc5080ce1cbb0372cc1f651ba577d11d8e8cb06803bc; harness SHA-256 c017041d557123359a91288810e48253ffcf7ec13352b300f8c182b2b0ae4330; result.json SHA-256 a42a3303ed14b119952d0355770b1e85e264eff818c8e352b3f684537e633833; config.toml SHA-256 8ef4fb261f420baac15b020ce8634e368c91b19ed5d92723512cc674c69036ee. Window 2026-12-12T13:33:38Z..13:54:59Z (n=1, single fresh bucket sc6-2c-sift1m-20261212). Local emulator latency is descriptive. Recall uses the first ten in-slice IDs available in the global top 40. The pinned harness recorded a pass but skipped remote metering verification. Manual inspection reported 84 records/1,258 s for sc6-perf-a and 82 records/1,227 s for sc6-perf-b. The perf-a grant lasted 1,262 s, leaving four seconds unverified. Durable billing remains open. Tier mix stayed at account-default STANDARD (no Cool/Cold access tier armed on this bed)."
+
+[[claims]]
+id = "published_native_sql_pgwire_sf1_sf10_20261214"
+claim = "Through local PGWire with the native SQL tiles opt-in on, all 448 locked SF1 and SF10 statements completed natively and matched their reference result descriptions. 446 matched primary reference answers. The two SF10 PostgreSQL timeouts agreed with alternate SQL and independent integer calculations. Three of four strict reference blocks passed."
+metric = "native completion, result and Describe matches, strict block count, per-statement output hashes"
+status = "measured"
+asserted_in = ["bench_results/native_sql_20261214/README.md", "docs/current/TRACKER.adoc"]
+bench_source = "integrations/anvai-reader/qualification/native-sql/runner.py"
+bench_command = "Run the SF1 and SF10 suites and export the portable ledger as documented in integrations/anvai-reader/qualification/native-sql/README.md."
+artifact = "bench_results/native_sql_20261214/qualification/summary.json"
+hardware = "Local loopback PGWire with immutable local Iceberg v2 data. Evidence is functional counts and output identity."
+date = "2026-12-14"
+version = "ProximaDB a3b4659182a2c6daf5cbc1dbb7824592baf268a1; AnvaiReader 06df1ddb89b076b3aae2f19b67e26b927db82207"
+notes = "Binary SHA-256 dc3d063102035a6211c9b6924e407934af127fccec77ed91462fe091701754cd. Statement ledger SHA-256 3c6bd787fd817827942dad6854bd090a263453573764101d59295082d29a29cc. All output hashes also match the earlier pinned reader 3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e. The SF10 pg103 block remains open. This claim covers the pinned local data and binaries."
