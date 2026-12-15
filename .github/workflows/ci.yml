@@ -832,6 +832,8 @@ jobs:
               - 'tests/events_tsbs*'
               - 'tests/sql_value_roundtrip.rs'
               - 'tests/native_tpch_q18_q20_e2e.rs'
+              - 'tests/common/pg_server.rs'
+              - '.config/nextest.toml'
               - '.github/workflows/ci.yml'
             # SDK filters
             go_sdk:
