@@ -149,9 +149,25 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install pyarrow==20.0.0 avro-python3==1.10.2
+      # The runtime stays on its Cargo pin. Only the failure harness and
+      # v1 vector come from the separate, immutable conformance revision.
+      - uses: actions/checkout@v7
+        with:
+          repository: anvai-labs/pgdatalake
+          ref: c18d1caf7c5c841c12da4e5c947c106f58fb0bc7
+          path: reader-oracle
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /specs/lakehouse/modules/fixtures/embedded-reader-v1.json
+            /src/test/lakehouse/fixtures/embedded_reader_fixture.py
+            /src/test/lakehouse/fixtures/recorded_stream_check.py
+            /src/test/lakehouse/fixtures/validation_origin.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --lib --test controls
+      - name: Check partial delivery, cancellation and fresh pipeline recovery
+        run: python tests/terminal.py "$GITHUB_WORKSPACE/reader-oracle"
       - name: Check pinned local and catalog fixtures, including spill
         run: |
           mkdir -p target/spill
