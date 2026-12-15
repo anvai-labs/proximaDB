@@ -175,6 +175,27 @@ measure request avoidance for specific inputs. They cannot distinguish
 each exclusion layer or establish cloud latency or price. Preserve the exact
 residual. Do not remove ABS on signed data based on this fixture.
 
+=== Reader window decision gate
+
+The link:../../../bench_results/native_windows_20261215/README.md[SF1 and SF10 controls]
+compare the pinned reader policies across one and six leaves. Budgeted
+is the next candidate for shared admission. Keep the host default Off.
+The reader owns slot selection and projection-aware growth. The planner
+may describe expected consumption and enforce an upper bound. Never
+infer permission, freshness or a completed scan from a cache hit.
+
+* Hold data and residuals constant. Vary manifest packing independently.
+  Compare requests, consumed bytes and memory at equal answer quality.
+* Attribute future bytes by attempt, task and opening before allowing
+  multiple active statements per process. Process snapshots only support
+  serial statements. A self-join needs one aggregate delta across siblings.
+* Exercise overlapping principals on one host, revocation during a miss,
+  client cancellation before EOF, constrained cache space and restart.
+  Require release of reservations and no partial fill served as complete.
+* Compare tails and fairness under a fixed host budget. Record pressure,
+  cache occupancy and grant-check cost apart from decoded Arrow buffers.
+  Keep Gate D blocked until both B and C have their remaining evidence.
+
 [[wsl-distributed-trial]]
 == Deferred WSL distributed execution trial (Gate F)
 
