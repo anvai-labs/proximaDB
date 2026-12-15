@@ -90,6 +90,21 @@ equality and IN scans. Delete membership, grant checks and the exact residual
 stay mandatory even for zero matches. Treat any execution refusal as a
 failed attempt on this route.
 
+## Native Reader CI scope
+
+The qualification host links the optional adapter with ProximaDB. The
+root server tests build without that adapter. Run Python evidence and
+SQL inventory checks independently on every native Reader PR. Compile
+the qualification scripts and validate digest shape, uniqueness and
+complete coverage in the SQL lock. Replaying the actual SQL still requires
+the pinned corpus. For
+changes confined to those validators and their requirements, skip Rust
+compilation. Adapter changes still exercise the local Iceberg fixture,
+catalog controls and PGWire qualification host. Server or shared inputs
+also run translator and native SQL tests. Workflow changes and uncertain
+merge ancestry select every suite. These decisions leave repository-wide
+checks in place.
+
 ## Reproduce
 
 Run inside this directory. The Linux fixture uses the pgdatalake checkout
