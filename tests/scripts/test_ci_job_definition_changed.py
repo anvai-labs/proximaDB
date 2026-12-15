@@ -121,6 +121,18 @@ class DefinitionChangedTest(unittest.TestCase):
     def test_own_filter_glob_narrowed_is_changed(self) -> None:
         self.assertTrue(changed(BASE.replace("              - 'Cargo.lock'\n", "")))
 
+    def test_all_path_filters_referenced_by_an_output_are_tracked(self) -> None:
+        base = BASE.replace(
+            "steps.filter.outputs.heavy_changes == 'true'",
+            "steps.filter.outputs.heavy_paths == 'true' || steps.filter.outputs.shared_paths == 'true'",
+        ).replace(
+            "            heavy_changes:\n",
+            "            shared_paths:\n              - 'scripts/setup.py'\n            heavy_paths:\n",
+        )
+        self.assertFalse(changed(base, base=base))
+        self.assertTrue(changed(base.replace("'scripts/setup.py'", "'scripts/other.py'"), base=base))
+        self.assertTrue(changed(base.replace("'src/heavy/**'", "'src/heavy/only.rs'"), base=base))
+
     def test_own_filter_comment_edit_is_changed(self) -> None:
         # Textual on purpose: errs towards running.
         self.assertTrue(changed(BASE.replace("a comment inside", "a comment in")))
@@ -232,6 +244,29 @@ class RealWorkflowContractTest(unittest.TestCase):
             block = helper.job_block(self.workflow, job)
             self.assertIsNotNone(block, job)
             self.assertIn(f"needs.changes.outputs.{name}", block or "", job)
+
+    def test_dev_build_checks_its_own_changes_and_ignores_sdk_unit_changes(self) -> None:
+        job, output = "rust-build", "rust_build_changes"
+        sdk_edit = self.workflow.replace("Run SDK unit tests", "Run offline SDK unit tests", 1)
+        build_edit = self.workflow.replace("Build All Binaries", "Build Server and Tools", 1)
+        self.assertNotEqual(sdk_edit, self.workflow)
+        self.assertNotEqual(build_edit, self.workflow)
+        self.assertFalse(helper.changed(self.workflow, sdk_edit, job, output))
+        self.assertTrue(helper.changed(self.workflow, build_edit, job, output))
+
+    def test_dev_build_keeps_the_broad_rust_filter_at_full_tier(self) -> None:
+        build = helper.job_block(self.workflow, "rust-build") or ""
+        integration = helper.job_block(self.workflow, "integration-test") or ""
+        self.assertIn("needs.rust-build.result == 'success'", integration)
+        self.assertIn(
+            "(needs.changes.outputs.rust_build_changes == 'true' || "
+            "(needs.changes.outputs.extensive == 'true' && needs.changes.outputs.rust == 'true'))",
+            " ".join(build.split()),
+        )
+
+    def test_dev_build_watches_the_embedded_tenant_config(self) -> None:
+        build_inputs = helper.filter_block(self.workflow, "rust_build_changes") or ""
+        self.assertIn("- 'config/tier-config.json'", build_inputs)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/ci.yml"
 _OUTPUT_REF_RE = re.compile(r"needs\.changes\.outputs\.([A-Za-z0-9_]+)")
+_FILTER_REF_RE = re.compile(r"steps\.filter\.outputs\.([A-Za-z0-9_]+)")
 
 _JOB_KEY_RE = re.compile(r"^  [A-Za-z0-9_-]+:\s*$")
 
@@ -150,11 +151,9 @@ def definition(text: str, job: str, names: set[str]) -> list[str | None]:
     for output in sorted(names):
         line = output_line(text, output)
         parts.append(line)
-        # Outputs computed from a path filter carry its globs too; outputs
-        # that are plain expressions (test_tier, medium_tier, sweep) have no
-        # filter block, and that absence is not a change.
-        if line is not None and "steps.filter.outputs." in line:
-            parts.append(filter_block(text, output))
+        # An output can read more than one path filter, with different names.
+        for path_filter in sorted(set(_FILTER_REF_RE.findall(line or ""))):
+            parts.append(filter_block(text, path_filter))
     return parts
 
 
