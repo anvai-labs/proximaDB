@@ -468,6 +468,51 @@ async fn list_collections_decodes_null_record_count() {
     mock.assert_async().await;
 }
 
+#[tokio::test]
+async fn collection_detail_preserves_unknown_count() {
+    let spec = load_spec();
+    let op = operation(&spec, "/api/v2/collections/{collection_id}", "get");
+    assert_eq!(operation_id(op), "getCollection");
+
+    let server = MockServer::start_async().await;
+    let client = ProximaClient::connect(server.base_url()).unwrap();
+    for (name, count) in [
+        ("unknown", None),
+        ("empty", Some(0)),
+        ("populated", Some(7)),
+    ] {
+        let path = format!("/api/v2/collections/{name}");
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(Method::GET).path(path);
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "name": name,
+                        "dimension": 128,
+                        "stats": {"record_count": count, "storage_size_bytes": 1024}
+                    }));
+            })
+            .await;
+
+        let handle = client.collection(name);
+        let info = handle.info().await.unwrap();
+        assert_eq!(info.stats.unwrap().storage_size_bytes, 1024);
+        match count {
+            Some(expected) => assert_eq!(handle.count().await.unwrap(), expected),
+            None => assert!(
+                handle
+                    .count()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("did not report a record count")
+            ),
+        }
+        mock.assert_async().await;
+    }
+}
+
 /// Regression (TD-126 Phase 4): `get_vector` decodes the server's
 /// `RecordV2Response`, whose `vector` and `text_fields` are nullable and
 /// arrive as explicit JSON `null` when not requested. End-to-end through

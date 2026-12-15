@@ -158,7 +158,7 @@ impl ServerProcess {
         Ok(())
     }
 
-    /// SIGTERM + wait — clean shutdown for the verification server.
+    /// SIGINT and wait for the server to drain.
     fn graceful(mut self) -> anyhow::Result<()> {
         let status = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
@@ -185,6 +185,15 @@ impl ServerProcess {
 
 /// Create a dim-8 SST collection. Idempotent semantics are not required — the
 /// collection name is unique per test invocation.
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 async fn create_collection(base: &str, collection: &str) -> anyhow::Result<()> {
     let http = Client::builder()
         .no_proxy()
@@ -425,6 +434,12 @@ async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyho
         .error_for_status()?
         .json()
         .await?;
+    assert!(
+        details["stats"]["storage_size_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0),
+        "restart must observe the flushed segment before checking its count: {details}"
+    );
     let list: Value = client
         .get(format!("{base}/api/v2/collections?include_stats=true"))
         .send()
