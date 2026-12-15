@@ -203,6 +203,31 @@ See [physical read ownership](PHYSICAL_READS.md) for the existing local,
 mapped and cached filesystem paths, the conditional range contract and
 the proposed Azure Blob and GCS adapters.
 
+## Same-file failure controls
+
+From this adapter directory run `python3 tests/terminal.py /path/to/kit`
+with PyArrow 20 and avro-python3 1.10.2. Use the verified
+[Reader kit at pgdatalake #354](https://github.com/anvai-labs/pgdatalake/blob/c18d1caf7c5c841c12da4e5c947c106f58fb0bc7/specs/lakehouse/modules/reader-conformance.md)
+or its source checkout. The local-reader job checks out just four fixture
+inputs at that revision. Cargo builds the adapter with its own locked
+Reader. The v1 vector is identical at both revisions.
+
+The native Pipeline consumes a single two-group file through a loopback
+S3 origin. The first batch contains exactly scores 0 through 1023. On
+the next demand the harness either supplies a damaged page or cancels
+while the second GET is held. The worker must report a decode error or
+interruption respectively. In both cases the caller receives one redacted
+error with no completion and all stream, batch and byte credits returned.
+The cancellation must finish before the origin releases the request.
+
+A repeated poll of the fused Pipeline must return no item, start no grant
+check or storage request and leave completion absent. The underlying Rust
+cursor has a separate sticky error contract, checked in pgdatalake.
+Only a fresh process and operator on the intact input may deliver both
+batches and record completion after EOF. This control covers a fresh open
+of the same assignment. It cannot establish durable winner recovery,
+provider abort latency or safe replay of an already published result.
+
 ## Recovering a recorded S3 validator sidecar
 
 A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)

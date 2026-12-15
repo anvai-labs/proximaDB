@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def assignment(vector, files, root, port, **identity):
+def recorded_assignment(vector, files, **identity):
     table = vector["table"]
     snapshot = table["snapshot_id"]
     entry = {
@@ -50,14 +50,16 @@ def assignment(vector, files, root, port, **identity):
             },
         }
     )
+    return {"request": request, "record": record, "table_uuid": table["table_uuid"]}
+
+
+def assignment(vector, files, root, port, **identity):
     rows = [r[0] for r in vector["cases"][0]["expected"]["rows_unordered"]]
     matches = [x for x in rows if x is not None and x > 15]
     return {
-        "request": request,
-        "record": record,
+        **recorded_assignment(vector, files, **identity),
         "catalog_port": port,
         "garage_port": port,
-        "table_uuid": table["table_uuid"],
         "root": root,
         "column": "score",
         "field_id": 7,
