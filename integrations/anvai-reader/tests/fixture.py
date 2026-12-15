@@ -1,6 +1,8 @@
 """Generate the upstream reader's exact Iceberg fixture for native pipeline tests."""
 
 import argparse
+from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 import runpy
@@ -54,36 +56,62 @@ fixture = runpy.run_path(producer / "local-run-arrow-check.py")
 vector = json.loads(
     (root / "specs/lakehouse/modules/fixtures/embedded-reader-v1.json").read_bytes()
 )
-Path("target").mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(dir="target") as directory:
-    table = Path(directory).resolve() / "orders"
-    metadata = subprocess.check_output(
-        [
-            sys.executable,
-            producer / "embedded_reader_fixture.py",
-            table,
-            "--location",
-            fixture["PUBLISHED_ROOT"],
-        ],
-        text=True,
-    ).strip()
+materialize = runpy.run_path(producer / "embedded_reader_fixture.py")["materialize"]
+
+
+def prepare(table, vector):
+    metadata = materialize(vector, table, fixture["PUBLISHED_ROOT"])
     spec = fixture["assignment"](table, vector["table"], Path(metadata))
-    spec["expected"] = [r[0] for r in vector["cases"][0]["expected"]["rows_unordered"]]
+    cases = {case["id"]: case for case in vector["cases"]}
+    spec["expected"] = [
+        row[0]
+        for row in cases["renamed-projection-and-deletes"]["expected"]["rows_unordered"]
+    ]
     (table / "enrollment.json").write_text(json.dumps(spec))
-    subprocess.run(
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "--test",
-            "published",
-            "--",
-            "--ignored",
-            "--nocapture",
-        ],
-        check=True,
-        env=dict(os.environ, NATIVE_READER_FIXTURE=str(table)),
-    )
+    (table / "cases.json").write_text(json.dumps(cases))
+    for name, fields in [
+        ("count", cases["zero-column-count-after-deletes"]["projection"]),
+        ("pair", cases["residual-on-unprojected-field"]["transport_projection"]),
+    ]:
+        request = json.loads(spec["request"])
+        record = json.loads(spec["record"])
+        for doc in (request, record):
+            doc["inputs"]["orders"]["field_ids"] = fields
+        encoded = json.dumps(request)
+        record["intent_sha256"] = sha256(encoded.encode()).hexdigest()
+        assignment = dict(spec, request=encoded, record=json.dumps(record))
+        (table / f"{name}.json").write_text(json.dumps(assignment))
+
+
+# Same second pin as the FDW control. Swapping which generation is deleted
+# cannot hide behind two identical projected scores.
+control = deepcopy(vector)
+control["table"]["table_uuid"] = "ddfdf603-c421-4103-a738-a71fa031d4d7"
+control["table"]["snapshot_id"] = "9007199254740995"
+(old,) = (file for file in control["data_files"] if file["id"] == "old.parquet")
+(erase,) = (row for row in old["rows"] if row == ["erase", 12])
+erase[1] = 120
+
+Path("target").mkdir(exist_ok=True)
+for generation in (vector, control):
+    with tempfile.TemporaryDirectory(dir="target") as directory:
+        table = Path(directory).resolve() / "orders"
+        prepare(table, generation)
+        print("snapshot", generation["table"]["snapshot_id"], flush=True)
+        subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--test",
+                "published",
+                "--",
+                "--ignored",
+                "--nocapture",
+            ],
+            check=True,
+            env=dict(os.environ, NATIVE_READER_FIXTURE=str(table)),
+        )
 
 # Exercise the catalog adapter against the very same Iceberg generator
 # and dependency pin as the local directory fixture.

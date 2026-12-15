@@ -22,6 +22,24 @@ snapshot or delta reader. Keep that request in the managed PostgreSQL host.
 SQL dispatch, PAX and the existing ProximaDB object-store scan remain
 unchanged. No deployment setting redirects existing queries to this package.
 
+## Count visible rows
+
+Use `AnvaiReaderScan::count_rows(open)` only for a direct unfiltered
+`COUNT(*)` with an enrolled empty field list. The same opener, grant,
+cache and validator rules apply. The first demand drains the Reader
+under one retained slot and zero retained Arrow payload bytes. This is
+a retention limit, not a bound on decoding or delete state. Keep the
+Reader wrapper through each checked addition, including for duplicate
+rows and rows with NULLs. Only a successful close after authorized EOF
+yields one non-null Int64 field named `count` (zero for an empty input).
+The host owns this scalar. Pull once more for completion evidence.
+Discard the result on abandonment or failure.
+
+A filter offer, even an unsupported hint, fails before opening a count
+source. For predicates or `COUNT(column)`, request all required fields
+through `new`, evaluate the exact residual and aggregate in the host.
+This constructor leaves SQL planning and routing unchanged.
+
 ## Bind an input
 
 1. At the trusted host, validate and recover the run request and committed

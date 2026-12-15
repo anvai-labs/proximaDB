@@ -55,6 +55,9 @@ fn native(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Enrolled,
+    Count,
+    WrongCount,
+    Pair,
     Stale,
     Extra,
 }
@@ -67,7 +70,7 @@ fn source(
     finished: Option<std::sync::mpsc::Sender<bool>>,
 ) -> (AnvaiReaderScan, Vec<Option<i64>>) {
     source_after(
-        permit,
+        move |_| permit.load(Ordering::Acquire),
         projection,
         changed_generation,
         fail_close,
@@ -78,7 +81,7 @@ fn source(
 }
 
 fn source_after(
-    permit: Arc<AtomicBool>,
+    mut grant: impl FnMut(&pgdatalake_core::published_reader::ReadCancellation) -> bool + Send + 'static,
     projection: Projection,
     changed_generation: bool,
     fail_close: bool,
@@ -87,8 +90,13 @@ fn source_after(
     before_open: impl FnOnce() + Send + 'static,
 ) -> (AnvaiReaderScan, Vec<Option<i64>>) {
     let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
+    let assignment = match projection {
+        Projection::Count => "count.json",
+        Projection::Pair => "pair.json",
+        _ => "enrollment.json",
+    };
     let cfg: Fixture =
-        serde_json::from_slice(&std::fs::read(dir.join("enrollment.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join(assignment)).unwrap()).unwrap();
     let field = Field::new(
         if projection == Projection::Stale {
             "old_score"
@@ -108,67 +116,77 @@ fn source_after(
             std::collections::HashMap::from([("PARQUET:field_id".into(), "11".into())]),
         ));
     }
+    if projection == Projection::Pair {
+        fields.push(
+            Field::new("customer_key", DataType::Utf8, false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "11".into())]),
+            ),
+        );
+    }
     let expected = cfg.expected;
-    let operator =
-        AnvaiReaderScan::new(Arc::new(Schema::new(fields)), slots, 1 << 20, move |sink| {
-            before_open();
-            let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
-            let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
-            let grants = std::cell::Cell::new(0);
-            let opens = std::cell::Cell::new(0);
-            let mut read = || {
-                sink.local(
-                    &RunEnrollment {
-                        installation: "trial",
-                        authority: "warehouse",
-                        profile: "linux-local",
-                        binding_id: "orders",
-                        generation: 1,
-                        reference: "main",
-                        table_uuid: cfg.table_uuid,
-                    },
-                    RecordedRun {
-                        request: &request,
-                        record: &record,
-                        run_id: "job",
-                        alias: "orders",
-                    },
-                    &cfg.metadata_uri,
-                    &cfg.metadata_sha256,
-                    || {
-                        grants.set(grants.get() + 1);
-                        if permit.load(Ordering::Acquire) {
-                            Ok(RunAccess::Direct {
-                                generation: if changed_generation { 2 } else { 1 },
-                            })
-                        } else {
-                            Err(VisibleReadError::PermissionDenied("test revoked".into()))
-                        }
-                    },
-                    || {
-                        opens.set(opens.get() + 1);
-                        LocalPublishedTable::new(
-                            std::fs::File::open(&dir).unwrap(),
-                            cfg.published_root.clone(),
-                        )
-                    },
-                )
-            };
-            let result = read();
-            if let Some(done) = finished {
-                let _ = done.send(result.is_ok());
-                let previous = (grants.get(), opens.get());
-                assert!(read().is_err());
-                assert_eq!(previous, (grants.get(), opens.get()));
-                let _ = done.send(true);
-            }
-            result?;
-            if fail_close {
-                return Err(VisibleReadError::PermissionDenied("final check".into()));
-            }
-            Ok(())
-        })
-        .unwrap();
+    let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
+        before_open();
+        let cancellation = sink.limits().cancellation;
+        let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
+        let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
+        let grants = std::cell::Cell::new(0);
+        let opens = std::cell::Cell::new(0);
+        let mut read = || {
+            sink.local(
+                &RunEnrollment {
+                    installation: "trial",
+                    authority: "warehouse",
+                    profile: "linux-local",
+                    binding_id: "orders",
+                    generation: 1,
+                    reference: "main",
+                    table_uuid: cfg.table_uuid,
+                },
+                RecordedRun {
+                    request: &request,
+                    record: &record,
+                    run_id: "job",
+                    alias: "orders",
+                },
+                &cfg.metadata_uri,
+                &cfg.metadata_sha256,
+                || {
+                    grants.set(grants.get() + 1);
+                    if grant(&cancellation) {
+                        Ok(RunAccess::Direct {
+                            generation: if changed_generation { 2 } else { 1 },
+                        })
+                    } else {
+                        Err(VisibleReadError::PermissionDenied("test revoked".into()))
+                    }
+                },
+                || {
+                    opens.set(opens.get() + 1);
+                    LocalPublishedTable::new(
+                        std::fs::File::open(&dir).unwrap(),
+                        cfg.published_root.clone(),
+                    )
+                },
+            )
+        };
+        let result = read();
+        if let Some(done) = finished {
+            let _ = done.send(result.is_ok());
+            let previous = (grants.get(), opens.get());
+            assert!(read().is_err());
+            assert_eq!(previous, (grants.get(), opens.get()));
+            let _ = done.send(true);
+        }
+        result?;
+        if fail_close {
+            return Err(VisibleReadError::PermissionDenied("final check".into()));
+        }
+        Ok(())
+    };
+    let operator = match projection {
+        Projection::Count | Projection::WrongCount => AnvaiReaderScan::count_rows(open),
+        _ => AnvaiReaderScan::new(Arc::new(Schema::new(fields)), slots, 1 << 20, open).unwrap(),
+    };
     (operator, expected)
 }
 #[test]
@@ -264,7 +282,7 @@ fn worker_releases_its_charges_before_waking_the_consumer() {
         let owner = pgdatalake_core::published_reader::ReaderAdmission::new(slots, 1, 1 << 20);
         let (start, wait) = mpsc::channel();
         let (op, _) = source_after(
-            Arc::new(AtomicBool::new(true)),
+            |_| true,
             projection,
             false,
             false,
@@ -664,4 +682,204 @@ fn s3_proof_cannot_be_replaced_or_silently_ignored_by_a_directory() {
     let scan = new();
     drop(block_on(scan.execute(stream::empty().boxed())).unwrap());
     assert!(scan.with_data_validators(proof()).is_err());
+}
+
+fn case(id: &str) -> serde_json::Value {
+    let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
+    let cases: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
+    cases[id].clone()
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn visible_count_commits_one_scalar_only_after_successful_close() {
+    use pgdatalake_core::published_reader::ReaderAdmission;
+    use proximadb_execution_contracts::ExecutionOperator;
+    let owner = ReaderAdmission::new(1, 1, 0);
+    let expected = case("zero-column-count-after-deletes")["expected"]["row_count"]
+        .as_i64()
+        .unwrap();
+    block_on(async {
+        for (projection, grant, fail_close, abandon) in [
+            (Projection::WrongCount, true, false, false),
+            (Projection::Count, false, false, false),
+            (Projection::Count, true, true, false),
+            (Projection::Count, true, false, true),
+            (Projection::Count, true, false, false),
+        ] {
+            let (op, _) = source(
+                Arc::new(AtomicBool::new(grant)),
+                projection,
+                false,
+                fail_close,
+                1,
+                None,
+            );
+            let completion = op.completion();
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::Int64,
+                false,
+            )]));
+            assert_eq!(op.output_schema(), schema);
+            let pipe = Pipeline::new(vec![Box::new(op.with_reader_admission(&owner))]);
+            let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+            let first = out.try_next().await;
+            assert!(completion.get().is_none());
+            assert_eq!(
+                (
+                    owner.active_streams(),
+                    owner.retained_batches(),
+                    owner.retained_bytes()
+                ),
+                (0, 0, 0)
+            );
+            if projection == Projection::WrongCount || !grant || fail_close {
+                assert!(first.is_err());
+                assert!(out.next().await.is_none());
+                assert!(completion.get().is_none());
+                continue;
+            }
+            let batch = first.unwrap().unwrap();
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![expected]));
+            if abandon {
+                drop(out);
+                assert!(completion.get().is_none());
+            } else {
+                assert!(out.next().await.is_none());
+                assert!(completion.get().is_some());
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn exact_residual_precedes_hidden_field_removal() {
+    use arrow_array::StringArray;
+    use proximadb_data_model::{ProximaType, ProximaValue};
+    use proximadb_relational_types::{BinaryOp, ColumnRef, Expr, NoFunctions};
+    for (id, projection) in [
+        ("residual-after-deletes", Projection::Enrolled),
+        ("residual-on-unprojected-field", Projection::Pair),
+    ] {
+        let case = case(id);
+        let residual = &case["residual"];
+        let (op, ordinal, name, ty, value) =
+            match (residual["op"].as_str(), residual["field_id"].as_i64()) {
+                (Some("ge"), Some(7)) => (
+                    BinaryOp::GtEq,
+                    0,
+                    "score",
+                    ProximaType::Int64,
+                    ProximaValue::Int64(residual["value"].as_i64().unwrap()),
+                ),
+                (Some("eq"), Some(11)) => (
+                    BinaryOp::Eq,
+                    1,
+                    "customer_key",
+                    ProximaType::String,
+                    ProximaValue::String(residual["value"].as_str().unwrap().into()),
+                ),
+                _ => panic!("unqualified residual"),
+            };
+        let filter = Expr::BinaryOp {
+            op,
+            left: Box::new(Expr::Column(ColumnRef {
+                name: name.into(),
+                ordinal,
+                ty,
+                nullable: ordinal == 0,
+            })),
+            right: Box::new(Expr::literal(value)),
+        };
+        let (scan, _) = source(
+            Arc::new(AtomicBool::new(true)),
+            projection,
+            false,
+            false,
+            1,
+            None,
+        );
+        let pipe = Pipeline::new(vec![Box::new(scan.with_scan_filter(&filter))]);
+        let mut rows = vec![];
+        block_on(async {
+            let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
+            while let Some(batch) = out.try_next().await.unwrap() {
+                let scores = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for (i, score) in scores.iter().enumerate() {
+                    let mut row = vec![score.map_or(ProximaValue::Null, ProximaValue::Int64)];
+                    if projection == Projection::Pair {
+                        let keys = batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        row.push(ProximaValue::String(keys.value(i).into()));
+                    }
+                    if filter.eval(&row, &NoFunctions).unwrap() == ProximaValue::Boolean(true) {
+                        rows.push([score]);
+                    }
+                }
+            }
+        });
+        let mut expected: Vec<[Option<i64>; 1]> =
+            serde_json::from_value(case["expected"]["rows_unordered"].clone()).unwrap();
+        rows.sort();
+        expected.sort();
+        assert_eq!(rows, expected, "{id}");
+    }
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn interrupted_count_never_exposes_a_partial_or_leaks_a_slot() {
+    use pgdatalake_core::published_reader::ReaderAdmission;
+    use proximadb_execution_contracts::ExecutionOperator;
+    use std::sync::atomic::AtomicUsize;
+    let owner = ReaderAdmission::new(1, 1, 0);
+    for cancel in [false, true] {
+        let observed = Arc::new(AtomicUsize::new(0));
+        let pulled = observed.clone();
+        let probe = owner.clone();
+        let (op, _) = source_after(
+            move |token| {
+                // The post-pull grant sees a retained zero-column wrapper.
+                // Interrupt the second batch, after a nonempty partial sum.
+                if probe.retained_batches() == 1 && pulled.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if !cancel {
+                        return false;
+                    }
+                    token.cancel();
+                }
+                true
+            },
+            Projection::Count,
+            false,
+            false,
+            1,
+            None,
+            || {},
+        );
+        let op = op.with_reader_admission(&owner);
+        let mut out = block_on(op.execute(stream::empty().boxed())).unwrap();
+        assert!(block_on(out.try_next()).is_err());
+        assert_eq!(observed.load(Ordering::SeqCst), 2);
+        assert!(block_on(out.next()).is_none());
+        assert!(op.completion().get().is_none());
+        assert_eq!(
+            (
+                owner.active_streams(),
+                owner.retained_batches(),
+                owner.retained_bytes()
+            ),
+            (0, 0, 0)
+        );
+    }
 }
