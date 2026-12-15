@@ -1,0 +1,152 @@
+"""Negative controls for an interrupted cold range and the subsequent full reads."""
+
+import json
+import unittest
+from copy import deepcopy
+from hashlib import sha256
+from uuid import UUID
+
+from active_miss import verify
+from concurrent_proof import owner
+from scan_proof import drained
+from test_evidence import native
+
+
+def evidence():
+    journal, receipts, meters = [], [], []
+    for run in range(1, 4):
+        uid = UUID(int=run)
+        peer = run == 1
+        scope = owner("reader_peer" if peer else "postgres")
+        start = json.dumps(dict(event="started", mode="select"))
+        journal.append((2*run-1, scope, uid.bytes, 0, start, 1))
+        if peer:
+            end = dict(event="failed", stage="execution", reason="cancelled")
+        else:
+            binding = dict(bound=0, declined=0, unreported=0)
+            event = native()["evidence"][0]
+            event.update(attempt_id=str(uid), sql=sha256(b"query").hexdigest(),
+                         scan_coverage=[dict(run=run, eof=drained(None, 49, 0))])
+            event["receipt"].update(operators={"scan": 1}, scans=1, hinted_scans=0,
+                                    filter_bindings=binding, peak_reserved=run)
+            receipts.append(event)
+            end = dict(event="converted", scans=1, rows=1, rows_read=3,
+                       peak_reserved=run, filter_bindings=binding, elapsed_us=1)
+        journal.append((2*run, scope, uid.bytes, 1, json.dumps(end), 2))
+        meters.append(dict(run=run, attempt_id=str(uid), slot=int(peer), ok=not peer,
+                           resolutions=1, grants=8 if peer else 11, open_us=5, hit=run-1,
+                           fill=1, open_whole=13 if peer else 0, whole=13 if peer else 0,
+                           open_ranges=2 if peer else 15, ranges=[5, 33, 28][run-1],
+                           bad=0, range_4xx=0))
+    return journal, receipts, meters
+
+
+class ActiveMissTest(unittest.TestCase):
+    def test_failed_range_is_not_a_completion(self):
+        data = evidence()
+        verify(*data, "query", 1, 3)
+        for mutate in (
+            lambda j, r, m: j.__setitem__(1, (*j[1][:4], j[3][4], 2)),
+            lambda j, r, m: j.__setitem__(0, (1, j[2][1], *j[0][2:])),
+            lambda j, r, m: j.__setitem__(1, (2, j[2][1], *j[1][2:])),
+            lambda j, r, m: m[0].update(ok=True),
+            lambda j, r, m: m[0].update(slot=True),
+            lambda j, r, m: m[0].update(attempt_id=m[2]["attempt_id"]),
+            lambda j, r, m: m[0].update(ranges=3),
+            lambda j, r, m: m[0].update(ranges=4),
+            lambda j, r, m: m[0].update(grants=7),
+            lambda j, r, m: m[0].update(bad=1),
+            lambda j, r, m: m[0].update(grants=0),
+            lambda j, r, m: m[1].update(slot=1),
+            lambda j, r, m: m[1].update(ranges=28),
+            lambda j, r, m: m[2].update(ranges=29),
+            lambda j, r, m: m[2].update(hit=1),
+            lambda j, r, m: m[2].update(grants=9),
+            lambda j, r, m: r.append(r[0]),
+            lambda j, r, m: r[0].update(attempt_id=m[0]["attempt_id"]),
+            lambda j, r, m: r[1].update(route="fallback"),
+            lambda j, r, m: r[1].update(scan_coverage=[]),
+        ):
+            args = deepcopy(data)
+            mutate(*args)
+            with self.assertRaises(ValueError):
+                verify(*args, "query", 1, 3)
+
+    def test_refetch_requires_the_same_range_after_cancellation(self):
+        from active_miss import check_requests
+
+        prefix = "/published-inventory/scale-1a/"
+        a, b = [prefix + f"data/{i:06d}.parquet" for i in range(2)]
+        names = ["table.metadata.json", "list-001.avro", "m-001-000000.avro",
+                 "m-001-000001.avro"]
+        metadata = [(prefix + "metadata/" + name, 0, 2048) for name in names]
+        held = (a, 4096, 8192)
+        warm = metadata + [(a, 0, 2048), (b, 0, 2048)]
+        phases = [metadata + [held], warm + [held], warm]
+        meters = [dict(whole=0, ranges=len(phase)) for phase in phases]
+        check_requests(phases, held, meters, 1, 2, (4096, 8200))
+        with self.assertRaises(ValueError):
+            check_requests(phases, held, meters, 1, 2, (4096, 8191))
+        for phase, index, replacement in [
+            (0, 0, held), (1, -1, (a, 4096, 8193)), (1, -1, (b, 4096, 8192)),
+            (2, -1, (a, 0, 2048)), (2, -1, (b, 1, 2048)), (2, 0, metadata[1]),
+        ]:
+            bad = deepcopy(phases)
+            bad[phase][index] = replacement
+            with self.assertRaises(ValueError):
+                check_requests(bad, held, meters, 1, 2, (4096, 8200))
+        meters[1]["ranges"] -= 1
+        meters[2]["ranges"] += 1
+        with self.assertRaises(ValueError):
+            check_requests(phases, held, meters, 1, 2, (4096, 8200))
+
+    def test_origin_serves_only_registered_conditional_ranges_and_truncates_once(self):
+        import tempfile
+        from http.client import HTTPConnection, IncompleteRead
+        from http.server import ThreadingHTTPServer
+        from pathlib import Path
+        from threading import Thread
+
+        from active_origin import RangeGate, handler, identity
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "one.parquet"
+            path.write_bytes(b"abcdefgh")
+            gate = RangeGate({"/one.parquet": (2, 8)})
+            self.assertFalse(gate.claim("/one.parquet", 8, 16))  # trailer
+            self.assertFalse(gate.claim("/one.parquet", 0, 4))  # crosses boundary
+            self.assertFalse(gate.claim("/one.parquet", 4, 9))
+            gate.take_requests()
+            objects = {"/one.parquet": (path, '"test"', identity(path.stat()))}
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler(objects, gate)) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+
+                def request(url, tag):
+                    client = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    self.addCleanup(client.close)
+                    client.request("GET", url, headers={"If-Match": tag, "Range": "bytes=2-7"})
+                    return client.getresponse()
+
+                try:
+                    for url, tag, error in [("/not-published", '"test"', 404),
+                                            ("/one.parquet", '"wrong"', 412)]:
+                        with request(url, tag) as response:
+                            self.assertEqual(response.status, error)
+                            response.read()
+                    self.assertFalse(gate.partial.is_set())
+                    with request("/one.parquet", '"test"') as response:
+                        self.assertEqual(response.status, 206)
+                        self.assertTrue(gate.partial.wait(5))
+                        gate.release.set()
+                        with self.assertRaises(IncompleteRead) as failure:
+                            response.read()
+                        self.assertEqual(failure.exception.partial, b"cde")
+                    self.assertEqual(gate.take_requests(), [gate.held])
+                    with request("/one.parquet", '"test"') as response:
+                        self.assertEqual(response.read(), b"cdefgh")
+                    self.assertEqual(gate.take_requests(), [gate.held])
+                finally:
+                    gate.release.set()
+                    server.shutdown()
+                    thread.join()

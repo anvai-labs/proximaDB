@@ -625,3 +625,44 @@ In paired mode `verified.json` counts requests for four successful reads.
 Timings list the primer, the two concurrent clients in submission order
 and the survivor.
 Keep raw meters and journal owner digests private.
+
+## Interrupt an active range miss
+
+Use the same synthetic SF1 and SF10 input pins and qualification binary
+as the Garage controls. Put the pinned pgdatalake publisher on the search
+path and install its boto3 dependency in the qualification environment.
+Only the Iceberg layout generator runs from that module. The range fixture
+serves the published files on loopback without contacting cloud storage.
+
+```bash
+"$py" -m pip install boto3==1.41.5
+tools=$PGDATALAKE/scripts/perf/published_inventory
+for sf in 1 10; do
+    for mode in revoke cancel; do
+        PYTHONPATH="$tools" "$py" "$qualification/active_miss.py" \
+            "$run/tpcds" "$run/active-$mode-$sf" "$binary" "$STOCK19" "$sf" "$mode"
+    done
+done
+```
+
+Use PyArrow to locate the first row group's `ss_ticket_number` chunk.
+The fixture sends headers and half the body for the first GET contained
+in that chunk. It passes the Parquet trailer and footer through intact.
+Once bytes are in flight, revoke the second
+subject through the paired host or send that session a PostgreSQL
+CancelRequest. Require an execution cancellation and SQLSTATE `57014`
+before the fixture closes the incomplete response. A fresh statement
+denied at binding instead returns `42501` in the preceding control.
+
+A response header can count as a successful GET even with an incomplete
+body. Keep the failed attempt's physical requests, require no result
+receipt, and wait for the failed read to flush its meter before starting
+the primary.
+The meter does not certify thread exit or the release of all reservations.
+The first independent full scan must request the exact interrupted range
+again and match the pinned Parquet aggregate. The next scan must validate
+its grant, inventory and files and reuse the completed data. Require all
+requests to reconcile to the three private meters. The synthetic origin
+controls interruption timing only. Run the separate Garage control for
+real signed storage access. Neither control measures hosted performance,
+authentication, or fairness under load.
