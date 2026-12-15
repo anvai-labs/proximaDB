@@ -383,6 +383,10 @@ caller and a connection driving one statement at a time.
   Release its holds after apply or abort. Report an indeterminate commit
   as `08007` and close the connection. Preserve WAL recovery and cache
   invalidation on an indeterminate acknowledgement.
+  The task that owns append and apply also invalidates affected tenant and
+  table dependencies after success or an indeterminate outcome. It includes
+  submitted names and canonical targets from the staged writes, including
+  cascade children. A disconnected protocol waiter cannot cancel this step.
 * Qualify transactional DDL, COPY, and multi-batch table writes before
   admitting them into an implicit unit. Existing legacy replay and direct
   writers do not satisfy this contract. Preserve the opt-in atomic WAL

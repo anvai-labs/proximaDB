@@ -57,7 +57,10 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::core::search::VectorFreshnessMode;
-use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
+pub use crate::query::cache::olap::{
+    GLOBAL_OLAP_CACHE_COORDINATOR, GLOBAL_OLAP_RESULT_CACHE, invalidate_olap_result_cache_for,
+    olap_cache_coordinator, olap_result_cache,
+};
 use crate::query::cache::query_result_cache::{QueryKey, QueryResultCache, StructuralKey};
 use crate::services::dml::DmlService;
 use crate::storage::tenant::context::TenantContext;
@@ -700,88 +703,6 @@ fn bootstrap_demo_table(engine: &Arc<InMemoryRelationalEngine>) {
                 ],
             ],
         );
-    }
-}
-
-// =========================================================================
-// Process-wide OLAP result cache (default-OFF; ADR-051 D2 / mandate #16)
-// =========================================================================
-
-/// Master switch for the pgwire OLAP result cache. **Default-OFF.** Set
-/// `PROXIMADB_QUERY_RESULT_CACHE` to a truthy token (`1`/`true`/`on`/`yes`,
-/// case-insensitive) to enable structurally tenant-keyed caching of OLAP SELECT
-/// results with Strong LSN-pinned freshness. Pure + split out so it is
-/// unit-testable without mutating the process environment.
-fn olap_result_cache_on(var: Option<&str>) -> bool {
-    match var.map(str::trim) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-        None => false,
-    }
-}
-
-fn olap_result_cache_enabled() -> bool {
-    olap_result_cache_on(
-        std::env::var("PROXIMADB_QUERY_RESULT_CACHE")
-            .ok()
-            .as_deref(),
-    )
-}
-
-/// Process-wide OLAP result cache, keyed structurally on
-/// `(tenant, namespace, query)`. Shared across every pgwire + REST/gRPC
-/// connection (mirrors [`GLOBAL_ENGINE`]'s singleton pattern).
-pub static GLOBAL_OLAP_RESULT_CACHE: Lazy<Arc<QueryResultCache<ExecutionPipelineResult>>> =
-    Lazy::new(|| Arc::new(QueryResultCache::with_defaults()));
-
-/// Process-wide invalidation coordinator with the OLAP result cache attached,
-/// so writes/DDL drop tenant-scoped entries in one fan-out call (mandate #16b).
-///
-/// Only the `result_cache` arm is attached, deliberately:
-/// - **PlanCache** is already invalidated *lazily* — every
-///   `invalidate_collection` call bumps `CorpusVersionRegistry`, and `PlanCache`
-///   consults that version on lookup → stale entries already miss. An eager
-///   `with_plan_cache` arm would only free memory slightly sooner.
-/// - **BatchGroupCache** has no production instance (test-only) and is keyed on
-///   `(batch_id, group_id)`, not `(tenant, collection)` — there's no
-///   `(tenant, collection) → batch_id` mapping to drive it. Wire it when a live
-///   batch registry lands.
-pub static GLOBAL_OLAP_CACHE_COORDINATOR: Lazy<Arc<CacheInvalidationCoordinator>> =
-    Lazy::new(|| {
-        Arc::new(
-            CacheInvalidationCoordinator::empty()
-                .with_result_cache(GLOBAL_OLAP_RESULT_CACHE.clone()),
-        )
-    });
-
-/// Returns the shared OLAP result cache only when the feature is enabled
-/// (default-OFF). Callers pass `.as_deref()` of this as the `result_cache`
-/// argument to [`try_run_select`].
-pub fn olap_result_cache() -> Option<Arc<QueryResultCache<ExecutionPipelineResult>>> {
-    if olap_result_cache_enabled() {
-        Some(GLOBAL_OLAP_RESULT_CACHE.clone())
-    } else {
-        None
-    }
-}
-
-/// The shared invalidation coordinator (always reachable; its result-cache arm
-/// is a no-op when the flag is off because nothing was ever inserted).
-pub fn olap_cache_coordinator() -> Arc<CacheInvalidationCoordinator> {
-    GLOBAL_OLAP_CACHE_COORDINATOR.clone()
-}
-
-/// Tenant-scoped invalidation of the OLAP result cache after a write/DDL. Drops
-/// every cached entry registered under `(tenant, normalize_table_key(table))`.
-/// The table name is normalized here (matching the read-side dependency keys,
-/// which are `snapshot.tables` keys) so callers can pass the raw parsed name.
-/// Default-OFF: a cheap no-op when the cache flag is unset. Call from the
-/// pgwire INSERT/UPDATE/DELETE/DDL success paths (mandate #16b).
-pub async fn invalidate_olap_result_cache_for(tenant: &str, table: &str) {
-    if olap_result_cache().is_some() {
-        let normalized = normalize_table_key(table);
-        olap_cache_coordinator()
-            .invalidate_collection(tenant, &normalized, &[])
-            .await;
     }
 }
 

@@ -17,9 +17,12 @@
 //! Any failure before step 3 leaves nothing durable. Errors are typed so each
 //! wire surface maps them to its own status codes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
+use crate::query::cache::olap::{enabled_olap_cache_coordinator, invalidate_olap_dependency};
 use crate::services::canonical_wal::{WalAppendIndeterminate, WalAppenderPoisoned};
 use crate::services::dml::{DmlResult, DmlService, DmlStatement, TxnLockScope};
 use crate::services::txn_staging::{
@@ -231,6 +234,8 @@ struct StagedDmlTransaction {
     fork: DmlService,
     staging: Arc<StagingTableRecordStore>,
     permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    cache: Option<Arc<CacheInvalidationCoordinator>>,
+    cache_targets: HashSet<(String, String)>,
     executed: usize,
 }
 
@@ -256,6 +261,8 @@ impl StagedDmlTransaction {
             fork,
             staging,
             permits,
+            cache: enabled_olap_cache_coordinator(),
+            cache_targets: HashSet::new(),
             executed: 0,
         })
     }
@@ -290,6 +297,10 @@ impl StagedDmlTransaction {
             None => run.await,
         };
         let result = result.map_err(|error| AtomicTxnError::Statement { index, error })?;
+        if self.cache.is_some() {
+            self.cache_targets
+                .insert(cache_target(statement.tenant.as_ref(), &statement.table));
+        }
         self.executed += 1;
         Ok((self, result))
     }
@@ -300,6 +311,8 @@ impl StagedDmlTransaction {
             fork,
             staging,
             permits,
+            cache,
+            mut cache_targets,
             ..
         } = self;
         let deferred_stats = fork.take_deferred_stats();
@@ -314,13 +327,23 @@ impl StagedDmlTransaction {
         let batches = staging.into_batches();
         let mut written_tables = Vec::new();
         for batch in &batches {
+            if cache.is_some() {
+                cache_targets.insert(cache_target(
+                    batch.tenant_context.as_ref(),
+                    &batch.table_schema.name,
+                ));
+            }
             if !written_tables.contains(&batch.table_schema.name) {
                 written_tables.push(batch.table_schema.name.clone());
             }
         }
 
         // The commit task retains the op-locks through append, apply and the
-        // deferred statistics updates, even if the caller drops its future.
+        // deferred effects, even if the caller drops its future.
+        let cache_targets = Arc::new(cache_targets);
+        let commit_cache = cache.clone();
+        let commit_cache_targets = cache_targets.clone();
+        let commit_written_tables = written_tables.clone();
         let committed = tokio::spawn(async move {
             let outcome = if batches.is_empty() {
                 Ok(Vec::new())
@@ -330,25 +353,181 @@ impl StagedDmlTransaction {
             if outcome.is_ok() {
                 dml.apply_deferred_stats(deferred_stats).await;
             }
+            let outcome =
+                outcome.map_err(|error| classify_commit_error(error, &commit_written_tables));
+            if outcome.is_ok() || outcome.as_ref().is_err_and(AtomicTxnError::maybe_durable) {
+                invalidate_cache_targets(commit_cache.as_deref(), &commit_cache_targets).await;
+            }
             for guard in retained_guards {
                 guard.release().await;
             }
             drop(permits);
             outcome
         })
-        .await
-        .map_err(|join| AtomicTxnError::OutcomeUnknown {
-            reason: format!("commit task did not complete: {join}"),
-            written_tables: written_tables.clone(),
-        })?;
-        committed.map_err(|error| classify_commit_error(error, &written_tables))?;
+        .await;
+        match committed {
+            Ok(outcome) => outcome?,
+            Err(join) => {
+                invalidate_cache_targets(cache.as_deref(), &cache_targets).await;
+                return Err(AtomicTxnError::OutcomeUnknown {
+                    reason: format!("commit task did not complete: {join}"),
+                    written_tables,
+                });
+            }
+        };
         Ok(written_tables)
+    }
+}
+
+fn cache_target(tenant: Option<&TenantContext>, table: &str) -> (String, String) {
+    (
+        tenant
+            .map(|context| context.tenant_id.clone())
+            .unwrap_or_default(),
+        table.to_owned(),
+    )
+}
+
+async fn invalidate_cache_targets(
+    cache: Option<&CacheInvalidationCoordinator>,
+    targets: &HashSet<(String, String)>,
+) {
+    if let Some(cache) = cache {
+        for (tenant, table) in targets {
+            invalidate_olap_dependency(cache, tenant, table).await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn detached_commit_invalidates_only_the_written_tenant() -> anyhow::Result<()> {
+        use crate::core::search::VectorFreshnessMode;
+        use crate::query::cache::{CacheableResult, QueryKey, QueryResultCache, StructuralKey};
+        use crate::services::MemtableRecordStorage;
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+        use crate::services::record_store::{
+            DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind,
+            TableRecordStore, TableWalAppender,
+        };
+        use async_trait::async_trait;
+        use proximadb_catalog::CatalogTableSchema;
+        use proximadb_records::ProximaRecord;
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct PausedWal {
+            inner: MemoryTableWalAppender,
+            entered: Notify,
+            resume: Notify,
+        }
+
+        #[async_trait]
+        impl TableWalAppender for PausedWal {
+            async fn append_operations(
+                &self,
+                operations: Vec<CanonicalOperation>,
+                tenant_id: Option<String>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                self.inner.append_operations(operations, tenant_id).await
+            }
+
+            async fn append_operations_atomic(
+                &self,
+                operations: Vec<(CanonicalOperation, Option<String>)>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                self.entered.notify_one();
+                self.resume.notified().await;
+                self.inner.append_operations_atomic(operations).await
+            }
+        }
+
+        #[derive(Clone)]
+        struct CachedRows;
+        impl CacheableResult for CachedRows {
+            fn estimated_size_bytes(&self) -> usize {
+                1
+            }
+        }
+
+        let cache = Arc::new(QueryResultCache::with_defaults());
+        let writer = StructuralKey::new(
+            "writer",
+            "public",
+            QueryKey::from_sql("SELECT * FROM orders"),
+        );
+        let bystander = StructuralKey::new("bystander", "public", writer.query.clone());
+        for key in [&writer, &bystander] {
+            cache.insert_fresh(key.clone(), CachedRows, vec!["orders".to_string()], Some(1))?;
+        }
+
+        let wal = Arc::new(PausedWal::default());
+        let store = Arc::new(DirectWalTableRecordStore::new(
+            Arc::new(MemtableRecordStorage::new()),
+            wal.clone(),
+        ));
+        let dml = Arc::new(DmlService::with_record_store(
+            Arc::new(crate::catalog::CatalogManager::new()),
+            store,
+        ));
+        let mut txn = StagedDmlTransaction::begin(&dml, HashSet::new())
+            .await
+            .expect("begin transaction");
+        txn.cache = Some(Arc::new(
+            CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
+        ));
+        let tenant = TenantContext::for_tenant_id("writer");
+        txn.staging
+            .write_mutations(
+                &CatalogTableSchema::new("orders"),
+                vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    ProximaRecord {
+                        oid: "one".to_string(),
+                        ..Default::default()
+                    },
+                )],
+                Some(&tenant),
+            )
+            .await?;
+
+        let caller = tokio::spawn(txn.commit());
+        tokio::time::timeout(Duration::from_secs(5), wal.entered.notified()).await?;
+        assert!(
+            cache
+                .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                .is_some()
+        );
+        caller.abort();
+        assert!(
+            caller
+                .await
+                .expect_err("caller was cancelled")
+                .is_cancelled()
+        );
+        wal.resume.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache
+                .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert!(
+            cache
+                .get_fresh(&bystander, &VectorFreshnessMode::StaleOk, 0)
+                .is_some()
+        );
+        assert_eq!(wal.inner.entries().await.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn commit_errors_are_classified_by_type_not_text() {
