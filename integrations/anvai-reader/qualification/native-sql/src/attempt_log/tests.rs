@@ -222,4 +222,19 @@ fn coverage_fences_overlaps_and_discards_failed_attempts() {
     assert!(capture.take(next, 0).is_err());
     assert_eq!(capture.take(next, 1).unwrap(), serde_json::json!([null]));
     assert!(capture.take(next, 1).is_err());
+
+    let third = Uuid::from_u128(3);
+    assert!(capture.attempt().is_err());
+    db.persist(OWNER, third, START).unwrap();
+    assert_eq!(capture.attempt().unwrap(), third);
+    assert!(capture.attach(source(), Some((next, 1))).is_err());
+    assert!(capture.attach(source(), Some((third, 0))).is_err());
+    capture.attach(source(), Some((third, 7))).unwrap();
+    assert!(capture.attach(source(), Some((third, 7))).is_err());
+    db.persist(OWNER, third, END).unwrap();
+    assert!(capture.attempt().is_err());
+    assert_eq!(
+        capture.take(third, 1).unwrap(),
+        serde_json::json!([{"run":7, "eof":null}])
+    );
 }

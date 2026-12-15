@@ -492,10 +492,41 @@ must validate each file once. The selected tickets fit in one file in
 this layout. The driver rejects a changed layout that violates these
 assumptions. Keep the exact SQL residual in the native plan.
 
-`identity.json` and `summary.jsonl` contain the public measurement inputs
+`identity.json` and `summary.jsonl` contain the measurement inputs
 and per-statement receipts. Require 40 native answers and 48 scan meters
 per scale. The `--smoke` option stops after one arm. These single observations
 measure request behavior in a disposable node. The resolver is local,
 the client measures end-to-end time, and only the separate reader trial
 measures transferred payload bytes. Do not convert the timings into cloud
 latency or billing claims.
+
+### Match each Garage meter to its SQL attempt
+
+Append `--scan-coverage` to the `garage_pg.py` invocation above for a
+separate, serial experiment. Keep all raw files private. The caller
+supplies the same two isolated Python environments. This mode enables
+the local journal and reader budget described under
+[physical scan coverage](#verify-physical-scan-coverage). Journal writes
+are inside client elapsed time. Keep these observations in a separate
+directory from timing runs. The wrong-validator control runs on its
+own host without instrumentation.
+
+Each successful meter carries the attempt UUID and a positive run number.
+The matching private receipt has one `{run, eof}` entry per source.
+Match by both identifiers within each host. The two sides of the
+self-join can report meters in either order. Require both to consume
+authorized EOF. The full scans require 49 examined groups at SF1 and 490
+at SF10. Each filtered opening selects one file and prunes three of four
+groups. The statement must report 65,536 candidates for a single scan
+or 131,072 in total for the self-join. That total cannot establish
+per-side cardinality. These are fixture expectations. Change the layout only in a separate experiment.
+
+After shutdown, reconcile five native receipts and six meters with the
+private journal. The additional denied bind must have its own failed
+terminal and no receipt or requests. Recheck the files for late changes
+before including that arm in the summary. A null EOF, mismatched identity,
+extra meter, inconsistent journal or range policy violation fails the
+control. Cold and uncached GET totals are measurements within the bounds
+in `validate_data`. They can vary with page layout. The resulting
+counts are observations from a loopback S3 fixture. Page counts, bytes
+transferred and billable provider charges need separate measurements.

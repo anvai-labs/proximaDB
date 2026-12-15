@@ -121,6 +121,7 @@ struct Input {
     slot: usize,
     sequence: AtomicU64,
     meters: Arc<Mutex<File>>,
+    capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
     ranges: Option<ReaderCache>,
 }
@@ -137,6 +138,7 @@ pub(super) fn load(
     path: &Path,
     report: &Path,
     live: Arc<AtomicBool>,
+    capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Enrollment>> {
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
     let client: Client = serde_json::from_slice(&read_input(&spec.client)?)?;
@@ -198,6 +200,7 @@ pub(super) fn load(
         live,
         slot,
         sequence: AtomicU64::new(0),
+        capture: capture.cloned(),
         meters: Arc::new(Mutex::new(File::create_new(
             report.with_file_name("meters.jsonl"),
         )?)),
@@ -283,8 +286,15 @@ impl BoundInput for Input {
         let live = self.live.clone();
         let client = self.client.clone();
         let meters = self.meters.clone();
+        let capture = self.capture.clone();
+        let attempt = capture.as_ref().map(|c| c.attempt()).transpose()?;
         let inventory = self.inventory.clone();
         let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
+            if let Some(capture) = capture {
+                capture
+                    .wait_for_release()
+                    .map_err(|_| VisibleReadError::Unavailable("reader handoff timeout".into()))?;
+            }
             let run = RecordedRun {
                 request: &request,
                 record: &record,
@@ -340,11 +350,14 @@ impl BoundInput for Input {
             let retained = inventory
                 .as_ref()
                 .map_or_else(Default::default, InventoryCache::stats);
-            let row = json!({"run":seq,"grants":grants,"resolutions":resolutions,"whole":whole,
+            let mut row = json!({"run":seq,"grants":grants,"resolutions":resolutions,"whole":whole,
                 "open_us":duration.as_micros(),"open_whole":before.whole_get.http_2xx,
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            if let Some(id) = attempt {
+                row["attempt_id"] = json!(id);
+            }
             let failure = || VisibleReadError::Unavailable("meter write failed".into());
             let mut out = meters.lock().map_err(|_| failure())?;
             writeln!(out, "{row}")
@@ -364,6 +377,9 @@ impl BoundInput for Input {
         }
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
+        }
+        if let Some(capture) = &self.capture {
+            source = capture.attach(source, attempt.map(|id| (id, seq)))?;
         }
         Ok(Box::new(source))
     }

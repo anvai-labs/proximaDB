@@ -10,6 +10,7 @@ import numpy as np
 from controls import toggle
 from derive_fee import snapshot_reader
 from evidence import csv_rows, route, sha
+from garage_proof import check_arm, match_scans
 from garage_publish import MAX_DATA_FILES, distinct_keys, read_input
 from pg_schema import connection
 from psycopg import pq
@@ -114,7 +115,9 @@ class GarageServer(Server):
         layout,
         inventory,
         ranges,
+        scan_coverage=False,
     ):
+        self.scan_coverage = scan_coverage
         super().__init__(fixture, output, binary, scale, stock)
         local = output.resolve().parent / "fixture.json"
         raw = read_input(local)
@@ -143,7 +146,8 @@ class GarageServer(Server):
 
     def command(self):
         binary, *args = super().command()
-        return [binary, "--garage", *args]
+        flags = ["--scan-coverage", self.path / "attempts.db"] if self.scan_coverage else []
+        return [binary, "--garage", *flags, *args]
 
     def register(self):
         uri = self.location
@@ -300,7 +304,7 @@ def mismatch(root, folder, binary, stock, scale, out, fixture, layout):
     )
 
 
-def run(root, folder, binary, stock, scale, out, smoke):
+def run(root, folder, binary, stock, scale, out, smoke, scan_coverage=False):
     folder = folder.resolve()
     fresh(out)
     f, digest = freeze_fixture(folder / f"layout-{scale}a" / "fixture.json", out)
@@ -314,6 +318,7 @@ def run(root, folder, binary, stock, scale, out, smoke):
             "tickets": f["digest"],
             "scale": scale,
             "smoke": smoke,
+            "scan_coverage": scan_coverage,
             "fixture_sha256": digest,
             "table_uuid": f["table_uuid"],
             "layouts": layouts,
@@ -336,8 +341,10 @@ def run(root, folder, binary, stock, scale, out, smoke):
             fresh(arm)
             require(sha(binary) == program, "qualification binary changed")
             host = GarageServer(
-                root, arm, binary, scale, stock, folder, digest, layout, reuse, ranges
+                root, arm, binary, scale, stock, folder, digest, layout, reuse, ranges,
+                scan_coverage=scan_coverage,
             )
+            results = []
             with host.running() as child, host.meters.open() as log:
                 first = 1
                 cold = None
@@ -376,8 +383,9 @@ def run(root, folder, binary, stock, scale, out, smoke):
                         cold = data
                     first += scans
                     gets = sum(m["whole"] + m["ranges"] for m in meters)
-                    append(
-                        out / "summary.jsonl",
+                    if scan_coverage:
+                        match_scans(ev, meters, key, scale)
+                    results.append(
                         {
                             "arm": label,
                             "fixture_sha256": digest,
@@ -399,6 +407,10 @@ def run(root, folder, binary, stock, scale, out, smoke):
                 and sha256(read_input(out / "fixture.json")).hexdigest() == digest,
                 "input changed during measurement",
             )
+            if scan_coverage:
+                check_arm(host, results)
+            for result in results:
+                append(out / "summary.jsonl", result)
             if smoke:
                 return
 
@@ -409,4 +421,5 @@ if __name__ == "__main__":
         parser.add_argument(arg, type=Path)
     parser.add_argument("scale", type=int, choices=(1, 10))
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--scan-coverage", action="store_true")
     run(**vars(parser.parse_args()))

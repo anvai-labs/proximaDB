@@ -86,7 +86,7 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         )
         .unwrap();
     };
-    let open = || super::garage_input::load(&args, &report, Arc::new(AtomicBool::new(true)));
+    let open = || super::garage_input::load(&args, &report, Arc::new(AtomicBool::new(true)), None);
     let endpoint = |port: &str| {
         write(
             &client,
@@ -150,7 +150,8 @@ fn garage_enrollment_checks_the_frozen_publication_before_creating_a_meter() {
         super::garage_input::load(
             &args,
             &boundary_report.join("report"),
-            Arc::new(AtomicBool::new(true))
+            Arc::new(AtomicBool::new(true)),
+            None
         )
         .is_ok()
     );

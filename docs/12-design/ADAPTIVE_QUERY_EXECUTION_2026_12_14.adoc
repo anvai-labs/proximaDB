@@ -358,6 +358,14 @@ never reconstruct missing physical evidence.
 | Completed, files selected | Count groups examined and pruned within those files. Never extrapolate to skipped files.
 |===
 
+For the serial Garage qualification, register each opening with a
+host-local run number under the private attempt ID. Attach both to its
+own S3 request meter. Reconcile successful full drains against the same
+attempt and run irrespective of meter arrival order. A provider success
+cannot establish consumption. Never derive a page skip from a change in
+GETs. Page geometry, read windows and range retention can independently
+change those counts for the same file and row group coverage.
+
 Before parallelizing, assign opening IDs under each plan occurrence and
 task attempt. Join observations to those IDs, including retries. Attribute
 physical IO separately through ADR-100. Neither SQL success nor a low
