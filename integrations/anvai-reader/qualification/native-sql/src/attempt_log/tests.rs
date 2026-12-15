@@ -168,3 +168,10 @@ async fn a_terminal_cannot_cross_the_original_identity_scope() {
     db.record(&who, id, END).await.unwrap();
     assert_eq!(bodies(&db, id).len(), 2);
 }
+
+#[test]
+fn journal_requires_a_literal_persistent_file() {
+    for name in ["", ":memory:", "file::memory:", "file:attempts?mode=memory"] {
+        assert!(Journal::open(Path::new(name)).is_err(), "{name}");
+    }
+}

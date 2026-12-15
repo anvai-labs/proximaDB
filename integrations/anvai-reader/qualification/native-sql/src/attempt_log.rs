@@ -26,14 +26,22 @@ pub(super) struct Journal(Arc<Mutex<Connection>>);
 
 impl Journal {
     pub(super) fn open(path: &Path) -> Result<Self> {
+        // SQLite can parse URIs even without SQLITE_OPEN_URI in bundled
+        // builds. The caller must supply a literal path on local storage.
         ensure!(
-            path.file_name().is_some() && path != Path::new(":memory:"),
+            path.file_name().is_some()
+                && path != Path::new(":memory:")
+                && !path.as_os_str().as_encoded_bytes().starts_with(b"file:"),
             "expected a journal file"
         );
         let mut db = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
         )?;
+        ensure!(
+            db.path().is_some_and(|name| !name.is_empty()),
+            "journal has no backing file"
+        );
         db.busy_timeout(Duration::ZERO)?;
         // Retain the database lock across transactions. Acquire it before
         // declaring any previous writer's unfinished statements incomplete.

@@ -208,7 +208,8 @@ new receipt stream and shares the same private attempt database.
 ```
 
 The host accepts `[--garage] [--attempts DB] PINS RECEIPTS PG REST GRPC FLIGHT`.
-Use an operator-owned directory on a local filesystem with reliable locking.
+Supply a literal file path in a private operator-owned directory on a local
+filesystem with reliable locking. URI names and memory databases are refused.
 Do not let a SQL client choose the database. Its contents include private
 timings and pseudonymous ownership. Do not publish the file. Keep this
 option off for timed comparisons unless every cell measures the same IO.
