@@ -823,6 +823,11 @@ jobs:
               - 'src/query/**'
               - 'src/network/**'
               - 'src/services/dml/**'
+              - 'src/services/atomic_txn.rs'
+              - 'src/services/canonical_wal.rs'
+              - 'src/services/oltp_gate.rs'
+              - 'src/services/record_store.rs'
+              - 'src/services/txn_staging.rs'
               - 'src/core/**'
               - 'tests/*pgwire*'
               - 'tests/rel_*'
@@ -834,6 +839,7 @@ jobs:
               - 'tests/native_tpch_q18_q20_e2e.rs'
               - 'tests/common/pg_server.rs'
               - '.config/nextest.toml'
+              - '.github/actions/rust-setup/action.yml'
               - '.github/workflows/ci.yml'
             # SDK filters
             go_sdk:
