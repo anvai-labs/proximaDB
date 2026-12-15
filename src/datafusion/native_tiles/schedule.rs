@@ -41,6 +41,7 @@ struct Usage {
     reserved: usize,
 }
 pub(super) struct State {
+    attempt: Option<uuid::Uuid>,
     pub limits: Limits,
     usage: Mutex<Usage>,
 }
@@ -97,7 +98,13 @@ impl State {
         }
     }
     pub(super) fn enter(&self, kind: &'static str) {
-        *self.usage.lock().receipt.operators.entry(kind).or_default() += 1;
+        self.count_entry(kind);
+    }
+    fn count_entry(&self, kind: &'static str) -> usize {
+        let mut usage = self.usage.lock();
+        let count = usage.receipt.operators.entry(kind).or_default();
+        *count += 1;
+        *count
     }
     pub(super) fn pairs(&self, count: usize) {
         let mut u = self.usage.lock();
@@ -380,8 +387,9 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 }
             }
             Tile::Read(op)=>{
-                state.enter("scan");
-                let source=op.input.scan(op.request.clone()).map_err(fail)?;
+                let opening = state.count_entry("scan");
+                let execution = state.attempt.map(|attempt_id| super::ScanExecution { attempt_id, opening });
+                let source=op.input.scan_scoped(op.request.clone(), execution).map_err(fail)?;
                 if source.output_schema()!=op.request.transport{
                     Err(fail("reader returned a different transport schema"))?;
                 }
@@ -465,7 +473,7 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
     })
 }
 
-pub(super) async fn run(plan: Plan, limits: Limits) -> Result<Output> {
+pub(super) async fn run(plan: Plan, limits: Limits, attempt: Option<uuid::Uuid>) -> Result<Output> {
     // One timer per statement, independent of scan and batch counts.
     // Dropping the losing future releases even a stalled input stream.
     let stop = limits.cancelled.clone();
@@ -477,13 +485,14 @@ pub(super) async fn run(plan: Plan, limits: Limits) -> Result<Output> {
     };
     tokio::select! {
         biased;
-        result=collect(plan,limits)=>result,
+        result=collect(plan,limits,attempt)=>result,
         cancelled=watch=>cancelled,
     }
 }
 
-async fn collect(plan: Plan, limits: Limits) -> Result<Output> {
+async fn collect(plan: Plan, limits: Limits, attempt: Option<uuid::Uuid>) -> Result<Output> {
     let state = Arc::new(State {
+        attempt,
         limits,
         usage: Mutex::new(Usage {
             receipt: Receipt::default(),

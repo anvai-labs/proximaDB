@@ -141,7 +141,7 @@ checks overlapping stream lifetimes on one pinned object-store assignment.
 Require independent live grants even on a warm hit. A cancelled or
 revoked pull cannot produce completion. A consumer retaining an Arrow
 slice still occupies batch and byte capacity after the stream stops.
-This is a prerequisite for the admission work in D. It leaves shared
+This is a prerequisite for the admission work in D. It leaves cross-principal
 PGWire identity, queue fairness, concurrent transport attribution and
 incomplete cache fills open.
 
@@ -166,7 +166,17 @@ The separate link:../../../integrations/anvai-reader/qualification/native-sql/RE
 pairs each consumed EOF with an S3 request meter under the same local
 attempt and reader run. Reconcile the private logs after shutdown.
 Preserve both sides of self-joins and reject a request on a denied bind.
-These serial IDs do not identify tasks, partitions or retries. Next,
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#check-overlapping-identical-selects[overlap control]
+uses the journal UUID and a one-based opening assigned at native dispatch.
+Only the live execution holds the UUID. Keep it out of prepared plans,
+SQL results and grants. Index coverage by opening before joining each
+meter on UUID and run. Two identical statements can finish in either
+order. Require independent authorization, complete EOF, result equality
+and journal overlap. Release volatile handles even when cancellation
+prevents a callback. Never manufacture a terminal on drop.
+
+These IDs do not identify distributed tasks, partitions or retries. Next,
 preserve per-occurrence identity across tasks and capture the response
 bytes alongside request counts. Test absent page indexes and Bloom
 filters before attributing skips to either. Keep B and C partial until

@@ -181,60 +181,167 @@ fn journal_requires_a_literal_persistent_file() {
     }
 }
 
-#[test]
-fn coverage_fences_overlaps_and_discards_failed_attempts() {
+use proximadb::datafusion::native_tiles::ScanExecution;
+use proximadb_anvai_reader::AnvaiReaderScan;
+
+fn source() -> AnvaiReaderScan {
     use arrow_schema::{DataType, Field, Schema};
-    use proximadb_anvai_reader::AnvaiReaderScan;
+    AnvaiReaderScan::new(
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
+        1,
+        8,
+        |_| unreachable!(),
+    )
+    .unwrap()
+}
+
+fn scope(attempt_id: Uuid, opening: usize) -> ScanExecution {
+    ScanExecution {
+        attempt_id,
+        opening,
+    }
+}
+
+#[test]
+fn coverage_bounds_attempts_and_discards_only_the_failed_one() {
     let dir = tempdir().unwrap();
     let db = Journal::open(&dir.path().join("audit"))
         .unwrap()
         .with_coverage();
     let capture = db.coverage().unwrap();
-    let source = || {
-        AnvaiReaderScan::new(
-            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            1,
-            8,
-            |_| unreachable!(),
-        )
-        .unwrap()
-    };
     let first = Uuid::from_u128(1);
     let next = Uuid::from_u128(2);
-    assert!(capture.observe(source()).is_err());
+    let third = Uuid::from_u128(3);
+    assert!(capture.attach(source(), scope(first, 1), None).is_err());
     db.persist(OWNER, first, START).unwrap();
-    capture.observe(source()).unwrap();
-    capture.observe(source()).unwrap();
-    assert!(capture.observe(source()).is_err());
+    db.persist(OWNER, next, START).unwrap();
+    assert!(db.persist(OWNER, third, START).is_err());
+    assert!(bodies(&db, third).is_empty());
+    capture.attach(source(), scope(next, 1), None).unwrap();
+    capture.attach(source(), scope(first, 2), None).unwrap();
+    // Equal count with an opening missing is still a mismatch.
+    assert!(db.persist(OWNER, first, END).is_err());
+    capture.attach(source(), scope(first, 1), None).unwrap();
+    for opening in [0, 1, 3] {
+        assert!(
+            capture
+                .attach(source(), scope(first, opening), None)
+                .is_err()
+        );
+    }
     assert!(db.persist(OWNER, first, END).is_err());
     assert_eq!(bodies(&db, first).len(), 1);
-    assert!(db.persist(OWNER, next, START).is_err());
-    assert!(bodies(&db, next).is_empty());
-    assert!(capture.take(first, 1).is_err());
+    assert!(capture.take(first, 2).is_err());
     db.persist(OWNER, first, DENIAL).unwrap();
-    db.persist(OWNER, next, START).unwrap();
-    capture.observe(source()).unwrap();
+    db.persist(OWNER, third, START).unwrap();
     for event in [START, END, START, END] {
-        db.persist(OWNER, next, event).unwrap();
+        assert!(!db.persist(OWNER, next, event).unwrap());
     }
-    assert!(capture.observe(source()).is_err());
+    assert!(capture.attach(source(), scope(next, 2), None).is_err());
     assert!(capture.take(first, 1).is_err());
     assert!(capture.take(next, 0).is_err());
     assert_eq!(capture.take(next, 1).unwrap(), serde_json::json!([null]));
     assert!(capture.take(next, 1).is_err());
 
-    let third = Uuid::from_u128(3);
-    assert!(capture.attempt().is_err());
-    db.persist(OWNER, third, START).unwrap();
-    assert_eq!(capture.attempt().unwrap(), third);
-    assert!(capture.attach(source(), Some((next, 1))).is_err());
-    assert!(capture.attach(source(), Some((third, 0))).is_err());
-    capture.attach(source(), Some((third, 7))).unwrap();
-    assert!(capture.attach(source(), Some((third, 7))).is_err());
-    db.persist(OWNER, third, END).unwrap();
-    assert!(capture.attempt().is_err());
+    assert!(capture.attach(source(), scope(third, 1), Some(0)).is_err());
+    capture.attach(source(), scope(third, 2), Some(7)).unwrap();
+    assert!(capture.attach(source(), scope(third, 1), Some(7)).is_err());
+    capture.attach(source(), scope(third, 1), Some(8)).unwrap();
+    let NativeAttemptEvent::Converted {
+        rows,
+        filter_bindings,
+        rows_read,
+        peak_reserved,
+        elapsed_us,
+        ..
+    } = END
+    else {
+        unreachable!()
+    };
+    db.persist(
+        OWNER,
+        third,
+        NativeAttemptEvent::Converted {
+            rows,
+            scans: 2,
+            filter_bindings,
+            rows_read,
+            peak_reserved,
+            elapsed_us,
+        },
+    )
+    .unwrap();
     assert_eq!(
-        capture.take(third, 1).unwrap(),
-        serde_json::json!([{"run":7, "eof":null}])
+        capture.take(third, 2).unwrap(),
+        serde_json::json!([
+        {"run":8, "eof":null}, {"run":7, "eof":null}])
     );
+}
+
+#[test]
+fn overlapping_identical_statements_keep_separate_evidence() {
+    let dir = tempdir().unwrap();
+    let db = Journal::open(&dir.path().join("audit"))
+        .unwrap()
+        .with_coverage();
+    let capture = db.coverage().unwrap();
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    db.persist(OWNER, a, START).unwrap();
+    db.persist(OWNER, b, START).unwrap();
+    capture.attach(source(), scope(a, 1), Some(11)).unwrap();
+    assert!(capture.attach(source(), scope(b, 1), Some(11)).is_err());
+    capture.attach(source(), scope(b, 1), Some(12)).unwrap();
+    db.persist(OWNER, b, END).unwrap();
+    db.persist(OWNER, a, END).unwrap();
+    for (id, run) in [(a, 11), (b, 12)] {
+        assert_eq!(
+            capture.take(id, 1).unwrap(),
+            serde_json::json!([{"run":run, "eof":null}])
+        );
+        assert!(capture.take(id, 1).is_err());
+    }
+}
+
+#[test]
+fn abandoned_handoff_and_cancelled_callback_release_only_volatile_state() {
+    let dir = tempdir().unwrap();
+    let db = Journal::open(&dir.path().join("audit"))
+        .unwrap()
+        .with_coverage();
+    let capture = db.coverage().unwrap();
+    let [a, b, c, d] = [1, 2, 3, 4].map(Uuid::from_u128);
+    assert!(db.persist([3; 32], b, START).unwrap());
+    // Block the actual SQLite write, poll record until spawn_blocking
+    // hands it off, then cancel before the worker can return its slot.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    {
+        let _guard = runtime.enter();
+        let _lock = db.0.lock().unwrap();
+        let who = OwnedPortIdentity::default();
+        let mut write = db.record(&who, a, START);
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    assert_eq!(bodies(&db, a).len(), 1);
+    capture.attach(source(), scope(b, 1), None).unwrap();
+    assert!(db.persist(OWNER, c, START).unwrap());
+    assert!(capture.attach(source(), scope(a, 1), None).is_err());
+    db.persist([3; 32], b, END).unwrap();
+    assert!(db.persist(OWNER, d, START).is_err());
+    db.release(b);
+    assert!(capture.take(b, 1).is_err());
+    assert!(db.persist(OWNER, d, START).unwrap());
+    assert_eq!(bodies(&db, a).len(), 1);
+    assert_eq!(bodies(&db, b).len(), 2);
+    capture.attach(source(), scope(c, 1), None).unwrap();
+    db.persist(OWNER, c, END).unwrap();
+    capture.take(c, 1).unwrap();
 }

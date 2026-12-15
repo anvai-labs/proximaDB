@@ -126,7 +126,7 @@ def qualification_sql(table, fields, pin, root):
 
 
 class Server:
-    """Serve only immutable test inputs. One synchronous client owns the host log."""
+    """Serve only immutable test inputs. Server.run requires a serial client."""
 
     def __init__(self, fixture, output, binary, scale, stock):
         self.fixture = fixture.resolve()

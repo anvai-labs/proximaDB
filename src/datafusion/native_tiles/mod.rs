@@ -55,6 +55,25 @@ pub trait BoundInput: Send + Sync + std::fmt::Debug {
     }
     /// Recheck permission and open a fresh one-shot operator for this use.
     fn scan(&self, request: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String>;
+
+    /// Optional private execution context for instrumented inputs. Always apply
+    /// the same live checks as scan. No execution identity belongs in a plan.
+    fn scan_scoped(
+        &self,
+        request: ScanRequest,
+        _execution: Option<ScanExecution>,
+    ) -> Result<Box<dyn ExecutionOperator>, String> {
+        self.scan(request)
+    }
+}
+
+/// Correlation only. Neither field conveys access to the input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScanExecution {
+    /// Random ID acknowledged by the statement's journal.
+    pub attempt_id: uuid::Uuid,
+    /// One-based invocation within the attempt, independent of completion order.
+    pub opening: usize,
 }
 
 /// Reader ordinals refer to the enrolled schema. Hints use transport order.
@@ -338,7 +357,15 @@ impl NativeQuery {
     }
 
     pub(crate) async fn run_typed(self, limits: Limits) -> datafusion::error::Result<Output> {
-        let mut out = schedule::run(self.template, limits).await?;
+        self.run_for_attempt(limits, None).await
+    }
+
+    pub(crate) async fn run_for_attempt(
+        self,
+        limits: Limits,
+        attempt: Option<uuid::Uuid>,
+    ) -> datafusion::error::Result<Output> {
+        let mut out = schedule::run(self.template, limits, attempt).await?;
         // Only private PGWire queries request companion scales. The adapter
         // consumes them positionally and exposes the original schema.
         if self.display.is_empty()

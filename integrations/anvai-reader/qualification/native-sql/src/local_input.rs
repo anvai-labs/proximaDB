@@ -2,7 +2,7 @@
 //! AnvaiReader operator with the same identity and live grant checks.
 use anyhow::{Context, Result, bail, ensure};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use proximadb::datafusion::native_tiles::{BoundInput, ScanRequest};
+use proximadb::datafusion::native_tiles::{BoundInput, ScanExecution, ScanRequest};
 use proximadb_anvai_reader::{
     AnvaiReaderScan,
     reader::{
@@ -170,6 +170,19 @@ impl BoundInput for Input {
         Some(0)
     }
     fn scan(&self, r: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String> {
+        self.scan_scoped(r, None)
+    }
+
+    fn scan_scoped(
+        &self,
+        r: ScanRequest,
+        execution: Option<ScanExecution>,
+    ) -> Result<Box<dyn ExecutionOperator>, String> {
+        let scope = self
+            .capture
+            .as_ref()
+            .map(|_| execution.ok_or("unscoped scan"))
+            .transpose()?;
         if !self.authorized.load(Ordering::Acquire) {
             return Err("local grant unavailable".into());
         }
@@ -253,8 +266,8 @@ impl BoundInput for Input {
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
         }
-        if let Some(capture) = &self.capture {
-            source = capture.observe(source)?;
+        if let (Some(capture), Some(scope)) = (&self.capture, scope) {
+            source = capture.attach(source, scope, None)?;
         }
         Ok(Box::new(source))
     }

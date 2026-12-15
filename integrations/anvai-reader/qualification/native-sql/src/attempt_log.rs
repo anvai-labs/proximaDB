@@ -98,7 +98,9 @@ impl Journal {
         self.1.as_ref()
     }
 
-    fn persist(&self, owner: [u8; 32], id: Uuid, event: NativeAttemptEvent) -> Result<()> {
+    // True only for a newly committed capture slot. An idempotent replay
+    // must never acquire cleanup rights over the original caller.
+    fn persist(&self, owner: [u8; 32], id: Uuid, event: NativeAttemptEvent) -> Result<bool> {
         let step = i64::from(!matches!(event, NativeAttemptEvent::Started { .. }));
         let body = serde_json::to_string(&event)?;
         let key = id.as_bytes().as_slice();
@@ -136,16 +138,35 @@ impl Journal {
                 "attempt insert failed"
             );
             if let Some(capture) = self.coverage() {
-                return capture.commit(id, event, tx);
+                capture.commit(id, event, tx)?;
+                return Ok(step == 0);
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(false)
+    }
+}
+
+// If cancellation races a blocking start, Tokio may drop the result
+// without polling record again. Keep cleanup armed across that gap.
+struct StartHandoff(Option<(Journal, Uuid)>);
+
+impl Drop for StartHandoff {
+    fn drop(&mut self) {
+        if let Some((journal, id)) = self.0.take() {
+            journal.release(id);
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl NativeAttemptLog for Journal {
+    fn release(&self, id: Uuid) {
+        if let Some(capture) = self.coverage() {
+            capture.discard(id);
+        }
+    }
+
     async fn record(
         &self,
         who: &OwnedPortIdentity,
@@ -164,9 +185,16 @@ impl NativeAttemptLog for Journal {
         .map_err(|_| AttemptWriteError)?;
         let owner = Sha256::digest(scope).into();
         let journal = self.clone();
-        tokio::task::spawn_blocking(move || journal.persist(owner, id, event))
-            .await
-            .map_err(|_| AttemptWriteError)?
-            .map_err(|_| AttemptWriteError)
+        let mut handoff = tokio::task::spawn_blocking(move || {
+            let fresh = journal
+                .persist(owner, id, event)
+                .map_err(|_| AttemptWriteError)?;
+            Ok::<_, AttemptWriteError>(StartHandoff(fresh.then_some((journal, id))))
+        })
+        .await
+        .map_err(|_| AttemptWriteError)??;
+        // The dispatcher's Pending now owns any temporary slot.
+        handoff.0 = None;
+        Ok(())
     }
 }

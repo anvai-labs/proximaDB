@@ -1,4 +1,4 @@
-//! Loopback-only, single-client test host. A fresh catalog and empty data
+//! Loopback-only qualification host. A fresh catalog and empty data
 //! directory are created for each run. This is never a deployment profile.
 mod attempt_log;
 mod garage_input;

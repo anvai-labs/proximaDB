@@ -341,13 +341,17 @@ capture and offline replay. Legacy sealed observations with no binding
 measurement remain unknown. This contract does not change the public
 plan shape digest, imply provider savings or allow a cached grant.
 
-The opt-in link:../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[serial qualification host]
-joins each opening's completion handle to one journal attempt. The order
-is local to this control. A failed attempt discards all handles. A converted
-attempt can emit a private receipt only once, with the matching ID and scan
-count. A missing terminal or missing callback leaves the collector closed
-to new work until restart. Preserve the durable journal on restart and
-never reconstruct missing physical evidence.
+The opt-in link:../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[qualification host]
+accepts two active journal attempts and bounds each to two source openings.
+Each execution supplies its own UUID to native dispatch. Assign a one-based
+ordinal when entering a scan. Use this pair for local evidence, independently
+of SQL digest, input alias, thread and completion order. Refuse an excess
+start before commit. Reject an invalid, duplicate or missing ordinal.
+A converted attempt can emit a private receipt only once, with matching
+UUID and scan count. Failure, cancellation or a dropped callback releases
+only its own transient slot. A blocking start that finishes after its
+caller leaves must release the slot too. Preserve the journal on restart.
+Never reconstruct physical observations or fabricate a terminal.
 
 [cols="2,3",options="header"]
 |===
@@ -358,7 +362,7 @@ never reconstruct missing physical evidence.
 | Completed, files selected | Count groups examined and pruned within those files. Never extrapolate to skipped files.
 |===
 
-For the serial Garage qualification, register each opening with a
+For the Garage qualification, register each opening with a
 host-local run number under the private attempt ID. Attach both to its
 own S3 request meter. Reconcile successful full drains against the same
 attempt and run irrespective of meter arrival order. A provider success
@@ -366,7 +370,14 @@ cannot establish consumption. Never derive a page skip from a change in
 GETs. Page geometry, read windows and range retention can independently
 change those counts for the same file and row group coverage.
 
-Before parallelizing, assign opening IDs under each plan occurrence and
+The link:../../integrations/anvai-reader/qualification/native-sql/README.md#check-overlapping-identical-selects[overlap check]
+uses two clients with one principal and one immutable snapshot. Require
+both starts before either conversion. Verify each wire answer separately
+and reconcile the journal, receipts and independent request meters after
+shutdown. A shared cache reports host totals. Do not allocate those totals
+to clients by arrival time.
+
+Before parallelizing a statement, assign opening IDs under each plan occurrence and
 task attempt. Join observations to those IDs, including retries. Attribute
 physical IO separately through ADR-100. Neither SQL success nor a low
 candidate count establishes provider savings.

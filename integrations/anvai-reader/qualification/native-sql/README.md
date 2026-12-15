@@ -380,14 +380,17 @@ the workload ledger.
 ```
 
 The local host's `--scan-coverage DB` option requires exclusive use of a
-private journal. It shares one stream permit, two outstanding batches and
-64 MiB of retained Arrow capacity across these serial scans. Each attempt
-can open at most two sources. The fixture rejects another attempt until
-the completion callback claims its handles or a failure clears them.
-A blocking worker waits up to five seconds for the previous stream to
-release its permit after a short read. File writes require a serial client.
-If the host loses a terminal or completion callback, restart it with the
-same journal and a fresh receipt file. Keep raw receipts and DB private.
+private journal. The host holds up to two attempts with two openings
+each, four shared stream permits, eight outstanding batches and a shared
+64 MiB retained Arrow limit. It refuses excess starts before committing
+them. A blocking worker can wait up to five seconds while all
+stream permits are in use. This is a snapshot check. Another worker
+may take the last permit before the reader opens. The reader enforces
+capacity atomically and can refuse that open without retry. Each attempt releases its
+temporary state on failure, cancellation or after the receipt callback.
+A lost terminal remains incomplete in the journal. Restart with a fresh
+receipt file and retain the original journal for recovery checks.
+Keep raw receipts and the database private.
 
 `scan_coverage` appears only on this private receipt beside the attempt ID.
 Each array slot corresponds to one opening in order. A null slot means
@@ -530,3 +533,30 @@ control. Cold and uncached GET totals are measurements within the bounds
 in `validate_data`. They can vary with page layout. The resulting
 counts are observations from a loopback S3 fixture. Page counts, bytes
 transferred and billable provider charges need separate measurements.
+
+## Check overlapping identical SELECTs
+
+After each Garage publication above and before stopping Garage, run the
+following from the same environment. Use SF1 first, then SF10. Supply
+a new output directory for each arm.
+
+```bash
+"$py" "$qualification/concurrent_proof.py" "$run/tpcds" "$trial" \
+    "$binary" "$STOCK19" "$sf" "$trial/overlap-$sf"
+```
+
+Two independent psql clients submit the same aggregate against the same
+snapshot and principal with inventory and range reuse enabled. Check each
+CSV against the Parquet reference. After shutdown require two starts
+before either terminal, both native conversions, two full scans and
+separate grant checks, resolutions and successful request meters. Failure
+to overlap fails this control. The ordinal in the private coverage array
+is the opening index within an attempt. The positive run number belongs
+to the host. Neither is a client ID. The query digest is identical and
+cannot disambiguate executions. The control matches evidence by attempt
+and run without claiming which client owns which UUID.
+
+Read `verified.json` only after a successful exit. GET counts are totals
+across both scans. Shared inventory counters may advance during either
+scan. Do not interpret these as per-attempt cache hits, charges, physical
+parallelism, inter-tenant isolation or fair scheduling.
