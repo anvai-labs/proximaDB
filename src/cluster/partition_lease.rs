@@ -45,6 +45,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use proximadb_iceberg_engine::manifest::{CommitOutcome, ManifestCommitter};
 use proximadb_object_store::ProximaObjectStore;
@@ -104,7 +105,7 @@ impl ResourceType {
     pub const LEGACY_COLLECTION: &'static str = "collection";
 
     /// Human-readable name for logging
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &'static str {
         match self {
             ResourceType::Collection => "collection",
             ResourceType::Table => "table",
@@ -2248,7 +2249,7 @@ impl PartitionLeaseStore {
         generation: u64,
         lease_ms: i64,
         clock: impl Fn() -> i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         let committer = self.committer_for_key(key)?;
         let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
         let matches = |lease: &PartitionLease, now_ms| {
@@ -2259,11 +2260,11 @@ impl PartitionLeaseStore {
         };
         let Some((parent, mut lease)) = Self::read_with_committer(&committer, &key_desc).await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let now_ms = clock();
         if !matches(&lease, now_ms) {
-            return Ok(false);
+            return Ok(None);
         }
         lease.expires_at_ms = lease.expires_at_ms.max(now_ms.saturating_add(lease_ms));
         let payload = serde_json::to_vec(&lease).context("encoding partition lease renewal")?;
@@ -2274,11 +2275,12 @@ impl PartitionLeaseStore {
         {
             CommitOutcome::Committed(version) => {
                 self.best_effort_prune(&committer, version, &key_desc).await;
-                Ok(true)
+                Ok(Some(lease.expires_at_ms))
             }
             CommitOutcome::Conflict { .. } => Ok(Self::read_with_committer(&committer, &key_desc)
                 .await?
-                .is_some_and(|(_, latest)| matches(&latest, clock()))),
+                .filter(|(_, latest)| matches(latest, clock()))
+                .map(|(_, latest)| latest.expires_at_ms)),
         }
     }
 
@@ -2435,6 +2437,16 @@ impl PartitionLeaseStore {
         holder_pod: &str,
         now_ms: i64,
     ) -> Result<()> {
+        self.release_generation(key, holder_pod, None, now_ms).await
+    }
+
+    async fn release_generation(
+        &self,
+        key: &ResourceKey,
+        holder_pod: &str,
+        generation: Option<u64>,
+        now_ms: i64,
+    ) -> Result<()> {
         let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
         let committer = self.committer_for_key(key)?;
 
@@ -2458,7 +2470,10 @@ impl PartitionLeaseStore {
 
         // Only the current holder may release, and only a live (non-tombstoned)
         // lease. Anything else is a stale no-op.
-        if lease.holder_pod != holder_pod || lease.released {
+        if lease.holder_pod != holder_pod
+            || lease.released
+            || generation.is_some_and(|generation| generation != lease.generation)
+        {
             return Ok(());
         }
 
@@ -2504,6 +2519,27 @@ struct HeldResourceLease {
     key: ResourceKey,
     /// DML guards remain bound to their acquired generation across renewals.
     dml_owner: Option<(String, u64)>,
+    expires_at_ms: AtomicI64,
+}
+
+struct ResourceOperationGuard<'a> {
+    operations: &'a DashMap<String, Arc<Mutex<()>>>,
+    identity: &'a str,
+    mutex: Option<Arc<Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for ResourceOperationGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Some(mutex) = self.mutex.take() {
+            self.operations.remove_if(self.identity, move |_, current| {
+                let same_operation = Arc::ptr_eq(current, &mutex);
+                drop(mutex);
+                same_operation && Arc::strong_count(current) == 1
+            });
+        }
+    }
 }
 
 /// Ties the durable [`PartitionLeaseStore`] to the in-memory
@@ -2527,6 +2563,9 @@ pub struct PartitionLeaseManager {
     /// Full-key leases held by this pod that are not represented in the legacy
     /// `(tenant, collection)` primary-pod registry.
     held_resource_keys: DashMap<String, Arc<HeldResourceLease>>,
+    /// Serialize claims, renewals, and releases on the same durable key.
+    resource_operations: DashMap<String, Arc<Mutex<()>>>,
+    dml_locks: RwLock<HashMap<DmlLockKey, DmlLockRegistration>>,
     /// Incarnation bumps already performed by this process. A new manager on
     /// restart starts empty and therefore performs a fresh durable CAS bump.
     writer_incarnations: DashMap<String, (u64, i64)>,
@@ -2565,6 +2604,8 @@ impl PartitionLeaseManager {
             lease_ms,
             strategies: DashMap::new(),
             held_resource_keys: DashMap::new(),
+            resource_operations: DashMap::new(),
+            dml_locks: RwLock::new(HashMap::new()),
             writer_incarnations: DashMap::new(),
         }
     }
@@ -2739,6 +2780,11 @@ impl PartitionLeaseManager {
     ///
     /// Returns whether this pod now owns the resource.
     pub async fn acquire_with_key(&self, key: &ResourceKey, now_ms: i64) -> Result<bool> {
+        let identity = Self::resource_key_identity(key);
+        let _operation = self.resource_operation(&identity).await;
+        if self.has_dml_registration(&identity) {
+            return Ok(false);
+        }
         let ttl_ms = self.get_ttl_for_resource(&key.resource_type);
         let outcome = self
             .store
@@ -2755,7 +2801,6 @@ impl PartitionLeaseManager {
             return Ok(self.reconcile(&key.tenant_id, collection_id, outcome));
         }
 
-        let identity = Self::resource_key_identity(key);
         match outcome {
             LeaseOutcome::Acquired(_) => {
                 self.track_held_key(key);
@@ -2770,19 +2815,26 @@ impl PartitionLeaseManager {
 
     /// Track a generalized resource lease for periodic renewal.
     pub fn track_held_key(&self, key: &ResourceKey) {
-        self.held_resource_keys.insert(
-            Self::resource_key_identity(key),
-            Arc::new(HeldResourceLease {
-                key: key.clone(),
-                dml_owner: None,
-            }),
-        );
+        let held = Arc::new(HeldResourceLease {
+            key: key.clone(),
+            dml_owner: None,
+            expires_at_ms: AtomicI64::new(0),
+        });
+        self.held_resource_keys
+            .entry(Self::resource_key_identity(key))
+            .and_modify(|current| {
+                if current.dml_owner.is_none() {
+                    *current = held.clone();
+                }
+            })
+            .or_insert(held);
     }
 
     fn track_dml_lease(&self, key: &ResourceKey, lease: &PartitionLease) {
         let held = Arc::new(HeldResourceLease {
             key: key.clone(),
             dml_owner: Some((lease.holder_pod.clone(), lease.generation)),
+            expires_at_ms: AtomicI64::new(lease.expires_at_ms),
         });
         // A claim can finish post-commit work out of order. Keep the newer
         // registration when an earlier acquisition resumes.
@@ -2800,6 +2852,28 @@ impl PartitionLeaseManager {
             .or_insert(held);
     }
 
+    async fn resource_operation<'a>(&'a self, identity: &'a str) -> ResourceOperationGuard<'a> {
+        let mutex = self
+            .resource_operations
+            .entry(identity.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let mut operation = ResourceOperationGuard {
+            operations: &self.resource_operations,
+            identity,
+            mutex: Some(mutex.clone()),
+            guard: None,
+        };
+        operation.guard = Some(mutex.lock_owned().await);
+        operation
+    }
+
+    fn has_dml_registration(&self, identity: &str) -> bool {
+        self.held_resource_keys
+            .get(identity)
+            .is_some_and(|held| held.dml_owner.is_some())
+    }
+
     /// Explicitly relinquish a generalized resource lease (F7): drop the
     /// in-memory held-key entry and publish a durable released-tombstone
     /// (best-effort; TTL expiry remains the crash-safe fallback). Returns
@@ -2810,6 +2884,10 @@ impl PartitionLeaseManager {
     /// durable tombstone is published for them.
     pub async fn release_with_key(&self, key: &ResourceKey, now_ms: i64) -> Result<bool> {
         let identity = Self::resource_key_identity(key);
+        let _operation = self.resource_operation(&identity).await;
+        if self.has_dml_registration(&identity) {
+            return Ok(false);
+        }
         let was_held = self.held_resource_keys.remove(&identity).is_some();
         // Best-effort durable tombstone; the store method is fail-open to TTL.
         self.store
@@ -2939,10 +3017,23 @@ impl PartitionLeaseManager {
             let key = &held.key;
             let ttl_ms = self.get_ttl_for_resource(&key.resource_type);
             let renewal = async {
+                let _operation = self.resource_operation(&identity).await;
+                if !self
+                    .held_resource_keys
+                    .get(&identity)
+                    .is_some_and(|current| Arc::ptr_eq(current.value(), &held))
+                {
+                    return Ok(false);
+                }
                 if let Some((holder, generation)) = &held.dml_owner {
-                    self.store
+                    let expiry = self
+                        .store
                         .renew_generation(key, holder, *generation, ttl_ms, &clock)
-                        .await
+                        .await?;
+                    if let Some(expiry) = expiry {
+                        held.expires_at_ms.store(expiry, Ordering::Relaxed);
+                    }
+                    Ok(expiry.is_some())
                 } else {
                     self.store
                         .acquire_with_key(key, &self.self_pod_id, now_ms, ttl_ms)
@@ -3198,6 +3289,38 @@ pub struct ActiveLock {
     pub expires_at_ms: i64,
 }
 
+struct DmlLockRegistration {
+    lock: ActiveLock,
+    identity: String,
+    resource_type: &'static str,
+    generation: u64,
+    guards: usize,
+    unguarded: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DmlLockKey {
+    tenant_id: String,
+    namespace_id: Option<String>,
+    scope: DmlLockScope,
+}
+
+impl DmlLockRegistration {
+    fn expires_at_ms(&self, manager: &PartitionLeaseManager) -> i64 {
+        manager
+            .held_resource_keys
+            .get(&self.identity)
+            .filter(|held| {
+                held.dml_owner.as_ref().is_some_and(|(holder, generation)| {
+                    holder == &self.lock.pod_id && *generation == self.generation
+                })
+            })
+            .map_or(self.lock.expires_at_ms, |held| {
+                held.expires_at_ms.load(Ordering::Relaxed)
+            })
+    }
+}
+
 /// DML lock service for fine-grained locking (record-level, table-level, etc.).
 ///
 /// This service provides hierarchical locking with intent compatibility checking.
@@ -3205,10 +3328,6 @@ pub struct ActiveLock {
 pub struct DmlLockService {
     lease_manager: Arc<PartitionLeaseManager>,
     self_pod_id: String,
-
-    /// In-memory registry of active DML locks (fast path).
-    /// Key is the scope's serialized form.
-    active_locks: Arc<RwLock<HashMap<String, ActiveLock>>>,
 
     /// Shutdown signal receiver for the reconciliation loop.
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
@@ -3220,9 +3339,9 @@ pub struct DmlLockService {
 /// Guard returned for a successfully acquired DML lock.
 ///
 /// The guard owns the local lock registration. Call [`Self::release`] for an
-/// explicit async release. `Drop` performs a best-effort local cleanup on the
-/// current tokio runtime; durable object-store release is still a follow-up
-/// gate, so the durable lease remains crash-safe by expiring naturally.
+/// explicit async release. `Drop` schedules cleanup on the acquisition runtime.
+/// The last holder releases its exact generation,
+/// with expiry as the fallback if durable release fails.
 pub struct DmlLockGuard {
     service: Arc<DmlLockService>,
     tenant_id: String,
@@ -3230,6 +3349,7 @@ pub struct DmlLockGuard {
     scope: DmlLockScope,
     intent: LockIntent,
     lease_generation: u64,
+    release_runtime: Option<tokio::runtime::Handle>,
     released: bool,
 }
 
@@ -3251,38 +3371,55 @@ impl DmlLockGuard {
 
     /// Explicitly release the local in-memory lock registration.
     pub async fn release(mut self) {
-        self.release_inner().await;
+        if let Some(task) = self.spawn_release() {
+            let _ = task.await;
+        } else if !self.released {
+            self.released = true;
+            self.service
+                .release_registration(
+                    &self.tenant_id,
+                    self.namespace_id.as_deref(),
+                    &self.scope,
+                    Some(self.lease_generation),
+                    false,
+                )
+                .await;
+        }
     }
 
-    async fn release_inner(&mut self) {
+    fn spawn_release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         if self.released {
-            return;
+            return None;
         }
-        self.service
-            .release_full(&self.tenant_id, self.namespace_id.as_deref(), &self.scope)
-            .await;
-        self.released = true;
-    }
-}
-
-impl Drop for DmlLockGuard {
-    fn drop(&mut self) {
-        if self.released {
-            return;
-        }
+        let runtime = self
+            .release_runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())?;
         self.released = true;
 
         let service = self.service.clone();
         let tenant_id = self.tenant_id.clone();
         let namespace_id = self.namespace_id.clone();
         let scope = self.scope.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(async move {
-                service
-                    .release_full(&tenant_id, namespace_id.as_deref(), &scope)
-                    .await;
-            });
-        }
+        let generation = self.lease_generation;
+        // The task still owns the release if the explicit waiter is cancelled.
+        Some(runtime.spawn(async move {
+            service
+                .release_registration(
+                    &tenant_id,
+                    namespace_id.as_deref(),
+                    &scope,
+                    Some(generation),
+                    true,
+                )
+                .await;
+        }))
+    }
+}
+
+impl Drop for DmlLockGuard {
+    fn drop(&mut self) {
+        let _ = self.spawn_release();
     }
 }
 
@@ -3293,7 +3430,6 @@ impl DmlLockService {
         Self {
             lease_manager,
             self_pod_id: self_pod_id.into(),
-            active_locks: Arc::new(RwLock::new(HashMap::new())),
             shutdown_rx: Some(shutdown_rx),
             shutdown_tx: Some(shutdown_tx),
         }
@@ -3310,7 +3446,7 @@ impl DmlLockService {
         &self,
         reconciliation_interval_ms: u64,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let active_locks = self.active_locks.clone();
+        let manager = self.lease_manager.clone();
         let mut shutdown_rx = self.shutdown_rx.as_ref()?.clone();
 
         Some(tokio::spawn(async move {
@@ -3319,10 +3455,10 @@ impl DmlLockService {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        Self::reconcile_expired_locks(&active_locks).await;
+                        Self::reconcile_expired_locks(&manager).await;
                     }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -3335,22 +3471,71 @@ impl DmlLockService {
     ///
     /// This is called periodically by the background reconciliation loop.
     /// It scans all locks and removes those that have expired.
-    async fn reconcile_expired_locks(active_locks: &Arc<RwLock<HashMap<String, ActiveLock>>>) {
+    async fn reconcile_expired_locks(manager: &PartitionLeaseManager) {
         let now_ms = now_unix_ms();
-        let mut locks = active_locks.write().await;
-        let initial_count = locks.len();
+        let candidates: Vec<_> = manager
+            .dml_locks
+            .read()
+            .await
+            .iter()
+            .filter(|(_, registration)| registration.expires_at_ms(manager) <= now_ms)
+            .map(|(scope, registration)| (scope.clone(), registration.identity.clone()))
+            .collect();
 
-        // Remove expired locks
-        locks.retain(|_, lock| !lock.is_expired(now_ms));
-
-        let removed = initial_count - locks.len();
-        if removed > 0 {
-            tracing::debug!(
-                target: "dml_lock_reconciliation",
-                removed,
-                remaining = locks.len(),
-                "Reconciled expired DML locks"
-            );
+        for (scope, identity) in candidates {
+            let _operation = manager.resource_operation(&identity).await;
+            if !manager
+                .dml_locks
+                .read()
+                .await
+                .get(&scope)
+                .is_some_and(|registration| {
+                    registration.identity == identity
+                        && registration.expires_at_ms(manager) <= now_ms
+                })
+            {
+                continue;
+            }
+            let held = manager
+                .held_resource_keys
+                .get(&identity)
+                .map(|entry| entry.value().clone());
+            // A timed-out renewal may already have committed. Confirm durable
+            // expiry before removing a generation that still has a renewal entry.
+            if let Some(held) = held.as_ref()
+                && let Some((holder, generation)) = &held.dml_owner
+            {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    manager.store.read_key(&held.key),
+                )
+                .await
+                {
+                    Ok(Ok(Some((_, lease))))
+                        if lease.holder_pod == *holder
+                            && lease.generation == *generation
+                            && !lease.released =>
+                    {
+                        held.expires_at_ms
+                            .store(lease.expires_at_ms, Ordering::Relaxed);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(resource = %identity, %error, "could not confirm DML lease expiry");
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::warn!(resource = %identity, "timed out confirming DML lease expiry");
+                        continue;
+                    }
+                }
+            }
+            let mut locks = manager.dml_locks.write().await;
+            if locks.get(&scope).is_some_and(|registration| {
+                registration.identity == identity && registration.expires_at_ms(manager) <= now_ms
+            }) {
+                Self::remove_registration(manager, &mut locks, &scope);
+            }
         }
     }
 
@@ -3377,6 +3562,19 @@ impl DmlLockService {
         intent: LockIntent,
         now_ms: i64,
     ) -> Result<LockOutcome> {
+        self.acquire_registration(tenant_id, namespace_id, scope, intent, || now_ms, false)
+            .await
+    }
+
+    async fn acquire_registration(
+        &self,
+        tenant_id: &str,
+        namespace_id: Option<&str>,
+        scope: &DmlLockScope,
+        intent: LockIntent,
+        clock: impl FnOnce() -> i64,
+        guarded: bool,
+    ) -> Result<LockOutcome> {
         let started = std::time::Instant::now();
         // Resolve the canonical resource key up front so it labels the metrics
         // on every path (including the in-memory fast-path block) and is reused
@@ -3385,15 +3583,34 @@ impl DmlLockService {
         let resource_type = resource_key.resource_type.name();
         let scope_key = Self::scoped_lock_key(tenant_id, namespace_id, scope);
         let namespace = namespace_id.map(str::to_string);
+        let identity = PartitionLeaseManager::resource_key_identity(&resource_key);
+        let _operation = self.lease_manager.resource_operation(&identity).await;
+        let now_ms = clock();
+        if self
+            .lease_manager
+            .held_resource_keys
+            .get(&identity)
+            .is_some_and(|held| held.dml_owner.is_none())
+        {
+            crate::metrics::dml_lock_metrics::record_acquisition(
+                "conflict",
+                resource_type,
+                tenant_id,
+                started.elapsed(),
+            );
+            return Ok(LockOutcome::Conflict);
+        }
 
         // Check compatibility with existing locks in-memory. A conflict/held
         // decision is captured and reported after the loop (single metric site)
         // rather than early-returned, so every outcome is observed.
         let mut blocked: Option<LockOutcome> = None;
         {
-            let locks = self.active_locks.read().await;
-            for existing in locks.values() {
-                if existing.is_expired(now_ms)
+            let locks = self.lease_manager.dml_locks.read().await;
+            for registration in locks.values() {
+                let existing = &registration.lock;
+                let expiry = registration.expires_at_ms(&self.lease_manager);
+                if expiry <= now_ms
                     || existing.tenant_id != tenant_id
                     || existing.namespace_id != namespace
                     || !existing.scope.overlaps(scope)
@@ -3410,7 +3627,7 @@ impl DmlLockService {
                     if held_elsewhere {
                         LockOutcome::Held {
                             holder: existing.pod_id.clone(),
-                            expires_at: existing.expires_at_ms,
+                            expires_at: expiry,
                         }
                     } else {
                         LockOutcome::Conflict
@@ -3453,21 +3670,35 @@ impl DmlLockService {
 
         let outcome = match lease_outcome {
             LeaseOutcome::Acquired(lease) => {
-                // Register in-memory lock
-                let mut locks = self.active_locks.write().await;
+                let mut locks = self.lease_manager.dml_locks.write().await;
+                let previous = locks.get(&scope_key).filter(|registration| {
+                    registration.generation == lease.generation
+                        && registration.lock.pod_id == lease.holder_pod
+                });
+                let guards = previous.map_or(0, |registration| registration.guards);
+                let unguarded = previous.is_some_and(|registration| registration.unguarded);
+                if !locks.contains_key(&scope_key) {
+                    crate::metrics::dml_lock_metrics::inc_held(resource_type);
+                }
                 locks.insert(
                     scope_key,
-                    ActiveLock {
-                        tenant_id: tenant_id.to_string(),
-                        namespace_id: namespace,
-                        scope: scope.clone(),
-                        pod_id: self.self_pod_id.clone(),
-                        intent: intent.clone(),
-                        acquired_at_ms: now_ms,
-                        expires_at_ms: now_ms.saturating_add(ttl_ms),
+                    DmlLockRegistration {
+                        lock: ActiveLock {
+                            tenant_id: tenant_id.to_string(),
+                            namespace_id: namespace,
+                            scope: scope.clone(),
+                            pod_id: lease.holder_pod.clone(),
+                            intent: intent.clone(),
+                            acquired_at_ms: now_ms,
+                            expires_at_ms: lease.expires_at_ms,
+                        },
+                        identity: identity.clone(),
+                        resource_type,
+                        generation: lease.generation,
+                        guards: guards + usize::from(guarded),
+                        unguarded: unguarded || !guarded,
                     },
                 );
-                crate::metrics::dml_lock_metrics::inc_held(resource_type);
                 // Register the durable lease in the manager's renewal set so the
                 // renew loop keeps it warm — we acquired via the store directly
                 // (above) to get the generation, bypassing the manager's
@@ -3499,11 +3730,23 @@ impl DmlLockService {
         intent: LockIntent,
         now_ms: i64,
     ) -> Result<DmlLockGuard> {
+        self.acquire_dml_lock_guard_with_clock(tenant_id, namespace_id, scope, intent, || now_ms)
+            .await
+    }
+
+    pub(crate) async fn acquire_dml_lock_guard_with_clock(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        namespace_id: Option<&str>,
+        scope: DmlLockScope,
+        intent: LockIntent,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<DmlLockGuard> {
         // Compute the resource label up front so the error arms can use it
         // without moving `scope` (which the Acquired arm consumes).
         let resource = scope.to_key();
         match self
-            .acquire_dml_lock(tenant_id, namespace_id, &scope, intent.clone(), now_ms)
+            .acquire_registration(tenant_id, namespace_id, &scope, intent.clone(), clock, true)
             .await?
         {
             LockOutcome::Acquired { lease } => Ok(DmlLockGuard {
@@ -3513,6 +3756,7 @@ impl DmlLockService {
                 scope,
                 intent,
                 lease_generation: lease.generation,
+                release_runtime: tokio::runtime::Handle::try_current().ok(),
                 released: false,
             }),
             // Typed conflict errors (wrapped in anyhow) — mapped to
@@ -3539,9 +3783,8 @@ impl DmlLockService {
         namespace_id: Option<&str>,
         scope: &DmlLockScope,
     ) {
-        let scope_key = Self::scoped_lock_key(tenant_id, namespace_id, scope);
-        let mut locks = self.active_locks.write().await;
-        locks.remove(&scope_key);
+        self.release_registration(tenant_id, namespace_id, scope, None, false)
+            .await;
     }
 
     /// Full release (F7): deregister the in-memory lock AND publish a
@@ -3553,20 +3796,103 @@ impl DmlLockService {
         namespace_id: Option<&str>,
         scope: &DmlLockScope,
     ) {
-        self.release_dml_lock(tenant_id, namespace_id, scope).await;
-        let key = self.scope_to_resource_key(tenant_id, namespace_id, scope);
-        crate::metrics::dml_lock_metrics::dec_held(key.resource_type.name());
-        // Best-effort; `release_with_key` is fail-open to TTL internally.
-        let _ = self
-            .lease_manager
-            .release_with_key(&key, now_unix_ms())
+        self.release_registration(tenant_id, namespace_id, scope, None, true)
             .await;
     }
 
-    /// Release all DML locks held by this pod.
+    async fn release_registration(
+        &self,
+        tenant_id: &str,
+        namespace_id: Option<&str>,
+        scope: &DmlLockScope,
+        generation: Option<u64>,
+        durable: bool,
+    ) {
+        let key = self.scope_to_resource_key(tenant_id, namespace_id, scope);
+        let identity = PartitionLeaseManager::resource_key_identity(&key);
+        let scope_key = Self::scoped_lock_key(tenant_id, namespace_id, scope);
+        let manager = &self.lease_manager;
+        let _operation = manager.resource_operation(&identity).await;
+        let released = {
+            let mut locks = self.lease_manager.dml_locks.write().await;
+            let Some(registration) = locks.get_mut(&scope_key) else {
+                return;
+            };
+            if registration.lock.pod_id != self.self_pod_id || registration.identity != identity {
+                return;
+            }
+            if let Some(generation) = generation {
+                if generation != registration.generation || registration.guards == 0 {
+                    return;
+                }
+                registration.guards -= 1;
+            } else {
+                registration.unguarded = false;
+            }
+            if registration.guards != 0 || registration.unguarded {
+                return;
+            }
+            Self::remove_registration(manager, &mut locks, &scope_key)
+        };
+        if durable && let Some(released) = released {
+            let release = manager.store.release_generation(
+                &key,
+                &released.lock.pod_id,
+                Some(released.generation),
+                now_unix_ms(),
+            );
+            if tokio::time::timeout(Duration::from_secs(5), release)
+                .await
+                .is_err()
+            {
+                tracing::warn!(resource = %identity, "DML lease release timed out");
+            }
+        }
+    }
+
+    /// Remove the local scope, returning its lease only when this was the
+    /// last scope using that durable generation.
+    fn remove_registration(
+        manager: &PartitionLeaseManager,
+        locks: &mut HashMap<DmlLockKey, DmlLockRegistration>,
+        scope_key: &DmlLockKey,
+    ) -> Option<DmlLockRegistration> {
+        let released = locks.remove(scope_key)?;
+        crate::metrics::dml_lock_metrics::dec_held(released.resource_type);
+        if locks.values().any(|other| {
+            other.identity == released.identity
+                && other.generation == released.generation
+                && other.lock.pod_id == released.lock.pod_id
+        }) {
+            return None;
+        }
+        manager
+            .held_resource_keys
+            .remove_if(&released.identity, |_, held| {
+                held.dml_owner.as_ref().is_some_and(|(holder, generation)| {
+                    holder == &released.lock.pod_id && *generation == released.generation
+                })
+            });
+        Some(released)
+    }
+
+    /// Release the unguarded local registrations held by this pod.
     pub async fn release_all_locks(&self) {
-        let mut locks = self.active_locks.write().await;
-        locks.retain(|_, lock| lock.pod_id != self.self_pod_id);
+        let locks: Vec<_> = self
+            .lease_manager
+            .dml_locks
+            .read()
+            .await
+            .values()
+            .filter(|registration| {
+                registration.lock.pod_id == self.self_pod_id && registration.unguarded
+            })
+            .map(|registration| registration.lock.clone())
+            .collect();
+        for lock in locks {
+            self.release_dml_lock(&lock.tenant_id, lock.namespace_id.as_deref(), &lock.scope)
+                .await;
+        }
     }
 
     /// Convert a DML lock scope to a ResourceKey for lease acquisition.
@@ -3622,19 +3948,11 @@ impl DmlLockService {
         tenant_id: &str,
         namespace_id: Option<&str>,
         scope: &DmlLockScope,
-    ) -> String {
-        match namespace_id {
-            Some(namespace_id) => format!(
-                "tenant:{}/namespace:{}/{}",
-                encode_path_component(tenant_id),
-                encode_path_component(namespace_id),
-                scope.to_key()
-            ),
-            None => format!(
-                "tenant:{}/{}",
-                encode_path_component(tenant_id),
-                scope.to_key()
-            ),
+    ) -> DmlLockKey {
+        DmlLockKey {
+            tenant_id: tenant_id.to_owned(),
+            namespace_id: namespace_id.map(str::to_owned),
+            scope: scope.clone(),
         }
     }
 }
@@ -4718,10 +5036,11 @@ mod tests {
 
         // Model an old renewal snapshot that resumes after the fresh claim.
         assert!(
-            !manager
+            manager
                 .store
                 .renew_generation(&key, "owner", lease.generation, 10_000, || now_ms + 1)
                 .await?
+                .is_none()
         );
         let (_, stored) = manager
             .store
@@ -5130,7 +5449,7 @@ mod tests {
             .await?;
 
         // Verify locks are held
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 2);
         drop(locks);
 
@@ -5138,7 +5457,7 @@ mod tests {
         lock_service.release_all_locks().await;
 
         // Verify all locks are cleared
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 0);
 
         Ok(())
@@ -5160,14 +5479,258 @@ mod tests {
             .await?;
         assert_eq!(guard.lease_generation(), 1);
 
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 1);
         drop(locks);
 
         guard.release().await;
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_guards_share_a_generation_until_the_last_release() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let key = ResourceKey::table("tenant", "public", "users");
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let first = service
+            .acquire_dml_lock_guard("tenant", None, scope.clone(), LockIntent::Write, 0)
+            .await?;
+        let second = service
+            .acquire_dml_lock_guard("tenant", None, scope.clone(), LockIntent::Write, 100)
+            .await?;
+        let generation = first.lease_generation();
+        assert_eq!(second.lease_generation(), generation);
+        assert!(!manager.acquire_with_key(&key, 101).await?);
+        assert!(!manager.release_with_key(&key, 101).await?);
+        manager.track_held_key(&key);
+
+        // Cancellation of the release waiter leaves its single reference
+        // with the detached cleanup task.
+        let identity = PartitionLeaseManager::resource_key_identity(&key);
+        let operation = manager.resource_operation(&identity).await;
+        let mut release = Box::pin(first.release());
+        assert!(futures::poll!(&mut release).is_pending());
+        drop(release);
+        drop(operation);
+        let scope_key = DmlLockService::scoped_lock_key("tenant", None, &scope);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager.dml_locks.read().await[&scope_key].guards == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        assert_eq!(manager.renew_held(1_000).await?, 1);
+        let (_, live) = manager.store.read_key(&key).await?.context("live lease")?;
+        assert_eq!(live.generation, generation);
+        assert!(!live.released);
+        second.release().await;
+        let (_, released) = manager
+            .store
+            .read_key(&key)
+            .await?
+            .context("released lease")?;
+        assert!(released.released);
+        assert_eq!(released.generation, generation + 1);
+        assert!(manager.dml_locks.read().await.is_empty());
+        assert_eq!(manager.renew_held(2_000).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_guard_drop_from_a_plain_thread_releases_its_lease() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let now = now_unix_ms();
+        let guard = service
+            .acquire_dml_lock_guard("tenant", None, scope, LockIntent::Write, now)
+            .await?;
+        std::thread::spawn(move || drop(guard))
+            .join()
+            .expect("drop guard");
+        let key = ResourceKey::table("tenant", "public", "users");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager
+                .store
+                .read_key(&key)
+                .await?
+                .context("lease")?
+                .1
+                .released
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(manager.renew_held(now + 100).await?, 0);
+        assert!(manager.dml_locks.read().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_guard_registrations_distinguish_dotted_scope_components() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let first_scope = DmlLockScope::Table {
+            schema_name: "region.archive".into(),
+            table_name: "events".into(),
+        };
+        let second_scope = DmlLockScope::Table {
+            schema_name: "region".into(),
+            table_name: "archive.events".into(),
+        };
+        let first = service
+            .acquire_dml_lock_guard("tenant", None, first_scope, LockIntent::Write, 0)
+            .await?;
+        let second = service
+            .acquire_dml_lock_guard("tenant", None, second_scope, LockIntent::Write, 0)
+            .await?;
+        assert_eq!(manager.dml_locks.read().await.len(), 2);
+
+        first.release().await;
+        let first_key = ResourceKey::table("tenant", "region.archive", "events");
+        let second_key = ResourceKey::table("tenant", "region", "archive.events");
+        assert!(
+            manager
+                .store
+                .read_key(&first_key)
+                .await?
+                .context("first")?
+                .1
+                .released
+        );
+        assert!(
+            !manager
+                .store
+                .read_key(&second_key)
+                .await?
+                .context("second")?
+                .1
+                .released
+        );
+        assert_eq!(manager.renew_held(1_000).await?, 1);
+        second.release().await;
+        assert_eq!(manager.renew_held(2_000).await?, 0);
+        assert!(manager.resource_operations.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_reconciliation_preserves_a_durable_renewal_with_uncached_expiry() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let now = now_unix_ms();
+        let guard = service
+            .acquire_dml_lock_guard("tenant", None, scope, LockIntent::Write, now - 11_000)
+            .await?;
+        let key = ResourceKey::table("tenant", "public", "users");
+        let generation = guard.lease_generation();
+        assert_eq!(
+            manager
+                .store
+                .renew_generation(&key, "owner", generation, 10_000, &|| now - 2_000)
+                .await?,
+            Some(now + 8_000)
+        );
+
+        DmlLockService::reconcile_expired_locks(&manager).await;
+        assert_eq!(manager.dml_locks.read().await.len(), 1);
+        assert_eq!(manager.renew_held(now).await?, 1);
+        guard.release().await;
+        assert_eq!(manager.renew_held(now + 100).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_dml_guard_leaves_the_same_pods_new_generation_live() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = Arc::new(DmlLockService::new(manager.clone(), "owner"));
+        let key = ResourceKey::table("tenant", "public", "users");
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let first = service
+            .acquire_dml_lock_guard("tenant", None, scope.clone(), LockIntent::Write, 0)
+            .await?;
+        let next = service
+            .acquire_dml_lock_guard("tenant", None, scope, LockIntent::Write, 10_001)
+            .await?;
+        assert!(next.lease_generation() > first.lease_generation());
+        manager
+            .store
+            .release_generation(&key, "owner", Some(first.lease_generation()), 10_002)
+            .await?;
+        first.release().await;
+
+        let (_, live) = manager.store.read_key(&key).await?.context("new lease")?;
+        assert_eq!(live.generation, next.lease_generation());
+        assert!(!live.released);
+        assert_eq!(manager.renew_held(11_000).await?, 1);
+        next.release().await;
+        assert!(
+            manager
+                .store
+                .read_key(&key)
+                .await?
+                .context("release")?
+                .1
+                .released
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_dml_renewal_respects_a_completed_last_release() -> Result<()> {
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let service = DmlLockService::new(manager.clone(), "owner");
+        let key = ResourceKey::table("tenant", "public", "users");
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        service
+            .acquire_dml_lock("tenant", None, &scope, LockIntent::Write, 0)
+            .await?;
+
+        let identity = PartitionLeaseManager::resource_key_identity(&key);
+        let operation = manager.resource_operation(&identity).await;
+        let mut release = std::pin::pin!(service.release_full("tenant", None, &scope));
+        let mut renewal = std::pin::pin!(manager.renew_held(1_000));
+        assert!(futures::poll!(release.as_mut()).is_pending());
+        assert!(futures::poll!(renewal.as_mut()).is_pending());
+        drop(operation);
+
+        let ((), renewed) = tokio::join!(release, renewal);
+        assert_eq!(renewed?, 0);
+        let (_, released) = manager.store.read_key(&key).await?.context("release")?;
+        assert!(released.released);
+        assert_eq!(released.generation, 2);
         Ok(())
     }
 
@@ -5211,44 +5774,23 @@ mod tests {
             table_name: "orders".to_string(),
         };
 
-        // Manually insert locks with different expiry times
         let now_ms = now_unix_ms();
-        let mut locks = lock_service.active_locks.write().await;
-        locks.insert(
-            DmlLockService::scoped_lock_key("tenant1", None, &scope1),
-            ActiveLock {
-                tenant_id: "tenant1".to_string(),
-                namespace_id: None,
-                scope: scope1.clone(),
-                pod_id: "pod-1".to_string(),
-                intent: LockIntent::Write,
-                acquired_at_ms: 0,
-                expires_at_ms: now_ms.saturating_sub(1),
-            },
-        );
-        locks.insert(
-            DmlLockService::scoped_lock_key("tenant1", None, &scope2),
-            ActiveLock {
-                tenant_id: "tenant1".to_string(),
-                namespace_id: None,
-                scope: scope2.clone(),
-                pod_id: "pod-1".to_string(),
-                intent: LockIntent::Write,
-                acquired_at_ms: 0,
-                expires_at_ms: now_ms.saturating_add(60_000),
-            },
-        );
-        drop(locks);
+        lock_service
+            .acquire_dml_lock("tenant1", None, &scope1, LockIntent::Write, now_ms - 10_001)
+            .await?;
+        lock_service
+            .acquire_dml_lock("tenant1", None, &scope2, LockIntent::Write, now_ms)
+            .await?;
 
         // Verify 2 locks
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 2);
         drop(locks);
 
         // Reconcile at time 10s (first lock expired, second still valid)
-        DmlLockService::reconcile_expired_locks(&lock_service.active_locks).await;
+        DmlLockService::reconcile_expired_locks(&lock_service.lease_manager).await;
 
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 1);
         assert!(locks.contains_key(&DmlLockService::scoped_lock_key("tenant1", None, &scope2)));
         assert!(!locks.contains_key(&DmlLockService::scoped_lock_key("tenant1", None, &scope1)));
@@ -5268,21 +5810,15 @@ mod tests {
             table_name: "users".to_string(),
         };
 
-        // Insert a lock that will expire soon
-        let mut locks = lock_service.active_locks.write().await;
-        locks.insert(
-            DmlLockService::scoped_lock_key("tenant1", None, &scope),
-            ActiveLock {
-                tenant_id: "tenant1".to_string(),
-                namespace_id: None,
-                scope: scope.clone(),
-                pod_id: "pod-1".to_string(),
-                intent: LockIntent::Write,
-                acquired_at_ms: 0,
-                expires_at_ms: 100, // Expires at 100ms
-            },
-        );
-        drop(locks);
+        lock_service
+            .acquire_dml_lock(
+                "tenant1",
+                None,
+                &scope,
+                LockIntent::Write,
+                now_unix_ms() - 10_001,
+            )
+            .await?;
 
         // Start reconciliation loop with 50ms interval
         let handle = lock_service
@@ -5293,7 +5829,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         // Verify lock was removed
-        let locks = lock_service.active_locks.read().await;
+        let locks = lock_service.lease_manager.dml_locks.read().await;
         assert_eq!(locks.len(), 0);
 
         // Shutdown the loop
