@@ -12,7 +12,7 @@ from psycopg import pq
 
 from controls import toggle
 from evidence import route, same_json, valid_bindings
-from inspect_plans import inspect_report
+from inspect_plans import check_control_inputs, inspect_report
 from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
@@ -74,6 +74,7 @@ def verify(data, prior, receipts, sql_digest, wire):
                 "unrelated completion")
         for field in ("scans", "rows_read", "peak_reserved", "filter_bindings"):
             require(row["receipt"][field] == finish[field], "counter drift")
+        check_control_inputs(row["receipt"], finish["rows"])
         if mode == "analyze":
             require(same_json(wire, {"rows": finish["rows"], "elapsed_us": finish["elapsed_us"],
                                      "receipt": row["receipt"]}), "wire actuals differ")

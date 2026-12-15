@@ -20,10 +20,10 @@ def batch(offset=0):
         else:
             row = native()["evidence"][0]
             row.update(attempt_id=str(key), sql="a" * 64)
-            row["receipt"].update(scans=1, operators={"scan": 1})
+            row["receipt"].update(scans=1, operators={"scan": 1}, rows_read=4)
             receipts.append(row)
             end = {"event": "converted", "rows": 4, "elapsed_us": 1, "scans": 1,
-                   "rows_read": 3, "peak_reserved": 128,
+                   "rows_read": 4, "peak_reserved": 128,
                    "filter_bindings": {"bound": 1, "declined": 0, "unreported": 0}}
         for step, event in enumerate([start, end]):
             rows.append((seq + step, b"x" * 32, key.bytes, step, json.dumps(event), 100))
@@ -47,6 +47,43 @@ class AttemptTest(unittest.TestCase):
                 changed[i] = tuple(event)
             with self.assertRaisesRegex(ValueError, "owner"):
                 verify(baseline + changed, baseline, receipts, "a" * 64, wire)
+
+    def test_control_rejects_too_few_inputs_even_when_all_copies_agree(self):
+        from inspect_plans import check_actual
+
+        for read in (0, 3):
+            rows, receipts, wire = batch()
+            terminal = list(rows[3])
+            event = json.loads(terminal[4])
+            event["rows_read"] = receipts[1]["receipt"]["rows_read"] = read
+            wire["receipt"]["rows_read"] = read
+            terminal[4] = json.dumps(event)
+            rows[3] = tuple(terminal)
+            with self.subTest(check="restart", read=read), self.assertRaisesRegex(
+                ValueError, "input rows"
+            ):
+                verify(rows, [], receipts, "a" * 64, wire)
+            control = dict(mode="analyze", compute_route="Native(Published)", actual=wire,
+                           plan={"nodes": [dict(operator="scan", hint_offered=True)]})
+            with self.subTest(check="wire", read=read), self.assertRaisesRegex(
+                ValueError, "input rows"
+            ):
+                check_actual(control, receipts[1], rows=4, offers=1)
+
+    def test_union_all_counts_inputs_across_scans(self):
+        from inspect_plans import check_actual
+
+        completion = native()["evidence"][0]
+        receipt = completion["receipt"]
+        receipt.update(rows_read=8, hinted_scans=2)
+        receipt["filter_bindings"]["bound"] = 2
+        control = dict(mode="analyze", compute_route="Native(Published)",
+                       actual=dict(rows=8, elapsed_us=1, receipt=receipt),
+                       plan={"nodes": [dict(operator="scan", hint_offered=True)] * 2})
+        check_actual(control, completion, rows=8, offers=2)
+        receipt["rows_read"] = 7
+        with self.assertRaisesRegex(ValueError, "input rows"):
+            check_actual(control, completion, rows=8, offers=2)
 
     def test_analyze_controls_require_binding_even_if_both_copies_agree(self):
         from inspect_plans import check_actual

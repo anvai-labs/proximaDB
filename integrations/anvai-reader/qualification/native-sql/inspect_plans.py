@@ -17,6 +17,11 @@ from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
 
+def check_control_inputs(receipt, rows):
+    """Only these scan/filter/projection and UNION ALL probes cannot expand rows."""
+    require(receipt["rows_read"] >= rows, "too few input rows for projection control")
+
+
 def check_actual(report, completion, *, rows, offers, sql=None):
     """Full-drain controls only. General plans can stop before opening every input."""
     require(report["compute_route"] == "Native(Published)" and report["mode"] == "analyze",
@@ -31,6 +36,7 @@ def check_actual(report, completion, *, rows, offers, sql=None):
             "wrong actuals")
     flags = [n.get("hint_offered") for n in report["plan"]["nodes"] if n["operator"] == "scan"]
     receipt = completion["receipt"]
+    check_control_inputs(receipt, rows)
     require(len(flags) == receipt["scans"] and all(type(x) is bool for x in flags)
             and sum(flags) == offers == receipt["filter_bindings"]["bound"]
             == receipt["hinted_scans"], "unbound physical filter")

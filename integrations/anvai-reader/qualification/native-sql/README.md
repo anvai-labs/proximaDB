@@ -226,7 +226,14 @@ checks that two rejected queries remain separate and verifies prior rows
 survive restart. This single-principal fixture requires one owner across
 both processes, including denied attempts. The journal itself can hold
 different owners for different attempts. Each successful terminal and
-its paired receipt must agree on the filter binding counts. The plain EXPLAIN controls produce no execution entry.
+its paired receipt must agree on the filter binding counts. The plain
+EXPLAIN controls produce no execution entry.
+
+For the inspection and restart controls, require at least as many input
+rows as output rows even when all evidence agrees. Scans, filters and
+projections cannot expand rows here. For UNION ALL, sum the inputs across
+both scans. Keep this check local to these fixtures. A join can multiply
+rows and an aggregate can produce a row with no inputs.
 The database is append-only at the application layer. Retention and
 rotation are manual while the host is stopped. A write failure fails the
 request. Inspect failed and incomplete attempts before retrying.
