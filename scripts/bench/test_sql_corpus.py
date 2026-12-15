@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run with python -m unittest discover -s scripts/bench -p test_sql_corpus.py."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,17 @@ import sql_corpus as c
 
 
 class CorpusTests(unittest.TestCase):
+    def test_checked_in_lock_has_one_distinct_digest_per_statement(self):
+        pins = json.loads(c.LOCK.read_bytes())
+        self.assertEqual(set(pins), set(c.SETS))
+        for suite, hashes in pins.items():
+            with self.subTest(suite=suite):
+                self.assertIsInstance(hashes, list)
+                self.assertEqual(len(hashes), len(c.templates(suite)))
+                self.assertEqual(len(set(hashes)), len(hashes))
+                for digest in hashes:
+                    self.assertRegex(digest, r"^[0-9a-f]{64}\Z")
+
     def test_four_double_statements_do_not_increase_template_count(self):
         rows = c.templates("pg103")
         self.assertEqual(len(rows), 103)

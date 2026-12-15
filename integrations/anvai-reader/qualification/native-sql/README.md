@@ -20,6 +20,10 @@ The two DS suites express the same 99 templates in different SQL. There are
 such as `pg103.085` is an ordinal. Use `index.csv` from the corpus tool to map
 it to its template. Each suite must be complete.
 
+Use the original source checkout and matching binary when replaying a
+saved run. The report labels the Reader using this checkout's corpus
+pin. A binary digest alone cannot recover a historical Reader revision.
+
 ## What runs
 
 1. The corpus tool checks locally supplied SQL against the
@@ -70,7 +74,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = 525526cfd54864f8def154206ff59b3e976c4dbe
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = e68d49bbdd518ca3fa5fa893feac9573771d479d
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -392,7 +396,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/525526cfd54864f8def154206ff59b3e976c4dbe/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/e68d49bbdd518ca3fa5fa893feac9573771d479d/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
