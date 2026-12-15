@@ -2500,7 +2500,6 @@ impl PartitionLeaseStore {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
 struct HeldResourceLease {
     key: ResourceKey,
     /// DML guards remain bound to their acquired generation across renewals.
@@ -2527,7 +2526,7 @@ pub struct PartitionLeaseManager {
     strategies: DashMap<ResourceType, Arc<dyn ResourceStrategy>>,
     /// Full-key leases held by this pod that are not represented in the legacy
     /// `(tenant, collection)` primary-pod registry.
-    held_resource_keys: DashMap<String, HeldResourceLease>,
+    held_resource_keys: DashMap<String, Arc<HeldResourceLease>>,
     /// Incarnation bumps already performed by this process. A new manager on
     /// restart starts empty and therefore performs a fresh durable CAS bump.
     writer_incarnations: DashMap<String, (u64, i64)>,
@@ -2773,18 +2772,18 @@ impl PartitionLeaseManager {
     pub fn track_held_key(&self, key: &ResourceKey) {
         self.held_resource_keys.insert(
             Self::resource_key_identity(key),
-            HeldResourceLease {
+            Arc::new(HeldResourceLease {
                 key: key.clone(),
                 dml_owner: None,
-            },
+            }),
         );
     }
 
     fn track_dml_lease(&self, key: &ResourceKey, lease: &PartitionLease) {
-        let held = HeldResourceLease {
+        let held = Arc::new(HeldResourceLease {
             key: key.clone(),
             dml_owner: Some((lease.holder_pod.clone(), lease.generation)),
-        };
+        });
         // A claim can finish post-commit work out of order. Keep the newer
         // registration when an earlier acquisition resumes.
         self.held_resource_keys
@@ -2793,7 +2792,7 @@ impl PartitionLeaseManager {
                 if !current
                     .dml_owner
                     .as_ref()
-                    .is_some_and(|(_, generation)| *generation >= lease.generation)
+                    .is_some_and(|(_, generation)| *generation > lease.generation)
                 {
                     *current = held.clone();
                 }
@@ -2956,8 +2955,10 @@ impl PartitionLeaseManager {
                     still_owned += 1;
                 }
                 Ok(Ok(false)) => {
+                    // A concurrent acquisition can refresh even the same
+                    // generation. Remove only the observed registration.
                     self.held_resource_keys
-                        .remove_if(&identity, |_, current| current == &held);
+                        .remove_if(&identity, |_, current| Arc::ptr_eq(current, &held));
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
@@ -4689,11 +4690,18 @@ mod tests {
                 if observations.fetch_add(1, Ordering::Relaxed) == 0 {
                     lease.expires_at_ms - 1
                 } else {
+                    // Model a same-generation registration completing after
+                    // this pass read the older durable lease.
+                    manager.track_dml_lease(&key, &lease);
                     lease.expires_at_ms
                 }
             })
             .await?;
         assert_eq!(renewed, 0);
+        let identity = PartitionLeaseManager::resource_key_identity(&key);
+        assert!(manager.held_resource_keys.contains_key(&identity));
+        assert_eq!(manager.renew_held(lease.expires_at_ms).await?, 0);
+        assert!(!manager.held_resource_keys.contains_key(&identity));
         let (_, stored) = manager.store.read_key(&key).await?.context("DML lease")?;
         assert_eq!(stored, lease);
 
