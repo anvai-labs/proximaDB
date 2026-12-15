@@ -29,10 +29,12 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 
 pub fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let p = l.local_addr().expect("addr").port();
-    drop(l);
-    p
+    reserve_port().expect("reserve loopback port").0
+}
+
+fn reserve_port() -> std::io::Result<(u16, TcpListener)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok((listener.local_addr()?.port(), listener))
 }
 
 /// One in-process ProximaDB server with the pgwire listener enabled.
@@ -59,13 +61,15 @@ impl TestPgServer {
     /// struct fields keep the pre-hook values, so a reassigned port
     /// would health-check a dead port and leave `conn_str()` stale.
     pub async fn start_with(customize: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
+        // Hold the reservations together so the kernel assigns distinct ports
+        // and keeps them assigned while the database is constructed.
+        let (pg_port, pg_listener) = reserve_port()?;
+        let (rest_port, rest_listener) = reserve_port()?;
+        let (grpc_port, grpc_listener) = reserve_port()?;
         // The config default is a FIXED port (5680); randomize it so
         // concurrent nextest processes can each boot a server without
         // colliding on the Flight listener.
-        let flight_port = free_port();
+        let (flight_port, flight_listener) = reserve_port()?;
         let tmp = TempDir::new()?;
         let mut config = Config::default();
         config.server.bind_address = "127.0.0.1".to_string();
@@ -87,18 +91,25 @@ impl TestPgServer {
         // processes, racing same-named DDL (TD-CONV-1).
         config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
         customize(&mut config);
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .no_proxy()
             .build()?;
+        let mut db = ProximaDB::new(config).await?;
+        drop((pg_listener, rest_listener, grpc_listener, flight_listener));
+        db.start().await?;
         let health = format!("http://127.0.0.1:{rest_port}/health");
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             match http.get(&health).send().await {
                 Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
+                result if std::time::Instant::now() >= deadline => {
+                    let detail = match result {
+                        Ok(r) => format!("HTTP {}", r.status()),
+                        Err(e) => format!("{:#}", anyhow::Error::from(e)),
+                    };
+                    anyhow::bail!("REST not ready at {health} ({detail})");
+                }
                 _ => sleep(Duration::from_millis(100)).await,
             }
         }
