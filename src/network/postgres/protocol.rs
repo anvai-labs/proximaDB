@@ -4336,6 +4336,12 @@ impl PostgresProtocol {
             // answers with the statement's text, as it always did.
             if !super::relational_pipeline::constant_selects_are_evaluated()
                 && let Some((column, value)) = Self::extract_simple_constant_select(query)
+                && (origin == PgQueryOrigin::TranslatedShow
+                    || super::relational_pipeline::is_from_less_select(query)
+                    || Self::legacy_table_from_query(
+                        legacy_sql.map(dispatchable_statement).unwrap_or(query),
+                    )
+                    .is_ok_and(|table| table.is_none()))
             {
                 return self.send_single_value_result(&column, &value).await;
             }
@@ -8760,10 +8766,7 @@ impl PostgresProtocol {
             return DescribedShape::Fields(fields);
         }
 
-        // The legacy single-table reader's route, with its own predicates.
-        if Self::extract_simple_constant_select(query).is_some() {
-            return DescribedShape::Unknown;
-        }
+        // The legacy single-table reader and Describe resolve the same AST source.
         let Ok(Some(table_name)) = Self::legacy_table_from_query(query) else {
             return DescribedShape::Unknown;
         };

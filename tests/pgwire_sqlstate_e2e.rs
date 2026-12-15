@@ -803,12 +803,9 @@ async fn a_from_less_select_that_names_a_relation_is_an_error_not_an_empty_answe
 }
 
 /// A SELECT that reaches the end of the dispatcher is an error, never the
-/// empty result that reads as a successful query. Not SQL (`FROM` with
-/// nothing after it) is the parser's 42601. SQL that no path serves is 0A000:
-/// a plain single-table read is the legacy reader's, and that reader finds
-/// its table in the text after `FROM` and a space, so a `FROM` followed by a
-/// parenthesis, a tab or a comment is seen by no path. Both used to answer
-/// zero columns and `SELECT 0`.
+/// empty result that reads as a successful query. An incomplete FROM clause
+/// raises 42601 and an unsupported parenthesized source raises 0A000.
+/// The legacy reader accepts whitespace and comments around a named source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_select_that_nothing_serves_is_an_error_never_an_empty_answer() {
     let server = PgwireTestServer::start().await.expect("server start");
@@ -836,23 +833,32 @@ async fn a_select_that_nothing_serves_is_an_error_never_an_empty_answer() {
         assert!(message.starts_with("syntax error"), "{sql:?}: {message}");
     }
 
-    // The table is there, and a read the reader can see answers it.
-    let (_, rows) = simple_answer(&client, &format!("SELECT id FROM {table}")).await;
-    assert_eq!(rows, vec![vec![Some("1".to_string())]]);
-
     for sql in [
-        format!("SELECT id FROM({table})"),
+        format!("SELECT id FROM {table}"),
         format!("SELECT id FROM\t{table}"),
         format!("SELECT id FROM/* c */{table}"),
         format!("SELECT id FROM\n\t{table}"),
     ] {
-        let (code, message) = simple_error(&client, &sql).await;
-        assert_eq!(code, "0A000", "{sql:?}: {message}");
-        assert!(message.contains("served by no path"), "{sql:?}: {message}");
-        let (code, message) = db_error(client.query(&sql, &[]).await, &sql);
-        assert_eq!(code, "0A000", "{sql:?}: {message}");
-        assert!(message.contains("served by no path"), "{sql:?}: {message}");
+        let (columns, rows) = simple_answer(&client, &sql).await;
+        assert_eq!(columns, ["id"], "{sql:?}");
+        assert_eq!(rows, vec![vec![Some("1".to_string())]], "{sql:?}");
+        let rows = client.query(&sql, &[]).await.expect("named table read");
+        assert_eq!(rows.len(), 1, "{sql:?}");
+        assert_eq!(
+            returned(&rows[0]),
+            vec![("id".to_string(), Type::INT4)],
+            "{sql:?}"
+        );
+        assert_eq!(rows[0].get::<_, i32>(0), 1, "{sql:?}");
     }
+
+    let sql = format!("SELECT id FROM({table})");
+    let (code, message) = simple_error(&client, &sql).await;
+    assert_eq!(code, "0A000", "{sql:?}: {message}");
+    assert!(message.contains("served by no path"), "{sql:?}: {message}");
+    let (code, message) = db_error(client.query(&sql, &[]).await, &sql);
+    assert_eq!(code, "0A000", "{sql:?}: {message}");
+    assert!(message.contains("served by no path"), "{sql:?}: {message}");
 
     // The connection is still usable.
     let rows = extended(&client, "SELECT 1", &[], &[]).await;
