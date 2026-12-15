@@ -536,6 +536,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Default)]
 struct Source {
+    scopes: std::sync::Mutex<Vec<Option<(uuid::Uuid, usize)>>>,
     opens: AtomicUsize,
     hints: AtomicUsize,
     binding: ScanFilterBinding,
@@ -568,6 +569,18 @@ impl ExecutionOperator for Values {
 }
 
 impl BoundInput for Source {
+    fn scan_scoped(
+        &self,
+        request: ScanRequest,
+        execution: Option<super::ScanExecution>,
+    ) -> Result<Box<dyn ExecutionOperator>, String> {
+        self.scopes
+            .lock()
+            .unwrap()
+            .push(execution.map(|s| (s.attempt_id, s.opening)));
+        self.scan(request)
+    }
+
     fn count_field(&self) -> Option<usize> {
         Some(1)
     }
@@ -1697,4 +1710,31 @@ async fn profile_is_redacted_repeatable_and_distinguishes_scan_occurrences() {
     let actual = query.run(Limits::default()).await.unwrap();
     assert_eq!(actual.receipt.scans, 2);
     assert_eq!(source.opens.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn scan_occurrences_are_local_to_execution_even_on_one_binding() {
+    let source = Arc::new(Source::default());
+    let sql = "SELECT k FROM t WHERE k=2 UNION ALL SELECT k FROM t WHERE k=1";
+    let a = uuid::Uuid::from_u128(1);
+    let b = uuid::Uuid::from_u128(2);
+    for attempt in [Some(a), None, Some(b)] {
+        plan(&source, sql)
+            .await
+            .unwrap()
+            .run_for_attempt(Limits::default(), attempt)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *source.scopes.lock().unwrap(),
+        [
+            Some((a, 1)),
+            Some((a, 2)),
+            None,
+            None,
+            Some((b, 1)),
+            Some((b, 2))
+        ]
+    );
 }

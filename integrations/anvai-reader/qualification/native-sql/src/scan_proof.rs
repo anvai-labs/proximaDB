@@ -1,12 +1,12 @@
-//! Bounded, serial instrumentation for the local PGWire fixture. A new
-//! journal start waits until the previous callback claims its handles.
-//! The one synchronous client also serializes the subsequent report IO.
+//! Bounded private instrumentation for the local PGWire fixture.
 use anyhow::{Result, ensure};
+use proximadb::datafusion::native_tiles::ScanExecution;
 use proximadb::query::execution::native_published::NativeAttemptEvent;
 use proximadb_anvai_reader::{
     AnvaiReaderScan, ScanCompletion, reader::published_reader::ReaderAdmission,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{
     fmt,
     sync::Mutex,
@@ -14,14 +14,18 @@ use std::{
 };
 use uuid::Uuid;
 
+const ATTEMPTS: usize = 2;
+const OPENINGS: usize = 2;
+const STREAMS: usize = ATTEMPTS * OPENINGS;
+
+#[derive(Default)]
 struct Attempt {
-    id: Uuid,
     converted: bool,
-    scans: Vec<(Option<u64>, ScanCompletion)>,
+    scans: BTreeMap<usize, (Option<u64>, ScanCompletion)>,
 }
 
 pub(super) struct Capture {
-    active: Mutex<Option<Attempt>>,
+    active: Mutex<BTreeMap<Uuid, Attempt>>,
     admission: ReaderAdmission,
 }
 
@@ -34,8 +38,8 @@ impl fmt::Debug for Capture {
 impl Capture {
     pub(super) fn new() -> Self {
         Self {
-            active: Mutex::new(None),
-            admission: ReaderAdmission::new(1, 2, 64 << 20),
+            active: Mutex::new(BTreeMap::new()),
+            admission: ReaderAdmission::new(STREAMS, STREAMS * 2, 64 << 20),
         }
     }
 
@@ -53,82 +57,76 @@ impl Capture {
             .map_err(|_| anyhow::anyhow!("scan capture poisoned"))?;
         match event {
             NativeAttemptEvent::Started { .. } => {
-                ensure!(slot.is_none(), "overlapping scan attempt");
+                ensure!(
+                    slot.len() < ATTEMPTS && !slot.contains_key(&id),
+                    "scan attempt limit"
+                );
                 tx.commit()?;
-                *slot = Some(Attempt {
-                    id,
-                    converted: false,
-                    scans: vec![],
-                });
+                slot.insert(id, Attempt::default());
             }
             terminal => {
                 let current = slot
-                    .as_mut()
-                    .filter(|a| a.id == id && !a.converted)
+                    .get_mut(&id)
+                    .filter(|a| !a.converted)
                     .ok_or_else(|| anyhow::anyhow!("missing scan attempt"))?;
                 if let NativeAttemptEvent::Converted { scans, .. } = terminal {
-                    ensure!(current.scans.len() == scans, "scan count drift");
+                    ensure!(
+                        current.scans.len() == scans && current.scans.keys().copied().eq(1..=scans),
+                        "scan count drift"
+                    );
                     tx.commit()?;
                     current.converted = true;
                 } else {
                     tx.commit()?;
-                    *slot = None;
+                    slot.remove(&id);
                 }
             }
         }
         Ok(())
     }
 
+    pub(super) fn discard(&self, id: Uuid) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&id);
+        }
+    }
+
     // Called only from the blocking source worker. The preceding LIMIT
     // may have closed demand before the old worker released its permit.
-    // Never retry an actual reader open or its independent grant check.
+    // A snapshot cannot reserve a permit. The reader can still refuse
+    // admission. Never retry an open or its independent grant check.
     pub(super) fn wait_for_release(&self) -> Result<()> {
         wait_idle(Duration::from_secs(5), || {
-            self.admission.active_streams() != 0
+            self.admission.active_streams() >= STREAMS
         })
-    }
-
-    pub(super) fn attempt(&self) -> Result<Uuid, String> {
-        self.active
-            .lock()
-            .map_err(|_| "scan capture poisoned")?
-            .as_ref()
-            .filter(|a| !a.converted)
-            .map(|a| a.id)
-            .ok_or_else(|| "missing active scan attempt".into())
-    }
-
-    pub(super) fn observe(&self, source: AnvaiReaderScan) -> Result<AnvaiReaderScan, String> {
-        self.attach(source, None)
     }
 
     pub(super) fn attach(
         &self,
         source: AnvaiReaderScan,
-        meter: Option<(Uuid, u64)>,
+        scope: ScanExecution,
+        run: Option<u64>,
     ) -> Result<AnvaiReaderScan, String> {
         let mut slot = self.active.lock().map_err(|_| "scan capture poisoned")?;
+        if run.is_some()
+            && (run == Some(0)
+                || slot
+                    .values()
+                    .any(|a| a.scans.values().any(|(prior, _)| *prior == run)))
+        {
+            return Err("invalid or duplicate scan meter".into());
+        }
         let active = slot
-            .as_mut()
+            .get_mut(&scope.attempt_id)
             .filter(|a| !a.converted)
             .ok_or("scan outside active attempt")?;
-        // The controls open at most two streams. Never truncate evidence.
-        if active.scans.len() >= 2 {
-            return Err("scan control limit exceeded".into());
+        if !(1..=OPENINGS).contains(&scope.opening) || active.scans.contains_key(&scope.opening) {
+            return Err("invalid or duplicate opening".into());
         }
-        let run = match meter {
-            Some((id, run))
-                if id == active.id
-                    && run > 0
-                    && !active.scans.iter().any(|(prior, _)| *prior == Some(run)) =>
-            {
-                Some(run)
-            }
-            Some(_) => return Err("foreign or duplicate scan meter".into()),
-            None => None,
-        };
         let source = source.with_reader_admission(&self.admission);
-        active.scans.push((run, source.completion()));
+        active
+            .scans
+            .insert(scope.opening, (run, source.completion()));
         Ok(source)
     }
 
@@ -137,14 +135,17 @@ impl Capture {
             .active
             .lock()
             .map_err(|_| anyhow::anyhow!("scan capture poisoned"))?;
-        let active = slot
-            .take_if(|a| a.converted && a.id == id && a.scans.len() == scans)
-            .ok_or_else(|| anyhow::anyhow!("unmatched conversion"))?;
+        ensure!(
+            slot.get(&id)
+                .is_some_and(|a| a.converted && a.scans.len() == scans),
+            "unmatched conversion"
+        );
+        let active = slot.remove(&id).expect("checked under lock");
         drop(slot);
         Ok(Value::Array(
             active
                 .scans
-                .iter()
+                .values()
                 .map(|(run, handle)| {
                     let eof = observation(handle);
                     match run {

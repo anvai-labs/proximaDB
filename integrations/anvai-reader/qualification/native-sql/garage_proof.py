@@ -17,6 +17,11 @@ def match_scans(event, samples, key, scale):
     runs = RUNS[key]
     expected = (drained(None, groups, 0) if key in {"cold", "warm"}
                 else drained((files, 1), 4, 3))
+    check_runs(event, samples, runs, expected)
+
+
+def check_runs(event, samples, runs, expected):
+    """Check a known set of runs in opening order against unordered meters."""
     require(same_json(event.get("scan_coverage"),
                       [{"run": run, "eof": expected} for run in runs]),
             "missing or unexpected reader observation")

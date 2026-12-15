@@ -2,7 +2,7 @@
 use super::Enrollment;
 use anyhow::{Result, ensure};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use proximadb::datafusion::native_tiles::{BoundInput, ScanRequest};
+use proximadb::datafusion::native_tiles::{BoundInput, ScanExecution, ScanRequest};
 use proximadb_anvai_reader::{
     AnvaiReaderScan, S3RunBinding,
     reader::{
@@ -235,6 +235,19 @@ impl BoundInput for Input {
         Some(0)
     }
     fn scan(&self, r: ScanRequest) -> Result<Box<dyn ExecutionOperator>, String> {
+        self.scan_scoped(r, None)
+    }
+
+    fn scan_scoped(
+        &self,
+        r: ScanRequest,
+        execution: Option<ScanExecution>,
+    ) -> Result<Box<dyn ExecutionOperator>, String> {
+        let scope = self
+            .capture
+            .as_ref()
+            .map(|_| execution.ok_or("unscoped scan"))
+            .transpose()?;
         if !self.live.load(Ordering::Acquire) || r.projection != [0] || r.transport != self.schema {
             return Err("unexpected grant or projection".into());
         }
@@ -287,7 +300,7 @@ impl BoundInput for Input {
         let client = self.client.clone();
         let meters = self.meters.clone();
         let capture = self.capture.clone();
-        let attempt = capture.as_ref().map(|c| c.attempt()).transpose()?;
+        let attempt = scope.map(|s| s.attempt_id);
         let inventory = self.inventory.clone();
         let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
             if let Some(capture) = capture {
@@ -378,8 +391,8 @@ impl BoundInput for Input {
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
         }
-        if let Some(capture) = &self.capture {
-            source = capture.attach(source, attempt.map(|id| (id, seq)))?;
+        if let (Some(capture), Some(scope)) = (&self.capture, scope) {
+            source = capture.attach(source, scope, Some(seq))?;
         }
         Ok(Box::new(source))
     }

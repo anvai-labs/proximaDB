@@ -168,18 +168,30 @@ use uuid::Uuid;
 #[derive(Default)]
 struct TestJournal {
     records: Mutex<Vec<(Uuid, NativeAttemptEvent)>>,
+    released: Mutex<Vec<Uuid>>,
     reject: AtomicUsize,
+    pause_terminal: Option<tokio::sync::Notify>,
     cancel_on_conversion: Option<Arc<AtomicBool>>,
 }
 
 #[async_trait::async_trait]
 impl NativeAttemptLog for TestJournal {
+    fn release(&self, id: Uuid) {
+        self.released.lock().unwrap().push(id);
+    }
+
     async fn record(
         &self,
         _: &OwnedPortIdentity,
         id: Uuid,
         event: NativeAttemptEvent,
     ) -> Result<(), AttemptWriteError> {
+        if let Some(started) = &self.pause_terminal
+            && matches!(event, NativeAttemptEvent::Converted { .. })
+        {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        }
         let mut records = self.records.lock().unwrap();
         if self.reject.load(Ordering::SeqCst) == records.len() + 1 {
             return Err(AttemptWriteError);
@@ -225,6 +237,7 @@ async fn journal_failure_never_admits_or_completes_an_unrecorded_read() {
     assert_eq!(host.complete.load(Ordering::SeqCst), 1);
     let records = log.records.lock().unwrap();
     assert_eq!(records.len(), 3);
+    assert_eq!(*log.released.lock().unwrap(), [records[0].0, records[1].0]);
     assert_ne!(records[0].0, records[1].0);
     assert_eq!(records[1].0, records[2].0);
     assert!(matches!(
@@ -333,10 +346,42 @@ async fn cancellation_during_journal_commit_withholds_success_after_conversion()
     .await;
     assert!(result.err().unwrap().starts_with("57014: "));
     assert_eq!(host.complete.load(Ordering::SeqCst), 0);
-    let records = host.log.as_ref().unwrap().records.lock().unwrap();
+    let log = host.log.as_ref().unwrap();
+    let records = log.records.lock().unwrap();
     assert_eq!(records.len(), 2);
+    assert_eq!(*log.released.lock().unwrap(), [records[0].0]);
+    assert_eq!(
+        *host.input.scopes.lock().unwrap(),
+        [Some((records[0].0, 1))]
+    );
     assert!(matches!(
         records[1].1,
         NativeAttemptEvent::Converted { rows: 2, .. }
     ));
+}
+
+#[tokio::test]
+async fn dropping_a_pending_terminal_releases_the_attempt_without_a_success_callback() {
+    let host = Arc::new(Host {
+        log: Some(TestJournal {
+            pause_terminal: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let log = host.log.as_ref().unwrap();
+    tokio::select! {
+        _ = log.pause_terminal.as_ref().unwrap().notified() => {}
+        _ = inspect(
+            host.clone(), "SELECT k FROM t WHERE k = 2",
+            HashMap::from([("t".into(), enrolled())]),
+            PortIdentity::for_tenant("authorized").into_owned(),
+            ExecutionControls::default(), Instant::now(), true,
+        ) => panic!("terminal unexpectedly completed"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("terminal never reached"),
+    }
+    let records = log.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(*log.released.lock().unwrap(), [records[0].0]);
+    assert_eq!(host.complete.load(Ordering::SeqCst), 0);
 }

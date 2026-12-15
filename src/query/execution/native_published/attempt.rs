@@ -112,6 +112,10 @@ pub struct AttemptWriteError;
 /// Never infer successful delivery, grant access, or issue a provider charge.
 #[async_trait::async_trait]
 pub trait NativeAttemptLog: Send + Sync {
+    /// Release temporary host state after the callback, error or cancellation.
+    /// This synchronous hook must leave durable events unchanged.
+    fn release(&self, _id: Uuid) {}
+
     /// The identity is for private scoping only, never public serialization.
     async fn record(
         &self,
@@ -127,7 +131,17 @@ pub(super) struct Pending<'a> {
     id: Uuid,
 }
 
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.sink.release(self.id);
+    }
+}
+
 impl<'a> Pending<'a> {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub(super) async fn begin(
         sink: &'a dyn NativeAttemptLog,
         identity: &'a OwnedPortIdentity,
@@ -141,7 +155,7 @@ impl<'a> Pending<'a> {
     }
 
     pub(super) async fn finish(
-        self,
+        &self,
         stage: AttemptStage,
         outcome: Result<&Actual, &str>,
     ) -> Result<Uuid, String> {

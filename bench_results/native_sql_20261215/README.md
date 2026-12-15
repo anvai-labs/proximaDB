@@ -150,3 +150,37 @@ directory. Keep the short-read experiment on a separate publication.
 Keep the live grant checks, file validators, attempt journal and meters
 enabled throughout. The diagnostic is separate from the baseline and
 does not set a production default.
+
+## Overlapping identical statements
+
+Two clients scanning a cold snapshot both fetched manifests. A single
+retained inventory entry did not prevent simultaneous cold reads.
+The [pair control](../../integrations/anvai-reader/qualification/native-sql/README.md#check-overlapping-identical-selects)
+used the fragmented layout, inventory and range reuse, the pinned reader
+above and a fresh loopback Garage process for the trial. Each scale ran
+on a fresh host. Both clients submitted the same full ticket aggregate
+as the serial cold control using the same principal. Both starts committed
+before either conversion. Every result matched the independent calculation
+and both CSV files at each scale matched byte for byte.
+
+| Scale | Reader run | Rows | Groups examined | Grant checks | Metadata GETs | Data GETs | Total GETs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SF1 | 1 | 2,880,404 | 49 | 5,643 | 15 | 207 | 222 |
+| SF1 | 2 | 2,880,404 | 49 | 5,643 | 15 | 205 | 220 |
+| SF10 | 1 | 28,800,991 | 490 | 56,345 | 125 | 2,063 | 2,188 |
+| SF10 | 2 | 28,800,991 | 490 | 56,345 | 125 | 2,065 | 2,190 |
+
+Each opening had one live resolution, one meter, one authorized EOF
+and zero failed requests. The host observed one inventory fill and zero
+inventory hits at each scale. Data GETs include file validations.
+The totals of 442 and 4,378 GETs measure requests on the two pairs.
+They cannot identify which byte ranges were fetched twice. Keep client
+timing out of performance comparisons for this unoptimized build.
+
+Next, compare independent misses with coalescing identical in-flight
+ranges at the reader cache. Record validated object version, range and
+physical request ownership privately. Verify each caller's grant and
+snapshot independently. Cancel a waiter and a producer separately and
+refuse partial publication. Reconcile one physical charge per request
+with each waiter's logical consumption. Keep repeated mandatory
+validations separate from shareable misses.

@@ -207,11 +207,16 @@ impl PublishedStatement<'_> {
                 after_commit = Some(request.limits.cancelled.clone());
             }
             stage = AttemptStage::Execution;
-            let (rows, varchar, actual) = run(request, &mut stage).await?;
+            let (rows, varchar, actual) = run(
+                request,
+                &mut stage,
+                pending.as_ref().map(attempt::Pending::id),
+            )
+            .await?;
             Ok((plan, rows, varchar, actual))
         }
         .await;
-        let id = if let Some(pending) = pending {
+        let id = if let Some(pending) = &pending {
             let outcome = result
                 .as_ref()
                 .map(|(_, _, _, a)| a)
@@ -308,6 +313,7 @@ impl PublishedStatement<'_> {
 async fn run(
     request: Prepared,
     stage: &mut AttemptStage,
+    attempt: Option<uuid::Uuid>,
 ) -> Result<(ExecutionPipelineResult, Vec<bool>, Actual), String> {
     let Prepared {
         mut query,
@@ -322,7 +328,7 @@ async fn run(
     let compute = Instant::now();
     let display = query.display.clone();
     let cancelled = limits.cancelled.clone();
-    let execution = query.run_typed(limits).await;
+    let execution = query.run_for_attempt(limits, attempt).await;
     // Preserve the PGWire SQLSTATE for a client cancellation even if the
     // reader noticed it before the next connection-level check.
     controls.check_cancelled().map_err(|e| e.to_string())?;
