@@ -1167,14 +1167,8 @@ type CollectionStatsV2 struct {
 	// IndexedFields Number of indexed fields
 	IndexedFields int32 `json:"indexed_fields"`
 
-	// RecordCount Total number of records, or `null` when the server does not know.
-	//
-	// `null` is a real answer here, not a gap. The counter is maintained by
-	// `MetadataStore::update_stats`, which the record write path does not call,
-	// so a collection that has never had stats written carries none. Reporting
-	// `0` in that case is a *confident wrong answer* — indistinguishable from a
-	// genuinely empty collection, and it cost one downstream project a false
-	// durability bug report before the cause was found (#1527).
+	// RecordCount Last recorded collection count, or `null` when unknown.
+	// This value can lag writes and deletes.
 	RecordCount *int64 `json:"record_count,omitempty"`
 
 	// StorageSizeBytes Total storage size in bytes
@@ -1273,7 +1267,7 @@ type CollectionV2Summary struct {
 	// ProximaRecordEnabled Whether ProximaRecord is enabled
 	ProximaRecordEnabled bool `json:"proxima_record_enabled"`
 
-	// RecordCount Record count (if include_stats is true)
+	// RecordCount Last recorded count when include_stats is true and a count is available.
 	RecordCount *int64 `json:"record_count,omitempty"`
 }
 

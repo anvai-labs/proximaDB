@@ -3867,7 +3867,7 @@ pub mod types {
     ///      "minimum": 0.0
     ///    },
     ///    "record_count": {
-    ///      "description": "Total number of records, or `null` when the server does not know.\n\n`null` is a real answer here, not a gap. The counter is maintained by\n`MetadataStore::update_stats`, which the record write path does not call,\nso a collection that has never had stats written carries none. Reporting\n`0` in that case is a *confident wrong answer* — indistinguishable from a\ngenuinely empty collection, and it cost one downstream project a false\ndurability bug report before the cause was found (#1527).",
+    ///      "description": "Last recorded collection count, or `null` when unknown.\nThis value can lag writes and deletes.",
     ///      "type": [
     ///        "integer",
     ///        "null"
@@ -3895,14 +3895,8 @@ pub mod types {
     pub struct CollectionStatsV2 {
         ///Number of indexed fields
         pub indexed_fields: i32,
-        /// Total number of records, or `null` when the server does not know.
-        ///
-        /// `null` is a real answer here, not a gap. The counter is maintained by
-        /// `MetadataStore::update_stats`, which the record write path does not call,
-        /// so a collection that has never had stats written carries none. Reporting
-        /// `0` in that case is a *confident wrong answer* — indistinguishable from a
-        /// genuinely empty collection, and it cost one downstream project a false
-        /// durability bug report before the cause was found (#1527).
+        /// Last recorded collection count, or `null` when unknown.
+        /// This value can lag writes and deletes.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub record_count: ::std::option::Option<i64>,
         ///Total storage size in bytes
@@ -4130,7 +4124,7 @@ pub mod types {
     ///      "type": "boolean"
     ///    },
     ///    "record_count": {
-    ///      "description": "Record count (if include_stats is true)",
+    ///      "description": "Last recorded count when include_stats is true and a count is available.",
     ///      "type": [
     ///        "integer",
     ///        "null"
@@ -4154,7 +4148,7 @@ pub mod types {
         pub name: ::std::string::String,
         ///Whether ProximaRecord is enabled
         pub proxima_record_enabled: bool,
-        ///Record count (if include_stats is true)
+        ///Last recorded count when include_stats is true and a count is available.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub record_count: ::std::option::Option<i64>,
     }

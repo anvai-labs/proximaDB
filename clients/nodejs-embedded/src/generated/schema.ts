@@ -2526,14 +2526,8 @@ export interface components {
         CollectionStatsV2: {
             /**
              * Format: int64
-             * @description Total number of records, or `null` when the server does not know.
-             *
-             *     `null` is a real answer here, not a gap. The counter is maintained by
-             *     `MetadataStore::update_stats`, which the record write path does not call,
-             *     so a collection that has never had stats written carries none. Reporting
-             *     `0` in that case is a *confident wrong answer* — indistinguishable from a
-             *     genuinely empty collection, and it cost one downstream project a false
-             *     durability bug report before the cause was found (#1527).
+             * @description Last recorded collection count, or `null` when unknown.
+             *     This value can lag writes and deletes.
              */
             record_count?: number | null;
             /**
@@ -2637,7 +2631,7 @@ export interface components {
             proxima_record_enabled: boolean;
             /**
              * Format: int64
-             * @description Record count (if include_stats is true)
+             * @description Last recorded count when include_stats is true and a count is available.
              */
             record_count?: number | null;
         };
