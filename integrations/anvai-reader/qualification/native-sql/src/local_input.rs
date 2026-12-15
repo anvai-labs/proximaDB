@@ -129,9 +129,14 @@ pub(crate) struct Input {
     pub(crate) pin: Arc<Pin>,
     name: String,
     authorized: Arc<AtomicBool>,
+    capture: Option<Arc<super::scan_proof::Capture>>,
 }
 
-pub(crate) fn load(path: &Path, live: Arc<AtomicBool>) -> Result<BTreeMap<String, Arc<Input>>> {
+pub(crate) fn load(
+    path: &Path,
+    live: Arc<AtomicBool>,
+    capture: Option<&Arc<super::scan_proof::Capture>>,
+) -> Result<BTreeMap<String, Arc<Input>>> {
     let tables: BTreeMap<String, Pin> = serde_json::from_reader(File::open(path)?)?;
     ensure!(!tables.is_empty(), "empty enrollment");
     tables
@@ -147,6 +152,7 @@ pub(crate) fn load(path: &Path, live: Arc<AtomicBool>) -> Result<BTreeMap<String
                     name,
                     pin: Arc::new(pin),
                     authorized: live.clone(),
+                    capture: capture.cloned(),
                 }),
             ))
         })
@@ -199,7 +205,13 @@ impl BoundInput for Input {
         let request =
             RunRequest::decode(request.as_bytes()).map_err(|e| format!("request: {e:?}"))?;
         let record = RunRecord::decode(record.as_bytes()).map_err(|e| format!("record: {e:?}"))?;
+        let capture = self.capture.clone();
         let mut source = AnvaiReaderScan::new(r.transport, 2, 64 << 20, move |sink| {
+            if let Some(capture) = capture {
+                capture
+                    .wait_for_release()
+                    .map_err(|_| VisibleReadError::Unavailable("reader handoff timeout".into()))?;
+            }
             let assigned = RecordedRun {
                 request: &request,
                 record: &record,
@@ -240,6 +252,9 @@ impl BoundInput for Input {
         .map_err(|e| e.to_string())?;
         if let Some(hint) = r.pruning {
             source = source.with_scan_filter(&hint);
+        }
+        if let Some(capture) = &self.capture {
+            source = capture.observe(source)?;
         }
         Ok(Box::new(source))
     }

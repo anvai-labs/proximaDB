@@ -3,6 +3,7 @@
 mod attempt_log;
 mod garage_input;
 mod local_input;
+mod scan_proof;
 #[cfg(test)]
 mod tests;
 
@@ -111,6 +112,14 @@ impl Lab {
         let mut row = json!({"route":"native","backend":"ProximaDB","sql":sql,"receipt":r});
         if let Some(id) = id {
             row["attempt_id"] = json!(id);
+            if let Some(capture) = self.journal.as_ref().and_then(Journal::coverage) {
+                let Ok(scans) = capture.take(id, r.scans) else {
+                    self.report_failed.store(true, Ordering::Release);
+                    self.live.store(false, Ordering::Release);
+                    return;
+                };
+                row["scan_coverage"] = scans;
+            }
         }
         let saved = self
             .report
@@ -133,7 +142,7 @@ struct Statement {
 // The physical explanations support investigation, never execution proof.
 // Only the native completion callback can write a receipt.
 async fn explain(path: &Path) -> Result<()> {
-    let sources = load(path, Arc::new(AtomicBool::new(true)))?;
+    let sources = load(path, Arc::new(AtomicBool::new(true)), None)?;
     for line in io::stdin().lines() {
         let statement: Statement = serde_json::from_str(&line?)?;
         let input = sources
@@ -170,25 +179,29 @@ async fn serve(
     let tmp = temp.path().canonicalize()?;
     let live = Arc::new(AtomicBool::new(true));
     let host = Arc::new(Lab {
-        journal,
         inputs: if garage {
             garage_input::load(pins, output, live.clone())?
         } else {
-            load(pins, live.clone())?
-                .into_iter()
-                .map(|(name, input)| {
-                    (
-                        name,
-                        Enrollment {
-                            root: input.pin.published_root.clone(),
-                            metadata_uri: input.pin.metadata_uri.clone(),
-                            source: input,
-                        },
-                    )
-                })
-                .collect()
+            load(
+                pins,
+                live.clone(),
+                journal.as_ref().and_then(Journal::coverage),
+            )?
+            .into_iter()
+            .map(|(name, input)| {
+                (
+                    name,
+                    Enrollment {
+                        root: input.pin.published_root.clone(),
+                        metadata_uri: input.pin.metadata_uri.clone(),
+                        source: input,
+                    },
+                )
+            })
+            .collect()
         },
         live: live.clone(),
+        journal,
         report: Mutex::new(File::create_new(output)?),
         report_failed: AtomicBool::new(false),
     });
@@ -239,8 +252,9 @@ async fn main() -> Result<()> {
         Some((mode, rest)) if mode == "--garage" => (true, rest),
         _ => (false, args.as_slice()),
     };
+    let coverage = !garage && args.first().is_some_and(|a| a == "--scan-coverage");
     let (attempts, args) = match args {
-        [flag, db, rest @ ..] if flag == "--attempts" => (Some(Path::new(db)), rest),
+        [flag, db, rest @ ..] if flag == "--attempts" || coverage => (Some(Path::new(db)), rest),
         _ => (None, args),
     };
     match args {
@@ -251,10 +265,15 @@ async fn main() -> Result<()> {
             let port = |value: &str| value.parse::<u16>().context("invalid port");
             let ports = [port(pg)?, port(rest)?, port(grpc)?, port(flight)?];
             let journal = attempts.map(Journal::open).transpose()?;
+            let journal = if coverage {
+                journal.map(Journal::with_coverage)
+            } else {
+                journal
+            };
             serve(Path::new(pins), Path::new(report), ports, garage, journal).await
         }
         _ => bail!(
-            "expected --plan PINS or [--garage] [--attempts DB] PINS RECEIPTS PG REST GRPC FLIGHT"
+            "expected --plan PINS or [[--garage] [--attempts DB] | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT"
         ),
     }
 }

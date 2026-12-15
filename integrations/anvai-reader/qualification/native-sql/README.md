@@ -367,6 +367,39 @@ Use the [catalog integration](../../tests/garage.rs) for object request
 accounting and cache experiments. Qualify cold starts, cache state, tenant
 isolation and remote request cost separately.
 
+## Verify physical scan coverage
+
+Use the prepared local TPC-DS customer tables and a fresh output directory
+per scale. The control runs seven distinct positions through psql, including
+one intentional repeat of the range after a short read. It never appends to
+the workload ledger.
+
+```bash
+"$py" scan_proof.py "$run/tpcds" "$run/scan-proof-1" "$binary" "$STOCK19" 1 &&
+"$py" scan_proof.py "$run/tpcds" "$run/scan-proof-10" "$binary" "$STOCK19" 10
+```
+
+The local host's `--scan-coverage DB` option requires exclusive use of a
+private journal. It shares one stream permit, two outstanding batches and
+64 MiB of retained Arrow capacity across these serial scans. Each attempt
+can open at most two sources. The fixture rejects another attempt until
+the completion callback claims its handles or a failure clears them.
+A blocking worker waits up to five seconds for the previous stream to
+release its permit after a short read. File writes require a serial client.
+If the host loses a terminal or completion callback, restart it with the
+same journal and a fresh receipt file. Keep raw receipts and DB private.
+
+`scan_coverage` appears only on this private receipt beside the attempt ID.
+Each array slot corresponds to one opening in order. A null slot means
+the consumer did not reach authorized EOF. A completed scan can have a
+null filter when file selection counts are unavailable. A completed miss
+carries zero selected files and zero examined groups. The verifier checks
+the exact typed counts against the prepared fixture layout, the SQL digest,
+native route, result multiset, journal owner, attempt pair and conversion.
+The summary excludes labels from the input data and all attempt IDs.
+A different physical layout needs a new expectation. Keep page counts,
+provider requests, transport delivery and workload timing separate.
+
 ## Garage qualification
 
 Keep this experiment separate from the full local workload. It reuses

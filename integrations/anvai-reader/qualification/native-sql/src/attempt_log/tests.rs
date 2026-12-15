@@ -180,3 +180,46 @@ fn journal_requires_a_literal_persistent_file() {
         assert!(Journal::open(Path::new(name)).is_err(), "{name}");
     }
 }
+
+#[test]
+fn coverage_fences_overlaps_and_discards_failed_attempts() {
+    use arrow_schema::{DataType, Field, Schema};
+    use proximadb_anvai_reader::AnvaiReaderScan;
+    let dir = tempdir().unwrap();
+    let db = Journal::open(&dir.path().join("audit"))
+        .unwrap()
+        .with_coverage();
+    let capture = db.coverage().unwrap();
+    let source = || {
+        AnvaiReaderScan::new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
+            1,
+            8,
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    let first = Uuid::from_u128(1);
+    let next = Uuid::from_u128(2);
+    assert!(capture.observe(source()).is_err());
+    db.persist(OWNER, first, START).unwrap();
+    capture.observe(source()).unwrap();
+    capture.observe(source()).unwrap();
+    assert!(capture.observe(source()).is_err());
+    assert!(db.persist(OWNER, first, END).is_err());
+    assert_eq!(bodies(&db, first).len(), 1);
+    assert!(db.persist(OWNER, next, START).is_err());
+    assert!(bodies(&db, next).is_empty());
+    assert!(capture.take(first, 1).is_err());
+    db.persist(OWNER, first, DENIAL).unwrap();
+    db.persist(OWNER, next, START).unwrap();
+    capture.observe(source()).unwrap();
+    for event in [START, END, START, END] {
+        db.persist(OWNER, next, event).unwrap();
+    }
+    assert!(capture.observe(source()).is_err());
+    assert!(capture.take(first, 1).is_err());
+    assert!(capture.take(next, 0).is_err());
+    assert_eq!(capture.take(next, 1).unwrap(), serde_json::json!([null]));
+    assert!(capture.take(next, 1).is_err());
+}

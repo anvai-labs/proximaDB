@@ -30,10 +30,10 @@ def events(path):
         ).fetchall()
 
 
-def verify(data, prior, receipts, sql_digest, wire):
+def attempt_pairs(data, prior, modes):
     """One serial control pass, with all prior committed rows immutable."""
     require(data[:len(prior)] == prior, "prior history changed")
-    require(len(data) == len(prior) + 8, "incorrect event count")
+    require(len(data) == len(prior) + 2 * len(modes), "incorrect event count")
     # This fixture uses one authenticated principal for the entire run, including
     # both processes. A matched start/end pair alone cannot prove continuity.
     principal = data[0][1]
@@ -41,8 +41,7 @@ def verify(data, prior, receipts, sql_digest, wire):
             and all(type(row[1]) is bytes and row[1] == principal for row in data),
             "fixture owner changed")
     seen = {row[2] for row in prior}
-    converted = []
-    for i, mode in enumerate(["select", "analyze", "denied", "select"]):
+    for i, mode in enumerate(modes):
         pos = len(prior) + i * 2
         first, last = data[pos:pos + 2]
         seq, owner, key, step, start, _ = first
@@ -53,6 +52,13 @@ def verify(data, prior, receipts, sql_digest, wire):
         expected = "select" if mode == "denied" else mode
         require(json.loads(start) == {"event": "started", "mode": expected}, "start drift")
         finish = json.loads(last[4])
+        yield str(UUID(bytes=key)), mode, finish
+
+
+def verify(data, prior, receipts, sql_digest, wire):
+    converted = []
+    modes = ["select", "analyze", "denied", "select"]
+    for identifier, mode, finish in attempt_pairs(data, prior, modes):
         if mode == "denied":
             require(finish == {"event": "failed", "reason": "denied", "stage": "binding"},
                     "wrong denial")
@@ -66,7 +72,7 @@ def verify(data, prior, receipts, sql_digest, wire):
                         if k not in ("event", "filter_bindings")), "invalid actuals")
             require(valid_bindings(finish["filter_bindings"], 1)
                     and finish["filter_bindings"]["bound"] == 1, "expected one bound filter")
-            converted.append((str(UUID(bytes=key)), finish, mode))
+            converted.append((identifier, finish, mode))
     require(len(receipts) == len(converted), "missing or duplicate completion")
     for (identifier, finish, mode), row in zip(converted, receipts, strict=True):
         require(route({"rc": 0, "evidence": [row]}) == "native", "invalid receipt")
