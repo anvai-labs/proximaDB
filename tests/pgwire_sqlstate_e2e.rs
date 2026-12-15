@@ -3365,11 +3365,36 @@ async fn sql_admission_refuses_oversized_headers_before_reading_the_body() {
     );
 }
 
-/// The JSON body ceiling is enforced before deserialization, including just
-/// padding around an otherwise valid request.
+/// The declared JSON body ceiling is enforced before reading the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_admission_caps_the_rest_envelope() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     let server = PgwireTestServer::start().await.expect("server start");
+    let mut stream = BufReader::new(
+        tokio::net::TcpStream::connect(("127.0.0.1", server.rest_port))
+            .await
+            .expect("HTTP connection"),
+    );
+    let length = 7 * 1024 * 1024;
+    let header = format!(
+        "POST /api/v2/sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .expect("HTTP header");
+    let mut status_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut status_line))
+        .await
+        .expect("server should respond without a body")
+        .expect("HTTP status line");
+    assert_eq!(
+        status_line.split_ascii_whitespace().nth(1),
+        Some("413"),
+        "{status_line}"
+    );
+
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .no_proxy()
@@ -3377,15 +3402,6 @@ async fn sql_admission_caps_the_rest_envelope() {
         .expect("HTTP client");
     let url = format!("http://127.0.0.1:{}/api/v2/sql", server.rest_port);
     let payload = r#"{"query":"SELECT 1 AS n"}"#;
-    let oversized = " ".repeat(7 * 1024 * 1024 - payload.len()) + payload;
-    let response = http
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(oversized)
-        .send()
-        .await
-        .expect("oversized JSON request");
-    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     let response = http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
