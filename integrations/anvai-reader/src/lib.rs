@@ -10,8 +10,8 @@ mod completion_tests;
 mod inventory;
 mod pruning;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::{StreamExt, channel::oneshot, stream};
 pub use pgdatalake_core as reader;
@@ -50,7 +50,7 @@ impl ScanCompletion {
 
 enum Delivery {
     Batch(RecordBatch),
-    End(CompletedRunObservation),
+    End(CompletedRunObservation, Option<i64>),
 }
 
 // Defer terminal delivery until the opener and its Reader stream have
@@ -62,12 +62,12 @@ enum Terminal {
 }
 
 impl Terminal {
-    fn reply(self, success: bool) -> Answer {
+    fn reply(self, success: bool, count: Option<i64>) -> Answer {
         match self {
             Self::ProjectionChanged => Err(ExecutionError::Schema(
                 "published projection changed".into(),
             )),
-            Self::Complete(observation) if success => Ok(Delivery::End(observation)),
+            Self::Complete(observation) if success => Ok(Delivery::End(observation, count)),
             _ => Err(failed()),
         }
     }
@@ -105,6 +105,21 @@ impl DataEvidence {
         }
         options
     }
+}
+
+fn count_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "count",
+        DataType::Int64,
+        false,
+    )]))
+}
+
+fn add_rows(total: i64, rows: usize) -> Result<i64, VisibleReadError> {
+    i64::try_from(rows)
+        .ok()
+        .and_then(|n| total.checked_add(n))
+        .ok_or_else(|| VisibleReadError::Unsupported("visible row count exceeds Int64".into()))
 }
 
 fn failed() -> ExecutionError {
@@ -152,19 +167,43 @@ impl AnvaiReaderScan {
                 "require a nonempty projection and positive retention limits".into(),
             ));
         }
-        Ok(Self {
+        Ok(Self::source(
+            schema,
+            max_outstanding_batches,
+            max_retained_bytes,
+            Box::new(open),
+        ))
+    }
+
+    /// Direct, unfiltered COUNT(*) over one run enrolled with no fields.
+    /// One demand drains visible rows and returns one host-owned Int64.
+    /// Filtered counts require a projected scan and the exact host residual.
+    #[must_use]
+    pub fn count_rows(
+        open: impl FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send + 'static,
+    ) -> Self {
+        Self::source(Arc::new(Schema::empty()), 1, 0, Box::new(open))
+    }
+
+    // Only count_rows can construct an empty transport projection.
+    fn counts_rows(&self) -> bool {
+        self.schema.fields().is_empty()
+    }
+
+    fn source(schema: SchemaRef, outstanding: usize, bytes: usize, open: Open) -> Self {
+        Self {
             schema,
             pruning: None,
             caches: PublishedCaches::default(),
             reader_admission: None,
             completion: ScanCompletion(Arc::default()),
-            outstanding: max_outstanding_batches,
-            bytes: max_retained_bytes,
+            outstanding,
+            bytes,
             admission: Mutex::new(Some(Admission {
-                open: Box::new(open),
+                open,
                 evidence: DataEvidence::default(),
             })),
-        })
+        }
     }
 
     /// Share a process-local limit across recorded opens. Per-source limits
@@ -293,6 +332,7 @@ pub struct NativeRun {
     reply: Option<Reply>,
     served: bool,
     terminal: Terminal,
+    count: Option<i64>,
 }
 
 enum ReadSource {
@@ -327,7 +367,8 @@ impl NativeRun {
         };
         // Pruning may suppress all batches. Validate the schema before
         // returning empty EOF or committing an inventory hit or fill.
-        let check_schema = !self.pruning.is_empty()
+        let check_schema = self.count.is_some()
+            || !self.pruning.is_empty()
             || matches!(source, ReadSource::DirectS3)
             || (catalog && (self.evidence.configured() || self.caches.inventory.is_some()));
         let mut options = self
@@ -469,6 +510,13 @@ impl NativeRun {
                         "published projection changed".into(),
                     ));
                 }
+                if let Some(total) = &mut self.count {
+                    // No array can carry a zero-column batch's slot. Fold
+                    // while the Reader wrapper owns it, then release before
+                    // pulling again under the same outstanding demand.
+                    *total = add_rows(*total, batch.num_rows())?;
+                    continue;
+                }
                 let batch = batch.clone();
                 drop(retained);
                 self.deliver(batch)?;
@@ -482,6 +530,7 @@ struct Pulls {
     completion: ScanCompletion,
     sender: mpsc::SyncSender<Reply>,
     cancel: ReadCancellation,
+    pending_eof: Option<CompletedRunObservation>,
 }
 impl Drop for Pulls {
     fn drop(&mut self) {
@@ -490,6 +539,14 @@ impl Drop for Pulls {
 }
 #[async_trait]
 impl ExecutionOperator for AnvaiReaderScan {
+    fn is_blocking(&self) -> bool {
+        self.counts_rows()
+    }
+
+    fn estimated_cardinality(&self) -> Option<u64> {
+        self.counts_rows().then_some(1)
+    }
+
     fn scan_filter_binding(&self) -> ScanFilterBinding {
         match self.pruning.as_deref() {
             None => ScanFilterBinding::Unreported,
@@ -499,9 +556,18 @@ impl ExecutionOperator for AnvaiReaderScan {
     }
 
     fn output_schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+        if self.counts_rows() {
+            count_schema()
+        } else {
+            Arc::clone(&self.schema)
+        }
     }
     async fn execute(&self, mut input: BatchStream) -> Result<BatchStream, ExecutionError> {
+        if self.counts_rows() && self.pruning.is_some() {
+            return Err(ExecutionError::Schema(
+                "filtered count requires a projected scan".into(),
+            ));
+        }
         if let Some(value) = input.next().await {
             value?;
             return Err(ExecutionError::Execution("reader must be a source".into()));
@@ -516,7 +582,8 @@ impl ExecutionOperator for AnvaiReaderScan {
         let cancel = ReadCancellation::default();
         let mut run = NativeRun {
             evidence,
-            schema: self.output_schema(),
+            schema: self.schema.clone(),
+            count: self.counts_rows().then_some(0),
             pruning: self.pruning.clone().unwrap_or_default(),
             caches: self.caches.clone(),
             requests,
@@ -542,7 +609,7 @@ impl ExecutionOperator for AnvaiReaderScan {
                     let result = open(&mut run);
                     if let Some(reply) = run.reply.take() {
                         let success = result.is_ok() && !run.limits.cancellation.is_cancelled();
-                        let _ = reply.send(run.terminal.reply(success));
+                        let _ = reply.send(run.terminal.reply(success, run.count));
                     }
                 })
                 .map_err(|_| failed())?;
@@ -554,16 +621,37 @@ impl ExecutionOperator for AnvaiReaderScan {
                 cancel,
                 completion: self.completion.clone(),
                 start: Some(start),
+                pending_eof: None,
             },
             |mut state| async move {
-                if let Some(start) = state.start.take() {
-                    start()?;
-                }
-                let (tx, rx) = oneshot::channel();
-                state.sender.try_send(tx).map_err(|_| failed())?;
-                match rx.await.map_err(|_| failed())?? {
+                let delivery = if let Some(observation) = state.pending_eof.take() {
+                    Delivery::End(observation, None)
+                } else {
+                    if let Some(start) = state.start.take() {
+                        start()?;
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    state.sender.try_send(tx).map_err(|_| failed())?;
+                    rx.await.map_err(|_| failed())??
+                };
+                match delivery {
+                    // A projected batch was handed off at send. The worker
+                    // can still own a permit until the next pull, so only
+                    // a closed source can report a late terminal failure.
                     Delivery::Batch(batch) => Ok(Some((batch, state))),
-                    Delivery::End(observation) => {
+                    Delivery::End(..) if state.cancel.is_cancelled() => Err(failed()),
+                    Delivery::End(observation, Some(count)) => {
+                        let batch = RecordBatch::try_new(
+                            count_schema(),
+                            vec![Arc::new(Int64Array::from(vec![count]))],
+                        )
+                        .map_err(|_| failed())?;
+                        // The worker has closed. Only the next consumer pull
+                        // confirms EOF, even if this scalar is abandoned.
+                        state.pending_eof = Some(observation);
+                        Ok(Some((batch, state)))
+                    }
+                    Delivery::End(observation, None) => {
                         // Publish on receipt, never in the worker. A dropped
                         // consumer can abandon even a successfully sent reply.
                         state.completion.0.set(observation).map_err(|_| failed())?;

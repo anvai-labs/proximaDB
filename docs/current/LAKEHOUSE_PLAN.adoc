@@ -656,6 +656,22 @@ of child partitions while the current scheduler drains inputs serially. Keep the
 distributed, adaptive and mixed-transaction proposals separate. The
 acceptance gates below remain in force.
 
+*Visible count contract (2026-12-15).* An enrolled, direct, unfiltered
+`COUNT(*)` over one run may use the
+link:../../integrations/anvai-reader/README.md#count-visible-rows[adapter count source].
+An empty projection still requires delete evaluation and live grant checks.
+Fold each retained batch inside the worker. A zero-column Arrow clone has no
+array owner to carry its admission slot across a channel. Reject all filter
+offers on this source. A filtered count needs a projected scan, its exact
+residual and a host aggregate. For a filter on a hidden field, include that
+field in transport and drop it only after evaluation. Keep the ordinary
+projected source's nonempty schema requirement.
+
+Require the shared Reader fixture on the current and candidate pins before
+switching dependencies. Adapter evidence covers a single authorized run.
+Planner selection, retry arbitration and exchange of partial counts remain
+separate qualification steps.
+
 *Implemented boundary.* Enable `native-sql-tiles` and attach a published
 host to the server. The
 link:../../integrations/anvai-reader/qualification/native-sql/README.md[PGWire exercise]
