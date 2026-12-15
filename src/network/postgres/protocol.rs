@@ -3858,16 +3858,14 @@ impl PostgresProtocol {
                 Err(e) if crate::services::atomic_txn::is_commit_outcome_unknown(&e) => {
                     self.transaction_buffer.clear();
                     self.session.write().await.fail_transaction();
-                    return self
-                        .send_autocommit_atomic_failure(
-                            crate::services::atomic_txn::AtomicTxnError::OutcomeUnknown {
-                                reason: format!("{e:#}"),
-                                written_tables: vec![entry.table.clone()],
-                            },
-                            &entry.write_tenant,
-                            &entry.table,
-                        )
-                        .await;
+                    super::relational_pipeline::invalidate_olap_result_cache_for(
+                        &entry.write_tenant,
+                        &entry.table,
+                    )
+                    .await;
+                    let message = format!("{e:#}");
+                    self.send_error("FATAL", "08007", &message).await?;
+                    return Err(AtomicCommitFatal(message).into());
                 }
                 Err(e) => {
                     // Keep the UNREPLAYED remainder so ROLLBACK is a clean
