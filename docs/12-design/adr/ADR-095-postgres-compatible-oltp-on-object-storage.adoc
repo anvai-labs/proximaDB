@@ -392,11 +392,19 @@ caller and a connection driving one statement at a time.
   writers do not satisfy this contract. Preserve the opt-in atomic WAL
   configuration while those paths and same-unit reads are qualified.
 * An open unit also needs lease ownership that survives repeated acquisition
-  on the same pod, including zero-row UPDATE and DELETE. Exercise contention
-  between statements and verify that release of one guard preserves every
-  other live hold. Test commit-owned cache invalidation after the protocol
-  waiter disconnects. Live-delete publication needs the commit LSN from the
-  durable frame, so qualify that publication only after commit.
+  on the same pod, including zero-row UPDATE and DELETE. Each guard holds one
+  reference to the resource at its acquired generation. Coordinate the last
+  holder's release with new acquisitions and renewal for that resource.
+  Publish a release only for the same durable generation, with the lease
+  manifest's expected-parent check. A delayed guard from an older generation
+  must leave newer ownership intact. Expiry or a fenced renewal ends the
+  transaction's write authority. Cover the durable append with the writer
+  fence through apply.
+* Exercise contention between statements, release of one of two live holds,
+  delayed release after reacquisition, and renewal racing the last release.
+  Test commit-owned cache invalidation after the protocol waiter disconnects.
+  Live-delete publication needs the commit LSN from the durable frame, so
+  qualify that publication only after commit.
 
 === D4 — Snapshot = commit LSN; MVCC in the memtable; row-level locks
 
