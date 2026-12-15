@@ -17,43 +17,17 @@
 //! Run with `PROXIMADB_OLTP_ATOMIC_COMMIT=0` to see 1–2 fail on the legacy
 //! replay path (that is the defect this closes).
 
-use std::net::TcpListener;
-use std::time::Duration;
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
+use pg_server::TestPgServer;
 
 const GATE: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
 const FAULT: &str = "PROXIMADB_TEST_TXN_COMMIT_FAULT";
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
-struct Server {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+struct Server(TestPgServer);
 
 impl Server {
-    /// Start with the test-only commit fault armed BEFORE any server thread
-    /// exists, so no env mutation races the server's env reads (review S4a F10).
     async fn start_with_fault(fault: &str) -> anyhow::Result<Self> {
         Self::start_inner(Some(fault)).await
     }
@@ -62,79 +36,24 @@ impl Server {
         Self::start_inner(None).await
     }
 
-    /// One boot path for both. `None` REMOVES the fault variable: a previous
-    /// test in this process may have armed one and nothing else clears it.
-    /// Nextest isolates tests per process, but a lane that runs
-    /// `cargo test --test-threads=1` does not — the leaked
-    /// `fail_before_append` then fails every later test's commit (found by
-    /// wiring this file into the pgwire-accuracy lane: three tests failed
-    /// under faults they never armed, 25P02 included).
     async fn start_inner(fault: Option<&str>) -> anyhow::Result<Self> {
-        // SAFETY: called before the server (or any other thread) starts.
+        // The integration lane runs each fixture in its own nextest process.
+        // Arm the fault before the server starts. Clear it on the ordinary path
+        // so an individually selected test also works with cargo test.
         match fault {
             Some(f) => unsafe { std::env::set_var(FAULT, f) },
             None => unsafe { std::env::remove_var(FAULT) },
         }
-        // Arm the gate unless the runner pinned it (to demonstrate the legacy RED).
         if std::env::var(GATE).is_err() {
-            // SAFETY: set before the server (and any other thread) starts;
-            // nextest runs each test in its own process.
             unsafe { std::env::set_var(GATE, "1") };
         }
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = free_port();
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        // Anchor every storage root in this server's tempdir (TD-CONV-1
-        // pattern). The defaults are CWD-relative (`file://./data`), so
-        // vector-profile tables from concurrently running test servers shared
-        // one directory and boot-time WAL recovery hit another server's
-        // segments ("recovery segment collision").
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.metadata_url = format!("file://{}/metadata", tmp.path().display());
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
+        TestPgServer::start().await.map(Self)
     }
 
-    /// Force the WAL → storage flush for one table's collection.
+    /// Force the WAL to storage flush for one table's collection.
     async fn flush(&self, table: &str) {
-        self.db
-            .as_ref()
-            .expect("server running")
+        self.0
+            .db()
             .force_flush_collection(table)
             .await
             .expect("force flush");
@@ -143,7 +62,7 @@ impl Server {
     async fn connect(&self) -> tokio_postgres::Client {
         let conn_str = format!(
             "host=127.0.0.1 port={} user=anonymous dbname=proximadb sslmode=disable",
-            self.pg_port
+            self.0.pg_port
         );
         let (client, conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
             .await
