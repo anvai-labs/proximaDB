@@ -246,6 +246,30 @@ rotation are manual while the host is stopped. A write failure fails the
 request. Inspect failed and incomplete attempts before retrying.
 These controls establish neither client delivery nor billable usage.
 
+### Interrupt the journal writer
+
+On Unix, run the following from this directory. The ordinary qualification
+host test job already includes this test. It needs no catalog or SF1 data.
+
+```sh
+cargo test --locked process_loss_fences_the_terminal
+```
+
+A child process holds the real journal and two private attempts. While
+it is idle between transactions, the parent checks that a second owner
+cannot take over. The parent sends SIGKILL at a synchronized point in
+each run. Only the test build uses the SQLite commit hook.
+
+| Kill point | SELECT | Other owner's ANALYZE |
+|---|---|---|
+| Inside the conversion commit hook | Incomplete on reopen | Incomplete on reopen |
+| After commit returns, before collecting coverage | Original conversion retained | Incomplete on reopen |
+
+The test inspects SQLite before adapter recovery, then checks two reopens,
+late writes and a fresh attempt. The scan handle is a fixture. The test
+does not run SQL, infer delivery, or establish remote worker recovery.
+Use the SF1 restart control above for the PGWire and receipt checks.
+
 ## Distinguish a reference timeout from a native failure
 
 `oracle.py` preserves every reference attempt and exits unsuccessfully

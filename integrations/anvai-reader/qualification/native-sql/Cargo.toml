@@ -27,3 +27,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 url = "2"
 uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+# Stop at the real SQLite conversion commit in the process-loss control.
+rusqlite = { version = "0.42.0", features = ["hooks"] }

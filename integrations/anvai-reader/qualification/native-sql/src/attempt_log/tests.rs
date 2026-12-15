@@ -345,3 +345,6 @@ fn abandoned_handoff_and_cancelled_callback_release_only_volatile_state() {
     db.persist(OWNER, c, END).unwrap();
     capture.take(c, 1).unwrap();
 }
+
+#[cfg(unix)]
+mod crash;
