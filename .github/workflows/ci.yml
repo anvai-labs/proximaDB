@@ -160,7 +160,10 @@ jobs:
       test_tier: ${{ github.base_ref == 'develop' || github.base_ref == 'qa' || github.base_ref == 'main' || github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/main' }}
       medium_tier: ${{ github.base_ref == 'qa' || github.base_ref == 'main' || github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/main' }}
       extensive: ${{ github.base_ref == 'main' || github.ref == 'refs/heads/main' }}
-      rust: ${{ steps.filter.outputs.rust }}
+      rust: ${{ steps.filter.outputs.rust_build_changes == 'true' || steps.filter.outputs.ci_workflow == 'true' }}
+      # Keep Rust Build on every Rust input or edit to its own CI definition.
+      # Missing self-definition evidence still runs the build on workflow edits.
+      rust_build_changes: ${{ steps.filter.outputs.rust_build_changes == 'true' || steps.selfdef.outputs.rust_build_changes == 'true' || (steps.filter.outputs.ci_workflow == 'true' && steps.selfdef.outputs.rust_build_changes != 'false') }}
       # Comprehensive code-path superset gating the always-required rust-compile
       # hard gate (skips ONLY on docs/non-code-only diffs). See the `compile:`
       # filter definition below and the rust-compile job comment.
@@ -272,7 +275,7 @@ jobs:
         id: filter
         with:
           filters: |
-            rust:
+            rust_build_changes:
               # TD-PROTO-2 review: the v1-mirror drift guard (a #[cfg(test)]
               # in proximadb-proto) runs ONLY in the rust lane — a proto-only
               # change that forgets the hand-maintained v1 mirror must re-run
@@ -293,6 +296,8 @@ jobs:
               # TD-METERDIR-1 step 13: the server's end-to-end tests load these
               # two presets as shipped, so a change to either must reach them.
               - 'config/cloud-object-store*.toml'
+              # The tenant crate embeds this baseline in the binary.
+              - 'config/tier-config.json'
               # Toolchain pin + cargo config (rustflags) change lint/test outcomes
               # workspace-wide, so a bump must re-run the Rust suite.
               - 'rust-toolchain*'
@@ -305,13 +310,11 @@ jobs:
               # rust-cache constants every Rust job leans on — an edit to it is
               # an edit to every lane's setup.
               - '.github/actions/**'
-              # This file DEFINES the Rust jobs (clippy args, feature matrix
-              # combos, test shapes), so a change to it changes their outcome —
-              # but it was not listed, which meant **CI could not validate a
-              # change to its own Rust gating**. The PR that added `--tests` to
-              # the feature matrix skipped that very matrix and reported green:
-              # skipped is not passed. A gate that cannot see the change to
-              # itself is the same defect class it exists to catch.
+              - 'scripts/ci_job_definition_changed.py'
+              - 'tests/scripts/test_ci_job_definition_changed.py'
+            ci_workflow:
+              # Most Rust jobs still run for every edit to their shared workflow.
+              # Rust Build uses its specific definition check above.
               - '.github/workflows/ci.yml'
             # `compile` gates the rust-compile hard gate. It is a deliberate
             # SUPERSET of every path that can affect `cargo check --workspace`:
@@ -854,14 +857,15 @@ jobs:
               - 'clients/jvm/spark-connector/**'
               - 'src/connectors/spark.rs'
 
-      # TD-CITIER-1: the four path-scoped heavy suites must still run when a PR
+      # TD-CITIER-1: path-scoped suites must still run when a PR
       # edits THEIR OWN CI definition. Listing all of ci.yml in their filters
       # would fire a 20-66 min job on the 34% of PRs that touch ci.yml for any
       # reason; this compares just the text that defines each job against the
       # base: its job block, the workflow header, this whole `changes` job
       # except the `filters: |` bodies (so the outputs, THIS step's --job list
-      # and paths-filter options count), and the filter blocks its `if:` reads. Fails OPEN (prints true) if the base is unreadable. PR-only: on
-      # push these jobs are gated off (test_tier) or forced on (medium_tier).
+      # and paths-filter options count), and the filters used by its outputs.
+      # An unreadable base runs the suite. The dev build falls back to the
+      # workflow-file match when PR comparison evidence is unavailable.
       - name: Detect edits to the path-scoped suites' own CI definitions
         id: selfdef
         if: github.event_name == 'pull_request'
@@ -876,9 +880,10 @@ jobs:
               --job mlflow-conformance=mlflow_changes \
               --job openapi-spec-drift=openapi_code_changes \
               --job feature-matrix-enterprise-catalogs=enterprise_catalogs_changes \
-              --job rust-integration-test-query=query_changes)"; then
+              --job rust-integration-test-query=query_changes \
+              --job rust-build=rust_build_changes)"; then
             echo "::warning::ci_job_definition_changed.py failed; running every path-scoped suite"
-            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes)"
+            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes)"
           fi
           echo "$verdicts" | tee -a "$GITHUB_OUTPUT"
 
@@ -1033,6 +1038,8 @@ jobs:
           python3 -m unittest discover -s tests/scripts -p 'test_qa_gate_summary.py'
       - name: Test promotion tree-reuse gate (TD-CITIER-2)
         run: python3 -m unittest discover -s tests/scripts -p 'test_ci_tree_reuse.py'
+      - name: Test path-scoped CI job definitions (TD-CITIER-1)
+        run: python3 -m unittest discover -s tests/scripts -p 'test_ci_job_definition_changed.py'
       - name: CI lane coverage guard tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_ci_lane_coverage.py'
       - name: CI lane coverage (the guard itself — a PR that adds an unwired
@@ -2567,7 +2574,12 @@ jobs:
     timeout-minutes: 75
     # max 37 min over 14 runs, 2026-10-09..11, 2 legs (dev/release)
     needs: [changes]
-    if: (needs.changes.outputs.rust == 'true' && !inputs.skip_tests) && !contains(needs.changes.outputs.reused, ',rust-build,')
+    # FULL-tier Integration Tests require both builds. Keep the broader Rust
+    # filter there so a workflow-only change can still exercise that gate.
+    if: >-
+      (needs.changes.outputs.rust_build_changes == 'true' ||
+       (needs.changes.outputs.extensive == 'true' && needs.changes.outputs.rust == 'true')) &&
+      !inputs.skip_tests && !contains(needs.changes.outputs.reused, ',rust-build,')
     steps:
       - name: Job timing (start)
         run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
