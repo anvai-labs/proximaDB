@@ -2601,7 +2601,7 @@ mod tests {
             (None, "ABC"),
             (None, "abc"),
             (None, "a_b"),
-            (None, "."),
+            (Some("acct_acme"), "sales.us"),
         ] {
             let sys = DrPathBuilder::build_tenant_system(account, tenant).unwrap();
             for prefix in [
