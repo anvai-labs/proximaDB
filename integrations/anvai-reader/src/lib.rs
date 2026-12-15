@@ -53,6 +53,26 @@ enum Delivery {
     End(CompletedRunObservation),
 }
 
+// Defer terminal delivery until the opener and its Reader stream have
+// returned. Even an error can wake a consumer that retries immediately.
+enum Terminal {
+    Incomplete,
+    ProjectionChanged,
+    Complete(CompletedRunObservation),
+}
+
+impl Terminal {
+    fn reply(self, success: bool) -> Answer {
+        match self {
+            Self::ProjectionChanged => Err(ExecutionError::Schema(
+                "published projection changed".into(),
+            )),
+            Self::Complete(observation) if success => Ok(Delivery::End(observation)),
+            _ => Err(failed()),
+        }
+    }
+}
+
 type Answer = Result<Delivery, ExecutionError>;
 type Reply = oneshot::Sender<Answer>;
 type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send>;
@@ -272,7 +292,7 @@ pub struct NativeRun {
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
-    completed: Option<CompletedRunObservation>,
+    terminal: Terminal,
 }
 
 enum ReadSource {
@@ -418,32 +438,40 @@ impl NativeRun {
         VisibleReadError::Unavailable("published scan interrupted".into())
     }
 
+    fn deliver(&mut self, batch: RecordBatch) -> Result<(), VisibleReadError> {
+        // Taking the sender is the handoff. On cancellation keep it
+        // for the terminal reply after the rejected batch and stream drop.
+        self.check_demand()?;
+        self.reply
+            .take()
+            .ok_or_else(Self::interrupted)?
+            .send(Ok(Delivery::Batch(batch)))
+            .map_err(|_| Self::interrupted())
+    }
+
     fn serve(&mut self, source: &mut RunStream<'_>) -> Result<(), VisibleReadError> {
         loop {
             self.check_demand()?;
             // RunStream checks the live grant before and after each pull.
-            // Release our copy of the retained batch before waiting for demand.
+            // Drop the worker reference before send can wake the consumer.
             {
                 let Some(retained) = source.next_batch()? else {
                     self.check_demand()?;
-                    self.completed = source.completed_observation();
+                    if let Some(observation) = source.completed_observation() {
+                        self.terminal = Terminal::Complete(observation);
+                    }
                     return Ok(());
                 };
-                let reply = self.reply.take().ok_or_else(Self::interrupted)?;
                 let batch = retained.record_batch();
                 if batch.schema() != self.schema {
-                    let _ = reply.send(Err(ExecutionError::Schema(
-                        "published projection changed".into(),
-                    )));
+                    self.terminal = Terminal::ProjectionChanged;
                     return Err(VisibleReadError::BindingChanged(
                         "published projection changed".into(),
                     ));
                 }
-                if self.limits.cancellation.is_cancelled()
-                    || reply.send(Ok(Delivery::Batch(batch.clone()))).is_err()
-                {
-                    return Err(Self::interrupted());
-                }
+                let batch = batch.clone();
+                drop(retained);
+                self.deliver(batch)?;
             }
             self.reply = self.requests.recv().ok();
         }
@@ -495,7 +523,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             reply: None,
             served: false,
             reader_admission: self.reader_admission.clone(),
-            completed: None,
+            terminal: Terminal::Incomplete,
             limits: RunReadLimits {
                 max_outstanding_batches: self.outstanding,
                 max_retained_bytes: self.bytes,
@@ -513,12 +541,8 @@ impl ExecutionOperator for AnvaiReaderScan {
                     // Keep provider errors and routes out of operator diagnostics.
                     let result = open(&mut run);
                     if let Some(reply) = run.reply.take() {
-                        let end = run
-                            .completed
-                            .filter(|_| result.is_ok() && !run.limits.cancellation.is_cancelled())
-                            .map(Delivery::End)
-                            .ok_or_else(failed);
-                        let _ = reply.send(end);
+                        let success = result.is_ok() && !run.limits.cancellation.is_cancelled();
+                        let _ = reply.send(run.terminal.reply(success));
                     }
                 })
                 .map_err(|_| failed())?;

@@ -92,7 +92,12 @@ source EOF. The worker must finish the authorized read and the host opener
 must return success first. Early drop, refusal and failed host finalization
 leave it empty. A completed empty scan has evidence. Repeated inspection
 returns the same counters without touching storage or holding a permit.
-Create a new source and handle for every retry.
+The worker drops its own batch reference before waking the receiver.
+On schema rejection or cancellation before handoff, the worker releases
+the unreturned batch and closes the Reader stream before waking the
+consumer with the error. Previously delivered
+slices keep their independent charges. Create a new source and handle
+for every retry.
 
 See [coverage interpretation](PRUNING.md#completed-source-coverage).
 A completed source alone cannot certify the entire query, delivery to a

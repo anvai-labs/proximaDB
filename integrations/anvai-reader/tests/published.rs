@@ -66,6 +66,26 @@ fn source(
     slots: usize,
     finished: Option<std::sync::mpsc::Sender<bool>>,
 ) -> (AnvaiReaderScan, Vec<Option<i64>>) {
+    source_after(
+        permit,
+        projection,
+        changed_generation,
+        fail_close,
+        slots,
+        finished,
+        || {},
+    )
+}
+
+fn source_after(
+    permit: Arc<AtomicBool>,
+    projection: Projection,
+    changed_generation: bool,
+    fail_close: bool,
+    slots: usize,
+    finished: Option<std::sync::mpsc::Sender<bool>>,
+    before_open: impl FnOnce() + Send + 'static,
+) -> (AnvaiReaderScan, Vec<Option<i64>>) {
     let dir = PathBuf::from(std::env::var_os("NATIVE_READER_FIXTURE").unwrap());
     let cfg: Fixture =
         serde_json::from_slice(&std::fs::read(dir.join("enrollment.json")).unwrap()).unwrap();
@@ -91,6 +111,7 @@ fn source(
     let expected = cfg.expected;
     let operator =
         AnvaiReaderScan::new(Arc::new(Schema::new(fields)), slots, 1 << 20, move |sink| {
+            before_open();
             let request = RunRequest::decode(cfg.request.as_bytes()).unwrap();
             let record = RunRecord::decode(cfg.record.as_bytes()).unwrap();
             let grants = std::cell::Cell::new(0);
@@ -218,6 +239,77 @@ fn native_pipeline_rejects_schema_and_generation_changes() {
             assert!(out.next().await.is_none());
         }
     });
+}
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn worker_releases_its_charges_before_waking_the_consumer() {
+    use proximadb_execution_contracts::ExecutionError;
+    use std::{
+        sync::mpsc,
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
+
+    // Pause the sender inside wake until the consumer accepts or drops
+    // its reply and another source has acquired the same capacity.
+    struct HoldWake(mpsc::Sender<()>, mpsc::SyncSender<()>);
+    impl Wake for HoldWake {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+            let _ = self.1.send(());
+        }
+    }
+    for (projection, slots) in [(Projection::Stale, 1), (Projection::Enrolled, 2)] {
+        let owner = pgdatalake_core::published_reader::ReaderAdmission::new(slots, 1, 1 << 20);
+        let (start, wait) = mpsc::channel();
+        let (op, _) = source_after(
+            Arc::new(AtomicBool::new(true)),
+            projection,
+            false,
+            false,
+            1,
+            None,
+            move || wait.recv_timeout(Duration::from_secs(5)).unwrap(),
+        );
+        let completion = op.completion();
+        let pipe = Pipeline::new(vec![Box::new(op.with_reader_admission(&owner))]);
+        let mut cursor = block_on(pipe.execute(stream::empty().boxed())).unwrap();
+        let (tx, notified) = mpsc::channel();
+        let (hold, release) = mpsc::sync_channel(0);
+        let waker = Waker::from(Arc::new(HoldWake(tx, hold)));
+        assert!(
+            cursor
+                .as_mut()
+                .poll_next(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        start.send(()).unwrap();
+        notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = block_on(cursor.try_next());
+        if projection == Projection::Stale {
+            assert!(matches!(result, Err(ExecutionError::Schema(_))));
+            assert_eq!(owner.active_streams(), 0);
+        } else {
+            drop(result.unwrap().unwrap());
+            assert_eq!(owner.active_streams(), 1);
+        }
+        assert!(completion.get().is_none());
+        assert_eq!(owner.retained_batches(), 0);
+        assert_eq!(owner.retained_bytes(), 0);
+        let (next, _) = source(
+            Arc::new(AtomicBool::new(true)),
+            Projection::Enrolled,
+            false,
+            false,
+            1,
+            None,
+        );
+        let retry = Pipeline::new(vec![Box::new(next.with_reader_admission(&owner))]);
+        let mut out = block_on(retry.execute(stream::empty().boxed())).unwrap();
+        assert!(block_on(out.try_next()).unwrap().is_some());
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }
 
 #[test]
