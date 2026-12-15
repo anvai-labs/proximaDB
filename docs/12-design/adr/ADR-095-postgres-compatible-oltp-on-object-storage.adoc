@@ -409,6 +409,21 @@ caller and a connection driving one statement at a time.
   Live-delete publication needs the commit LSN from the durable frame, so
   qualify that publication only after commit.
 
+==== Retained DML lease generations at append
+
+Atomic DML passes its retained lease guards through the record-store route to
+the framed WAL. After obtaining the append lock, the WAL reads the current
+lease for each distinct acquired resource and generation. The owner,
+generation and lease identity must match, and all confirmed expiries must
+still be live after the last read. An ended or replaced generation refuses
+the unit with `40001` before any frame bytes are written.
+
+This check qualifies admission to the local WAL under the deployment's
+writer-ownership contract. Storage-enforced epoch publication remains a D2
+requirement for shared volumes. Binding every staged batch to its resolved guard remains part of
+implicit-unit qualification. The separate volume writer fence continues
+through WAL acknowledgement and record apply.
+
 === D4 — Snapshot = commit LSN; MVCC in the memtable; row-level locks
 
 * **Versioning:** the memtable keeps a short **version chain per primary key**, tagged with

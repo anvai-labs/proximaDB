@@ -19,6 +19,7 @@ use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use crate::cluster::partition_lease::DmlLockGuard;
 use crate::services::record_store::TableWalAppender;
 use crate::services::writer_fence::WriterFence;
 
@@ -1651,6 +1652,7 @@ impl FramedTableWalAppender {
         operations: Vec<(CanonicalOperation, Option<String>)>,
         group: bool,
         fault_hooks: bool,
+        guards: &[DmlLockGuard],
     ) -> Result<Vec<CanonicalWalEntry>> {
         if operations.is_empty() {
             return Ok(Vec::new());
@@ -1707,6 +1709,23 @@ impl FramedTableWalAppender {
             .await
             .with_context(|| format!("sizing canonical WAL {}", self.path.display()))?
             .len();
+        if !guards.is_empty() {
+            // This is inside the append lock, after planning and the file
+            // open. A guard validated before queuing for the lock may already
+            // name an expired generation by the time it can write.
+            let valid = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                DmlLockGuard::validate_for_commit(guards),
+            )
+            .await
+            .context("timed out confirming the DML lease generations before WAL append")??;
+            if !valid {
+                return Err(crate::services::txn_staging::TxnSerializationConflict(
+                    "the transaction no longer owns every acquired DML lease".into(),
+                )
+                .into());
+            }
+        }
         self.fence.ensure_owner()?;
         let written = async {
             file.write_all(&frames[..write_len])
@@ -1910,17 +1929,26 @@ impl TableWalAppender for FramedTableWalAppender {
             .into_iter()
             .map(|operation| (operation, tenant_id.clone()))
             .collect();
-        self.append_entries(operations, group, false).await
+        self.append_entries(operations, group, false, &[]).await
     }
 
     async fn append_operations_atomic(
         &self,
         operations: Vec<(CanonicalOperation, Option<String>)>,
     ) -> Result<Vec<CanonicalWalEntry>> {
+        self.append_operations_atomic_with_dml_guards(operations, &[])
+            .await
+    }
+
+    async fn append_operations_atomic_with_dml_guards(
+        &self,
+        operations: Vec<(CanonicalOperation, Option<String>)>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<CanonicalWalEntry>> {
         // A single operation is already atomic as a version-1 frame; using it
         // keeps one-row commits readable by binaries that predate groups.
         let group = operations.len() > 1;
-        self.append_entries(operations, group, true).await
+        self.append_entries(operations, group, true, guards).await
     }
 
     fn collection_max_sequence_for(&self, collection_id: &str) -> Option<u64> {
@@ -2971,6 +2999,92 @@ mod tests {
             upsert_operation(collection_id, oid),
             Some(tenant.to_string()),
         )
+    }
+
+    #[tokio::test]
+    async fn guarded_commit_rechecks_generation_after_waiting_for_wal() -> Result<()> {
+        use crate::cluster::partition_lease::{
+            DmlLockScope, DmlLockService, LockIntent, PartitionLeaseManager, PartitionLeaseStore,
+        };
+        use crate::cluster::primary_pod_registry::PrimaryPodRegistry;
+        use crate::services::record_store::{
+            DirectWalTableRecordStore, StagedTableWrite, TableRecordMutation,
+            TableRecordMutationKind, TableRecordStore,
+        };
+        use crate::services::txn_staging::TxnSerializationConflict;
+        use crate::storage::tenant::context::TenantContext;
+        use proximadb_catalog::CatalogTableSchema;
+        use proximadb_object_store::ProximaObjectStore;
+
+        let dir = tempfile::tempdir()?;
+        let wal = Arc::new(FramedTableWalAppender::open(dir.path().join("lease.wal")).await?);
+        let records = DirectWalTableRecordStore::new_partitioned(wal.clone());
+        let authority = Arc::new(PartitionLeaseStore::new(
+            ProximaObjectStore::new(Arc::new(object_store::memory::InMemory::new())),
+            "_operator/leases",
+        ));
+        let manager = Arc::new(PartitionLeaseManager::new(
+            authority,
+            Arc::new(PrimaryPodRegistry::new()),
+            "writer",
+            10_000,
+        ));
+        let service = Arc::new(DmlLockService::new(manager, "writer"));
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "accounts".into(),
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let old = service
+            .acquire_dml_lock_guard(
+                "tenant",
+                Some("public"),
+                scope.clone(),
+                LockIntent::Write,
+                now,
+            )
+            .await?;
+        assert!(DmlLockGuard::validate_for_commit(std::slice::from_ref(&old)).await?);
+        let batches = || {
+            vec![StagedTableWrite {
+                table_schema: CatalogTableSchema::new("accounts"),
+                tenant_context: Some(TenantContext::for_tenant_id("tenant")),
+                mutations: vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    ProximaRecord {
+                        oid: "row".into(),
+                        ..Default::default()
+                    },
+                )],
+            }]
+        };
+
+        let append_lock = wal.append_lock.lock().await;
+        let mut pending =
+            Box::pin(records.commit_atomic_with_dml_guards(batches(), std::slice::from_ref(&old)));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let successor = service
+            .acquire_dml_lock_guard(
+                "tenant",
+                Some("public"),
+                scope,
+                LockIntent::Write,
+                now + 10_001,
+            )
+            .await?;
+        assert!(successor.lease_generation() > old.lease_generation());
+        drop(append_lock);
+
+        let error = pending.await.expect_err("old generation must be refused");
+        assert!(error.downcast_ref::<TxnSerializationConflict>().is_some());
+        assert_eq!(wal.last_sequence(), 0);
+        assert!(wal.read_entries().await?.is_empty());
+
+        records
+            .commit_atomic_with_dml_guards(batches(), std::slice::from_ref(&successor))
+            .await?;
+        assert_eq!(wal.read_entries().await?.len(), 1);
+        Ok(())
     }
 
     // ADR-095 D3 / TD-PGOLTP-1: a transaction is ONE frame. Every entry keeps its

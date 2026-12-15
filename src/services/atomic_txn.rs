@@ -354,7 +354,8 @@ impl StagedDmlTransaction {
                 let outcome = if batches.is_empty() {
                     Ok(Vec::new())
                 } else {
-                    base.commit_atomic(batches).await
+                    base.commit_atomic_with_dml_guards(batches, &retained_guards)
+                        .await
                 };
                 if outcome.is_ok() {
                     dml.apply_deferred_stats(deferred_stats).await;
