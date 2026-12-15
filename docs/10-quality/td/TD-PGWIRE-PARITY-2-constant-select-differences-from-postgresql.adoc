@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. None of it is started.
+| Status | **Open (filed 2026-12-11).** Each statement below was run on PR #2617's head and on PostgreSQL 14.25; both answers are recorded with it. Resource admission is tracked in section 6.
 | Priority | **MEDIUM.** The first two are wrong answers in a success: a wrapped integer, and a column name that carries the statement's own text. The rest are errors where PostgreSQL answers, engine-internal text in a message, and one family of aborts.
 | Component | `src/query/execution/datafusion_engine.rs` (`constant_select`), `src/network/postgres/protocol.rs`, `src/network/rest/v2/sql.rs`
 | Relates to | link:TD-PGEXT-1-extended-protocol-select-describes-no-columns.adoc[TD-PGEXT-1] (the fix that evaluates a SELECT without FROM, with a remaining list of its own), PR #2617
@@ -81,7 +81,7 @@ fixtures: CI has no PostgreSQL.
 | `POST /api/v2/sql` | PostgreSQL 14.25 | This server
 | `{"query": "SELECT 1/0"}` | 22012 `division by zero` | HTTP 500, `internal_error`: `Internal error: SQL execution failed: Relational query execution failed: division by zero (SQLSTATE 22012)`
 | `{"query": "SELECT nosuch"}` | 42703 `column "nosuch" does not exist` | HTTP 500 (SQLSTATE 42703)
-| `{"query": "SELECT 1 + 1 + … "}` past the bounds | — | HTTP 500 (SQLSTATE 54001)
+| `{"query": "SELECT 1 + 1 + … "}` past the bounds | — | HTTP 400 (SQLSTATE 54001) with the section 6 admission checks
 |===
 
 The endpoint's own document says 400 for "Invalid SQL request (incl. data / undefined-object
@@ -131,30 +131,42 @@ Next action: register the session functions in the constant-select session (`cur
 translation table; resolve a `pg_catalog.`-qualified call of a registered function; decide
 whether the engine's own functions stay reachable.
 
-== 6. Long chains in other statements abort the server
+== 6. SQL statement resource admission
 
-PostgreSQL 14.25 answers 54001 `stack depth limit exceeded` to each statement below and stays
-up. This server's worker stack is 32 MiB (`apps/proximadb-server`), and a tree deep enough
-overflows it: `thread 'tokio-rt-worker' has overflowed its stack`, exit 134, over the simple
-protocol, the extended one and `POST /api/v2/sql` alike. Run on PR #2617's head and on develop
-`03c450868`, 2026-12-10:
+Apply resource limits before SQL parsing, walking, lowering or formatting. The
+earlier constant-SELECT guard covered only one statement shape. Statements with
+relations, writes and EXPLAIN need the same admission before the parser.
 
-* `SELECT 1 + 1 + … FROM t` with 200,000 terms;
-* `SELECT * FROM t WHERE 1 + 1 + … = 1` with 200,000 terms;
-* `INSERT INTO t VALUES (1 + 1 + …)` with 200,000 terms;
-* `EXPLAIN SELECT 1 + 1 + …` with 200,000 terms.
+* SQL text is capped at 1 MiB on simple Query, Parse and canonical REST SQL. The
+  shared lexer checks the submitted text before an AST is built. The budget
+  allows 32,768 significant tokens, 256 set operands, 1,024 operators,
+  256 recursive clause keywords and 256 levels of grouping. Literal contents
+  and comments do not contribute to the shape budget. Counts apply to the whole
+  submitted text, including a simple-query batch. The tighter per-operand
+  width check for FROM-less SELECT still applies. The pinned lexer materializes
+  spans, including whitespace, within the byte ceiling. The token limit
+  applies before AST creation. Bounded token emission would reduce peak lexer
+  memory for padded input.
+* PgWire checks frame length before allocating the body. Query permits the
+  text and NUL terminator, Parse has space for its name and parameter OIDs,
+  and Bind allows a 2 MiB frame. A frame above its limit ends that connection
+  with a FATAL 54001. A shape refusal within an admitted frame is ERROR 54001
+  with the normal ReadyForQuery or extended Sync recovery.
+* Bind checks the rendered text as it expands parameters and again before
+  preparing its result shape. Both Describe planning from typed NULLs and
+  Execute use admitted SQL. COPY data continues through its existing separate
+  frame reader.
+* Canonical HTTP SQL limits the request body to 6 MiB plus 64 KiB, to allow
+  escaped SQL and its JSON envelope. A body above the cap gets HTTP 413.
+  A SQL text or shape refusal gets HTTP 400 with SQLSTATE 54001. Raw SQL on
+  the read-only query port checks shape before read classification. UQL
+  bounds tokens and recursive syntax in its parser. Prepared and direct SQL
+  bindings on that port check the expanded text size.
 
-These are parsed before any size is read: on REST by the SQL handler, which counts the
-statements by parsing, then by the write dispatch for an `INSERT` and by the explainer for
-`EXPLAIN`; on pgwire by the relational frontend's lowering. A SELECT without `FROM` of a million
-terms aborted the same way and is closed (last section).
-
-Memory: after one message, a 200,000-operand `UNION` of 2.9 MB, the server's resident size went
-from 3.3 GB to 8.7 GB.
-
-Next action: cap a pgwire message at a size statements need (`MAX_PGWIRE_MESSAGE_LEN` is
-256 MiB; the port caps a query at 1 MiB), and read the size of every statement off its tokens
-before anything parses it, on the three paths that parse first.
+Qualify the frame checks on real transports, ordinary SQL after a refusal,
+a Bind with a repeated value, and continued support for small statements and
+opaque SQL literals. Check the pinned native SQL lane as it describes typed
+Bind templates.
 
 == 7. A parameter without a value
 

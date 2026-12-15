@@ -3252,6 +3252,215 @@ fn bind_bytes(params: &[&[u8]], format: i16) -> (u8, Vec<u8>) {
     (b'B', body)
 }
 
+/// Resource admission applies to an ordinary SQL statement before either
+/// wire protocol or HTTP can dispatch it. A large flat IN list isolates the
+/// token budget from nesting and expression depth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_admission_rejects_over_budget_statement_on_each_transport() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut conn = RawConn::connect(&server).await;
+
+    let within_budget = "SELECT 1 IN (1, 2, 3) AS included";
+    let over_budget = format!("SELECT 1 AS n WHERE 1 IN ({}1)", "1,".repeat(16_384));
+
+    let error = simple_error(&client, &over_budget).await;
+    assert_eq!(error.0, "54001");
+    let messages = conn
+        .round_trip(&[parse(&over_budget, &[]), bind(&[], &[]), execute()])
+        .await;
+    assert_eq!(
+        messages.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"EZ"
+    );
+    assert_eq!(
+        first_error(&messages).map(|(code, _)| code).as_deref(),
+        Some("54001")
+    );
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .expect("HTTP client");
+    for (path, request) in [
+        ("/api/v2/sql", serde_json::json!({ "query": &over_budget })),
+        (
+            "/api/v2/query",
+            serde_json::json!({ "language": "uql", "query": &over_budget }),
+        ),
+    ] {
+        let response = http
+            .post(format!("http://127.0.0.1:{}{path}", server.rest_port))
+            .json(&request)
+            .send()
+            .await
+            .expect("SQL request");
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(response.text().await.expect("error body").contains("54001"));
+    }
+
+    // Flat projections reach the existing, narrower FROM-less width limit.
+    let wide = format!("SELECT {}1", "1,".repeat(1664));
+    let response = http
+        .post(format!("http://127.0.0.1:{}/api/v2/sql", server.rest_port))
+        .json(&serde_json::json!({ "query": wide }))
+        .send()
+        .await
+        .expect("SQL width check");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(response.text().await.expect("error body").contains("54001"));
+
+    assert!(
+        client
+            .query_one(within_budget, &[])
+            .await
+            .expect("query")
+            .get::<_, bool>(0)
+    );
+    let messages = conn
+        .round_trip(&[parse(within_budget, &[]), bind(&[], &[]), execute()])
+        .await;
+    assert!(first_error(&messages).is_none());
+    assert_eq!(data_rows(&messages), vec![vec![Some(b"t".to_vec())]]);
+}
+
+/// The frame length alone is enough to refuse an oversized Query. The test
+/// client sends no SQL body and waits for the fatal error response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_admission_refuses_oversized_headers_before_reading_the_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let server = PgwireTestServer::start().await.expect("server start");
+    let RawConn(mut stream) = RawConn::connect(&server).await;
+    let mut head = vec![b'Q'];
+    put_i32(&mut head, 1024 * 1024 + 6);
+    stream.write_all(&head).await.expect("Query length");
+
+    let messages = tokio::time::timeout(Duration::from_secs(5), async {
+        let tag = stream.read_u8().await.expect("response type");
+        assert_eq!(tag, b'E');
+        let length = stream.read_u32().await.expect("response length");
+        assert!((4..=1024).contains(&length));
+        let mut body = vec![0; length as usize - 4];
+        stream.read_exact(&mut body).await.expect("error body");
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        [(tag, body)]
+    })
+    .await
+    .expect("server should respond without reading a body");
+    assert_eq!(
+        first_error(&messages).map(|(code, _)| code).as_deref(),
+        Some("54001")
+    );
+    assert!(
+        connect(&server)
+            .await
+            .simple_query("SELECT 1")
+            .await
+            .is_ok()
+    );
+}
+
+/// The declared JSON body ceiling is enforced before reading the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_admission_caps_the_rest_envelope() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut stream = BufReader::new(
+        tokio::net::TcpStream::connect(("127.0.0.1", server.rest_port))
+            .await
+            .expect("HTTP connection"),
+    );
+    let length = 7 * 1024 * 1024;
+    let header = format!(
+        "POST /api/v2/sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .expect("HTTP header");
+    let mut status_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut status_line))
+        .await
+        .expect("server should respond without a body")
+        .expect("HTTP status line");
+    assert_eq!(
+        status_line.split_ascii_whitespace().nth(1),
+        Some("413"),
+        "{status_line}"
+    );
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .expect("completed error response")
+        .expect("HTTP error body");
+    let body = response
+        .split_once("\r\n\r\n")
+        .expect("HTTP header separator")
+        .1;
+    let envelope: serde_json::Value = serde_json::from_str(body).expect("JSON error body");
+    assert_eq!(envelope["error"]["type"], "payload_too_large");
+    assert_eq!(envelope["error"]["code"], 413);
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .expect("HTTP client");
+    let url = format!("http://127.0.0.1:{}/api/v2/sql", server.rest_port);
+    let payload = r#"{"query":"SELECT 1 AS n"}"#;
+    let response = http
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload)
+        .send()
+        .await
+        .expect("SQL request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+}
+
+/// A Bind may repeat a parameter. The rendered query has its own cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_admission_caps_the_rendered_bind_before_describe() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let mut conn = RawConn::connect(&server).await;
+    let query = "SELECT $1 AS first_value, $1 AS second_value";
+    let value = "a".repeat(512 * 1024);
+    let messages = conn
+        .round_trip(&[
+            parse(query, &[Type::TEXT]),
+            bind(&[Some(&value)], &[]),
+            execute(),
+        ])
+        .await;
+    assert_eq!(
+        messages.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"1EZ"
+    );
+    assert_eq!(
+        first_error(&messages).map(|(code, _)| code).as_deref(),
+        Some("54001")
+    );
+
+    let messages = conn
+        .round_trip(&[
+            parse(query, &[Type::TEXT]),
+            bind(&[Some("v")], &[]),
+            execute(),
+        ])
+        .await;
+    assert!(first_error(&messages).is_none());
+    assert_eq!(
+        data_rows(&messages),
+        vec![vec![Some(b"v".to_vec()), Some(b"v".to_vec())]]
+    );
+}
+
 /// A SELECT without FROM past the server's bounds — set-operation operands,
 /// operators, parentheses — is refused with 54001 on both protocols: Parse
 /// answers it, and the simple protocol's dispatcher. Deeper ones (a 2,000-operand UNION, a 20,000-term sum)
@@ -3412,30 +3621,14 @@ async fn a_from_less_select_past_the_bounds_is_refused_before_anything_reads_it(
         failures.push(format!("after, extended: {}", show(&answer)));
     }
 
-    // The simple protocol: the classifier, the one-value rule and the catalog
-    // shortcut each read one of these first.
+    // Keep recovery on the same connection with text that fits the frame
+    // limit. The frame-header test covers refusal before reading a body.
     let client = connect(&server).await;
-    for (label, sql) in [
-        (
-            "classifier",
-            format!("SELECT 1{}", " + 1".repeat(1_000_000)),
-        ),
-        (
-            "one-value rule",
-            format!("SELECT version(){}", " + 1".repeat(1_000_000)),
-        ),
-        (
-            "catalog shortcut",
-            format!("SELECT pg_catalog.pg_class{}", " + 1".repeat(1_000_000)),
-        ),
-    ] {
-        let started = std::time::Instant::now();
+    for head in ["SELECT 1", "SELECT version()", "SELECT pg_catalog.pg_class"] {
+        let sql = format!("{head}{}", " + 1".repeat(1_100));
         let answer = simple(&client, &sql).await;
         if !is_54001(&answer) || !answer.rows.is_empty() {
-            failures.push(format!("simple, {label}: {}", show(&answer)));
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            failures.push(format!("simple, {label}: {:?}", started.elapsed()));
+            failures.push(format!("simple {head}: {}", show(&answer)));
         }
     }
     let answer = simple(&client, "SELECT 1 + 1 AS two").await;
@@ -3494,7 +3687,7 @@ async fn a_from_less_select_past_the_bounds_is_refused_before_anything_reads_it(
     }
     if answers
         .iter()
-        .any(|(_, status, text)| *status != 500 || !text.contains("54001"))
+        .any(|(_, status, text)| *status != 400 || !text.contains("54001"))
     {
         failures.push(format!("REST: {answers:?}"));
     }

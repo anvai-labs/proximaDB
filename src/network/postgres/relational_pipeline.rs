@@ -52,9 +52,6 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
-// The tokenizer's `$n` parameter token, under a name the capability-facade
-// ratchet does not read as a marker of an unfinished function.
-use sqlparser::tokenizer::Token::Placeholder as ParameterToken;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -885,23 +882,15 @@ pub(super) fn is_constant_select(sql: &str) -> bool {
     )
 }
 
-/// The most operands a set operation of FROM-less SELECTs may have
-/// (`SELECT 1 UNION SELECT 2 …`).
-pub(super) const FROM_LESS_MAX_OPERANDS: usize = 256;
+use crate::query::sql_frontend::admission::ShapeSize;
+pub(super) use crate::query::sql_frontend::admission::{
+    MAX_OPERATORS as FROM_LESS_MAX_OPERATORS, MAX_PARENTHESIS_NESTING,
+    MAX_SET_OPERANDS as FROM_LESS_MAX_OPERANDS, STATEMENT_TOO_COMPLEX, is_literal_token,
+};
+
 /// PostgreSQL MaxTupleAttributeNumber. Count actual targets per operand
 /// rather than separators inside expressions or across a UNION.
 const FROM_LESS_MAX_COLUMNS: usize = 1664;
-/// The most operators a FROM-less SELECT may hold (`1 + 1 + …`, `a AND b
-/// AND …`): a chain of them is a tree as deep as it is long.
-pub(super) const FROM_LESS_MAX_OPERATORS: usize = 1024;
-/// The deepest a FROM-less SELECT, or a statement around which the dispatcher
-/// takes enclosing parentheses away, may nest parentheses.
-pub(super) const MAX_PARENTHESIS_NESTING: usize = 256;
-
-/// The answer to a FROM-less SELECT past the bounds above: SQLSTATE 54001
-/// (`statement_too_complex`), PostgreSQL's code for a statement deeper than
-/// its stack allows.
-pub(super) const STATEMENT_TOO_COMPLEX: &str = "54001";
 
 /// The message of [`STATEMENT_TOO_COMPLEX`].
 pub(super) fn statement_too_complex_message() -> String {
@@ -1034,109 +1023,6 @@ pub(super) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
             )
         })
         .flatten()
-}
-
-/// The size of a statement, read off its tokens: the operands of its set
-/// operations, its operators, and how deep it nests parentheses. Each counts
-/// the whole statement, so it is an upper bound on what any one branch of
-/// the parse tree holds.
-struct ShapeSize {
-    operands: usize,
-    operators: usize,
-    nesting: usize,
-}
-
-impl ShapeSize {
-    fn of(tokens: &[sqlparser::tokenizer::Token]) -> Self {
-        use sqlparser::keywords::Keyword;
-        use sqlparser::tokenizer::Token;
-
-        let mut size = ShapeSize {
-            operands: 1,
-            operators: 0,
-            nesting: 0,
-        };
-        let mut depth = 0usize;
-        for token in tokens {
-            match token {
-                Token::LParen => {
-                    depth += 1;
-                    size.nesting = size.nesting.max(depth);
-                }
-                Token::RParen => depth = depth.saturating_sub(1),
-                Token::Word(word) if word.quote_style.is_none() => match word.keyword {
-                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::MINUS => {
-                        size.operands += 1;
-                    }
-                    Keyword::AND
-                    | Keyword::OR
-                    | Keyword::XOR
-                    | Keyword::NOT
-                    | Keyword::IS
-                    | Keyword::IN
-                    | Keyword::BETWEEN
-                    | Keyword::LIKE
-                    | Keyword::ILIKE
-                    | Keyword::SIMILAR
-                    | Keyword::REGEXP
-                    | Keyword::RLIKE
-                    | Keyword::AT
-                    | Keyword::COLLATE
-                    | Keyword::OVERLAPS
-                    | Keyword::DIV
-                    | Keyword::MEMBER
-                    | Keyword::OPERATOR => size.operators += 1,
-                    _ => {}
-                },
-                Token::Word(_)
-                | Token::Number(..)
-                | ParameterToken(_)
-                | Token::Comma
-                | Token::SemiColon
-                | Token::Whitespace(_)
-                | Token::EOF => {}
-                // A literal of any quoting is no operator; every other token is
-                // a symbol, and an unknown one counts.
-                other if is_literal_token(other) => {}
-                _ => size.operators += 1,
-            }
-        }
-        size
-    }
-
-    fn exceeds_bounds(&self) -> bool {
-        self.operands > FROM_LESS_MAX_OPERANDS
-            || self.operators > FROM_LESS_MAX_OPERATORS
-            || self.nesting > MAX_PARENTHESIS_NESTING
-    }
-}
-
-/// Whether `token` is a literal of any quoting (`'…'`, `E'…'`, `$$…$$`, …).
-pub(super) fn is_literal_token(token: &sqlparser::tokenizer::Token) -> bool {
-    use sqlparser::tokenizer::Token;
-
-    matches!(
-        token,
-        Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::TripleSingleQuotedString(_)
-            | Token::TripleDoubleQuotedString(_)
-            | Token::DollarQuotedString(_)
-            | Token::SingleQuotedByteStringLiteral(_)
-            | Token::DoubleQuotedByteStringLiteral(_)
-            | Token::TripleSingleQuotedByteStringLiteral(_)
-            | Token::TripleDoubleQuotedByteStringLiteral(_)
-            | Token::SingleQuotedRawStringLiteral(_)
-            | Token::DoubleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::TripleDoubleQuotedRawStringLiteral(_)
-            | Token::NationalStringLiteral(_)
-            | Token::QuoteDelimitedStringLiteral(_)
-            | Token::NationalQuoteDelimitedStringLiteral(_)
-            | Token::EscapedStringLiteral(_)
-            | Token::UnicodeStringLiteral(_)
-            | Token::HexStringLiteral(_)
-    )
 }
 
 /// Before parsing, look for a FROM clause at the depth of each SELECT

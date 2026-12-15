@@ -35,6 +35,9 @@ use crate::observability::ObservabilityService;
 use crate::query::execution::{ExecutionControls, ExecutionPipelineResult, RowLimitMode};
 use crate::query::multimodal_router::{self, DataModel};
 use crate::query::sql_frontend::SqlFrontendParser;
+use crate::query::sql_frontend::admission::{
+    MAX_SQL_BYTES, STATEMENT_TOO_COMPLEX, SqlAdmissionError, tokenize_admitted,
+};
 use crate::query::table_write_plan::WriteIntentOverrides;
 use crate::services::VectorOperationsService;
 use crate::services::dml::{
@@ -67,6 +70,12 @@ const MAX_STARTUP_MESSAGE_LEN: i32 = 65536;
 /// positive length prefix from requesting an absurd allocation, while
 /// staying well above any legitimate query/batch/bulk-COPY payload.
 const MAX_PGWIRE_MESSAGE_LEN: i32 = 256 * 1024 * 1024;
+/// Parse carries a statement name and up to u16::MAX parameter OIDs.
+const MAX_PARSE_BODY_BYTES: usize =
+    MAX_SQL_BYTES + MAX_STARTUP_MESSAGE_LEN as usize + u16::MAX as usize * 4 + 4;
+/// Bind carries typed values and up to three u16-counted lists. The SQL
+/// text rendered from those values has a separate, tighter budget.
+const MAX_BIND_BODY_BYTES: usize = 2 * MAX_SQL_BYTES;
 
 /// PostgreSQL protocol handler
 pub struct PostgresProtocol {
@@ -1611,6 +1620,7 @@ impl std::error::Error for DescribeMismatch {}
 
 /// TD-PGEXT-1: the result shape a statement will have, resolved at Parse.
 enum DescribedShape {
+    AdmissionRefused(&'static str, String),
     /// Execute will stream exactly these columns (field + its `PgType`).
     Fields(Vec<(FieldDescription, PgType)>),
     /// Use typed parameters for this enrolled native projection only.
@@ -2483,12 +2493,27 @@ impl PostgresProtocol {
             }
 
             // Read message length
-            let length = self
-                .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "message")
-                .await?;
+            let length = self.read_validated_length(4, i32::MAX, "message").await?;
 
             // Read message body
             let body_len = length - 4;
+            let body_limit = match msg_type {
+                b'Q' => MAX_SQL_BYTES + 1, // NUL terminator
+                b'P' => MAX_PARSE_BODY_BYTES,
+                b'B' => MAX_BIND_BODY_BYTES,
+                _ => MAX_SQL_BYTES,
+            };
+            if body_len > body_limit {
+                // The message body is still unread. Close at the frame
+                // boundary rather than allocating it or waiting to drain it.
+                self.send_error(
+                    "FATAL",
+                    STATEMENT_TOO_COMPLEX,
+                    "PGWire message exceeds its size limit",
+                )
+                .await?;
+                return Ok(());
+            }
             let body = self.read_bytes(body_len).await?;
 
             // Extended protocol: after an ErrorResponse, discard every
@@ -3063,8 +3088,19 @@ impl PostgresProtocol {
         let statements = match Self::split_sql_statements_checked(&raw_query) {
             Ok(statements) => statements,
             Err(error) => {
-                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                if error.sqlstate() == STATEMENT_TOO_COMPLEX
+                    && self.transaction_state_is_failed().await
+                {
+                    self.send_error(
+                        "ERROR",
+                        "25P02",
+                        "current transaction is aborted, commands ignored until end of transaction block",
+                    )
                     .await?;
+                } else {
+                    self.send_error("ERROR", error.sqlstate(), &error.to_string())
+                        .await?;
+                }
                 self.send_ready_for_query(self.transaction_status_byte().await)
                     .await?;
                 return Ok(());
@@ -3226,7 +3262,7 @@ impl PostgresProtocol {
                         && super::relational_pipeline::constant_selects_are_evaluated()
                         && super::relational_pipeline::is_from_less_select(&to_translate) =>
                 {
-                    to_translate
+                    to_translate.clone()
                 }
                 Ok(t) => t,
                 Err(e) => {
@@ -3241,6 +3277,15 @@ impl PostgresProtocol {
                     break;
                 }
             };
+            // A translator may add syntax (for example nested JSON calls).
+            // Check changed text before dispatch walks it.
+            if translated != to_translate
+                && let Err(error) = tokenize_admitted(&translated)
+            {
+                self.send_error("ERROR", error.sqlstate(), &error.to_string())
+                    .await?;
+                break;
+            }
             // Panic-guard the SQL execution path. Several SELECT
             // shapes (aggregates, JOINs, certain catalog views)
             // currently panic inside the executor; without this
@@ -3887,10 +3932,10 @@ impl PostgresProtocol {
     /// included) or a comment is not a separator. `Err` where the text does not
     /// tokenize (unterminated string, dollar-quote or comment) — Parse rejects
     /// it with `42601`.
-    fn statement_count(query: &str) -> std::result::Result<usize, String> {
+    fn statement_count(query: &str) -> std::result::Result<usize, SqlAdmissionError> {
         use sqlparser::tokenizer::Token;
 
-        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let tokens = tokenize_admitted(query)?;
         let mut count = 0usize;
         let mut has_token = false;
         for tok in tokens {
@@ -3918,10 +3963,12 @@ impl PostgresProtocol {
     /// dollar-quoted strings and inside line or nested block comments are never
     /// treated as separators. Returns `Err` if tokenization fails (e.g. an
     /// unterminated string literal, dollar-quote or comment).
-    fn split_sql_statements_checked(query: &str) -> std::result::Result<Vec<String>, String> {
+    fn split_sql_statements_checked(
+        query: &str,
+    ) -> std::result::Result<Vec<String>, SqlAdmissionError> {
         use sqlparser::tokenizer::Token;
 
-        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let tokens = tokenize_admitted(query)?;
         let mut locations = ByteLocations::new(query);
         let mut statements = Vec::new();
         let mut seg_start = 0usize;
@@ -3933,7 +3980,7 @@ impl PostgresProtocol {
                     let (Some(semi_start), Some(semi_end)) =
                         (locations.seek(tok.span.start), locations.seek(tok.span.end))
                     else {
-                        return Err("invalid semicolon span".to_string());
+                        return Err(SqlAdmissionError::InvalidSpan);
                     };
                     if has_token {
                         let slice = query[seg_start..semi_start].trim();
@@ -8753,6 +8800,7 @@ impl PostgresProtocol {
                 match Box::pin(self.describe_select_shape(inner, param_types, supplied)).await {
                     DescribedShape::Published(_) => return DescribedShape::Published(fields),
                     DescribedShape::PublishedDeclined => return DescribedShape::PublishedDeclined,
+                    refusal @ DescribedShape::AdmissionRefused(..) => return refusal,
                     DescribedShape::Indeterminate(_) => {
                         return DescribedShape::Indeterminate(
                             "could not determine published inspection parameter type".into(),
@@ -8911,7 +8959,7 @@ impl PostgresProtocol {
                             template = text;
                             template.as_str()
                         }
-                        Err(_) => return DescribedShape::PublishedDeclined,
+                        Err(error) => return Self::describe_bind_failure(&error, true),
                     }
                 } else {
                     query
@@ -9078,7 +9126,7 @@ impl PostgresProtocol {
                 false,
             ) {
                 Ok(planned) => planned,
-                Err(_) => return DescribedShape::Unknown,
+                Err(error) => return Self::describe_bind_failure(&error, false),
             }
         };
         let identity = self.select_identity().await;
@@ -9179,6 +9227,19 @@ impl PostgresProtocol {
         })
     }
 
+    #[cfg(feature = "datafusion-integration")]
+    fn describe_bind_failure(error: &anyhow::Error, published: bool) -> DescribedShape {
+        if let Some(error) = error.downcast_ref::<SqlAdmissionError>() {
+            return DescribedShape::AdmissionRefused(error.sqlstate(), error.to_string());
+        }
+        #[cfg(feature = "native-sql-tiles")]
+        if published {
+            return DescribedShape::PublishedDeclined;
+        }
+        let _ = published;
+        DescribedShape::Unknown
+    }
+
     /// Handle Parse message (extended query)
     async fn handle_parse(&mut self, body: &[u8]) -> Result<()> {
         let mut cursor = Cursor::new(body);
@@ -9218,7 +9279,7 @@ impl PostgresProtocol {
         // non-empty statement fails with PostgreSQL's 42601.
         match Self::statement_count(&query) {
             Err(error) => {
-                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                self.send_error("ERROR", error.sqlstate(), &error.to_string())
                     .await?;
                 return Ok(());
             }
@@ -9297,6 +9358,9 @@ impl PostgresProtocol {
             DescribedShape::Fields(fields) => {
                 let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
                 (fields, types, None, false)
+            }
+            DescribedShape::AdmissionRefused(code, message) => {
+                return self.send_error("ERROR", code, &message).await;
             }
             DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
             DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
@@ -9568,8 +9632,10 @@ impl PostgresProtocol {
         let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
-                // 22P03 = invalid_binary_representation.
-                return self.send_error("ERROR", "22P03", &format!("{}", e)).await;
+                let code = e
+                    .downcast_ref::<SqlAdmissionError>()
+                    .map_or("22P03", SqlAdmissionError::sqlstate);
+                return self.send_error("ERROR", code, &e.to_string()).await;
             }
         };
 
@@ -9681,7 +9747,7 @@ impl PostgresProtocol {
         param_types: &[PgType],
     ) -> Result<String> {
         let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        Ok(substitute_placeholders(query, &rendered, &[]))
+        Ok(substitute_placeholders(query, &rendered, &[])?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -9726,7 +9792,7 @@ impl PostgresProtocol {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(substitute_placeholders(query, &rendered, &casts))
+        Ok(substitute_placeholders(query, &rendered, &casts)?)
     }
 
     /// The SQL type the engine has for a parameter of this PostgreSQL type.
@@ -10627,12 +10693,10 @@ fn substitute_placeholders(
     query: &str,
     rendered: &[Option<String>],
     casts: &[Option<&str>],
-) -> String {
+) -> std::result::Result<String, SqlAdmissionError> {
     use sqlparser::tokenizer::Token;
 
-    let Ok(tokens) = tokenize_sql(query) else {
-        return query.to_string();
-    };
+    let tokens = tokenize_admitted(query)?;
     let mut locations = ByteLocations::new(query);
     let mut out = String::with_capacity(query.len() + 16);
     let mut last = 0usize;
@@ -10660,10 +10724,18 @@ fn substitute_placeholders(
         if start < last || end > query.len() {
             continue;
         }
-        out.push_str(&query[last..start]);
-        // Use the same cast syntax for typed values and NULLs. Otherwise
-        // Bind adds one operator per non-null argument to the Parse budget.
+        // Account for the copied prefix, doubled quotes, and CAST wrapper
+        // before expanding a value. A parameter can occur many times.
         let cast = casts.get(num - 1).copied().flatten();
+        let value_bytes = match &rendered[num - 1] {
+            Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,
+            None => "NULL".len(),
+        };
+        let cast_bytes = cast.map_or(0, |ty| "CAST( AS )".len() + ty.len());
+        if out.len() + start - last + value_bytes + cast_bytes > MAX_SQL_BYTES {
+            return Err(SqlAdmissionError::Bytes);
+        }
+        out.push_str(&query[last..start]);
         if cast.is_some() {
             out.push_str("CAST(");
         }
@@ -10682,8 +10754,14 @@ fn substitute_placeholders(
         }
         last = end;
     }
+    if out.len() + query.len() - last > MAX_SQL_BYTES {
+        return Err(SqlAdmissionError::Bytes);
+    }
     out.push_str(&query[last..]);
-    out
+    if last != 0 {
+        tokenize_admitted(&out)?;
+    }
+    Ok(out)
 }
 
 /// Decode a **binary-format** (format code 1) bound parameter into its textual

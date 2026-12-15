@@ -1,5 +1,6 @@
 //! SQL frontend parser: wraps sqlparser-rs and produces the internal AST.
 
+use super::admission::parse_admitted;
 use anyhow::{Result, anyhow};
 use sqlparser::ast::{
     BinaryOperator, ConflictTarget, CreateTableOptions, Cte as SqlCte, Expr as SqlExpr,
@@ -10,7 +11,6 @@ use sqlparser::ast::{
 };
 use sqlparser::ast::{CreateIndex, IndexOption};
 use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 use std::collections::HashMap;
 
 // DML types for INSERT/UPDATE/DELETE
@@ -38,8 +38,7 @@ use crate::query::ast::{
 /// own quote/semicolon splitters while still allowing every statement kind the
 /// execution authority may handle (SELECT, DDL, DML, EXPLAIN, extensions).
 pub fn validate_single_statement(sql: &str) -> Result<()> {
-    let statements = Parser::parse_sql(&GenericDialect, sql)
-        .map_err(|error| anyhow!("SQL parsing failed: {error}"))?;
+    let statements = parse_admitted(sql, &GenericDialect)?;
     match statements.len() {
         1 => Ok(()),
         0 => Err(anyhow!("No SQL statement found")),
@@ -226,7 +225,7 @@ fn projection_label(item: &SelectItem) -> String {
 /// queries (`SELECT ... AS "Name" ... FROM pg_catalog.pg_class ...`) with a
 /// result whose columns match the client's SELECT list by construction.
 pub fn parse_select_aliases(sql: &str) -> Option<Vec<String>> {
-    let statements = Parser::parse_sql(&GenericDialect, sql).ok()?;
+    let statements = parse_admitted(sql, &GenericDialect).ok()?;
     let [statement] = statements.as_slice() else {
         return None;
     };
@@ -262,8 +261,7 @@ impl SqlFrontendParser {
     /// Parse SQL text into the internal AST.
     pub fn parse(&self, sql: &str) -> Result<Query> {
         // Parse SQL using sqlparser-rs
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        let statements = parse_admitted(sql, &self.dialect)?;
 
         if statements.is_empty() {
             return Err(anyhow!("No SQL statements found"));
@@ -1189,8 +1187,7 @@ impl SqlFrontendParser {
 
     /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        let statements = parse_admitted(sql, &self.dialect)?;
 
         if statements.is_empty() {
             return Err(anyhow!("No SQL statements found"));
@@ -1218,8 +1215,7 @@ impl SqlFrontendParser {
     /// the caller treats `Err` as "fall back to the legacy string-predicate
     /// path" (over-inclusive full scan), NOT as a query error.
     pub fn parse_select_where_clause(&self, sql: &str) -> Result<Option<WhereClause>> {
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        let statements = parse_admitted(sql, &self.dialect)?;
         let [statement] = statements.as_slice() else {
             return Err(anyhow!(
                 "expected exactly one statement, found {}",
@@ -3259,8 +3255,7 @@ impl SqlFrontendParser {
             return Ok(Some(result));
         }
 
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        let statements = parse_admitted(sql, &self.dialect)?;
 
         if statements.is_empty() {
             return Err(anyhow!("No SQL statements found"));
@@ -3380,7 +3375,7 @@ impl SqlFrontendParser {
 
         // Parse the type via a dummy CREATE TABLE so we reuse convert_data_type.
         let dummy_sql = format!("CREATE TABLE _proxima_dummy (x {type_str});");
-        let dummy_stmts = Parser::parse_sql(&self.dialect, &dummy_sql)
+        let dummy_stmts = parse_admitted(&dummy_sql, &self.dialect)
             .map_err(|e| anyhow!("Invalid type '{}' in PROMOTE PROPS KEY: {}", type_str, e))?;
 
         let column_type = match dummy_stmts.first() {
