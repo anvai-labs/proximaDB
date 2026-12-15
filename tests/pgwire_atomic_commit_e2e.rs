@@ -60,17 +60,7 @@ impl Server {
     }
 
     async fn connect(&self) -> tokio_postgres::Client {
-        let conn_str = format!(
-            "host=127.0.0.1 port={} user=anonymous dbname=proximadb sslmode=disable",
-            self.0.pg_port
-        );
-        let (client, conn) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
-            .await
-            .expect("connect");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        client
+        self.0.connect_as("anonymous").await.expect("connect")
     }
 }
 

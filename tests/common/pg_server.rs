@@ -142,9 +142,18 @@ impl TestPgServer {
     /// acceptance is imminent: retry the connection briefly instead of
     /// failing the test.
     pub async fn connect(&self) -> anyhow::Result<tokio_postgres::Client, tokio_postgres::Error> {
+        self.connect_as("postgres").await
+    }
+
+    pub async fn connect_as(
+        &self,
+        user: &str,
+    ) -> anyhow::Result<tokio_postgres::Client, tokio_postgres::Error> {
+        let mut config = self.conn_str().parse::<tokio_postgres::Config>()?;
+        config.user(user);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            match tokio_postgres::connect(&self.conn_str(), tokio_postgres::NoTls).await {
+            match config.connect(tokio_postgres::NoTls).await {
                 Ok((client, connection)) => {
                     tokio::spawn(async move {
                         let _ = connection.await;
