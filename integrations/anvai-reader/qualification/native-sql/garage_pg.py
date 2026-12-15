@@ -116,7 +116,9 @@ class GarageServer(Server):
         inventory,
         ranges,
         scan_coverage=False,
+        paired=False,
     ):
+        self.paired = paired
         self.scan_coverage = scan_coverage
         super().__init__(fixture, output, binary, scale, stock)
         local = output.resolve().parent / "fixture.json"
@@ -147,7 +149,7 @@ class GarageServer(Server):
     def command(self):
         binary, *args = super().command()
         flags = ["--scan-coverage", self.path / "attempts.db"] if self.scan_coverage else []
-        return [binary, "--garage", *flags, *args]
+        return [binary, "--garage-pair" if self.paired else "--garage", *flags, *args]
 
     def register(self):
         uri = self.location

@@ -1,5 +1,5 @@
 //! Disposable loopback qualification of signed S3 requests across real statements.
-use super::Enrollment;
+use super::{Enrollment, Grant};
 use anyhow::{Result, ensure};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use proximadb::datafusion::native_tiles::{BoundInput, ScanExecution, ScanRequest};
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -113,13 +113,15 @@ struct Layout {
     pin: i64,
     list_sha256: String,
 }
+#[derive(Clone)]
 struct Input {
     schema: SchemaRef,
     fixture: Arc<Fixture>,
     client: Arc<Client>,
-    live: Arc<AtomicBool>,
+    grant: Grant,
+    subject: &'static str,
     slot: usize,
-    sequence: AtomicU64,
+    sequence: Arc<AtomicU64>,
     meters: Arc<Mutex<File>>,
     capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
@@ -137,7 +139,7 @@ impl std::fmt::Debug for Input {
 pub(super) fn load(
     path: &Path,
     report: &Path,
-    live: Arc<AtomicBool>,
+    grant: Grant,
     capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Enrollment>> {
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
@@ -197,9 +199,10 @@ pub(super) fn load(
         schema: Arc::new(Schema::new(vec![field])),
         fixture: Arc::new(f),
         client: Arc::new(client),
-        live,
+        grant,
+        subject: "postgres",
         slot,
-        sequence: AtomicU64::new(0),
+        sequence: Arc::new(AtomicU64::new(0)),
         capture: capture.cloned(),
         meters: Arc::new(Mutex::new(File::create_new(
             report.with_file_name("meters.jsonl"),
@@ -213,12 +216,21 @@ pub(super) fn load(
             .ranges
             .then(|| ReaderCache::new_with_probe(256 << 20, 0, probe)),
     });
+    // Keep separate live grant checks. Both bindings use the same snapshot,
+    // caches, run counter and meter sink, including on concurrent opens.
+    let peer_source = source.grant.peer.as_ref().map(|_| {
+        Arc::new(Input {
+            subject: "reader_peer",
+            ..(*source).clone()
+        }) as Arc<dyn BoundInput>
+    });
     Ok([(
         "sales".to_owned(),
         Enrollment {
             root,
             metadata_uri,
             source,
+            peer_source,
         },
     )]
     .into())
@@ -248,7 +260,7 @@ impl BoundInput for Input {
             .as_ref()
             .map(|_| execution.ok_or("unscoped scan"))
             .transpose()?;
-        if !self.live.load(Ordering::Acquire) || r.projection != [0] || r.transport != self.schema {
+        if !self.grant.allows(self.subject) || r.projection != [0] || r.transport != self.schema {
             return Err("unexpected grant or projection".into());
         }
         let f = self.fixture.clone();
@@ -296,7 +308,8 @@ impl BoundInput for Input {
         let doc = json!({"version":1,"installation":enrollment.installation,"run_id":run_id,
             "intent_sha256":request.intent_sha256(),"selection":selection,"inputs":{"sales":target}});
         let record = RunRecord::decode(doc.to_string().as_bytes()).map_err(|e| format!("{e:?}"))?;
-        let live = self.live.clone();
+        let grant = self.grant.clone();
+        let subject = self.subject;
         let client = self.client.clone();
         let meters = self.meters.clone();
         let capture = self.capture.clone();
@@ -337,7 +350,7 @@ impl BoundInput for Input {
                 credential,
                 || {
                     grants += 1;
-                    if live.load(Ordering::Acquire) {
+                    if grant.allows(subject) {
                         Ok(RunAccess::Direct { generation })
                     } else {
                         Err(VisibleReadError::PermissionDenied("grant revoked".into()))
@@ -368,6 +381,9 @@ impl BoundInput for Input {
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            if grant.peer.is_some() {
+                row["slot"] = json!(u8::from(subject == "reader_peer"));
+            }
             if let Some(id) = attempt {
                 row["attempt_id"] = json!(id);
             }

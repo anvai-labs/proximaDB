@@ -302,10 +302,14 @@ def reference(stock, out):
 
 
 def toggle(server, child, granted):
+    change_grant(server, child, b"on" if granted else b"off")
+
+
+def change_grant(server, child, command):
     path = server.path / "server.out"
     marker = b"GRANT_CHANGED"
     n = path.read_bytes().count(marker)
-    child.stdin.write(b"on\n" if granted else b"off\n")
+    child.stdin.write(command + b"\n")
     child.stdin.flush()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:

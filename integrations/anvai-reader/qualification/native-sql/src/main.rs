@@ -36,12 +36,33 @@ struct Enrollment {
     root: String,
     metadata_uri: String,
     source: Arc<dyn BoundInput>,
+    peer_source: Option<Arc<dyn BoundInput>>,
+}
+
+#[derive(Clone)]
+struct Grant {
+    live: Arc<AtomicBool>,
+    peer: Option<Arc<AtomicBool>>,
+}
+
+impl Grant {
+    fn allows(&self, subject: &str) -> bool {
+        self.live.load(Ordering::Acquire)
+            && match subject {
+                "postgres" => true,
+                "reader_peer" => self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.load(Ordering::Acquire)),
+                _ => false,
+            }
+    }
 }
 
 struct Lab {
     journal: Option<Journal>,
     inputs: BTreeMap<String, Enrollment>,
-    live: Arc<AtomicBool>,
+    grant: Grant,
     report: Mutex<File>,
     report_failed: AtomicBool,
 }
@@ -53,10 +74,8 @@ impl PublishedHost for Lab {
         name: &str,
         table: &CatalogTableSchema,
     ) -> Result<Arc<dyn BoundInput>, BindingError> {
-        if !self.live.load(Ordering::Acquire)
-            || who.tenant_id.as_deref() != Some("default")
-            || who.subject.as_deref() != Some("postgres")
-        {
+        let subject = who.subject.as_deref().ok_or(BindingError::Denied)?;
+        if who.tenant_id.as_deref() != Some("default") || !self.grant.allows(subject) {
             return Err(BindingError::Denied);
         }
         let source = self.inputs.get(name).ok_or(BindingError::Unknown)?;
@@ -71,11 +90,14 @@ impl PublishedHost for Lab {
         {
             return Err(BindingError::Stale);
         }
+        if subject == "reader_peer" {
+            return source.peer_source.clone().ok_or(BindingError::Denied);
+        }
         Ok(source.source.clone())
     }
 
     fn limits(&self, _: &OwnedPortIdentity) -> Limits {
-        let live = self.live.clone();
+        let live = self.grant.live.clone();
         Limits {
             max_bytes: 12usize << 30,
             max_rows: 2_000_000,
@@ -115,7 +137,7 @@ impl Lab {
             if let Some(capture) = self.journal.as_ref().and_then(Journal::coverage) {
                 let Ok(scans) = capture.take(id, r.scans) else {
                     self.report_failed.store(true, Ordering::Release);
-                    self.live.store(false, Ordering::Release);
+                    self.grant.live.store(false, Ordering::Release);
                     return;
                 };
                 row["scan_coverage"] = scans;
@@ -127,7 +149,7 @@ impl Lab {
             .is_ok_and(|mut f| writeln!(f, "{row}").and_then(|()| f.flush()).is_ok());
         if !saved {
             self.report_failed.store(true, Ordering::Release);
-            self.live.store(false, Ordering::Release);
+            self.grant.live.store(false, Ordering::Release);
         }
     }
 }
@@ -173,17 +195,22 @@ async fn serve(
     output: &Path,
     ports: [u16; 4],
     garage: bool,
+    paired: bool,
     journal: Option<Journal>,
 ) -> Result<()> {
     let temp = tempfile::tempdir_in(".")?;
     let tmp = temp.path().canonicalize()?;
     let live = Arc::new(AtomicBool::new(true));
+    let grant = Grant {
+        live: live.clone(),
+        peer: paired.then(|| Arc::new(AtomicBool::new(true))),
+    };
     let host = Arc::new(Lab {
         inputs: if garage {
             garage_input::load(
                 pins,
                 output,
-                live.clone(),
+                grant.clone(),
                 journal.as_ref().and_then(Journal::coverage),
             )?
         } else {
@@ -200,12 +227,13 @@ async fn serve(
                         root: input.pin.published_root.clone(),
                         metadata_uri: input.pin.metadata_uri.clone(),
                         source: input,
+                        peer_source: None,
                     },
                 )
             })
             .collect()
         },
-        live: live.clone(),
+        grant: grant.clone(),
         journal,
         report: Mutex::new(File::create_new(output)?),
         report_failed: AtomicBool::new(false),
@@ -235,6 +263,10 @@ async fn serve(
             match line.as_deref() {
                 Ok("off") => live.store(false, Ordering::Release),
                 Ok("on") => live.store(true, Ordering::Release),
+                Ok("peer-off") => {
+                    let Some(peer) = &grant.peer else { break };
+                    peer.store(false, Ordering::Release);
+                }
                 _ => break,
             }
             println!("GRANT_CHANGED");
@@ -253,11 +285,15 @@ async fn serve(
 #[tokio::main(flavor = "multi_thread", worker_threads = 6)]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let paired = args.first().is_some_and(|a| a == "--garage-pair");
     let (garage, args) = match args.split_first() {
-        Some((mode, rest)) if mode == "--garage" => (true, rest),
+        Some((mode, rest)) if mode == "--garage" || paired => (true, rest),
         _ => (false, args.as_slice()),
     };
     let coverage = args.first().is_some_and(|a| a == "--scan-coverage");
+    if paired && !coverage {
+        bail!("paired Garage requires scan coverage");
+    }
     let (attempts, args) = match args {
         [flag, db, rest @ ..] if flag == "--attempts" || coverage => (Some(Path::new(db)), rest),
         _ => (None, args),
@@ -275,7 +311,15 @@ async fn main() -> Result<()> {
             } else {
                 journal
             };
-            serve(Path::new(pins), Path::new(report), ports, garage, journal).await
+            serve(
+                Path::new(pins),
+                Path::new(report),
+                ports,
+                garage,
+                paired,
+                journal,
+            )
+            .await
         }
         _ => bail!(
             "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT"
