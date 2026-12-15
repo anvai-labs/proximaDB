@@ -2239,6 +2239,49 @@ impl PartitionLeaseStore {
             .await
     }
 
+    /// Renew a live lease at the exact acquired generation. An expired,
+    /// released, or displaced lease requires a new acquisition and guard.
+    async fn renew_generation(
+        &self,
+        key: &ResourceKey,
+        holder_pod: &str,
+        generation: u64,
+        lease_ms: i64,
+        clock: impl Fn() -> i64,
+    ) -> Result<bool> {
+        let committer = self.committer_for_key(key)?;
+        let key_desc = format!("{}:{}", key.tenant_id, key.resource_type.name());
+        let matches = |lease: &PartitionLease, now_ms| {
+            lease.holder_pod == holder_pod
+                && lease.generation == generation
+                && !lease.released
+                && !lease.is_expired(now_ms)
+        };
+        let Some((parent, mut lease)) = Self::read_with_committer(&committer, &key_desc).await?
+        else {
+            return Ok(false);
+        };
+        let now_ms = clock();
+        if !matches(&lease, now_ms) {
+            return Ok(false);
+        }
+        lease.expires_at_ms = lease.expires_at_ms.max(now_ms.saturating_add(lease_ms));
+        let payload = serde_json::to_vec(&lease).context("encoding partition lease renewal")?;
+        match committer
+            .commit_fenced(Some(parent), generation, bytes::Bytes::from(payload))
+            .await
+            .with_context(|| format!("renewing lease {key_desc}"))?
+        {
+            CommitOutcome::Committed(version) => {
+                self.best_effort_prune(&committer, version, &key_desc).await;
+                Ok(true)
+            }
+            CommitOutcome::Conflict { .. } => Ok(Self::read_with_committer(&committer, &key_desc)
+                .await?
+                .is_some_and(|(_, latest)| matches(&latest, clock()))),
+        }
+    }
+
     /// The one read→decide→commit claim loop shared by both store paths.
     /// A lost version CAS is settled by [`resolve_incarnation_conflict`] with
     /// ONE bounded retry (a second dead-writer loss is backpressure: the
@@ -2457,6 +2500,12 @@ impl PartitionLeaseStore {
     }
 }
 
+struct HeldResourceLease {
+    key: ResourceKey,
+    /// DML guards remain bound to their acquired generation across renewals.
+    dml_owner: Option<(String, u64)>,
+}
+
 /// Ties the durable [`PartitionLeaseStore`] to the in-memory
 /// [`PrimaryPodRegistry`] that [`consult_for_write`] reads on the hot path.
 ///
@@ -2477,7 +2526,7 @@ pub struct PartitionLeaseManager {
     strategies: DashMap<ResourceType, Arc<dyn ResourceStrategy>>,
     /// Full-key leases held by this pod that are not represented in the legacy
     /// `(tenant, collection)` primary-pod registry.
-    held_resource_keys: DashMap<String, ResourceKey>,
+    held_resource_keys: DashMap<String, Arc<HeldResourceLease>>,
     /// Incarnation bumps already performed by this process. A new manager on
     /// restart starts empty and therefore performs a fresh durable CAS bump.
     writer_incarnations: DashMap<String, (u64, i64)>,
@@ -2709,7 +2758,7 @@ impl PartitionLeaseManager {
         let identity = Self::resource_key_identity(key);
         match outcome {
             LeaseOutcome::Acquired(_) => {
-                self.held_resource_keys.insert(identity, key.clone());
+                self.track_held_key(key);
                 Ok(true)
             }
             LeaseOutcome::Held { .. } | LeaseOutcome::Fenced { .. } => {
@@ -2719,18 +2768,36 @@ impl PartitionLeaseManager {
         }
     }
 
-    /// Track a resource lease this pod holds so [`renew_held`] keeps it warm.
-    ///
-    /// `DmlLockService` acquires the durable lease via the store directly (it
-    /// needs the `LeaseOutcome`/generation to build its guard), bypassing
-    /// [`acquire_with_key`] — the only other path that populates the renewal set.
-    /// Without this registration a DML lock's durable lease silently lapses at
-    /// its TTL while still held, opening a takeover-eligible split-brain window.
-    /// The matching un-track happens in [`release_with_key`], which removes the
-    /// same identity.
+    /// Track a generalized resource lease for periodic renewal.
     pub fn track_held_key(&self, key: &ResourceKey) {
+        self.held_resource_keys.insert(
+            Self::resource_key_identity(key),
+            Arc::new(HeldResourceLease {
+                key: key.clone(),
+                dml_owner: None,
+            }),
+        );
+    }
+
+    fn track_dml_lease(&self, key: &ResourceKey, lease: &PartitionLease) {
+        let held = Arc::new(HeldResourceLease {
+            key: key.clone(),
+            dml_owner: Some((lease.holder_pod.clone(), lease.generation)),
+        });
+        // A claim can finish post-commit work out of order. Keep the newer
+        // registration when an earlier acquisition resumes.
         self.held_resource_keys
-            .insert(Self::resource_key_identity(key), key.clone());
+            .entry(Self::resource_key_identity(key))
+            .and_modify(|current| {
+                if !current
+                    .dml_owner
+                    .as_ref()
+                    .is_some_and(|(_, generation)| *generation > lease.generation)
+                {
+                    *current = held.clone();
+                }
+            })
+            .or_insert(held);
     }
 
     /// Explicitly relinquish a generalized resource lease (F7): drop the
@@ -2755,6 +2822,11 @@ impl PartitionLeaseManager {
     /// are renewed from the primary-pod registry; generalized resource leases
     /// are renewed from the full `ResourceKey` registry.
     pub async fn renew_held(&self, now_ms: i64) -> Result<usize> {
+        self.renew_held_with_clock(|| now_ms).await
+    }
+
+    async fn renew_held_with_clock(&self, clock: impl Fn() -> i64) -> Result<usize> {
+        let now_ms = clock();
         let mut still_owned = 0;
         // TD-LEASE-2 (ADR-095 adoption): each authority call is bounded by
         // half the lease — a hung call counts as a renewal failure instead of
@@ -2863,17 +2935,30 @@ impl PartitionLeaseManager {
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect::<Vec<_>>();
-        for (identity, key) in held_keys {
+        for (identity, held) in held_keys {
+            let key = &held.key;
             let ttl_ms = self.get_ttl_for_resource(&key.resource_type);
-            let renewal = self
-                .store
-                .acquire_with_key(&key, &self.self_pod_id, now_ms, ttl_ms);
+            let renewal = async {
+                if let Some((holder, generation)) = &held.dml_owner {
+                    self.store
+                        .renew_generation(key, holder, *generation, ttl_ms, &clock)
+                        .await
+                } else {
+                    self.store
+                        .acquire_with_key(key, &self.self_pod_id, now_ms, ttl_ms)
+                        .await
+                        .map(|outcome| matches!(outcome, LeaseOutcome::Acquired(_)))
+                }
+            };
             match tokio::time::timeout(renew_budget, renewal).await {
-                Ok(Ok(LeaseOutcome::Acquired(_))) => {
+                Ok(Ok(true)) => {
                     still_owned += 1;
                 }
-                Ok(Ok(LeaseOutcome::Held { .. } | LeaseOutcome::Fenced { .. })) => {
-                    self.held_resource_keys.remove(&identity);
+                Ok(Ok(false)) => {
+                    // A concurrent acquisition can refresh even the same
+                    // generation. Remove only the observed registration.
+                    self.held_resource_keys
+                        .remove_if(&identity, |_, current| Arc::ptr_eq(current, &held));
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
@@ -2953,7 +3038,7 @@ impl PartitionLeaseManager {
             ticker.tick().await; // consume the immediate first tick
             loop {
                 ticker.tick().await;
-                if let Err(e) = self.renew_held(now_unix_ms()).await {
+                if let Err(e) = self.renew_held_with_clock(now_unix_ms).await {
                     tracing::warn!(error = %e, "partition-lease renew loop pass failed");
                 }
             }
@@ -2992,7 +3077,7 @@ impl PartitionLeaseManager {
         let held: Vec<ResourceKey> = self
             .held_resource_keys
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| entry.value().key.clone())
             .collect();
         for key in held {
             let path = key.to_path();
@@ -3387,7 +3472,7 @@ impl DmlLockService {
                 // renew loop keeps it warm — we acquired via the store directly
                 // (above) to get the generation, bypassing the manager's
                 // `acquire_with_key`, which is the only other path that tracks it.
-                self.lease_manager.track_held_key(&resource_key);
+                self.lease_manager.track_dml_lease(&resource_key, &lease);
                 LockOutcome::Acquired { lease }
             }
             LeaseOutcome::Held { by } => LockOutcome::Held {
@@ -4533,8 +4618,8 @@ mod tests {
         Ok(())
     }
 
-    /// A DML lock's durable lease is registered in the manager's renewal set
-    /// (via `track_held_key`), so the renew loop keeps it warm. Before this fix
+    /// A DML lock's durable lease is registered in the manager's renewal set,
+    /// so the renew loop keeps it warm. Before this fix
     /// `DmlLockService` acquired via the store directly — bypassing the manager's
     /// `held_resource_keys` — so `renew_held` returned 0 and the lease silently
     /// lapsed at the 10s TTL while still held (a takeover-eligible split-brain
@@ -4575,6 +4660,86 @@ mod tests {
             0,
             "released DML lease must no longer be renewed"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dml_renewal_cannot_reclaim_an_expired_generation() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backing = shared_backing();
+        let manager = Arc::new(test_manager(&backing, "owner"));
+        let lock_service = DmlLockService::new(manager.clone(), "owner");
+        let scope = DmlLockScope::Table {
+            schema_name: "public".into(),
+            table_name: "users".into(),
+        };
+        let key = ResourceKey::table("tenant", "public", "users");
+        let LockOutcome::Acquired { lease } = lock_service
+            .acquire_dml_lock("tenant", None, &scope, LockIntent::Write, 0)
+            .await?
+        else {
+            anyhow::bail!("initial lock was not acquired");
+        };
+
+        // Start the pass just before expiry and reach the durable check at
+        // expiry. A pass-wide timestamp would incorrectly extend the lease.
+        let observations = AtomicUsize::new(0);
+        let renewed = manager
+            .renew_held_with_clock(|| {
+                if observations.fetch_add(1, Ordering::Relaxed) == 0 {
+                    lease.expires_at_ms - 1
+                } else {
+                    // Model a same-generation registration completing after
+                    // this pass read the older durable lease.
+                    manager.track_dml_lease(&key, &lease);
+                    lease.expires_at_ms
+                }
+            })
+            .await?;
+        assert_eq!(renewed, 0);
+        let identity = PartitionLeaseManager::resource_key_identity(&key);
+        assert!(manager.held_resource_keys.contains_key(&identity));
+        assert_eq!(manager.renew_held(lease.expires_at_ms).await?, 0);
+        assert!(!manager.held_resource_keys.contains_key(&identity));
+        let (_, stored) = manager.store.read_key(&key).await?.context("DML lease")?;
+        assert_eq!(stored, lease);
+
+        // A new claim by the same holder must advance the generation.
+        let now_ms = lease.expires_at_ms + 1;
+        let LeaseOutcome::Acquired(next) = manager
+            .store
+            .acquire_with_key(&key, "owner", now_ms, 10_000)
+            .await?
+        else {
+            anyhow::bail!("new lock was not acquired");
+        };
+        assert!(next.generation > lease.generation);
+
+        // Model an old renewal snapshot that resumes after the fresh claim.
+        assert!(
+            !manager
+                .store
+                .renew_generation(&key, "owner", lease.generation, 10_000, || now_ms + 1)
+                .await?
+        );
+        let (_, stored) = manager
+            .store
+            .read_key(&key)
+            .await?
+            .context("new DML lease")?;
+        assert_eq!(stored, next);
+
+        manager.track_dml_lease(&key, &next);
+        manager.track_dml_lease(&key, &lease);
+        assert_eq!(manager.renew_held(now_ms + 2).await?, 1);
+        let (_, renewed) = manager
+            .store
+            .read_key(&key)
+            .await?
+            .context("renewed DML lease")?;
+        assert_eq!(renewed.generation, next.generation);
+        assert!(renewed.expires_at_ms > next.expires_at_ms);
         Ok(())
     }
 
