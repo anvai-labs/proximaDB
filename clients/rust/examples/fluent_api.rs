@@ -218,8 +218,10 @@ async fn main() -> proximadb_sdk::Result<()> {
         collection_name
     );
 
-    let count = collection.count().await?;
-    println!("   collection.count() -> {}", count);
+    match collection.recorded_count().await? {
+        Some(count) => println!("   collection.recorded_count() -> {count}"),
+        None => println!("   collection.recorded_count() -> unavailable"),
+    }
 
     let info = collection.info().await?;
     println!("   collection.info() -> dimension: {}", info.dimension);

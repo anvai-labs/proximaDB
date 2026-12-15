@@ -183,8 +183,6 @@ impl ServerProcess {
     }
 }
 
-/// Create a dim-8 SST collection. Idempotent semantics are not required — the
-/// collection name is unique per test invocation.
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
@@ -194,6 +192,7 @@ impl Drop for ServerProcess {
     }
 }
 
+/// Create a dim-8 SST collection.
 async fn create_collection(base: &str, collection: &str) -> anyhow::Result<()> {
     let http = Client::builder()
         .no_proxy()

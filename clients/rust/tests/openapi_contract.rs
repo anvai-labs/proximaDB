@@ -498,6 +498,7 @@ async fn collection_detail_preserves_unknown_count() {
         let handle = client.collection(name);
         let info = handle.info().await.unwrap();
         assert_eq!(info.stats.unwrap().storage_size_bytes, 1024);
+        assert_eq!(handle.recorded_count().await.unwrap(), count);
         match count {
             Some(expected) => assert_eq!(handle.count().await.unwrap(), expected),
             None => assert!(
@@ -509,7 +510,7 @@ async fn collection_detail_preserves_unknown_count() {
                     .contains("did not report a record count")
             ),
         }
-        mock.assert_async().await;
+        mock.assert_calls_async(3).await;
     }
 }
 

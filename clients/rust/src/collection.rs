@@ -371,6 +371,17 @@ impl<'a> CollectionHandle<'a> {
     /// reports that the count is unavailable.
     #[cfg(feature = "client")]
     pub async fn count(&self) -> Result<u64> {
+        self.recorded_count().await?.ok_or_else(|| {
+            ProximaError::Internal(format!(
+                "server did not report a record count for collection '{}'",
+                self.name
+            ))
+        })
+    }
+
+    /// Get the last recorded vector count, or `None` when unavailable.
+    #[cfg(feature = "client")]
+    pub async fn recorded_count(&self) -> Result<Option<u64>> {
         #[derive(Deserialize)]
         struct CountStats {
             record_count: Option<u64>,
@@ -384,15 +395,9 @@ impl<'a> CollectionHandle<'a> {
         }
 
         let info: CountInfo = self.read_info().await?;
-        let count = info
+        Ok(info
             .stats
-            .map_or(info.vector_count, |stats| stats.record_count);
-        count.ok_or_else(|| {
-            ProximaError::Internal(format!(
-                "server did not report a record count for collection '{}'",
-                self.name
-            ))
-        })
+            .map_or(info.vector_count, |stats| stats.record_count))
     }
 
     /// Delete the collection
