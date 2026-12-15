@@ -6,7 +6,8 @@ use proximadb_anvai_reader::reader::{
     InventoryCache, ReaderCache, ValidationProbe,
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
-        PublishedTable, PublishedTableConfig, S3RequestMeter, StorageCredentials, VisibleReadError,
+        PublishedTable, PublishedTableConfig, ReaderAdmission, S3RequestMeter, StorageCredentials,
+        VisibleReadError,
         catalog_run::CatalogRunBinding,
         run::{RecordedRun, RunAccess, RunEnrollment, S3DataValidatorLimits, S3DataValidators},
         s3_run::S3PublishedTable,
@@ -260,6 +261,8 @@ fn independent_operators_revalidate_cached_files() {
         _ => panic!("unknown cache policy"),
     };
     let inventory = InventoryCache::new(1 << 20);
+    let pool = ReaderAdmission::new(1, 2, 1 << 20);
+    let full = ReaderAdmission::new(0, 2, 1 << 20);
     let pressure = ReaderCache::new(6 << 10, 0);
     for (i, case) in cases.into_iter().enumerate() {
         let meter = S3RequestMeter::default();
@@ -279,14 +282,17 @@ fn independent_operators_revalidate_cached_files() {
             "disabled" => Some(ReaderCache::new(0, 0)),
             _ => panic!("invalid owner"),
         };
-        let pipe = Pipeline::new(vec![Box::new(source(
+        let op = source(
             case,
             owner.as_ref(),
             &inventory,
             meter.clone(),
             grants.clone(),
             resolutions.clone(),
-        ))]);
+        )
+        .with_reader_admission(if name == "busy" { &full } else { &pool });
+        let completion = op.completion();
+        let pipe = Pipeline::new(vec![Box::new(op)]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
             if let Some(expected) = expected {
@@ -299,12 +305,22 @@ fn independent_operators_revalidate_cached_files() {
                         .unwrap();
                     actual.extend(column.iter());
                 }
+                let completed = completion.get().unwrap();
+                if name == "pruned" {
+                    let filter = completed.filter.unwrap();
+                    assert!(filter.bound);
+                    assert_eq!((filter.files_considered, filter.files_selected), (2, 0));
+                    assert_eq!(completed.scan.groups.considered, 0);
+                } else {
+                    assert!(completed.filter.is_none());
+                }
                 actual.sort_unstable();
                 assert_eq!(actual, expected, "{name}");
                 println!("{name} {actual:?}");
             } else {
                 assert!(out.try_next().await.is_err(), "{name} yielded data or EOF");
                 assert!(out.next().await.is_none(), "{name} did not terminate");
+                assert!(completion.get().is_none());
                 println!("{name} declined before first batch");
             }
         });
@@ -340,7 +356,11 @@ fn independent_operators_revalidate_cached_files() {
             "{name} direct pointer resolutions"
         );
         if no_origin {
-            let expected_checks = if name == "grant-revoked" { 2 } else { 1 };
+            let expected_checks = if matches!(name.as_str(), "grant-revoked" | "busy") {
+                2
+            } else {
+                1
+            };
             assert_eq!(grants.load(Ordering::Relaxed), expected_checks, "{name}");
         }
         if attempts > 0 {

@@ -3,7 +3,7 @@
 **Decision, 13 December 2026.** Pay for optional reads only on the surviving
 objects and only for a predicate that can use them. Compare both requests
 and bytes with ordinary projected decoding. Keep one implementation in the
-[shared reader](https://github.com/anvai-labs/pgdatalake/blob/525526cfd54864f8def154206ff59b3e976c4dbe/specs/lakehouse/modules/02g-predicate-evidence.md).
+[shared reader](https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/specs/lakehouse/modules/02g-predicate-evidence.md).
 ProximaDB, PostgreSQL and embedded callers own binding, permission checks,
 a correct residual and their respective visibility contracts.
 
@@ -23,6 +23,17 @@ The remaining strategies below are qualification requirements. The page
 and dictionary experiments use separate diagnostic readers. They do not
 change the normal SQL dispatcher, enable page skipping, introduce an
 index service or extend eligibility for managed cuts.
+
+## Completed source coverage
+
+The reader reports the data tasks considered and selected once per
+completed recorded open when it received a nonempty integer restriction.
+An absent filter report can mean the adapter never offered one or declined
+translation. Use the adapter's binding outcome separately. A reader decline
+keeps every task. A bound restriction may also keep every task. Count row
+groups only in files actually opened. A skipped file contributes no groups.
+Report missing completion separately from a successful read with zero
+candidates. Keep exact residuals, request meters and provider bytes independent.
 
 ## Invariant and order of work
 

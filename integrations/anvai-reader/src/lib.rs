@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
 mod inventory;
 mod pruning;
 
@@ -17,22 +19,41 @@ use proximadb_execution_contracts::{
     BatchStream, ExecutionError, ExecutionOperator, ScanFilterBinding,
 };
 use reader::published_reader::{
-    IntegerPredicate, ReadCancellation, StorageCredentials, VisibleReadError,
+    IntegerPredicate, ReadCancellation, ReaderAdmission, StorageCredentials, VisibleReadError,
     catalog_run::CatalogRunBinding,
     run::{
-        RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream,
-        S3DataValidatorLimits, S3DataValidators,
+        CompletedRunObservation, RecordedRun, RunAccess, RunEnrollment, RunReadLimits,
+        RunReadOptions, RunStream, S3DataValidatorLimits, S3DataValidators,
     },
     s3_run::S3PublishedTable,
 };
 use std::{
     fmt,
     io::Read,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
 
-type Answer = Result<Option<RecordBatch>, ExecutionError>;
+/// Read-only physical evidence for one single-use source. This handle owns
+/// neither an Arrow buffer nor a stream permit. Missing is distinct from
+/// successful EOF with zero candidates.
+#[derive(Clone)]
+pub struct ScanCompletion(Arc<OnceLock<CompletedRunObservation>>);
+
+impl ScanCompletion {
+    /// Return the counts only after the consumer has pulled successful EOF.
+    #[must_use]
+    pub fn get(&self) -> Option<CompletedRunObservation> {
+        self.0.get().copied()
+    }
+}
+
+enum Delivery {
+    Batch(RecordBatch),
+    End(CompletedRunObservation),
+}
+
+type Answer = Result<Delivery, ExecutionError>;
 type Reply = oneshot::Sender<Answer>;
 type Open = Box<dyn FnOnce(&mut NativeRun) -> Result<(), VisibleReadError> + Send>;
 // Move the potentially large validator map and opener exactly once.
@@ -85,6 +106,8 @@ pub struct AnvaiReaderScan {
     // None means no offer, Some(empty) means the complete offer was declined.
     pruning: Option<Vec<IntegerPredicate>>,
     caches: PublishedCaches,
+    reader_admission: Option<ReaderAdmission>,
+    completion: ScanCompletion,
     outstanding: usize,
     bytes: usize,
     admission: Mutex<Option<Admission>>,
@@ -113,6 +136,8 @@ impl AnvaiReaderScan {
             schema,
             pruning: None,
             caches: PublishedCaches::default(),
+            reader_admission: None,
+            completion: ScanCompletion(Arc::default()),
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
             admission: Mutex::new(Some(Admission {
@@ -120,6 +145,20 @@ impl AnvaiReaderScan {
                 evidence: DataEvidence::default(),
             })),
         })
+    }
+
+    /// Share a process-local limit across recorded opens. Per-source limits
+    /// and the current grant still apply, independently of any cache owner.
+    #[must_use]
+    pub fn with_reader_admission(mut self, owner: &ReaderAdmission) -> Self {
+        self.reader_admission = Some(owner.clone());
+        self
+    }
+
+    /// Keep a handle to inspect the outcome after moving the source into a pipeline.
+    #[must_use]
+    pub fn completion(&self) -> ScanCompletion {
+        self.completion.clone()
     }
 
     fn evidence_mut(&mut self) -> Result<&mut DataEvidence, ExecutionError> {
@@ -229,10 +268,11 @@ pub struct NativeRun {
     limits: RunReadLimits,
     pruning: Vec<IntegerPredicate>,
     caches: PublishedCaches,
+    reader_admission: Option<ReaderAdmission>,
     requests: mpsc::Receiver<Reply>,
     reply: Option<Reply>,
     served: bool,
-    drained: bool,
+    completed: Option<CompletedRunObservation>,
 }
 
 enum ReadSource {
@@ -273,6 +313,9 @@ impl NativeRun {
         let mut options = self
             .limits()
             .with_integer_pruning(std::mem::take(&mut self.pruning));
+        if let Some(owner) = &self.reader_admission {
+            options = options.with_admission(owner);
+        }
         if check_schema {
             options = options.with_expected_schema(self.schema.clone());
         }
@@ -383,7 +426,7 @@ impl NativeRun {
             {
                 let Some(retained) = source.next_batch()? else {
                     self.check_demand()?;
-                    self.drained = true;
+                    self.completed = source.completed_observation();
                     return Ok(());
                 };
                 let reply = self.reply.take().ok_or_else(Self::interrupted)?;
@@ -397,7 +440,7 @@ impl NativeRun {
                     ));
                 }
                 if self.limits.cancellation.is_cancelled()
-                    || reply.send(Ok(Some(batch.clone()))).is_err()
+                    || reply.send(Ok(Delivery::Batch(batch.clone()))).is_err()
                 {
                     return Err(Self::interrupted());
                 }
@@ -408,6 +451,7 @@ impl NativeRun {
 }
 struct Pulls {
     start: Option<Box<dyn FnOnce() -> Result<(), ExecutionError> + Send>>,
+    completion: ScanCompletion,
     sender: mpsc::SyncSender<Reply>,
     cancel: ReadCancellation,
 }
@@ -450,7 +494,8 @@ impl ExecutionOperator for AnvaiReaderScan {
             requests,
             reply: None,
             served: false,
-            drained: false,
+            reader_admission: self.reader_admission.clone(),
+            completed: None,
             limits: RunReadLimits {
                 max_outstanding_batches: self.outstanding,
                 max_retained_bytes: self.bytes,
@@ -466,11 +511,14 @@ impl ExecutionOperator for AnvaiReaderScan {
                         return;
                     }
                     // Keep provider errors and routes out of operator diagnostics.
-                    let succeeded = open(&mut run).is_ok()
-                        && run.drained
-                        && !run.limits.cancellation.is_cancelled();
+                    let result = open(&mut run);
                     if let Some(reply) = run.reply.take() {
-                        let _ = reply.send(if succeeded { Ok(None) } else { Err(failed()) });
+                        let end = run
+                            .completed
+                            .filter(|_| result.is_ok() && !run.limits.cancellation.is_cancelled())
+                            .map(Delivery::End)
+                            .ok_or_else(failed);
+                        let _ = reply.send(end);
                     }
                 })
                 .map_err(|_| failed())?;
@@ -480,6 +528,7 @@ impl ExecutionOperator for AnvaiReaderScan {
             Pulls {
                 sender,
                 cancel,
+                completion: self.completion.clone(),
                 start: Some(start),
             },
             |mut state| async move {
@@ -488,8 +537,15 @@ impl ExecutionOperator for AnvaiReaderScan {
                 }
                 let (tx, rx) = oneshot::channel();
                 state.sender.try_send(tx).map_err(|_| failed())?;
-                let batch = rx.await.map_err(|_| failed())??;
-                Ok(batch.map(|b| (b, state)))
+                match rx.await.map_err(|_| failed())?? {
+                    Delivery::Batch(batch) => Ok(Some((batch, state))),
+                    Delivery::End(observation) => {
+                        // Publish on receipt, never in the worker. A dropped
+                        // consumer can abandon even a successfully sent reply.
+                        state.completion.0.set(observation).map_err(|_| failed())?;
+                        Ok(None)
+                    }
+                }
             },
         );
         Ok(output.fuse().boxed())

@@ -21,7 +21,7 @@ from cache_loopback import assignment
 SHARED_TAG = '"0123456789abcdef0123456789abcdef"'
 ROOT = "s3://warehouse/orders"
 DATA = ("/warehouse/orders/data/old.parquet", "/warehouse/orders/data/new.parquet")
-NO_ORIGIN = {"grant-denied", "grant-revoked", "lost-proof", "file-limit", "byte-limit"}
+NO_ORIGIN = {"busy", "grant-denied", "grant-revoked", "lost-proof", "file-limit", "byte-limit"}
 
 
 def objects(core, tmp, *, wide=False, bounded=False):
@@ -253,6 +253,7 @@ def exercise(core, tmp, policy):
             add("A", "warm")
             add("grant-denied", "error", inventory="unchanged")
             add("wrong-grant", "error", inventory="unchanged")
+            add("busy", "error", inventory="unchanged")
             add("pruned", "empty")
             add("missing-file", "error", inventory="unchanged")
             add("immutable", "cold", inventory="hit")

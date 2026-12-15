@@ -2,7 +2,7 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 525526cfd54864f8def154206ff59b3e976c4dbe. It builds
+pins pgdatalake-core at e68d49bbdd518ca3fa5fa893feac9573771d479d. It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -63,6 +63,40 @@ a [metered catalog](tests/garage.rs) and the
 [PGWire native SQL qualification host](qualification/native-sql/README.md).
 The adapter exposes the exact reader
 dependency as `proximadb_anvai_reader::reader`.
+
+## Sharing Reader capacity and observing completion
+
+The embedding scheduler can attach one process-local owner to independent
+directory, REST and direct S3 sources. Keep the engine work permit and
+per-scan retention limits. Pick budgets from the workload and leave space
+for decoding, host copies, validator maps, caches and operator spill.
+
+```rust,ignore
+use proximadb_anvai_reader::reader::published_reader::ReaderAdmission;
+
+let owner = ReaderAdmission::new(4, 32, 256 << 20); // streams, batches, bytes
+let scan = scan.with_reader_admission(&owner);
+let completion = scan.completion(); // retain this handle before moving the scan
+// After the source reports successful EOF, inspect completion.get().
+```
+
+The Reader checks the current grant and required evidence before taking
+a slot, then opens the directory or catalog. Saturation fails the attempt
+immediately. A parked cursor holds its slot until EOF, failure or worker
+shutdown following cancellation. A retained Arrow slice can keep its
+entire batch charged after close. Capacity ownership conveys no permission
+to share cached data. Omitting the owner preserves per-scan limits.
+
+`ScanCompletion::get()` is empty until the consumer receives successful
+source EOF. The worker must finish the authorized read and the host opener
+must return success first. Early drop, refusal and failed host finalization
+leave it empty. A completed empty scan has evidence. Repeated inspection
+returns the same counters without touching storage or holding a permit.
+Create a new source and handle for every retry.
+
+See [coverage interpretation](PRUNING.md#completed-source-coverage).
+A completed source alone cannot certify the entire query, delivery to a
+client or billable IO.
 
 ## Bound scan predicates
 
@@ -147,7 +181,7 @@ the proposed Azure Blob and GCS adapters.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/525526cfd54864f8def154206ff59b3e976c4dbe/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -204,7 +238,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/525526cfd54864f8def154206ff59b3e976c4dbe/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/e68d49bbdd518ca3fa5fa893feac9573771d479d/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building

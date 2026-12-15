@@ -223,10 +223,20 @@ fn native_pipeline_rejects_schema_and_generation_changes() {
 #[test]
 #[ignore = "run with the generated Iceberg fixture"]
 fn host_failure_after_last_batch_never_reports_success() {
-    let (pipe, _) = native(Arc::new(AtomicBool::new(true)), false, false, true, 8, None);
+    let (op, _) = source(
+        Arc::new(AtomicBool::new(true)),
+        Projection::Enrolled,
+        false,
+        true,
+        8,
+        None,
+    );
+    let completion = op.completion();
+    let pipe = Pipeline::new(vec![Box::new(op)]);
     block_on(async {
         let out = pipe.execute(stream::empty().boxed()).await.unwrap();
         assert!(out.try_collect::<Vec<_>>().await.is_err());
+        assert!(completion.get().is_none());
     });
 }
 
@@ -255,6 +265,72 @@ fn retained_column_keeps_the_readers_slot_and_release_allows_next_pull() {
         });
     }
 }
+
+#[test]
+#[ignore = "run with the generated Iceberg fixture"]
+fn competing_pipelines_release_stream_before_retained_slice() {
+    let pool = pgdatalake_core::published_reader::ReaderAdmission::new(1, 1, 1 << 20);
+    let pipeline = |done| {
+        let (op, _) = source(
+            Arc::new(AtomicBool::new(true)),
+            Projection::Enrolled,
+            false,
+            false,
+            8,
+            done,
+        );
+        let completion = op.completion();
+        (
+            Pipeline::new(vec![Box::new(op.with_reader_admission(&pool))]),
+            completion,
+        )
+    };
+    block_on(async {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (first, partial) = pipeline(Some(tx));
+        let mut stream1 = first.execute(stream::empty().boxed()).await.unwrap();
+        let held = stream1
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .column(0)
+            .slice(0, 1);
+        assert_eq!(pool.active_streams(), 1);
+        assert_eq!(pool.retained_batches(), 1);
+        let (busy, rejected) = pipeline(None);
+        let mut stream2 = busy.execute(stream::empty().boxed()).await.unwrap();
+        assert!(stream2.try_next().await.is_err());
+        assert!(rejected.get().is_none());
+        drop(stream1);
+        assert!(!rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        assert_eq!(pool.active_streams(), 0);
+        assert!(partial.get().is_none());
+        assert!(pool.retained_bytes() > 0);
+        let (full, pressure) = pipeline(None);
+        let mut stream3 = full.execute(stream::empty().boxed()).await.unwrap();
+        assert!(stream3.try_next().await.is_err());
+        assert!(pressure.get().is_none());
+        drop(held);
+        assert_eq!(pool.retained_bytes(), 0);
+        let (fresh, completed) = pipeline(None);
+        let mut retry = fresh.execute(stream::empty().boxed()).await.unwrap();
+        let mut rows = 0;
+        while let Some(batch) = retry.try_next().await.unwrap() {
+            assert!(completed.get().is_none());
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 6);
+        let observed = completed.get().unwrap();
+        assert_eq!(observed.filter, None);
+        assert_eq!(observed.scan.groups.considered, 2);
+        drop(retry);
+        assert_eq!(completed.get(), Some(observed));
+        assert_eq!(pool.active_streams(), 0);
+        assert_eq!(pool.retained_bytes(), 0);
+    });
+}
+
 #[test]
 #[ignore = "run with the generated Iceberg fixture"]
 fn idle_worker_exits_on_cursor_drop() {
@@ -359,6 +435,7 @@ fn local_pruning_is_a_superset_and_never_masks_denial() {
             8,
             None,
         );
+        let completion = op.completion();
         let pipe = Pipeline::new(vec![Box::new(op.with_scan_filter(&filter))]);
         block_on(async {
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
@@ -378,6 +455,10 @@ fn local_pruning_is_a_superset_and_never_masks_denial() {
                         .iter(),
                 );
             }
+            let stats = completion.get().unwrap().filter.unwrap();
+            assert!(stats.bound);
+            assert_eq!(stats.files_considered, 2);
+            assert!(stats.files_selected <= stats.files_considered);
             let exact = |rows: &[Option<i64>]| {
                 let mut values = rows
                     .iter()
