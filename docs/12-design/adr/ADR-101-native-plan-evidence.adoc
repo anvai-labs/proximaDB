@@ -54,7 +54,12 @@ and charges durably. Keep lossy operational traces and physical provider
 metering separate. Record the source's binding outcome on each opened
 stream that received a hint. Treat silence as unknown. Attribute skipped
 work only to measured physical exclusions. A bound hint can still read
-every row.
+every row. For each opening, publish file selection and row group counts
+only after the consumer accepts authorized EOF. An early stop leaves that
+opening unknown even if a sibling drains. Keep the physical observation
+private and scoped to the matching attempt. Opening order can identify
+serial test cases only. Parallel execution requires explicit occurrence
+and task identities.
 . *Execution evidence.* A host can require a durable start before binding
 and an acknowledged terminal before exposing success. Keep this port
 independent of the backing store. Fence the prior writer before declaring

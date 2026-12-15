@@ -22,7 +22,10 @@ const APPLICATION_ID: i64 = 0x50584131; // PXA1
 const VERSION: i64 = 1;
 
 #[derive(Clone)]
-pub(super) struct Journal(Arc<Mutex<Connection>>);
+pub(super) struct Journal(
+    Arc<Mutex<Connection>>,
+    Option<Arc<super::scan_proof::Capture>>,
+);
 
 impl Journal {
     pub(super) fn open(path: &Path) -> Result<Self> {
@@ -83,7 +86,16 @@ impl Journal {
             [r#"{"event":"incomplete"}"#],
         )?;
         tx.commit()?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(Self(Arc::new(Mutex::new(db)), None))
+    }
+
+    pub(super) fn with_coverage(mut self) -> Self {
+        self.1 = Some(Arc::new(super::scan_proof::Capture::new()));
+        self
+    }
+
+    pub(super) fn coverage(&self) -> Option<&Arc<super::scan_proof::Capture>> {
+        self.1.as_ref()
     }
 
     fn persist(&self, owner: [u8; 32], id: Uuid, event: NativeAttemptEvent) -> Result<()> {
@@ -123,6 +135,9 @@ impl Journal {
                 )? == 1,
                 "attempt insert failed"
             );
+            if let Some(capture) = self.coverage() {
+                return capture.commit(id, event, tx);
+            }
         }
         tx.commit()?;
         Ok(())

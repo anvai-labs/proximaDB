@@ -141,10 +141,19 @@ close the gap between offering a hint and successful translation. Check
 mixed sources, unreported outcomes, invalid field IDs, replacement of a
 previously valid hint, and a bound source that returns every row. The
 native residual must still preserve NULLs and duplicates. Compare the
-private conversion with its native receipt and PGWire actuals. Keep the
-next measurement in the shared reader, where decisions on file and
-row group eligibility are made. A local row count cannot establish which
-layer saved an object request.
+private conversion with its native receipt and PGWire actuals.
+
+The shared reader at `e68d49bbd` reports file selection and row group
+decisions. The adapter in https://github.com/anvai-labs/proximaDB/pull/2677[#2677]
+exposes them on consumed EOF. The
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[local serial controls]
+tie those observations to the private attempt, independently of logical
+bindings. They cover repeated openings, a partial sibling, an empty
+selection and reuse after an early stop. No page decision or provider
+request can be inferred. Next, preserve per-occurrence identity across
+tasks and pair the reader output with a physical meter for the same
+attempt. Test absent page indexes and Bloom filters before attributing
+skips to either. Keep B and C partial until the full exit matrix passes.
 
 The https://github.com/anvai-labs/proximaDB/pull/2672[attempt and meter controls]
 include seven local customer-key probes per scale, each matched to independent

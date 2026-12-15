@@ -341,6 +341,28 @@ capture and offline replay. Legacy sealed observations with no binding
 measurement remain unknown. This contract does not change the public
 plan shape digest, imply provider savings or allow a cached grant.
 
+The opt-in link:../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[serial qualification host]
+joins each opening's completion handle to one journal attempt. The order
+is local to this control. A failed attempt discards all handles. A converted
+attempt can emit a private receipt only once, with the matching ID and scan
+count. A missing terminal or missing callback leaves the collector closed
+to new work until restart. Preserve the durable journal on restart and
+never reconstruct missing physical evidence.
+
+[cols="2,3",options="header"]
+|===
+| Observation | Interpretation
+| Null opening | No consumed EOF. Do not estimate exclusions.
+| Completed, filter absent | Row group counts only. File coverage is unknown.
+| Completed, zero files selected | The filter selected no files. Keep the measured zero group counts.
+| Completed, files selected | Count groups examined and pruned within those files. Never extrapolate to skipped files.
+|===
+
+Before parallelizing, assign opening IDs under each plan occurrence and
+task attempt. Join observations to those IDs, including retries. Attribute
+physical IO separately through ADR-100. Neither SQL success nor a low
+candidate count establishes provider savings.
+
 === Admission, feedback and rollback
 
 Start with one worker for small reads. Derive the upper bound from
