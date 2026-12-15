@@ -77,3 +77,11 @@ class OverlapTest(unittest.TestCase):
     def test_both_clients_can_miss_inventory(self):
         self.data[2][0].update(hit=0, whole=13, open_whole=13, open_ranges=2)
         self.check(self.data)
+
+    def test_a_hit_must_already_be_visible_in_its_own_snapshot(self):
+        meters = self.data[2]
+        meters[1].update(hit=1)
+        self.check(self.data)  # Both can see the final shared total.
+        meters[0].update(hit=0)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.check(self.data)

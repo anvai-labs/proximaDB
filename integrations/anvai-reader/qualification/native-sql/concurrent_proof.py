@@ -64,8 +64,10 @@ def verify(journal, receipts, meters, sql, scale, rows, metadata):
     # Both clients may miss concurrently. At least one must fetch the
     # manifests, and together they must do more than warm file probes.
     hits = sum(m["open_whole"] == 0 for m in meters)
-    require(all(m["fill"] == 1 for m in meters)
-            and max(m["hit"] for m in meters) == hits, "wrong inventory totals")
+    # Each successful hit precedes its own meter snapshot. A concurrent
+    # miss can see the shared total either before or after that hit.
+    require(all(m["fill"] == 1 and int(m["open_whole"] == 0) <= m["hit"] <= hits
+                for m in meters), "wrong inventory totals")
     require(any(m["open_whole"] == files for m in meters)
             and any(m["ranges"] - m["open_ranges"] > files for m in meters),
             "missing cold reads")
