@@ -41,6 +41,26 @@
 Recommendation for the owner: option 3, because the warning today lets a deployment run in a
 mode that loses commits, and option 2 is a multi-PR change tied to TD-WAL-2.
 
+== Stage 1 boot contract
+
+A declared `object_store_serverless` profile with object-store data uses
+the object store for vector WAL and requires a verified mount for the local
+SQL and document WAL. Resolve the relational WAL through its canonical
+filesystem ancestry before startup. Check the filesystem of both the active
+file and the directory that holds sealed segments and retention metadata.
+Refuse a known placement outside the configured volume or unresolved
+containment. If the server cannot verify a mount, the existing
+`PROXIMADB_WAL_MOUNT_CHECK_DISABLE` operator override permits startup
+with a durability warning.
+
+The owner reviews the deployment compatibility impact before rollout. The
+shipped serverless preset uses an ephemeral data directory. The Helm chart
+accepts serverless with a PVC but currently supplies the writer-epoch
+configuration only for local-volume mode. Migrate those configurations
+before rolling out this gate.
+Stage 2 qualifies tenant-prefixed object WAL and recovery under TD-WAL-2
+before lifting this gate.
+
 == Tests
 
 * Boot decision unit test: declared `object_store_serverless`, object-store data, no durable
@@ -48,4 +68,5 @@ mode that loses commits, and option 2 is a multi-PR change tied to TD-WAL-2.
 * The 2026-11-30 measurement as an e2e (server binary): insert three rows over pgwire, replace
   `data_dir`, restart, `SELECT count(*)` returns 3 once option 2 lands; until then the e2e
   asserts the refusal.
-* The new e2e target goes into a CI lane in the same PR (see TD-LANECOV-1).
+* The refusal and explicit override cases use the existing CI-wired
+  `wal_mode_volume_check_e2e` binary test.

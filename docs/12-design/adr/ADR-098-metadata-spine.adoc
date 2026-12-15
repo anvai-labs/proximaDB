@@ -160,7 +160,7 @@ identity sidecar still carry fleet-wide account metadata.
 |===
 | Mode | Ack means | Contract
 | `local_volume` | The WAL frame is fsync'd on a local, reattachable volume | ADR-069 D1, ADR-095 D1; object store is the coalesced durable tier for flushed data
-| `object_store_serverless` | The WAL object is durable and LISTable on the object store | ADR-063 D3 + the WAL-object parts of D4 (pre-PUT ordering token, put-if-absent WAL objects, LIST replay under `{collection}/wal/`)
+| `object_store_serverless` | The vector WAL object is durable and LISTable on the object store. The relational WAL remains local. | ADR-063 D3 + the WAL-object parts of D4 (pre-PUT ordering token, put-if-absent WAL objects, LIST replay under `{collection}/wal/`). link:../../10-quality/td/TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[TD-RELWAL-1] requires a verified mount for the local relational WAL when this mode is declared with object-store data.
 |===
 
 * The server resolves the mode at boot: a declared `durability_mode` wins; when unset it is
@@ -169,7 +169,8 @@ identity sidecar still carry fleet-wide account metadata.
   (`write_buffer_directory`, else `data_directories[0]`): a local path ⇒ `local_volume`, with the
   WAL root defaulting to `{data_dir}/wal` for every collection; an object URL ⇒
   `object_store_serverless`, with per-collection WAL under the catalog-derived base location.
-  The resolved mode and the reason are **logged at INFO** and recorded in `durable_locations`. There is no silent legacy path and no boot break for existing configs.
+  The resolved mode and the reason are **logged at INFO** and recorded in `durable_locations`.
+  Undeclared configurations retain the inferred-mode boot behavior.
 * Each mode carries a ratchet test that the resolved WAL root has that mode's scheme.
 * The object-store spill placement durability/ownership boundary is TD-SEAM-14's and is not
   restated here; it must resolve to one of these two modes.

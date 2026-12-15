@@ -102,6 +102,8 @@ impl ServerProcess {
             .arg("--config")
             .arg(config_path)
             .env("RUST_LOG", "info")
+            // This fixture replaces local storage and exercises vector WAL only.
+            .env("PROXIMADB_WAL_MOUNT_CHECK_DISABLE", "1")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         for (key, value) in extra_env {

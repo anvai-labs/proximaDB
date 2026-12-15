@@ -2650,10 +2650,11 @@ source. Local-only storage boots with nothing new.
 moves the vector WAL to the object store. The relational WAL,
 `{data_dir}/pgwire/canonical-records.wal`, which holds the acknowledged writes
 of SQL and document tables, stays under `data_dir` on local storage in every
-mode. A declared `object_store_serverless` mode with object-store data boots
-with one warning that says so, because the server cannot see whether that
-storage is durable. The chart refuses that mode with persistence disabled,
-where the data volume is an `emptyDir`. Measured in the review of 2026-11-30,
+mode. TD-RELWAL-1 requires a verified volume for that local WAL when
+`object_store_serverless` is declared with object-store data. The server
+checks the placement of the active WAL and its containing directory. The
+mount-check override warns when a mount cannot be verified, while unresolved
+or off-volume placement still refuses boot. Measured in the review of 2026-11-30,
 with a `file://` stand-in for the store: after that volume was replaced,
 `SELECT count(*)` on a table of three rows returned 0. Moving the relational
 WAL to the object store is not part of this step.
