@@ -115,6 +115,29 @@ changed tenant or subject, budget failure and cancellation while recording
 the terminal. Plain plans must create no execution event. Compare the
 unaltered default controls before accepting the change.
 
+=== Local writer loss (2026-12-15)
+
+Use a private database and a separate qualification process. Require a
+second opener to see SQLite busy between transactions, while the first
+process still owns the journal. Exercise the same conversion twice in
+independent databases. Stop once inside SQLite's pre-commit callback
+and once immediately after the writer has acknowledged commit. Kill the
+blocked process without running destructors. Timing delays cannot decide
+which side of commit was reached.
+
+Before the adapter reconciles the journal, inspect what SQLite retained.
+Preserve every committed row, including its owner and sequence. The first
+restart must mark each abandoned start incomplete once. A committed
+conversion survives unchanged. A second restart must be idempotent.
+Reject late conflicting terminals, never reconstruct scan coverage from
+a durable outcome and admit a fresh attempt under a new ID. Keep a
+second principal in flight across both cuts to detect misattribution.
+
+This gate covers local process loss. It does not establish power-loss
+durability, delivery to a client or fencing across machines.
+
+=== Remaining Gate B work
+
 The remaining B work is independent of C.
 
 * Cover routing refusals before native dispatch, the private bound query
