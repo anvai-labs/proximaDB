@@ -307,7 +307,7 @@ def run(fixture, output, binary, stock, scale, expected, arrow, timeout):
     fresh(output)
     server = Server(fixture, output, binary, scale, stock)
     context = {
-        "format": 3,
+        "format": 4,
         "arrow_manifest": sha(arrow / "manifest.json"),
         "scale": scale,
         "program": sha(binary),

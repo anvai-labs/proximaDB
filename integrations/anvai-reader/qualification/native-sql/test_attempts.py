@@ -22,13 +22,45 @@ def batch(offset=0):
             row["receipt"].update(scans=1, operators={"scan": 1})
             receipts.append(row)
             end = {"event": "converted", "rows": 4, "elapsed_us": 1, "scans": 1,
-                   "rows_read": 3, "peak_reserved": 128}
+                   "rows_read": 3, "peak_reserved": 128,
+                   "filter_bindings": {"bound": 1, "declined": 0, "unreported": 0}}
         for step, event in enumerate([start, end]):
             rows.append((seq + step, b"x" * 32, key.bytes, step, json.dumps(event), 100))
     return rows, receipts
 
 
 class AttemptTest(unittest.TestCase):
+    def test_single_principal_is_stable_within_and_across_restarts(self):
+        first, first_receipts = batch()
+        later, later_receipts = batch(len(first))
+        for baseline, current, receipts, positions in [
+            ([], first, first_receipts, (2, 3)),
+            (first, later, later_receipts, (0, 1)),
+            (first, later, later_receipts, range(len(later))),
+        ]:
+            changed = list(current)
+            for i in positions:
+                event = list(changed[i])
+                event[1] = b"y" * 32
+                changed[i] = tuple(event)
+            with self.assertRaisesRegex(ValueError, "owner"):
+                verify(baseline + changed, baseline, receipts, "a" * 64)
+
+    def test_reject_changed_binding_even_if_total_offers_match(self):
+        rows, receipts = batch()
+        verify(rows, [], receipts, "a" * 64)
+        receipts[0]["receipt"]["filter_bindings"].update(bound=0, declined=1)
+        with self.assertRaises(ValueError):
+            verify(rows, [], receipts, "a" * 64)
+        rows, receipts = batch()
+        terminal = list(rows[1])
+        event = json.loads(terminal[4])
+        event["filter_bindings"]["bound"] = True
+        terminal[4] = json.dumps(event)
+        rows[1] = tuple(terminal)
+        with self.assertRaises(ValueError):
+            verify(rows, [], receipts, "a" * 64)
+
     def test_reject_changed_prior_history_and_cross_owner_events(self):
         prior, _ = batch()
         rows, receipts = batch(len(prior))

@@ -186,12 +186,15 @@ defined above and a fresh output directory.
 
 ```sh
 "$py" inspect_plans.py "$run/tpcds" "$run/plan-controls" "$binary" "$STOCK19"
+"$py" inspect_plans.py "$run/tpcds" "$run/plan-controls-10" "$binary" "$STOCK19" --scale 10
 ```
 
 This exercises simple psql, binary extended Describe and one-row Execute,
 repeated inputs, digest recomputation, parenthesized unions, changed search
 paths, integer bounds, mixed-binding refusals, malformed options, live grant
-revocation and recovery. A reader grant is checked again on every attempt.
+revocation and recovery. The customer probes compare a direct range, a
+computed range and an out-of-range key. All three execute once per scale.
+A reader grant is checked again on every attempt.
 The local `--plan` tool remains a separate developer preview and can contain
 literals. Keep it private. See the
 [plan evidence gates](../../../../docs/10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc)
@@ -220,7 +223,10 @@ starts receive one incomplete terminal. Recovery never emits a successful
 receipt. Denied access remains denied even after a previous conversion.
 The test matches successful receipt `attempt_id` fields to the private log,
 checks that two rejected queries remain separate and verifies prior rows
-survive restart. The plain EXPLAIN controls produce no execution entry.
+survive restart. This single-principal fixture requires one owner across
+both processes, including denied attempts. The journal itself can hold
+different owners for different attempts. Each successful terminal and
+its paired receipt must agree on the filter binding counts. The plain EXPLAIN controls produce no execution entry.
 The database is append-only at the application layer. Retention and
 rotation are manual while the host is stopped. A write failure fails the
 request. Inspect failed and incomplete attempts before retrying.
@@ -333,7 +339,15 @@ against a floating-point oracle.
 formatting. `peak_reserved` records the largest tracked query reservation.
 `delivered_arrow_bytes` counts materialized scan output before downstream
 operators. `hinted_scans` counts scan opens supplied with a safe predicate.
-Neither counter measures bytes transferred by an object store or proves
+The live run format is 4. Each offered stream contributes once to
+`filter_bindings`. The reader reports `bound` when it translated the
+entire offered restriction, or `declined` when it retained full coverage
+after a binding failure. Sources without that evidence contribute
+`unreported`. The sum must equal `hinted_scans`. An unfiltered scan
+contributes zero to all three. The original SQL filter still runs.
+Earlier sealed runs remain replayable. Missing measurements stay blank in
+the exported CSV.
+None of these counters measures bytes transferred by an object store or proves
 physical pruning. This local host opens files under the enrolled directory.
 Use the [catalog integration](../../tests/garage.rs) for object request
 accounting and cache experiments. Qualify cold starts, cache state, tenant

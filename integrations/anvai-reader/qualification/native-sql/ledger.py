@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
 import pyarrow.parquet as parquet
-from evidence import COUNTERS, lines, sha, sql_corpus
+from evidence import BINDING_OUTCOMES, COUNTERS, lines, sha, sql_corpus
 
 from report import report, require, summary_status
 
@@ -89,6 +89,8 @@ def rows_for_suite(records, suite, scale):
             "output_sha256",
         ):
             row[k] = item.get(k, "unverified" if k == "metadata" else "")
+        for outcome in BINDING_OUTCOMES:
+            row["filter_" + outcome] = item.get("filter_bindings", {}).get(outcome, "")
         for name in ("arrow", "postgres", "independent"):
             answer = item.get("references", {}).get(name, {})
             row[name] = answer.get("result", "")

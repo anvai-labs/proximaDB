@@ -13,7 +13,9 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use futures::{StreamExt, channel::oneshot, stream};
 pub use pgdatalake_core as reader;
-use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperator};
+use proximadb_execution_contracts::{
+    BatchStream, ExecutionError, ExecutionOperator, ScanFilterBinding,
+};
 use reader::published_reader::{
     IntegerPredicate, ReadCancellation, StorageCredentials, VisibleReadError,
     catalog_run::CatalogRunBinding,
@@ -80,7 +82,8 @@ struct PublishedCaches {
 /// Each stream has at most one pending pull. The host limits active scans.
 pub struct AnvaiReaderScan {
     schema: SchemaRef,
-    pruning: Vec<IntegerPredicate>,
+    // None means no offer, Some(empty) means the complete offer was declined.
+    pruning: Option<Vec<IntegerPredicate>>,
     caches: PublishedCaches,
     outstanding: usize,
     bytes: usize,
@@ -108,7 +111,7 @@ impl AnvaiReaderScan {
         }
         Ok(Self {
             schema,
-            pruning: Vec::new(),
+            pruning: None,
             caches: PublishedCaches::default(),
             outstanding: max_outstanding_batches,
             bytes: max_retained_bytes,
@@ -206,7 +209,7 @@ impl AnvaiReaderScan {
     /// Unsupported expressions clear any earlier hints and keep full coverage.
     #[must_use]
     pub fn with_scan_filter(mut self, filter: &proximadb_relational_types::Expr) -> Self {
-        self.pruning = pruning::bind(&self.schema, filter).unwrap_or_default();
+        self.pruning = Some(pruning::bind(&self.schema, filter).unwrap_or_default());
         self
     }
 }
@@ -415,6 +418,14 @@ impl Drop for Pulls {
 }
 #[async_trait]
 impl ExecutionOperator for AnvaiReaderScan {
+    fn scan_filter_binding(&self) -> ScanFilterBinding {
+        match self.pruning.as_deref() {
+            None => ScanFilterBinding::Unreported,
+            Some([]) => ScanFilterBinding::Declined,
+            Some(_) => ScanFilterBinding::Bound,
+        }
+    }
+
     fn output_schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -434,7 +445,7 @@ impl ExecutionOperator for AnvaiReaderScan {
         let mut run = NativeRun {
             evidence,
             schema: self.output_schema(),
-            pruning: self.pruning.clone(),
+            pruning: self.pruning.clone().unwrap_or_default(),
             caches: self.caches.clone(),
             requests,
             reply: None,

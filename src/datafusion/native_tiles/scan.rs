@@ -96,6 +96,20 @@ fn hint(e: &Expr, schema: &Schema) -> Option<Hint> {
     }
 }
 
+/// One complete transport offer. DataFusion retains every original predicate
+/// as a residual, including unsupported terms and terms beyond this budget.
+fn scan_restriction(filters: &[Expr], transport: &Schema) -> Option<Hint> {
+    filters
+        .iter()
+        .filter_map(|f| hint(f, transport))
+        .take(16)
+        .reduce(|l, r| Hint::BinaryOp {
+            left: Box::new(l),
+            op: BinaryOp::And,
+            right: Box::new(r),
+        })
+}
+
 #[async_trait::async_trait]
 impl TableProvider for Provider {
     fn schema(&self) -> SchemaRef {
@@ -142,15 +156,7 @@ impl TableProvider for Provider {
             projection.push(field);
         }
         let transport = Arc::new(full.project(&projection)?);
-        let pruning = filters
-            .iter()
-            .filter_map(|f| hint(f, &transport))
-            .take(16)
-            .reduce(|l, r| Hint::BinaryOp {
-                left: Box::new(l),
-                op: BinaryOp::And,
-                right: Box::new(r),
-            });
+        let pruning = scan_restriction(filters, &transport);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output),
             Partitioning::UnknownPartitioning(1),
@@ -233,5 +239,35 @@ impl ExecutionPlan for NativeScanTile {
         Err(DataFusionError::Execution(
             "native scan cannot run through another executor".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Field;
+    use datafusion::prelude::{col, lit};
+
+    #[test]
+    fn restriction_budgets_apply_to_accepted_terms_and_whole_lists() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let list = |n: i64, negated| col("k").in_list((0..n).map(lit).collect(), negated);
+        for (size, accepted) in [(0, false), (1, true), (64, true), (65, false)] {
+            assert_eq!(hint(&list(size, false), &schema).is_some(), accepted);
+            assert!(hint(&list(size, true), &schema).is_none());
+        }
+        let mixed = col("k").in_list(vec![lit(1_i64), lit(2_i32)], false);
+        assert!(hint(&mixed, &schema).is_none());
+
+        let terms = (0..17_i64).map(|k| col("k").gt(lit(k))).collect::<Vec<_>>();
+        let accepted = scan_restriction(&terms[..16], &schema).unwrap();
+        assert_eq!(scan_restriction(&terms, &schema).unwrap(), accepted);
+        assert_ne!(scan_restriction(&terms[..15], &schema).unwrap(), accepted);
+        let mut with_unsupported = vec![mixed];
+        with_unsupported.extend(terms);
+        assert_eq!(
+            scan_restriction(&with_unsupported, &schema).unwrap(),
+            accepted
+        );
     }
 }

@@ -3,6 +3,7 @@
 //! They describe conversion at the server, never delivery or billable IO.
 
 use super::Actual;
+use crate::datafusion::native_tiles::FilterBindingCounts;
 use proximadb_runtime::OwnedPortIdentity;
 use serde::Serialize;
 use uuid::Uuid;
@@ -80,6 +81,8 @@ pub enum NativeAttemptEvent {
         rows: usize,
         /// Reader streams opened.
         scans: usize,
+        /// Binding outcomes for the subset of opened streams offered a hint.
+        filter_bindings: FilterBindingCounts,
         /// Rows delivered to the engine before SQL residuals.
         rows_read: usize,
         /// Peak native reservations, excluding reader-owned buffers.
@@ -146,6 +149,7 @@ impl<'a> Pending<'a> {
             Ok(actual) => NativeAttemptEvent::Converted {
                 rows: actual.rows,
                 scans: actual.receipt.scans,
+                filter_bindings: actual.receipt.filter_bindings,
                 rows_read: actual.receipt.rows_read,
                 peak_reserved: actual.receipt.peak_reserved,
                 elapsed_us: actual.elapsed_us,

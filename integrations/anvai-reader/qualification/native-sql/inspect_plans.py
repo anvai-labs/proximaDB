@@ -1,17 +1,18 @@
 """Separate, local PGWire plan controls. Never append to a workload ledger."""
 
+import argparse
 import csv
 import hashlib
 import io
 import json
 import socket
 import struct
-import sys
 from pathlib import Path
 
 from psycopg import pq
 
 from controls import toggle
+from evidence import route, same_json
 from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
@@ -42,10 +43,14 @@ def inspect(server, sql, analyze=False, rows=4):
     if analyze:
         require(len(completed) == 1, "expected one completion")
         receipt = json.loads(completed[0])
-        require(receipt["route"] == "native", "non-native completion")
+        require(route({"rc": 0, "evidence": [receipt]}) == "native", "invalid completion")
         require(receipt["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
         actual = report["actual"]
-        require(actual["receipt"] == receipt["receipt"], "mismatched actuals")
+        require(same_json(actual["receipt"], receipt["receipt"]), "mismatched actuals")
+        # These specific fixtures drain all inputs. Other plans may stop early.
+        offered = sum(n.get("hint_offered", False) for n in nodes)
+        require(actual["receipt"]["filter_bindings"]["bound"] == offered
+                == actual["receipt"]["hinted_scans"], "unbound physical filter")
         require(actual["rows"] == rows and actual["elapsed_us"] >= 0, "wrong actuals")
     else:
         require("actual" not in report and not completed, "plain EXPLAIN ran query")
@@ -99,7 +104,7 @@ def binary_portal(server, sql, plan):
                     "portal row limit reached the inner query")
             client.sendall(msg(b"X", b""))
     receipt, = server.receipts.read_bytes()[prior:].splitlines()
-    require(json.loads(receipt)["receipt"] == received["actual"]["receipt"],
+    require(same_json(json.loads(receipt)["receipt"], received["actual"]["receipt"]),
             "wrong extended receipt")
 
 
@@ -179,9 +184,10 @@ def refusals(server, child, sql):
     require(server.receipts.stat().st_size == before, "control ran query")
 
 
-def run(root, output, binary, stock):
+def run(root, output, binary, stock, scale=1):
+    require(scale in (1, 10), "expected SF1 or SF10")
     output.mkdir()
-    server = Server(root, output, binary, 1, stock)
+    server = Server(root, output, binary, scale, stock)
     sql = "SELECT s_store_sk AS private_alias FROM store WHERE s_store_sk < 5"
     with server.running() as child:
         plan = inspect(server, sql)
@@ -197,6 +203,15 @@ def run(root, output, binary, stock):
         parenthesized = f"({sql}) UNION ALL {sql}"
         require(inspect(server, parenthesized) ==
                 inspect(server, parenthesized, True, rows=8), "set operation shape drift")
+        for predicate, count, expected in [
+            ("c_customer_sk BETWEEN 10 AND 20", 11, True),
+            ("ABS(c_customer_sk) BETWEEN 10 AND 20", 11, False),
+            ("c_customer_sk = 45187692", 0, True),
+        ]:
+            probe = "SELECT c_customer_sk FROM customer WHERE " + predicate
+            profile = inspect(server, probe, True, rows=count)
+            scan, = [n for n in profile["nodes"] if n["operator"] == "scan"]
+            require(scan["hint_offered"] is expected, "unexpected filter offer")
         binary_portal(server, sql, plan)
         refusals(server, child, sql)
         typed_plan(server)
@@ -205,4 +220,9 @@ def run(root, output, binary, stock):
 
 
 if __name__ == "__main__":
-    run(*map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("fixture", "output", "binary", "stock"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--scale", type=int, default=1, choices=(1, 10))
+    args = parser.parse_args()
+    run(args.fixture, args.output, args.binary, args.stock, args.scale)

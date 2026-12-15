@@ -52,6 +52,19 @@ pub enum ExecutionError {
     Execution(String),
 }
 
+/// What a source did when binding one optional inexact scan restriction.
+/// This is a translation result, independent of actual data exclusion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanFilterBinding {
+    /// No binding evidence. Includes sources that ignore hints.
+    #[default]
+    Unreported,
+    /// The complete restriction was translated against the source schema.
+    Bound,
+    /// Translation failed and the source retained full coverage.
+    Declined,
+}
+
 /// One physical operator in the native engine's pipeline. Both a scan leaf and
 /// a transform (filter, project, join build, join probe, aggregate, sort)
 /// implement this trait.
@@ -67,6 +80,12 @@ pub enum ExecutionError {
 pub trait ExecutionOperator: Send + Sync + std::fmt::Debug {
     /// Output schema (post-projection, post-join — whatever this operator emits).
     fn output_schema(&self) -> SchemaRef;
+
+    /// Return the binding outcome for this opening without initiating IO.
+    /// Leave this unreported for non-sources and when no filter was supplied.
+    fn scan_filter_binding(&self) -> ScanFilterBinding {
+        ScanFilterBinding::Unreported
+    }
 
     /// Is this a blocking operator (hash build, sort, aggregate that needs
     /// to see all input before emitting)? The scheduler uses this to decide

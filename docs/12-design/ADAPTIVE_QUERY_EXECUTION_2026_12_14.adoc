@@ -312,6 +312,35 @@ ledger holds numeric counters. Neither currently provides ordered attempt
 history with an atomic restart reconciliation scan. Keep the local adapter
 isolated until the hosted storage and cost gates in TD-NPLAN-1 are proven.
 
+=== Scan filter binding (Gate C)
+
+The planner can offer an inexact restriction and must preserve the exact
+SQL residual. A stream receives at most one offer, possibly a conjunction
+covering only some SQL predicates. Read the source's
+`ExecutionOperator::scan_filter_binding` once at opening. Reject a source
+claiming a restriction when none was offered. Count only successful stream
+openings. Failed attempts have separate outcomes. A plan-only response
+keeps the structural hint flag and cannot report actual bindings.
+
+[cols="2,3,3",options="header"]
+|===
+| Source observation | Receipt for an offered stream | What still needs evidence
+| Complete expression translated against transport fields and stable IDs
+| `filter_bindings.bound` | File, row group or page exclusions
+| Translation declined, any prior restriction cleared
+| `filter_bindings.declined` | Full coverage and exact residual
+| Host omitted the offer or source supplies no evidence
+| `filter_bindings.unreported` | Which layer stopped propagation
+|===
+
+The three counts sum to `hinted_scans` and never exceed `scans`.
+Repeated opens count separately. Keep the same aggregate in the native
+receipt and private conversion event. Do not derive it from plan text or
+from zero output. Qualification format 4 checks the partition on live
+capture and offline replay. Legacy sealed observations with no binding
+measurement remain unknown. This contract does not change the public
+plan shape digest, imply provider savings or allow a cached grant.
+
 === Admission, feedback and rollback
 
 Start with one worker for small reads. Derive the upper bound from

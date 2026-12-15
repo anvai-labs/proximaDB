@@ -89,6 +89,18 @@ impl Default for Limits {
     }
 }
 
+/// One outcome per offered source stream. Binding is a prerequisite for
+/// pruning, never evidence that an object or a row group was skipped.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub struct FilterBindingCounts {
+    /// Complete restriction translated for this source.
+    pub bound: usize,
+    /// Rejected restriction, full coverage retained.
+    pub declined: usize,
+    /// No outcome from the source. Never count this as a successful binding.
+    pub unreported: usize,
+}
+
 /// Actual operator entries and reader deliveries, never estimates.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Receipt {
@@ -98,6 +110,8 @@ pub struct Receipt {
     pub scans: usize,
     /// Streams offered a safe predicate. Pruning requires separate evidence.
     pub hinted_scans: usize,
+    /// These counters sum to hinted_scans, excluding unfiltered openings.
+    pub filter_bindings: FilterBindingCounts,
     /// Equality or Cartesian pairs before testing any ON residual.
     pub candidate_pairs: usize,
     /// Total number of fields requested across stream openings.

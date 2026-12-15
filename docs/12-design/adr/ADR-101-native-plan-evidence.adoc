@@ -51,7 +51,10 @@ telemetry. Absent evidence remains unknown.
 . *Account for actual work.* Join outcomes to planned occurrences. Separate
 native completion, result conversion and wire delivery. Reconcile attempts
 and charges durably. Keep lossy operational traces and physical provider
-metering separate. A hint alone proves no eliminated IO.
+metering separate. Record the source's binding outcome on each opened
+stream that received a hint. Treat silence as unknown. Attribute skipped
+work only to measured physical exclusions. A bound hint can still read
+every row.
 . *Execution evidence.* A host can require a durable start before binding
 and an acknowledged terminal before exposing success. Keep this port
 independent of the backing store. Fence the prior writer before declaring

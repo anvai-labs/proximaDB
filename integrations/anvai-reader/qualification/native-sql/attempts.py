@@ -11,7 +11,7 @@ from uuid import UUID
 from psycopg import pq
 
 from controls import toggle
-from evidence import route
+from evidence import route, valid_bindings
 from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
@@ -33,13 +33,19 @@ def verify(data, prior, receipts, sql_digest):
     """One serial control pass, with all prior committed rows immutable."""
     require(data[:len(prior)] == prior, "prior history changed")
     require(len(data) == len(prior) + 8, "incorrect event count")
+    # This fixture uses one authenticated principal for the entire run, including
+    # both processes. A matched start/end pair alone cannot prove continuity.
+    principal = data[0][1]
+    require(type(principal) is bytes and len(principal) == 32
+            and all(type(row[1]) is bytes and row[1] == principal for row in data),
+            "fixture owner changed")
     seen = {row[2] for row in prior}
     converted = []
     for i, mode in enumerate(["select", "analyze", "denied", "select"]):
         pos = len(prior) + i * 2
         first, last = data[pos:pos + 2]
         seq, owner, key, step, start, _ = first
-        require(seq == pos + 1 and len(owner) == 32 and step == 0, "invalid start")
+        require(seq == pos + 1 and step == 0, "invalid start")
         require(last[:4] == (seq + 1, owner, key, 1), "invalid terminal")
         require(key not in seen, "reused attempt")
         seen.add(key)
@@ -51,18 +57,21 @@ def verify(data, prior, receipts, sql_digest):
                     "wrong denial")
         else:
             require(set(finish) == {"event", "rows", "scans", "rows_read",
-                                    "peak_reserved", "elapsed_us"}, "unexpected fields")
+                                    "peak_reserved", "elapsed_us", "filter_bindings"},
+                    "unexpected fields")
             require(finish["event"] == "converted" and finish["rows"] == 4
                     and finish["scans"] == 1, "wrong actuals")
-            require(all(type(v) is int and v >= 0 for k, v in finish.items() if k != "event"),
-                    "invalid actuals")
+            require(all(type(v) is int and v >= 0 for k, v in finish.items()
+                        if k not in ("event", "filter_bindings")), "invalid actuals")
+            require(valid_bindings(finish["filter_bindings"], 1)
+                    and finish["filter_bindings"]["bound"] == 1, "expected one bound filter")
             converted.append((str(UUID(bytes=key)), finish))
     require(len(receipts) == len(converted), "missing or duplicate completion")
     for (identifier, finish), row in zip(converted, receipts):
         require(route({"rc": 0, "evidence": [row]}) == "native", "invalid receipt")
         require(row.get("attempt_id") == identifier and row.get("sql") == sql_digest,
                 "unrelated completion")
-        for field in ("scans", "rows_read", "peak_reserved"):
+        for field in ("scans", "rows_read", "peak_reserved", "filter_bindings"):
             require(row["receipt"][field] == finish[field], "counter drift")
 
 
