@@ -140,6 +140,49 @@ async fn legacy_select_preserves_aliases_and_applies_bound_limits_e2e() {
         .await
         .expect("bound LIMIT 0");
     assert!(rows.is_empty());
+
+    let sql = "SELECT id FROM menu_items ORDER BY id LIMIT +1";
+    let messages = client
+        .simple_query(sql)
+        .await
+        .expect("simple SELECT with signed LIMIT");
+    let ids: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [Some("1")]);
+
+    let row = client
+        .query_one(sql, &[])
+        .await
+        .expect("extended SELECT with signed LIMIT");
+    assert_eq!(row.columns()[0].name(), "id");
+    assert_eq!(*row.columns()[0].type_(), tokio_postgres::types::Type::INT4);
+    assert_eq!(row.get::<_, i32>(0), 1);
+
+    let prepared = client
+        .prepare("SELECT id FROM menu_items ORDER BY id LIMIT +$1")
+        .await
+        .expect("prepare inferred signed LIMIT parameter");
+    assert_eq!(prepared.params(), &[tokio_postgres::types::Type::INT8]);
+    let row = client
+        .query_one(&prepared, &[&1_i64])
+        .await
+        .expect("bound signed LIMIT 1");
+    assert_eq!(row.get::<_, i32>(0), 1);
+    let rows = client
+        .query(&prepared, &[&None::<i64>])
+        .await
+        .expect("bound signed LIMIT NULL");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

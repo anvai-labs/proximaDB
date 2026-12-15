@@ -6,7 +6,7 @@ use anyhow::Result;
 use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderByKind, OrderBySort, Query, Select,
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor,
-    Value, WildcardAdditionalOptions, visit_expressions,
+    UnaryOperator, Value, WildcardAdditionalOptions, visit_expressions,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -362,16 +362,22 @@ impl LegacySelect {
 
     /// Resolve LIMIT at execution, after Bind has substituted parameters.
     pub(super) fn limit(&self) -> Result<Option<usize>, LegacySelectUnsupported> {
-        let Some(Expr::Value(value)) = &self.limit else {
-            return if self.limit.is_none() {
-                Ok(None)
-            } else {
-                Err(LegacySelectUnsupported("this LIMIT expression"))
-            };
+        let Some(expression) = &self.limit else {
+            return Ok(None);
+        };
+        let expression = match expression {
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => expr.as_ref(),
+            expression => expression,
+        };
+        let Expr::Value(value) = expression else {
+            return Err(LegacySelectUnsupported("this LIMIT expression"));
         };
         let rows = match &value.value {
-            Value::Null => return Ok(None),
             Value::Number(number, _) => number.to_string(),
+            Value::Null => return Ok(None),
             Value::SingleQuotedString(number) => number.trim().to_owned(),
             _ => return Err(LegacySelectUnsupported("this LIMIT expression")),
         };
@@ -411,6 +417,28 @@ mod tests {
         assert_eq!(
             LegacySelect::parse("SELECT * FROM t LIMIT '2'")?.limit()?,
             Some(2)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT +1")?.limit()?,
+            Some(1)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT +'1'")?.limit()?,
+            Some(1)
+        );
+        assert_eq!(
+            LegacySelect::parse("SELECT * FROM t LIMIT +NULL")?.limit()?,
+            None
+        );
+        assert!(
+            LegacySelect::parse("SELECT * FROM t LIMIT -1")?
+                .limit()
+                .is_err()
+        );
+        assert!(
+            LegacySelect::parse("SELECT * FROM t LIMIT +id")?
+                .limit()
+                .is_err()
         );
         assert_eq!(
             LegacySelect::parse("SELECT * FROM t ORDER BY id -- LIMIT 1")?.limit()?,

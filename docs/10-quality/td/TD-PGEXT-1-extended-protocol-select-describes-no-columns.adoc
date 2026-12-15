@@ -442,7 +442,8 @@ Resolve catalog column types through the same DML service for Describe and
 Execute, and use the SQL alias for each output label. Preserve source-column
 resolution for a plain point lookup. A bound integer LIMIT is applied before
 reporting rows to the client, with the final truncation shared by ordinary
-SELECT and a paged portal after any required sort.
+SELECT and a paged portal after any required sort. An integer LIMIT can include
+a leading plus sign.
 
 The legacy reader returns `0A000` for a computed projection, OFFSET, FETCH,
 or an ANY/ALL predicate when the typed route has declined or is unavailable.
