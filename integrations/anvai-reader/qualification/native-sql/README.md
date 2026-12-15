@@ -405,11 +405,13 @@ node gets cleaned up after either success or failure.
     tools=$PGDATALAKE/scripts/perf/published_inventory
     trial=$run/garage-sql
     mkdir "$trial"
-    "$py" -m pip install -r "$tools/requirements.txt"
+    python3.12 -m venv "$trial/publisher-venv"
+    publisher_py=$trial/publisher-venv/bin/python
+    "$publisher_py" -m pip install -r "$tools/requirements.txt"
     cd "$tools"
-    docker pull "$("$py" -c 'from garage_fixture import IMAGE; print(IMAGE)')"
-    "$py" garage_fixture.py start "$trial/garage"
-    trap '"$py" "$tools/garage_fixture.py" stop "$trial/garage"' EXIT
+    docker pull "$("$publisher_py" -c 'from garage_fixture import IMAGE; print(IMAGE)')"
+    "$publisher_py" garage_fixture.py start "$trial/garage"
+    trap '"$publisher_py" "$tools/garage_fixture.py" stop "$trial/garage"' EXIT
     for sf in 1 10; do
         metadata=$("$py" - "$run/tpcds/sf$sf-bindings.json" <<'PY'
 import json, sys
@@ -422,7 +424,7 @@ print(unquote(uri.path))
 PY
         )
         PYTHONPATH="$tools${PYTHONPATH:+:$PYTHONPATH}" \
-            "$py" "$qualification/garage_publish.py" "$metadata" \
+            "$publisher_py" "$qualification/garage_publish.py" "$metadata" \
             "$trial/layout-${sf}a" "$trial/garage/client.json" "$sf"
         "$py" "$qualification/garage_pg.py" "$run/tpcds" "$trial" \
             "$binary" "$STOCK19" "$trial/measure-$sf" "$sf"
