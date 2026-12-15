@@ -288,6 +288,7 @@ async fn assert_records_readable(
             "{phase}: point read for {id} returned the wrong record: {body}"
         );
     }
+
     Ok(())
 }
 
@@ -386,6 +387,60 @@ async fn perbatch_fsync_survives_sigkill_rpo_zero() -> anyhow::Result<()> {
     )
     .await?;
 
+    restarted.graceful()?;
+    Ok(())
+}
+
+/// Collection creation seeds a count, but flush can persist the data and
+/// update storage bytes without observing the live cardinality (#1527).
+#[tokio::test]
+async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = format!("file://{}", temp.path().join("storage").display());
+    let data = temp.path().join("server_data");
+    let config = temp.path().join("server.toml");
+    let collection = "flushed_count";
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    create_collection(&server.base_url, collection).await?;
+    insert_batch(
+        &server.base_url,
+        collection,
+        0,
+        &[("flushed-0".to_string(), vec![0.5; 8])],
+    )
+    .await?;
+    server.graceful()?;
+
+    let restarted = ServerProcess::start(&root, &data, &config).await?;
+    let base = &restarted.base_url;
+    assert_records_readable(base, collection, "post-drain restart", &["flushed-0"]).await?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let details: Value = client
+        .get(format!("{base}/api/v2/collections/{collection}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let list: Value = client
+        .get(format!("{base}/api/v2/collections?include_stats=true"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let listed_count = list["collections"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["name"].as_str() == Some(collection))
+        })
+        .and_then(|row| row.get("record_count"));
+    assert_eq!(details["stats"].get("record_count"), Some(&Value::Null));
+    assert_eq!(listed_count, Some(&Value::Null));
     restarted.graceful()?;
     Ok(())
 }
