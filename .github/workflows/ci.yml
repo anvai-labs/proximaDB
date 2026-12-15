@@ -823,6 +823,7 @@ jobs:
               - 'src/query/**'
               - 'src/network/**'
               - 'src/services/dml/**'
+              - 'src/cluster/partition_lease.rs'
               - 'src/services/atomic_txn.rs'
               - 'src/services/canonical_wal.rs'
               - 'src/services/oltp_gate.rs'
