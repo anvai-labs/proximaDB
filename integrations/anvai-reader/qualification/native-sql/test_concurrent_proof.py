@@ -86,6 +86,21 @@ class OverlapTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory"):
             self.check(self.data)
 
+    def test_grants_must_cover_all_reader_pulls(self):
+        for receipt in self.data[1]:
+            receipt["receipt"]["rows_read"] = 65_537
+        for i in (2, 3):
+            row = self.data[0][i]
+            terminal = dict(json.loads(row[4]), rows_read=65_537)
+            self.data[0][i] = (*row[:4], json.dumps(terminal), row[5])
+        for m in self.data[2]:
+            m["grants"] = 139
+        verify(*self.data, "query", 1, 65_537, 15)
+        for m in self.data[2]:
+            m["grants"] = 137
+        with self.assertRaises(ValueError):
+            verify(*self.data, "query", 1, 65_537, 15)
+
     def test_distinct_principals_are_bound_to_their_own_runs_and_revocation(self):
         from concurrent_proof import owner, verify_principals
 
@@ -136,6 +151,7 @@ class OverlapTest(unittest.TestCase):
         for change in (
             lambda j, r, m: m[0].update(slot=1),
             lambda j, r, m: m[0].update(ranges=15),
+            lambda j, r, m: m[1].update(grants=11),
             lambda j, r, m: m[1].update(slot=0),
             lambda j, r, m: m[1].update(slot=True),
             lambda j, r, m: m[1].update(ranges=29),

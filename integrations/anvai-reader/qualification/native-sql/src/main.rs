@@ -96,12 +96,14 @@ impl PublishedHost for Lab {
         Ok(source.source.clone())
     }
 
-    fn limits(&self, _: &OwnedPortIdentity) -> Limits {
-        let live = self.grant.live.clone();
+    fn limits(&self, who: &OwnedPortIdentity) -> Limits {
+        // Conversion and post-journal checks outlive the last reader pull.
+        let grant = self.grant.clone();
+        let subject = who.subject.clone().unwrap_or_default();
         Limits {
             max_bytes: 12usize << 30,
             max_rows: 2_000_000,
-            cancelled: Arc::new(move || !live.load(Ordering::Acquire)),
+            cancelled: Arc::new(move || !grant.allows(&subject)),
         }
     }
 
@@ -322,7 +324,7 @@ async fn main() -> Result<()> {
             .await
         }
         _ => bail!(
-            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT"
+            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT (use --garage-pair with --scan-coverage for two subjects)"
         ),
     }
 }

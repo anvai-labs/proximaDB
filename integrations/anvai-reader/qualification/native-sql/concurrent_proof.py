@@ -18,6 +18,16 @@ from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
 
 
+def check_grants(samples, rows):
+    # This pin uses Arrow's default 1,024-row Parquet batches. Seven admission
+    # checks, then two per pull including EOF. File tails can add pulls.
+    minimum = 9 + 2 * ((rows + 1023) // 1024)
+    checks = samples[0]["grants"]
+    require(checks >= minimum and checks % 2 == 1
+            and all(m["grants"] == checks for m in samples),
+            "grant checks do not cover identical full scans")
+
+
 def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset, owners):
     # Both starts must commit before either terminal. Never infer overlap
     # from two client processes or require their completions in launch order.
@@ -57,15 +67,14 @@ def check_pair(journal, receipts, meters, sql, scale, rows, metadata, *, offset,
         runs.remove(run)
         check_runs(event, samples, [run], expected)
         check_conversion(identifier, terminals.pop(identifier), event, 1)
-        # The pinned S3 path has seven admission checks and two checks
-        # per pull, including EOF. Require at least one nonempty pull.
-        require(event["receipt"]["rows_read"] == rows and meter["grants"] >= 11
+        require(event["receipt"]["rows_read"] == rows
                 and meter["resolutions"] == 1
                 and meter["ranges"] - meter["open_ranges"] >= files
                 and meter["open_whole"] in (0, files) and meter["open_ranges"] >= 2
                 and meter["open_whole"] == meter["whole"]
                 and meter["open_whole"] + meter["open_ranges"] == metadata,
                 "incomplete scan or missing independent validation")
+    check_grants(meters, rows)
     return files
 
 
@@ -132,8 +141,9 @@ def verify_principals(journal, receipts, meters, sql, scale, rows, metadata):
         check_sql(sql, event)
         check_conversion(str(UUID(bytes=journal[seq][2])), json.loads(journal[seq+1][4]), event, 1)
         check_runs(event, [meter], [i+1], drained(None, groups, 0))
-        require(event["receipt"]["rows_read"] == rows and meter["grants"] >= 11
+        require(event["receipt"]["rows_read"] == rows
                 and meter["resolutions"] == 1, "missing independent validation")
+    check_grants(samples, rows)
     first = samples[0]
     require(first["open_whole"] == first["whole"] == files and first["open_ranges"] == 2
             and first["ranges"] > metadata and first["fill"] == 1 and first["hit"] == 0,

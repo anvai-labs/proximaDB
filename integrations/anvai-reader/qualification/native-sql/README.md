@@ -607,7 +607,10 @@ scope digest. Either subject can start or finish first.
 Prime the fragmented layout with one full aggregate from `postgres`.
 Require cold manifest and data reads. Next run that aggregate concurrently
 under `postgres` and `reader_peer`. Both must hit the inventory and perform
-only the expected validation requests. The peer has had no prior read,
+only the expected validation requests. Require identical grant counts across full scans. For the pinned 1,024-row
+Parquet batch size, check at least seven admission checks plus two for
+every batch and two for EOF. File boundaries can add batches. A count
+alone cannot prove the timing of a callback. The peer has had no prior read,
 so its first warm scan is the control for shared physical reuse.
 
 After both concurrent conversions, open another peer connection and send the host
