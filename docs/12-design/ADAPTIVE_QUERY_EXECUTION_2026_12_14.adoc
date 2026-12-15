@@ -271,6 +271,47 @@ Int32/Int64 hint limits. Include DATE bounds, exact decimal scales,
 binary string order, NULLs, truncation, unsupported casts and corrupt
 statistics. A skipped page inside an already issued range saves no GET.
 
+=== Native execution attempts (Gate B, first increment)
+
+The published execution path has two entry points. SELECT and ANALYZE
+share one execution. Plain EXPLAIN and Describe stop before it. An
+attached link:../../src/query/execution/native_published/attempt.rs[attempt log]
+creates a fresh UUID for each dispatch. Reusing the same SQL or restoring
+a grant never reuses this ID. Preserve the provider ledger independently.
+
+....
+native dispatch -> persist start -> bind -> plan -> execute -> convert
+                       |              |       |        |          |
+                       |              +-------+--------+----------+--> failed
+                       |                                          |
+                       |                                          +--> converted
+                       |                                                 |
+                       +-- unmatched on fenced restart -> incomplete     +--> live check
+                                                                              |
+                                                               receipt -> transport
+....
+
+An enabled sink must acknowledge the start before binding. It must acknowledge
+the terminal before a successful return. Fail closed on either write error
+(SQLSTATE `58030`). A failure stores its phase and an allowlisted category.
+Conversion stores rows, scans, delivered reader rows, peak native reservation
+and compute time. An attempt interrupted after conversion can still lose the
+client or the independent receipt. Never re-execute or issue a replacement
+charge on recovery. A dropped future can leave a durable start until the
+writer is fenced and the database is reopened.
+
+The local host uses one SQLite transaction per event, an exclusive owner
+and a unique pair of attempt ID and step. The event sequence establishes
+local order. The owner digest covers tenant, stable tenant ID, subject and
+authentication class. It is private and does not authenticate the reader.
+An identical replay is inert. Cross-owner and contradictory writes fail.
+The server links converted attempts to its separate private receipts by
+UUID. Neither the engine nor the shared reader depends on SQLite. The
+existing conditional key store exposes point operations. The transactional
+ledger holds numeric counters. Neither currently provides ordered attempt
+history with an atomic restart reconciliation scan. Keep the local adapter
+isolated until the hosted storage and cost gates in TD-NPLAN-1 are proven.
+
 === Admission, feedback and rollback
 
 Start with one worker for small reads. Derive the upper bound from

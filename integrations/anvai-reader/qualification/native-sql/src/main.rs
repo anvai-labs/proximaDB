@@ -1,17 +1,19 @@
 //! Loopback-only, single-client test host. A fresh catalog and empty data
 //! directory are created for each run. This is never a deployment profile.
+mod attempt_log;
 mod garage_input;
 mod local_input;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, bail};
+use attempt_log::Journal;
 use local_input::load;
 use proximadb::{
     core::{Config, config::StorageLocation},
     database::ProximaDB,
     datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt},
-    query::execution::native_published::{BindingError, PublishedHost},
+    query::execution::native_published::{BindingError, NativeAttemptLog, PublishedHost},
 };
 use proximadb_catalog::CatalogTableSchema;
 use proximadb_runtime::OwnedPortIdentity;
@@ -36,6 +38,7 @@ struct Enrollment {
 }
 
 struct Lab {
+    journal: Option<Journal>,
     inputs: BTreeMap<String, Enrollment>,
     live: Arc<AtomicBool>,
     report: Mutex<File>,
@@ -79,13 +82,36 @@ impl PublishedHost for Lab {
         }
     }
 
+    fn attempt_log(&self) -> Option<&dyn NativeAttemptLog> {
+        self.journal.as_ref().map(|log| log as _)
+    }
+
+    fn completed_attempt(
+        &self,
+        _: &OwnedPortIdentity,
+        id: uuid::Uuid,
+        digest: [u8; 32],
+        r: &Receipt,
+    ) {
+        self.save_receipt(digest, r, Some(id));
+    }
+
     fn completed(&self, _: &OwnedPortIdentity, digest: [u8; 32], r: &Receipt) {
+        self.save_receipt(digest, r, None);
+    }
+}
+
+impl Lab {
+    fn save_receipt(&self, digest: [u8; 32], r: &Receipt, id: Option<uuid::Uuid>) {
         use std::fmt::Write as _;
         let mut sql = String::with_capacity(64);
         for b in digest {
             let _ = write!(&mut sql, "{b:02x}");
         }
-        let row = json!({"route":"native","backend":"ProximaDB","sql":sql,"receipt":r});
+        let mut row = json!({"route":"native","backend":"ProximaDB","sql":sql,"receipt":r});
+        if let Some(id) = id {
+            row["attempt_id"] = json!(id);
+        }
         let saved = self
             .report
             .lock()
@@ -133,11 +159,18 @@ async fn explain(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn serve(pins: &Path, output: &Path, ports: [u16; 4], garage: bool) -> Result<()> {
+async fn serve(
+    pins: &Path,
+    output: &Path,
+    ports: [u16; 4],
+    garage: bool,
+    journal: Option<Journal>,
+) -> Result<()> {
     let temp = tempfile::tempdir_in(".")?;
     let tmp = temp.path().canonicalize()?;
     let live = Arc::new(AtomicBool::new(true));
     let host = Arc::new(Lab {
+        journal,
         inputs: if garage {
             garage_input::load(pins, output, live.clone())?
         } else {
@@ -206,18 +239,22 @@ async fn main() -> Result<()> {
         Some((mode, rest)) if mode == "--garage" => (true, rest),
         _ => (false, args.as_slice()),
     };
+    let (attempts, args) = match args {
+        [flag, db, rest @ ..] if flag == "--attempts" => (Some(Path::new(db)), rest),
+        _ => (None, args),
+    };
     match args {
-        [mode, pins] if mode == "--plan" && !garage => explain(Path::new(pins)).await,
+        [mode, pins] if mode == "--plan" && !garage && attempts.is_none() => {
+            explain(Path::new(pins)).await
+        }
         [pins, report, pg, rest, grpc, flight] => {
             let port = |value: &str| value.parse::<u16>().context("invalid port");
-            serve(
-                Path::new(pins),
-                Path::new(report),
-                [port(pg)?, port(rest)?, port(grpc)?, port(flight)?],
-                garage,
-            )
-            .await
+            let ports = [port(pg)?, port(rest)?, port(grpc)?, port(flight)?];
+            let journal = attempts.map(Journal::open).transpose()?;
+            serve(Path::new(pins), Path::new(report), ports, garage, journal).await
         }
-        _ => bail!("expected --plan PINS or [--garage] PINS RECEIPTS PG REST GRPC FLIGHT"),
+        _ => bail!(
+            "expected --plan PINS or [--garage] [--attempts DB] PINS RECEIPTS PG REST GRPC FLIGHT"
+        ),
     }
 }

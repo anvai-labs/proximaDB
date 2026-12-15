@@ -16,6 +16,7 @@ on:
       - 'src/query/execution/datafusion_engine.rs'
       - 'src/query/execution/mod.rs'
       - 'src/query/execution/native_published.rs'
+      - 'src/query/execution/native_published/**'
       - 'src/network/postgres/protocol/bind_shape.rs'
       - 'scripts/bench/sql_corpus*'
       - 'scripts/bench/test_sql_corpus.py'

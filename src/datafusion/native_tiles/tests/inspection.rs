@@ -22,9 +22,14 @@ struct Host {
     input: Arc<Source>,
     cancelled: AtomicBool,
     complete: AtomicUsize,
+    log: Option<TestJournal>,
 }
 
 impl PublishedHost for Host {
+    fn attempt_log(&self) -> Option<&dyn NativeAttemptLog> {
+        self.log.as_ref().map(|log| log as _)
+    }
+
     fn bind(
         &self,
         who: &OwnedPortIdentity,
@@ -152,4 +157,181 @@ async fn inspection_binds_each_time_and_analyze_completes_once() {
             .is_err()
     );
     assert_eq!(host.complete.load(Ordering::SeqCst), 1);
+}
+
+use crate::query::execution::native_published::{
+    AttemptFailure, AttemptStage, AttemptWriteError, NativeAttemptEvent, NativeAttemptLog,
+};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Default)]
+struct TestJournal {
+    records: Mutex<Vec<(Uuid, NativeAttemptEvent)>>,
+    reject: AtomicUsize,
+    cancel_on_conversion: Option<Arc<AtomicBool>>,
+}
+
+#[async_trait::async_trait]
+impl NativeAttemptLog for TestJournal {
+    async fn record(
+        &self,
+        _: &OwnedPortIdentity,
+        id: Uuid,
+        event: NativeAttemptEvent,
+    ) -> Result<(), AttemptWriteError> {
+        let mut records = self.records.lock().unwrap();
+        if self.reject.load(Ordering::SeqCst) == records.len() + 1 {
+            return Err(AttemptWriteError);
+        }
+        if matches!(event, NativeAttemptEvent::Converted { .. })
+            && let Some(flag) = &self.cancel_on_conversion
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        records.push((id, event));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn journal_failure_never_admits_or_completes_an_unrecorded_read() {
+    let host = Arc::new(Host {
+        log: Some(TestJournal::default()),
+        ..Default::default()
+    });
+    let log = host.log.as_ref().unwrap();
+    let submit = |analyze| {
+        inspect(
+            host.clone(),
+            "SELECT k FROM t WHERE k = 2",
+            HashMap::from([("t".into(), enrolled())]),
+            PortIdentity::for_tenant("authorized").into_owned(),
+            ExecutionControls::default(),
+            Instant::now(),
+            analyze,
+        )
+    };
+    log.reject.store(1, Ordering::SeqCst);
+    submit(false).await.unwrap();
+    assert!(submit(true).await.err().unwrap().starts_with("58030: "));
+    assert_eq!(host.input.opens.load(Ordering::SeqCst), 0);
+    log.reject.store(2, Ordering::SeqCst);
+    assert!(submit(true).await.err().unwrap().starts_with("58030: "));
+    assert_eq!(host.input.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(host.complete.load(Ordering::SeqCst), 0);
+    log.reject.store(0, Ordering::SeqCst);
+    submit(true).await.unwrap();
+    assert_eq!(host.complete.load(Ordering::SeqCst), 1);
+    let records = log.records.lock().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_ne!(records[0].0, records[1].0);
+    assert_eq!(records[1].0, records[2].0);
+    assert!(matches!(
+        records[2].1,
+        NativeAttemptEvent::Converted {
+            rows: 2,
+            scans: 1,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn attempts_reconcile_binding_cancellation_planning_and_budget_failures() {
+    use crate::query::execution::native_published::execute;
+    let host = Arc::new(Host {
+        log: Some(TestJournal::default()),
+        ..Default::default()
+    });
+    for (tenant, sql, controls, stage, reason) in [
+        (
+            "other",
+            "SELECT k FROM t",
+            ExecutionControls::default(),
+            AttemptStage::Binding,
+            AttemptFailure::Denied,
+        ),
+        (
+            "authorized",
+            "SELECT k FROM t",
+            ExecutionControls {
+                cancellation_flag: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            },
+            AttemptStage::Binding,
+            AttemptFailure::Cancelled,
+        ),
+        (
+            "authorized",
+            "SELECT missing_column FROM t",
+            ExecutionControls::default(),
+            AttemptStage::Planning,
+            AttemptFailure::Other,
+        ),
+        (
+            "authorized",
+            "SELECT k FROM t",
+            ExecutionControls {
+                max_rows: Some(1),
+                ..Default::default()
+            },
+            AttemptStage::Execution,
+            AttemptFailure::Budget,
+        ),
+    ] {
+        let result = execute(
+            host.clone(),
+            sql,
+            HashMap::from([("t".into(), enrolled())]),
+            PortIdentity::for_tenant(tenant).into_owned(),
+            controls,
+            Instant::now(),
+        )
+        .await;
+        assert!(result.is_err());
+        let records = host.log.as_ref().unwrap().records.lock().unwrap();
+        let pair = &records[records.len() - 2..];
+        assert_eq!(pair[0].0, pair[1].0);
+        assert!(matches!(pair[0].1, NativeAttemptEvent::Started { .. }));
+        assert!(
+            matches!(pair[1].1, NativeAttemptEvent::Failed {stage:s,reason:r,..} if stage==s && reason==r),
+            "{:?}",
+            pair[1]
+        );
+    }
+    assert_eq!(host.complete.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancellation_during_journal_commit_withholds_success_after_conversion() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(Host {
+        log: Some(TestJournal {
+            cancel_on_conversion: Some(flag.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let result = inspect(
+        host.clone(),
+        "SELECT k FROM t WHERE k = 2",
+        HashMap::from([("t".into(), enrolled())]),
+        PortIdentity::for_tenant("authorized").into_owned(),
+        ExecutionControls {
+            cancellation_flag: Some(flag),
+            ..Default::default()
+        },
+        Instant::now(),
+        true,
+    )
+    .await;
+    assert!(result.err().unwrap().starts_with("57014: "));
+    assert_eq!(host.complete.load(Ordering::SeqCst), 0);
+    let records = host.log.as_ref().unwrap().records.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(matches!(
+        records[1].1,
+        NativeAttemptEvent::Converted { rows: 2, .. }
+    ));
 }

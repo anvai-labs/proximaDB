@@ -4,10 +4,16 @@
 //! host. The host authorizes the entire binding again for every statement.
 //! No table, grant, result or execution plan lives in the task local.
 
+mod attempt;
+pub use attempt::{
+    AttemptFailure, AttemptMode, AttemptStage, AttemptWriteError, NativeAttemptEvent,
+    NativeAttemptLog,
+};
+
 use super::datafusion_engine::constant_select::DataFusionSqlError;
 use super::datafusion_engine::{arrow_type_to_proxima, record_batches_to_pipeline_result};
 use super::engine::{ExecutionControls, ExecutionPipelineResult};
-use crate::datafusion::native_tiles::{BoundInput, Limits, NativeQuery, Receipt};
+use crate::datafusion::native_tiles::{BoundInput, Limits, NativeQuery, PlanProfile, Receipt};
 use crate::services::ddl::pinned_external::PinnedExternalFormat;
 use proximadb_catalog::CatalogTableSchema;
 use proximadb_runtime::OwnedPortIdentity;
@@ -28,6 +34,21 @@ pub trait PublishedHost: Send + Sync {
     ) -> Result<Arc<dyn BoundInput>, BindingError>;
     /// Apply the deployment and tenant quotas to this statement.
     fn limits(&self, identity: &OwnedPortIdentity) -> Limits;
+    /// Opt in per server. An enabled sink must acknowledge both writes.
+    fn attempt_log(&self) -> Option<&dyn NativeAttemptLog> {
+        None
+    }
+    /// Preserve the private attempt ID when a host links its existing
+    /// completion receipt to the journal. Called instead of `completed`.
+    fn completed_attempt(
+        &self,
+        identity: &OwnedPortIdentity,
+        _id: uuid::Uuid,
+        sql_digest: [u8; 32],
+        receipt: &Receipt,
+    ) {
+        self.completed(identity, sql_digest, receipt);
+    }
     /// Called only after successful native execution. Host diagnostics
     /// must stay separate from billable provider traffic.
     /// The digest covers the actual dispatched SQL after trimming whitespace
@@ -78,13 +99,32 @@ struct Actual {
     receipt: Receipt,
 }
 
-struct Prepared<'a> {
+struct Prepared {
     query: NativeQuery,
+    controls: ExecutionControls,
+    limits: Limits,
+    start: Instant,
+}
+
+impl Prepared {
+    fn profile(&self) -> Result<PlanProfile, String> {
+        let profile = self
+            .query
+            .profile_typed()
+            .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
+        self.controls.check_cancelled().map_err(|e| e.to_string())?;
+        if (self.limits.cancelled)() {
+            return Err("57014: published plan inspection cancelled".into());
+        }
+        Ok(profile)
+    }
+}
+
+struct PublishedStatement<'a> {
     host: Host,
     sql: &'a str,
     identity: OwnedPortIdentity,
     controls: ExecutionControls,
-    limits: Limits,
     start: Instant,
 }
 
@@ -96,8 +136,16 @@ pub(crate) async fn execute(
     controls: ExecutionControls,
     start: Instant,
 ) -> Result<(ExecutionPipelineResult, Vec<bool>), String> {
-    let request = prepare(host, sql, tables, identity, controls, start).await?;
-    let (rows, varchar, _) = run(request).await?;
+    let statement = PublishedStatement {
+        host,
+        sql,
+        identity,
+        controls,
+        start,
+    };
+    let (_, rows, varchar, _) = statement
+        .perform(tables, AttemptMode::Select, |_| Ok(()))
+        .await?;
     Ok((rows, varchar))
 }
 
@@ -110,22 +158,24 @@ pub(crate) async fn inspect(
     start: Instant,
     analyze: bool,
 ) -> Result<Inspection, String> {
-    let request = prepare(host, sql, tables, identity, controls, start).await?;
-    let plan = request
-        .query
-        .profile_typed()
-        .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
-    request
-        .controls
-        .check_cancelled()
-        .map_err(|e| e.to_string())?;
-    if (request.limits.cancelled)() {
-        return Err("57014: published plan inspection cancelled".into());
-    }
-    let actual = if analyze {
-        Some(run(request).await?.2)
+    let statement = PublishedStatement {
+        host,
+        sql,
+        identity,
+        controls,
+        start,
+    };
+    let (plan, actual) = if analyze {
+        let (plan, _, _, actual) = statement
+            .perform(tables, AttemptMode::Analyze, Prepared::profile)
+            .await?;
+        (plan, Some(actual))
     } else {
-        None
+        let mut stage = AttemptStage::Binding;
+        (
+            statement.prepare(tables, &mut stage).await?.profile()?,
+            None,
+        )
     };
     Ok(Inspection {
         compute_route: "Native(Published)",
@@ -135,75 +185,132 @@ pub(crate) async fn inspect(
     })
 }
 
-async fn prepare(
-    host: Host,
-    sql: &str,
-    tables: HashMap<String, CatalogTableSchema>,
-    identity: OwnedPortIdentity,
-    controls: ExecutionControls,
-    start: Instant,
-) -> Result<Prepared<'_>, String> {
-    let mut inputs = Vec::with_capacity(tables.len());
-    for (name, table) in tables {
-        controls.check_cancelled().map_err(|e| e.to_string())?;
-        let mut layouts = table
-            .storage_layouts
-            .iter()
-            .filter_map(PinnedExternalFormat::for_layout);
-        if layouts.next() != Some(PinnedExternalFormat::Iceberg) || layouts.next().is_some() {
-            return Err("native published SQL requires one pinned Iceberg layout per input".into());
+impl PublishedStatement<'_> {
+    // Both execution paths carry the same attempt across admission,
+    // planning and conversion. Plain inspection never enters this path.
+    async fn perform<T>(
+        &self,
+        tables: HashMap<String, CatalogTableSchema>,
+        mode: AttemptMode,
+        describe: fn(&Prepared) -> Result<T, String>,
+    ) -> Result<(T, ExecutionPipelineResult, Vec<bool>, Actual), String> {
+        let pending = match self.host.attempt_log() {
+            Some(sink) => Some(attempt::Pending::begin(sink, &self.identity, mode).await?),
+            None => None,
+        };
+        let mut stage = AttemptStage::Binding;
+        let mut after_commit = None;
+        let result: Result<_, String> = async {
+            let request = self.prepare(tables, &mut stage).await?;
+            let plan = describe(&request)?;
+            if pending.is_some() {
+                after_commit = Some(request.limits.cancelled.clone());
+            }
+            stage = AttemptStage::Execution;
+            let (rows, varchar, actual) = run(request, &mut stage).await?;
+            Ok((plan, rows, varchar, actual))
         }
-        let source = host
-            .bind(&identity, &name, &table)
-            .map_err(|err| err.to_string())?;
-        let fields = source.schema();
-        if fields.fields().len() != table.columns.len()
-            || fields
-                .fields()
+        .await;
+        let id = if let Some(pending) = pending {
+            let outcome = result
+                .as_ref()
+                .map(|(_, _, _, a)| a)
+                .map_err(String::as_str);
+            Some(pending.finish(stage, outcome).await?)
+        } else {
+            None
+        };
+        let output = result?;
+        // A durable terminal write can outlive the live grant or the
+        // client. Conversion happened, but no success may be delivered.
+        if after_commit.is_some_and(|cancelled| cancelled()) {
+            return Err("57014: published execution cancelled".into());
+        }
+        use sha2::{Digest, Sha256};
+        let normalized = self.sql.trim().trim_end_matches(';').trim_end();
+        let digest = Sha256::digest(normalized.as_bytes()).into();
+        let receipt = &output.3.receipt;
+        if let Some(id) = id {
+            self.host
+                .completed_attempt(&self.identity, id, digest, receipt);
+        } else {
+            self.host.completed(&self.identity, digest, receipt);
+        }
+        Ok(output)
+    }
+
+    async fn prepare(
+        &self,
+        tables: HashMap<String, CatalogTableSchema>,
+        stage: &mut AttemptStage,
+    ) -> Result<Prepared, String> {
+        let PublishedStatement {
+            host,
+            sql,
+            identity,
+            controls,
+            start,
+        } = self;
+        let mut inputs = Vec::with_capacity(tables.len());
+        for (name, table) in tables {
+            controls.check_cancelled().map_err(|e| e.to_string())?;
+            let mut layouts = table
+                .storage_layouts
                 .iter()
-                .zip(&table.columns)
-                .any(|(field, col)| {
-                    field.name() != &col.name
-                        || field.is_nullable() != col.nullable
-                        || arrow_type_to_proxima(field.data_type()) != col.data_type
-                        || &crate::datafusion::schema_inference::proxima_to_arrow_type(
-                            &col.data_type,
-                        ) != field.data_type()
-                })
-        {
-            return Err("enrolled schema differs from the catalog".to_string());
+                .filter_map(PinnedExternalFormat::for_layout);
+            if layouts.next() != Some(PinnedExternalFormat::Iceberg) || layouts.next().is_some() {
+                return Err(
+                    "native published SQL requires one pinned Iceberg layout per input".into(),
+                );
+            }
+            let source = host
+                .bind(identity, &name, &table)
+                .map_err(|err| err.to_string())?;
+            let fields = source.schema();
+            if fields.fields().len() != table.columns.len()
+                || fields
+                    .fields()
+                    .iter()
+                    .zip(&table.columns)
+                    .any(|(field, col)| {
+                        field.name() != &col.name
+                            || field.is_nullable() != col.nullable
+                            || arrow_type_to_proxima(field.data_type()) != col.data_type
+                            || &crate::datafusion::schema_inference::proxima_to_arrow_type(
+                                &col.data_type,
+                            ) != field.data_type()
+                    })
+            {
+                return Err("enrolled schema differs from the catalog".to_string());
+            }
+            inputs.push((name, source));
         }
-        inputs.push((name, source));
+        *stage = AttemptStage::Planning;
+        let mut limits = host.limits(identity);
+        if let Some(rows) = controls.max_rows {
+            limits.max_rows = limits.max_rows.min(rows);
+        }
+        let cancelled = limits.cancelled.clone();
+        let request = controls.clone();
+        limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
+        let query = NativeQuery::prepare_typed(sql, inputs, true)
+            .await
+            .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
+        Ok(Prepared {
+            query,
+            controls: controls.clone(),
+            limits,
+            start: *start,
+        })
     }
-    let mut limits = host.limits(&identity);
-    if let Some(rows) = controls.max_rows {
-        limits.max_rows = limits.max_rows.min(rows);
-    }
-    let cancelled = limits.cancelled.clone();
-    let request = controls.clone();
-    limits.cancelled = Arc::new(move || cancelled() || request.check_cancelled().is_err());
-    let query = NativeQuery::prepare_typed(sql, inputs, true)
-        .await
-        .map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
-    Ok(Prepared {
-        query,
-        host,
-        sql,
-        identity,
-        controls,
-        limits,
-        start,
-    })
 }
 
 async fn run(
-    request: Prepared<'_>,
+    request: Prepared,
+    stage: &mut AttemptStage,
 ) -> Result<(ExecutionPipelineResult, Vec<bool>, Actual), String> {
     let Prepared {
         mut query,
-        host,
-        sql,
-        identity,
         controls,
         limits,
         start,
@@ -220,6 +327,7 @@ async fn run(
     // reader noticed it before the next connection-level check.
     controls.check_cancelled().map_err(|e| e.to_string())?;
     let output = execution.map_err(|e| DataFusionSqlError::classify(&e).to_string())?;
+    *stage = AttemptStage::Conversion;
     let rows = if display.is_empty() {
         record_batches_to_pipeline_result(&schema, &output.batches)
     } else {
@@ -259,13 +367,6 @@ async fn run(
     crate::observability::io_trace::record_compute_ms(
         "Native",
         compute.elapsed().as_millis() as u64,
-    );
-    use sha2::{Digest, Sha256};
-    let normalized = sql.trim().trim_end_matches(';').trim_end();
-    host.completed(
-        &identity,
-        Sha256::digest(normalized.as_bytes()).into(),
-        &output.receipt,
     );
     let actual = Actual {
         rows: rows.rows.len(),
