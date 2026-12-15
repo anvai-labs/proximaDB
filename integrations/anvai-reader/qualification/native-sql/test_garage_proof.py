@@ -57,8 +57,22 @@ class GarageProofTest(unittest.TestCase):
                 terminal = {"event": "failed", "stage": "binding", "reason": "denied"}
             else:
                 event = copy.deepcopy(self.event)
+                runs = RUNS[key]
+                full = key in ("cold", "warm")
+                bound = 0 if full else len(runs)
                 event["attempt_id"] = str(uid)
-                meters = [dict(self.samples[0], run=k, attempt_id=str(uid)) for k in RUNS[key]]
+                event["receipt"].update(scans=len(runs), hinted_scans=bound,
+                                        rows_read=2880404 if full else 65536 * len(runs),
+                                        operators={"scan": len(runs)},
+                                        filter_bindings={"bound": bound, "declined": 0,
+                                                         "unreported": 0})
+                eof = drained(None, 49, 0) if full else drained((13, 1), 4, 3)
+                event["scan_coverage"] = [{"run": k, "eof": eof} for k in runs]
+                meters = [dict(self.samples[0], run=k, attempt_id=str(uid), hit=k-1,
+                               whole=int(k == 1), open_whole=int(k == 1),
+                               open_ranges=2 if k == 1 else 3,
+                               ranges=209 if k == 1 else (16 if full else 4)) for k in runs]
+                match_scans(event, meters, key, 1)
                 results.append({"key": key, "native": event, "meters": meters})
                 terminal = {k: event["receipt"][k] for k in (
                     "scans", "rows_read", "peak_reserved", "filter_bindings")}
@@ -66,11 +80,17 @@ class GarageProofTest(unittest.TestCase):
             for step, record in enumerate(({"event": "started", "mode": "select"}, terminal)):
                 data.append((len(data)+1, b"x"*32, uid.bytes, step, json.dumps(record), 10))
 
-        logs = {"receipts": [r["native"] for r in results],
-                "meters": [m for r in results for m in r["meters"]]}
+        logs = copy.deepcopy({"receipts": [r["native"] for r in results],
+                              "meters": [m for r in results for m in r["meters"]]})
         with patch("garage_proof.events", return_value=data), patch(
                 "garage_proof.lines", side_effect=logs.__getitem__):
             check_arm(host, results)
+            for record, field in ((logs["meters"][3], "run"),
+                                  (logs["receipts"][1]["receipt"], "rows_read")):
+                record[field] += 1
+                with self.assertRaisesRegex(ValueError, "late or altered evidence"):
+                    check_arm(host, results)
+                record[field] -= 1
             logs["meters"].append(logs["meters"][0])
             with self.assertRaises(ValueError):
                 check_arm(host, results)
