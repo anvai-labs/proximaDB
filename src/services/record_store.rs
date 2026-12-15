@@ -173,6 +173,18 @@ pub trait TableWalAppender: Send + Sync {
         ))
     }
 
+    /// Check the writer authority that also governs this appender. Volatile
+    /// appenders have no durable-volume owner to check.
+    fn ensure_writer_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Check whether the appender can supply current WAL positions and change
+    /// watermarks. A readable log can temporarily require recovery.
+    fn ensure_wal_readable(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Read every canonical WAL entry this appender has durably recorded, oldest first.
     /// The default returns nothing (appenders without a readable log opt out); the framed
     /// appender overrides it. Used by the CDC change-feed to surface row-level changes.
@@ -3115,6 +3127,7 @@ impl DirectWalTableRecordStore {
     /// Fail loudly when the change feed is asked for history the WAL no longer
     /// holds, instead of returning the retained suffix as if it were complete.
     fn ensure_history_retained(&self, since_lsn: u64) -> Result<()> {
+        self.wal_appender.ensure_wal_readable()?;
         let retained_from = self.wal_appender.retained_from();
         if retained_from > since_lsn.saturating_add(1) {
             return Err(crate::services::canonical_wal::WalHistoryTruncated {
@@ -3126,15 +3139,44 @@ impl DirectWalTableRecordStore {
         Ok(())
     }
 
-    /// Refuse when a durable commit could not be applied (see `poisoned`).
+    /// Refuse when WAL recovery must resolve an incomplete write.
     fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow!(
-                "relational record store is poisoned: a committed transaction could not be \
-                 applied in memory; restart the server to replay the WAL"
+                "relational record store is poisoned: restart the server to recover the WAL"
             ));
         }
         Ok(())
+    }
+
+    fn poison_incomplete_write(&self, error: anyhow::Error) -> anyhow::Error {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "WAL outcome or apply is incomplete; record store poisoned until replay"
+        );
+        crate::services::txn_staging::CommitOutcomeUnknown(format!("{error:#}")).into()
+    }
+
+    fn classify_wal_append_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::services::canonical_wal::WalAppendIndeterminate>()
+                .is_some()
+        }) {
+            self.poison_incomplete_write(error)
+        } else if error
+            .downcast_ref::<crate::services::writer_fence::WriterAuthorityLost>()
+            .is_some()
+            || error
+                .downcast_ref::<crate::services::canonical_wal::WalAppenderPoisoned>()
+                .is_some()
+        {
+            rejected_before_append(error)
+        } else {
+            error
+        }
     }
 
     /// Resolve the tenant scope key from an optional tenant context.
@@ -3246,6 +3288,11 @@ impl DirectWalTableRecordStore {
         storage_actions: Vec<(TableRecordMutationKind, ProximaRecord)>,
         lsns: Option<&[u64]>,
     ) -> Result<Vec<String>> {
+        if storage_actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_healthy()?;
+        self.wal_appender.ensure_writer_authority()?;
         // TD-110 Slice C: maintain the UNIQUE/PK index incrementally — but only
         // once it has been built (first `check_unique_conflict`). Until then the
         // lazy build captures these writes from current state, so skipping is
@@ -3345,6 +3392,8 @@ impl DirectWalTableRecordStore {
                 }
             }
         }
+        self.wal_appender.ensure_writer_authority()?;
+        self.ensure_healthy()?;
         Ok(record_ids)
     }
 
@@ -3691,19 +3740,22 @@ impl TableRecordStore for DirectWalTableRecordStore {
     /// so no truncation can slip between the capture and the pin. Falls back
     /// to the table's newest change for an appender that never truncates.
     async fn capture_snapshot_lsn(&self, collection_id: &str) -> Result<SnapshotLsn> {
+        self.ensure_healthy()?;
         let inflight = &self.inflight;
         let below_inflight = |head: u64| {
             inflight
                 .floor()
                 .map_or(head, |floor| head.min(floor.saturating_sub(1)))
         };
-        match self.wal_appender.pin_history(&below_inflight).await? {
-            Some((lsn, pin)) => Ok(SnapshotLsn {
+        let snapshot = match self.wal_appender.pin_history(&below_inflight).await? {
+            Some((lsn, pin)) => SnapshotLsn {
                 lsn,
                 pin: Some(pin),
-            }),
-            None => Ok(snapshot_lsn_from_change_feed(self, collection_id).await),
-        }
+            },
+            None => snapshot_lsn_from_change_feed(self, collection_id).await,
+        };
+        self.ensure_healthy()?;
+        Ok(snapshot)
     }
 
     /// CDC change-feed over the canonical WAL: surface every RecordUpsert/RecordDelete for
@@ -3718,6 +3770,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // TD-OLAP-17 fast-path: skip the O(WAL) scan when the collection's
         // high-water hasn't advanced past `since_lsn` (no entry can satisfy
         // `sequence_number > since_lsn`). `None` ⇒ appender doesn't track ⇒ scan.
+        self.ensure_healthy()?;
         self.ensure_history_retained(since_lsn)?;
         if self.change_feed_is_empty(collection_id, since_lsn) {
             return Ok(Vec::new());
@@ -3726,6 +3779,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .wal_appender
             .read_entries_since(collection_id, since_lsn)
             .await?;
+        self.ensure_healthy()?;
         let mut out: Vec<ChangeRow> = entries
             .iter()
             .filter(|e| e.sequence_number > since_lsn)
@@ -3748,6 +3802,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // TD-OLAP-17 fast-path (tenant-agnostic): the collection high-water is a
         // sufficient condition for emptiness across ALL tenants — if no entry for
         // this collection exceeds `since_lsn`, the tenant filter cannot add any.
+        self.ensure_healthy()?;
         self.ensure_history_retained(since_lsn)?;
         if self.change_feed_is_empty(collection_id, since_lsn) {
             return Ok(Vec::new());
@@ -3756,6 +3811,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .wal_appender
             .read_entries_since(collection_id, since_lsn)
             .await?;
+        self.ensure_healthy()?;
         let want = tenant.filter(|t| !t.is_empty());
         let mut out: Vec<ChangeRow> = entries
             .iter()
@@ -3891,7 +3947,8 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let wal_entries = self
             .wal_appender
             .append_operations(operations, tenant_id)
-            .await?;
+            .await
+            .map_err(|error| self.classify_wal_append_error(error))?;
         // Defensive, not decorative: a future appender that reorders or coalesces
         // would make the positional mapping silently wrong — and a wrong LSN here
         // becomes a wrong truncation point later, i.e. data loss. Mismatched
@@ -3918,17 +3975,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 lsns.as_deref(),
             )
             .await
-            .map_err(|err| {
-                // Durable but only partly applied (indexes and the rest of the
-                // batch skipped): refuse to serve it, as `commit_atomic` does.
-                self.poisoned
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                tracing::error!(
-                    error = %format!("{err:#}"),
-                    "applying durable writes failed; record store poisoned until restart"
-                );
-                crate::services::txn_staging::CommitOutcomeUnknown(format!("{err:#}"))
-            })?;
+            .map_err(|error| self.poison_incomplete_write(error))?;
 
         let mut result = TableRecordWriteResult::success(record_ids);
         result.max_lsn = lsns.as_ref().and_then(|v| v.iter().max().copied());
@@ -3949,7 +3996,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         batches: Vec<StagedTableWrite>,
     ) -> Result<Vec<TableRecordWriteResult>> {
         self.ensure_healthy()?;
-        use crate::services::txn_staging::{CommitOutcomeUnknown, TxnSerializationConflict};
+        use crate::services::txn_staging::TxnSerializationConflict;
 
         struct PlannedBatch {
             table_schema: CatalogTableSchema,
@@ -4060,29 +4107,20 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let expected = operations.len();
         // Held until the batch is applied (TD-SEAM-12).
         let _inflight = self.reserve_inflight();
-        let entries = match self.wal_appender.append_operations_atomic(operations).await {
-            Ok(entries) => entries,
-            Err(err)
-                if err.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<crate::services::canonical_wal::WalAppendIndeterminate>()
-                        .is_some()
-                }) =>
-            {
-                return Err(CommitOutcomeUnknown(format!("{err:#}")).into());
-            }
-            Err(err) => return Err(err),
-        };
+        let entries = self
+            .wal_appender
+            .append_operations_atomic(operations)
+            .await
+            .map_err(|error| self.classify_wal_append_error(error))?;
 
         // Durable from here on: any failure is "outcome unknown", never a
         // plain error the client could read as "not committed".
         if entries.len() != expected {
-            return Err(CommitOutcomeUnknown(format!(
+            return Err(self.poison_incomplete_write(anyhow!(
                 "atomic append returned {} entries for {} operations",
                 entries.len(),
                 expected
-            ))
-            .into());
+            )));
         }
         let lsns: Vec<u64> = entries.iter().map(|entry| entry.sequence_number).collect();
         let mut results = Vec::with_capacity(planned.len());
@@ -4101,16 +4139,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                     Some(batch_lsns),
                 )
                 .await
-                .map_err(|err| {
-                    // Durable but only partly applied: refuse to serve it.
-                    self.poisoned
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::error!(
-                        error = %format!("{err:#}"),
-                        "applying a durable atomic commit failed; record store poisoned until restart"
-                    );
-                    CommitOutcomeUnknown(format!("{err:#}"))
-                })?;
+                .map_err(|error| self.poison_incomplete_write(error))?;
             results.push(TableRecordWriteResult::success(record_ids));
         }
         Ok(results)
@@ -5103,6 +5132,156 @@ mod tests {
                 .extend(entries.clone());
             Ok(entries)
         }
+    }
+
+    struct ApplyFenceWal {
+        inner: crate::services::canonical_wal::FramedTableWalAppender,
+        fence: Arc<crate::services::writer_fence::WriterFence>,
+        check_count: AtomicU64,
+        fence_on_check: u64,
+    }
+
+    #[async_trait]
+    impl TableWalAppender for ApplyFenceWal {
+        async fn append_operations(
+            &self,
+            operations: Vec<CanonicalOperation>,
+            tenant_id: Option<String>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            self.inner.append_operations(operations, tenant_id).await
+        }
+
+        async fn append_operations_atomic(
+            &self,
+            operations: Vec<(CanonicalOperation, Option<String>)>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            self.inner.append_operations_atomic(operations).await
+        }
+
+        fn ensure_writer_authority(&self) -> Result<()> {
+            if self.check_count.fetch_add(1, Ordering::SeqCst) + 1 == self.fence_on_check {
+                self.fence.mark_lost();
+            }
+            self.inner.ensure_writer_authority()
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_write_can_release_its_claim_after_definite_writer_refusal() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+        use crate::services::writer_fence::WriterFence;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("refused.wal");
+        let fence = Arc::new(WriterFence::default());
+        let wal = Arc::new(
+            FramedTableWalAppender::open(&path)
+                .await?
+                .with_writer_fence(fence.clone()),
+        );
+        let store = DirectWalTableRecordStore::new_partitioned(wal.clone());
+        fence.mark_lost();
+
+        let row = ProximaRecord {
+            oid: "account-1".into(),
+            ..Default::default()
+        };
+        let error = store
+            .write_mutations(
+                &CatalogTableSchema::new("accounts"),
+                vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    row,
+                )],
+                None,
+            )
+            .await
+            .expect_err("writer must refuse before append");
+        assert!(is_rejected_before_append(&error));
+        assert!(wal.read_entries().await?.is_empty());
+        store.ensure_healthy()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_and_atomic_commits_reject_lost_writer_authority_during_apply() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+        use crate::services::txn_staging::CommitOutcomeUnknown;
+        use crate::services::writer_fence::WriterFence;
+
+        for atomic in [false, true] {
+            for (fence_on_check, applied) in [(1, false), (2, true)] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("apply.wal");
+                let fence = Arc::new(WriterFence::default());
+                let wal = Arc::new(ApplyFenceWal {
+                    inner: FramedTableWalAppender::open(&path)
+                        .await?
+                        .with_writer_fence(fence.clone()),
+                    fence,
+                    check_count: AtomicU64::new(0),
+                    fence_on_check,
+                });
+                let storage = Arc::new(MemoryRecordStorage::default());
+                let store = DirectWalTableRecordStore::new(storage.clone(), wal);
+                let schema = CatalogTableSchema::new("accounts");
+                let row = ProximaRecord {
+                    oid: "account-1".into(),
+                    ..Default::default()
+                };
+                let key = RecordKey::from(&row);
+                let mutations = vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    row,
+                )];
+                let outcome = if atomic {
+                    store
+                        .commit_atomic(vec![StagedTableWrite {
+                            table_schema: schema,
+                            tenant_context: None,
+                            mutations,
+                        }])
+                        .await
+                        .map(|_| ())
+                } else {
+                    store
+                        .write_mutations(&schema, mutations, None)
+                        .await
+                        .map(|_| ())
+                };
+                let error = outcome.expect_err("lost authority must prevent acknowledgement");
+                assert!(error.downcast_ref::<CommitOutcomeUnknown>().is_some());
+                assert!(!is_rejected_before_append(&error));
+                assert!(store.ensure_healthy().is_err());
+                assert!(store.capture_snapshot_lsn("accounts").await.is_err());
+                assert!(store.read_changes_since("accounts", 0).await.is_err());
+                assert!(
+                    store
+                        .read_changes_since_scoped("accounts", None, 0)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(storage.get_record(&key).await?.is_some(), applied);
+
+                drop(store);
+                let reopened = FramedTableWalAppender::open(&path).await?;
+                let recovery = DirectWalTableRecordStore::new(
+                    Arc::new(MemoryRecordStorage::default()),
+                    Arc::new(reopened),
+                );
+                let entries = FramedTableWalAppender::read_entries_from_path(&path).await?;
+                assert_eq!(entries.len(), 1);
+                recovery.replay_wal_entries(entries).await?;
+                assert!(
+                    recovery
+                        .partition("", "accounts")
+                        .get_record(&key)
+                        .await?
+                        .is_some()
+                );
+            }
+        }
+        Ok(())
     }
 
     #[async_trait]

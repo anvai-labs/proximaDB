@@ -141,13 +141,15 @@ fn caused_by<E: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error
         .any(|cause| cause.downcast_ref::<E>().is_some())
 }
 
+pub(crate) fn is_commit_outcome_unknown(error: &anyhow::Error) -> bool {
+    caused_by::<CommitOutcomeUnknown>(error) || caused_by::<WalAppendIndeterminate>(error)
+}
+
 fn classify_commit_error(error: anyhow::Error, written_tables: &[String]) -> AtomicTxnError {
     // A poisoned appender refused BEFORE writing: nothing from this unit landed.
     if caused_by::<WalAppenderPoisoned>(&error) {
         AtomicTxnError::Commit(error)
-    } else if caused_by::<CommitOutcomeUnknown>(&error)
-        || caused_by::<WalAppendIndeterminate>(&error)
-    {
+    } else if is_commit_outcome_unknown(&error) {
         AtomicTxnError::OutcomeUnknown {
             reason: format!("{error:#}"),
             written_tables: written_tables.to_vec(),

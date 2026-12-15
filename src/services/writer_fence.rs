@@ -4,7 +4,8 @@
 //!
 //! When a replacement process wins a newer writer epoch for the same durable
 //! volume, the old process must stop acknowledging writes. Two mechanisms, both
-//! checked by the canonical WAL appender before every append:
+//! checked by the canonical WAL appender and the direct record store at
+//! append and apply boundaries:
 //!
 //! * **Lost flag** — set the moment the watchdog OBSERVES a newer epoch. One-way.
 //! * **Ownership lease** — when a durable volume is configured, a write is
@@ -41,6 +42,14 @@ pub struct WriterFence {
     lease_until_ms: AtomicU64,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriterAuthorityLost {
+    #[error("writer fenced by a newer epoch: another process owns this durable volume")]
+    NewerEpoch,
+    #[error("writer fenced: the durable-volume ownership lease expired")]
+    LeaseExpired,
+}
+
 impl WriterFence {
     /// The process-wide fence the server's epoch watchdog drives. Appenders use
     /// it unless a test injects its own.
@@ -73,24 +82,22 @@ impl WriterFence {
             .fetch_max(millis_since_origin(checked_at + lease), Ordering::SeqCst);
     }
 
-    fn lease_expired_at(&self, now: Instant) -> bool {
+    pub(crate) fn enforces_lease(&self) -> bool {
         self.lease_enforced.load(Ordering::SeqCst)
+    }
+
+    fn lease_expired_at(&self, now: Instant) -> bool {
+        self.enforces_lease()
             && millis_since_origin(now) > self.lease_until_ms.load(Ordering::SeqCst)
     }
 
     /// Fail when fenced or when the enforced lease has expired.
     pub fn ensure_owner(&self) -> anyhow::Result<()> {
         if self.is_lost() {
-            anyhow::bail!(
-                "writer fenced by a newer epoch: another process owns this durable volume; \
-                 refusing to make the write durable"
-            );
+            return Err(WriterAuthorityLost::NewerEpoch.into());
         }
         if self.lease_expired_at(Instant::now()) {
-            anyhow::bail!(
-                "writer fenced: the durable-volume ownership lease expired (no successful \
-                 epoch check within the lease); refusing to make the write durable"
-            );
+            return Err(WriterAuthorityLost::LeaseExpired.into());
         }
         Ok(())
     }

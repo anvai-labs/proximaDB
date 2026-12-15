@@ -67,9 +67,9 @@ impl std::fmt::Display for TxnSerializationConflict {
 
 impl std::error::Error for TxnSerializationConflict {}
 
-/// The commit record IS durable, but applying it to the in-memory state failed.
-/// The transaction will be visible after restart replay; the client must not
-/// assume either outcome. pgwire maps it to SQLSTATE `08007`.
+/// A commit may be durable even though the server could not finish applying
+/// or acknowledging it. Recovery determines the outcome. PgWire maps it to
+/// SQLSTATE `08007`.
 #[derive(Debug)]
 pub struct CommitOutcomeUnknown(pub String);
 
@@ -77,7 +77,7 @@ impl std::fmt::Display for CommitOutcomeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "transaction commit record is durable but applying it failed; outcome visible after restart: {}",
+            "transaction commit outcome is unknown; restart to recover the WAL: {}",
             self.0
         )
     }
