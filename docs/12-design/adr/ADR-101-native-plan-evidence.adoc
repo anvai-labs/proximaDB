@@ -52,6 +52,12 @@ telemetry. Absent evidence remains unknown.
 native completion, result conversion and wire delivery. Reconcile attempts
 and charges durably. Keep lossy operational traces and physical provider
 metering separate. A hint alone proves no eliminated IO.
+. *Execution evidence.* A host can require a durable start before binding
+and an acknowledged terminal before exposing success. Keep this port
+independent of the backing store. Fence the prior writer before declaring
+a missing terminal incomplete. A late event cannot overwrite that outcome.
+The qualification host uses a private local database. The production
+persistence and retention decision remains open.
 . *Bound adaptation.* Start at one partition. Prove disjoint splits, memory
 and IO admission, backpressure and exact results before increasing local
 parallelism. Evaluate learned choices in shadow mode with independent

@@ -197,6 +197,34 @@ literals. Keep it private. See the
 [plan evidence gates](../../../../docs/10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc)
 for durable attempts, per-node timings and policy evaluation.
 
+## Recover native execution attempts
+
+Run the following separate control with the same local SF1 bindings and
+fresh output. It starts the loopback host twice. Each process gets a
+new receipt stream and shares the same private attempt database.
+
+```sh
+"$py" attempts.py "$run/tpcds" "$run/attempt-controls" "$binary" "$STOCK19"
+```
+
+The host accepts `[--garage] [--attempts DB] PINS RECEIPTS PG REST GRPC FLIGHT`.
+Use an operator-owned directory on a local filesystem with reliable locking.
+Do not let a SQL client choose the database. Its contents include private
+timings and pseudonymous ownership. Do not publish the file. Keep this
+option off for timed comparisons unless every cell measures the same IO.
+
+One owner retains the SQLite writer lock. Each start precedes binding,
+and the outcome follows conversion or failure. On restart, unresolved
+starts receive one incomplete terminal. Recovery never emits a successful
+receipt. Denied access remains denied even after a previous conversion.
+The test matches successful receipt `attempt_id` fields to the private log,
+checks that two rejected queries remain separate and verifies prior rows
+survive restart. The plain EXPLAIN controls produce no execution entry.
+The database is append-only at the application layer. Retention and
+rotation are manual while the host is stopped. A write failure fails the
+request. Inspect failed and incomplete attempts before retrying.
+These controls establish neither client delivery nor billable usage.
+
 ## Distinguish a reference timeout from a native failure
 
 `oracle.py` preserves every reference attempt and exits unsuccessfully

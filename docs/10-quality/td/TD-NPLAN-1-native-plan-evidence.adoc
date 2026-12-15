@@ -103,6 +103,31 @@ hostless external route can still choose another executor. A strict
 require-native session setting and wider hosted policy coverage remain
 separate gates. Do not claim those from the qualification host.
 
+== Gate B implementation scope
+
+The link:../../../src/query/execution/native_published/attempt.rs[host port]
+covers SELECT and ANALYZE after explicit native dispatch. The opt-in
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#recover-native-execution-attempts[local qualification adapter]
+persists starts, conversions and classified failures. Exercise a restart,
+duplicate and conflicting events, simultaneous writers, a missing start,
+an interrupted write, a late terminal, access loss and restoration, a
+changed tenant or subject, budget failure and cancellation while recording
+the terminal. Plain plans must create no execution event. Compare the
+unaltered default controls before accepting the change.
+
+The remaining B work is independent of C.
+
+* Cover routing refusals before native dispatch, the private bound query
+and policy version, operator spans and revisions. Never recover these
+by guessing from a SQL digest or the public shape.
+* Correlate delivery and disconnect with durable outcomes after conversion.
+Give authorized operators a tenant-scoped lookup and diff. Define retention,
+admission under backpressure, recovery ownership and redaction for hosting.
+* Reconcile actual provider costs once under retries with ADR-100. A local
+journal is not an invoice or a replacement for the provider meter.
+* Roll back by omitting the adapter. Stop the local host before archiving
+the private database and its side files. Keep prior evidence read-only.
+
 == Pickup instructions
 
 . Read the tracker and the linked design. Fetch develop, check existing

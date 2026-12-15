@@ -648,6 +648,9 @@ proposes consistency, cost and recovery tests for shared deployments.
 The single-partition slice has an opt-in implementation. On a server
 with an enrolled host, published EXPLAIN can return a bounded redacted
 physical tree. ANALYZE adds aggregate actuals from one native execution.
+The link:../../integrations/anvai-reader/qualification/native-sql/README.md#recover-native-execution-attempts[local attempt journal]
+records a server-side outcome independently of the successful scan receipt.
+Shipping a hosted journal or deriving charges requires separate evidence.
 The scan partition target is one. UNION ALL can still advertise the sum
 of child partitions while the current scheduler drains inputs serially. Keep the
 distributed, adaptive and mixed-transaction proposals separate. The
