@@ -105,7 +105,12 @@ class LedgerTest(unittest.TestCase):
             "references": {"postgres": direct, "independent": answer},
         }
         records = [dict(base, key=f"pg103.{i:03}") for i in range(1, 104)]
+        records[0]["filter_bindings"] = dict(bound=1, declined=0, unreported=2)
         rows = rows_for_suite(records, "pg103", 10)
+        self.assertEqual(rows[0]["filter_bound"], 1)
+        self.assertEqual(rows[0]["filter_declined"], 0)
+        self.assertEqual(rows[0]["filter_unreported"], 2)
+        self.assertEqual(rows[1]["filter_bound"], "")
         self.assertEqual(rows[13]["template"], "14a")
         self.assertEqual(rows[14]["template"], "14b")
         self.assertEqual(rows[84]["template"], "81")

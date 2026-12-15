@@ -353,7 +353,9 @@ def run(root, folder, binary, stock, scale, out, smoke):
                     require(ev["receipt"]["scans"] == scans, "scan count drift")
                     filtered = key not in {"cold", "warm"}
                     require(
-                        ev["receipt"]["hinted_scans"] == (scans if filtered else 0),
+                        ev["receipt"]["hinted_scans"]
+                        == ev["receipt"]["filter_bindings"]["bound"]
+                        == (scans if filtered else 0),
                         "unexpected predicate coverage",
                     )
                     delivered = ev["receipt"]["rows_read"]

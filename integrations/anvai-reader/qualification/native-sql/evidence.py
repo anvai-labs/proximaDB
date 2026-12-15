@@ -85,7 +85,28 @@ def attempts_by_key(attempts, cases):
     return out
 
 
-def route(row):
+BINDING_OUTCOMES = ("bound", "declined", "unreported")
+
+
+def same_json(left, right):
+    """Python equality silently accepts True for 1 and 0.0 for 0."""
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+    return canonical(left) == canonical(right)
+
+
+def valid_bindings(counts, offered):
+    """Each offered stream has one outcome. Binding says nothing about skipped IO."""
+    return (
+        isinstance(counts, dict)
+        and counts.keys() == set(BINDING_OUTCOMES)
+        and all(type(value) is int and value >= 0 for value in counts.values())
+        and sum(counts.values()) == offered
+    )
+
+
+def route(row, *, require_bindings=True):
     """Classify the evidence independently of any runner-supplied verdict."""
     if row["rc"]:
         return "timeout" if row["rc"] == 124 else "error"
@@ -100,13 +121,19 @@ def route(row):
     if ev.get("backend") != "ProximaDB":
         return "conflict"
     receipt = ev.get("receipt", {})
-    if any(type(receipt.get(k)) is not int or receipt[k] < 0 for k in COUNTERS):
+    if not isinstance(receipt, dict) or any(
+        type(receipt.get(k)) is not int or receipt[k] < 0 for k in COUNTERS
+    ):
         return "conflict"
+    if require_bindings or "filter_bindings" in receipt:
+        if not valid_bindings(receipt.get("filter_bindings"), receipt["hinted_scans"]):
+            return "conflict"
     scans = receipt["scans"]
     ops = receipt.get("operators", {})
     if (
         not scans
         or receipt["hinted_scans"] > scans
+        or not isinstance(ops, dict)
         or ops.get("scan") != scans
         or any(type(v) is not int or v < 1 for v in ops.values())
     ):

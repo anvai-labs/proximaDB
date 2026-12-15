@@ -529,13 +529,16 @@ async fn sorted_peers_and_limit_cross_source_batch_boundaries() {
 use super::*;
 use arrow_array::{Array, Int64Array};
 use arrow_schema::{DataType, Field, Schema};
-use proximadb_execution_contracts::{BatchStream, ExecutionError, ExecutionOperator};
+use proximadb_execution_contracts::{
+    BatchStream, ExecutionError, ExecutionOperator, ScanFilterBinding,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Default)]
 struct Source {
     opens: AtomicUsize,
     hints: AtomicUsize,
+    binding: ScanFilterBinding,
 }
 
 fn input_schema() -> SchemaRef {
@@ -547,10 +550,14 @@ fn input_schema() -> SchemaRef {
 }
 
 #[derive(Debug)]
-struct Values(RecordBatch);
+struct Values(RecordBatch, ScanFilterBinding);
 
 #[async_trait::async_trait]
 impl ExecutionOperator for Values {
+    fn scan_filter_binding(&self) -> ScanFilterBinding {
+        self.1
+    }
+
     fn output_schema(&self) -> SchemaRef {
         self.0.schema()
     }
@@ -594,6 +601,7 @@ impl BoundInput for Source {
         // Deliberately ignore pruning. An exact residual is required.
         Ok(Box::new(Values(
             batch.project(&request.projection).unwrap(),
+            self.binding,
         )))
     }
 }
@@ -614,6 +622,12 @@ async fn describe_is_lazy_and_a_pruning_hint_never_replaces_sql() {
     assert_eq!(source.hints.load(Ordering::SeqCst), 1);
     assert_eq!(result.receipt.scans, 1);
     assert_eq!(result.receipt.rows_read, 5);
+    assert_eq!(result.receipt.hinted_scans, 1);
+    assert_eq!(
+        serde_json::to_value(&result.receipt).unwrap()["filter_bindings"],
+        serde_json::json!({"bound": 0, "declined": 0, "unreported": 1}),
+        "A source that ignores the offered filter provided no binding evidence"
+    );
     let values = result
         .batches
         .iter()
@@ -626,6 +640,56 @@ async fn describe_is_lazy_and_a_pruning_hint_never_replaces_sql() {
         })
         .collect::<Vec<_>>();
     assert_eq!(values, [Some(6), Some(8)]);
+}
+
+#[tokio::test]
+async fn binding_is_counted_per_open_and_never_bypasses_the_residual() {
+    use ScanFilterBinding::{Bound, Declined, Unreported};
+    let inputs = [("b", Bound), ("d", Declined), ("u", Unreported)].map(|(name, binding)| {
+        let source = Arc::new(Source {
+            binding,
+            ..Source::default()
+        });
+        (name.to_string(), source as Arc<dyn BoundInput>)
+    });
+    let sql = "SELECT k FROM b WHERE k=2 UNION ALL SELECT k FROM d WHERE k=2
+               UNION ALL SELECT k FROM b WHERE k=2 UNION ALL SELECT k FROM u WHERE k=2
+               UNION ALL SELECT k FROM u";
+    let result = NativeQuery::prepare(sql, inputs)
+        .await
+        .unwrap()
+        .run(Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(result.receipt.scans, 5);
+    assert_eq!(result.receipt.hinted_scans, 4);
+    assert_eq!(
+        result.receipt.filter_bindings,
+        FilterBindingCounts {
+            bound: 2,
+            declined: 1,
+            unreported: 1
+        }
+    );
+    // Even the two "bound" streams returned all five rows including NULL.
+    assert_eq!(result.receipt.rows_read, 25);
+    assert_eq!(
+        result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        13
+    );
+
+    let source = Arc::new(Source {
+        binding: Bound,
+        ..Source::default()
+    });
+    let err = plan(&source, "SELECT k FROM t")
+        .await
+        .unwrap()
+        .run(Limits::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("unsolicited scan filter"), "{err}");
 }
 
 #[tokio::test]

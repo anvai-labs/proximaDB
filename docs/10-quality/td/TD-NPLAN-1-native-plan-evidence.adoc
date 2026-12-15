@@ -128,7 +128,23 @@ journal is not an invoice or a replacement for the provider meter.
 * Roll back by omitting the adapter. Stop the local host before archiving
 the private database and its side files. Keep prior evidence read-only.
 
+The single-principal restart fixture compares every event with the
+initial owner, including denials and the first pair after restart.
+Change both owner fields together, then change the entire second
+process. Both controls must fail. This invariant belongs to the fixture.
+Separate production attempts can have different owners.
+
 == Gate C controls and remaining proof
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-the-counters[binding counters]
+close the gap between offering a hint and successful translation. Check
+mixed sources, unreported outcomes, invalid field IDs, replacement of a
+previously valid hint, and a bound source that returns every row. The
+native residual must still preserve NULLs and duplicates. Compare the
+private conversion with its native receipt and PGWire actuals. Keep the
+next measurement in the shared reader, where decisions on file and
+row group eligibility are made. A local row count cannot establish which
+layer saved an object request.
 
 The https://github.com/anvai-labs/proximaDB/pull/2672[attempt and meter controls]
 include seven local customer-key probes per scale, each matched to independent

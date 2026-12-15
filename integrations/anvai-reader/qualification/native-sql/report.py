@@ -9,6 +9,7 @@ from pathlib import Path
 
 import duckdb
 from evidence import (
+    BINDING_OUTCOMES,
     COUNTERS,
     TOLERANCE,
     attempts_by_key,
@@ -17,6 +18,7 @@ from evidence import (
     key,
     lines,
     route,
+    same_json,
     sha,
     sql_corpus,
     workload,
@@ -39,7 +41,7 @@ def check_context(root, scale, ctx, binary):
 
 def validate_receipts(attempts, receipts):
     require(
-        [ev for row in attempts for ev in row["evidence"]] == receipts,
+        same_json([ev for row in attempts for ev in row["evidence"]], receipts),
         "host log differs from per-statement receipts",
     )
 
@@ -58,7 +60,7 @@ def plan_map(rows, cases):
 def verify_live(output, expected, records):
     path = output / "live-checks.jsonl"
     require(sha(path) == expected, "altered live reference checks")
-    require(lines(path) == records, "live and replayed reference checks differ")
+    require(same_json(lines(path), records), "live and replayed reference checks differ")
 
 
 class References:
@@ -263,11 +265,12 @@ def reference_result(evidence):
     )
 
 
-def review(case, attempt, plan, output, refs, expected=None, observed=None):
+def review(case, attempt, plan, output, refs, expected=None, observed=None, *,
+           require_bindings=True):
     entry = {
         "key": key(case),
         "sql_sha256": case["sha"],
-        "route": route(attempt),
+        "route": route(attempt, require_bindings=require_bindings),
         "seconds": round(attempt["s"], 6),
         "output_sha256": attempt["csv_sha"],
         "metadata": "unverified",
@@ -288,6 +291,8 @@ def review(case, attempt, plan, output, refs, expected=None, observed=None):
     entry["rows"] = len(actual[1])
     receipt = attempt["evidence"][0]["receipt"]
     entry.update({k: receipt[k] for k in COUNTERS})
+    if "filter_bindings" in receipt:
+        entry["filter_bindings"] = receipt["filter_bindings"]
     if "error" in plan or len(plan["schema"]) != len(actual[0]):
         entry["result"] = "plan_mismatch"
         return entry
@@ -300,7 +305,7 @@ def review(case, attempt, plan, output, refs, expected=None, observed=None):
 def summarize(records):
     for suite in sorted({r["key"].split(".")[0] for r in records}):
         rows = [r for r in records if r["key"].startswith(suite + ".")]
-        yield {
+        tally = {
             "suite": suite,
             "statements": len(rows),
             "routes": dict(collections.Counter(r["route"] for r in rows)),
@@ -315,6 +320,14 @@ def summarize(records):
                 for r in rows
             ),
         }
+        observed = [r["filter_bindings"] for r in rows if "filter_bindings" in r]
+        if observed:
+            require(all(r.get("route") != "native" or "filter_bindings" in r for r in rows),
+                    "mixed receipt formats")
+            tally["filter_bindings"] = {
+                key: sum(b[key] for b in observed) for key in BINDING_OUTCOMES
+            }
+        yield tally
 
 
 def report(root, output, binary, scale, arrow):
@@ -326,7 +339,7 @@ def report(root, output, binary, scale, arrow):
     by_key = attempts_by_key(attempts, cases)
     plans = plan_map(lines(output / "plan-record.jsonl"), cases)
     expected, observed = {}, {}
-    sealed = ctx.get("format") == 3
+    sealed = ctx.get("format") in (3, 4)
     if ctx.get("format") == 2 or sealed:
         complete = json.loads((output / "complete.json").read_bytes())
         if sealed:
@@ -371,6 +384,7 @@ def report(root, output, binary, scale, arrow):
                 refs,
                 expected.get(k),
                 observed.get(k),
+                require_bindings=ctx.get("format") == 4,
             )
             for k, case in cases.items()
         ]

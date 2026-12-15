@@ -11,7 +11,8 @@ from uuid import UUID
 from psycopg import pq
 
 from controls import toggle
-from evidence import route
+from evidence import route, same_json, valid_bindings
+from inspect_plans import check_control_inputs, inspect_report
 from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
@@ -29,17 +30,23 @@ def events(path):
         ).fetchall()
 
 
-def verify(data, prior, receipts, sql_digest):
+def verify(data, prior, receipts, sql_digest, wire):
     """One serial control pass, with all prior committed rows immutable."""
     require(data[:len(prior)] == prior, "prior history changed")
     require(len(data) == len(prior) + 8, "incorrect event count")
+    # This fixture uses one authenticated principal for the entire run, including
+    # both processes. A matched start/end pair alone cannot prove continuity.
+    principal = data[0][1]
+    require(type(principal) is bytes and len(principal) == 32
+            and all(type(row[1]) is bytes and row[1] == principal for row in data),
+            "fixture owner changed")
     seen = {row[2] for row in prior}
     converted = []
     for i, mode in enumerate(["select", "analyze", "denied", "select"]):
         pos = len(prior) + i * 2
         first, last = data[pos:pos + 2]
         seq, owner, key, step, start, _ = first
-        require(seq == pos + 1 and len(owner) == 32 and step == 0, "invalid start")
+        require(seq == pos + 1 and step == 0, "invalid start")
         require(last[:4] == (seq + 1, owner, key, 1), "invalid terminal")
         require(key not in seen, "reused attempt")
         seen.add(key)
@@ -51,19 +58,26 @@ def verify(data, prior, receipts, sql_digest):
                     "wrong denial")
         else:
             require(set(finish) == {"event", "rows", "scans", "rows_read",
-                                    "peak_reserved", "elapsed_us"}, "unexpected fields")
+                                    "peak_reserved", "elapsed_us", "filter_bindings"},
+                    "unexpected fields")
             require(finish["event"] == "converted" and finish["rows"] == 4
                     and finish["scans"] == 1, "wrong actuals")
-            require(all(type(v) is int and v >= 0 for k, v in finish.items() if k != "event"),
-                    "invalid actuals")
-            converted.append((str(UUID(bytes=key)), finish))
+            require(all(type(v) is int and v >= 0 for k, v in finish.items()
+                        if k not in ("event", "filter_bindings")), "invalid actuals")
+            require(valid_bindings(finish["filter_bindings"], 1)
+                    and finish["filter_bindings"]["bound"] == 1, "expected one bound filter")
+            converted.append((str(UUID(bytes=key)), finish, mode))
     require(len(receipts) == len(converted), "missing or duplicate completion")
-    for (identifier, finish), row in zip(converted, receipts):
+    for (identifier, finish, mode), row in zip(converted, receipts, strict=True):
         require(route({"rc": 0, "evidence": [row]}) == "native", "invalid receipt")
         require(row.get("attempt_id") == identifier and row.get("sql") == sql_digest,
                 "unrelated completion")
-        for field in ("scans", "rows_read", "peak_reserved"):
+        for field in ("scans", "rows_read", "peak_reserved", "filter_bindings"):
             require(row["receipt"][field] == finish[field], "counter drift")
+        check_control_inputs(row["receipt"], finish["rows"])
+        if mode == "analyze":
+            require(same_json(wire, {"rows": finish["rows"], "elapsed_us": finish["elapsed_us"],
+                                     "receipt": row["receipt"]}), "wire actuals differ")
 
 
 def run(root, output, binary, stock):
@@ -77,9 +91,10 @@ def run(root, output, binary, stock):
         path.mkdir()
         server = Audited(root, path, binary, 1, stock)
         with server.running() as child:
-            for prefix in ("EXPLAIN ", "", "EXPLAIN ANALYZE "):
-                rc, _, err, _ = psql(stock, server.port, prefix + sql, 60)
-                require(rc == 0, f"PGWire control failed {err[:120]}")
+            inspect_report(server, sql)
+            rc, _, err, _ = psql(stock, server.port, sql, 60)
+            require(rc == 0, f"PGWire control failed {err[:120]}")
+            wire = inspect_report(server, sql, analyze=True)["actual"]
             with connection(port_environment(server.port)) as conn:
                 toggle(server, child, False)
                 try:
@@ -93,7 +108,7 @@ def run(root, output, binary, stock):
             require(rc == 0, "fresh grant rejected")
         rows = events(journal)
         receipts = [json.loads(line) for line in server.receipts.read_bytes().splitlines()]
-        verify(rows, prior, receipts, hashlib.sha256(sql.encode()).hexdigest())
+        verify(rows, prior, receipts, hashlib.sha256(sql.encode()).hexdigest(), wire)
         prior = rows
     print("Restart passed: 8 attempts, 6 native conversions, 2 denials, no replayed receipts")
 

@@ -12,6 +12,7 @@ def native():
             "route": "native", "backend": "ProximaDB",
             "receipt": {
                 "operators": {"scan": 2}, "scans": 2, "hinted_scans": 1,
+                "filter_bindings": {"bound": 1, "declined": 0, "unreported": 0},
                 "fields": 5, "rows_read": 3, "candidate_pairs": 0,
                 "delivered_arrow_bytes": 96, "peak_reserved": 128
             },
@@ -31,6 +32,22 @@ class EvidenceTest(unittest.TestCase):
             ({"evidence": [{"route": "native","backend":"DuckDB"}]}, "conflict"),
         ]:
             self.assertEqual(route(dict(case, **change)), wanted)
+
+    def test_filter_outcomes_partition_offers_and_missing_evidence_is_legacy_only(self):
+        case = native()
+        receipt = case["evidence"][0]["receipt"]
+        good = receipt.pop("filter_bindings")
+        self.assertEqual(route(case), "conflict")
+        self.assertEqual(route(case, require_bindings=False), "native")
+        for key in good:
+            receipt["filter_bindings"] = {k: int(k == key) for k in good}
+            self.assertEqual(route(case), "native")
+        for bad in [None, [], {}, {"bound": 1}, dict(good, stale=0), dict(good, bound=True),
+                    dict(good, bound=1.0), dict(good, unreported=1), dict(good, bound=0),
+                    dict(good, bound=2, declined=-1)]:
+            receipt["filter_bindings"] = bad
+            self.assertEqual(route(case), "conflict")
+            self.assertEqual(route(case, require_bindings=False), "conflict")
 
     def test_refuse_counter_contradictions(self):
         case = native()

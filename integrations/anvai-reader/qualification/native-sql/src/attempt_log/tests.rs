@@ -9,6 +9,11 @@ const START: NativeAttemptEvent = NativeAttemptEvent::Started {
 const END: NativeAttemptEvent = NativeAttemptEvent::Converted {
     rows: 4,
     scans: 1,
+    filter_bindings: proximadb::datafusion::native_tiles::FilterBindingCounts {
+        bound: 1,
+        declined: 0,
+        unreported: 0,
+    },
     rows_read: 12,
     peak_reserved: 1024,
     elapsed_us: 10,

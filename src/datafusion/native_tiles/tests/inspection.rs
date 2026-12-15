@@ -232,6 +232,11 @@ async fn journal_failure_never_admits_or_completes_an_unrecorded_read() {
         NativeAttemptEvent::Converted {
             rows: 2,
             scans: 1,
+            filter_bindings: crate::datafusion::native_tiles::FilterBindingCounts {
+                bound: 0,
+                declined: 0,
+                unreported: 1,
+            },
             ..
         }
     ));

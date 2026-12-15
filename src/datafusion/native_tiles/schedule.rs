@@ -26,6 +26,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use parking_lot::Mutex;
+use proximadb_execution_contracts::ScanFilterBinding;
 use std::sync::Arc;
 
 pub(super) type Plan = Arc<dyn ExecutionPlan>;
@@ -384,12 +385,24 @@ pub(super) fn pull(plan: Plan, state: Arc<State>) -> Stream {
                 if source.output_schema()!=op.request.transport{
                     Err(fail("reader returned a different transport schema"))?;
                 }
+                let binding=source.scan_filter_binding();
+                let offered=op.request.pruning.is_some();
+                if !offered && binding!=ScanFilterBinding::Unreported {
+                    Err(fail("reader reported an unsolicited scan filter"))?;
+                }
                 let mut data=source.execute(Box::pin(stream::empty())).await.map_err(|e|fail(e.to_string()))?;
                 {
                     let mut usage=state.usage.lock();
                     let r=&mut usage.receipt;
                     r.scans+=1;
-                    r.hinted_scans+=usize::from(op.request.pruning.is_some());
+                    if offered {
+                        r.hinted_scans+=1;
+                        match binding {
+                            ScanFilterBinding::Bound=>r.filter_bindings.bound+=1,
+                            ScanFilterBinding::Declined=>r.filter_bindings.declined+=1,
+                            ScanFilterBinding::Unreported=>r.filter_bindings.unreported+=1,
+                        }
+                    }
                     r.fields+=op.request.projection.len();
                 }
                 loop{

@@ -111,12 +111,33 @@ fn scan_predicate_does_not_open_or_authorize_a_run() {
         )),
     ]));
     let (tx, rx) = mpsc::channel();
+    use proximadb_execution_contracts::ScanFilterBinding::{Bound, Declined, Unreported};
+
     let op = AnvaiReaderScan::new(schema, 1, 1024, move |_| {
         tx.send(()).unwrap();
         Ok(())
     })
-    .unwrap()
-    .with_scan_filter(&expr);
+    .unwrap();
+    assert_eq!(op.scan_filter_binding(), Unreported);
+    let op = op.with_scan_filter(&expr);
+    assert_eq!(op.scan_filter_binding(), Bound);
+    // Failure to bind the entire new expression must clear the previous hint.
+    let unsupported = Expr::BinaryOp {
+        op: BinaryOp::And,
+        left: Box::new(expr.clone()),
+        right: Box::new(Expr::Literal {
+            value: ProximaValue::Boolean(true),
+            ty: ProximaType::Boolean,
+        }),
+    };
+    let op = op.with_scan_filter(&unsupported);
+    assert_eq!(op.scan_filter_binding(), Declined);
+    let missing_id = AnvaiReaderScan::new(expected(), 1, 1024, |_| unreachable!())
+        .unwrap()
+        .with_scan_filter(&expr);
+    assert_eq!(missing_id.scan_filter_binding(), Declined);
+    let op = op.with_scan_filter(&expr);
+    assert_eq!(op.scan_filter_binding(), Bound);
     drop(block_on(op.execute(stream::empty().boxed())).unwrap());
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(5)),

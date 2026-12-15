@@ -1,22 +1,47 @@
 """Separate, local PGWire plan controls. Never append to a workload ledger."""
 
+import argparse
 import csv
 import hashlib
 import io
 import json
 import socket
 import struct
-import sys
 from pathlib import Path
 
 from psycopg import pq
 
 from controls import toggle
+from evidence import route, same_json
 from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
 
-def inspect(server, sql, analyze=False, rows=4):
+def check_control_inputs(receipt, rows):
+    """Only these scan/filter/projection and UNION ALL probes cannot expand rows."""
+    require(receipt["rows_read"] >= rows, "too few input rows for projection control")
+
+
+def check_actual(report, completion, *, rows, offers, sql):
+    """Full-drain controls only. General plans can stop before opening every input."""
+    require(report["compute_route"] == "Native(Published)" and report["mode"] == "analyze",
+            "wrong analyzed route")
+    require(route({"rc": 0, "evidence": [completion]}) == "native", "invalid completion")
+    require(completion.get("sql") == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
+    actual = report["actual"]
+    require(same_json(actual["receipt"], completion["receipt"]), "mismatched actuals")
+    require(type(actual["rows"]) is int and actual["rows"] == rows
+            and type(actual["elapsed_us"]) is int and actual["elapsed_us"] >= 0,
+            "wrong actuals")
+    flags = [n.get("hint_offered") for n in report["plan"]["nodes"] if n["operator"] == "scan"]
+    receipt = completion["receipt"]
+    check_control_inputs(receipt, rows)
+    require(len(flags) == receipt["scans"] and all(type(x) is bool for x in flags)
+            and sum(flags) == offers == receipt["filter_bindings"]["bound"]
+            == receipt["hinted_scans"], "unbound physical filter")
+
+
+def inspect_report(server, sql, analyze=False, rows=4, offers=1):
     prior = server.receipts.stat().st_size
     prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
     rc, out, error, _ = psql(server.stock, server.port, prefix + sql, 60)
@@ -41,15 +66,14 @@ def inspect(server, sql, analyze=False, rows=4):
     completed = server.receipts.read_bytes()[prior:].splitlines()
     if analyze:
         require(len(completed) == 1, "expected one completion")
-        receipt = json.loads(completed[0])
-        require(receipt["route"] == "native", "non-native completion")
-        require(receipt["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
-        actual = report["actual"]
-        require(actual["receipt"] == receipt["receipt"], "mismatched actuals")
-        require(actual["rows"] == rows and actual["elapsed_us"] >= 0, "wrong actuals")
+        check_actual(report, json.loads(completed[0]), rows=rows, offers=offers, sql=sql)
     else:
         require("actual" not in report and not completed, "plain EXPLAIN ran query")
-    return plan
+    return report
+
+
+def inspect(server, sql, analyze=False, rows=4, offers=1):
+    return inspect_report(server, sql, analyze, rows, offers)["plan"]
 
 
 def binary_portal(server, sql, plan):
@@ -99,25 +123,28 @@ def binary_portal(server, sql, plan):
                     "portal row limit reached the inner query")
             client.sendall(msg(b"X", b""))
     receipt, = server.receipts.read_bytes()[prior:].splitlines()
-    require(json.loads(receipt)["receipt"] == received["actual"]["receipt"],
-            "wrong extended receipt")
+    check_actual(received, json.loads(receipt), rows=4, offers=1, sql=sql)
 
 
 def typed_plan(server):
     # In text order '2' < '10' is false. With Int32 parameters it is true.
     sql = b"EXPLAIN ANALYZE SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND $1 < $2"
-    before = server.receipts.stat().st_size
+    bound = ("SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND "
+             "CAST('2' AS INTEGER) < CAST('10' AS INTEGER)")
+    before = server.receipts.read_bytes()
     with connection(port_environment(server.port)) as conn:
         answer = conn.exec_params(sql, [b"2", b"10"], [23, 23])
         require(answer.status == pq.ExecStatus.TUPLES_OK, f"parameter failure {answer.error_message!r}")
-        require(json.loads(answer.get_value(0, 0))["actual"]["rows"] == 4,
-                "bound integer comparison used text semantics")
+        wire = json.loads(answer.get_value(0, 0))
+        completed = server.receipts.read_bytes()
+        require(completed.startswith(before), "typed execution changed prior receipts")
+        receipt, = completed[len(before):].splitlines()
+        check_actual(wire, json.loads(receipt), rows=4, offers=1, sql=bound)
         overflow = conn.exec_params(sql, [b"2147483648", b"10"], [23, 23])
         require(overflow.status == pq.ExecStatus.FATAL_ERROR
                 and overflow.error_field(pq.DiagnosticField.SQLSTATE) == b"22003",
                 "bound integer overflow must fail before execution")
-    require(len(server.receipts.read_bytes()[before:].splitlines()) == 1,
-            "wrong completion count for prepared parameters")
+    require(server.receipts.read_bytes() == completed, "overflow changed receipts")
 
 
 def changed_namespace(server):
@@ -179,9 +206,10 @@ def refusals(server, child, sql):
     require(server.receipts.stat().st_size == before, "control ran query")
 
 
-def run(root, output, binary, stock):
+def run(root, output, binary, stock, scale=1):
+    require(scale in (1, 10), "expected SF1 or SF10")
     output.mkdir()
-    server = Server(root, output, binary, 1, stock)
+    server = Server(root, output, binary, scale, stock)
     sql = "SELECT s_store_sk AS private_alias FROM store WHERE s_store_sk < 5"
     with server.running() as child:
         plan = inspect(server, sql)
@@ -196,7 +224,16 @@ def run(root, output, binary, stock):
                     for n in both["nodes"]), "missing union partitions")
         parenthesized = f"({sql}) UNION ALL {sql}"
         require(inspect(server, parenthesized) ==
-                inspect(server, parenthesized, True, rows=8), "set operation shape drift")
+                inspect(server, parenthesized, True, rows=8, offers=2), "set operation shape drift")
+        for predicate, count, expected in [
+            ("c_customer_sk BETWEEN 10 AND 20", 11, True),
+            ("ABS(c_customer_sk) BETWEEN 10 AND 20", 11, False),
+            ("c_customer_sk = 45187692", 0, True),
+        ]:
+            probe = "SELECT c_customer_sk FROM customer WHERE " + predicate
+            profile = inspect(server, probe, True, rows=count, offers=int(expected))
+            scan, = [n for n in profile["nodes"] if n["operator"] == "scan"]
+            require(scan["hint_offered"] is expected, "unexpected filter offer")
         binary_portal(server, sql, plan)
         refusals(server, child, sql)
         typed_plan(server)
@@ -205,4 +242,9 @@ def run(root, output, binary, stock):
 
 
 if __name__ == "__main__":
-    run(*map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("fixture", "output", "binary", "stock"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--scale", type=int, default=1, choices=(1, 10))
+    args = parser.parse_args()
+    run(args.fixture, args.output, args.binary, args.stock, args.scale)
