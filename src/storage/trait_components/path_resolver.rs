@@ -1253,18 +1253,14 @@ impl DrPathBuilder {
 
     /// Canonical validation for a single tenant-isolated path ID segment
     /// (tenant_id / namespace_id / collection_id). Rejects empty, non-ASCII,
-    /// path-separator/NUL, whitespace, and `..` traversal. Public so callers
+    /// path separators, NUL, whitespace, relative dot segments and reserved
+    /// system IDs. Public so callers
     /// that must build a path before the full `CatalogNamespace` is available
     /// (e.g. the warehouse materializer over the not-yet-backfilled native
     /// catalog) can apply the same injection/traversal guard per segment.
     pub fn validate_id(field: &'static str, value: &str) -> Result<(), PathResolverError> {
-        if value.is_empty() {
-            return Err(PathResolverError::InvalidId {
-                field,
-                value: value.to_string(),
-                reason: "must not be empty",
-            });
-        }
+        use proximadb_tenant::PathSegmentError;
+
         if !value.is_ascii() {
             return Err(PathResolverError::InvalidId {
                 field,
@@ -1272,31 +1268,21 @@ impl DrPathBuilder {
                 reason: "must be ASCII",
             });
         }
-        for ch in value.chars() {
-            // Forbid characters that could escape the prefix, traverse
-            // up the tree, or break provider rule filters.
-            if matches!(ch, '/' | '\\' | '\0') {
-                return Err(PathResolverError::InvalidId {
-                    field,
-                    value: value.to_string(),
-                    reason: "must not contain path separators or NUL",
-                });
-            }
-            if ch.is_whitespace() {
-                return Err(PathResolverError::InvalidId {
-                    field,
-                    value: value.to_string(),
-                    reason: "must not contain whitespace",
-                });
-            }
-        }
-        if value.contains("..") {
-            return Err(PathResolverError::InvalidId {
+        proximadb_tenant::validate_path_segment(value).map_err(|error| {
+            let reason = match error {
+                PathSegmentError::Empty => "must not be empty",
+                PathSegmentError::InvalidChar('.') => "must not contain traversal sequence",
+                PathSegmentError::InvalidChar(ch) if ch.is_whitespace() => {
+                    "must not contain whitespace"
+                }
+                PathSegmentError::InvalidChar(_) => "must not contain path separators or NUL",
+            };
+            PathResolverError::InvalidId {
                 field,
                 value: value.to_string(),
-                reason: "must not contain traversal sequence",
-            });
-        }
+                reason,
+            }
+        })?;
         // TD-164: reserve the underscore-prefixed system segments so a
         // user-supplied id (tenant / namespace / collection / operator subpath)
         // can never collide with a control-plane or per-tenant system subtree
@@ -2373,10 +2359,11 @@ mod tests {
 
     /// Ids `validate_id` accepts, including ones that differ only in case or
     /// punctuation and ones that look like a path of their own.
-    const ACCEPTED_IDS: [&str; 9] = ["a_b", "a.b", ".", "ABC", "abc", "a-b", "-", "0", "_x"];
+    const ACCEPTED_IDS: [&str; 8] = ["a_b", "a.b", "ABC", "abc", "a-b", "-", "0", "_x"];
     /// Ids `validate_id` refuses: separators, whitespace, traversal, empty,
     /// non-ASCII and the reserved system segments.
-    const REFUSED_IDS: [&str; 11] = [
+    const REFUSED_IDS: [&str; 12] = [
+        ".",
         "a/b",
         "a b",
         "..",

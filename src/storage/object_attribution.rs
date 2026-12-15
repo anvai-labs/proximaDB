@@ -4880,9 +4880,8 @@ mod tests {
     }
 
     /// The ASCII characters `object_store` escapes that the ingress and
-    /// `DrPathBuilder::validate_id` both let a tenant hold (they refuse `\`,
-    /// whitespace and `..`). Each is wrapped in `a…b`; `.` is the whole
-    /// segment the encoder also escapes.
+    /// `DrPathBuilder::validate_id` both let a tenant hold. Each is wrapped
+    /// in `a…b` to exercise the encoding of ordinary tenant segments.
     fn encoded_ascii_tenants() -> Vec<String> {
         let mut tenants = Vec::new();
         for ch in [
@@ -4890,7 +4889,6 @@ mod tests {
         ] {
             tenants.push(format!("a{ch}b"));
         }
-        tenants.push(".".to_string());
         tenants
     }
 
@@ -5434,42 +5432,13 @@ mod tests {
         );
     }
 
-    /// REPORTED, not fixed (TD-METERDIR-1 step 12, part 1). Both guards admit
-    /// a tenant named `.`: `validate_request_tenant` refuses only an empty id,
-    /// a leading `_`, `..`, separators, NUL and whitespace, and
-    /// `DrPathBuilder::validate_id` the same. The builders then write
-    /// `data/./…` and `…/tenants/./…`. On the store the segment survives as
-    /// `%2E` and reads back as the tenant `.`; the engine names it here from
-    /// either form. On a filesystem path the raw segment is a traversal step:
-    /// `data/./ns/c` is `data/ns/c`, one level up.
     #[test]
-    fn finding_a_tenant_named_dot_is_admitted_and_reads_back_as_itself() {
-        let view = view();
-        assert!(validate_request_tenant(".").is_ok());
-        assert!(DrPathBuilder::validate_id("tenant_id", ".").is_ok());
-        assert!(scoped_graph_id(".", "kg").is_ok());
-        assert_eq!(
-            DrPathBuilder::build_from_parts(".", "ns_1", "orders", pc())
-                .unwrap()
-                .root_prefix(),
-            "data/./ns_1/orders/"
-        );
-        assert_eq!(
-            StoragePath::tenant_root_path(STORE, "."),
-            format!("{STORE}/tenants/.")
-        );
-        assert_eq!(encoded("data/./ns_1/orders/x"), "data/%2E/ns_1/orders/x");
-        for key in ["data/%2E/x", "data/./x"] {
-            let got = attribute(BUCKET, &under(STORE, key), &view);
-            let expected = if key.contains("%2E") {
-                Attribution::Unattributed {
-                    reason: UnattributedReason::AmbiguousTenantEncoding,
-                }
-            } else {
-                named(".")
-            };
-            assert_eq!(got, expected, "{key}");
-        }
+    fn tenant_and_path_guard_reject_dot_segments() {
+        assert!(validate_request_tenant(".").is_err());
+        assert!(DrPathBuilder::validate_id("tenant_id", ".").is_err());
+        assert!(scoped_graph_id(".", "kg").is_err());
+        assert!(validate_request_tenant("sales.us").is_ok());
+        assert!(DrPathBuilder::validate_id("tenant_id", "sales.us").is_ok());
     }
 
     /// A row whose storage assignment records no location that parses as a

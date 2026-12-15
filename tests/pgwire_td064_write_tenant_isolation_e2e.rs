@@ -27,6 +27,7 @@ fn free_port() -> u16 {
 struct PgwireTestServer {
     pg_port: u16,
     rest_port: u16,
+    grpc_port: u16,
     db: Option<ProximaDB>,
     _tmp_data: TempDir,
 }
@@ -78,6 +79,7 @@ impl PgwireTestServer {
         Ok(Self {
             pg_port,
             rest_port,
+            grpc_port,
             db: Some(db),
             _tmp_data: tmp_data,
         })
@@ -114,6 +116,48 @@ async fn connect(server: &PgwireTestServer, database: &str) -> tokio_postgres::C
         }
     });
     client
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_ingress_refuses_a_relative_dot_segment() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let result = tokio_postgres::connect(&server.conn_string_for("."), tokio_postgres::NoTls).await;
+    let error = result.err().expect("startup must refuse the tenant");
+    assert_eq!(error.code().map(|code| code.code()), Some("28000"));
+    let client = connect(&server, "sales.us").await;
+    assert!(client.simple_query("SELECT 1").await.is_ok());
+
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://127.0.0.1:{}/api/v2/collections",
+            server.rest_port
+        ))
+        .header("x-tenant-id", ".")
+        .send()
+        .await
+        .expect("REST request");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    use proximadb::proto::proximadb_v2::{
+        V2ListCollectionsRequest, proxima_record_service_client::ProximaRecordServiceClient,
+    };
+    let mut grpc =
+        ProximaRecordServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
+            .await
+            .expect("gRPC connection");
+    let mut request = tonic::Request::new(V2ListCollectionsRequest::default());
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", ".".parse().unwrap());
+    let error = grpc
+        .list_collections(request)
+        .await
+        .expect_err("gRPC ingress must refuse the tenant");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
 /// First value of column `col` across the rows, as text.

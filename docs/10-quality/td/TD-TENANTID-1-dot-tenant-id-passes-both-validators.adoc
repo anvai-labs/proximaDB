@@ -48,6 +48,13 @@ What that key does depends on the backend (by reading; not run):
 . Pre-GA: no migration gate. Before merging, check the tenant registry of any long-lived
   environment for an existing `.` tenant (none is expected).
 
+== Implementation
+
+Share path-segment validation in `proximadb-tenant` across the request tenant
+resolver and DR path builder. Apply the builder's ASCII rule and each caller's
+reserved-name checks at their existing boundaries. Retain an interior dot in
+ordinary identifiers.
+
 == Tests
 
 * `validate_request_tenant(".")` and `DrPathBuilder::validate_id("tenant", ".")` are errors;
