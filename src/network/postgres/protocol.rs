@@ -3223,7 +3223,11 @@ impl PostgresProtocol {
             }
             match stmt_txn {
                 Some(TransactionStatement::Control(control)) => {
+                    let errors_before = self.errors_sent;
                     self.handle_transaction_control(control, false).await?;
+                    if self.errors_sent != errors_before {
+                        break;
+                    }
                     continue;
                 }
                 Some(TransactionStatement::Unsupported(reason)) => {

@@ -238,7 +238,8 @@ fn atomic_commit_is_all_or_nothing_on_a_mid_commit_failure() {
                  INSERT INTO {t} (id, label) VALUES (2, 'b'); \
                  INSERT INTO {t} (id, label) VALUES (3, 'dup'); \
                  INSERT INTO {t} (id, label) VALUES (4, 'd'); \
-                 COMMIT"
+                 COMMIT; \
+                 INSERT INTO {t} (id, label) VALUES (5, 'after failed commit')"
             ),
         )
         .await;
@@ -248,7 +249,7 @@ fn atomic_commit_is_all_or_nothing_on_a_mid_commit_failure() {
         assert_eq!(
             column(&client, &format!("SELECT id FROM {t}")).await,
             vec!["3"],
-            "a failed COMMIT must leave NOTHING durable (statements 1-2 leaked = the P2.D defect)"
+            "a failed COMMIT must discard the staged rows and stop the rest of the Query message"
         );
     });
 }

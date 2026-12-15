@@ -211,78 +211,139 @@ pub async fn execute_atomically_with_lock_set(
     statement_timeout: Option<Duration>,
     lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
 ) -> Result<AtomicOutcome, AtomicTxnError> {
-    if dml.has_conditional_key_store() {
-        return Err(AtomicTxnError::Unsupported(
-            "atomic commit is not supported with the oltp-integrity key store yet (TD-PGOLTP-3)"
-                .to_string(),
-        ));
-    }
-    let permits = dml
-        .acquire_transaction_op_locks(&lock_set)
-        .await
-        .map_err(AtomicTxnError::Setup)?;
-
-    let base = dml.record_store();
-    let staging = Arc::new(StagingTableRecordStore::new(base.clone()));
-    let fork = dml.fork_for_transaction(staging.clone(), lock_set);
+    let mut txn = StagedDmlTransaction::begin(dml, lock_set).await?;
     let mut results = Vec::with_capacity(statements.len());
-    for (index, statement) in statements.iter().enumerate() {
-        let run = fork.execute_scoped(statement.statement.clone(), statement.tenant.as_ref());
+    for statement in statements {
+        let (staged, result) = txn.execute(statement, statement_timeout).await?;
+        txn = staged;
+        results.push(result);
+    }
+    Ok(AtomicOutcome {
+        written_tables: txn.commit().await?,
+        results,
+    })
+}
+
+/// Owns the DML transaction's private record overlay, deferred effects and
+/// table locks. Only committing this value can make its writes durable.
+struct StagedDmlTransaction {
+    dml: Arc<DmlService>,
+    fork: DmlService,
+    staging: Arc<StagingTableRecordStore>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    executed: usize,
+}
+
+impl StagedDmlTransaction {
+    async fn begin(
+        dml: &Arc<DmlService>,
+        lock_set: std::collections::HashSet<crate::catalog::TableIdentifier>,
+    ) -> Result<Self, AtomicTxnError> {
+        if dml.has_conditional_key_store() {
+            return Err(AtomicTxnError::Unsupported(
+                "atomic commit is not supported with the oltp-integrity key store yet (TD-PGOLTP-3)"
+                    .to_string(),
+            ));
+        }
+        let permits = dml
+            .acquire_transaction_op_locks(&lock_set)
+            .await
+            .map_err(AtomicTxnError::Setup)?;
+        let staging = Arc::new(StagingTableRecordStore::new(dml.record_store()));
+        let fork = dml.fork_for_transaction(staging.clone(), lock_set);
+        Ok(Self {
+            dml: dml.clone(),
+            fork,
+            staging,
+            permits,
+            executed: 0,
+        })
+    }
+
+    /// A failed or cancelled statement consumes the transaction, so none of
+    /// its previously staged changes can reach the durable commit.
+    async fn execute(
+        mut self,
+        statement: &AtomicStatement,
+        statement_timeout: Option<Duration>,
+    ) -> Result<(Self, DmlResult), AtomicTxnError> {
+        match &statement.statement {
+            DmlStatement::Insert { .. }
+            | DmlStatement::Update { .. }
+            | DmlStatement::Delete { .. }
+            | DmlStatement::Upsert { .. } => {}
+            DmlStatement::InsertSelect { .. } | DmlStatement::InsertOverwrite { .. } => {
+                return Err(AtomicTxnError::Unsupported(
+                    "INSERT … SELECT and INSERT OVERWRITE require a transactional table-write executor"
+                        .to_string(),
+                ));
+            }
+        }
+        let index = self.executed;
+        let run = self
+            .fork
+            .execute_scoped(statement.statement.clone(), statement.tenant.as_ref());
         let result = match statement_timeout {
-            Some(limit) => match tokio::time::timeout(limit, run).await {
-                Ok(result) => result,
-                Err(_) => return Err(AtomicTxnError::Timeout { index }),
-            },
+            Some(limit) => tokio::time::timeout(limit, run)
+                .await
+                .map_err(|_| AtomicTxnError::Timeout { index })?,
             None => run.await,
         };
-        results.push(result.map_err(|error| AtomicTxnError::Statement { index, error })?);
-    }
-    let deferred_stats = fork.take_deferred_stats();
-    let retained_guards = fork.take_retained_dml_guards();
-    drop(fork);
-    let staging = Arc::try_unwrap(staging).map_err(|_| {
-        AtomicTxnError::Setup(anyhow::anyhow!(
-            "transaction staging store still shared at commit"
-        ))
-    })?;
-    let batches = staging.into_batches();
-    let mut written_tables: Vec<String> = Vec::new();
-    for batch in &batches {
-        if !written_tables.contains(&batch.table_schema.name) {
-            written_tables.push(batch.table_schema.name.clone());
-        }
+        let result = result.map_err(|error| AtomicTxnError::Statement { index, error })?;
+        self.executed += 1;
+        Ok((self, result))
     }
 
-    // Own task: the caller's cancellation cannot split append from apply.
-    // Inside it, in order: durable commit → statistics (still under the
-    // op-locks, so concurrent writers' read-modify-write bumps cannot interleave)
-    // → release the retained cross-pod DML leases → drop the op-locks.
-    let dml_for_task = dml.clone();
-    let committed = tokio::spawn(async move {
-        let outcome = if batches.is_empty() {
-            Ok(Vec::new())
-        } else {
-            base.commit_atomic(batches).await
-        };
-        if outcome.is_ok() {
-            dml_for_task.apply_deferred_stats(deferred_stats).await;
+    async fn commit(self) -> Result<Vec<String>, AtomicTxnError> {
+        let Self {
+            dml,
+            fork,
+            staging,
+            permits,
+            ..
+        } = self;
+        let deferred_stats = fork.take_deferred_stats();
+        let retained_guards = fork.take_retained_dml_guards();
+        drop(fork);
+        let staging = Arc::try_unwrap(staging).map_err(|_| {
+            AtomicTxnError::Setup(anyhow::anyhow!(
+                "transaction staging store still shared at commit"
+            ))
+        })?;
+        let base = staging.base();
+        let batches = staging.into_batches();
+        let mut written_tables = Vec::new();
+        for batch in &batches {
+            if !written_tables.contains(&batch.table_schema.name) {
+                written_tables.push(batch.table_schema.name.clone());
+            }
         }
-        for guard in retained_guards {
-            guard.release().await;
-        }
-        drop(permits);
-        outcome
-    })
-    .await
-    .map_err(|join| AtomicTxnError::OutcomeUnknown {
-        reason: format!("commit task did not complete: {join}"),
-        written_tables: written_tables.clone(),
-    })?;
-    committed.map_err(|error| classify_commit_error(error, &written_tables))?;
-    Ok(AtomicOutcome {
-        results,
-        written_tables,
-    })
+
+        // The commit task retains the op-locks through append, apply and the
+        // deferred statistics updates, even if the caller drops its future.
+        let committed = tokio::spawn(async move {
+            let outcome = if batches.is_empty() {
+                Ok(Vec::new())
+            } else {
+                base.commit_atomic(batches).await
+            };
+            if outcome.is_ok() {
+                dml.apply_deferred_stats(deferred_stats).await;
+            }
+            for guard in retained_guards {
+                guard.release().await;
+            }
+            drop(permits);
+            outcome
+        })
+        .await
+        .map_err(|join| AtomicTxnError::OutcomeUnknown {
+            reason: format!("commit task did not complete: {join}"),
+            written_tables: written_tables.clone(),
+        })?;
+        committed.map_err(|error| classify_commit_error(error, &written_tables))?;
+        Ok(written_tables)
+    }
 }
 
 #[cfg(test)]
