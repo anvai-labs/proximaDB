@@ -194,7 +194,10 @@ repeated inputs, digest recomputation, parenthesized unions, changed search
 paths, integer bounds, mixed-binding refusals, malformed options, live grant
 revocation and recovery. The customer probes compare a direct range, a
 computed range and an out-of-range key. All three execute once per scale.
-A reader grant is checked again on every attempt.
+A reader grant is checked again on every attempt. Match each analyzed
+receipt to its executed SQL digest. For the typed probe, verify the
+substituted integer casts and the single new completion before testing
+overflow. The overflow rejection must leave the receipt file unchanged.
 The local `--plan` tool remains a separate developer preview and can contain
 literals. Keep it private. See the
 [plan evidence gates](../../../../docs/10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc)

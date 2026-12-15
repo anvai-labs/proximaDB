@@ -22,13 +22,12 @@ def check_control_inputs(receipt, rows):
     require(receipt["rows_read"] >= rows, "too few input rows for projection control")
 
 
-def check_actual(report, completion, *, rows, offers, sql=None):
+def check_actual(report, completion, *, rows, offers, sql):
     """Full-drain controls only. General plans can stop before opening every input."""
     require(report["compute_route"] == "Native(Published)" and report["mode"] == "analyze",
             "wrong analyzed route")
     require(route({"rc": 0, "evidence": [completion]}) == "native", "invalid completion")
-    if sql is not None:
-        require(completion["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
+    require(completion.get("sql") == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
     actual = report["actual"]
     require(same_json(actual["receipt"], completion["receipt"]), "mismatched actuals")
     require(type(actual["rows"]) is int and actual["rows"] == rows
@@ -130,17 +129,22 @@ def binary_portal(server, sql, plan):
 def typed_plan(server):
     # In text order '2' < '10' is false. With Int32 parameters it is true.
     sql = b"EXPLAIN ANALYZE SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND $1 < $2"
-    before = server.receipts.stat().st_size
+    bound = ("SELECT s_store_sk FROM store WHERE s_store_sk < 5 AND "
+             "CAST('2' AS INTEGER) < CAST('10' AS INTEGER)")
+    before = server.receipts.read_bytes()
     with connection(port_environment(server.port)) as conn:
         answer = conn.exec_params(sql, [b"2", b"10"], [23, 23])
         require(answer.status == pq.ExecStatus.TUPLES_OK, f"parameter failure {answer.error_message!r}")
         wire = json.loads(answer.get_value(0, 0))
+        completed = server.receipts.read_bytes()
+        require(completed.startswith(before), "typed execution changed prior receipts")
+        receipt, = completed[len(before):].splitlines()
+        check_actual(wire, json.loads(receipt), rows=4, offers=1, sql=bound)
         overflow = conn.exec_params(sql, [b"2147483648", b"10"], [23, 23])
         require(overflow.status == pq.ExecStatus.FATAL_ERROR
                 and overflow.error_field(pq.DiagnosticField.SQLSTATE) == b"22003",
                 "bound integer overflow must fail before execution")
-    receipt, = server.receipts.read_bytes()[before:].splitlines()
-    check_actual(wire, json.loads(receipt), rows=4, offers=1)
+    require(server.receipts.read_bytes() == completed, "overflow changed receipts")
 
 
 def changed_namespace(server):
