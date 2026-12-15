@@ -69,6 +69,11 @@ pub struct ProximaRecordServiceImpl {
     /// flushed to a `.pax` file and the resulting `SegmentMeta` is registered here
     /// so the Iceberg REST server can serve accurate snapshot stats.
     segment_registry: Option<Arc<crate::catalog::SegmentRegistry>>,
+    /// Optional catalog manager used to stamp the real catalog
+    /// `schema_fingerprint` onto PAX segments written via `spawn_pax_write`.
+    /// When `None` (embedded / legacy tests), falls back to the legacy `0`
+    /// sentinel if no global catalog entry is found.
+    catalog_manager: Option<Arc<crate::catalog::CatalogManager>>,
     /// Slice 6.1: primary-pod write router. When `Some`, `insert_records`
     /// consults [`crate::cluster::primary_pod_registry::consult_for_write`]
     /// before any storage work and returns `tonic::Status::failed_precondition`
@@ -833,6 +838,7 @@ impl ProximaRecordServiceImpl {
             api_handlers,
             record_ops,
             segment_registry: None,
+            catalog_manager: None,
             primary_pod_gate: None,
         }
     }
@@ -840,6 +846,16 @@ impl ProximaRecordServiceImpl {
     /// Attach a shared segment registry to enable PAX write-through on batch inserts.
     pub fn with_segment_registry(mut self, registry: Arc<crate::catalog::SegmentRegistry>) -> Self {
         self.segment_registry = Some(registry);
+        self
+    }
+
+    /// Attach the shared catalog manager so PAX write-through stamps the real
+    /// deterministic `schema_fingerprint` from the table's catalog schema.
+    pub fn with_catalog_manager(
+        mut self,
+        catalog_manager: Arc<crate::catalog::CatalogManager>,
+    ) -> Self {
+        self.catalog_manager = Some(catalog_manager);
         self
     }
 
@@ -866,6 +882,33 @@ impl ProximaRecordServiceImpl {
         ProximaRecordServiceServer::new(self)
     }
 
+    /// Resolve the deterministic 64-bit `schema_fingerprint` for `(tenant_id,
+    /// collection_id)` from the catalog, falling back to the legacy `0`
+    /// sentinel when no catalog schema exists.
+    async fn resolve_schema_fingerprint(&self, tenant_id: &str, collection_id: &str) -> u64 {
+        if let Some(catalog_manager) = &self.catalog_manager
+            && let Ok((catalog, table_id)) = catalog_manager
+                .resolve_table_scoped(collection_id, Some(tenant_id))
+                .await
+        {
+            if let Ok(schema) = catalog.get_table(&table_id).await {
+                return schema.effective_fingerprint();
+            }
+            if let Ok(object_id) = collection_id.parse::<u64>()
+                && let Ok(Some(by_id)) = catalog.get_table_by_collection_id(object_id).await
+                && let Ok(schema) = catalog.get_table(&by_id).await
+            {
+                return schema.effective_fingerprint();
+            }
+        }
+        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+            collection_id,
+        )
+        .await
+        .map(|meta| meta.schema_fingerprint)
+        .unwrap_or(proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL)
+    }
+
     /// Spawn a background PAX write for the given records and register the resulting
     /// `SegmentMeta` with the shared `SegmentRegistry`.
     ///
@@ -874,6 +917,7 @@ impl ProximaRecordServiceImpl {
     fn spawn_pax_write(
         registry: Arc<crate::catalog::SegmentRegistry>,
         collection_id: String,
+        schema_fingerprint: u64,
         records: Vec<proximadb_records::ProximaRecord>,
     ) {
         use proximadb_block_format::{BlockCompression, BlockMode};
@@ -894,7 +938,7 @@ impl ProximaRecordServiceImpl {
                 BlockMode::Pax,
                 BlockCompression::None,
                 &collection_id,
-                0, // schema_fingerprint: 0 until catalog integration
+                schema_fingerprint,
                 0, // embedding_count: 0 for now (metadata-only projection)
                 None,
             );
@@ -1210,7 +1254,15 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                 if let Some(registry) = &self.segment_registry
                     && !pax_records.is_empty()
                 {
-                    Self::spawn_pax_write(registry.clone(), collection_id, pax_records);
+                    let schema_fingerprint = self
+                        .resolve_schema_fingerprint(&tenant_id, &collection_id)
+                        .await;
+                    Self::spawn_pax_write(
+                        registry.clone(),
+                        collection_id,
+                        schema_fingerprint,
+                        pax_records,
+                    );
                 }
                 Ok(Response::new(Self::batch_result_to_response(
                     result,
@@ -1291,7 +1343,15 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                 if let Some(registry) = &self.segment_registry
                     && !pax_records.is_empty()
                 {
-                    Self::spawn_pax_write(registry.clone(), collection_id, pax_records);
+                    let schema_fingerprint = self
+                        .resolve_schema_fingerprint(&tenant_id, &collection_id)
+                        .await;
+                    Self::spawn_pax_write(
+                        registry.clone(),
+                        collection_id,
+                        schema_fingerprint,
+                        pax_records,
+                    );
                 }
                 Ok(Response::new(Self::batch_result_to_response(
                     result,

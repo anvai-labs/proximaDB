@@ -40,9 +40,6 @@ pub use proximadb_catalog::syscat_cache;
 // catalog (OS page cache instead of object-store round-trips on a hot miss).
 pub use proximadb_catalog::syscat_warm;
 
-// Internal schema registry (multi-model unified catalog)
-pub use proximadb_catalog::internal;
-
 // Iceberg REST catalog server — service layer translating internal ↔ Iceberg REST types.
 // Moved to proximadb-catalog (unblocked by the `ObjectStoreBridge` contract descending
 // into that crate); re-exported so `crate::catalog::iceberg_rest_service::*` is unchanged.

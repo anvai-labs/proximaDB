@@ -7,9 +7,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use crate::catalog::internal::{
-    CatalogObject, InformationSchema, InternalSchemaRegistry, ObjectType,
-};
 use crate::graph::engines::GraphEngine;
 use crate::storage::traits::{
     CompactionParameters, DocumentStorageOperations, FlushParameters, MultiModelStats,
@@ -71,8 +68,6 @@ pub struct MultiModelStorageFacade {
     rdbms_store: Option<Arc<RDBMSStore>>,
     /// Observability store (Time-partitioned + WAL)
     observability_store: Option<Arc<ObservabilityStore>>,
-    /// Internal schema registry for multi-model catalog
-    schema_registry: Arc<InternalSchemaRegistry>,
     /// Configuration
     _config: MultiModelFacadeConfig,
 }
@@ -91,23 +86,6 @@ impl MultiModelStorageFacade {
             graph_store: None,
             rdbms_store: None,
             observability_store: None,
-            schema_registry: Arc::new(InternalSchemaRegistry::new()),
-            _config: config,
-        }
-    }
-
-    /// Create a new facade with a custom schema registry
-    pub fn with_registry(
-        config: MultiModelFacadeConfig,
-        registry: Arc<InternalSchemaRegistry>,
-    ) -> Self {
-        Self {
-            vector_store: None,
-            document_store: None,
-            graph_store: None,
-            rdbms_store: None,
-            observability_store: None,
-            schema_registry: registry,
             _config: config,
         }
     }
@@ -165,70 +143,6 @@ impl MultiModelStorageFacade {
     /// Get a reference to the observability store
     pub fn get_observability_store(&self) -> Option<&Arc<ObservabilityStore>> {
         self.observability_store.as_ref()
-    }
-
-    /// Get a reference to the schema registry
-    pub fn schema_registry(&self) -> &Arc<InternalSchemaRegistry> {
-        &self.schema_registry
-    }
-
-    /// Get an INFORMATION_SCHEMA interface for introspection
-    pub fn information_schema(&self) -> InformationSchema {
-        InformationSchema::new(self.schema_registry.clone())
-    }
-
-    /// Register a vector collection in the schema registry
-    pub async fn register_vector_collection(
-        &self,
-        name: &str,
-        dimension: u32,
-        distance_metric: &str,
-    ) -> Result<Arc<CatalogObject>> {
-        self.schema_registry
-            .create_vector_collection(name, dimension, distance_metric)
-            .await
-    }
-
-    /// Register a document collection in the schema registry
-    pub async fn register_document_collection(
-        &self,
-        name: &str,
-        json_schema: Option<&str>,
-    ) -> Result<Arc<CatalogObject>> {
-        self.schema_registry
-            .create_document_collection(name, json_schema)
-            .await
-    }
-
-    /// Register a graph in the schema registry
-    pub async fn register_graph(&self, name: &str, directed: bool) -> Result<Arc<CatalogObject>> {
-        self.schema_registry.create_graph(name, directed).await
-    }
-
-    /// Register a log stream in the schema registry
-    pub async fn register_log_stream(
-        &self,
-        name: &str,
-        retention_seconds: u64,
-    ) -> Result<Arc<CatalogObject>> {
-        self.schema_registry
-            .create_log_stream(name, retention_seconds)
-            .await
-    }
-
-    /// Get a catalog object by fully qualified name
-    pub async fn get_catalog_object(&self, fqn: &str) -> Result<Arc<CatalogObject>> {
-        self.schema_registry.get(fqn).await
-    }
-
-    /// List all catalog objects
-    pub async fn list_catalog_objects(&self) -> Vec<Arc<CatalogObject>> {
-        self.schema_registry.list_all().await
-    }
-
-    /// List catalog objects by type
-    pub async fn list_objects_by_type(&self, object_type: ObjectType) -> Vec<Arc<CatalogObject>> {
-        self.schema_registry.list_by_type(object_type).await
     }
 }
 
@@ -415,7 +329,6 @@ impl MultiModelStorageEngine for MultiModelStorageFacade {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::internal::ObjectType;
 
     #[test]
     fn test_facade_default() {
@@ -436,79 +349,5 @@ mod tests {
         let stats = facade.get_multi_model_stats().await.unwrap();
         assert_eq!(stats.vector_count, 0);
         assert_eq!(stats.graph_node_count, 0);
-    }
-
-    #[tokio::test]
-    async fn test_facade_schema_registry() {
-        let facade = MultiModelStorageFacade::new();
-
-        // Register a vector collection
-        let obj = facade
-            .register_vector_collection("embeddings", 768, "cosine")
-            .await
-            .unwrap();
-        assert_eq!(obj.name, "embeddings");
-        assert_eq!(obj.object_type, ObjectType::VectorCollection);
-
-        // Get it back
-        let retrieved = facade
-            .get_catalog_object("default.public.embeddings")
-            .await
-            .unwrap();
-        assert_eq!(retrieved.name, "embeddings");
-    }
-
-    #[tokio::test]
-    async fn test_facade_register_multiple_types() {
-        let facade = MultiModelStorageFacade::new();
-
-        // Register different object types
-        facade
-            .register_vector_collection("vectors", 128, "l2")
-            .await
-            .unwrap();
-        facade
-            .register_document_collection("documents", None)
-            .await
-            .unwrap();
-        facade.register_graph("social", true).await.unwrap();
-        facade.register_log_stream("logs", 86400).await.unwrap();
-
-        // List all objects
-        let all = facade.list_catalog_objects().await;
-        assert_eq!(all.len(), 4);
-
-        // List by type
-        let vectors = facade
-            .list_objects_by_type(ObjectType::VectorCollection)
-            .await;
-        assert_eq!(vectors.len(), 1);
-
-        let graphs = facade.list_objects_by_type(ObjectType::Graph).await;
-        assert_eq!(graphs.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_facade_information_schema() {
-        let facade = MultiModelStorageFacade::new();
-
-        facade
-            .register_vector_collection("embeddings", 768, "cosine")
-            .await
-            .unwrap();
-        facade.register_graph("knowledge", true).await.unwrap();
-
-        let info_schema = facade.information_schema();
-
-        let tables = info_schema.tables().await;
-        assert_eq!(tables.len(), 2);
-
-        let vectors = info_schema.vector_collections().await;
-        assert_eq!(vectors.len(), 1);
-        assert_eq!(vectors[0].dimension, 768);
-
-        let graphs = info_schema.graphs().await;
-        assert_eq!(graphs.len(), 1);
-        assert_eq!(graphs[0].graph_type, "directed");
     }
 }

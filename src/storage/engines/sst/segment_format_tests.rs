@@ -3105,6 +3105,7 @@ fn write_region_e_segment(path: &std::path::Path, n: usize) {
         path,
         &records,
         "col",
+        0,
         1,
         VectorQuant::RaBitQ,
         VectorQuant::Sq8,
@@ -3506,6 +3507,7 @@ async fn stage_f_user_tag_footer_prune_via_self_describing_segment() {
         &path,
         &records,
         "col",
+        0,
         1,
         VectorQuant::RaBitQ,
         VectorQuant::Sq8,
@@ -6530,4 +6532,63 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
             .map(|h| (h.oid, h.distance))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn pax_segment_stamps_catalog_schema_fingerprint_and_preserves_legacy_zero_fallback() {
+    use proximadb_block_format::{BlockHeader, HEADER_SIZE};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let records: Vec<ProximaRecord> = (0..12)
+        .map(|i| {
+            let vec: Vec<f32> = (0..16).map(|d| (i * 16 + d) as f32 * 0.01).collect();
+            ProximaRecord {
+                oid: format!("rec-{i}"),
+                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                    "embedding",
+                    "dense",
+                    16,
+                    vec,
+                )],
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let stamped_path = tmp.path().join("stamped.pax");
+    let expected_fp = 0xfeed_face_cafe_beef_u64;
+    write_pax_segment_full_with_layout_and_fingerprint(
+        &stamped_path,
+        &records,
+        "col_fp",
+        expected_fp,
+        1,
+        VectorQuant::RawF32,
+        VectorQuant::Sq8,
+        false,
+        None,
+        false,
+        &[],
+        None,
+    )
+    .unwrap();
+
+    let stamped_bytes = std::fs::read(&stamped_path).unwrap();
+    let stamped_header = BlockHeader::from_bytes(&stamped_bytes[..HEADER_SIZE]).unwrap();
+    assert_eq!(stamped_header.schema_fingerprint, expected_fp);
+
+    let legacy_path = tmp.path().join("legacy.pax");
+    write_pax_segment(
+        &legacy_path,
+        &records,
+        "col_fp",
+        1,
+        VectorQuant::RawF32,
+        None,
+        None,
+    )
+    .unwrap();
+    let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+    let legacy_header = BlockHeader::from_bytes(&legacy_bytes[..HEADER_SIZE]).unwrap();
+    assert_eq!(legacy_header.schema_fingerprint, 0);
 }

@@ -28,7 +28,6 @@ use proximadb::proto::proximadb_v1::{
 };
 use proximadb::services::vector_operations_service::VectorOperationsService;
 use proximadb::storage::engines::sst::SstEngine;
-use proximadb::storage::metadata::store::MetadataCacheConfig;
 use proximadb::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
 use proximadb::storage::persistence::write_ahead_log::config::WriteBufferStrategyType;
 use proximadb::storage::persistence::write_ahead_log::{WALConfig, WriteAheadLogManager};
@@ -557,25 +556,6 @@ impl UnifiedTestEnvironment {
 
     // Removed setup_test_assignment - StorageAssignment no longer exists in proto
 
-    /// Create metadata store config (for backward compatibility)  
-    pub fn create_metadata_store_config(
-        &self,
-    ) -> proximadb::storage::metadata::MetadataStoreConfig {
-        let metadata_path = self
-            .persistent_dir
-            .join("metadata")
-            .to_str()
-            .unwrap()
-            .to_string();
-        proximadb::storage::metadata::MetadataStoreConfig {
-            metadata_storage_urls: vec![metadata_path], // Filesystem API defaults to file:// scheme
-            enable_atomic_operations: true,
-            cache_config: MetadataCacheConfig::default(),
-            backup_config: None,
-            replication_config: None,
-        }
-    }
-
     /// Create test collection with storage (for backward compatibility)
     pub fn create_test_collection_with_storage(
         &self,
@@ -909,19 +889,6 @@ pub fn create_test_vectors(count: usize, dimension: usize, prefix: &str) -> Vec<
             expires_at: None,
         })
         .collect()
-}
-
-/// Create metadata store config (global function for backward compatibility)  
-pub fn create_metadata_store_config() -> proximadb::storage::metadata::MetadataStoreConfig {
-    let temp_dir = std::env::temp_dir().join("proximadb_test").join("metadata");
-    let metadata_path = temp_dir.to_str().unwrap().to_string();
-    proximadb::storage::metadata::MetadataStoreConfig {
-        metadata_storage_urls: vec![metadata_path], // Filesystem API defaults to file:// scheme
-        enable_atomic_operations: true,
-        cache_config: MetadataCacheConfig::default(),
-        backup_config: None,
-        replication_config: None,
-    }
 }
 
 /// Create test collection with storage (global function for backward compatibility)

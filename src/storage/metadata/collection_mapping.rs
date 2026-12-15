@@ -313,6 +313,7 @@ pub(crate) fn merge_canonical_band(
             .properties
             .insert(DECLARED_ORDINAL_PROPERTY.to_string(), ordinal.to_string());
     }
+    schema.refresh_fingerprint();
     Ok(())
 }
 
@@ -977,6 +978,7 @@ pub(crate) fn catalog_schema_from_collection(
         "collection.config_json".to_string(),
         serde_json::to_string(config).context("serializing collection config for catalog asset")?,
     );
+    schema.refresh_fingerprint();
 
     Ok(schema)
 }
@@ -1499,5 +1501,61 @@ mod tests {
                 .to_string()
                 .contains("incomplete typed account/namespace/collection identity")
         );
+    }
+
+    #[test]
+    fn catalog_schema_from_collection_stamps_and_refreshes_deterministic_fingerprint() {
+        let mk_collection = |dim: u32, extra_col: Option<&str>| {
+            let mut filterable_columns = Vec::new();
+            if let Some(col_name) = extra_col {
+                filterable_columns.push(FilterableColumnSpec {
+                    name: col_name.to_string(),
+                    data_type: FilterableDataType::FilterableString as i32,
+                    indexed: true,
+                    supports_range: false,
+                    estimated_cardinality: None,
+                });
+            }
+            Collection {
+                id: "101".to_string(),
+                config: Some(CollectionConfig {
+                    name: "fp_docs".to_string(),
+                    dimension: dim,
+                    storage_engine: Some(StorageEngine::Sst as i32),
+                    filterable_columns,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        let s1 = catalog_schema_from_collection(&mk_collection(384, None)).expect("s1");
+        let s2 = catalog_schema_from_collection(&mk_collection(384, None)).expect("s2");
+        let s_dim = catalog_schema_from_collection(&mk_collection(768, None)).expect("s_dim");
+        let mut s_col =
+            catalog_schema_from_collection(&mk_collection(384, Some("category"))).expect("s_col");
+
+        assert_ne!(s1.fingerprint, 0);
+        assert_eq!(s1.fingerprint, s2.fingerprint);
+        assert_ne!(s1.fingerprint, s_dim.fingerprint);
+        assert_ne!(s1.fingerprint, s_col.fingerprint);
+
+        // Merging canonical columns refreshes the fingerprint deterministically.
+        let before_merge = s_col.fingerprint;
+        let canonical = collection_schema_columns_to_catalog_columns(&[
+            proximadb_runtime::CollectionSchemaColumn {
+                name: "score".to_string(),
+                data_type: ProximaType::Float64,
+                nullable: false,
+                indexed: false,
+                filterable: true,
+                text_storage: None,
+                max_length: None,
+            },
+        ]);
+        merge_canonical_band(&mut s_col, canonical).expect("merge canonical band");
+        assert_ne!(s_col.fingerprint, 0);
+        assert_ne!(s_col.fingerprint, before_merge);
+        assert_eq!(s_col.fingerprint, s_col.compute_fingerprint());
     }
 }

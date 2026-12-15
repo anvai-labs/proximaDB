@@ -247,10 +247,44 @@ pub fn write_pax_segment_full_with_layout(
     shred_spec: &[proximadb_block_format::ShredColumn],
     destination_url: Option<&str>,
 ) -> Result<SegmentMeta> {
+    write_pax_segment_full_with_layout_and_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        rg_layout,
+        shred_spec,
+        destination_url,
+    )
+}
+
+/// Like [`write_pax_segment_full_with_layout`] with an explicit catalog
+/// `schema_fingerprint` (`0` = legacy/absent sentinel).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_full_with_layout_and_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    rg_layout: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+) -> Result<SegmentMeta> {
     Ok(write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -281,10 +315,46 @@ pub fn write_pax_segment_full_with_cache_seed_and_layout(
     shred_spec: &[proximadb_block_format::ShredColumn],
     destination_url: Option<&str>,
 ) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
+    write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        rg_layout,
+        include_sq8,
+        shred_spec,
+        destination_url,
+    )
+}
+
+/// Like [`write_pax_segment_full_with_cache_seed_and_layout`] with an explicit
+/// catalog `schema_fingerprint` (`0` = legacy/absent sentinel).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    rg_layout: bool,
+    include_sq8: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
     write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -331,6 +401,7 @@ fn write_pax_segment_full_internal(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -386,6 +457,7 @@ fn write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -428,6 +500,7 @@ pub fn write_pax_segment_compacted(
         path,
         records,
         collection_id,
+        0,
         embedding_count,
         quant,
         rerank_quant,
@@ -458,6 +531,7 @@ pub fn write_pax_segment_compacted_with_cache_seed(
         path,
         records,
         collection_id,
+        0,
         embedding_count,
         quant,
         rerank_quant,
@@ -487,10 +561,44 @@ pub fn write_pax_segment_compacted_shredded(
     destination_url: Option<&str>,
     rg_layout: Option<bool>,
 ) -> Result<SegmentMeta> {
+    write_pax_segment_compacted_shredded_with_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        shred_spec,
+        destination_url,
+        rg_layout,
+    )
+}
+
+/// Like [`write_pax_segment_compacted_shredded`] with an explicit
+/// `schema_fingerprint` propagated from the compacted inputs (`0` = legacy).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_compacted_shredded_with_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+    rg_layout: Option<bool>,
+) -> Result<SegmentMeta> {
     Ok(write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -528,10 +636,46 @@ pub fn write_pax_segment_compacted_with_cache_seed_shredded(
     destination_url: Option<&str>,
     rg_layout: Option<bool>,
 ) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
+    write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        include_sq8,
+        shred_spec,
+        destination_url,
+        rg_layout,
+    )
+}
+
+/// Like [`write_pax_segment_compacted_with_cache_seed_shredded`] with an
+/// explicit `schema_fingerprint` propagated from the compacted inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    include_sq8: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+    rg_layout: Option<bool>,
+) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
     write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -549,6 +693,7 @@ fn write_pax_segment_compacted_internal(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -618,6 +763,7 @@ fn write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -641,6 +787,7 @@ pub(crate) fn pax_spill_compaction_writer(
     path: &Path,
     scratch_root: &Path,
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     rerank_quant: VectorQuant,
     f32_tier: bool,
@@ -658,7 +805,7 @@ pub(crate) fn pax_spill_compaction_writer(
         BlockMode::Pax,
         BlockCompression::Zstd,
         collection_id,
-        0,
+        schema_fingerprint,
         embedding_count.max(1),
         target_block,
     )
@@ -698,6 +845,7 @@ fn write_pax_segment_ordered(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -717,7 +865,7 @@ fn write_pax_segment_ordered(
         BlockMode::Pax,
         BlockCompression::Zstd,
         collection_id,
-        0, // schema_fingerprint — derived from the catalog schema in a later phase
+        schema_fingerprint,
         embedding_count.max(1),
         target_block,
     )

@@ -197,6 +197,12 @@ mod tests {
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
         ),
         (
+            "src/services/graph_collection.rs",
+            1,
+            "graph collection metadata service partitions descriptors under [tenant, \
+             \"__graph_collections\"] or [\"__graph_collections\"] in the default catalog",
+        ),
+        (
             "src/services/operations/catalog_bulk_write.rs",
             2,
             "unit tests (TD-METERDIR-1 step 14 asserts the persisted row)",

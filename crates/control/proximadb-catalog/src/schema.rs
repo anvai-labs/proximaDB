@@ -513,6 +513,7 @@ pub fn normalize_identity(schema: &mut CatalogTableSchema) {
                 .push(ColumnConstraint::Unique { columns });
         }
     }
+    schema.refresh_fingerprint();
 }
 
 /// Apply schema evolution changes and return a new schema.

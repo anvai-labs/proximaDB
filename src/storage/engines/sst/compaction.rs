@@ -3126,11 +3126,17 @@ impl Compaction {
             };
             // TD-PAXRG-1 / TD-READFID-2: the exact tier was resolved by the
             // spill entry from the inputs (intersection rule, port reads).
+            let (_, schema_fingerprint) = Self::extract_shred_spec_and_fingerprint_from_inputs(
+                &self.filesystem_port(),
+                &task.input_files,
+            )
+            .await;
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
                     Path::new(staged.local_path()),
                     &scratch_root,
                     &collection_id,
+                    schema_fingerprint,
                     1,
                     proximadb_block_format::VectorQuant::Sq8,
                     f32_tier,
@@ -3817,11 +3823,12 @@ impl Compaction {
                     // / schema in hand at compaction). The merged records keep their
                     // `props` (ADR-055), so re-shred with the same spec reproduces
                     // the columns. Empty (legacy/non-shredded inputs) ⇒ byte-identical.
-                    let shred_spec = Self::extract_shred_spec_from_inputs(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                    )
-                    .await;
+                    let (shred_spec, schema_fingerprint) =
+                        Self::extract_shred_spec_and_fingerprint_from_inputs(
+                            &self.filesystem_port(),
+                            &task.input_files,
+                        )
+                        .await;
                     // TD-PAXDIR-1 D3: classify with the collection's shared
                     // model (scoped to the synchronous write below).
                     let collection_model = self.shared_collection_model(&task.output_file).await;
@@ -3831,10 +3838,11 @@ impl Compaction {
                         );
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded(
+                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
                                 &staging_file_path,
                                 &records,
                                 &collection_id,
+                                schema_fingerprint,
                                 embedding_count,
                                 base_quant,
                                 rerank_quant,
@@ -3851,10 +3859,11 @@ impl Compaction {
                             })?;
                         pax_cache_seed = write.cache_seed;
                     } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded(
+                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
                             &staging_file_path,
                             &records,
                             &collection_id,
+                            schema_fingerprint,
                             embedding_count,
                             base_quant,
                             rerank_quant,
@@ -4005,11 +4014,12 @@ impl Compaction {
                     // TD-FPRUNE-1 A1: preserve shredded filterable-tag columns across
                     // compaction (see the atomic arm above) — rebuild the spec from an
                     // input segment's self-describing footer.
-                    let shred_spec = Self::extract_shred_spec_from_inputs(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                    )
-                    .await;
+                    let (shred_spec, schema_fingerprint) =
+                        Self::extract_shred_spec_and_fingerprint_from_inputs(
+                            &self.filesystem_port(),
+                            &task.input_files,
+                        )
+                        .await;
                     // TD-PAXDIR-1 D3: classify with the collection's shared
                     // model (scoped to the synchronous write below).
                     let collection_model = self.shared_collection_model(&task.output_file).await;
@@ -4019,10 +4029,11 @@ impl Compaction {
                         );
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded(
+                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
                                 &task.output_file,
                                 &records,
                                 &collection_id,
+                                schema_fingerprint,
                                 embedding_count,
                                 base_quant,
                                 rerank_quant,
@@ -4039,10 +4050,11 @@ impl Compaction {
                             })?;
                         pax_cache_seed = write.cache_seed;
                     } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded(
+                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
                             &task.output_file,
                             &records,
                             &collection_id,
+                            schema_fingerprint,
                             embedding_count,
                             base_quant,
                             rerank_quant,
@@ -4355,11 +4367,14 @@ impl Compaction {
     /// full union across inputs is a robustness follow-up for cross-flush schema
     /// evolution). Any read/parse failure ⇒ empty spec (byte-identical, no shred),
     /// never a compaction failure.
-    async fn extract_shred_spec_from_inputs(
+    async fn extract_shred_spec_and_fingerprint_from_inputs(
         factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
         input_files: &[PathBuf],
-    ) -> Vec<proximadb_block_format::ShredColumn> {
+    ) -> (Vec<proximadb_block_format::ShredColumn>, u64) {
+        use proximadb_block_format::{BlockHeader, HEADER_SIZE};
         use proximadb_storage_common::segment_layout::SegmentFooterIndex;
+        let mut shred_spec = Vec::new();
+        let mut schema_fingerprint = 0_u64;
         for input in input_files {
             let url = input.to_string_lossy();
             let Ok(bytes) =
@@ -4367,7 +4382,26 @@ impl Compaction {
             else {
                 continue;
             };
-            if let Ok(Some(footer)) = SegmentFooterIndex::locate_in_segment(&bytes)
+            let footer_opt = SegmentFooterIndex::locate_in_segment(&bytes).ok().flatten();
+            if schema_fingerprint == 0 {
+                // Coalesced PAX carries its first block at `footer.blocks[0].offset`;
+                // non-coalesced PAX starts directly with BlockHeader at offset 0.
+                let block_offset = footer_opt
+                    .as_ref()
+                    .and_then(|f| f.blocks.first())
+                    .and_then(|b| usize::try_from(b.offset).ok())
+                    .unwrap_or(0);
+                if let Some(header_slice) = bytes
+                    .get(block_offset..)
+                    .and_then(|rest| rest.get(..HEADER_SIZE))
+                    && let Ok(header) = BlockHeader::from_bytes(header_slice)
+                    && header.schema_fingerprint != 0
+                {
+                    schema_fingerprint = header.schema_fingerprint;
+                }
+            }
+            if shred_spec.is_empty()
+                && let Some(footer) = footer_opt
                 && !footer.shred_field_map.is_empty()
             {
                 // TD-FPRUNE-1 P5 slice 3: the v2 field-map carries the
@@ -4375,10 +4409,13 @@ impl Compaction {
                 // (typed re-shred) instead of regressing to the complete
                 // tail on rewrite. A v1 map (untyped, all-legacy) parses as
                 // untyped columns — the conservative complete-tail rewrite.
-                return footer.shred_field_map;
+                shred_spec = footer.shred_field_map;
+            }
+            if !shred_spec.is_empty() && schema_fingerprint != 0 {
+                break;
             }
         }
-        Vec::new()
+        (shred_spec, schema_fingerprint)
     }
 
     /// 🚀 NEW: Read all records from SSTable using unified reader with compaction optimizations

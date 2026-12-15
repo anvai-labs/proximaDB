@@ -508,7 +508,8 @@ pub struct CatalogTableSchema {
     /// Parent schema ID (for inheritance tracking).
     #[serde(default)]
     pub parent_schema_id: Option<String>,
-    /// Schema fingerprint for fast comparison (xxhash64-style).
+    /// Schema fingerprint for fast comparison (deterministic 64-bit FNV-1a).
+    /// `0` is preserved as the legacy/absent sentinel for mixed-read safety.
     #[serde(default)]
     pub fingerprint: u64,
     /// Creation timestamp (millis since epoch) of the storage-plane schema.
@@ -801,21 +802,22 @@ impl CatalogTableSchema {
         columns: Vec<CatalogColumn>,
         primary_key_ids: Vec<i32>,
     ) -> Self {
-        let fingerprint = Self::compute_fingerprint_for_columns(&columns);
         let primary_key = primary_key_ids
             .iter()
             .filter_map(|id| columns.iter().find(|c| c.id == *id).map(|c| c.name.clone()))
             .collect();
-        Self {
+        let mut schema = Self {
             schema_id: schema_id.into(),
             version: 1,
             columns,
             primary_key,
-            fingerprint,
+            fingerprint: LEGACY_SCHEMA_FINGERPRINT_SENTINEL,
             created_at_ms_schema: proximadb_kernel::time::now_unix_ms(),
             is_legacy_vector_record: false,
             ..Default::default()
-        }
+        };
+        schema.refresh_fingerprint();
+        schema
     }
 
     /// Create the legacy VectorRecord schema (v0) for backward compatibility.
@@ -858,18 +860,19 @@ impl CatalogTableSchema {
             },
         ];
 
-        let fingerprint = Self::compute_fingerprint_for_columns(&columns);
-        Self {
+        let mut schema = Self {
             schema_id: "vector_record_v0".to_string(),
             version: 0,
             columns,
             primary_key: vec!["id".to_string()],
-            fingerprint,
+            fingerprint: LEGACY_SCHEMA_FINGERPRINT_SENTINEL,
             properties: HashMap::from([("legacy".to_string(), "true".to_string())]),
             created_at_ms_schema: 0,
             is_legacy_vector_record: true,
             ..Default::default()
-        }
+        };
+        schema.refresh_fingerprint();
+        schema
     }
 
     /// Create a standard vector schema with custom metadata columns.
@@ -931,21 +934,84 @@ impl CatalogTableSchema {
         Self::from_columns(schema_id, columns, Vec::new())
     }
 
-    /// Compute the schema fingerprint over the active (non-tombstoned) columns.
+    /// Compute a cross-platform deterministic 64-bit FNV-1a fingerprint over
+    /// the active (non-tombstoned) columns using length-prefixed framing.
+    ///
+    /// Covers each active column's stable `id`, `name`, canonical `ProximaType`
+    /// (including vector dimension from either the type or the column's
+    /// `"dimension"` property when the type carries `dim: 0`), and `nullable`.
+    /// Returns [`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`] (`0`) when there are no
+    /// active columns; otherwise maps a hypothetical `0` digest to `1` so `0`
+    /// remains strictly reserved as the legacy/absent sentinel.
     pub fn compute_fingerprint_for_columns(columns: &[CatalogColumn]) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        for col in columns {
-            if !col.is_deleted {
-                col.id.hash(&mut hasher);
-                col.name.hash(&mut hasher);
-                format!("{:?}", col.data_type).hash(&mut hasher);
-                col.nullable.hash(&mut hasher);
-            }
+        let active_count = columns.iter().filter(|c| !c.is_deleted).count();
+        if active_count == 0 {
+            return LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
         }
-        hasher.finish()
+        let mut hasher = Fnv1a64::new();
+        hasher.write_str("proximadb.schema.columns.v1");
+        hasher.write_u32_le(u32::try_from(active_count).unwrap_or(u32::MAX));
+        for col in columns.iter().filter(|c| !c.is_deleted) {
+            hash_catalog_column(&mut hasher, col);
+        }
+        hasher.finish_non_zero()
+    }
+
+    /// Compute the full cross-platform deterministic 64-bit FNV-1a schema
+    /// fingerprint covering ordered active columns (id, name, canonical
+    /// `ProximaType` including vector dimension, nullability) plus key schema
+    /// metadata (`primary_key`, `canonical_embedding_precision`, and
+    /// `is_legacy_vector_record`).
+    ///
+    /// Returns [`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`] (`0`) only when the
+    /// schema has neither active columns nor a primary key (e.g. a bare
+    /// unpopulated schema or column-less MLOps asset). Non-empty schemas always
+    /// produce a non-zero fingerprint so `0` stays reserved as the legacy
+    /// sentinel for mixed-read safety.
+    pub fn compute_fingerprint(&self) -> u64 {
+        let active_count = self.columns.iter().filter(|c| !c.is_deleted).count();
+        if active_count == 0 && self.primary_key.is_empty() {
+            return LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
+        }
+        let mut hasher = Fnv1a64::new();
+        hasher.write_str("proximadb.schema.v1");
+        hasher.write_u32_le(u32::try_from(active_count).unwrap_or(u32::MAX));
+        for col in self.columns.iter().filter(|c| !c.is_deleted) {
+            hash_catalog_column(&mut hasher, col);
+        }
+        // Key schema metadata section.
+        hasher.write_u8(0x01);
+        hasher.write_u32_le(u32::try_from(self.primary_key.len()).unwrap_or(u32::MAX));
+        for pk in &self.primary_key {
+            hasher.write_str(pk);
+        }
+        hasher.write_u8(self.canonical_embedding_precision as u8);
+        hasher.write_bool(self.is_legacy_vector_record);
+        hasher.finish_non_zero()
+    }
+
+    /// Recompute and stamp `self.fingerprint`, returning the new fingerprint.
+    pub fn refresh_fingerprint(&mut self) -> u64 {
+        let fp = self.compute_fingerprint();
+        self.fingerprint = fp;
+        fp
+    }
+
+    /// Builder helper returning `self` with `self.fingerprint` refreshed.
+    pub fn with_refreshed_fingerprint(mut self) -> Self {
+        self.refresh_fingerprint();
+        self
+    }
+
+    /// Return `self.fingerprint` when stamped (non-zero), otherwise derive it
+    /// on the fly via [`Self::compute_fingerprint`]. Preserves `0` only for
+    /// empty/absent schemas.
+    pub fn effective_fingerprint(&self) -> u64 {
+        if self.fingerprint != LEGACY_SCHEMA_FINGERPRINT_SENTINEL {
+            self.fingerprint
+        } else {
+            self.compute_fingerprint()
+        }
     }
 
     /// Active column by stable id (skips tombstoned columns).
@@ -2490,4 +2556,327 @@ pub(crate) fn validate_contract_digest(value: &str) -> anyhow::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Legacy / absent schema fingerprint sentinel (mixed-read safety: segments or
+/// persisted schemas written before deterministic fingerprinting carry `0`).
+pub const LEGACY_SCHEMA_FINGERPRINT_SENTINEL: u64 = 0;
+
+/// Cross-platform deterministic 64-bit FNV-1a hasher with length-prefixed
+/// framing. Unlike `std::collections::hash_map::DefaultHasher`, this produces
+/// identical digests across Rust releases, architectures, and OSes.
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
+    }
+
+    fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    fn write_i32_le(&mut self, value: i32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u32_le(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64_le(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_str(&mut self, value: &str) {
+        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        self.write_u32_le(len);
+        self.write_bytes(value.as_bytes());
+    }
+
+    fn finish_non_zero(self) -> u64 {
+        if self.0 == LEGACY_SCHEMA_FINGERPRINT_SENTINEL {
+            1
+        } else {
+            self.0
+        }
+    }
+}
+
+fn hash_time_unit(hasher: &mut Fnv1a64, unit: TimeUnit) {
+    let tag = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 2,
+        TimeUnit::Microsecond => 3,
+        TimeUnit::Nanosecond => 4,
+    };
+    hasher.write_u8(tag);
+}
+
+fn hash_vector_element(hasher: &mut Fnv1a64, element: VectorElement) {
+    let tag = match element {
+        VectorElement::Float16 => 1,
+        VectorElement::BFloat16 => 2,
+        VectorElement::Float32 => 3,
+        VectorElement::Float64 => 4,
+        VectorElement::Int8 => 5,
+    };
+    hasher.write_u8(tag);
+}
+
+fn hash_proxima_type(hasher: &mut Fnv1a64, ty: &ProximaType, property_dim: Option<u64>) {
+    match ty {
+        ProximaType::Boolean => hasher.write_u8(1),
+        ProximaType::Int8 => hasher.write_u8(2),
+        ProximaType::Int16 => hasher.write_u8(3),
+        ProximaType::Int32 => hasher.write_u8(4),
+        ProximaType::Int64 => hasher.write_u8(5),
+        ProximaType::UInt8 => hasher.write_u8(6),
+        ProximaType::UInt16 => hasher.write_u8(7),
+        ProximaType::UInt32 => hasher.write_u8(8),
+        ProximaType::UInt64 => hasher.write_u8(9),
+        ProximaType::Float16 => hasher.write_u8(10),
+        ProximaType::Float32 => hasher.write_u8(11),
+        ProximaType::Float64 => hasher.write_u8(12),
+        ProximaType::Decimal { precision, scale } => {
+            hasher.write_u8(13);
+            hasher.write_u8(*precision);
+            hasher.write_u8(*scale);
+        }
+        ProximaType::String => hasher.write_u8(14),
+        ProximaType::Symbol => hasher.write_u8(15),
+        ProximaType::Binary => hasher.write_u8(16),
+        ProximaType::Date => hasher.write_u8(17),
+        ProximaType::Time(unit) => {
+            hasher.write_u8(18);
+            hash_time_unit(hasher, *unit);
+        }
+        ProximaType::Timestamp(unit) => {
+            hasher.write_u8(19);
+            hash_time_unit(hasher, *unit);
+        }
+        ProximaType::TimestampTz(unit) => {
+            hasher.write_u8(20);
+            hash_time_unit(hasher, *unit);
+        }
+        ProximaType::Interval(unit) => {
+            hasher.write_u8(21);
+            hash_time_unit(hasher, *unit);
+        }
+        ProximaType::Duration(unit) => {
+            hasher.write_u8(22);
+            hash_time_unit(hasher, *unit);
+        }
+        ProximaType::Uuid => hasher.write_u8(23),
+        ProximaType::ULID => hasher.write_u8(24),
+        ProximaType::Json => hasher.write_u8(25),
+        ProximaType::Jsonb => hasher.write_u8(26),
+        ProximaType::Array(inner) => {
+            hasher.write_u8(27);
+            hash_proxima_type(hasher, inner, None);
+        }
+        ProximaType::Map { key, value } => {
+            hasher.write_u8(28);
+            hash_proxima_type(hasher, key, None);
+            hash_proxima_type(hasher, value, None);
+        }
+        ProximaType::Struct { fields } => {
+            hasher.write_u8(29);
+            hasher.write_u32_le(u32::try_from(fields.len()).unwrap_or(u32::MAX));
+            for (name, field_type) in fields {
+                hasher.write_str(name);
+                hash_proxima_type(hasher, field_type, None);
+            }
+        }
+        ProximaType::DenseVector { element, dim } => {
+            hasher.write_u8(30);
+            hash_vector_element(hasher, *element);
+            let effective_dim = if *dim > 0 {
+                *dim as u64
+            } else {
+                property_dim.unwrap_or(0)
+            };
+            hasher.write_u64_le(effective_dim);
+        }
+        ProximaType::SparseVector { element } => {
+            hasher.write_u8(31);
+            hash_vector_element(hasher, *element);
+        }
+        ProximaType::BinaryVector { dim } => {
+            hasher.write_u8(32);
+            let effective_dim = if *dim > 0 {
+                *dim as u64
+            } else {
+                property_dim.unwrap_or(0)
+            };
+            hasher.write_u64_le(effective_dim);
+        }
+        ProximaType::Point => hasher.write_u8(33),
+        ProximaType::GeographyPoint => hasher.write_u8(34),
+        ProximaType::Null => hasher.write_u8(35),
+    }
+}
+
+fn hash_catalog_column(hasher: &mut Fnv1a64, col: &CatalogColumn) {
+    hasher.write_i32_le(col.id);
+    hasher.write_str(&col.name);
+    let prop_dim = col
+        .properties
+        .get("dimension")
+        .and_then(|d| d.parse::<u64>().ok());
+    hash_proxima_type(hasher, &col.data_type, prop_dim);
+    hasher.write_bool(col.nullable);
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_is_deterministic_and_non_zero_for_real_schemas() {
+        let s1 = CatalogTableSchema::new("docs")
+            .with_column(CatalogColumn::new(0, "id", ProximaType::String).nullable(false))
+            .with_column(CatalogColumn::new(
+                1,
+                "embedding",
+                ProximaType::DenseVector {
+                    element: VectorElement::Float32,
+                    dim: 384,
+                },
+            ))
+            .with_primary_key(vec!["id".to_string()])
+            .with_refreshed_fingerprint();
+
+        let s2 = CatalogTableSchema::new("docs")
+            .with_column(CatalogColumn::new(0, "id", ProximaType::String).nullable(false))
+            .with_column(CatalogColumn::new(
+                1,
+                "embedding",
+                ProximaType::DenseVector {
+                    element: VectorElement::Float32,
+                    dim: 384,
+                },
+            ))
+            .with_primary_key(vec!["id".to_string()])
+            .with_refreshed_fingerprint();
+
+        assert_ne!(s1.fingerprint, LEGACY_SCHEMA_FINGERPRINT_SENTINEL);
+        assert_eq!(s1.fingerprint, s2.fingerprint);
+        assert_eq!(s1.fingerprint, s1.compute_fingerprint());
+        assert_eq!(s1.effective_fingerprint(), s1.fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_detects_column_name_type_dim_nullability_and_pk_changes() {
+        let base = CatalogTableSchema::new("items")
+            .with_column(CatalogColumn::new(0, "id", ProximaType::String).nullable(false))
+            .with_column(CatalogColumn::new(1, "score", ProximaType::Float32))
+            .with_column(CatalogColumn::new(
+                2,
+                "vec",
+                ProximaType::DenseVector {
+                    element: VectorElement::Float32,
+                    dim: 128,
+                },
+            ))
+            .with_primary_key(vec!["id".to_string()])
+            .with_refreshed_fingerprint();
+
+        // Column rename
+        let mut renamed = base.clone();
+        renamed.columns[1].name = "rank".to_string();
+        renamed.refresh_fingerprint();
+        assert_ne!(base.fingerprint, renamed.fingerprint);
+
+        // Column type change
+        let mut retyped = base.clone();
+        retyped.columns[1].data_type = ProximaType::Float64;
+        retyped.refresh_fingerprint();
+        assert_ne!(base.fingerprint, retyped.fingerprint);
+
+        // Vector dim change (inline dim)
+        let mut redim = base.clone();
+        redim.columns[2].data_type = ProximaType::DenseVector {
+            element: VectorElement::Float32,
+            dim: 256,
+        };
+        redim.refresh_fingerprint();
+        assert_ne!(base.fingerprint, redim.fingerprint);
+
+        // Vector dim change via `"dimension"` property when inline dim == 0
+        let mut prop_dim_a = CatalogTableSchema::new("items")
+            .with_column(CatalogColumn::new(0, "id", ProximaType::String).nullable(false));
+        let mut emb_a = CatalogColumn::new(
+            20,
+            "embedding",
+            ProximaType::DenseVector {
+                element: VectorElement::Float32,
+                dim: 0,
+            },
+        );
+        emb_a.properties.insert("dimension".into(), "384".into());
+        prop_dim_a.columns.push(emb_a);
+        prop_dim_a.refresh_fingerprint();
+
+        let mut prop_dim_b = prop_dim_a.clone();
+        prop_dim_b.columns[1]
+            .properties
+            .insert("dimension".into(), "768".into());
+        prop_dim_b.refresh_fingerprint();
+        assert_ne!(prop_dim_a.fingerprint, prop_dim_b.fingerprint);
+
+        // Nullability change
+        let mut nullability = base.clone();
+        nullability.columns[1].nullable = false;
+        nullability.refresh_fingerprint();
+        assert_ne!(base.fingerprint, nullability.fingerprint);
+
+        // Primary key change
+        let mut pk_changed = base.clone();
+        pk_changed.primary_key = vec!["id".to_string(), "score".to_string()];
+        pk_changed.refresh_fingerprint();
+        assert_ne!(base.fingerprint, pk_changed.fingerprint);
+
+        // Length-prefix framing prevents boundary collision ("ab"+"c" != "a"+"bc")
+        let boundary_a = CatalogTableSchema::new("t")
+            .with_column(CatalogColumn::new(1, "ab", ProximaType::String))
+            .with_column(CatalogColumn::new(2, "c", ProximaType::String))
+            .with_refreshed_fingerprint();
+        let boundary_b = CatalogTableSchema::new("t")
+            .with_column(CatalogColumn::new(1, "a", ProximaType::String))
+            .with_column(CatalogColumn::new(2, "bc", ProximaType::String))
+            .with_refreshed_fingerprint();
+        assert_ne!(boundary_a.fingerprint, boundary_b.fingerprint);
+    }
+
+    #[test]
+    fn empty_schema_preserves_zero_legacy_sentinel_and_effective_backfills_unstamped() {
+        let empty = CatalogTableSchema::new("empty");
+        assert_eq!(empty.fingerprint, LEGACY_SCHEMA_FINGERPRINT_SENTINEL);
+        assert_eq!(
+            empty.compute_fingerprint(),
+            LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+
+        let mut unstamped = CatalogTableSchema::new("legacy_loaded")
+            .with_column(CatalogColumn::new(0, "id", ProximaType::Int64).nullable(false));
+        assert_eq!(unstamped.fingerprint, LEGACY_SCHEMA_FINGERPRINT_SENTINEL);
+        let derived = unstamped.effective_fingerprint();
+        assert_ne!(derived, LEGACY_SCHEMA_FINGERPRINT_SENTINEL);
+        assert_eq!(unstamped.refresh_fingerprint(), derived);
+    }
 }
