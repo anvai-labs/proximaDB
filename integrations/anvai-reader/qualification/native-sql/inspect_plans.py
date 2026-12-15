@@ -17,7 +17,26 @@ from pg_schema import connection
 from runner import Server, port_environment, psql, require
 
 
-def inspect(server, sql, analyze=False, rows=4):
+def check_actual(report, completion, *, rows, offers, sql=None):
+    """Full-drain controls only. General plans can stop before opening every input."""
+    require(report["compute_route"] == "Native(Published)" and report["mode"] == "analyze",
+            "wrong analyzed route")
+    require(route({"rc": 0, "evidence": [completion]}) == "native", "invalid completion")
+    if sql is not None:
+        require(completion["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
+    actual = report["actual"]
+    require(same_json(actual["receipt"], completion["receipt"]), "mismatched actuals")
+    require(type(actual["rows"]) is int and actual["rows"] == rows
+            and type(actual["elapsed_us"]) is int and actual["elapsed_us"] >= 0,
+            "wrong actuals")
+    flags = [n.get("hint_offered") for n in report["plan"]["nodes"] if n["operator"] == "scan"]
+    receipt = completion["receipt"]
+    require(len(flags) == receipt["scans"] and all(type(x) is bool for x in flags)
+            and sum(flags) == offers == receipt["filter_bindings"]["bound"]
+            == receipt["hinted_scans"], "unbound physical filter")
+
+
+def inspect_report(server, sql, analyze=False, rows=4, offers=1):
     prior = server.receipts.stat().st_size
     prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
     rc, out, error, _ = psql(server.stock, server.port, prefix + sql, 60)
@@ -42,19 +61,14 @@ def inspect(server, sql, analyze=False, rows=4):
     completed = server.receipts.read_bytes()[prior:].splitlines()
     if analyze:
         require(len(completed) == 1, "expected one completion")
-        receipt = json.loads(completed[0])
-        require(route({"rc": 0, "evidence": [receipt]}) == "native", "invalid completion")
-        require(receipt["sql"] == hashlib.sha256(sql.encode()).hexdigest(), "SQL drift")
-        actual = report["actual"]
-        require(same_json(actual["receipt"], receipt["receipt"]), "mismatched actuals")
-        # These specific fixtures drain all inputs. Other plans may stop early.
-        offered = sum(n.get("hint_offered", False) for n in nodes)
-        require(actual["receipt"]["filter_bindings"]["bound"] == offered
-                == actual["receipt"]["hinted_scans"], "unbound physical filter")
-        require(actual["rows"] == rows and actual["elapsed_us"] >= 0, "wrong actuals")
+        check_actual(report, json.loads(completed[0]), rows=rows, offers=offers, sql=sql)
     else:
         require("actual" not in report and not completed, "plain EXPLAIN ran query")
-    return plan
+    return report
+
+
+def inspect(server, sql, analyze=False, rows=4, offers=1):
+    return inspect_report(server, sql, analyze, rows, offers)["plan"]
 
 
 def binary_portal(server, sql, plan):
@@ -104,8 +118,7 @@ def binary_portal(server, sql, plan):
                     "portal row limit reached the inner query")
             client.sendall(msg(b"X", b""))
     receipt, = server.receipts.read_bytes()[prior:].splitlines()
-    require(same_json(json.loads(receipt)["receipt"], received["actual"]["receipt"]),
-            "wrong extended receipt")
+    check_actual(received, json.loads(receipt), rows=4, offers=1, sql=sql)
 
 
 def typed_plan(server):
@@ -115,14 +128,13 @@ def typed_plan(server):
     with connection(port_environment(server.port)) as conn:
         answer = conn.exec_params(sql, [b"2", b"10"], [23, 23])
         require(answer.status == pq.ExecStatus.TUPLES_OK, f"parameter failure {answer.error_message!r}")
-        require(json.loads(answer.get_value(0, 0))["actual"]["rows"] == 4,
-                "bound integer comparison used text semantics")
+        wire = json.loads(answer.get_value(0, 0))
         overflow = conn.exec_params(sql, [b"2147483648", b"10"], [23, 23])
         require(overflow.status == pq.ExecStatus.FATAL_ERROR
                 and overflow.error_field(pq.DiagnosticField.SQLSTATE) == b"22003",
                 "bound integer overflow must fail before execution")
-    require(len(server.receipts.read_bytes()[before:].splitlines()) == 1,
-            "wrong completion count for prepared parameters")
+    receipt, = server.receipts.read_bytes()[before:].splitlines()
+    check_actual(wire, json.loads(receipt), rows=4, offers=1)
 
 
 def changed_namespace(server):
@@ -202,14 +214,14 @@ def run(root, output, binary, stock, scale=1):
                     for n in both["nodes"]), "missing union partitions")
         parenthesized = f"({sql}) UNION ALL {sql}"
         require(inspect(server, parenthesized) ==
-                inspect(server, parenthesized, True, rows=8), "set operation shape drift")
+                inspect(server, parenthesized, True, rows=8, offers=2), "set operation shape drift")
         for predicate, count, expected in [
             ("c_customer_sk BETWEEN 10 AND 20", 11, True),
             ("ABS(c_customer_sk) BETWEEN 10 AND 20", 11, False),
             ("c_customer_sk = 45187692", 0, True),
         ]:
             probe = "SELECT c_customer_sk FROM customer WHERE " + predicate
-            profile = inspect(server, probe, True, rows=count)
+            profile = inspect(server, probe, True, rows=count, offers=int(expected))
             scan, = [n for n in profile["nodes"] if n["operator"] == "scan"]
             require(scan["hint_offered"] is expected, "unexpected filter offer")
         binary_portal(server, sql, plan)
