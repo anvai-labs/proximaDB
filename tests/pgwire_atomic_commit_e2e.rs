@@ -60,7 +60,13 @@ impl Server {
     }
 
     async fn connect(&self) -> tokio_postgres::Client {
-        self.0.connect_as("anonymous").await.expect("connect")
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.0.connect_as("anonymous"),
+        )
+        .await
+        .expect("PgWire startup deadline")
+        .expect("connect")
     }
 }
 
