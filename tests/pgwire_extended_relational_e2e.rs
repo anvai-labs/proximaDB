@@ -109,6 +109,87 @@ async fn extended_protocol_reads_relational_tables_e2e() {
     assert_eq!(n, 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_select_preserves_aliases_and_applies_bound_limits_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    seed(&client).await;
+
+    let sql = "SELECT id AS \"NOW() FROM ignored\" FROM menu_items\nORDER\tBY \"NOW() FROM ignored\" DESC";
+    assert_eq!(
+        simple_columns(&client, sql).await,
+        Some(vec!["NOW() FROM ignored".into()])
+    );
+    let prepared = client
+        .prepare_typed(
+            &format!("{sql} LIMIT $1"),
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .expect("prepare LIMIT parameter");
+    assert_eq!(prepared.columns()[0].name(), "NOW() FROM ignored");
+
+    let rows = client
+        .query(&prepared, &[&1_i64])
+        .await
+        .expect("bound LIMIT 1");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 2);
+    let rows = client
+        .query(&prepared, &[&0_i64])
+        .await
+        .expect("bound LIMIT 0");
+    assert!(rows.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    seed(&client).await;
+    client
+        .simple_query(r#"CREATE TABLE order_case (id INT PRIMARY KEY, "Score" INT)"#)
+        .await
+        .expect("create order case fixture");
+    for sql in [
+        "SELECT id + 1 FROM menu_items",
+        "SELECT id FROM menu_items OFFSET 1",
+        "SELECT id FROM menu_items WHERE id = ANY(ARRAY[1, 2])",
+        "SELECT id FROM menu_items WHERE wrong.id = 2",
+        "SELECT id FROM menu_items FOR UPDATE",
+        "SELECT id FROM menu_items TABLESAMPLE BERNOULLI (0)",
+        r#"SELECT t."Score" FROM order_case t ORDER BY t.score"#,
+    ] {
+        let error = client
+            .simple_query(sql)
+            .await
+            .expect_err("simple SELECT should refuse");
+        assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("0A000"),
+            "{sql}: {error}"
+        );
+        let error = client
+            .query(sql, &[])
+            .await
+            .expect_err("extended SELECT should refuse");
+        assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("0A000"),
+            "{sql}: {error}"
+        );
+    }
+    client
+        .query("SELECT t.score FROM order_case t ORDER BY t.score", &[])
+        .await
+        .expect("an unquoted projection proves the folded source name");
+    let row = client
+        .query_one(r#"SELECT t."id" FROM menu_items t WHERE id = 2"#, &[])
+        .await
+        .expect("point lookup after a refusal");
+    assert_eq!(row.get::<_, i32>(0), 2);
+}
+
 /// Clients that send parameter OIDs at Parse (JDBC, Npgsql, psycopg 3,
 /// `prepare_typed`) get the same description, and bound parameters work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -520,45 +601,80 @@ async fn budgeted_portal_selects_are_rate_limited_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn budgeted_portal_honors_the_sql_limit_with_order_by_e2e() {
     use tokio::io::AsyncWriteExt;
+    use tokio_postgres::types::Type;
 
     let server = PgServer::start().await.expect("server start");
     let client = connect(&server).await;
-    seed(&client).await; // 2 rows
+    seed(&client).await;
+    client
+        .simple_query("INSERT INTO menu_items VALUES (3, 'c', 0, true)")
+        .await
+        .expect("third row beyond LIMIT");
 
     let mut stream = raw_connect(&server).await;
-    let sql = "SELECT * FROM menu_items ORDER BY id LIMIT 1";
+    let sql = "SELECT * FROM menu_items ORDER BY id LIMIT $1";
     let mut parse = vec![0u8];
     parse.extend_from_slice(sql.as_bytes());
     parse.push(0);
-    parse.extend_from_slice(&0i16.to_be_bytes());
-    let mut bind = vec![0u8, 0u8];
-    bind.extend_from_slice(&0i16.to_be_bytes());
-    bind.extend_from_slice(&0i16.to_be_bytes());
-    bind.extend_from_slice(&0i16.to_be_bytes());
+    parse.extend_from_slice(&1i16.to_be_bytes());
+    parse.extend_from_slice(&(Type::INT8.oid() as i32).to_be_bytes());
+
+    let make_bind = |value: u8| {
+        let mut bind = vec![0u8, 0u8];
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&1i32.to_be_bytes());
+        bind.push(value);
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind
+    };
     let mut out = message(b'P', &parse);
-    out.extend(message(b'B', &bind));
+    out.extend(message(b'B', &make_bind(b'2')));
     out.extend(message(b'S', &[]));
     stream.write_all(&out).await.expect("parse+bind+sync");
     loop {
         let (tag, _) = read_message(&mut stream).await;
+        assert_ne!(tag, b'E', "Parse and Bind should succeed");
         if tag == b'Z' {
             break;
         }
     }
 
     let (rows, suspended, complete, _) = execute_round(&mut stream, 1).await;
-    assert_eq!(
-        rows, 1,
-        "the page holds the LIMIT's one row — not the whole table"
-    );
+    assert_eq!(rows, 1);
     assert!(
-        complete && !suspended,
-        "the LIMIT is exhausted: CommandComplete, never PortalSuspended"
+        suspended && !complete,
+        "page one suspends with a row still in the LIMIT"
     );
-
-    // A further Execute must not resurrect the query past its LIMIT.
+    let (rows, suspended, complete, _) = execute_round(&mut stream, 1).await;
+    assert_eq!(rows, 1);
+    assert!(complete && !suspended, "page two exhausts the LIMIT");
     let (rows, _, complete, _) = execute_round(&mut stream, 0).await;
     assert_eq!(rows, 0, "nothing remains past the LIMIT");
+    assert!(complete);
+
+    let mut out = message(b'B', &make_bind(b'0'));
+    let mut execute = vec![0u8];
+    execute.extend_from_slice(&1i32.to_be_bytes());
+    out.extend(message(b'E', &execute));
+    out.extend(message(b'S', &[]));
+    stream
+        .write_all(&out)
+        .await
+        .expect("bind LIMIT 0 and execute");
+    let mut complete = false;
+    loop {
+        let (tag, body) = read_message(&mut stream).await;
+        match tag {
+            b'Z' => break,
+            b'C' => {
+                assert_eq!(body, b"SELECT 0\0");
+                complete = true;
+            }
+            b'E' | b'D' | b's' => panic!("unexpected response to LIMIT 0: {tag} {body:?}"),
+            _ => {}
+        }
+    }
     assert!(complete);
     assert!(!client.is_closed());
 }

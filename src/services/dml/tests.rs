@@ -402,6 +402,20 @@ fn test_resolve_select_projection_uses_catalog_columns() {
         vec!["record_id", "payload"]
     );
     assert!(DmlService::resolve_select_projection(&schema, &["missing".to_string()]).is_err());
+
+    let mut columns = schema.columns.clone();
+    let mut case_variant = projected[1].clone();
+    case_variant.name = "Payload".to_string();
+    columns.insert(0, case_variant);
+    let source_name = |name, allow_folded| {
+        DmlService::select_column_index(&columns, name, allow_folded)
+            .map(|index| columns[index].name.as_str())
+    };
+    assert_eq!(source_name("payload", true), Some("payload"));
+    assert_eq!(source_name("Payload", false), Some("Payload"));
+    assert_eq!(source_name("PAYLOAD", true), None);
+    assert_eq!(source_name("RECORD_ID", true), Some("record_id"));
+    assert_eq!(source_name("RECORD_ID", false), None);
 }
 
 #[test]

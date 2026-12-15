@@ -435,6 +435,21 @@ Remaining after this fix:
 * A build without `datafusion-integration` has no engine for the statement and keeps the text
   answer, as does `PROXIMADB_PGWIRE_RELATIONAL_PIPELINE=0`.
 
+== Legacy single-table SELECT admission
+
+Use the admitted SQL tree to choose the legacy reader's projection and LIMIT.
+Resolve catalog column types through the same DML service for Describe and
+Execute, and use the SQL alias for each output label. Preserve source-column
+resolution for a plain point lookup. A bound integer LIMIT is applied before
+reporting rows to the client, with the final truncation shared by ordinary
+SELECT and a paged portal after any required sort.
+
+The legacy reader returns `0A000` for a computed projection, OFFSET, FETCH,
+or an ANY/ALL predicate when the typed route has declined or is unavailable.
+This preserves correctness during the typed-execution work. Verify those
+refusals, the result label, bound LIMIT including zero, and continued use of
+the point-lookup path across both protocols.
+
 == Original fix proposal
 
 Describe every SELECT with its real row description and parameter types. Add end-to-end tests with

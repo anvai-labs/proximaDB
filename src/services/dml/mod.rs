@@ -2192,9 +2192,46 @@ impl DmlService {
         where_clause: Option<&WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<RelationalSelectResult> {
+        self.select_table_records_with_checked_where(
+            table_name,
+            projection_column_names,
+            limit,
+            where_clause,
+            &[],
+            tenant_context,
+        )
+        .await
+    }
+
+    pub(crate) async fn select_table_records_with_checked_where(
+        &self,
+        table_name: &str,
+        projection_column_names: &[String],
+        limit: Option<usize>,
+        where_clause: Option<&WhereClause>,
+        quoted_predicate_columns: &[String],
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<RelationalSelectResult> {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        for name in quoted_predicate_columns {
+            // The predicate tree receives plain strings. Verify that its folded
+            // lookup can only resolve the exact quoted catalog spelling.
+            let mut matches = table_schema
+                .columns
+                .iter()
+                .filter(|column| column.name.eq_ignore_ascii_case(name));
+            if !matches.next().is_some_and(|column| column.name == *name)
+                || matches.next().is_some()
+            {
+                return Err(anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                ));
+            }
+        }
         Self::ensure_native_select_layout(&table_schema)?;
         let selected_columns =
             Self::resolve_select_projection(&table_schema, projection_column_names)?;
@@ -5143,6 +5180,27 @@ impl DmlService {
             .collect()
     }
 
+    /// Resolve a selected catalog name exactly, then allow a unique folded
+    /// match for callers using an unquoted identifier.
+    pub(crate) fn select_column_index(
+        columns: &[CatalogColumn],
+        name: &str,
+        allow_folded: bool,
+    ) -> Option<usize> {
+        if let Some(index) = columns.iter().position(|column| column.name == name) {
+            return Some(index);
+        }
+        if !allow_folded {
+            return None;
+        }
+        let mut folded = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| column.name.eq_ignore_ascii_case(name).then_some(index));
+        let candidate = folded.next()?;
+        folded.next().is_none().then_some(candidate)
+    }
+
     fn resolve_select_projection(
         table_schema: &CatalogTableSchema,
         projection_column_names: &[String],
@@ -5155,11 +5213,8 @@ impl DmlService {
             .iter()
             .map(|column_name| {
                 let bare = Self::unqualified_column(column_name);
-                table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
+                Self::select_column_index(&table_schema.columns, bare, true)
+                    .map(|index| table_schema.columns[index].clone())
                     .ok_or_else(|| {
                         anyhow!(
                             "Column '{}' does not exist in table '{}'",

@@ -7026,13 +7026,8 @@ fn set_expr_engages(body: &SetExpr) -> bool {
             // TD-187: a bare window function (`LAG`/`LEAD`/`ROW_NUMBER`/`RANK`/etc.)
             // in the projection, with no GROUP BY/derived-table/aggregate-named
             // wrapper to accidentally trip one of the checks above, previously fell
-            // through to the legacy single-table path — whose `extract_selected_column_names`
-            // has no expression parser and mis-extracts the first bare token of a
-            // computed projection as a literal column name (`usage_user - lag(usage_user)
-            // over (...) as delta` was read as requesting the plain `usage_user` column
-            // a second time), silently returning `delta == usage_user` instead of the
-            // real lagged difference. Engage the relational/OLAP route so ANY windowed
-            // projection reaches DataFusion's real window executor.
+            // through to the legacy single-table path. Engage the relational/OLAP route
+            // so a windowed projection can reach DataFusion's window executor.
             let has_window = select.projection.iter().any(select_item_has_window);
             has_join
                 || has_group_by

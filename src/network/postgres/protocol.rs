@@ -8,6 +8,9 @@
 // - COPY protocol (for bulk data)
 
 mod bind_shape;
+mod legacy_select;
+
+use legacy_select::{LegacySelect, LegacySelectUnsupported};
 
 use super::relational_pipeline::WireProjection;
 
@@ -511,6 +514,12 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
 /// Only the classification reads the chain; the client is sent the error's
 /// own message, never its internal causes.
 fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
+    if error.is::<LegacySelectUnsupported>() {
+        return "0A000";
+    }
+    if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
+        return admission.sqlstate();
+    }
     error
         .chain()
         .find_map(|cause| not_found_sqlstate(&cause.to_string()))
@@ -1851,20 +1860,6 @@ fn pg_type_for_catalog_data_type(data_type: &ProximaType) -> PgType {
         // String / Time and any richer ProximaType variant → text.
         _ => PgType::Text,
     }
-}
-
-/// One ORDER BY key after parsing (ADR-018 Phase 2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OrderByKey {
-    /// Bare column name after identifier-cleanup (lowercased, quotes
-    /// stripped). Empty names are rejected during parse.
-    column: String,
-    /// `true` for `DESC`, `false` for `ASC` (default).
-    desc: bool,
-    /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`. Postgres
-    /// default when no explicit NULLS clause: ASC → NULLS LAST,
-    /// DESC → NULLS FIRST.
-    nulls_first: bool,
 }
 
 /// PostgreSQL message types (frontend)
@@ -3309,10 +3304,13 @@ impl PostgresProtocol {
             // An ErrorResponse may be written successfully. PostgreSQL
             // stops the current simple-query batch in that case too.
             let errors_before = self.errors_sent;
-            let exec_result =
-                std::panic::AssertUnwindSafe(self.execute_query(&translated, from_show))
-                    .catch_unwind()
-                    .await;
+            let exec_result = std::panic::AssertUnwindSafe(self.execute_query(
+                &translated,
+                from_show,
+                &to_translate,
+            ))
+            .catch_unwind()
+            .await;
             match exec_result {
                 Ok(Ok(())) if self.errors_sent != errors_before => {
                     self.transaction_fail_if_active().await;
@@ -4056,7 +4054,12 @@ impl PostgresProtocol {
     /// A statement of the simple protocol. `from_show` says it is what the
     /// translator made of a `SHOW`: only such a statement is answered by the
     /// settings the translator writes (`SingleValueQuery`).
-    async fn execute_query(&mut self, query: &str, from_show: bool) -> Result<()> {
+    async fn execute_query(
+        &mut self,
+        query: &str,
+        from_show: bool,
+        before_translation: &str,
+    ) -> Result<()> {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
@@ -4065,8 +4068,13 @@ impl PostgresProtocol {
         } else {
             PgQueryOrigin::Client
         };
-        self.execute_query_with_controls(query, ExecutionControls::default(), origin)
-            .await
+        self.execute_query_with_controls(
+            query,
+            ExecutionControls::default(),
+            origin,
+            (!from_show).then_some(before_translation),
+        )
+        .await
     }
 
     /// E0 (TD-PGPORTAL-1 follow-up): the converged rate-limit check (the SAME
@@ -4113,6 +4121,7 @@ impl PostgresProtocol {
         query: &str,
         mut controls: ExecutionControls,
         origin: PgQueryOrigin,
+        legacy_sql: Option<&str>,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -4126,7 +4135,8 @@ impl PostgresProtocol {
         // Keep the dispatcher out of the enclosing task-local futures. Debug
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
-        let execution = Box::pin(self.execute_query_with_controls_inner(query, controls, origin));
+        let execution =
+            Box::pin(self.execute_query_with_controls_inner(query, controls, origin, legacy_sql));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -4145,6 +4155,7 @@ impl PostgresProtocol {
         query: &str,
         controls: ExecutionControls,
         origin: PgQueryOrigin,
+        legacy_sql: Option<&str>,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
@@ -4353,23 +4364,22 @@ impl PostgresProtocol {
             // with a misleading "Table/Column does not exist". If the
             // relational pipeline declined a multi-table query, say so
             // specifically instead of dispatching it here.
-            if let Some(shape) = Self::legacy_unsupported_from_shape(&upper) {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "0A000",
-                        &format!(
-                            "SELECT with {shape} in FROM is not supported on the legacy \
-                             single-table path; the relational engine declined to lower this \
-                             query (TD-REL-LOWER-1). Run the server with \
-                             RUST_LOG=proximadb=debug to see the decline reason."
-                        ),
-                    )
-                    .await;
-            }
-
-            // Check if this is a simple table query
-            if let Some(table_name) = self.extract_table_name(query) {
+            // The translator can rewrite function-like text in quoted
+            // identifiers. Use the admitted original text for this reader.
+            let legacy_sql = legacy_sql.map(dispatchable_statement).unwrap_or(query);
+            let table = match Self::legacy_table_from_query(legacy_sql) {
+                Ok(table) => table,
+                Err(shape) => {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "0A000",
+                            &format!("SELECT with {shape} is not supported on the legacy single-table path"),
+                        )
+                        .await;
+                }
+            };
+            if let Some(table_name) = table {
                 // Detect store type from table name or query content
                 let store_type = self.detect_select_store_type(&table_name, &upper);
                 return match store_type {
@@ -4380,7 +4390,7 @@ impl PostgresProtocol {
                     DataModel::Graph => self.execute_graph_query(&table_name, query).await,
                     DataModel::Vector => self.execute_collection_query(&table_name, query).await,
                     DataModel::Relational | DataModel::Event => {
-                        self.execute_relational_query(query, &table_name).await
+                        self.execute_relational_query(legacy_sql, &table_name).await
                     }
                 };
             }
@@ -4653,6 +4663,7 @@ impl PostgresProtocol {
                         &translated,
                         controls,
                         PgQueryOrigin::TranslatedShow,
+                        None,
                     ))
                     .await
                 } else {
@@ -5477,30 +5488,27 @@ impl PostgresProtocol {
         }
     }
 
-    fn extract_table_name(&self, query: &str) -> Option<String> {
-        // Simple extraction: look for FROM <table>. The scan is
-        // case-insensitive over a length-preserving uppercase copy, but the
-        // slice comes from the ORIGINAL text so the identifier keeps its
-        // as-spelled case (TD-OLAP-18: lowercasing here used to destroy the
-        // declared case, so `SELECT ... FROM CaseTbl` could never resolve
-        // against a declared-case catalog entry). Only the quote characters
-        // are stripped — the DOTTED QUALIFIER must survive, because the
-        // downstream legacy path (`CatalogManager::resolve_table`) parses
-        // `ns.table` for cross-namespace routing (dropping the qualifier, as
-        // `clean_identifier` does for column refs, broke
-        // `pgwire_enforces_cross_namespace_fk_referential_actions`).
-        let from_pos = find_ascii_ci(query, "FROM ")?;
-        let after_from = &query[from_pos + 5..];
+    fn legacy_table_from_query(query: &str) -> Result<Option<String>, &'static str> {
+        if let Some(table) = LegacySelect::source_table(query) {
+            return table;
+        }
+        // Preserve routing for extension SQL without a PostgreSQL SELECT AST.
+        let upper = match Self::screened(query) {
+            Some(screened) => screened.to_ascii_uppercase(),
+            None => return Ok(None),
+        };
+        if let Some(shape) = Self::legacy_unsupported_from_shape(&upper) {
+            return Err(shape);
+        }
+        let Some(from_pos) = Self::find_keyword_outside_literals(query, " FROM ") else {
+            return Ok(None);
+        };
+        let after_from = &query[from_pos + 6..];
         let table_end = after_from
             .find(|c: char| c.is_whitespace() || c == ';')
             .unwrap_or(after_from.len());
         let table = after_from[..table_end].trim();
-        if table.is_empty() {
-            None
-        } else {
-            // The ONE shared decoder (create/read symmetric).
-            Some(crate::core::utils::decode_identifier(table).to_string())
-        }
+        Ok((!table.is_empty()).then(|| crate::core::utils::decode_identifier(table).into_owned()))
     }
 
     /// Extract vector from query string (e.g., '[0.1, 0.2, 0.3]')
@@ -5550,32 +5558,6 @@ impl PostgresProtocol {
 
         let value = value.trim_matches('\'').to_string();
         Some((Self::clean_identifier(column), value))
-    }
-
-    fn extract_selected_column_names(query: &str) -> Vec<String> {
-        let Some(select_pos) = find_ascii_ci(query, "SELECT ") else {
-            return Vec::new();
-        };
-        let Some(from_pos) = find_ascii_ci(query, " FROM ") else {
-            return Vec::new();
-        };
-
-        let projection = query[select_pos + 7..from_pos].trim();
-        if projection == "*" {
-            return Vec::new();
-        }
-
-        projection
-            .split(',')
-            .filter_map(|requested| {
-                let column_name = requested
-                    .split_whitespace()
-                    .next()
-                    .map(Self::clean_identifier)
-                    .unwrap_or_default();
-                (!column_name.is_empty() && column_name != "*").then_some(column_name)
-            })
-            .collect()
     }
 
     fn extract_select_where_predicates(query: &str) -> Option<Vec<SelectPredicate>> {
@@ -5772,218 +5754,6 @@ impl PostgresProtocol {
         }
     }
 
-    /// Extract `ORDER BY <col> [ASC|DESC] [NULLS FIRST|LAST] [, ...]`.
-    /// Returns one [`OrderByKey`] per declared column in declaration
-    /// order; the sort lex-orders across keys (first key is the
-    /// primary, then ties break by the next, etc.).
-    ///
-    /// Phase 2 of ADR-018: multi-column ORDER BY + explicit NULLS
-    /// placement. Postgres defaults: ASC → NULLS LAST, DESC → NULLS
-    /// FIRST. `Ok(None)` = no ORDER BY present; `Ok(keys)` = parsed
-    /// keys; `Err(reason)` = an ORDER BY clause IS present but cannot
-    /// be parsed — the caller must FAIL CLOSED (TD-185b): silently
-    /// returning unordered rows for an ordered query is a wrong
-    /// answer, not a graceful degradation.
-    fn extract_select_order_by(query: &str) -> Result<Option<Vec<OrderByKey>>, String> {
-        let upper = query.to_ascii_uppercase();
-        let Some(pos) = Self::find_order_by_clause(&upper) else {
-            return Ok(None);
-        };
-        let after = query[pos + " ORDER BY".len()..].trim();
-        // Terminate at LIMIT / OFFSET / `;` / end.
-        let upper_after = after.to_ascii_uppercase();
-        let mut end = after.len();
-        for terminator in [" LIMIT ", " OFFSET "] {
-            if let Some(idx) = Self::find_keyword_outside_literals(&upper_after, terminator)
-                && idx < end
-            {
-                end = idx;
-            }
-        }
-        let clause = after[..end].trim().trim_end_matches(';').trim();
-        if clause.is_empty() {
-            return Err("ORDER BY clause is empty".to_string());
-        }
-        // Split on top-level commas (literal-aware).
-        let segments = Self::split_top_level_commas(clause);
-        if segments.is_empty() {
-            return Err("ORDER BY clause could not be segmented".to_string());
-        }
-        let mut keys: Vec<OrderByKey> = Vec::with_capacity(segments.len());
-        for raw in segments {
-            let Some(parsed) = Self::parse_one_order_by_key(raw.trim()) else {
-                return Err(format!(
-                    "ORDER BY key `{}` is not a supported \
-                     `<col> [ASC|DESC] [NULLS FIRST|LAST]` form on the legacy \
-                     single-table reader (TD-185b)",
-                    raw.trim()
-                ));
-            };
-            keys.push(parsed);
-        }
-        Ok(Some(keys))
-    }
-
-    /// Locate the top-level `ORDER BY` keyword in an uppercased query.
-    /// Unlike a bare `" ORDER BY "` probe, this also matches a clause at
-    /// end-of-string (`… ORDER BY` with nothing after — TD-185b must ERROR
-    /// on that, not silently return unordered rows) and requires a
-    /// non-identifier boundary after `BY`, so `ORDER BYZ`-style text never
-    /// matches. Literal-aware (`ORDER BY` inside a single-quoted string is
-    /// skipped) AND paren-aware: the `ORDER BY` inside a window's
-    /// `OVER (… ORDER BY …)` is a window specification, not the result
-    /// ordering — matching it turned the key into expression tail text (the
-    /// `ts) as delta from cpu` failure the pgwire-accuracy lane caught).
-    fn find_order_by_clause(upper: &str) -> Option<usize> {
-        let mut in_single_quote = false;
-        let mut paren_depth = 0usize;
-        let bytes = upper.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let ch = upper[index..].chars().next()?;
-            if ch == '\'' {
-                // '' inside a literal is an escaped quote, not a boundary.
-                if in_single_quote && bytes.get(index + 1) == Some(&b'\'') {
-                    index += 2;
-                    continue;
-                }
-                in_single_quote = !in_single_quote;
-                index += 1;
-                continue;
-            }
-            match ch {
-                '(' => paren_depth += 1,
-                ')' => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
-            }
-            if paren_depth == 0 && !in_single_quote && upper[index..].starts_with(" ORDER BY") {
-                let after = index + " ORDER BY".len();
-                let boundary = bytes
-                    .get(after)
-                    .is_none_or(|b| !crate::core::utils::is_identifier_byte(*b));
-                if boundary {
-                    return Some(index);
-                }
-            }
-            index += ch.len_utf8();
-        }
-        None
-    }
-
-    /// Extract `(source_column, alias)` pairs from the projection list so an
-    /// ORDER BY key can resolve through an output alias (TD-185b):
-    /// `SELECT k.k_person2 AS friend … ORDER BY friend` yields
-    /// `("k_person2", "friend")`. Only explicit `AS` aliases are recognized —
-    /// the implicit `expr alias` form is ambiguous with expression text.
-    fn extract_projection_aliases(query: &str) -> Vec<(String, String)> {
-        let Some(select_pos) = find_ascii_ci(query, "SELECT ") else {
-            return Vec::new();
-        };
-        let Some(from_pos) = find_ascii_ci(query, " FROM ") else {
-            return Vec::new();
-        };
-        let projection = query[select_pos + 7..from_pos].trim();
-        if projection.is_empty() || projection == "*" {
-            return Vec::new();
-        }
-        Self::split_top_level_commas(projection)
-            .iter()
-            .filter_map(|item| {
-                let item = item.trim();
-                let item_upper = item.to_ascii_uppercase();
-                let as_pos = Self::find_keyword_outside_literals(&item_upper, " AS ")?;
-                let source = Self::clean_identifier(item[..as_pos].trim());
-                let alias = Self::clean_identifier(item[as_pos + " AS ".len()..].trim());
-                (!source.is_empty() && !alias.is_empty() && alias != "*").then_some((source, alias))
-            })
-            .collect()
-    }
-
-    /// Parse one `<col> [ASC|DESC] [NULLS FIRST|NULLS LAST]` segment.
-    fn parse_one_order_by_key(segment: &str) -> Option<OrderByKey> {
-        if segment.is_empty() {
-            return None;
-        }
-        let segment_upper = segment.to_ascii_uppercase();
-        // 1. Strip optional NULLS clause from the end.
-        let (without_nulls, nulls_first) =
-            if let Some(stripped_upper) = segment_upper.strip_suffix(" NULLS FIRST") {
-                (
-                    segment[..stripped_upper.len()].trim().to_string(),
-                    Some(true),
-                )
-            } else if let Some(stripped_upper) = segment_upper.strip_suffix(" NULLS LAST") {
-                (
-                    segment[..stripped_upper.len()].trim().to_string(),
-                    Some(false),
-                )
-            } else {
-                (segment.to_string(), None)
-            };
-        // 2. Strip optional ASC/DESC from the (post-NULLS) end.
-        let without_nulls_upper = without_nulls.to_ascii_uppercase();
-        let (col_str, desc) =
-            if let Some(stripped_upper) = without_nulls_upper.strip_suffix(" DESC") {
-                (
-                    without_nulls[..stripped_upper.len()].trim().to_string(),
-                    true,
-                )
-            } else if let Some(stripped_upper) = without_nulls_upper.strip_suffix(" ASC") {
-                (
-                    without_nulls[..stripped_upper.len()].trim().to_string(),
-                    false,
-                )
-            } else {
-                (without_nulls, false)
-            };
-        // 3. Apply Postgres NULL-placement default if not explicit:
-        // ASC → NULLS LAST, DESC → NULLS FIRST.
-        let nulls_first = nulls_first.unwrap_or(desc);
-        let column = Self::clean_identifier(&col_str);
-        if column.is_empty() {
-            return None;
-        }
-        Some(OrderByKey {
-            column,
-            desc,
-            nulls_first,
-        })
-    }
-
-    /// Split `s` on commas that aren't inside string literals. Used by
-    /// the ORDER BY multi-column parser so a literal like `'a, b'`
-    /// inside an expression doesn't false-split.
-    fn split_top_level_commas(s: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut buf = String::new();
-        let mut in_str = false;
-        let mut quote: char = '"';
-        for c in s.chars() {
-            if in_str {
-                buf.push(c);
-                if c == quote {
-                    in_str = false;
-                }
-                continue;
-            }
-            match c {
-                '\'' | '"' => {
-                    quote = c;
-                    in_str = true;
-                    buf.push(c);
-                }
-                ',' => {
-                    out.push(std::mem::take(&mut buf));
-                }
-                _ => buf.push(c),
-            }
-        }
-        if !buf.is_empty() {
-            out.push(buf);
-        }
-        out
-    }
-
     fn extract_select_where_clause(query: &str) -> Option<&str> {
         // WHERE locate via the crate's TOP-LEVEL scanner (depth- and
         // quote-aware). The boundary check excludes identifier bytes,
@@ -6081,8 +5851,9 @@ impl PostgresProtocol {
                 continue;
             }
             if !in_single_quote
-                && haystack[index..].len() >= keyword.len()
-                && haystack[index..index + keyword.len()].eq_ignore_ascii_case(keyword)
+                && haystack
+                    .get(index..index + keyword.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
             {
                 return Some(index);
             }
@@ -6156,34 +5927,6 @@ impl PostgresProtocol {
         }
         literals.push(Self::strip_sql_literal(literal));
         Some(literals)
-    }
-
-    fn extract_select_limit(query: &str) -> Option<usize> {
-        // The AWARE top-level scanner, LAST occurrence (rfind parity) —
-        // a LIMIT inside a trailing comment or string literal silently
-        // truncated results ('-- LIMIT 1' returned 1 row instead of 5).
-        let bytes = query.as_bytes();
-        let mut last: Option<usize> = None;
-        let mut search_from = 0usize;
-        while let Some(rel) =
-            crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "LIMIT")
-        {
-            let pos = search_from + rel;
-            let end = pos + 5;
-            let boundary = pos > 0
-                && !crate::core::utils::is_identifier_byte(bytes[pos - 1])
-                && bytes[pos - 1] != b'.'
-                && bytes[pos - 1] != b'`'
-                && (end >= bytes.len() || !crate::core::utils::is_identifier_byte(bytes[end]));
-            if boundary {
-                last = Some(pos);
-            }
-            search_from = pos + 5;
-        }
-        let limit_pos = last?;
-        let after_limit = query[limit_pos + 5..].trim().trim_end_matches(';').trim();
-        let token = after_limit.split_whitespace().next()?;
-        token.parse::<usize>().ok()
     }
 
     fn clean_identifier(identifier: &str) -> String {
@@ -6286,11 +6029,7 @@ impl PostgresProtocol {
             .await?;
         self.send_row_description(&fields).await?;
 
-        // The SQL LIMIT: with an ORDER BY the fetch retrieved every matching
-        // row (sorted above) and the limit is applied HERE; without one the
-        // scan already pushed it down.
-        let limit = Self::extract_select_limit(query);
-        let mut rows_sent = 0usize;
+        let rows_sent = result.rows.len();
         for row in result.rows {
             // Text-encode each column via the shared nullable converter: SQL NULL
             // (ProximaValue::Null) → None → pgwire `-1` length sentinel (see
@@ -6301,10 +6040,6 @@ impl PostgresProtocol {
                 .map(super::relational_pipeline::wire_text)
                 .collect::<Vec<_>>();
             self.send_data_row_nullable(&values).await?;
-            rows_sent += 1;
-            if limit.is_some_and(|limit| rows_sent >= limit) {
-                break;
-            }
         }
 
         self.send_command_complete(&format!("SELECT {}", rows_sent))
@@ -6328,25 +6063,20 @@ impl PostgresProtocol {
     )> {
         debug!("Executing relational query on table: {}", table_name);
 
-        let projection_column_names = Self::extract_selected_column_names(query);
+        let legacy = LegacySelect::parse(query)?;
+        let projection_column_names = legacy.columns.as_slice();
 
         let dml_service = self
             .dml_service
             .clone()
             .ok_or_else(|| anyhow!("no DML service for the legacy single-table reader"))?;
 
-        let limit = Self::extract_select_limit(query);
-        let order_by = match Self::extract_select_order_by(query) {
-            Ok(Some(keys)) => Some(keys),
-            Ok(None) => None,
-            // TD-185b: an unparsable ORDER BY must error, never silently
-            // degrade to storage order.
-            Err(reason) => return Err(anyhow!("{reason}")),
-        };
+        let limit = legacy.limit()?;
+        let order_by = &legacy.order_by;
         // Fetch all matching rows BEFORE LIMIT when we need to ORDER BY —
         // sorting then truncating is the only correct semantics. With no
         // ORDER BY the planner keeps the limit pushdown.
-        let scan_limit = if order_by.is_some() { None } else { limit };
+        let scan_limit = limit.filter(|&limit| limit == 0 || order_by.is_empty());
 
         // Prefer the faithful boolean WHERE tree (OR / mixed-AND-OR / grouped
         // predicates push into the scan, reusing the UPDATE/DELETE tree
@@ -6378,16 +6108,20 @@ impl PostgresProtocol {
         let mut result = match SqlFrontendParser::new().parse_select_where_clause(query) {
             Ok(where_clause) => {
                 dml_service
-                    .select_table_records_with_projection_where(
+                    .select_table_records_with_checked_where(
                         table_name,
-                        &projection_column_names,
+                        projection_column_names,
                         scan_limit,
                         where_clause.as_ref(),
+                        &legacy.quoted_predicate_columns,
                         read_tenant_ctx.as_ref(),
                     )
                     .await?
             }
             Err(_) => {
+                if !legacy.quoted_predicate_columns.is_empty() {
+                    return Err(LegacySelectUnsupported("this quoted WHERE predicate").into());
+                }
                 // The aware gate distinguishes a WHERE-less query from a
                 // present but unsupported predicate. The latter must fail
                 // closed instead of becoming an unfiltered legacy scan.
@@ -6395,7 +6129,7 @@ impl PostgresProtocol {
                 dml_service
                     .select_table_records_with_projection(
                         table_name,
-                        &projection_column_names,
+                        projection_column_names,
                         scan_limit,
                         &predicates,
                         read_tenant_ctx.as_ref(),
@@ -6403,12 +6137,21 @@ impl PostgresProtocol {
                     .await?
             }
         };
+        if !legacy.resolves_exact_quotes(
+            result
+                .selected_columns
+                .iter()
+                .map(|column| column.name.as_str()),
+        ) {
+            return Err(LegacySelectUnsupported("a quoted column absent from the catalog").into());
+        }
         let fields = result
             .selected_columns
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(index, column)| {
                 FieldDescription::new(
-                    &column.name,
+                    legacy.column_label(index, &column.name),
                     pg_type_for_catalog_data_type(&column.data_type),
                 )
             })
@@ -6419,7 +6162,7 @@ impl PostgresProtocol {
         // (`relational_pipeline::order_of`), the first key that differs
         // deciding the row. It used to compare the cells' text, which is
         // not the numbers' order: `ORDER BY id` answered 1, 2, 20, 3, 30.
-        if let Some(keys) = order_by.as_ref() {
+        if !order_by.is_empty() {
             // Resolve each key's column to its row index up-front so
             // the per-row hot path is `Vec<usize>` lookups, not
             // string matching. TD-185b: keys resolve against projected
@@ -6428,39 +6171,41 @@ impl PostgresProtocol {
             // a warn-and-skip — silently returning storage order for
             // an ordered query is a wrong answer (the graph-LDBC
             // ORDER BY drop this closes).
-            let aliases = Self::extract_projection_aliases(query);
-            let mut resolved: Vec<(usize, bool, bool)> = Vec::with_capacity(keys.len());
-            let mut unresolved: Vec<&str> = Vec::new();
-            for k in keys {
-                let idx = result
-                    .selected_columns
+            let mut resolved: Vec<(usize, bool, bool)> = Vec::with_capacity(order_by.len());
+            for k in order_by {
+                let mut outputs = fields
                     .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(&k.column))
+                    .enumerate()
+                    .filter(|(_, field)| !k.qualified && field.name == k.column)
+                    .map(|(index, _)| index);
+                let idx = match outputs.next() {
+                    Some(first) => {
+                        if outputs.any(|other| {
+                            result.selected_columns[first].name
+                                != result.selected_columns[other].name
+                        }) {
+                            return Err(
+                                LegacySelectUnsupported("an ambiguous ORDER BY name").into()
+                            );
+                        }
+                        Some(first)
+                    }
+                    None => DmlService::select_column_index(
+                        &result.selected_columns,
+                        &k.column,
+                        !k.quoted && legacy.columns.is_empty(),
+                    )
                     .or_else(|| {
-                        aliases
-                            .iter()
-                            .find(|(_, alias)| alias.eq_ignore_ascii_case(&k.column))
-                            .and_then(|(source, _)| {
-                                result
-                                    .selected_columns
-                                    .iter()
-                                    .position(|c| c.name.eq_ignore_ascii_case(source))
-                            })
-                    });
-                match idx {
-                    Some(i) => resolved.push((i, k.desc, k.nulls_first)),
-                    None => unresolved.push(&k.column),
-                }
-            }
-            if !unresolved.is_empty() {
-                return Err(anyhow!(
-                    "ORDER BY column(s) `{}` do not resolve to a projected column or \
-                     alias on the legacy single-table reader (TD-185b). Include them in \
-                     the SELECT projection, order by a projected alias, or rewrite the \
-                     query into a relational-pipeline shape (join/GROUP BY/derived \
-                     table/materialized table).",
-                    unresolved.join("`, `")
-                ));
+                        if k.quoted {
+                            return None;
+                        }
+                        legacy.unquoted_projection_index(&k.column)
+                    }),
+                };
+                let idx = idx.ok_or(LegacySelectUnsupported(
+                    "ORDER BY keys that do not resolve to a projected column or alias",
+                ))?;
+                resolved.push((idx, k.descending, k.nulls_first));
             }
             if !resolved.is_empty() {
                 result.rows.sort_by(|a, b| {
@@ -6501,6 +6246,9 @@ impl PostgresProtocol {
             }
         }
 
+        if let Some(limit) = limit {
+            result.rows.truncate(limit);
+        }
         Ok((fields, result))
     }
     /// Execute a document store query
@@ -9013,12 +8761,10 @@ impl PostgresProtocol {
         }
 
         // The legacy single-table reader's route, with its own predicates.
-        if Self::extract_simple_constant_select(query).is_some()
-            || Self::legacy_unsupported_from_shape(&upper).is_some()
-        {
+        if Self::extract_simple_constant_select(query).is_some() {
             return DescribedShape::Unknown;
         }
-        let Some(table_name) = self.extract_table_name(query) else {
+        let Ok(Some(table_name)) = Self::legacy_table_from_query(query) else {
             return DescribedShape::Unknown;
         };
         if !matches!(
@@ -9027,17 +8773,33 @@ impl PostgresProtocol {
         ) {
             return DescribedShape::Unknown;
         }
-        let projection = Self::extract_selected_column_names(query);
+        let legacy = match LegacySelect::parse(query) {
+            Ok(legacy) => legacy,
+            Err(error) if error.is::<LegacySelectUnsupported>() => {
+                return DescribedShape::Declined(format!("0A000: {error}"));
+            }
+            Err(_) => return DescribedShape::Unknown,
+        };
         match dml_service
-            .describe_select_columns(&table_name, &projection, tenant)
+            .describe_select_columns(&table_name, &legacy.columns, tenant)
             .await
         {
+            Ok(columns) if !legacy.resolves_exact_quotes(columns.iter().map(|column| column.name.as_str())) => {
+                DescribedShape::Declined("0A000: legacy single-table SELECT cannot serve a quoted column absent from the catalog".into())
+            }
             Ok(columns) => DescribedShape::Fields(
                 columns
                     .iter()
-                    .map(|column| {
+                    .enumerate()
+                    .map(|(index, column)| {
                         let ty = pg_type_for_catalog_data_type(&column.data_type);
-                        (FieldDescription::new(&column.name, ty.clone()), ty)
+                        (
+                            FieldDescription::new(
+                                legacy.column_label(index, &column.name),
+                                ty.clone(),
+                            ),
+                            ty,
+                        )
                     })
                     .collect(),
             ),
@@ -9992,6 +9754,7 @@ impl PostgresProtocol {
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
             origin,
+            None,
         )
         .await
     }
@@ -10059,7 +9822,7 @@ impl PostgresProtocol {
 
         // TD-PGPORTAL-1: the LEGACY single-table reader materializes into
         // the portal too and pages with PortalSuspended — mirroring the
-        // dispatch `execute_query` uses (extract_table_name +
+        // dispatch `execute_query` uses (legacy_table_from_query +
         // detect_select_store_type), restricted to the Relational/Event
         // stores this reader serves. Before, this shape fell through to
         // `execute_query_with_controls`, which streamed EVERY row plus
@@ -10075,8 +9838,7 @@ impl PostgresProtocol {
             // A FROM-less SELECT that names a relation is an error at Execute
             // (TD-PGEXT-1): this reader must not find its table in a comment.
             && !Self::from_less_select_is_refused(query)
-            && Self::legacy_unsupported_from_shape(&upper).is_none()
-            && let Some(table_name) = self.extract_table_name(query)
+            && let Ok(Some(table_name)) = Self::legacy_table_from_query(query)
             && matches!(
                 self.detect_select_store_type(&table_name, &upper),
                 DataModel::Relational | DataModel::Event
@@ -10098,7 +9860,7 @@ impl PostgresProtocol {
                 .legacy_relational_select_result(query, &table_name)
                 .await
             {
-                Ok((fields, mut result)) => {
+                Ok((fields, result)) => {
                     if cancellation_flag.load(Ordering::Relaxed) {
                         self.send_error(
                             "ERROR",
@@ -10107,13 +9869,6 @@ impl PostgresProtocol {
                         )
                         .await?;
                         return Ok(PortalFastPathOutcome::Handled);
-                    }
-                    // SQL LIMIT parity (review finding 1): with an ORDER BY
-                    // the fetch retrieved every matching row (sorted) and
-                    // the SENDER truncates — the portal must truncate too,
-                    // or a budgeted portal streams past the LIMIT forever.
-                    if let Some(limit) = Self::extract_select_limit(query) {
-                        result.rows.truncate(limit);
                     }
                     // This route never sends a RowDescription, so check the
                     // shape against Describe here (TD-PGEXT-1), same as the
@@ -10145,8 +9900,17 @@ impl PostgresProtocol {
                         .await?;
                     PortalFastPathOutcome::Handled
                 }
-                Err(msg) => {
-                    self.send_relational_error(&msg.to_string()).await?;
+                Err(error) => {
+                    if error.is::<LegacySelectUnsupported>() || error.is::<SqlAdmissionError>() {
+                        self.send_error(
+                            "ERROR",
+                            execution_error_sqlstate(&error),
+                            &error.to_string(),
+                        )
+                        .await?;
+                    } else {
+                        self.send_relational_error(&error.to_string()).await?;
+                    }
                     PortalFastPathOutcome::Handled
                 }
             };
