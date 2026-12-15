@@ -3870,6 +3870,7 @@ jobs:
           key: hf-all-MiniLM-L6-v2-${{ runner.os }}
       - name: Pre-fetch embedding model (best-effort)
         continue-on-error: true
+        timeout-minutes: 2
         env:
           HF_HUB_DOWNLOAD_TIMEOUT: "30"
         run: |
@@ -3878,7 +3879,10 @@ jobs:
         working-directory: clients/python
         env:
           PROXIMADB_EMBEDDED: "0"
-          HF_HUB_DOWNLOAD_TIMEOUT: "30"
+          # Per-file pytest processes may use cached model files. Keep network
+          # retries and autouse model loading out of unrelated unit tests.
+          HF_HUB_OFFLINE: "1"
+          PROXIMADB_TEST_EMBED_WARMUP: "0"
         run: |
           # Per-file process isolation for the SDK unit suite.
           #
