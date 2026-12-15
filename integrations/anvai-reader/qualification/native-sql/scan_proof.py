@@ -70,12 +70,16 @@ def check_keys(out, expected, coverage, scale):
 def check_journal(data, receipts, counts):
     pairs = attempt_pairs(data, [], ["select"] * len(counts))
     for (identifier, _, terminal), receipt, rows in zip(pairs, receipts, counts, strict=True):
-        require(receipt["attempt_id"] == identifier, "wrong attempt")
-        elapsed = terminal.pop("elapsed_us")
-        expected = {k: receipt["receipt"][k] for k in (
-            "scans", "rows_read", "peak_reserved", "filter_bindings")}
-        require(type(elapsed) is int and elapsed >= 0 and same_json(
-            terminal, dict(expected, event="converted", rows=rows)), "wrong terminal")
+        check_conversion(identifier, terminal, receipt, rows)
+
+
+def check_conversion(identifier, terminal, receipt, rows):
+    require(receipt["attempt_id"] == identifier, "wrong attempt")
+    elapsed = terminal.pop("elapsed_us")
+    expected = {k: receipt["receipt"][k] for k in (
+        "scans", "rows_read", "peak_reserved", "filter_bindings")}
+    require(type(elapsed) is int and elapsed >= 0 and same_json(
+        terminal, dict(expected, event="converted", rows=rows)), "wrong terminal")
 
 
 def run(root, output, binary, stock, scale):

@@ -180,7 +180,12 @@ async fn serve(
     let live = Arc::new(AtomicBool::new(true));
     let host = Arc::new(Lab {
         inputs: if garage {
-            garage_input::load(pins, output, live.clone())?
+            garage_input::load(
+                pins,
+                output,
+                live.clone(),
+                journal.as_ref().and_then(Journal::coverage),
+            )?
         } else {
             load(
                 pins,
@@ -252,7 +257,7 @@ async fn main() -> Result<()> {
         Some((mode, rest)) if mode == "--garage" => (true, rest),
         _ => (false, args.as_slice()),
     };
-    let coverage = !garage && args.first().is_some_and(|a| a == "--scan-coverage");
+    let coverage = args.first().is_some_and(|a| a == "--scan-coverage");
     let (attempts, args) = match args {
         [flag, db, rest @ ..] if flag == "--attempts" || coverage => (Some(Path::new(db)), rest),
         _ => (None, args),
@@ -273,7 +278,7 @@ async fn main() -> Result<()> {
             serve(Path::new(pins), Path::new(report), ports, garage, journal).await
         }
         _ => bail!(
-            "expected --plan PINS or [[--garage] [--attempts DB] | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT"
+            "expected --plan PINS or [--garage] [--attempts DB | --scan-coverage DB] PINS RECEIPTS PG REST GRPC FLIGHT"
         ),
     }
 }

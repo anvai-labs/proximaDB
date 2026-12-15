@@ -17,7 +17,7 @@ use uuid::Uuid;
 struct Attempt {
     id: Uuid,
     converted: bool,
-    scans: Vec<ScanCompletion>,
+    scans: Vec<(Option<u64>, ScanCompletion)>,
 }
 
 pub(super) struct Capture {
@@ -88,7 +88,25 @@ impl Capture {
         })
     }
 
+    pub(super) fn attempt(&self) -> Result<Uuid, String> {
+        self.active
+            .lock()
+            .map_err(|_| "scan capture poisoned")?
+            .as_ref()
+            .filter(|a| !a.converted)
+            .map(|a| a.id)
+            .ok_or_else(|| "missing active scan attempt".into())
+    }
+
     pub(super) fn observe(&self, source: AnvaiReaderScan) -> Result<AnvaiReaderScan, String> {
+        self.attach(source, None)
+    }
+
+    pub(super) fn attach(
+        &self,
+        source: AnvaiReaderScan,
+        meter: Option<(Uuid, u64)>,
+    ) -> Result<AnvaiReaderScan, String> {
         let mut slot = self.active.lock().map_err(|_| "scan capture poisoned")?;
         let active = slot
             .as_mut()
@@ -98,8 +116,19 @@ impl Capture {
         if active.scans.len() >= 2 {
             return Err("scan control limit exceeded".into());
         }
+        let run = match meter {
+            Some((id, run))
+                if id == active.id
+                    && run > 0
+                    && !active.scans.iter().any(|(prior, _)| *prior == Some(run)) =>
+            {
+                Some(run)
+            }
+            Some(_) => return Err("foreign or duplicate scan meter".into()),
+            None => None,
+        };
         let source = source.with_reader_admission(&self.admission);
-        active.scans.push(source.completion());
+        active.scans.push((run, source.completion()));
         Ok(source)
     }
 
@@ -112,7 +141,19 @@ impl Capture {
             .take_if(|a| a.converted && a.id == id && a.scans.len() == scans)
             .ok_or_else(|| anyhow::anyhow!("unmatched conversion"))?;
         drop(slot);
-        Ok(Value::Array(active.scans.iter().map(observation).collect()))
+        Ok(Value::Array(
+            active
+                .scans
+                .iter()
+                .map(|(run, handle)| {
+                    let eof = observation(handle);
+                    match run {
+                        Some(run) => json!({"run": run, "eof": eof}),
+                        None => eof,
+                    }
+                })
+                .collect(),
+        ))
     }
 }
 
