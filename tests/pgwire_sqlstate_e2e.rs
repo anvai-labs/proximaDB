@@ -3368,7 +3368,7 @@ async fn sql_admission_refuses_oversized_headers_before_reading_the_body() {
 /// The declared JSON body ceiling is enforced before reading the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_admission_caps_the_rest_envelope() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let server = PgwireTestServer::start().await.expect("server start");
     let mut stream = BufReader::new(
@@ -3394,6 +3394,18 @@ async fn sql_admission_caps_the_rest_envelope() {
         Some("413"),
         "{status_line}"
     );
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .expect("completed error response")
+        .expect("HTTP error body");
+    let body = response
+        .split_once("\r\n\r\n")
+        .expect("HTTP header separator")
+        .1;
+    let envelope: serde_json::Value = serde_json::from_str(body).expect("JSON error body");
+    assert_eq!(envelope["error"]["type"], "payload_too_large");
+    assert_eq!(envelope["error"]["code"], 413);
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))

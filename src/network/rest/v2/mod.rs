@@ -181,9 +181,11 @@ pub fn create_v2_router() -> Router<AppState> {
         // result shaping only; execution is the same shared authority as gRPC.
         .route(
             "/sql",
-            post(sql::execute_sql).layer(tower_http::limit::RequestBodyLimitLayer::new(
-                sql::MAX_SQL_BODY_BYTES,
-            )),
+            post(sql::execute_sql)
+                .layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    sql::MAX_SQL_BODY_BYTES,
+                ))
+                .layer(axum::middleware::map_response(sql::map_body_limit_response)),
         )
         // Tenant-scoped xCatalog embedding-model lifecycle.
         .route(

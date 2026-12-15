@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, extract::State};
 use proximadb_data_model::ProximaValue;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,14 @@ const MAX_TIMEOUT_MS: u64 = 300_000;
 // One JSON-escaped query plus room for the request envelope. A single SQL
 // byte can take six JSON bytes when escaped as a Unicode sequence.
 pub(super) const MAX_SQL_BODY_BYTES: usize = 6 * MAX_SQL_BYTES + 64 * 1024;
+
+pub(super) async fn map_body_limit_response(response: Response) -> Response {
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::PayloadTooLarge("SQL request exceeds the configured body limit".into())
+            .into_response();
+    }
+    response
+}
 
 /// One SQL statement executed through the shared SQL authority.
 ///
@@ -171,7 +181,7 @@ pub(crate) fn relational_violation_to_api_error(
         (status = 403, description = "Insufficient privilege (SQLSTATE 42501, e.g. a row-level-security denial).", body = crate::network::rest::openapi::ErrorResponse),
         (status = 408, description = "Query deadline exceeded.", body = crate::network::rest::openapi::ErrorResponse),
         (status = 409, description = "Write lock conflict, or an integrity / cardinality violation (SQLSTATE class 23 / 21).", body = crate::network::rest::openapi::ErrorResponse),
-        (status = 413, description = "SQL request body exceeds the JSON envelope limit."),
+        (status = 413, description = "SQL request body exceeds the JSON envelope limit.", body = crate::network::rest::openapi::ErrorResponse),
         (status = 500, description = "SQL execution failure.", body = crate::network::rest::openapi::ErrorResponse),
     ),
 )]
