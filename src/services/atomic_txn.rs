@@ -18,8 +18,11 @@
 //! wire surface maps them to its own status codes.
 
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures::FutureExt;
 
 use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
 use crate::query::cache::olap::{enabled_olap_cache_coordinator, invalidate_olap_dependency};
@@ -345,16 +348,27 @@ impl StagedDmlTransaction {
         let commit_cache_targets = cache_targets.clone();
         let commit_written_tables = written_tables.clone();
         let committed = tokio::spawn(async move {
-            let outcome = if batches.is_empty() {
-                Ok(Vec::new())
-            } else {
-                base.commit_atomic(batches).await
+            let operation = async {
+                let outcome = if batches.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    base.commit_atomic(batches).await
+                };
+                if outcome.is_ok() {
+                    dml.apply_deferred_stats(deferred_stats).await;
+                }
+                outcome.map_err(|error| classify_commit_error(error, &commit_written_tables))
             };
-            if outcome.is_ok() {
-                dml.apply_deferred_stats(deferred_stats).await;
-            }
-            let outcome =
-                outcome.map_err(|error| classify_commit_error(error, &commit_written_tables));
+            // If append, apply, or statistics unwinds, durable state may have
+            // changed. This task must still run invalidation for its targets.
+            let outcome = match AssertUnwindSafe(operation).catch_unwind().await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(AtomicTxnError::OutcomeUnknown {
+                    reason: "atomic commit worker panicked during append, apply or statistics"
+                        .to_string(),
+                    written_tables: commit_written_tables,
+                }),
+            };
             if outcome.is_ok() || outcome.as_ref().is_err_and(AtomicTxnError::maybe_durable) {
                 invalidate_cache_targets(commit_cache.as_deref(), &commit_cache_targets).await;
             }
@@ -404,7 +418,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn detached_commit_invalidates_only_the_written_tenant() -> anyhow::Result<()> {
+    async fn detached_commit_invalidates_only_affected_tenants() -> anyhow::Result<()> {
         use crate::core::search::VectorFreshnessMode;
         use crate::query::cache::{CacheableResult, QueryKey, QueryResultCache, StructuralKey};
         use crate::services::MemtableRecordStorage;
@@ -419,11 +433,19 @@ mod tests {
         use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
         use tokio::sync::Notify;
 
-        #[derive(Default)]
+        #[derive(Clone, Copy)]
+        enum AppendOutcome {
+            Durable,
+            Indeterminate,
+            PanicAfterAppend,
+            Refused,
+        }
+
         struct PausedWal {
             inner: MemoryTableWalAppender,
             entered: Notify,
             resume: Notify,
+            outcome: AppendOutcome,
         }
 
         #[async_trait]
@@ -442,7 +464,20 @@ mod tests {
             ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
                 self.entered.notify_one();
                 self.resume.notified().await;
-                self.inner.append_operations_atomic(operations).await
+                if matches!(self.outcome, AppendOutcome::Refused) {
+                    return Err(WalAppenderPoisoned.into());
+                }
+                let entries = self.inner.append_operations_atomic(operations).await?;
+                match self.outcome {
+                    AppendOutcome::Indeterminate => {
+                        return Err(
+                            WalAppendIndeterminate("test acknowledgement lost".into()).into()
+                        );
+                    }
+                    AppendOutcome::PanicAfterAppend => panic!("test appender panic after append"),
+                    AppendOutcome::Durable | AppendOutcome::Refused => {}
+                }
+                Ok(entries)
             }
         }
 
@@ -454,78 +489,112 @@ mod tests {
             }
         }
 
-        let cache = Arc::new(QueryResultCache::with_defaults());
-        let writer = StructuralKey::new(
-            "writer",
-            "public",
-            QueryKey::from_sql("SELECT * FROM orders"),
-        );
-        let bystander = StructuralKey::new("bystander", "public", writer.query.clone());
-        for key in [&writer, &bystander] {
-            cache.insert_fresh(key.clone(), CachedRows, vec!["orders".to_string()], Some(1))?;
-        }
-
-        let wal = Arc::new(PausedWal::default());
-        let store = Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            wal.clone(),
-        ));
-        let dml = Arc::new(DmlService::with_record_store(
-            Arc::new(crate::catalog::CatalogManager::new()),
-            store,
-        ));
-        let mut txn = StagedDmlTransaction::begin(&dml, HashSet::new())
-            .await
-            .expect("begin transaction");
-        txn.cache = Some(Arc::new(
-            CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
-        ));
-        let tenant = TenantContext::for_tenant_id("writer");
-        txn.staging
-            .write_mutations(
-                &CatalogTableSchema::new("orders"),
-                vec![TableRecordMutation::new(
-                    TableRecordMutationKind::Insert,
-                    ProximaRecord {
-                        oid: "one".to_string(),
-                        ..Default::default()
-                    },
-                )],
-                Some(&tenant),
-            )
-            .await?;
-
-        let caller = tokio::spawn(txn.commit());
-        tokio::time::timeout(Duration::from_secs(5), wal.entered.notified()).await?;
-        assert!(
-            cache
-                .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
-                .is_some()
-        );
-        caller.abort();
-        assert!(
-            caller
-                .await
-                .expect_err("caller was cancelled")
-                .is_cancelled()
-        );
-        wal.resume.notify_one();
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while cache
-                .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
-                .is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        for outcome in [
+            AppendOutcome::Durable,
+            AppendOutcome::Indeterminate,
+            AppendOutcome::PanicAfterAppend,
+            AppendOutcome::Refused,
+        ] {
+            let cache = Arc::new(QueryResultCache::with_defaults());
+            let writer = StructuralKey::new(
+                "writer",
+                "public",
+                QueryKey::from_sql("SELECT * FROM orders"),
+            );
+            let other_writer = StructuralKey::new("other-writer", "public", writer.query.clone());
+            let bystander = StructuralKey::new("bystander", "public", writer.query.clone());
+            for key in [&writer, &other_writer, &bystander] {
+                cache.insert_fresh(key.clone(), CachedRows, vec!["orders".to_string()], Some(1))?;
             }
-        })
-        .await?;
-        assert!(
-            cache
-                .get_fresh(&bystander, &VectorFreshnessMode::StaleOk, 0)
-                .is_some()
-        );
-        assert_eq!(wal.inner.entries().await.len(), 1);
+
+            let wal = Arc::new(PausedWal {
+                outcome,
+                inner: MemoryTableWalAppender::new(),
+                entered: Notify::new(),
+                resume: Notify::new(),
+            });
+            let store = Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                wal.clone(),
+            ));
+            let dml = Arc::new(DmlService::with_record_store(
+                Arc::new(crate::catalog::CatalogManager::new()),
+                store,
+            ));
+            let mut txn = StagedDmlTransaction::begin(&dml, HashSet::new())
+                .await
+                .expect("begin transaction");
+            txn.cache = Some(Arc::new(
+                CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
+            ));
+            for key in [&writer, &other_writer] {
+                let tenant = TenantContext::for_tenant_id(&key.tenant);
+                txn.staging
+                    .write_mutations(
+                        &CatalogTableSchema::new("orders"),
+                        vec![TableRecordMutation::new(
+                            TableRecordMutationKind::Insert,
+                            ProximaRecord {
+                                oid: "one".to_string(),
+                                ..Default::default()
+                            },
+                        )],
+                        Some(&tenant),
+                    )
+                    .await?;
+            }
+
+            let caller = tokio::spawn(txn.commit());
+            tokio::time::timeout(Duration::from_secs(5), wal.entered.notified()).await?;
+            assert!(
+                cache
+                    .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+            );
+            if matches!(outcome, AppendOutcome::Refused) {
+                wal.resume.notify_one();
+                let error = tokio::time::timeout(Duration::from_secs(5), caller)
+                    .await??
+                    .expect_err("refusal must reach the caller");
+                assert!(!error.maybe_durable());
+                assert!(wal.inner.entries().await.is_empty());
+                for key in [&writer, &other_writer, &bystander] {
+                    assert!(
+                        cache
+                            .get_fresh(key, &VectorFreshnessMode::StaleOk, 0)
+                            .is_some()
+                    );
+                }
+                continue;
+            }
+            caller.abort();
+            assert!(
+                caller
+                    .await
+                    .expect_err("caller was cancelled")
+                    .is_cancelled()
+            );
+            wal.resume.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache
+                    .get_fresh(&writer, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+                    || cache
+                        .get_fresh(&other_writer, &VectorFreshnessMode::StaleOk, 0)
+                        .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert!(
+                cache
+                    .get_fresh(&bystander, &VectorFreshnessMode::StaleOk, 0)
+                    .is_some()
+            );
+            assert_eq!(wal.inner.entries().await.len(), 2);
+        }
         Ok(())
     }
 
