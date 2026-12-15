@@ -162,17 +162,18 @@ before anything parses it, on the three paths that parse first.
 |===
 | Statement | PostgreSQL 14.25 | This server
 | `SELECT $1::text` on the simple protocol | 42P02 `there is no parameter $1` | XX000 `Execution error: Placeholder '$1' was not provided a value for execution.`
-| Parse `SELECT $1::text` with one text parameter, Bind with no value, Execute | 08P01 at Bind, `bind message supplies 0 parameters, but prepared statement "" requires 1` | ParseComplete, two RowDescriptions (`text`), BindComplete, XX000 at Execute
+| Parse `SELECT $1::text` with one text parameter, Bind with no value | `08P01` at Bind | `08P01` at Bind since #2665 (`63f1fd682`)
+| `SELECT $0` | `42P02` | Placeholder-number validation remains an acceptance case.
 |===
 
-TD-PGEXT-1 records the second row among its remaining gaps; the first is added here.
-
-Next action: 42P02 from the dispatcher for a parameter named outside an extended-protocol
-message, and 08P01 at Bind for a count that does not match.
+TD-PGEXT-1 records the change to Bind arity. Return `42P02` for a
+placeholder in Simple Query or an invalid parameter index. Keep tests for
+both missing and excess Bind values at the Bind boundary.
 
 == What PR #2617's round 8 closes
 
-From the same review, in that PR:
+From the review of https://github.com/anvai-labs/proximaDB/pull/2617[#2617],
+merged as `b12e780b6`:
 
 * A SELECT without `FROM` past the bounds is refused before anything reads it, on every entry
   path. Readers came first, and two of them aborted the server: Describe read the names of a

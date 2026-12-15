@@ -3029,3 +3029,22 @@ the retrieval charge and the minimum storage duration (<<tiers>>).
   ** `a_local_file_is_its_device_inode_size_and_modification` pins the AGGREGATION,
      not the metadata read: the test supplies `LocalFile` values directly, so a change
      to how identities are READ from a real file would not turn it red.
+
+== Implementation evidence (2026-12-15)
+
+* ADR-100 PR-2 (https://github.com/anvai-labs/proximaDB/pull/2639[#2639],
+  `08e10b6eb`) adds shadow provider attribution for scoped flush,
+  compaction, directory publication and recovery. The merge record reports
+  two library builds, 13 focused probes and fake S3 WAL and failure-path
+  checks. The strict gate still needs coverage in a booted integration test.
+  AXIS, catalog roots and the remaining collection WAL operations need
+  ownership work. Track provider and invoice reconciliation separately from
+  read and write billing cutover.
+* https://github.com/anvai-labs/proximaDB/pull/2655[#2655] (`ad0fa7a14`)
+  shares data-root resolution across the server and offline tools.
+  `src/core/data_dir.rs` rebases built-in CWD-relative paths and shipped
+  `/tmp/proximadb` roots when a CLI or environment data-directory override
+  is supplied. Explicit roots outside those defaults keep their configured
+  placement. See TD-CAT-11 for initialization without that override.
+* Independent inventory reconciliation and daily operational evidence remain
+  separate acceptance gates.

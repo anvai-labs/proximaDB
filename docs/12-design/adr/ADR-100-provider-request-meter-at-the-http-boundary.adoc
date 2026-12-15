@@ -3,11 +3,11 @@
 = ADR-100: One provider-request meter at the HTTP boundary — every billed object-store request is one ledger entry, owned by a tenant or by the operator line
 :toc: left
 :toclevels: 2
-:last-updated: 2026-12-10
+:last-updated: 2026-12-15
 
 [cols="1,3"]
 |===
-| Status | **Accepted (2026-12-10).** The owner decided the open questions ("continue as recommended"), recorded under <<decisions>>. No code yet.
+| Status | **Accepted and partially implemented.** PR-1 (#2635, `6dc97aa11`) installed the shadow meter. PR-2 (#2639, `08e10b6eb`) attributed scoped background work. Strict server integration, captured-handle rebinding and billing cutover remain open.
 | Date | 2026-12-10
 | Deciders | Vijaykumar Singh
 | Implements | link:../../10-quality/td/TD-METERDIR-1-directory-publish-tenant-metering.adoc[TD-METERDIR-1] fix steps 5 (count physical requests), 7 (retire the engine estimates), 8 (verify read accounting), 9 (close the bypass) and 10 (plumb the tenant). Step 6 (tier at rest and on read) is scoped only as far as the ledger field it needs.
@@ -423,10 +423,11 @@ What PR-1 built, and where it departs from or settles what the text above leaves
   path and fails when that file disappears so PR-6 removes the entry. A `gcs_base_url` carried
   inside a service-account key file is not visible to the factory; such a store's data requests
   would classify as `credential` (operator over-count, never a tenant over-charge).
-. *The strict gate* is `PROXIMADB_METER_STRICT_UNSCOPED` (tier test-only). It is read by the
-  factory, once per store build, in production code; it is never set in production. CI runs the
-  object-store crate's suite twice, once with it on. The crate's suite ran in no gating lane
-  before this PR; both runs are new steps.
+. *The strict gate* is `PROXIMADB_METER_STRICT_UNSCOPED` (tier test-only).
+  `strict_unscoped_from_env` reads it in the object-store crate's unit test
+  build. CI runs that suite normally and in strict mode. A server integration
+  binary links the library build, where the helper returns false. Strict
+  integration needs an explicit test feature or factory injection.
 
 == PR-2 implementation scope (2026-12-12)
 
@@ -439,9 +440,22 @@ flush owner by catalog collection ID in the worker, including per-file replay.
 Both PAX directory refresh hooks warn and skip publication before the first LIST
 when the collection has no tenant.
 
+The shadow provider family should receive an admitted tenant or a reserved
+operator reason. Legacy trace and billing helpers still use `default`. The
+integration gate must verify the provider family at its scope boundary and
+exercise real flush, retirement and late requests.
+
 Catalog root commits and the AXIS event log still need dedicated operator scopes.
 Collection WAL discovery, reads and deletions outside the recovery flush still
 need owner propagation. The cross-collection retirement sweep uses the operator
 line because its durable sidecar lacks an owner. Resolving those owners and
 validating all storage integration lanes in strict mode remain open. The read
 and write billing switches remain separate steps under D4.
+
+== Conditional read follow-ons
+
+`conditional::guarded` checks the request and response for reads carrying a
+`RangeGuard` (`b3c503307`). The whole-object S3 path separately records
+unsolicited partial responses in a response extension (`4a9210303`).
+`ProximaObjectStore::whole_response` reads the extension after decoding.
+Payload preservation is covered by the guarded-read tests.

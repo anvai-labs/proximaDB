@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial (updated 2026-11-26).** #2566 (97f46b34f, merged 2026-11-24 UTC) delivered envelope-framed root and shard logs, the per-account namespace floor and changed-shard reload; see Evidence. R1 (shards under the tenant prefix) and R4 (expected-parent root CAS) are done in the 2026-11-26 PR; see "Evidence (2026-11-26)". Still open: R2 (fleet-scale bytes-per-DDL measurement), R3 (generation-only legacy probe), R5 (root/shard log pruning) and R6 (shard under the tenant's data root and two-tier account root; filed 2026-11-26). See Remaining scope (2026-11-25). (Was: "Implemented (2026-11-22) — PR pending". Before that it was Open, blocked on TD-SPINE-1; both landed together in #2566.)
+| Status | **Partial (updated 2026-12-15).** #2566 (`97f46b34f`) delivered envelope-framed root and shard logs, a per-account namespace floor and changed-shard reload. R1 (tenant prefix) and R4 (expected-parent root CAS) are complete. R5 is partial after #2621 and #2652. R2 (fleet-scale bytes per DDL), R3 (generation-only legacy probe), and R6 (tenant data-root and two-tier placement) remain open.
 | Priority | **HIGH** for multi-tenant SaaS scale. Cost and recovery time grow with the whole fleet's catalog, and one tenant's DDL rewrites every tenant's metadata.
 | Component | `src/services/system_catalog_state.rs` (root/shard records, `to_root_bytes` / `to_shard_bytes` / `from_root_and_shards` / `load_shard_bytes`, per-account ns high-water); `src/services/system_catalog.rs` (`checkpoint_sharded_locked`, `reload_sharded_locked`, sharded `open_inner` boot + migration, per-account `NamespaceIdAllocator`); `src/services/catalog_snapshot_store.rs` (sharded trait surface + `ObjectStoreSnapshotStore` root/shard manifest logs); `src/storage/trait_components/path_resolver.rs` (root/shard prefixes).
 | Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D1.3–D1.4
@@ -154,9 +154,9 @@
 * **Cost note (review rounds 2-3):** an ON boot GETs the full legacy whole-image
   payload once to learn its fencing generation — O(fleet) metered bytes per
   boot; during an un-healed flip window each follower reload tick additionally
-  pays a root GET + WARN until an owner heals (bounded by the window). A
-  boot, forever (the legacy log is only keep-k-pruned, never removed). A
-  generation-only probe would avoid it; follow-up (R3, 2026-11-25).
+  pays a root GET and warns until an owner heals (bounded by the window).
+  The legacy payload remains readable and the full-image read recurs on boot.
+  A generation-only probe would avoid it (R3).
 * **Review LOW dispositions (2026-11-22):** LOW-1 fixed (a fenced sharded
   checkpoint restores the drained pending-shard set before stepping down, so
   a pod that later reacquires write authority republishes those accounts);
@@ -290,8 +290,8 @@ Implemented. Owner mapping: ADR-098 "Completion ledger (2026-11-25)" G7 and G8.
   excluded. *Acceptance:* the entry exists. Shard bytes per DDL are flat in account count, and the
   root and sidecar growth per added account is stated as a number.
 * **R3. Generation-only legacy probe.** Today an ON boot GETs the whole legacy whole-image payload
-  once to learn its fencing generation: O(fleet) bytes per boot, forever, because the legacy log is
-  only keep-k pruned (see "Cost note" above). Read only the generation prefix instead (the fenced
+  once to learn its fencing generation: O(fleet) bytes per boot while the legacy log is present.
+  Read only the generation prefix (the fenced
   payload starts with the 8-byte generation). *Acceptance:* a counting-backend test shows that an
   ON boot with a legacy log present reads at most the generation prefix of the legacy tip, unless
   that image outranks the root and must be adopted.
@@ -304,13 +304,16 @@ Implemented. Owner mapping: ADR-098 "Completion ledger (2026-11-25)" G7 and G8.
   root commit between the coverage read and the CAS. The commit then publishes no root (a
   conflict, surfaced as the refusal error or a step-down) and the other owner's accounts
   survive. Reverting to the fresh-parent read turns the test red.
-* **R5. Prune the catalog root and shard manifest logs. Partial.** #2621 added periodic
-  best-effort retention for versioned (`PMHEAD`) logs. Legacy logs remain unpruned.
+* **R5. Prune the catalog root and shard manifest logs. Partial.** #2621 (`44de14ac6`)
+  added periodic best-effort retention for versioned (`PMHEAD`) logs. #2652
+  (`16a023525`) protects the published shard pin and preserves follower
+  provenance during rollback. Legacy logs remain unpruned.
   After the root commits, rank shard archives from the version pinned by that root.
   Newer, unpublished versions cannot consume the keep-k slots or become deletion
-  candidates. Stride and minimum age can leave extra history. *Acceptance:* after N DDLs
-  on one account, the root log and that account's shard log each hold at most k objects. A
-  follower one version behind still reloads. A failing delete leaves the DDL successful.
+  candidates. Stride and minimum age can leave extra history. The existing
+  zero-minimum-age fixture allows `2 * keep_k + 1` total objects. Qualify the
+  configured retention bounds across a DDL window, reload a follower one
+  version behind, and confirm a failing delete leaves the DDL successful.
 
 * **R6. Shard inside the tenant's data root, including the two-tier form (filed 2026-11-26,
   round-1 MED-2 of the R1 PR; owner TD-SPINE-2).** R1 places the shard at

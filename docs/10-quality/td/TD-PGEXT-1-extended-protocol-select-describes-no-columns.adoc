@@ -370,12 +370,13 @@ Remaining after this fix:
 * `SHOW transaction_isolation` and `SHOW ALL`, which the translation table has no entry for,
   answer one row holding an empty string, where PostgreSQL gives the setting's value and every
   setting (unchanged).
-* Found while testing this, not changed, both in the legacy single-table reader
-  (`execute_relational_query`, `src/network/postgres/protocol.rs`): it sorts `ORDER BY` keys
-  by their text encoding, so `ORDER BY id` on an integer column returns 1, 2, 20, 3, 30 (read in
-  the code and observed over pgwire on 2026-12-07); and it reads a literal on the left of a
-  `WHERE` predicate as a column (`WHERE 'x' <> 'version()'` fails XX000, `Column ''x'' does not
-  exist in table`). The first is its own fix.
+* #2623 (`9652e89d9`) fixes legacy single-table ordering for named numeric
+  keys. Simple Query and extended tests exercise numeric ordering and NULL
+  placement. The paged portal checks integer key order. The 2026-12-14 comparison on
+  `df0cc0c37` found that a single-table `ORDER BY 1` still fails with
+  `XX000` where PostgreSQL uses projection position 1. Ordinal binding is a
+  separate acceptance case. A literal left operand in a legacy `WHERE`
+  predicate remains a separate execution case.
 * A Parse is neither rate-limited nor inside the request's I/O trace, and it plans the statement
   there; a Bind of a statement with parameters plans it again: about 0.25 ms per expression, 37
   ms for a `SELECT` of 2,000 expressions.
@@ -385,8 +386,10 @@ Remaining after this fix:
   the evaluation, which runs on the DataFusion engine, and a single-table read shows the same
   stale prediction.
 * A quoted function name that contains `'` garbles the 42883 message.
-* Describe of an unknown unnamed portal answers an empty RowDescription, where PostgreSQL
-  answers 34000.
+* Describe of an unknown named statement answers `26000`. An unknown named
+  portal answers `34000`. An unknown unnamed portal answers an empty
+  RowDescription; PostgreSQL answers `34000`. Pin these cases separately
+  from the result of Describe for an existing statement with no row schema.
 * Describe of a `SHOW` the translation table has no entry for reports one text column under the
   setting's name, and Execute then fails the statement it was translated to (`SHOW
   pg_catalog.server_version`: 42601, PostgreSQL 42704) or answers it with an empty string.
@@ -401,12 +404,10 @@ Remaining after this fix:
   A Parse of a SELECT without FROM past the bounds keeps its 54001 in a failed transaction too,
   as a Parse's other refusals keep their code there; PostgreSQL answers 25P02 (the simple
   protocol does: its gate comes first).
-* Bind is lenient about parameter counts: a Bind with fewer values than the statement's
-  parameters is accepted, Describe(portal) names the missing one's column `$2` and Execute
-  fails XX000 (`Placeholder '$2' was not provided a value`); one with more is accepted; and
-  `SELECT $0` is XX000. PostgreSQL answers 08P01 at Bind for the counts and 42P02 for `$0`.
-  Unchanged. On the simple protocol `SELECT $1::text` is XX000 as well (PostgreSQL: 42P02);
-  TD-PGWIRE-PARITY-2 holds both.
+* #2665 (`63f1fd682`) checks Bind arity in `bind_shape::validate`. Counts
+  above or below the Parse-time arity return `08P01` at Bind. Placeholder
+  numbering and a placeholder in Simple Query remain separate SQLSTATE
+  acceptance cases in TD-PGWIRE-PARITY-2.
 * Parameters of some types are read differently: a bytea parameter in text format (`\x41`) is
   taken as its four characters (`\x5c783431`); a timestamptz parameter comes back as a
   timestamp in UTC, and `SELECT $1::timestamp` with an offset in the value shifts it where

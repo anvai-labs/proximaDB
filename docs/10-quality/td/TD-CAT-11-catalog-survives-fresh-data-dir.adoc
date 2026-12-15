@@ -3,11 +3,30 @@
 :dim: D1
 :pillar: REL
 
+== Verified scope (2026-12-15)
+
+https://github.com/anvai-labs/proximaDB/pull/2655[#2655] (`ad0fa7a14`)
+shares `apply_data_dir_override` between the server and `proximadb-migrate`.
+A CLI or `PROXIMADB_DATA_DIR` override rebases built-in metadata roots under
+the effective directory. A bare library call to `ProximaDB::new(Config)`
+can still supply its own data directory alongside the CWD-relative
+`Config::default` metadata root. Without a CLI or environment override the
+server likewise uses the configured metadata root.
+
+The embedded constructor derives the metadata URL from
+`EmbeddedConfig.metadata_path`. Its default `./data/metadata` resolves
+against the process working directory. The path-based constructors set the
+metadata directory under the supplied path. Qualify bare library startup and
+both embedded configurations with two independent roots. Preserve the
+contract for explicitly shared metadata roots when defining the default and
+migration.
+
 NOTE: Probable root cause (not yet confirmed by this TD's step 1): `Config::default()` sets a
 CWD-relative `storage.metadata_url = "file://./metadata"`, so the default SystemCatalog WAL lands at
 `<process-cwd>/metadata/system-catalog.wal` regardless of `server.data_dir`. See the residual in
-link:TD-CONV-1-native-tpch-ddl-regression.adoc[TD-CONV-1] (overlap: same leak; the production fix is
-anchoring a relative `metadata_url` to `server.data_dir` in `resolve_default_catalog_backend`).
+link:TD-CONV-1-native-tpch-ddl-regression.adoc[TD-CONV-1]. The remaining
+default-placement work is to anchor the built-in `metadata_url` in the
+selected data directory when startup has no override.
 
 == Problem
 
@@ -44,8 +63,9 @@ that escapes the per-test `data_dir` boundary.
    isolation_probe_x`; shut down; boot a second fresh instance; `SELECT`
    for the table — confirm visibility; then strace/audit which paths the
    first instance's catalog write touched outside its data_dir.
-2. Fix the write (or bootstrap-read) to honor `config.server.data_dir`
-   strictly.
+2. Rebase default-derived metadata roots under `config.server.data_dir`
+   and retain explicit roots, with an upgrade check for previously persisted
+   default catalog data.
 3. Then decide whether the nanos-suffix discipline can be relaxed in the
    e2e suites (it currently papers over this).
 
