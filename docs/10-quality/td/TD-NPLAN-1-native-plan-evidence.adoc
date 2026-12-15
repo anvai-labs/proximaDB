@@ -134,6 +134,17 @@ Change both owner fields together, then change the entire second
 process. Both controls must fail. This invariant belongs to the fixture.
 Separate production attempts can have different owners.
 
+=== Shared reader lifecycle checks
+
+The link:../../../integrations/anvai-reader/README.md#shared-reader-admission[local admission control]
+checks overlapping stream lifetimes on one pinned object-store assignment.
+Require independent live grants even on a warm hit. A cancelled or
+revoked pull cannot produce completion. A consumer retaining an Arrow
+slice still occupies batch and byte capacity after the stream stops.
+This is a prerequisite for the admission work in D. It leaves shared
+PGWire identity, queue fairness, concurrent transport attribution and
+incomplete cache fills open.
+
 == Gate C controls and remaining proof
 
 The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-the-counters[binding counters]
