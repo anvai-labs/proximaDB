@@ -173,6 +173,16 @@ and verify a fully revalidated warm read for the survivor. This is a
 prerequisite for D. Authenticated tenancy, queue fairness, concurrent
 transport attribution and incomplete cache fills remain open.
 
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-an-active-range-miss[active miss control]
+depends on paired identities, attempt recovery, the fixed snapshot and
+per-opening request meters. Hold back half of a cold range inside the
+projected ticket column. A host grant change or a PostgreSQL cancellation must end that
+attempt before the response is released. Record its physical GETs without
+crediting a conversion. Wait for the failed meter and require the next
+owner to refetch that range and revalidate on a warm repeat. Keep worker
+retirement and release of reservations as separate proof obligations.
+HTTP success alone cannot establish a reusable fill.
+
 == Gate C controls and remaining proof
 
 The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-the-counters[binding counters]
@@ -244,8 +254,8 @@ infer permission, freshness or a completed scan from a cache hit.
 * Attribute future bytes by attempt, task and opening before allowing
   multiple active statements per process. Process snapshots only support
   serial statements. A self-join needs one aggregate delta across siblings.
-* Exercise authenticated principals across tenants, revocation during a miss,
-  client cancellation before EOF, constrained cache space and restart.
+* Extend local interruption controls to authenticated principals across tenants,
+  simultaneous waiters, constrained cache space and restart.
   Require release of reservations and no partial fill served as complete.
 * Compare tails and fairness under a fixed host budget. Record pressure,
   cache occupancy and grant-check cost apart from decoded Arrow buffers.
