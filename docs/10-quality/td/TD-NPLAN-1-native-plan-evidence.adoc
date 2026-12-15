@@ -128,6 +128,48 @@ journal is not an invoice or a replacement for the provider meter.
 * Roll back by omitting the adapter. Stop the local host before archiving
 the private database and its side files. Keep prior evidence read-only.
 
+== Gate C controls and remaining proof
+
+The https://github.com/anvai-labs/proximaDB/pull/2672[attempt and meter controls]
+include seven local customer-key probes per scale, each matched to independent
+Parquet values, plus a separate loopback Garage trial over packed Iceberg
+store-sales manifests. Both inventory and range reuse were off for Garage.
+All ticket values were nonnegative. Direct BETWEEN and the ABS expression
+returned count 145 and sum 2,198 at each scale. Only the direct predicate
+offered a reader hint. The out-of-range key returned zero matches.
+
+[cols="1,1,1,1",options="header"]
+|===
+| Fixture | Direct GETs | Computed GETs | Out-of-range GETs
+| SF1 / 13 files | 7 | 127 | 3
+| SF10 / 123 files | 7 | 1,221 | 3
+|===
+
+Each total includes three metadata GETs. These single local observations
+measure request avoidance for specific inputs. They cannot distinguish
+each exclusion layer or establish cloud latency or price. Preserve the exact
+residual. Do not remove ABS on signed data based on this fixture.
+
+[[wsl-distributed-trial]]
+== Deferred WSL distributed execution trial (Gate F)
+
+Record only until remote execution and exchange are ready for testing.
+Then install Kubernetes locally on the WSL host and schedule three
+containerized execution workers using Docker-built images and containerd.
+The proposed budget is four CPU cores and 32 GB RAM per worker. Confirm
+whether the budget is shared or per worker before provisioning. The latter
+needs 12 cores and 96 GB plus host, control-plane and storage headroom.
+Check allocatable resources and avoid any network overlapping
+`192.168.1.0/24`. No cluster is provisioned by this change.
+
+Compare one worker with three through PGWire at SF1, then SF10. Record
+actual worker IDs and overlapping task spans, exchange bytes, spill,
+request meters and resource ceilings. Verify output multiplicity and
+ordering against the reference. Interrupt a worker during exchange and
+check retry fencing, incomplete attempts, single cost attribution and
+cleanup. Three replicas alone do not establish distributed execution.
+Keep the single-host failure domain explicit.
+
 == Pickup instructions
 
 . Read the tracker and the linked design. Fetch develop, check existing
