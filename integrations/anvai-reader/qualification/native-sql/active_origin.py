@@ -29,6 +29,7 @@ class RangeGate:
     def __init__(self, chunks):
         self.chunks = chunks
         self.lock = Lock()
+        self.get_count = 0
         self.requests = []
         self.complete = False
         self.pause_retry = False
@@ -99,6 +100,9 @@ def handler(objects, gate):
             pass
 
         def do_GET(self):
+            # Count even requests that fail before range registration.
+            with gate.lock:
+                gate.get_count += 1
             if self.path not in objects:
                 self.send_error(404)
                 return
@@ -163,7 +167,7 @@ def origin(root, folder, scale, *, gate_type=RangeGate):
     raw = json.loads((root / f"sf{scale}-bindings.json").read_bytes())
     uri = urlsplit(raw["store_sales"]["metadata_uri"])
     require(uri.scheme == "file" and not uri.netloc, "need local test data")
-    objects, tags, chunks = {}, {}, {}
+    objects, tags, chunks, footers = {}, {}, {}, {}
 
     def register(key, path):
         name = "/published-inventory/" + key
@@ -173,6 +177,7 @@ def origin(root, folder, scale, *, gate_type=RangeGate):
         if name.endswith(".parquet"):
             tags["s3:/" + name] = tag
             with pq.ParquetFile(path) as parquet:
+                footers[name] = parquet.metadata.serialized_size
                 index = parquet.schema.names.index("ss_ticket_number")
                 column = parquet.metadata.row_group(0).column(index)
                 start = (column.dictionary_page_offset if column.has_dictionary_page
@@ -183,6 +188,7 @@ def origin(root, folder, scale, *, gate_type=RangeGate):
     fixture = publish(Path(unquote(uri.path)), layout, "published-inventory",
                       f"scale-{scale}a", register)
     gate = gate_type(chunks)
+    gate.footer_sizes = footers
     gate.file_sizes = {key: path.stat().st_size for key, (path, _, _) in objects.items()
                        if key in chunks}
     with ThreadingHTTPServer(("127.0.0.1", 0), handler(objects, gate)) as server:

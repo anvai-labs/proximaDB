@@ -908,3 +908,72 @@ the same metadata ranges and one 2 KiB prefix per file without another
 column read. Compare all four surviving CSV outputs with Parquet. This
 test measures forced contention in one tenant. It does not estimate the
 prevalence of duplicate retries or prove fairness under pressure.
+
+## Compare selective reads across manifest layouts
+
+Use the same pinned publisher, Python environment, fresh SF1 and SF10
+store sales fixtures and PostgreSQL 19 client as the active range controls.
+The loopback origin uses the published Iceberg objects. It answers each
+conditional GET immediately. Keep both the frozen fixture and raw evidence
+private.
+
+```bash
+tools=$PGDATALAKE/scripts/perf/published_inventory
+for sf in 1 10; do
+    PYTHONPATH="$tools" "$py" "$qualification/manifest_sweep.py" \
+        "$run/tpcds" "$run/layout-$sf" "$binary" "$STOCK19" "$sf" || exit 1
+done
+```
+
+For each scale publish one table with distinct pinned manifest lists over
+the same Parquet files. Start a fresh host for each snapshot with both
+inventory and range caching enabled. Test widths of 1, 4 and 13 files per
+manifest at SF1 and 1, 4, 16, 64 and 123 at SF10. Keep the reader and its
+window policy fixed.
+
+1. Run a cold `BETWEEN 10 AND 20` aggregate over `ss_ticket_number`.
+   Require every child manifest, a Parquet trailer and footer, and exactly
+   the first row group's ticket chunk with no gaps or overlaps.
+2. Run the filtered self-join with two warm openings. Require a fresh
+   resolution, admission count, one data probe and an EOF receipt per
+   opening. The origin sees both sources together. Each successive
+   data probe must follow another complete set of metadata validations.
+   The trace cannot assign a particular child path to a join side.
+3. Revoke access and require a denied bind with SQLSTATE `42501`. Check
+   for zero new origin reads, meters or successful conversions. Restore
+   access and run the warm `IN (1,20,90)` count.
+
+For each admitted scan require native execution, a bound predicate, one
+selected file and three pruned groups out of four. Check the statement
+total of 65,536 candidate rows for a single scan or 131,072 for the join.
+Check the exact SQL residual against an independent Arrow calculation.
+Reconcile per-statement origin ranges with the published lengths, request
+meters and journal. Compare answer hashes and Parquet request counts and
+bytes across layouts. Only a complete scale produces `verified.json`.
+The byte counts sum the object intervals served by the local origin.
+They exclude HTTP overhead, decoding and memory consumption.
+
+### Observed request counts on 2026-12-16
+
+Local qualification against ProximaDB `1fac3d15e` with pgdatalake
+`fd70b9dd0`, PostgreSQL 19 clients and the locked debug host. Totals
+include the metadata requests for every opening. A self-join has two.
+
+| Scale | Files per manifest | Child manifests | Cold BETWEEN GETs | Warm join GETs | Restored IN GETs |
+|---|---:|---:|---:|---:|---:|
+| SF1 | 1 | 13 | 21 | 32 | 16 |
+| SF1 | 4 | 4 | 12 | 14 | 7 |
+| SF1 | 13 | 1 | 9 | 8 | 4 |
+| SF10 | 1 | 123 | 131 | 252 | 126 |
+| SF10 | 4 | 31 | 39 | 68 | 34 |
+| SF10 | 16 | 8 | 16 | 22 | 11 |
+| SF10 | 64 | 2 | 10 | 10 | 5 |
+| SF10 | 123 | 1 | 9 | 8 | 4 |
+
+Each layout returned 145 matches and a sum of 2,198, a join count of
+1,959 and a restored count of 40. At SF10 the cold Parquet read stayed
+at six requests and 34,613 bytes. Packing 64 files per manifest reduced
+cold metadata from 789,972 to 106,203 bytes. A single manifest used
+100,549 bytes. These observations cover a fixed publication without
+deletes. Measure rewrite cost and cache pressure before choosing a width.
+They establish no cloud latency or billing rate.
