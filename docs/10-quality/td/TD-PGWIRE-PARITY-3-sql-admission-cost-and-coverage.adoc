@@ -1,0 +1,227 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-PARITY-3: what SQL admission still costs, and what no test yet pins
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-16).** Not started. Unless an item says otherwise, every measurement below comes from the verification of PR #2680 that link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] records in its section 6: on develop `21de88b51`, on a server built from it with `cargo build -p proximadb-server --bin proximadb-server` (the dev profile, the server's 32 MiB workers, Apple silicon), on the night of 15–16 December 2026, with the whole corpus run on one server process started fresh for the run (it was never restarted: it did not stop). Items 1 and 5 also cite a build of the superseded branch `fix/pgwire-statement-bounds` (never pushed), and item 5 the develop before #2680, `a6ab8c47c`, on other builds of it with the worker stack patched. The resident size is `ps -o rss`, sampled every 4 ms while a statement was handled, and read 0.5 s after a single probe or 0.2 s after one of a series.
+| Priority | **MEDIUM.** Items 1 to 3 are memory: bounded per statement by the 1 MiB text cap, and large against it. Item 4 is the ratchet the fix of #2680 does not have yet. Item 5 records choices, with their measurements, so that they are not re-litigated as defects.
+| Component | `src/query/sql_frontend/admission.rs` (`tokenize_admitted`, `tokenize_with_dialect`), `src/network/rest/v2/mod.rs` (the body limits of the SQL routes), `tests/pgwire_sqlstate_e2e.rs`, `apps/proximadb-server/tests/`
+| Relates to | link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (section 6: the admission and its verification), link:TD-STACK-1-document-pgwire-worker-stack-overflow.adoc[TD-STACK-1] (the worker stacks the budgets assume), PR #2680
+|===
+
+== Where this comes from
+
+PR #2680 admits SQL text before anything parses it, on every surface that takes
+it. The corpus recorded in TD-PGWIRE-PARITY-2 section 6 stopped the server with
+no statement. Of its 345 probes, 312 reached the server's socket, 64 of them
+oversize pgwire frames it closed unread; one, 50 MiB over gRPC, was refused by
+the client library, and 32 were gRPC probes that failed inside the probe
+client. After every refusal that left the connection open the next statement
+was answered; and after each oversize frame in the shape corpus the next
+statement on a new connection was served. The same
+verification measured what a refusal costs, what an accepted statement costs,
+which routes read a body in full before refusing it, and which tests pin any of
+this. None of it is a crash. Whether any of it changed with #2680 is not
+claimed here: the develop before #2680 was not measured with these probes. It
+is what remains.
+
+Each item ends with the test that would close it. The resident size of a
+process is not a portable number: on macOS the page compressor moved a fresh
+server's 3.3 GB to 300 MB while the verification ran, so an acceptance test
+reads growth against the same process, and on Linux from
+`/proc/<pid>/status` (`VmRSS` for the growth after a statement, `VmHWM` for the
+peak during one).
+
+== 1. A refused 200,000-term statement costs about 67 MB of resident memory
+
+A 200,000-term statement of 800 KB past the budget (a sum under `FROM`, well
+within the byte cap) left the server's resident size 67 to 74 MB larger, on
+every surface that reached it: pgwire simple, pgwire extended, `/api/v2/sql`,
+`/api/v2/query` and — in the targeted checks — gRPC `ExecuteQuery` (68 to 74 MB
+at the peak of the statement, still there 0.5 s after). The other chain shapes
+of 200,000 terms cost about the same and the other refused shapes less; their
+figures are in TD-PGWIRE-PARITY-2 section 6. Across a series it adds up:
+
+[cols="3,1,3", options="header"]
+|===
+| Series | Growth | Read
+
+| 20 refused statements, pgwire simple, a new connection each | +1,134 MB | 297 MB to 1,431 MB
+| then 20 on `POST /api/v2/sql`, the same server | +632 MB | 1,431 MB to 2,063 MB (peak 2,262 MB)
+| then 20 on `POST /api/v2/query`, the same server | +1,130 MB | 2,063 MB to 3,193 MB
+| 50 refused statements, one pgwire connection, a second apart (another run of the probe, on the same server) | +1,370 MB at the 20th, +992 MB at the 50th | +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements; +1,306, +1,193 and +992 MB at the 30th, 40th and 50th; still +992 MB five seconds after the connection closed
+|===
+
+What was observed: the three 20-statement series, run one after the other on
+the same server process, went from 297 MB to 3,193 MB without plateauing, and
+the 50-statement run peaked at its 20th statement and fell from there. The page
+compressor was active during the run, so a fall in the resident size does not
+show that memory was returned.
+
+The cause is in `tokenize_admitted` (`src/query/sql_frontend/admission.rs`):
+it tokenizes the whole text with the PostgreSQL dialect and again with the
+generic one, and `tokenize_with_dialect` builds the complete
+`Vec<TokenWithSpan>` — a span for every token, whitespace included — before it
+counts the tokens and the shape and refuses. On the simple protocol the
+statement splitter (`split_sql_statements_checked`) does this before anything
+else; on Parse, `statement_count`; and the SQL authority
+(`execute_sql_via_authority`) and the port's planner entry each do it again for
+text that reaches them. Each vector is dropped when its call returns. What
+was observed is consistent with the allocator reusing those pages only once
+about twenty of them have come and gone, and returning them slowly after that.
+
+Acceptance test: a child-process test per transport (pgwire simple, pgwire
+extended, `/api/v2/sql`, `/api/v2/query`, gRPC `ExecuteQuery`) that starts the
+server binary, sends twenty statements past the budget and within the byte cap
+(a 200,000-term sum under `FROM`), and reads two things off the process: the
+peak growth during any one statement is at most the statement's size, and the
+resident size after the twentieth is at most one statement's cost above the
+fresh server's.
+
+Next action: count while the text is read, and build nothing. A byte-level
+reader that stops at the first byte past a bound costs a fixed buffer whatever
+was sent. One was written for this on the superseded branch
+`fix/pgwire-statement-bounds` (never pushed; closed unmerged when #2680 landed
+first): on its build a refused statement cost +0 to +2 MB on pgwire extended,
+REST and gRPC.
+On pgwire simple it still cost +112 MB once (+125 MB over twenty), because the
+splitter tokenizes ahead of every bound: on that protocol the reader has to run
+before the splitter.
+
+== 2. `/api/v2/query` and `/api/v2/query/explain` have no route body limit
+
+A 30 MiB statement in a 30 MiB JSON body sent to `POST /api/v2/query` was read
+in full — 2.08 s, +89 MB of resident size — and then refused with HTTP 400
+`query exceeds the 1048576-byte limit (SQLSTATE 54001)`; in the federated
+language the same, in 2.42 s. `POST /api/v2/sql` refuses a 30 MiB body at its
+limit in 0.14 s with no growth (the connection is closed while the body is
+still arriving): #2680 gave that route a `RequestBodyLimitLayer` of
+6 MiB + 64 KiB. The two query routes have none in
+`src/network/rest/v2/mod.rs`, so a body is read up to the API's general request
+limit before its statement is looked at. `/api/v2/query/explain` takes the
+same body and has no limit in the same source; it was read there, not probed.
+
+Acceptance test: for each of the two routes, a body of 30 MiB sent with
+`Content-Length` is refused while it is being read — HTTP 413 in the error
+envelope — and the server's resident size grows by less than 5 MiB; the next
+statement on the route is answered.
+
+Next action: the limit `/api/v2/sql` has, on both query routes, with the
+response it gives.
+
+== 3. An accepted 1 MiB statement peaks at 730 to 780 MB
+
+The largest statement the byte cap accepts, a `SELECT` followed by blanks to
+exactly 1 MiB, was answered — and cost +782 MB of resident size over
+`/api/v2/sql`, +730 MB over pgwire extended, +368 MB over `/api/v2/query` in
+the federated language and +92 MB in uql, +62 MB over pgwire simple, and +704
+MB over gRPC `ExecuteQuery` in the targeted checks, in 0.12 to 0.58 s. A 1 MiB
+string literal, four tokens,
+cost +1 to +21 MB. The blanks are the same lexer as item 1: every blank is a
+token with a span, and the text is tokenized again at each reader.
+
+Acceptance test: a statement of exactly 1 MiB of blanks, on pgwire simple,
+pgwire extended and `/api/v2/sql`, is answered with a peak growth under
+100 MB.
+
+Next action: emit tokens without storing the whitespace, or count the
+significant tokens as the text is read and store the rest only once.
+
+== 4. Four in-process tests cover the bounds; none runs against the server binary
+
+What #2680 pins, in `tests/pgwire_sqlstate_e2e.rs` (the pgwire accuracy lane):
+
+* `sql_admission_rejects_over_budget_statement_on_each_transport`: an `IN` list
+  of 16,385 items is 54001 on pgwire simple, on pgwire extended (Parse) and
+  HTTP 400 with 54001 on `/api/v2/sql` and `/api/v2/query`; a statement within
+  the budget is answered after.
+* `sql_admission_refuses_oversized_headers_before_reading_the_body`: a Query
+  frame past its limit, with no body sent, is refused.
+* `sql_admission_caps_the_rest_envelope`: a `/api/v2/sql` body past its limit.
+* `sql_admission_caps_the_rendered_bind_before_describe`: a text parameter of
+  512 KiB rendered into a Bind.
+
+Each starts the server in the test's own process, so a stack overflow would
+abort the test runner rather than fail a test. No test sends a chain (a sum, an
+`AND`, a concatenation, a cast) of 200,000 or 1,000,000 terms, in a `WHERE`,
+in `INSERT … VALUES` or under `EXPLAIN`; none goes through gRPC
+`ExecuteQuery` or the federated language of `/api/v2/query`; none sends a
+statement over 1 MiB to an HTTP route; none asserts that the process is still
+running afterwards; none reads memory.
+
+Acceptance test: a child-process suite at `apps/proximadb-server/tests/` (the
+suites there start the binary with `env!("CARGO_BIN_EXE_proximadb-server")`),
+wired into the `Rust Build (dev)` job of `ci.yml`, which runs four of the
+suites there: one test per shape class and transport. Each starts the server,
+sends the statement, asserts the answer of TD-PGWIRE-PARITY-2 section 6 (54001,
+or the documented 400, 413 or closed connection), that `SELECT 1 + 1 AS two`
+is answered next, and that the process is still running and has not printed a
+stack overflow. Shape classes: a sum, a concatenation, an `AND` chain and a
+cast chain, each under `FROM`, in a `WHERE`, in `INSERT … VALUES` and under
+`EXPLAIN`, at 200,000 and 1,000,000 terms; a set operation and a `VALUES`
+chain of 10,000 operands; a statement of 2, 10 and 50 MiB; one `COPY` frame of
+2 MiB served. Transports: pgwire simple, pgwire extended, `POST /api/v2/sql`,
+`POST /api/v2/query`, gRPC `ExecuteQuery`. With them, a test that a statement
+just inside each bound is answered, so that no bound can be set to zero and
+pass.
+
+Next action: the suite, with items 1 to 3's memory assertions in it.
+
+== 5. Recorded choices, with their measurements
+
+Not defects: the budget as #2680 wrote it, kept on purpose.
+
+* *Wide but shallow statements are refused past 32,768 tokens.* Measured: an
+  `IN` list of 100,000 is 54001 in 13 to 18 ms (+16 to +17 MB); 16,000 is
+  accepted in 0.09 to 0.19 s. A batch of 300 `SELECT 1;` is 54001 (the budget
+  allows 256 clause keywords). An `UPDATE` of 1,100 assignments is 54001 (1,024 operators, over
+  the whole text). Keep the token budget: it is a cost bound for the statements
+  that are accepted. The reason is measured: a server that bounded depth per
+  expression path and not tokens — a build of the superseded branch
+  `fix/pgwire-statement-bounds`, never pushed — admitted the
+  100,000-item list and spent 0.74 s answering it on pgwire simple (+329 MB),
+  1.49 s on pgwire extended (+761 MB) and 0.73 s on `/api/v2/sql` (+258 MB).
+  If a workload needs wider statements, raise the budget with a measurement of
+  what the wider statement costs; do not remove it.
+* *A pgwire frame past its limit ends the connection.* Measured: a Query or
+  Parse frame of 2, 10 or 50 MiB is refused in 4 to 32 ms, with no growth, and
+  the connection is closed; the source sends `FATAL` 54001 before closing,
+  which the probe client did not observe (it saw the connection close).
+  PostgreSQL keeps the session for a statement it refuses as too complex and
+  closes it only for a malformed
+  message; a driver reconnects. Recorded as a choice: reading nothing is the
+  cheapest refusal, and draining a frame of any size to keep the session is
+  the alternative if a driver needs it.
+* *The budgets assume a worker stack of at least 8 MiB.* The thresholds are in
+  TD-PGWIRE-PARITY-2 section 6, measured on 2026-12-14 on other builds of the
+  develop before #2680, `a6ab8c47c`, with no bound in the way and the worker
+  stack patched (the two set-operation rows over `POST /api/v2/sql`). On the
+  embedded runtime's 8 MiB stack the narrowest margin is the
+  `VALUES … UNION ALL …` chain's (overflowed at 400 operands against a
+  budget of 256); on the server's 32 MiB stack about 7 times. On tokio's default
+  2 MiB stack the operand budget is not a margin: the `VALUES` chain overflowed
+  at 47 operands, the `INSERT` sum at 1,109 terms. The server and the embedded
+  runtime do not parse SQL on a 2 MiB stack (`apps/proximadb-server` sets
+  32 MiB, `proximadb-embedded` 8 MiB); the bench and migrate binaries use
+  tokio's default. A library user who builds a runtime with the default should
+  know it.
+
+== Acceptance, in one place
+
+[cols="1,3", options="header"]
+|===
+| Item | The test that closes it
+
+| 1 | Twenty refused 200,000-term statements per transport: a peak growth per statement of at most its size, and no growth across the series beyond one statement's cost
+| 2 | A 30 MiB body on `/api/v2/query` and on `/api/v2/query/explain`: 413 while being read, less than 5 MiB of growth, the next statement answered
+| 3 | A 1 MiB statement of blanks on three transports: answered, with a peak growth under 100 MB
+| 4 | The child-process suite, per shape class and transport, in the `Rust Build (dev)` lane, with a statement just inside each bound answered
+|===
+
+== Next action
+
+Item 4 first — the suite is what tells items 1 to 3 apart from a regression —
+then item 1 (count while reading, ahead of the simple-protocol splitter), then
+item 2 (one route limit), then item 3 (do not store the whitespace).
