@@ -349,6 +349,7 @@ jobs:
               - '.config/nextest.toml'
               - '.github/actions/**'
               - 'proto/**'
+              - 'scripts/ci_job_definition_changed.py'
               - 'config/config.toml'
               - 'config/tier-config.json'
               # The Rust tests embed these fixtures at compile time.

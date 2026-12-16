@@ -29,7 +29,6 @@ FIXTURE_FILES = {
 }
 ADAPTER_DEPS = (
     "crates/foundation/proximadb-data-model/",
-    "crates/foundation/proximadb-interner/",
     "crates/foundation/proximadb-kernel/",
     "crates/foundation/proximadb-proto/",
     "crates/foundation/proximadb-relational-types/",
@@ -42,6 +41,8 @@ READER_INVENTORY = {
     "crates/query/proximadb-relational-planner/src/lib.rs",
 }
 ROOT_PREFIXES = (
+    "crates/foundation/proximadb-catalog-schema/",
+    "crates/foundation/proximadb-config/",
     "src/datafusion/",
     "src/network/postgres/",
     "src/query/execution/",
@@ -59,7 +60,10 @@ ROOT_PREFIXES = (
     "crates/query/proximadb-relational-reader/",
     "crates/query/proximadb-vector-query/",
 )
-ROOT_FILES = {"config/tier-config.json", "src/database.rs", "src/network/multi_server.rs"}
+ROOT_FILES = {
+    "config/tier-config.json", "src/lib.rs", "src/core/mod.rs", "src/core/config.rs",
+    "src/database.rs", "src/network/multi_server.rs",
+}
 
 
 def select_lanes(paths):
@@ -72,6 +76,9 @@ def select_lanes(paths):
             selected.add(READER)
         if path.endswith((".md", ".adoc")):
             continue
+        if path.startswith("crates/") and path.endswith("/Cargo.toml"):
+            # The standalone qualification host resolves its own workspace graph.
+            selected.add(HOST)
         if path.startswith(HOST_PATH):
             if path.endswith(".py") or path == HOST_PATH + "requirements.txt":
                 selected.add(FIXTURE)
@@ -79,6 +86,9 @@ def select_lanes(paths):
                 selected.update((FIXTURE, HOST))
         elif path.startswith(ADAPTER):
             selected.update((HOST, READER))
+            if path in (ADAPTER + "Cargo.toml", ADAPTER + "Cargo.lock"):
+                # The Python corpus verifies the reader pin in both builds.
+                selected.add(FIXTURE)
         elif path in FIXTURE_FILES or path.startswith("scripts/bench/sql_corpus"):
             selected.add(FIXTURE)
         elif path.startswith(ADAPTER_DEPS):

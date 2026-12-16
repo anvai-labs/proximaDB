@@ -24,9 +24,15 @@ class NativeReaderCITest(unittest.TestCase):
             {FIXTURE, HOST},
         )
         self.assertEqual(
-            select_lanes(["integrations/anvai-reader/Cargo.lock"]),
+            select_lanes(["integrations/anvai-reader/src/lib.rs"]),
             {HOST, READER},
         )
+
+    def test_adapter_pins_run_the_corpus_contract(self):
+        for name in ("Cargo.toml", "Cargo.lock"):
+            self.assertEqual(select_lanes(["integrations/anvai-reader/" + name]),
+                             {FIXTURE, HOST, READER})
+        self.assertEqual(select_lanes(["crates/other/Cargo.toml"]), {HOST})
 
     def test_rust_and_python_changes_are_combined(self):
         self.assertEqual(
@@ -65,6 +71,9 @@ class NativeReaderCITest(unittest.TestCase):
     def test_native_route_dependencies_select_both_server_consumers(self):
         for path in (
             "src/services/ddl/pinned_external.rs",
+            "src/core/config.rs",
+            "crates/foundation/proximadb-config/src/lib.rs",
+            "crates/foundation/proximadb-catalog-schema/src/lib.rs",
             "crates/foundation/proximadb-functions/src/lib.rs",
             "crates/query/proximadb-relational-engine/src/lib.rs",
             "crates/query/proximadb-relational-frontend/src/lib.rs",
