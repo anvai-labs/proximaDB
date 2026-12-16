@@ -104,6 +104,10 @@ Measured with `pgwire_probe.py --compare` and `driver_matrix.py --compare`
   described with zero columns; `CLOSE` of a cursor that does not exist is accepted.
 * `CREATE TABLE` refuses a `BYTEA` column, so `bytes` is exercised through the
   `SELECT` shapes only; the shared table `probe_types` has seven columns.
+* The legacy read path matches no row for a TIMESTAMP column predicate
+  (`WHERE ts = '2024-01-02 03:04:05'` answers nothing, bound or written; the value reads back
+  correctly), and the write path refuses a timestamp text with a UTC offset (JDBC's text form,
+  `2024-01-02 03:04:05-06`: `XX000: Insert failed: Invalid timestamp format`).
 * DDL inside a transaction is refused (`0A000: transactional DDL is not supported
   yet (ADR-018 P2.D)`), so the psycopg drivers run the matrix setup in autocommit.
 * A cast to a type the server has no `PgType` for (`char`, `time`, `interval`)
