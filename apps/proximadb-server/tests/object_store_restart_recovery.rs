@@ -102,6 +102,12 @@ impl ServerProcess {
             .arg("--config")
             .arg(config_path)
             .env("RUST_LOG", "info")
+            .env_remove("PROXIMADB_DATA_DIR")
+            .env_remove("PROXIMADB_WAL_LOCAL_DIR")
+            .env_remove("PROXIMADB_WAL_DURABILITY_MODE")
+            .env_remove("PROXIMADB_OLTP_DURABLE_VOLUME")
+            .env_remove("PROXIMADB_OLTP_DEPLOYMENT_ID")
+            .env_remove("PROXIMADB_OLTP_CONTROL_URL")
             // This fixture replaces local storage and exercises vector WAL only.
             .env("PROXIMADB_WAL_MOUNT_CHECK_DISABLE", "1")
             .stdout(Stdio::inherit())

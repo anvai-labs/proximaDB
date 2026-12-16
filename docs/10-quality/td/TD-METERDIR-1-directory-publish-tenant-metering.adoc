@@ -2608,14 +2608,11 @@ The presets declare the mode. `config/cloud-object-store-volume.toml` declares
 `local_volume` for EC2, EKS and ECS on EC2: the catalog and collection data on
 the object store, every local durable root under the volume's mount point, the
 WAL root defaulting to `data_dir/wal`. `config/cloud-object-store.toml` declares
-`object_store_serverless` for a launch type that cannot mount a volume. Its
-`data_dir` must still be on durable storage for SQL and document tables; see
-below. The
-Helm chart takes `storage.durabilityMode` and passes it as
-`PROXIMADB_WAL_DURABILITY_MODE`; with `storage.objectStoreUrl` set and the mode
-`local_volume` it passes the data volume as `PROXIMADB_OLTP_DURABLE_VOLUME` and
-refuses to render when persistence is disabled, because the WAL would get an
-`emptyDir`. With `storage.objectStoreUrl` set the chart refuses to render
+`object_store_serverless` for object-store vector WAL. Both presets require
+a mounted data volume for the relational WAL under TD-RELWAL-1.
+With `storage.objectStoreUrl` set, Helm requires persistence, an explicit
+mode and the deployment ID and control URL. It passes the PVC mount as
+`PROXIMADB_OLTP_DURABLE_VOLUME` in both modes. The chart refuses to render
 unless `storage.durabilityMode` is one of the two modes: the server ignores an
 unknown value and infers the mode. It also refuses `object_store_serverless`
 with persistence disabled, for the reason given below.

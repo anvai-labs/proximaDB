@@ -1952,6 +1952,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serverless_boot_binds_the_mounted_relational_volume() -> anyhow::Result<()> {
+        struct Mounted<'a>(&'a Path);
+        impl BootProbe for Mounted<'_> {
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn device_of(&self, path: &Path) -> io::Result<u64> {
+                Ok(if path.starts_with(self.0) { 2 } else { 1 })
+            }
+        }
+        let layout = Unmounted::new()?;
+        let mut config = layout.config(Some(DurabilityMode::ObjectStoreServerless));
+        config.storage.wal_config.write_buffer_directory = "s3://bucket/wal".into();
+        let guard = acquire_with(&config, &Mounted(&layout.vol))
+            .await?
+            .expect("mounted");
+        assert_eq!(guard.epoch, 1);
+        assert!(layout.volume_id().is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serverless_override_cannot_bypass_a_misplaced_wal() -> anyhow::Result<()> {
+        for link in ["pgwire", "pgwire/canonical-records.wal"] {
+            for dangling in [false, true] {
+                let layout = Unmounted::new()?;
+                let config = layout.config(Some(DurabilityMode::ObjectStoreServerless));
+                let path = config.server.data_dir.join(link);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                let target = layout._dir.path().join("elsewhere");
+                if !dangling {
+                    if link == "pgwire" {
+                        std::fs::create_dir(&target)?;
+                    } else {
+                        std::fs::write(&target, b"")?;
+                    }
+                }
+                std::os::unix::fs::symlink(target, path)?;
+                let error = acquire_with(&config, &InjectedProbe::new(&override_env, false))
+                    .await
+                    .err()
+                    .expect("placement must be established");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("outside the configured durable volume"),
+                    "{error}"
+                );
+                assert!(!layout.vol.join(CONTROL_DIR).exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn serverless_boot_checks_the_relational_wal_before_acquiring_epoch() -> anyhow::Result<()>
     {
         let temp = tempfile::tempdir()?;

@@ -630,18 +630,19 @@ async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Resu
 async fn the_serverless_preset_declares_a_mode_the_server_enforces() -> anyhow::Result<()> {
     let layout = Layout::new()?;
     let work = Work(tempfile::tempdir()?);
-    // The preset's data directory is a fixed path the container image owns.
-    // The image overrides it with this variable; so does the test.
-    let extra = [
-        (
-            "PROXIMADB_DATA_DIR",
-            layout._tmp.path().join("standalone").display().to_string(),
-        ),
-        (
-            "PROXIMADB_WAL_LOCAL_DIR",
-            format!("file://{}", layout.elsewhere.display()),
-        ),
-    ];
+    let path = preset("cloud-object-store.toml");
+    let printed = refused_on_config(&path, &preset_env(&[], &layout), work.cwd()).await?;
+    let wal = layout.vol.join("data/pgwire/canonical-records.wal");
+    assert_names(
+        &printed,
+        &["no verified durable volume", &wal.display().to_string()],
+    );
+    assert!(!layout.vol.join("_control").exists());
+
+    let extra = [(
+        "PROXIMADB_WAL_LOCAL_DIR",
+        format!("file://{}", layout.elsewhere.display()),
+    )];
     let env = preset_env(&extra, &layout);
     let printed = refused_on_config(&preset("cloud-object-store.toml"), &env, work.cwd()).await?;
     assert_names(
