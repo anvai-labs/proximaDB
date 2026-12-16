@@ -229,3 +229,45 @@ async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
     assert!(format!("{error:#}").contains("must not nest"), "{error:#}");
     Ok(())
 }
+
+/// The production cold graph store must put a Cool-tier record and read its
+/// canonical payload back through the Azure Blob API.
+#[cfg(feature = "azure")]
+#[tokio::test]
+#[ignore = "requires the Azure Blob emulator declared by the cloud QA lane"]
+async fn cold_graph_record_store_round_trips_on_real_azure() -> Result<()> {
+    use proximadb::graph::ColdGraphRecordStore;
+    use proximadb_object_store::{ObjectBackendKind, ProximaObjectStore};
+    use proximadb_records::{RecordKey, RecordStore};
+    use proximadb_storage_filesystem_types::ObjectAccessTier;
+
+    assert_eq!(
+        std::env::var("AZURE_STORAGE_USE_EMULATOR").as_deref(),
+        Ok("true"),
+        "the cold-graph QA contract requires Azurite"
+    );
+    let url = "az://proximadb-test";
+    assert_eq!(
+        ProximaObjectStore::from_url(url)?.backend(),
+        ObjectBackendKind::Azure
+    );
+    let store = ColdGraphRecordStore::from_storage_root(url, ObjectAccessTier::Cool)?;
+    let oid = format!("graph/azure_e2e/node/{}", uuid::Uuid::new_v4().simple());
+    let key = RecordKey::new(&oid);
+    store
+        .upsert_record(ProximaRecord {
+            oid: oid.clone(),
+            tenant_id: "tenantA".to_owned(),
+            ..ProximaRecord::default()
+        })
+        .await?;
+    let record = store
+        .get_record(&key)
+        .await?
+        .ok_or_else(|| anyhow!("Cool-tier graph record did not round-trip through Azurite"))?;
+    assert_eq!(record.oid, oid);
+    assert_eq!(record.tenant_id, "tenantA");
+    assert!(store.delete_record(&key).await?);
+    assert!(store.get_record(&key).await?.is_none());
+    Ok(())
+}

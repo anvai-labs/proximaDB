@@ -12,8 +12,8 @@
 #            the small object-store crate, no main-crate compile, no OOM risk).
 #            Used by the develop early-detection job so a tier regression is caught
 #            on the introducing feat→develop PR.
-#   --all  : (default) also run cold_graph_record_store_round_trips_on_real_azure,
-#            which compiles the full main crate and runs under CARGO_BUILD_JOBS=2.
+#   --all  : (default) also run the focused cold-graph Azure contract and
+#            the server-level mixed-tier placement proof.
 #   --restart : Azurite restart recovery and library contracts
 #            (TD-OBJSTORE-5 S1, ADR-063 D8 PR tier). Spawns the real
 #            `proximadb-server` binary against an Azurite (adls://) prefix, SIGKILLs
@@ -32,8 +32,8 @@
 #            PROXIMADB_SIFT_DATASET_DIR. Summary lines are appended (JSON lines)
 #            to $SIFT_GET_COUNTS_OUT (default target/sift-get-counts.jsonl).
 #
-# Requires: Docker, Cargo, and the Azure CLI. --qa and --restart also use
-# cargo-nextest. The scopes that start S3 and GCS also use the AWS CLI and curl.
+# Requires: Docker, Cargo, and the Azure CLI. --all, --qa, and --restart
+# also use cargo-nextest. The scopes that start S3 and GCS also use the AWS CLI and curl.
 #
 # Azure + S3 are strict (PUT-with-tier must be accepted + round-trip). GCS is
 # best-effort: the test itself skips on a fake-gcs/object_store incompatibility,
@@ -541,16 +541,11 @@ cargo test -p proximadb-object-store --features aws,azure,gcp -- --ignored --noc
   put_with_tier_against_fake_gcs
 
 if [ "$SCOPE" = "all" ]; then
-  # Compiles the full main `proximadb` crate (~8400-test binary). CARGO_BUILD_JOBS=1
-  # (serial): a single root-crate rustc peaks at ~12.8GB, so jobs>=2 is a HARD OOM on
-  # the 16GB hosted runner (12.8 + concurrent >= 16) — jobs=2 failed at ~26m with
-  # "runner received a shutdown signal" on the #992 promotion's cold compile. jobs=1
-  # caps peak RSS at one ~12.8GB rustc (fits), trading speed for reliability — this
-  # mirrors the rust-test ci.yml job, which also runs jobs=1 for the same reason.
-  # The 90m qa-gate budget + sccache absorb the ~35-40m serialized cold compile;
-  # warm runs compile far less. Durable fix = root-crate extraction (lower peak RSS).
-  CARGO_BUILD_JOBS=1 cargo test -p proximadb --features azure -- --ignored --nocapture \
-    cold_graph_record_store_round_trips_on_real_azure
+  echo "==> TD-168: cold-graph Cool-tier payload round-trip over Azurite"
+  CARGO_BUILD_JOBS=1 cargo nextest run -p proximadb --features azure \
+    --test object_store_library_contracts --profile integration \
+    --run-ignored only --retries 0 --no-tests fail \
+    -E 'test(=cold_graph_record_store_round_trips_on_real_azure)'
 fi
 
 # ── Resident-tier read-back (the only thing that proves the tier was APPLIED) ──
