@@ -1,12 +1,10 @@
 """Interrupt a live PGWire statement in the middle of a cold Parquet range."""
 
-import argparse
 import json
 import select
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from uuid import UUID
 
 from psycopg import pq
@@ -20,7 +18,7 @@ from garage_pg import GarageServer, freeze_fixture, independent
 from garage_proof import COUNTERS, check_runs
 from pg_schema import connection
 from report import check_sql, require
-from runner import fresh, port_environment, psql, write_json
+from runner import fresh, publication_parser, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
 from shared_miss import check_traffic, take_waits, trace
 
@@ -257,10 +255,7 @@ def run(root, output, binary, stock, scale, mode, overlap=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "output", "binary", "stock"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser = publication_parser(__doc__)
     parser.add_argument("mode", choices=("revoke", "cancel"))
     parser.add_argument("--overlap", choices=("probe", "retry"),
                         help="start a second query before interrupting the producer")

@@ -1,9 +1,7 @@
 """Compare selective native reads across every published Iceberg layout."""
-import argparse
 import json
 from collections import Counter
 from hashlib import sha256
-from pathlib import Path
 
 from active_origin import RangeGate, origin
 from evidence import csv_rows, route, same_json, sha
@@ -11,7 +9,7 @@ from garage_pg import GarageServer, denied, freeze_fixture, independent, validat
 from garage_publish import read_input
 from garage_proof import check_runs, check_serial
 from report import check_sql, require
-from runner import fresh, write_json
+from runner import fresh, publication_parser, write_json
 from scan_proof import drained
 
 
@@ -163,8 +161,5 @@ def run(root, out, binary, stock, scale):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "out", "binary", "stock"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser = publication_parser(__doc__, "out")
     run(**vars(parser.parse_args()))

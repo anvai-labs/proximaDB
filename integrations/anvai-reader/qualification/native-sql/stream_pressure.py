@@ -1,10 +1,8 @@
 """Exercise a single shared reader permit through two native PGWire sessions."""
-import argparse
 import select
 import time
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from pathlib import Path
 from uuid import UUID
 
 from psycopg import pq
@@ -19,7 +17,7 @@ from garage_publish import read_input
 from manifest_sweep import check_layouts, check_requests, metadata_lengths
 from pg_schema import connection
 from report import check_sql, require
-from runner import fresh, port_environment, psql, write_json
+from runner import fresh, publication_parser, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
 
 
@@ -175,8 +173,5 @@ def run(root, out, binary, stock, scale):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "out", "binary", "stock"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("scale", type=int, choices=(1, 10))
+    parser = publication_parser(__doc__, "out")
     run(**vars(parser.parse_args()))
