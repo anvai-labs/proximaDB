@@ -174,6 +174,7 @@ class OverlapTest(unittest.TestCase):
     def test_cold_pair_binds_each_meter_to_its_own_attempt_and_grant(self):
         from concurrent_proof import owner
         from shared_miss import verify
+        from test_active_miss import counters
 
         j, r, m = self.data
         for i in range(4):
@@ -182,6 +183,18 @@ class OverlapTest(unittest.TestCase):
         m[0].update(slot=0)
         m[1].update(slot=1, hit=1)
         self.assertEqual(verify(j, r, m, "query", 1, 3, 13), [43, 28])
+        observed = deepcopy(m)
+        for sample in observed:
+            sample["range_waits"] = counters()
+        with self.assertRaises(ValueError):
+            verify(j, r, observed, "query", 1, 3, 13, shared=True)
+        observed[0]["range_waits"] = counters(joined=1, notified=1, recheck_hits=1)
+        self.assertEqual(verify(j, r, observed, "query", 1, 3, 13, shared=True), [43, 28])
+        with self.assertRaises(ValueError):
+            verify(j, r, observed, "query", 1, 3, 13)
+        observed[0]["range_waits"]["pending"] = 1
+        with self.assertRaises(ValueError):
+            verify(j, r, observed, "query", 1, 3, 13, shared=True)
         for mutate in (
             lambda j, r, m: m[0].update(slot=False),
             lambda j, r, m: m[1].update(slot=0),

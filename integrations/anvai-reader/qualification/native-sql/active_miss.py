@@ -22,7 +22,7 @@ from pg_schema import connection
 from report import check_sql, require
 from runner import fresh, port_environment, psql, write_json
 from scan_proof import check_conversion, drained
-from shared_miss import check_pair_traffic, trace
+from shared_miss import check_pair_traffic, take_waits, trace
 
 
 def check_requests(phases, held, meters, scale, files, chunk):
@@ -64,7 +64,22 @@ def check_overlap(phases, held, meters, scale, files, chunk, timing):
             "wrong warm prefix size")
 
 
-def verify(journal, receipts, meters, sql, scale, rows, *, concurrent=False):
+def check_waits(meter, index, overlap):
+    w = take_waits(meter)
+    if index != 1:
+        require(not any(w.values()), "producer or warm repeat inherited another wait")
+        return
+    # Only one range can be contested before the producer is interrupted.
+    require(w["joined"] + w["expired"] == 1 and not w["recheck_hits"],
+            "survivor did not refetch after one contested miss")
+    if overlap == "probe":
+        require(w["notified"] == 1, "producer retirement did not wake the survivor")
+    else:
+        require(overlap == "retry" and w["timed_out"] + w["expired"] == 1,
+                "retry without timeout or late arrival")
+
+
+def verify(journal, receipts, meters, sql, scale, rows, *, overlap=None):
     """One interrupted attempt, two complete attempts and no hidden retries."""
     require(len(journal) == 6 and len(receipts) == 2 and len(meters) == 3,
             "missing or late evidence")
@@ -72,9 +87,12 @@ def verify(journal, receipts, meters, sql, scale, rows, *, concurrent=False):
     seen = set()
     # Each journal offset is fixed by the origin barriers. In the overlap
     # case the follower starts before the failed terminal can be emitted.
+    concurrent = overlap is not None
     offsets = ((0, 2), (1, 3), (4, 5)) if concurrent else ((0, 1), (2, 3), (4, 5))
     for i, original in enumerate(meters):
         meter = dict(original)
+        if concurrent:
+            check_waits(meter, i, overlap)
         peer = i == 0
         slot = meter.pop("slot", None)
         require(type(slot) is int and slot == int(peer), "wrong grant slot")
@@ -216,7 +234,7 @@ def run(root, output, binary, stock, scale, mode, overlap=None):
                 elapsed = exercise(host, child, gate, stock, sql, want, mode, overlap, phases)
             meters = lines(host.meters)
             verify(events(arm / "attempts.db"), lines(host.receipts), meters,
-                   sql, scale, fixture["rows"], concurrent=overlap is not None)
+                   sql, scale, fixture["rows"], overlap=overlap)
             with gate.lock:
                 require(not gate.requests, "unexpected late request")
             chunk = gate.chunks[gate.held[0]]

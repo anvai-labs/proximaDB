@@ -23,7 +23,7 @@ with link:TPC_PERF_LEDGER.adoc[TD-OLAP-4] and ADR-054.
 | https://github.com/duckdb/duckdb/tree/v1.4.4/extension/tpcds/dsdgen/queries[DuckDB 1.4.4 DS SQL] and 24 tables
 | Typed Arrow answers over the same generated source. Retain explicit null placement in the input.
 | pg103 | 99 | 103
-| https://github.com/anvai-labs/pgdatalake/tree/d07c46bd88ad877d11c7aec868766608f97f4a33/scripts/perf/tpcds/queries99[pgdatalake PostgreSQL SQL] on the same DS rows
+| https://github.com/anvai-labs/pgdatalake/tree/fd70b9dd05efaa903395e43455f14fe4164757b3/scripts/perf/tpcds/queries99[pgdatalake PostgreSQL SQL] on the same DS rows
 | Stock PostgreSQL with an independent copy of the source, no native reader and no foreign wrapper. Capture its version and planner settings.
 |===
 

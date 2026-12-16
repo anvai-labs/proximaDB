@@ -197,8 +197,23 @@ or after the second range request, then interrupt only the producer.
 Release the retry after the failed meter is visible. Verify both the
 survivor and its warm repeat. The producer can observe the survivor's
 inventory hit, so retain separate request attribution even on failure.
-Gate C still needs explicit waiter registration and release, multiple
-waiters, per-task attribution and progress under memory pressure.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-range-waits-by-opening[private opening meter]
+uses https://github.com/anvai-labs/pgdatalake/pull/373[reader subscriptions].
+Require a balanced wait ledger and independent evidence of fallback.
+An observed notification alone cannot establish a fill. A successful
+aggregate alone cannot establish waiter registration. Gate C still needs
+multiple simultaneous PGWire waiters, per-task attribution and progress
+under pressure.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/src/scan_proof.rs[local capture]
+admits two live attempts with two openings each. A third start can fail at
+the journal before the reader sees it. For a larger trial, vary the attempt
+limit independently of the stream and byte budgets. Keep the third-start
+rejection as a control and check that the next attempt can reuse a released
+slot. Distinct file probes and end-of-scan counters cannot establish how
+many followers waited on one reservation at the same instant. Require a
+live observation while the producer is held before claiming simultaneous
+waiters.
 
 == Gate C controls and remaining proof
 
@@ -209,7 +224,7 @@ previously valid hint, and a bound source that returns every row. The
 native residual must still preserve NULLs and duplicates. Compare the
 private conversion with its native receipt and PGWire actuals.
 
-The shared reader at `d07c46bd8` reports file selection and row group
+The shared reader at `fd70b9dd0` reports file selection and row group
 decisions. The adapter in https://github.com/anvai-labs/proximaDB/pull/2677[#2677]
 exposes them on consumed EOF. The
 link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[local serial controls]

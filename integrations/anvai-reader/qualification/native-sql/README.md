@@ -74,7 +74,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = d07c46bd88ad877d11c7aec868766608f97f4a33
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = fd70b9dd05efaa903395e43455f14fe4164757b3
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -456,7 +456,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/d07c46bd88ad877d11c7aec868766608f97f4a33/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/fd70b9dd05efaa903395e43455f14fe4164757b3/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -707,9 +707,10 @@ raw artifacts local. On failure inspect the incomplete phases, unassigned
 requests and expiry flag. Only the final `verified.json` certifies both arms.
 The paired total must reconcile to the origin.
 Requests after release can interleave, so use the meters for per-opening
-totals. The observed GET contrast cannot distinguish an internal waiter
-from a later cache hit. It establishes neither a latency percentile nor a
-reduction in billed requests. These local identities share a tenant.
+totals. Use the [opening meter](#interpret-range-waits-by-opening) to
+distinguish a wait from a later cache hit. The GET contrast establishes
+neither a latency percentile nor a reduction in billed requests. These
+local identities share a tenant.
 
 ## Interrupt a shared producer
 
@@ -741,8 +742,9 @@ before initiating cancellation or revocation.
 | `retry` | A second GET for the exact range has arrived while the first is incomplete |
 
 The sample precedes the cancellation signal. In the first case the retry
-can start while cancellation is in progress. Neither case proves internal
-waiter registration. A missed observation window fails the trial.
+can start while cancellation is in progress. Check waiter registration
+separately in the [opening meter](#interpret-range-waits-by-opening). A
+missed observation window fails the trial.
 
 Keep the two responses independent. Require SQLSTATE `57014` with no
 successful receipt for the producer before closing its incomplete response.
@@ -760,3 +762,39 @@ and the warm repeat. Meter totals in `verified.json` follow the three
 attempts in launch order. A failed control keeps partial trace evidence
 when available. These measurements do not establish fairness, authenticated
 cross-tenant access, resource reclamation or hosted performance.
+
+## Interpret range waits by opening
+
+Only the private sharing arm emits `range_waits` in each meter row. Use the
+same attempt ID, run and grant slot as for the S3 counters. The host creates
+one [reader wait meter](https://github.com/anvai-labs/pgdatalake/pull/373)
+after checking the grant for an opening. Tasks in that opening share its
+view of the cache. The producer, survivor and warm repeat each get a fresh
+meter. Neither the payload cache nor the reservation table is copied.
+
+The origin trace alone cannot distinguish a wait from a later hit. Require
+the second opening of a healthy shared pair to record a successful cache
+recheck after at least one admitted wait. This applies to the whole scan.
+Other files can race after release. Do not assign that count to a particular
+GET or calculate saved bytes from it.
+
+For the interruption control only one miss can be contested. Reject activity
+on the producer and warm repeat. Check the survivor against this table.
+
+| Boundary | Reader counters | Independent evidence |
+| --- | --- | --- |
+| Probe | One join, one notification and one recheck miss | Producer cancelled and exact retry body written |
+| Retry after a wait | One join, one timeout and one recheck miss | Retry reached the origin while the producer was blocked |
+| Retry after expiry | One expired reservation, zero joins and zero rechecks | Late caller made an independent request |
+
+In all these runs require zero pending, abandoned and capacity-limited
+observations at completion. Each admitted waiter must retire and recheck.
+A missed window, including a timeout at the probe boundary, fails the
+contrast. Preserve the trace even when the SQL answers match. Other workloads
+can legitimately stop between notification and recheck. A timeout can also
+race with a successful fill. Use the reader's own outcome and separate
+request meter instead of inferring one from the other.
+
+`elapsed_us` sums retired wait intervals. Concurrent intervals overlap and
+short waits can round to zero. Keep this private diagnostic separate from
+query latency, grant accounting and physical GET charges.

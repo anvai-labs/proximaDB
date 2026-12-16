@@ -139,6 +139,7 @@ struct Input {
     capture: Option<Arc<super::scan_proof::Capture>>,
     inventory: Option<InventoryCache>,
     ranges: Option<ReaderCache>,
+    observe_waits: bool,
 }
 
 impl std::fmt::Debug for Input {
@@ -226,6 +227,7 @@ pub(super) fn load(
                 std::num::NonZeroUsize::new(4).expect("positive concurrency"),
             )
         }),
+        observe_waits: spec.coalesce,
         ranges: spec.ranges.then(|| {
             let create = if spec.coalesce {
                 ReaderCache::new_with_coalescing
@@ -334,6 +336,14 @@ impl BoundInput for Input {
         let capture = self.capture.clone();
         let attempt = scope.map(|s| s.attempt_id);
         let inventory = self.inventory.clone();
+        // Only the cache pool is shared between openings. Mint the meter
+        // here, after the live grant check, and give this view to the scan.
+        let observed = self
+            .ranges
+            .as_ref()
+            .filter(|_| self.observe_waits)
+            .map(ReaderCache::with_wait_meter);
+        let (view, waits) = observed.unzip();
         let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
             if let Some(capture) = capture {
                 capture
@@ -400,6 +410,16 @@ impl BoundInput for Input {
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            if let Some(waits) = waits {
+                let w = waits.stats();
+                row["range_waits"] = json!({
+                    "joined": w.joined, "pending": w.pending, "notified": w.notified,
+                    "timed_out": w.timed_out, "abandoned": w.abandoned,
+                    "elapsed_us": w.elapsed.as_micros(), "expired": w.expired,
+                    "limited": w.limited, "recheck_hits": w.recheck_hits,
+                    "recheck_misses": w.recheck_misses,
+                });
+            }
             if grant.peer.is_some() {
                 row["slot"] = json!(u8::from(subject == "reader_peer"));
             }
@@ -420,7 +440,7 @@ impl BoundInput for Input {
         if let Some(c) = &self.inventory {
             source = source.with_inventory_cache(c);
         }
-        if let Some(c) = &self.ranges {
+        if let Some(c) = view.as_ref().or(self.ranges.as_ref()) {
             source = source.with_catalog_cache(c);
         }
         if let Some(hint) = r.pruning {
