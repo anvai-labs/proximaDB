@@ -106,3 +106,21 @@ class TestSession(unittest.TestCase):
         result = object()
         conn.get_result.side_effect = [result, None]
         self.assertIs(one_result(conn, "query"), result)
+
+    def test_refusal_keeps_the_reader_diagnostic_private(self):
+        from unittest.mock import Mock, patch
+        from psycopg import pq
+        from stream_pressure import refused
+
+        fields = {pq.DiagnosticField.SQLSTATE: b"XX000",
+                  pq.DiagnosticField.MESSAGE_PRIMARY: b"query execution failed"}
+        result = Mock(status=pq.ExecStatus.FATAL_ERROR, ntuples=0, error_message=b"ERROR")
+        result.error_field.side_effect = fields.get
+        with patch("stream_pressure.one_result", return_value=result):
+            self.assertEqual(refused(None, "query"), "XX000")
+            for field in (pq.DiagnosticField.MESSAGE_PRIMARY, pq.DiagnosticField.MESSAGE_DETAIL,
+                          pq.DiagnosticField.MESSAGE_HINT, pq.DiagnosticField.CONTEXT):
+                with self.subTest(field=field), patch.dict(fields, {
+                    field: b"Cause: recorded reader stream limit reached"
+                }), self.assertRaisesRegex(ValueError, "private reader diagnostic"):
+                    refused(None, "query")

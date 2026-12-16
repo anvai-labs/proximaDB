@@ -93,6 +93,9 @@ def refused(conn, sql):
     result = one_result(conn, sql)
     require(result.status == pq.ExecStatus.FATAL_ERROR and not result.ntuples,
             "expected one failed statement")
+    diagnostic = b"recorded reader stream limit reached"
+    require(all(diagnostic not in (result.error_field(field) or b"").lower()
+                for field in pq.DiagnosticField), "private reader diagnostic in PGWire response")
     state = result.error_field(pq.DiagnosticField.SQLSTATE)
     require(state is not None, "missing SQLSTATE")
     return state.decode()
