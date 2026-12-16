@@ -22,7 +22,6 @@
     "AuditStorage": 1,
     "AuthConfig": 1,
     "AuthErrorResponse": 1,
-    "AvroSerializer": 1,
     "BPlusTree": 1,
     "BackpressureConfig": 1,
     "BackupConfig": 1,

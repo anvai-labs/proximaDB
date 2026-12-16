@@ -1,5 +1,5 @@
 {
-  "total": 992,
+  "total": 990,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -403,7 +403,6 @@
     "src/storage/memtable/implementations/global_partitioned.rs": 1,
     "src/storage/memtable/implementations/graph_memtable.rs": 1,
     "src/storage/memtable/mod.rs": 1,
-    "src/storage/memtable/serialization/avro.rs": 2,
     "src/storage/memtable/specialized/wal_behavior.rs": 1,
     "src/storage/metadata/write_ahead_log.rs": 1,
     "src/storage/multimodel/facade.rs": 2,
