@@ -294,6 +294,21 @@ measure request avoidance for specific inputs. They cannot distinguish
 each exclusion layer or establish cloud latency or price. Preserve the exact
 residual. Do not remove ABS on signed data based on this fixture.
 
+=== Scalar aggregate evidence
+
+For the link:../../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#bigint-batch[BIGINT subtotal],
+compare the statement reservation high-water mark separately from
+resident memory. Hold input bindings and the reader revision fixed.
+Require identical result types, NULL handling, values, delivered rows,
+Arrow bytes and request counts before comparing elapsed time. Confirm
+that a small budget still refuses a larger unsupported shape.
+
+Measure time inside reader pulls separately from time waiting for
+consumer demand. Record batch count and delivered rows. A wait interval
+includes scheduler and wakeup delay. Neither interval identifies CPU
+time or provider billing. Keep diagnostic instrumentation separate from
+the release binary used for parity.
+
 === Reader window decision gate
 
 The link:../../../bench_results/native_windows_20261215/README.md[SF1 and SF10 controls]

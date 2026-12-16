@@ -1160,6 +1160,25 @@ floating reference values. Canonicalize derived NaNs before comparison
 and hashing. Reserve space for variable-width group keys and accumulator
 values before handing them to a stateful operator.
 
+[[bigint-batch]]
+=== Reduce signed integers before widening
+
+A global `SUM(BIGINT)` can subtotal each Arrow batch before widening.
+Bind only the native checked sum of a direct signed 64-bit column with
+the planner's lossless scale-zero cast. For a batch of at most
+`usize::MAX` rows on a 64-bit host, even the largest possible magnitude
+is strictly below 2^127. Sum valid values in signed 128 bits and pass a
+single exact value to the existing Decimal256 accumulator. An empty or
+all-NULL batch contributes no value. Retain the checked final conversion
+and the existing partial-state ABI. Budget the subtotal before allocation.
+
+A grouped, windowed, ordered, filtered or DISTINCT sum, a computed input
+or a state merge must follow its original route. Preserve per-opening
+authorization, cancellation, completeness and byte accounting. Compare
+identical SQL and snapshot hashes through PGWire. Separate the time inside
+reader pulls from the interval before the next demand. That interval also
+includes scheduling and cannot by itself establish aggregate CPU time.
+
 [[review]]
 == Experiments to decide the design
 
