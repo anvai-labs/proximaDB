@@ -1061,7 +1061,11 @@ async fn describe_of_a_statement_without_a_result_is_no_data() {
             b'C',
         ),
         ("INSERT INTO probe_types (id) VALUES (101)", None, b'C'),
-        ("UPDATE probe_types SET name = 'x' WHERE id = 101", None, b'C'),
+        (
+            "UPDATE probe_types SET name = 'x' WHERE id = 101",
+            None,
+            b'C',
+        ),
         ("DELETE FROM probe_types WHERE id = 101", None, b'C'),
         ("BEGIN", None, b'C'),
         ("COMMIT", None, b'C'),
