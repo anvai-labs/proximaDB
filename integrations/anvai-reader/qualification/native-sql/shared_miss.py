@@ -39,17 +39,21 @@ def verify(journal, receipts, meters, sql, scale, rows, files, *, shared=False):
     require(len(samples) == 2 and [j[1] for j in journal[:2]] == list(map(owner, SUBJECTS)),
             "wrong launch order")
     owners = {}
+    waits = [take_waits(m) for m in samples] if shared else []
     for i, (meter, subject) in enumerate(zip(samples, SUBJECTS, strict=True)):
         slot = meter.pop("slot", None)
         require(type(slot) is int and slot == 1-i and meter["run"] == i+1
                 and meter["open_whole"] == (0 if i else files)
                 and meter["fill"] == meter["hit"] == 1, "wrong subject or inventory")
-        if shared:
-            waits = take_waits(meter)
-            if i == 1:
-                require(waits["recheck_hits"] > 0, "no follower reuse after waiting")
         owners[meter["attempt_id"]] = owner(subject)
     check_pair(journal, receipts, samples, sql, scale, rows, files+2, offset=0, owners=owners)
+    if shared:
+        require(waits[1]["recheck_hits"] > 0, "no follower reuse after waiting")
+        # Each handle validates the file once before joining any reservation.
+        # In a drained scan every missed recheck then issues its own GET.
+        for meter, w in zip(samples, waits, strict=True):
+            available = meter["ranges"] - meter["open_ranges"] - files
+            require(w["recheck_misses"] <= available, "recheck misses exceed possible GETs")
     return [m["ranges"] + m["whole"] for m in samples]
 
 

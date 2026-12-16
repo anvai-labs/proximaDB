@@ -776,7 +776,9 @@ The origin trace alone cannot distinguish a wait from a later hit. Require
 the second opening of a healthy shared pair to record a successful cache
 recheck after at least one admitted wait. This applies to the whole scan.
 Other files can race after release. Do not assign that count to a particular
-GET or calculate saved bytes from it.
+GET or calculate saved bytes from it. For each completed opening, exclude
+metadata reads and the first validation GET per file. Every missed recheck
+needs one of the remaining GETs. A timeout can still lead to a hit.
 
 For the interruption control only one miss can be contested. Reject activity
 on the producer and warm repeat. Check the survivor against this table.

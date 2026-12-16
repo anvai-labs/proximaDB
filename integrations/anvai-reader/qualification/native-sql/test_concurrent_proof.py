@@ -192,6 +192,17 @@ class OverlapTest(unittest.TestCase):
         self.assertEqual(verify(j, r, observed, "query", 1, 3, 13, shared=True), [43, 28])
         with self.assertRaises(ValueError):
             verify(j, r, observed, "query", 1, 3, 13)
+        # Each complete opening validates all 13 files itself. The follower
+        # has only those probes. The first opening has 15 additional GETs.
+        for i, spare in enumerate((0, 15)):
+            case = deepcopy(observed)
+            w = case[i]["range_waits"]
+            w.update(joined=spare + 1, timed_out=spare + 1, notified=0,
+                     recheck_hits=1, recheck_misses=spare)
+            verify(j, r, case, "query", 1, 3, 13, shared=True)
+            w.update(joined=spare + 2, timed_out=spare + 2, recheck_misses=spare + 1)
+            with self.assertRaises(ValueError):
+                verify(j, r, case, "query", 1, 3, 13, shared=True)
         observed[0]["range_waits"]["pending"] = 1
         with self.assertRaises(ValueError):
             verify(j, r, observed, "query", 1, 3, 13, shared=True)

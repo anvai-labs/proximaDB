@@ -187,8 +187,10 @@ The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#c
 also depends on https://github.com/anvai-labs/pgdatalake/pull/366[bounded reader waits].
 Compare the same range with two independent opens. Require the follower's own
 conditional file probe before counting a duplicate. Verify the two physical
-meters against the origin and the two answers against Parquet. Record a failed
-contrast on timeout or fallback.
+meters against the origin and the two answers against Parquet. Fail the contrast
+on origin timeout, a duplicate transfer of held bytes in the sharing arm,
+a missing duplicate in the probe arm or no post-wait hit for the shared
+follower. A waiter can time out and still find bytes on recheck.
 
 The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-a-shared-producer[producer interruption control]
 holds the first response and any exact retry independently. Require two
