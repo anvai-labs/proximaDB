@@ -1,5 +1,5 @@
 {
-  "total": 993,
+  "total": 992,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 9,
@@ -173,7 +173,6 @@
     "src/core/search/search_interface.rs": 1,
     "src/core/search/smart_execution_strategy.rs": 3,
     "src/core/storage_layout.rs": 1,
-    "src/datafusion/cross_modal.rs": 1,
     "src/datafusion/engine_adapters/helix_adapter.rs": 1,
     "src/datafusion/engine_adapters/mod.rs": 1,
     "src/datafusion/engine_adapters/sst_adapter.rs": 1,
