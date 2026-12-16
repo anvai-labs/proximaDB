@@ -511,6 +511,66 @@ fn decode_binary_param_timestamp_uuid_bytea_and_jsonb() {
 }
 
 #[test]
+fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
+    use super::{boolean_literal, is_number_literal, plain_literal, substitute_placeholders_with};
+    for text in ["true", "t", "TRUE", "yes", "1", " on "] {
+        assert_eq!(boolean_literal(text), Some("true"), "{text}");
+    }
+    for text in ["false", "f", "No", "off", "0"] {
+        assert_eq!(boolean_literal(text), Some("false"), "{text}");
+    }
+    assert_eq!(boolean_literal("tru"), None);
+    assert_eq!(boolean_literal("1; DROP TABLE t"), None);
+    for text in [
+        "12", "-12", "+12", "12.5", ".5", "12.", "12.5e-3", "1E5", "1e+5",
+    ] {
+        assert!(is_number_literal(text), "{text}");
+    }
+    for text in [
+        "",
+        "-",
+        "12-",
+        "1 2",
+        "12 -- x",
+        "1e",
+        "0x10",
+        "NaN",
+        "1;DROP TABLE t",
+        "12\n",
+    ] {
+        assert!(!is_number_literal(text), "{text}");
+    }
+    assert!(plain_literal(&PgType::Bool, "true"));
+    assert!(plain_literal(&PgType::Int4, "-7"));
+    assert!(plain_literal(&PgType::Float8, "2.5"));
+    assert!(!plain_literal(&PgType::Text, "true"));
+    assert!(!plain_literal(&PgType::Bool, "1; DROP"));
+    let rendered = vec![
+        Some("true".to_string()),
+        Some("-7".to_string()),
+        Some("O'Reilly".to_string()),
+        None,
+        Some("1 OR 1=1".to_string()),
+    ];
+    let plain = vec![true, true, false, false, false];
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c, d, e) VALUES ($1, $2, $3, $4, $5)",
+        &rendered,
+        &[],
+        &plain,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "INSERT INTO t (a, b, c, d, e) VALUES (true, -7, 'O''Reilly', NULL, '1 OR 1=1')"
+    );
+    // With a cast the quoted form stays: the cast needs a string.
+    let out = substitute_placeholders_with("SELECT $1", &rendered[..1], &[Some("BOOLEAN")], &plain)
+        .unwrap();
+    assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
+}
+
+#[test]
 fn decode_binary_param_rejects_bad_width_and_unsupported() {
     // Wrong byte width is rejected rather than mis-decoded.
     assert!(decode_binary_param(&[0, 0, 0], &PgType::Int4).is_err());

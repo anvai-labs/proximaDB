@@ -702,9 +702,9 @@ def run(host: str, port: int, user: str, database: str) -> dict[str, Any]:
         document["matrix"] = execute_matrix(conn)
 
         document["no_result"] = []
+        conn.simple(f"DROP TABLE IF EXISTS nd_ext, nd_simple")
         for name, sql, simple_sql in NO_RESULT_STATEMENTS:
             conn.simple("ROLLBACK")
-            conn.simple(f"DROP TABLE IF EXISTS nd_ext, nd_simple")
             conn.send(*parse("", sql, []))
             conn.send(*describe("S"))
             conn.send(*bind("", "", [], 0))

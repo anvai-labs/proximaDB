@@ -207,11 +207,14 @@ def run_psycopg2(dsn: str, run_id: int) -> int:
     # psycopg2 adapts no `uuid.UUID` until its adapter is registered.
     psycopg2.extras.register_uuid()
     conn = psycopg2.connect(dsn)
+    # The DDL of the setup runs in autocommit: ProximaDB refuses DDL inside a
+    # transaction (ADR-018 P2.D), PostgreSQL does not.
+    conn.autocommit = True
     try:
         with conn.cursor() as cur:
             for statement in setup_statements():
                 cur.execute(statement)
-            conn.commit()
+        conn.autocommit = False
         for index, (name, sql, params) in enumerate(
             [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
         ):
@@ -237,9 +240,12 @@ def run_psycopg3(dsn: str, run_id: int) -> int:
     import psycopg
 
     with psycopg.connect(dsn) as conn:
+        # The DDL of the setup runs in autocommit: ProximaDB refuses DDL
+        # inside a transaction (ADR-018 P2.D), PostgreSQL does not.
+        conn.autocommit = True
         for statement in setup_statements():
             conn.execute(statement)
-        conn.commit()
+        conn.autocommit = False
         for index, (name, sql, params) in enumerate(
             [(n, s, p) for n, _, p, s in read_matrix(MATRIX)]
         ):
@@ -264,6 +270,8 @@ def compare(paths: list[pathlib.Path]) -> int:
     def load(path: pathlib.Path) -> dict[tuple[str, str], str]:
         results = {}
         for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
             driver, name, result, _ = line.split("\t", 3)
             results[(driver, name)] = result
         return results

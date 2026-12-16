@@ -9562,7 +9562,14 @@ impl PostgresProtocol {
         param_types: &[PgType],
     ) -> Result<String> {
         let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        Ok(substitute_placeholders(query, &rendered, &[])?)
+        // A boolean or number whose text is its literal is written as that
+        // literal: the write path reads `'true'` as a string, not a boolean.
+        let plain: Vec<bool> = rendered
+            .iter()
+            .zip(param_types)
+            .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
+            .collect();
+        Ok(substitute_placeholders_with(query, &rendered, &[], &plain)?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -9653,6 +9660,12 @@ impl PostgresProtocol {
                         })?
                     } else {
                         String::from_utf8_lossy(bytes).into_owned()
+                    };
+                    // A boolean arrives as `true`, `t`, `1`, … ; the bare
+                    // literal is `true` or `false`.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Bool) => boolean_literal(&text).map_or(text, str::to_string),
+                        _ => text,
                     };
                     rendered.push(Some(text));
                 }
@@ -10532,6 +10545,68 @@ fn substitute_placeholders(
     rendered: &[Option<String>],
     casts: &[Option<&str>],
 ) -> std::result::Result<String, SqlAdmissionError> {
+    substitute_placeholders_with(query, rendered, casts, &[])
+}
+
+/// A bound value the SQL layer reads as a literal of its own type, written
+/// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
+/// a fraction, an exponent). Nothing else a client sends is ever written raw.
+fn plain_literal(ty: &PgType, text: &str) -> bool {
+    match ty {
+        PgType::Bool => matches!(text, "true" | "false"),
+        PgType::Int2
+        | PgType::Int4
+        | PgType::Int8
+        | PgType::Float4
+        | PgType::Float8
+        | PgType::Numeric => is_number_literal(text),
+        _ => false,
+    }
+}
+
+/// `12`, `-12`, `12.5`, `12.5e-3`, `1E5`: digits with an optional sign, a
+/// fraction and an exponent, and nothing else.
+fn is_number_literal(text: &str) -> bool {
+    fn digits<'a>(rest: &mut &'a str) -> bool {
+        let count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        *rest = &rest[count..];
+        count > 0
+    }
+    let mut rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits(&mut rest) {
+        return false;
+    }
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        rest = after_dot;
+        digits(&mut rest);
+    }
+    if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
+        rest = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
+        if !digits(&mut rest) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
+/// The PostgreSQL spellings of a boolean, as the bare literal the SQL layer
+/// reads; `None` for a text that is not one.
+fn boolean_literal(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "yes" | "y" | "on" | "1" => Some("true"),
+        "false" | "f" | "no" | "n" | "off" | "0" => Some("false"),
+        _ => None,
+    }
+}
+
+/// [`substitute_placeholders`] where a `plain[i]` value is written as its
+/// text instead of a quoted string literal (see [`plain_literal`]).
+fn substitute_placeholders_with(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&str>],
+    plain: &[bool],
+) -> std::result::Result<String, SqlAdmissionError> {
     use sqlparser::tokenizer::Token;
 
     let tokens = tokenize_admitted(query)?;
@@ -10565,7 +10640,9 @@ fn substitute_placeholders(
         // Account for the copied prefix, doubled quotes, and CAST wrapper
         // before expanding a value. A parameter can occur many times.
         let cast = casts.get(num - 1).copied().flatten();
+        let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
         let value_bytes = match &rendered[num - 1] {
+            Some(value) if plain => value.len(),
             Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,
             None => "NULL".len(),
         };
@@ -10578,6 +10655,7 @@ fn substitute_placeholders(
             out.push_str("CAST(");
         }
         match &rendered[num - 1] {
+            Some(v) if plain => out.push_str(v),
             Some(v) => {
                 out.push('\'');
                 out.push_str(&v.replace('\'', "''"));

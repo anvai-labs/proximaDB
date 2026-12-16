@@ -73,6 +73,16 @@ public final class PgwireJdbcProbe {
         }
     }
 
+    /** A cell's text without tabs or newlines (a bytea value can carry any byte). */
+    static String printable(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length() && out.length() < 160; i++) {
+            char c = text.charAt(i);
+            out.append(c >= 0x20 && c != 0x7f ? c : ' ');
+        }
+        return out.toString();
+    }
+
     static byte[] hex(String digits) {
         byte[] bytes = new byte[digits.length() / 2];
         for (int i = 0; i < bytes.length; i++) {
@@ -142,8 +152,7 @@ public final class PgwireJdbcProbe {
                     detail = error.getMessage();
                 }
                 index++;
-                System.out.println(
-                        "jdbc\t" + name + "\t" + result + "\t" + detail.replace('\t', ' ').replace('\n', ' '));
+                System.out.println("jdbc\t" + name + "\t" + result + "\t" + printable(detail));
             }
         }
     }

@@ -109,9 +109,9 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
 pub(crate) fn returns_rows(query: &str) -> Option<bool> {
     let statements = Parser::parse_sql(&GenericDialect {}, query).ok()?;
     let [statement] = statements.as_slice() else {
-        // No statement at all (empty text, a lone semicolon, a comment) is
-        // no result; several are refused by Parse before Describe.
-        return Some(statements.is_empty());
+        // No statement at all (empty text, a lone semicolon, a comment) has
+        // no result; several statements are refused by Parse before Describe.
+        return Some(!statements.is_empty());
     };
     let returning = |returning: &Option<Vec<SelectItem>>| {
         returning.as_ref().is_some_and(|items| !items.is_empty())
