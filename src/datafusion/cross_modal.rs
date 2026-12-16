@@ -460,17 +460,10 @@ fn project_record_batch(
     }
 }
 
-/// Lazy DataFusion [`ExecutionPlan`] for `timeseries_range(collection, start_ms, end_ms)`.
-///
-/// Defers storage reads until [`ExecutionPlan::execute`] is polled so `EXPLAIN`
-/// executes zero timeseries queries, while honoring projection pushdown, safe
-/// output row limits, and [`BaselineMetrics`].
-pub struct TimeseriesRangeExec {
-    scan: Arc<dyn TimeseriesScanPort>,
-    tenant: String,
-    collection: String,
-    start_ms: i64,
-    end_ms: i64,
+/// Shared planning, projection, limit, metrics, and single-batch streaming state
+/// for lazy cross-modal leaf [`ExecutionPlan`]s (`TimeseriesRangeExec` and
+/// `GraphTraverseExec`).
+struct LazySingleBatchState {
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
     has_filters: bool,
@@ -479,21 +472,13 @@ pub struct TimeseriesRangeExec {
     metrics: ExecutionPlanMetricsSet,
 }
 
-impl TimeseriesRangeExec {
-    /// Build a lazy [`TimeseriesRangeExec`] from scan parameters without
-    /// performing storage I/O.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_new(
-        scan: Arc<dyn TimeseriesScanPort>,
-        tenant: String,
-        collection: String,
-        start_ms: i64,
-        end_ms: i64,
+impl LazySingleBatchState {
+    fn try_new(
+        full_schema: SchemaRef,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Self> {
-        let full_schema = timeseries_range_schema();
         let projected_schema = match projection {
             Some(indices) => Arc::new(
                 full_schema
@@ -511,17 +496,128 @@ impl TimeseriesRangeExec {
             Boundedness::Bounded,
         ));
         Ok(Self {
-            scan,
-            tenant,
-            collection,
-            start_ms,
-            end_ms,
             schema: projected_schema,
             projection: projection.map(|p| p.to_vec()),
             has_filters,
             limit: safe_limit,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Self> {
+        let next_limit = match limit {
+            None => None,
+            Some(new_limit) => {
+                if self.has_filters {
+                    return None;
+                }
+                match self.limit {
+                    Some(existing) => Some(existing.min(new_limit)),
+                    None => Some(new_limit),
+                }
+            }
+        };
+        Some(Self {
+            schema: self.schema.clone(),
+            projection: self.projection.clone(),
+            has_filters: self.has_filters,
+            limit: next_limit,
+            properties: self.properties.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    fn statistics(&self, exec_name: &str, args: &StatisticsArgs) -> DFResult<Arc<Statistics>> {
+        if let Some(partition) = args.partition()
+            && partition != 0
+        {
+            return Err(DataFusionError::Execution(format!(
+                "{exec_name}: invalid partition {partition} (expected 0)"
+            )));
+        }
+        Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+    }
+
+    fn stream_single_batch<F>(
+        &self,
+        partition: usize,
+        exec_name: &str,
+        target_label: &str,
+        fetch_batch: F,
+    ) -> DFResult<SendableRecordBatchStream>
+    where
+        F: std::future::Future<Output = DFResult<RecordBatch>> + Send + 'static,
+    {
+        if partition != 0 {
+            return Err(DataFusionError::Execution(format!(
+                "{exec_name}: invalid partition {partition} for {target_label} (expected 0)"
+            )));
+        }
+        let schema = self.schema.clone();
+        let projection = self.projection.clone();
+        let limit = self.limit;
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+
+        let stream_schema = schema.clone();
+        let stream = futures::stream::once(async move {
+            let _timer = baseline_metrics.elapsed_compute().timer();
+            let mut batch = fetch_batch.await?;
+            if let Some(lim) = limit
+                && batch.num_rows() > lim
+            {
+                batch = batch.slice(0, lim);
+            }
+            let projected = project_record_batch(batch, projection.as_deref(), &schema)?;
+            baseline_metrics.record_output(projected.num_rows());
+            baseline_metrics.done();
+            Ok(projected)
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            stream_schema,
+            stream,
+        )))
+    }
+}
+
+/// Lazy DataFusion [`ExecutionPlan`] for `timeseries_range(collection, start_ms, end_ms)`.
+///
+/// Defers storage reads until [`ExecutionPlan::execute`] is polled so `EXPLAIN`
+/// executes zero timeseries queries, while honoring projection pushdown, safe
+/// output row limits, and [`BaselineMetrics`].
+pub struct TimeseriesRangeExec {
+    scan: Arc<dyn TimeseriesScanPort>,
+    tenant: String,
+    collection: String,
+    start_ms: i64,
+    end_ms: i64,
+    state: LazySingleBatchState,
+}
+
+impl TimeseriesRangeExec {
+    /// Build a lazy [`TimeseriesRangeExec`] from scan parameters without
+    /// performing storage I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        scan: Arc<dyn TimeseriesScanPort>,
+        tenant: String,
+        collection: String,
+        start_ms: i64,
+        end_ms: i64,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Self> {
+        let state =
+            LazySingleBatchState::try_new(timeseries_range_schema(), projection, filters, limit)?;
+        Ok(Self {
+            scan,
+            tenant,
+            collection,
+            start_ms,
+            end_ms,
+            state,
         })
     }
 }
@@ -533,9 +629,9 @@ impl Debug for TimeseriesRangeExec {
             .field("collection", &self.collection)
             .field("start_ms", &self.start_ms)
             .field("end_ms", &self.end_ms)
-            .field("projection", &self.projection)
-            .field("has_filters", &self.has_filters)
-            .field("limit", &self.limit)
+            .field("projection", &self.state.projection)
+            .field("has_filters", &self.state.has_filters)
+            .field("limit", &self.state.limit)
             .finish_non_exhaustive()
     }
 }
@@ -547,14 +643,18 @@ impl DisplayAs for TimeseriesRangeExec {
                 write!(
                     f,
                     "TimeseriesRangeExec: collection={}, start_ms={}, end_ms={}, limit={:?}",
-                    self.collection, self.start_ms, self.end_ms, self.limit
+                    self.collection, self.start_ms, self.end_ms, self.state.limit
                 )
             }
             DisplayFormatType::Verbose => {
                 write!(
                     f,
                     "TimeseriesRangeExec: collection={}, start_ms={}, end_ms={}, limit={:?}, projection={:?}",
-                    self.collection, self.start_ms, self.end_ms, self.limit, self.projection
+                    self.collection,
+                    self.start_ms,
+                    self.end_ms,
+                    self.state.limit,
+                    self.state.projection
                 )
             }
         }
@@ -567,7 +667,7 @@ impl ExecutionPlan for TimeseriesRangeExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
+        &self.state.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -598,87 +698,48 @@ impl ExecutionPlan for TimeseriesRangeExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Execution(format!(
-                "TimeseriesRangeExec: invalid partition {partition} for collection '{}' (expected 0)",
-                self.collection
-            )));
-        }
         let scan = self.scan.clone();
         let tenant = self.tenant.clone();
         let collection = self.collection.clone();
         let start_ms = self.start_ms;
         let end_ms = self.end_ms;
-        let schema = self.schema.clone();
-        let projection = self.projection.clone();
-        let limit = self.limit;
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let limit = self.state.limit;
+        let target_label = format!("collection '{}'", self.collection);
 
-        let stream_schema = schema.clone();
-        let stream = futures::stream::once(async move {
-            let _timer = baseline_metrics.elapsed_compute().timer();
-            if limit == Some(0) {
-                let empty = timeseries_points_to_batch(&[]).map_err(DataFusionError::from)?;
-                let projected = project_record_batch(empty, projection.as_deref(), &schema)?;
-                baseline_metrics.record_output(projected.num_rows());
-                baseline_metrics.done();
-                return Ok(projected);
-            }
-            let points = scan
-                .range(&tenant, &collection, start_ms, end_ms)
-                .await
-                .map_err(|e| DataFusionError::Execution(format!("timeseries range: {e}")))?;
-            let mut batch = timeseries_points_to_batch(&points).map_err(DataFusionError::from)?;
-            if let Some(lim) = limit
-                && batch.num_rows() > lim
-            {
-                batch = batch.slice(0, lim);
-            }
-            let projected = project_record_batch(batch, projection.as_deref(), &schema)?;
-            baseline_metrics.record_output(projected.num_rows());
-            baseline_metrics.done();
-            Ok(projected)
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            stream_schema,
-            stream,
-        )))
+        self.state.stream_single_batch(
+            partition,
+            "TimeseriesRangeExec",
+            &target_label,
+            async move {
+                if limit == Some(0) {
+                    return timeseries_points_to_batch(&[]).map_err(DataFusionError::from);
+                }
+                let points = scan
+                    .range(&tenant, &collection, start_ms, end_ms)
+                    .await
+                    .map_err(|e| DataFusionError::Execution(format!("timeseries range: {e}")))?;
+                timeseries_points_to_batch(&points).map_err(DataFusionError::from)
+            },
+        )
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        Some(self.state.metrics.clone_inner())
     }
 
     fn fetch(&self) -> Option<usize> {
-        self.limit
+        self.state.limit
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        let next_limit = match limit {
-            None => None,
-            Some(new_limit) => {
-                if self.has_filters {
-                    return None;
-                }
-                match self.limit {
-                    Some(existing) => Some(existing.min(new_limit)),
-                    None => Some(new_limit),
-                }
-            }
-        };
+        let next_state = self.state.with_fetch(limit)?;
         Some(Arc::new(Self {
             scan: self.scan.clone(),
             tenant: self.tenant.clone(),
             collection: self.collection.clone(),
             start_ms: self.start_ms,
             end_ms: self.end_ms,
-            schema: self.schema.clone(),
-            projection: self.projection.clone(),
-            has_filters: self.has_filters,
-            limit: next_limit,
-            properties: self.properties.clone(),
-            metrics: ExecutionPlanMetricsSet::new(),
+            state: next_state,
         }))
     }
 
@@ -687,14 +748,7 @@ impl ExecutionPlan for TimeseriesRangeExec {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DFResult<Arc<Statistics>> {
-        if let Some(partition) = args.partition()
-            && partition != 0
-        {
-            return Err(DataFusionError::Execution(format!(
-                "TimeseriesRangeExec: invalid partition {partition} (expected 0)"
-            )));
-        }
-        Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+        self.state.statistics("TimeseriesRangeExec", args)
     }
 }
 
@@ -911,12 +965,7 @@ pub struct GraphTraverseExec {
     edge_type: String,
     max_depth: i64,
     tenant: Option<String>,
-    schema: SchemaRef,
-    projection: Option<Vec<usize>>,
-    has_filters: bool,
-    limit: Option<usize>,
-    properties: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
+    state: LazySingleBatchState,
 }
 
 impl GraphTraverseExec {
@@ -934,23 +983,8 @@ impl GraphTraverseExec {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Self> {
-        let full_schema = graph_traverse_schema();
-        let projected_schema = match projection {
-            Some(indices) => Arc::new(
-                full_schema
-                    .project(indices)
-                    .map_err(DataFusionError::from)?,
-            ),
-            None => full_schema,
-        };
-        let has_filters = !filters.is_empty();
-        let safe_limit = if has_filters { None } else { limit };
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(projected_schema.clone()),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
+        let state =
+            LazySingleBatchState::try_new(graph_traverse_schema(), projection, filters, limit)?;
         Ok(Self {
             graph_ops,
             graph_id,
@@ -958,12 +992,7 @@ impl GraphTraverseExec {
             edge_type,
             max_depth,
             tenant,
-            schema: projected_schema,
-            projection: projection.map(|p| p.to_vec()),
-            has_filters,
-            limit: safe_limit,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
+            state,
         })
     }
 }
@@ -976,9 +1005,9 @@ impl Debug for GraphTraverseExec {
             .field("edge_type", &self.edge_type)
             .field("max_depth", &self.max_depth)
             .field("tenant", &self.tenant)
-            .field("projection", &self.projection)
-            .field("has_filters", &self.has_filters)
-            .field("limit", &self.limit)
+            .field("projection", &self.state.projection)
+            .field("has_filters", &self.state.has_filters)
+            .field("limit", &self.state.limit)
             .finish_non_exhaustive()
     }
 }
@@ -990,7 +1019,7 @@ impl DisplayAs for GraphTraverseExec {
                 write!(
                     f,
                     "GraphTraverseExec: graph_id={}, start_id={}, edge_type={}, max_depth={}, limit={:?}",
-                    self.graph_id, self.start_id, self.edge_type, self.max_depth, self.limit
+                    self.graph_id, self.start_id, self.edge_type, self.max_depth, self.state.limit
                 )
             }
             DisplayFormatType::Verbose => {
@@ -1001,8 +1030,8 @@ impl DisplayAs for GraphTraverseExec {
                     self.start_id,
                     self.edge_type,
                     self.max_depth,
-                    self.limit,
-                    self.projection
+                    self.state.limit,
+                    self.state.projection
                 )
             }
         }
@@ -1015,7 +1044,7 @@ impl ExecutionPlan for GraphTraverseExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
+        &self.state.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -1046,94 +1075,61 @@ impl ExecutionPlan for GraphTraverseExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Execution(format!(
-                "GraphTraverseExec: invalid partition {partition} for graph '{}' (expected 0)",
-                self.graph_id
-            )));
-        }
         let graph_ops = self.graph_ops.clone();
         let graph_id = self.graph_id.clone();
         let start_id = self.start_id.clone();
         let edge_type = self.edge_type.clone();
         let max_depth = self.max_depth;
         let tenant = self.tenant.clone();
-        let schema = self.schema.clone();
-        let projection = self.projection.clone();
-        let limit = self.limit;
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let limit = self.state.limit;
+        let target_label = format!("graph '{}'", self.graph_id);
 
-        let stream_schema = schema.clone();
-        let stream = futures::stream::once(async move {
-            let _timer = baseline_metrics.elapsed_compute().timer();
-            if max_depth <= 0 || limit == Some(0) {
-                let empty = graph_nodes_to_batch(&[]).map_err(DataFusionError::from)?;
-                let projected = project_record_batch(empty, projection.as_deref(), &schema)?;
-                baseline_metrics.record_output(projected.num_rows());
-                baseline_metrics.done();
-                return Ok(projected);
-            }
-            let clamped_depth = max_depth.clamp(1, MAX_GRAPH_TRAVERSE_DEPTH) as u32;
-            // Structural tenant scope: read the SAME `{tenant}/{graph_id}` key the graph write path
-            // composes (`TenantGraphOps`/`for_tenant`), so a cross-modal traverse sees exactly this
-            // tenant's graph and never another's. `None` ⇒ the canonical default tenant.
-            let resolved_tenant = proximadb_tenant::resolve_request_tenant(tenant.as_deref());
-            let scoped_graph_id = crate::graph::scoped_graph_id(&resolved_tenant, &graph_id)
-                .map_err(|e| {
-                    DataFusionError::Execution(format!("graph_traverse tenant scope: {e}"))
-                })?;
-            let traversed = graph_ops
-                .traverse_reachable_with_depths(
-                    &scoped_graph_id,
-                    &start_id,
-                    &edge_type,
-                    clamped_depth,
-                )
-                .await
-                .map_err(|e| DataFusionError::Execution(format!("graph_traverse: {e}")))?;
-            let mut rows: Vec<(String, i32)> = traversed
-                .into_iter()
-                .map(|(id, depth)| (id, depth as i32))
-                .collect();
-            if let Some(lim) = limit
-                && rows.len() > lim
-            {
-                rows.truncate(lim);
-            }
-            let batch = graph_nodes_to_batch(&rows).map_err(DataFusionError::from)?;
-            let projected = project_record_batch(batch, projection.as_deref(), &schema)?;
-            baseline_metrics.record_output(projected.num_rows());
-            baseline_metrics.done();
-            Ok(projected)
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            stream_schema,
-            stream,
-        )))
+        self.state
+            .stream_single_batch(partition, "GraphTraverseExec", &target_label, async move {
+                if max_depth <= 0 || limit == Some(0) {
+                    return graph_nodes_to_batch(&[]).map_err(DataFusionError::from);
+                }
+                let clamped_depth = max_depth.clamp(1, MAX_GRAPH_TRAVERSE_DEPTH) as u32;
+                // Structural tenant scope: read the SAME `{tenant}/{graph_id}` key the graph write path
+                // composes (`TenantGraphOps`/`for_tenant`), so a cross-modal traverse sees exactly this
+                // tenant's graph and never another's. `None` ⇒ the canonical default tenant.
+                let resolved_tenant = proximadb_tenant::resolve_request_tenant(tenant.as_deref());
+                let scoped_graph_id = crate::graph::scoped_graph_id(&resolved_tenant, &graph_id)
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!("graph_traverse tenant scope: {e}"))
+                    })?;
+                let traversed = graph_ops
+                    .traverse_reachable_with_depths(
+                        &scoped_graph_id,
+                        &start_id,
+                        &edge_type,
+                        clamped_depth,
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::Execution(format!("graph_traverse: {e}")))?;
+                let mut rows: Vec<(String, i32)> = traversed
+                    .into_iter()
+                    .map(|(id, depth)| (id, depth as i32))
+                    .collect();
+                if let Some(lim) = limit
+                    && rows.len() > lim
+                {
+                    rows.truncate(lim);
+                }
+                graph_nodes_to_batch(&rows).map_err(DataFusionError::from)
+            })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        Some(self.state.metrics.clone_inner())
     }
 
     fn fetch(&self) -> Option<usize> {
-        self.limit
+        self.state.limit
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        let next_limit = match limit {
-            None => None,
-            Some(new_limit) => {
-                if self.has_filters {
-                    return None;
-                }
-                match self.limit {
-                    Some(existing) => Some(existing.min(new_limit)),
-                    None => Some(new_limit),
-                }
-            }
-        };
+        let next_state = self.state.with_fetch(limit)?;
         Some(Arc::new(Self {
             graph_ops: self.graph_ops.clone(),
             graph_id: self.graph_id.clone(),
@@ -1141,12 +1137,7 @@ impl ExecutionPlan for GraphTraverseExec {
             edge_type: self.edge_type.clone(),
             max_depth: self.max_depth,
             tenant: self.tenant.clone(),
-            schema: self.schema.clone(),
-            projection: self.projection.clone(),
-            has_filters: self.has_filters,
-            limit: next_limit,
-            properties: self.properties.clone(),
-            metrics: ExecutionPlanMetricsSet::new(),
+            state: next_state,
         }))
     }
 
@@ -1155,14 +1146,7 @@ impl ExecutionPlan for GraphTraverseExec {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DFResult<Arc<Statistics>> {
-        if let Some(partition) = args.partition()
-            && partition != 0
-        {
-            return Err(DataFusionError::Execution(format!(
-                "GraphTraverseExec: invalid partition {partition} (expected 0)"
-            )));
-        }
-        Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+        self.state.statistics("GraphTraverseExec", args)
     }
 }
 
