@@ -40,8 +40,9 @@ fn parameter_number(token: &Token) -> Option<Result<usize, ()>> {
 /// Infer parameter types from `$N` placeholders for an extended-protocol Parse
 /// that carried no explicit type OIDs (TD-102). Returns one entry per
 /// placeholder index 1..=max(N) (capped at [`MAX_PARAMETERS`]). `LIMIT`/`OFFSET
-/// $N` is typed `int8`; every other placeholder defaults to `text`. That
-/// satisfies the shapes mem0's PGVector provider emits, a text vector and an
+/// $N` is typed `int8`, including with unary plus. Every other placeholder
+/// defaults to `text`. That satisfies the shapes mem0's PGVector provider
+/// emits, a text vector and an
 /// integer limit, and keeps the downstream text-substitution path
 /// (`bind_parameters`) unchanged.
 ///
@@ -69,6 +70,7 @@ pub fn infer_param_types(query: &str) -> Vec<PgType> {
         }
         prev_keyword = match token {
             Token::Word(word) if word.quote_style.is_none() => word.keyword,
+            Token::Plus if matches!(prev_keyword, Keyword::LIMIT | Keyword::OFFSET) => prev_keyword,
             _ => Keyword::NoKeyword,
         };
     }
@@ -114,10 +116,15 @@ mod tests {
     // TD-102: extended-protocol parameter inference + Describe column shape.
     #[test]
     fn infer_param_types_counts_and_types_placeholders() {
-        let types = infer_param_types("SELECT id FROM t ORDER BY embedding <-> $1 LIMIT $2");
-        assert_eq!(types.len(), 2);
-        assert!(matches!(types[0], PgType::Text), "vector param is text");
-        assert!(matches!(types[1], PgType::Int8), "LIMIT param is int8");
+        for sql in [
+            "SELECT id FROM t ORDER BY embedding <-> $1 LIMIT $2",
+            "SELECT id FROM t ORDER BY embedding <-> $1 LIMIT +$2",
+        ] {
+            let types = infer_param_types(sql);
+            assert_eq!(types.len(), 2);
+            assert!(matches!(types[0], PgType::Text), "vector param is text");
+            assert!(matches!(types[1], PgType::Int8), "LIMIT param is int8");
+        }
     }
 
     #[test]

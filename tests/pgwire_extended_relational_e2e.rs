@@ -109,6 +109,301 @@ async fn extended_protocol_reads_relational_tables_e2e() {
     assert_eq!(n, 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_select_preserves_aliases_and_applies_bound_limits_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    seed(&client).await;
+
+    let sql = "SELECT id AS \"NOW() FROM ignored\" FROM menu_items\nORDER\tBY \"NOW() FROM ignored\" DESC";
+    assert_eq!(
+        simple_columns(&client, sql).await,
+        Some(vec!["NOW() FROM ignored".into()])
+    );
+    let prepared = client
+        .prepare_typed(
+            &format!("{sql} LIMIT $1"),
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .expect("prepare LIMIT parameter");
+    assert_eq!(prepared.columns()[0].name(), "NOW() FROM ignored");
+
+    let rows = client
+        .query(&prepared, &[&1_i64])
+        .await
+        .expect("bound LIMIT 1");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 2);
+    let rows = client
+        .query(&prepared, &[&0_i64])
+        .await
+        .expect("bound LIMIT 0");
+    assert!(rows.is_empty());
+
+    let sql = "SELECT id FROM menu_items ORDER BY id LIMIT +1";
+    let messages = client
+        .simple_query(sql)
+        .await
+        .expect("simple SELECT with signed LIMIT");
+    let ids: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [Some("1")]);
+
+    let row = client
+        .query_one(sql, &[])
+        .await
+        .expect("extended SELECT with signed LIMIT");
+    assert_eq!(row.columns()[0].name(), "id");
+    assert_eq!(*row.columns()[0].type_(), tokio_postgres::types::Type::INT4);
+    assert_eq!(row.get::<_, i32>(0), 1);
+
+    let prepared = client
+        .prepare("SELECT id FROM menu_items ORDER BY id LIMIT +$1")
+        .await
+        .expect("prepare inferred signed LIMIT parameter");
+    assert_eq!(prepared.params(), &[tokio_postgres::types::Type::INT8]);
+    let row = client
+        .query_one(&prepared, &[&1_i64])
+        .await
+        .expect("bound signed LIMIT 1");
+    assert_eq!(row.get::<_, i32>(0), 1);
+    let rows = client
+        .query(&prepared, &[&None::<i64>])
+        .await
+        .expect("bound signed LIMIT NULL");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_select_refuses_shapes_it_cannot_execute_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    seed(&client).await;
+    client
+        .simple_query(r#"CREATE TABLE order_case (id INT PRIMARY KEY, "Score" INT)"#)
+        .await
+        .expect("create order case fixture");
+    for sql in [
+        "SELECT id + 1 FROM menu_items",
+        "SELECT id FROM menu_items OFFSET 1",
+        "SELECT id FROM menu_items WHERE id = ANY(ARRAY[1, 2])",
+        "SELECT id FROM menu_items WHERE wrong.id = 2",
+        "SELECT id FROM menu_items FOR UPDATE",
+        "SELECT id FROM menu_items TABLESAMPLE BERNOULLI (0)",
+        "SELECT id FROM ONLY menu_items",
+        "SELECT count(*) FROM ONLY menu_items",
+        r#"SELECT t."Score" FROM order_case t ORDER BY t.score"#,
+    ] {
+        let error = client
+            .simple_query(sql)
+            .await
+            .expect_err("simple SELECT should refuse");
+        assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("0A000"),
+            "{sql}: {error}"
+        );
+        let error = client
+            .query(sql, &[])
+            .await
+            .expect_err("extended SELECT should refuse");
+        assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("0A000"),
+            "{sql}: {error}"
+        );
+    }
+    client
+        .query("SELECT t.score FROM order_case t ORDER BY t.score", &[])
+        .await
+        .expect("an unquoted projection proves the folded source name");
+    let row = client
+        .query_one(r#"SELECT t."id" FROM menu_items t WHERE id = 2"#, &[])
+        .await
+        .expect("point lookup after a refusal");
+    assert_eq!(row.get::<_, i32>(0), 2);
+    for sql in [
+        "SELECT t.id FROM menu_items t WHERE t.ID = '02'",
+        "SELECT id FROM menu_items WHERE ID = '02'",
+    ] {
+        let row = client.query_one(sql, &[]).await.expect(sql);
+        assert_eq!(row.get::<_, i32>(0), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bigint_predicates_distinguish_adjacent_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE large_keys (id BIGINT PRIMARY KEY, label TEXT);\n\
+             INSERT INTO large_keys VALUES (9007199254740992, 'low'), (9007199254740993, 'high')",
+        )
+        .await
+        .expect("seed adjacent BIGINT keys");
+
+    for predicate in [
+        "id = 9007199254740992",
+        "id = '09007199254740992'",
+        "id = 9007199254740992.0::numeric",
+        "id = 9007199254740992::bigint",
+        "id = 9007199254740992::int8",
+        "id = BIGINT '9007199254740992'",
+        "id = -(-9007199254740992.0)",
+        "id IN (9007199254740992)",
+        "id < 9007199254740993",
+        "id BETWEEN 9007199254740991.9 AND 9007199254740992.1",
+    ] {
+        let sql = format!("SELECT id FROM large_keys WHERE {predicate}");
+        let messages = client
+            .simple_query(&sql)
+            .await
+            .expect("simple BIGINT query");
+        let ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["9007199254740992"], "{sql}");
+    }
+
+    let visible = client
+        .query(
+            "SELECT id FROM large_keys WHERE id < 'Infinity'::numeric ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("explicit NUMERIC infinity is ordered above both BIGINT keys");
+    assert_eq!(
+        visible
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [9_007_199_254_740_992, 9_007_199_254_740_993],
+    );
+    for sql in [
+        "SELECT id FROM large_keys WHERE id < 'NaN'",
+        "SELECT id FROM large_keys WHERE id > -('-32768'::int2)",
+        "SELECT id FROM large_keys WHERE id > -('-9223372036854775808'::int8)",
+    ] {
+        client.simple_query(sql).await.expect_err(sql);
+    }
+
+    let statement = client
+        .prepare_typed(
+            "SELECT id FROM large_keys WHERE id = $1::int8",
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .expect("prepare BIGINT comparison");
+    let row = client
+        .query_one(&statement, &[&9_007_199_254_740_993_i64])
+        .await
+        .expect("one adjacent key via extended Bind");
+    assert_eq!(row.get::<_, i64>(0), 9_007_199_254_740_993);
+
+    let changed = client
+        .execute(
+            "UPDATE large_keys SET label = 'selected' WHERE id = '09007199254740992'",
+            &[],
+        )
+        .await
+        .expect("update only the matching BIGINT key");
+    assert_eq!(changed, 1);
+    let surviving = client
+        .query_one(
+            "SELECT label FROM large_keys WHERE id = 9007199254740993",
+            &[],
+        )
+        .await
+        .expect("adjacent key remains readable");
+    assert_eq!(surviving.get::<_, &str>(0), "high");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_float_and_decimal_predicates_do_not_merge_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for (name, data_type, low, high, predicate) in [
+        ("float_keys", "DOUBLE PRECISION", "0", "1e-17", "id = 0"),
+        (
+            "decimal_keys",
+            "DECIMAL(20,2)",
+            "'9007199254740992'",
+            "'9007199254740993'",
+            "id < 9007199254740992.1",
+        ),
+    ] {
+        let sql = format!("CREATE TABLE {name} (id {data_type} PRIMARY KEY, label TEXT)");
+        client
+            .simple_query(&sql)
+            .await
+            .expect("create numeric test table");
+        let sql = format!("INSERT INTO {name} VALUES ({low}, 'low'), ({high}, 'high')");
+        client
+            .simple_query(&sql)
+            .await
+            .expect("seed close numeric keys");
+
+        let sql = format!("SELECT label FROM {name} WHERE {predicate}");
+        let row = client
+            .query_one(&sql, &[])
+            .await
+            .expect("one matching numeric key");
+        assert_eq!(row.get::<_, &str>(0), "low", "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numeric_casts_do_not_reinterpret_text_primary_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE text_keys (id TEXT PRIMARY KEY);
+\
+             INSERT INTO text_keys VALUES ('01'), ('1')",
+        )
+        .await
+        .expect("seed distinct textual keys");
+
+    for sql in [
+        "SELECT id FROM text_keys WHERE id = '01'::integer",
+        "SELECT id FROM text_keys WHERE id = +1",
+        "SELECT id FROM text_keys WHERE id = INTEGER '01'",
+        "SELECT id FROM text_keys WHERE id IN ('01', '01'::numeric)",
+        "DELETE FROM text_keys WHERE id = '01'::integer",
+        "DELETE FROM text_keys WHERE id = +1",
+        "DELETE FROM text_keys WHERE id = INTEGER '01'",
+    ] {
+        client.simple_query(sql).await.expect_err(sql);
+    }
+    let rows = client
+        .query("SELECT id FROM text_keys ORDER BY id", &[])
+        .await
+        .expect("the mismatch did not mutate either key");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, &str>(0))
+            .collect::<Vec<_>>(),
+        ["01", "1"]
+    );
+}
+
 /// Clients that send parameter OIDs at Parse (JDBC, Npgsql, psycopg 3,
 /// `prepare_typed`) get the same description, and bound parameters work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -520,45 +815,80 @@ async fn budgeted_portal_selects_are_rate_limited_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn budgeted_portal_honors_the_sql_limit_with_order_by_e2e() {
     use tokio::io::AsyncWriteExt;
+    use tokio_postgres::types::Type;
 
     let server = PgServer::start().await.expect("server start");
     let client = connect(&server).await;
-    seed(&client).await; // 2 rows
+    seed(&client).await;
+    client
+        .simple_query("INSERT INTO menu_items VALUES (3, 'c', 0, true)")
+        .await
+        .expect("third row beyond LIMIT");
 
     let mut stream = raw_connect(&server).await;
-    let sql = "SELECT * FROM menu_items ORDER BY id LIMIT 1";
+    let sql = "SELECT * FROM menu_items ORDER BY id LIMIT $1";
     let mut parse = vec![0u8];
     parse.extend_from_slice(sql.as_bytes());
     parse.push(0);
-    parse.extend_from_slice(&0i16.to_be_bytes());
-    let mut bind = vec![0u8, 0u8];
-    bind.extend_from_slice(&0i16.to_be_bytes());
-    bind.extend_from_slice(&0i16.to_be_bytes());
-    bind.extend_from_slice(&0i16.to_be_bytes());
+    parse.extend_from_slice(&1i16.to_be_bytes());
+    parse.extend_from_slice(&(Type::INT8.oid() as i32).to_be_bytes());
+
+    let make_bind = |value: u8| {
+        let mut bind = vec![0u8, 0u8];
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&1i32.to_be_bytes());
+        bind.push(value);
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind
+    };
     let mut out = message(b'P', &parse);
-    out.extend(message(b'B', &bind));
+    out.extend(message(b'B', &make_bind(b'2')));
     out.extend(message(b'S', &[]));
     stream.write_all(&out).await.expect("parse+bind+sync");
     loop {
         let (tag, _) = read_message(&mut stream).await;
+        assert_ne!(tag, b'E', "Parse and Bind should succeed");
         if tag == b'Z' {
             break;
         }
     }
 
     let (rows, suspended, complete, _) = execute_round(&mut stream, 1).await;
-    assert_eq!(
-        rows, 1,
-        "the page holds the LIMIT's one row — not the whole table"
-    );
+    assert_eq!(rows, 1);
     assert!(
-        complete && !suspended,
-        "the LIMIT is exhausted: CommandComplete, never PortalSuspended"
+        suspended && !complete,
+        "page one suspends with a row still in the LIMIT"
     );
-
-    // A further Execute must not resurrect the query past its LIMIT.
+    let (rows, suspended, complete, _) = execute_round(&mut stream, 1).await;
+    assert_eq!(rows, 1);
+    assert!(complete && !suspended, "page two exhausts the LIMIT");
     let (rows, _, complete, _) = execute_round(&mut stream, 0).await;
     assert_eq!(rows, 0, "nothing remains past the LIMIT");
+    assert!(complete);
+
+    let mut out = message(b'B', &make_bind(b'0'));
+    let mut execute = vec![0u8];
+    execute.extend_from_slice(&1i32.to_be_bytes());
+    out.extend(message(b'E', &execute));
+    out.extend(message(b'S', &[]));
+    stream
+        .write_all(&out)
+        .await
+        .expect("bind LIMIT 0 and execute");
+    let mut complete = false;
+    loop {
+        let (tag, body) = read_message(&mut stream).await;
+        match tag {
+            b'Z' => break,
+            b'C' => {
+                assert_eq!(body, b"SELECT 0\0");
+                complete = true;
+            }
+            b'E' | b'D' | b's' => panic!("unexpected response to LIMIT 0: {tag} {body:?}"),
+            _ => {}
+        }
+    }
     assert!(complete);
     assert!(!client.is_closed());
 }

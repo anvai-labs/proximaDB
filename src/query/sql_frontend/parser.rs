@@ -250,6 +250,47 @@ pub struct SqlFrontendParser {
     dialect: GenericDialect,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExactPredicateCast {
+    Numeric,
+    SmallInt,
+    Integer,
+    BigInt,
+}
+
+impl ExactPredicateCast {
+    pub(crate) fn from_expr(expression: &SqlExpr) -> Option<Self> {
+        use sqlparser::ast::CastKind;
+
+        let SqlExpr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            format: None,
+            ..
+        } = expression
+        else {
+            return None;
+        };
+        Self::from_type(data_type)
+    }
+
+    fn from_type(data_type: &sqlparser::ast::DataType) -> Option<Self> {
+        use sqlparser::ast::{DataType, ExactNumberInfo};
+
+        match data_type {
+            DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
+                Some(Self::Numeric)
+            }
+            DataType::Int2(None) | DataType::SmallInt(None) => Some(Self::SmallInt),
+            DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => {
+                Some(Self::Integer)
+            }
+            DataType::Int8(None) | DataType::BigInt(None) => Some(Self::BigInt),
+            _ => None,
+        }
+    }
+}
+
 impl SqlFrontendParser {
     /// Create a new SQL frontend parser.
     pub fn new() -> Self {
@@ -1211,9 +1252,9 @@ impl SqlFrontendParser {
     ///
     /// Returns `Ok(None)` when the statement is a well-formed SELECT with no
     /// `WHERE`. Returns `Err` when the text is not a single SELECT, fails to
-    /// parse, or its `WHERE` contains an expression the DML converter rejects;
-    /// the caller treats `Err` as "fall back to the legacy string-predicate
-    /// path" (over-inclusive full scan), NOT as a query error.
+    /// parse, or its `WHERE` contains an expression the DML converter rejects.
+    /// Fold unquoted predicate columns using the same rules as the PgWire
+    /// projection parser. Quoted column spelling is preserved.
     pub fn parse_select_where_clause(&self, sql: &str) -> Result<Option<WhereClause>> {
         let statements = parse_admitted(sql, &self.dialect)?;
         let [statement] = statements.as_slice() else {
@@ -1228,10 +1269,23 @@ impl SqlFrontendParser {
         let SetExpr::Select(select) = &*query.body else {
             return Err(anyhow!("query body is not a simple SELECT"));
         };
-        match &select.selection {
-            None => Ok(None),
-            Some(expr) => Ok(Some(self.convert_where_clause_dml(expr)?)),
-        }
+        let Some(mut predicate) = select.selection.clone() else {
+            return Ok(None);
+        };
+        let _ = sqlparser::ast::visit_expressions_mut(&mut predicate, |expr| {
+            let column = match expr {
+                SqlExpr::Identifier(column) => Some(column),
+                SqlExpr::CompoundIdentifier(parts) => parts.last_mut(),
+                _ => None,
+            };
+            if let Some(column) = column
+                && column.quote_style.is_none()
+            {
+                column.value.make_ascii_lowercase();
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        self.convert_where_clause_dml(&predicate).map(Some)
     }
 
     /// Try to convert a statement to DML, returning None for SELECT queries
@@ -1789,6 +1843,116 @@ impl SqlFrontendParser {
         }
     }
 
+    /// Keep the numeric token until the predicate is resolved to its column
+    /// type. Converting it to a float here can change an integer or decimal comparison.
+    fn convert_predicate_literal(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
+        use crate::core::numeric_order::DecimalRef;
+
+        let mut operand = expression;
+        let mut negative = false;
+        let mut contains_negation = false;
+        loop {
+            match operand {
+                SqlExpr::Nested(expr) => operand = expr,
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Minus,
+                    expr,
+                } => {
+                    operand = expr;
+                    negative = !negative;
+                    contains_negation = true;
+                }
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Plus,
+                    expr,
+                } => {
+                    operand = expr;
+                }
+                _ => break,
+            }
+        }
+
+        let (lexical, cast) = match operand {
+            SqlExpr::Value(value) => match &value.value {
+                Value::Number(number, _) => (number.clone(), None),
+                _ => return self.convert_expr_to_dml_literal(expression),
+            },
+            SqlExpr::Cast { expr, .. } => {
+                let target = ExactPredicateCast::from_expr(operand)
+                    .ok_or_else(|| anyhow!("unsupported cast in WHERE predicate"))?;
+                let lexical = match self.convert_predicate_literal(expr)? {
+                    SqlValueLiteral::Integer(number) => number.to_string(),
+                    SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text,
+                    _ => return Err(anyhow!("unsupported numeric predicate operand")),
+                };
+                (lexical, Some(target))
+            }
+            SqlExpr::TypedString(typed) => {
+                use sqlparser::ast::DataType;
+
+                if matches!(
+                    typed.data_type,
+                    DataType::Date
+                        | DataType::Time(..)
+                        | DataType::Timestamp(..)
+                        | DataType::Datetime(..)
+                ) {
+                    return self.convert_expr_to_dml_literal(expression);
+                }
+
+                let target = ExactPredicateCast::from_type(&typed.data_type)
+                    .ok_or_else(|| anyhow!("unsupported typed literal in WHERE predicate"))?;
+                let SqlValueLiteral::String(lexical) =
+                    self.convert_value_to_dml_literal(&typed.value.value)?
+                else {
+                    return Err(anyhow!("unsupported numeric predicate operand"));
+                };
+                (lexical, Some(target))
+            }
+            _ => return self.convert_expr_to_dml_literal(expression),
+        };
+        let (lexical, is_integral_token) = if let Some(target) = cast {
+            let text = lexical.trim();
+            let integer = match target {
+                ExactPredicateCast::SmallInt => {
+                    Some((i64::from(text.parse::<i16>()?), i64::from(i16::MIN)))
+                }
+                ExactPredicateCast::Integer => {
+                    Some((i64::from(text.parse::<i32>()?), i64::from(i32::MIN)))
+                }
+                ExactPredicateCast::BigInt => Some((text.parse::<i64>()?, i64::MIN)),
+                ExactPredicateCast::Numeric if DecimalRef::parse(text).is_some() => None,
+                ExactPredicateCast::Numeric => {
+                    return Err(anyhow!("invalid NUMERIC predicate operand"));
+                }
+            };
+            match integer {
+                Some((integer, min)) => {
+                    if contains_negation && integer == min {
+                        return Err(anyhow!("integer predicate negation out of range"));
+                    }
+                    (integer.to_string(), true)
+                }
+                None => (lexical, false),
+            }
+        } else {
+            (lexical, true)
+        };
+        let lexical = if negative {
+            let lexical = lexical.trim();
+            match lexical.strip_prefix('-') {
+                Some(magnitude) => magnitude.to_string(),
+                None => format!("-{}", lexical.strip_prefix('+').unwrap_or(lexical)),
+            }
+        } else {
+            lexical
+        };
+        if is_integral_token && let Ok(integer) = lexical.parse::<i64>() {
+            return Ok(SqlValueLiteral::Integer(integer));
+        }
+        Ok(SqlValueLiteral::NumericText(lexical))
+    }
+
     /// Convert one `SqlExpr` into a single `Condition` — a `Nested` node for an
     /// AND/OR subtree, a leaf otherwise.
     fn expr_to_condition_dml(&self, expr: &SqlExpr) -> Result<Condition> {
@@ -1811,7 +1975,7 @@ impl SqlFrontendParser {
             SqlExpr::BinaryOp { left, op, right } => {
                 let column = self.expr_to_column_name_dml(left)?;
                 let operator = self.convert_comparison_op_dml(op)?;
-                let value = self.convert_expr_to_dml_literal(right)?;
+                let value = self.convert_predicate_literal(right)?;
                 Ok(Condition::Comparison {
                     column,
                     operator,
@@ -1826,7 +1990,7 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 let values = list
                     .iter()
-                    .map(|e| self.convert_expr_to_dml_literal(e))
+                    .map(|e| self.convert_predicate_literal(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Condition::In {
                     column,
@@ -1843,8 +2007,8 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 Ok(Condition::Between {
                     column,
-                    low: self.convert_expr_to_dml_literal(low)?,
-                    high: self.convert_expr_to_dml_literal(high)?,
+                    low: self.convert_predicate_literal(low)?,
+                    high: self.convert_predicate_literal(high)?,
                     negated: *negated,
                 })
             }
@@ -2617,6 +2781,26 @@ mod tests {
             }
             other => panic!("expected nested OR subtree, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn postgres_select_where_keeps_quoted_case_and_folds_unquoted_columns() -> Result<()> {
+        let parser = SqlFrontendParser::new();
+        let clause = parser
+            .parse_select_where_clause(
+                r#"SELECT t.score FROM t WHERE t.SCORE = 3 AND "Score" = 7"#,
+            )?
+            .ok_or_else(|| anyhow!("expected a WHERE clause"))?;
+        let [
+            Condition::Comparison { column: folded, .. },
+            Condition::Comparison { column: quoted, .. },
+        ] = clause.conditions.as_slice()
+        else {
+            panic!("expected two predicates");
+        };
+        assert_eq!(folded, "t.score");
+        assert_eq!(quoted, "Score");
+        Ok(())
     }
 
     #[test]

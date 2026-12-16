@@ -59,6 +59,7 @@ use tracing::{debug, info, warn};
 
 use crate::catalog::CatalogManager;
 use crate::cluster::partition_lease::{DmlLockGuard, DmlLockScope, DmlLockService, LockIntent};
+use crate::core::numeric_order::{DecimalRef, cmp_decimal_ref, float_order};
 use crate::query::execution::ExecutionControls;
 use crate::query::table_write_executor::{
     DataFusionTableWriteExecutor, NativeTableWriteExecutor, ParentTableResolver,
@@ -458,6 +459,19 @@ fn literal_to_json(literal: &str) -> serde_json::Value {
     }
 }
 
+/// Only pass numeric literals to storage when its filter can represent the
+/// comparison faithfully. Decimal and real comparisons use different
+/// precision from the generic JSON-valued zone-map filter.
+fn numeric_filter_literal(data_type: &ProximaType, literal: &str) -> Option<serde_json::Value> {
+    match data_type {
+        ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+            literal.parse::<i64>().ok().map(serde_json::Value::from)
+        }
+        ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => None,
+        _ => Some(literal_to_json(literal)),
+    }
+}
+
 /// Lower a resolved [`RelationalPredicateTree`] to a canonical `FilterExpression`
 /// for **block/row-group pushdown** in the object-store vector store. Only the
 /// operators the zone-map pruner can use are converted; the row-exact closure
@@ -489,7 +503,7 @@ fn predicate_tree_to_filter_expression(
                     Some(Fx::Comparison {
                         field,
                         operator: op,
-                        value: literal_to_json(literal),
+                        value: numeric_filter_literal(&pred.column.data_type, literal)?,
                     })
                 }
                 RelationalSelectPredicateCondition::In {
@@ -499,7 +513,10 @@ fn predicate_tree_to_filter_expression(
                     field,
                     operator: FxOp::In,
                     value: serde_json::Value::Array(
-                        literals.iter().map(|l| literal_to_json(l)).collect(),
+                        literals
+                            .iter()
+                            .map(|literal| numeric_filter_literal(&pred.column.data_type, literal))
+                            .collect::<Option<Vec<_>>>()?,
                     ),
                 }),
                 _ => None,
@@ -749,6 +766,8 @@ pub enum SqlValueLiteral {
     Integer(i64),
     /// Float literal
     Float(f64),
+    /// Exact numeric token, kept until a predicate's column type is known.
+    NumericText(String),
     /// String literal
     String(String),
     /// Binary data (hex or base64 encoded)
@@ -770,6 +789,15 @@ pub enum SqlValueLiteral {
         /// Arguments passed to the function.
         args: Vec<SqlValueLiteral>,
     },
+}
+
+impl SqlValueLiteral {
+    fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Integer(_) | Self::Float(_) | Self::NumericText(_)
+        )
+    }
 }
 
 /// WHERE clause for UPDATE/DELETE
@@ -2192,9 +2220,38 @@ impl DmlService {
         where_clause: Option<&WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<RelationalSelectResult> {
+        self.select_table_records_with_checked_where(
+            table_name,
+            projection_column_names,
+            limit,
+            where_clause,
+            &[],
+            tenant_context,
+        )
+        .await
+    }
+
+    pub(crate) async fn select_table_records_with_checked_where(
+        &self,
+        table_name: &str,
+        projection_column_names: &[String],
+        limit: Option<usize>,
+        where_clause: Option<&WhereClause>,
+        quoted_predicate_columns: &[String],
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<RelationalSelectResult> {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        for name in quoted_predicate_columns {
+            if Self::select_column_index(&table_schema.columns, name, false).is_none() {
+                return Err(anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                ));
+            }
+        }
         Self::ensure_native_select_layout(&table_schema)?;
         let selected_columns =
             Self::resolve_select_projection(&table_schema, projection_column_names)?;
@@ -5115,6 +5172,22 @@ impl DmlService {
         }
     }
 
+    fn resolve_select_column<'a>(
+        table_schema: &'a CatalogTableSchema,
+        name: &str,
+    ) -> Result<&'a CatalogColumn> {
+        let bare = Self::unqualified_column(name);
+        Self::select_column_index(&table_schema.columns, bare, true)
+            .map(|index| &table_schema.columns[index])
+            .ok_or_else(|| {
+                anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                )
+            })
+    }
+
     fn resolve_select_predicates(
         table_schema: &CatalogTableSchema,
         predicates: &[RelationalSelectPredicateInput],
@@ -5122,25 +5195,34 @@ impl DmlService {
         predicates
             .iter()
             .map(|predicate| {
-                let bare = Self::unqualified_column(&predicate.column_name);
-                let column = table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            predicate.column_name,
-                            table_schema.name
-                        )
-                    })?;
                 Ok(RelationalSelectPredicate {
-                    column,
+                    column: Self::resolve_select_column(table_schema, &predicate.column_name)?
+                        .clone(),
                     condition: predicate.condition.clone(),
                 })
             })
             .collect()
+    }
+
+    /// Resolve a selected catalog name exactly, then allow a unique folded
+    /// match for callers using an unquoted identifier.
+    pub(crate) fn select_column_index(
+        columns: &[CatalogColumn],
+        name: &str,
+        allow_folded: bool,
+    ) -> Option<usize> {
+        if let Some(index) = columns.iter().position(|column| column.name == name) {
+            return Some(index);
+        }
+        if !allow_folded {
+            return None;
+        }
+        let mut folded = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| column.name.eq_ignore_ascii_case(name).then_some(index));
+        let candidate = folded.next()?;
+        folded.next().is_none().then_some(candidate)
     }
 
     fn resolve_select_projection(
@@ -5153,21 +5235,7 @@ impl DmlService {
 
         projection_column_names
             .iter()
-            .map(|column_name| {
-                let bare = Self::unqualified_column(column_name);
-                table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            column_name,
-                            table_schema.name
-                        )
-                    })
-            })
+            .map(|column_name| Self::resolve_select_column(table_schema, column_name).cloned())
             .collect()
     }
 
@@ -5230,7 +5298,7 @@ impl DmlService {
     ) -> Option<String> {
         let primary_key = table_schema.primary_key.first()?;
         predicates.iter().find_map(|predicate| {
-            if !predicate.column.name.eq_ignore_ascii_case(primary_key) {
+            if predicate.column.name.as_str() != primary_key {
                 return None;
             }
             let RelationalSelectPredicateCondition::Comparison {
@@ -5314,7 +5382,7 @@ impl DmlService {
         {
             return Ok(value.clone());
         }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
+        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
             return Self::primary_key_string_to_proxima_value(
                 &column.name,
                 &record.oid,
@@ -5426,7 +5494,7 @@ impl DmlService {
         {
             return Self::proxima_value_to_predicate_text(value);
         }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
+        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
             return record.oid.clone();
         }
         // Vector-typed columns are not meaningfully comparable via SQL scalar
@@ -5450,38 +5518,39 @@ impl DmlService {
         operator: RelationalSelectPredicateOperator,
         data_type: &ProximaType,
     ) -> bool {
-        match data_type {
-            ProximaType::Boolean => {
-                let left = Self::normalize_bool_literal(value);
-                let right = Self::normalize_bool_literal(literal);
-                Self::compare_ordered_values(left, right, operator)
-            }
-            ProximaType::Int8
-            | ProximaType::Int16
-            | ProximaType::Int32
-            | ProximaType::Int64
-            | ProximaType::Float32
-            | ProximaType::Float64
-            | ProximaType::Decimal { .. } => {
-                let Ok(left) = value.parse::<f64>() else {
-                    return false;
-                };
-                let Ok(right) = literal.parse::<f64>() else {
-                    return false;
-                };
-                match operator {
-                    RelationalSelectPredicateOperator::Equal => (left - right).abs() < f64::EPSILON,
-                    RelationalSelectPredicateOperator::NotEqual => {
-                        (left - right).abs() >= f64::EPSILON
-                    }
-                    RelationalSelectPredicateOperator::LessThan => left < right,
-                    RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-                    RelationalSelectPredicateOperator::GreaterThan => left > right,
-                    RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
+        use std::cmp::Ordering;
+
+        let ordering = match data_type {
+            ProximaType::Boolean => Some(
+                Self::normalize_bool_literal(value).cmp(&Self::normalize_bool_literal(literal)),
+            ),
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+                match (value.parse::<i64>(), literal.parse::<i64>()) {
+                    (Ok(left), Ok(right)) => Some(left.cmp(&right)),
+                    _ => DecimalRef::parse(value)
+                        .zip(DecimalRef::parse(literal))
+                        .map(|(left, right)| cmp_decimal_ref(left, right)),
                 }
             }
-            _ => Self::compare_ordered_values(value.to_string(), literal.to_string(), operator),
-        }
+            ProximaType::Decimal { .. } => DecimalRef::parse(value)
+                .zip(DecimalRef::parse(literal))
+                .map(|(left, right)| cmp_decimal_ref(left, right)),
+            ProximaType::Float32 | ProximaType::Float64 => value
+                .parse::<f64>()
+                .ok()
+                .zip(literal.parse::<f64>().ok())
+                .map(|(left, right)| float_order(left, right)),
+            _ => Some(value.cmp(literal)),
+        };
+
+        ordering.is_some_and(|ordering| match operator {
+            RelationalSelectPredicateOperator::Equal => ordering == Ordering::Equal,
+            RelationalSelectPredicateOperator::NotEqual => ordering != Ordering::Equal,
+            RelationalSelectPredicateOperator::LessThan => ordering.is_lt(),
+            RelationalSelectPredicateOperator::LessThanOrEqual => ordering.is_le(),
+            RelationalSelectPredicateOperator::GreaterThan => ordering.is_gt(),
+            RelationalSelectPredicateOperator::GreaterThanOrEqual => ordering.is_ge(),
+        })
     }
 
     fn normalize_bool_literal(value: &str) -> String {
@@ -5489,21 +5558,6 @@ impl DmlService {
             "t" | "true" | "1" | "yes" | "on" => "t".to_string(),
             "f" | "false" | "0" | "no" | "off" => "f".to_string(),
             other => other.to_string(),
-        }
-    }
-
-    fn compare_ordered_values(
-        left: String,
-        right: String,
-        operator: RelationalSelectPredicateOperator,
-    ) -> bool {
-        match operator {
-            RelationalSelectPredicateOperator::Equal => left == right,
-            RelationalSelectPredicateOperator::NotEqual => left != right,
-            RelationalSelectPredicateOperator::LessThan => left < right,
-            RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-            RelationalSelectPredicateOperator::GreaterThan => left > right,
-            RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
         }
     }
 
@@ -9719,17 +9773,19 @@ impl DmlService {
         if indexed.is_empty() {
             return Ok(None);
         }
-        let is_indexed = |column: &String| indexed.iter().any(|c| c == column);
+        let is_indexed = |name: &str, value: &SqlValueLiteral| {
+            indexed.iter().any(|column| column == name)
+                && table_schema.columns.iter().any(|column| {
+                    column.name == name && Self::can_probe_index_literal(column, value)
+                })
+        };
         for condition in &where_clause.conditions {
             match condition {
                 Condition::Comparison {
                     column,
                     operator,
                     value,
-                } if matches!(operator, ComparisonOperator::Equal)
-                    && is_indexed(column)
-                    && !Self::literal_is_null(value) =>
-                {
+                } if matches!(operator, ComparisonOperator::Equal) && is_indexed(column, value) => {
                     return Ok(Some((
                         column.clone(),
                         vec![self.literal_to_secondary_text(value)?],
@@ -9739,12 +9795,12 @@ impl DmlService {
                     column,
                     values,
                     negated,
-                } if !*negated && is_indexed(column) && !values.is_empty() => {
+                } if !*negated
+                    && !values.is_empty()
+                    && values.iter().all(|value| is_indexed(column, value)) =>
+                {
                     let mut texts = Vec::with_capacity(values.len());
                     for value in values {
-                        if Self::literal_is_null(value) {
-                            continue; // NULL never equals anything; skip the term
-                        }
                         texts.push(self.literal_to_secondary_text(value)?);
                     }
                     if !texts.is_empty() {
@@ -9810,6 +9866,13 @@ impl DmlService {
         let Some(primary_key_column) = Self::primary_key_column(table_schema) else {
             return Ok(Vec::new());
         };
+        let Some(key) = table_schema
+            .columns
+            .iter()
+            .find(|column| column.name == primary_key_column)
+        else {
+            return Ok(Vec::new());
+        };
         let mut ids = Vec::new();
         for condition in &where_clause.conditions {
             match condition {
@@ -9818,7 +9881,8 @@ impl DmlService {
                     operator,
                     value,
                 } if column == &primary_key_column
-                    && matches!(operator, ComparisonOperator::Equal) =>
+                    && matches!(operator, ComparisonOperator::Equal)
+                    && Self::can_probe_index_literal(key, value) =>
                 {
                     ids.push(self.literal_to_string(value)?);
                 }
@@ -9826,7 +9890,12 @@ impl DmlService {
                     column,
                     values,
                     negated,
-                } if column == &primary_key_column && !negated => {
+                } if column == &primary_key_column
+                    && !negated
+                    && values
+                        .iter()
+                        .all(|value| Self::can_probe_index_literal(key, value)) =>
+                {
                     for v in values {
                         ids.push(self.literal_to_string(v)?);
                     }
@@ -9834,7 +9903,31 @@ impl DmlService {
                 _ => {}
             }
         }
+        ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
+    }
+
+    /// Equality probes must agree with the predicate evaluator. A string may
+    /// compare numerically (e.g. '01' = 1), although its encoded key differs.
+    fn can_probe_index_literal(column: &CatalogColumn, value: &SqlValueLiteral) -> bool {
+        match column.data_type {
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
+                let canonical = match value {
+                    SqlValueLiteral::Integer(value) => Some(*value),
+                    // Extended Bind represents integer parameters as text.
+                    SqlValueLiteral::String(text) => text
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|value| value.to_string() == *text),
+                    _ => None,
+                };
+                canonical.is_some()
+            }
+            ProximaType::Float32 | ProximaType::Float64 | ProximaType::Decimal { .. } => false,
+            ProximaType::Boolean => matches!(value, SqlValueLiteral::Boolean(_)),
+            _ => !value.is_numeric() && !Self::literal_is_null(value),
+        }
     }
 
     /// Convert an UPDATE/DELETE `WhereClause` into a resolved boolean predicate
@@ -9885,6 +9978,37 @@ impl DmlService {
         condition: &Condition,
         table_schema: &CatalogTableSchema,
     ) -> Result<RelationalPredicateTree> {
+        let literal_text = |column: &str, literal: &SqlValueLiteral| -> Result<String> {
+            if literal.is_numeric()
+                && !matches!(
+                    Self::resolve_select_column(table_schema, column)?.data_type,
+                    ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                        | ProximaType::Float32
+                        | ProximaType::Float64
+                        | ProximaType::Decimal { .. }
+                )
+            {
+                return Err(anyhow!(
+                    "numeric predicate operand does not match column '{column}'"
+                ));
+            }
+            if let SqlValueLiteral::String(text) = literal
+                && DecimalRef::parse(text).is_some_and(|number| !number.is_finite())
+                && matches!(
+                    Self::resolve_select_column(table_schema, column)?.data_type,
+                    ProximaType::Int8
+                        | ProximaType::Int16
+                        | ProximaType::Int32
+                        | ProximaType::Int64
+                )
+            {
+                return Err(anyhow!("invalid integer predicate operand: {text}"));
+            }
+            self.literal_to_string(literal)
+        };
         // Resolve a single column-leaf condition into a tree `Leaf`.
         let leaf = |column: &str,
                     cond: RelationalSelectPredicateCondition|
@@ -9912,7 +10036,7 @@ impl DmlService {
                 column,
                 RelationalSelectPredicateCondition::Comparison {
                     operator: Self::map_comparison_operator(*operator),
-                    literal: self.literal_to_string(value)?,
+                    literal: literal_text(column, value)?,
                 },
             ),
             Condition::In {
@@ -9922,7 +10046,7 @@ impl DmlService {
             } => {
                 let literals = values
                     .iter()
-                    .map(|value| self.literal_to_string(value))
+                    .map(|value| literal_text(column, value))
                     .collect::<Result<Vec<_>>>()?;
                 leaf(
                     column,
@@ -9958,14 +10082,14 @@ impl DmlService {
                     column,
                     RelationalSelectPredicateCondition::Comparison {
                         operator: RelationalSelectPredicateOperator::GreaterThanOrEqual,
-                        literal: self.literal_to_string(low)?,
+                        literal: literal_text(column, low)?,
                     },
                 )?;
                 let le = leaf(
                     column,
                     RelationalSelectPredicateCondition::Comparison {
                         operator: RelationalSelectPredicateOperator::LessThanOrEqual,
-                        literal: self.literal_to_string(high)?,
+                        literal: literal_text(column, high)?,
                     },
                 )?;
                 let between = RelationalPredicateTree::And(vec![ge, le]);
@@ -10102,7 +10226,7 @@ impl DmlService {
     /// Convert SqlValueLiteral to string
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
-            SqlValueLiteral::String(s) => Ok(s.clone()),
+            SqlValueLiteral::String(s) | SqlValueLiteral::NumericText(s) => Ok(s.clone()),
             SqlValueLiteral::Integer(i) => Ok(i.to_string()),
             SqlValueLiteral::Float(f) => Ok(f.to_string()),
             SqlValueLiteral::Boolean(b) => Ok(b.to_string()),
@@ -10372,6 +10496,7 @@ impl DmlService {
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
             SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
             SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
+            SqlValueLiteral::NumericText(value) => Ok(ProximaValue::Decimal(value.clone())),
             SqlValueLiteral::String(value) => Ok(ProximaValue::String(value.clone())),
             SqlValueLiteral::Binary(value) => Ok(ProximaValue::Binary(value.clone())),
             SqlValueLiteral::Json(value) => Ok(ProximaValue::Json(value.clone())),

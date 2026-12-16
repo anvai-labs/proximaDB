@@ -402,6 +402,49 @@ fn test_resolve_select_projection_uses_catalog_columns() {
         vec!["record_id", "payload"]
     );
     assert!(DmlService::resolve_select_projection(&schema, &["missing".to_string()]).is_err());
+
+    let mut columns = schema.columns.clone();
+    let mut case_variant = projected[1].clone();
+    case_variant.name = "Payload".to_string();
+    columns.insert(0, case_variant);
+    let source_name = |name, allow_folded| {
+        DmlService::select_column_index(&columns, name, allow_folded)
+            .map(|index| columns[index].name.as_str())
+    };
+    assert_eq!(source_name("payload", true), Some("payload"));
+    assert_eq!(source_name("Payload", false), Some("Payload"));
+    assert_eq!(source_name("PAYLOAD", true), None);
+    assert_eq!(source_name("RECORD_ID", true), Some("record_id"));
+    assert_eq!(source_name("RECORD_ID", false), None);
+}
+
+#[test]
+fn select_predicates_use_the_same_catalog_names_as_projection() -> Result<()> {
+    let schema = CatalogTableSchema::new("scores")
+        .with_column(CatalogColumn::new(1, "Score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(2, "score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(3, "Weight", ProximaType::Int32));
+    let predicate = |name: &str| RelationalSelectPredicateInput {
+        column_name: name.to_string(),
+        condition: RelationalSelectPredicateCondition::Comparison {
+            operator: RelationalSelectPredicateOperator::Equal,
+            literal: "7".to_string(),
+        },
+    };
+
+    for (input, expected) in [
+        ("t.score", "score"),
+        ("Score", "Score"),
+        ("weight", "Weight"),
+    ] {
+        let resolved = DmlService::resolve_select_predicates(&schema, &[predicate(input)])?;
+        let [predicate] = resolved.as_slice() else {
+            panic!("expected one predicate");
+        };
+        assert_eq!(predicate.column.name, expected);
+    }
+    assert!(DmlService::resolve_select_predicates(&schema, &[predicate("SCORE")]).is_err());
+    Ok(())
 }
 
 #[test]
