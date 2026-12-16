@@ -367,6 +367,38 @@ async fn close_float_and_decimal_predicates_do_not_merge_keys_e2e() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numeric_casts_do_not_reinterpret_text_primary_keys_e2e() {
+    let server = PgServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    client
+        .batch_execute(
+            "CREATE TABLE text_keys (id TEXT PRIMARY KEY);
+\
+             INSERT INTO text_keys VALUES ('01'), ('1')",
+        )
+        .await
+        .expect("seed distinct textual keys");
+
+    for sql in [
+        "SELECT id FROM text_keys WHERE id = '01'::integer",
+        "SELECT id FROM text_keys WHERE id IN ('01', '01'::numeric)",
+        "DELETE FROM text_keys WHERE id = '01'::integer",
+    ] {
+        client.simple_query(sql).await.expect_err(sql);
+    }
+    let rows = client
+        .query("SELECT id FROM text_keys ORDER BY id", &[])
+        .await
+        .expect("the mismatch did not mutate either key");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, &str>(0))
+            .collect::<Vec<_>>(),
+        ["01", "1"]
+    );
+}
+
 /// Clients that send parameter OIDs at Parse (JDBC, Npgsql, psycopg 3,
 /// `prepare_typed`) get the same description, and bound parameters work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

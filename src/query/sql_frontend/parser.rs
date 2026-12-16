@@ -1875,7 +1875,9 @@ impl SqlFrontendParser {
                 let target = ExactPredicateCast::from_expr(operand)
                     .ok_or_else(|| anyhow!("unsupported cast in WHERE predicate"))?;
                 let lexical = match self.convert_predicate_literal(expr)? {
-                    SqlValueLiteral::Integer(number) => number.to_string(),
+                    SqlValueLiteral::Integer(number) | SqlValueLiteral::IntegerCast(number) => {
+                        number.to_string()
+                    }
                     SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text,
                     _ => return Err(anyhow!("unsupported numeric predicate operand")),
                 };
@@ -1915,7 +1917,10 @@ impl SqlFrontendParser {
             lexical
         };
         if is_integral_token && let Ok(integer) = lexical.parse::<i64>() {
-            return Ok(SqlValueLiteral::Integer(integer));
+            return Ok(match operand {
+                SqlExpr::Cast { .. } => SqlValueLiteral::IntegerCast(integer),
+                _ => SqlValueLiteral::Integer(integer),
+            });
         }
         Ok(SqlValueLiteral::NumericText(lexical))
     }
