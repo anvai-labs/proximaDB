@@ -13,8 +13,6 @@ pub mod describe;
 /// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
 /// parameter's type open (the ParameterDescription OIDs drivers encode by).
 mod param_inference;
-#[cfg(test)]
-mod parse_probe_tmp;
 pub mod pgvector_params;
 /// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;
