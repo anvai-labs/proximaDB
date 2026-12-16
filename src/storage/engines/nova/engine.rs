@@ -1613,12 +1613,6 @@ impl UnifiedStorageFormat for NovaEngine {
             .map(|e| format!("{}/{}", data_dir, e.name))
             .collect();
 
-        use arrow_array::{
-            Array, BooleanArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
-            StringArray, StructArray, UInt32Array,
-        };
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
         // Resolve MVCC winner across ALL candidate rows in ALL files before
         // any liveness check — a delete is itself a newer version and must
         // be able to shadow an older live one (CLAUDE.md invariant 16d).
@@ -1627,225 +1621,7 @@ impl UnifiedStorageFormat for NovaEngine {
 
         for file_path in &files {
             let file_fs = self.filesystem.get_filesystem(file_path)?;
-            let data = file_fs.read(file_path).await.map_err(|e| {
-                anyhow!(
-                    "NOVA point read for '{}' could not read candidate file '{}': {}",
-                    vector_id,
-                    file_path,
-                    e
-                )
-            })?;
-            let reader_builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data))
-                .map_err(|e| {
-                    anyhow!(
-                        "NOVA point read for '{}' could not decode candidate file '{}': {}",
-                        vector_id,
-                        file_path,
-                        e
-                    )
-                })?;
-            let mut batch_reader = reader_builder.build()?;
-            for batch in &mut batch_reader {
-                let batch = batch?;
-                let id_array = batch
-                    .column_by_name(FIELD_ID)
-                    .and_then(|col| col.as_any().downcast_ref::<StringArray>())
-                    .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
-                for row_idx in 0..batch.num_rows() {
-                    if id_array.is_null(row_idx) || id_array.value(row_idx) != vector_id {
-                        continue;
-                    }
-                    let timestamp = batch
-                        .column_by_name(FIELD_TIMESTAMP)
-                        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                        .filter(|a| !a.is_null(row_idx))
-                        .map_or(0, |a| a.value(row_idx));
-                    // NOVA's schema (schema_builder.rs) declares FIELD_VERSION
-                    // as UInt32, NOT Int64 — unlike VIPER's own factory schema,
-                    // which declares it Int8 (yet another VIPER unit/type
-                    // inconsistency, out of scope here per TD-DSEFF-2).
-                    let version: i64 = batch
-                        .column_by_name(FIELD_VERSION)
-                        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
-                        .filter(|a| !a.is_null(row_idx))
-                        .map_or(0, |a| a.value(row_idx) as i64);
-                    let expires_at = batch
-                        .column_by_name(FIELD_EXPIRES_AT)
-                        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                        .and_then(|a| {
-                            if a.is_null(row_idx) {
-                                None
-                            } else {
-                                Some(a.value(row_idx))
-                            }
-                        });
-
-                    let vector_values = batch
-                        .column_by_name(FIELD_VECTOR_FP32)
-                        .and_then(|col| list_row_values(col, row_idx))
-                        .ok_or_else(|| anyhow!("Missing or invalid 'vector_fp32' column"))?;
-                    let vector_float_array = vector_values
-                        .as_any()
-                        .downcast_ref::<Float32Array>()
-                        .ok_or_else(|| anyhow!("Invalid vector values type"))?;
-                    let vector: Vec<f32> = (0..vector_float_array.len())
-                        .map(|i| vector_float_array.value(i))
-                        .collect();
-
-                    let updated_at = batch
-                        .column_by_name(FIELD_UPDATED_AT)
-                        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                        .filter(|a| !a.is_null(row_idx))
-                        .map_or(0, |a| a.value(row_idx));
-
-                    let source = batch
-                        .column_by_name(FIELD_SOURCE)
-                        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                        .filter(|a| !a.is_null(row_idx))
-                        .map(|a| a.value(row_idx).to_string());
-
-                    let mut metadata_map: HashMap<String, crate::proto::proximadb_v1::SqlValue> =
-                        HashMap::new();
-                    if let Some(extra_meta_col) = batch.column_by_name(FIELD_EXTRA_META) {
-                        let (struct_array, range) = if let Some(map_array) =
-                            extra_meta_col.as_any().downcast_ref::<MapArray>()
-                            && !map_array.is_null(row_idx)
-                        {
-                            let start = map_array.value_offsets()[row_idx] as usize;
-                            let end = map_array.value_offsets()[row_idx + 1] as usize;
-                            (Some(map_array.entries().clone()), start..end)
-                        } else if let Some(list_array) =
-                            extra_meta_col.as_any().downcast_ref::<ListArray>()
-                            && !list_array.is_null(row_idx)
-                        {
-                            let values = list_array.value(row_idx);
-                            let len = values.len();
-                            (
-                                values.as_any().downcast_ref::<StructArray>().cloned(),
-                                0..len,
-                            )
-                        } else {
-                            (None, 0..0)
-                        };
-
-                        if let Some(struct_array) = struct_array
-                            && let (Some(key_array), Some(value_array)) = (
-                                struct_array
-                                    .column(0)
-                                    .as_any()
-                                    .downcast_ref::<StringArray>(),
-                                struct_array
-                                    .column(1)
-                                    .as_any()
-                                    .downcast_ref::<StringArray>(),
-                            )
-                        {
-                            for kv_idx in range {
-                                if !struct_array.is_null(kv_idx)
-                                    && !key_array.is_null(kv_idx)
-                                    && !value_array.is_null(kv_idx)
-                                {
-                                    metadata_map.insert(
-                                        key_array.value(kv_idx).to_string(),
-                                        crate::proto::proximadb_v1::SqlValue {
-                                            value: Some(
-                                                crate::proto::proximadb_v1::sql_value::Value::StringValue(
-                                                    value_array.value(kv_idx).to_string(),
-                                                ),
-                                            ),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    for field in batch.schema().fields() {
-                        let field_name = field.name();
-                        let is_system_field = matches!(
-                            field_name.as_str(),
-                            FIELD_ID
-                                | FIELD_COLLECTION_ID
-                                | FIELD_ROW_GROUP_OFFSET
-                                | FIELD_ROW_INDEX
-                                | FIELD_VECTOR_FP32
-                                | FIELD_TIMESTAMP
-                                | "created_at"
-                                | FIELD_UPDATED_AT
-                                | FIELD_VERSION
-                                | FIELD_EXPIRES_AT
-                                | FIELD_SOURCE
-                                | FIELD_EXTRA_META
-                                | FIELD_IS_DELETED
-                                | FIELD_SCHEMA_VERSION
-                        ) || QUANTIZATION_COLUMNS
-                            .contains(&field_name.as_str());
-                        if !is_system_field
-                            && let Some(column) = batch.column_by_name(field_name)
-                            && !column.is_null(row_idx)
-                        {
-                            use crate::proto::proximadb_v1::sql_value::Value;
-                            let value = match field.data_type() {
-                                arrow_schema::DataType::Utf8 => column
-                                    .as_any()
-                                    .downcast_ref::<StringArray>()
-                                    .map(|a| Value::StringValue(a.value(row_idx).to_string())),
-                                arrow_schema::DataType::Int64 => column
-                                    .as_any()
-                                    .downcast_ref::<Int64Array>()
-                                    .map(|a| Value::Int64Value(a.value(row_idx))),
-                                arrow_schema::DataType::Float64 => column
-                                    .as_any()
-                                    .downcast_ref::<Float64Array>()
-                                    .map(|a| Value::NumberValue(a.value(row_idx))),
-                                arrow_schema::DataType::Boolean => column
-                                    .as_any()
-                                    .downcast_ref::<BooleanArray>()
-                                    .map(|a| Value::BoolValue(a.value(row_idx))),
-                                _ => None,
-                            };
-                            if let Some(value) = value {
-                                metadata_map.insert(
-                                    field_name.to_string(),
-                                    crate::proto::proximadb_v1::SqlValue { value: Some(value) },
-                                );
-                            }
-                        }
-                    }
-
-                    let record = VectorRecord {
-                        id: vector_id.to_string(),
-                        vector,
-                        metadata: metadata_map,
-                        timestamp: Some(timestamp),
-                        updated_at: Some(updated_at),
-                        expires_at,
-                        version: Some(version as u32),
-                        source,
-                    };
-
-                    // The shared newest-copy order (TD-ENGINE-MVCC-1 /
-                    // TD-MVCC-ORDER-1), the same one search uses. This was
-                    // version-first, so a version-2 live copy beat a later
-                    // version-0 tombstone, and get-by-id returned a record that
-                    // search hides.
-                    let key = proximadb_records::VersionKey {
-                        updated_at_ns: if updated_at != 0 {
-                            updated_at.saturating_mul(1_000_000)
-                        } else {
-                            timestamp.saturating_mul(1_000_000)
-                        },
-                        tombstone: expires_at == Some(0),
-                        version: u64::try_from(version).unwrap_or(0),
-                    };
-                    let is_better = match &best_match {
-                        Some((_, best_key)) => key.supersedes(best_key),
-                        None => true,
-                    };
-                    if is_better {
-                        best_match = Some((record, key));
-                    }
-                }
-            }
+            scan_nova_parquet_for_id(file_fs, file_path, vector_id, &mut best_match).await?;
         }
 
         let Some((record, ..)) = best_match else {
@@ -2222,6 +1998,434 @@ impl NovaEngine {
     }
 }
 
+/// Check whether `rg_meta`'s Parquet column statistics for `FIELD_ID` allow
+/// `vector_id` to exist in this row group. Fail-safe: returns `true` whenever
+/// the file's column order is not `UNSIGNED`, statistics are absent or
+/// deprecated (legacy signed `min`/`max`), or stats are non-ByteArray.
+fn row_group_may_contain_id(
+    file_metadata: &parquet::file::metadata::FileMetaData,
+    rg_meta: &parquet::file::metadata::RowGroupMetaData,
+    id_col_idx: Option<usize>,
+    vector_id: &str,
+) -> bool {
+    let Some(col_idx) = id_col_idx else {
+        return true;
+    };
+    if file_metadata.column_order(col_idx).sort_order() != parquet::basic::SortOrder::UNSIGNED {
+        return true;
+    }
+    let col_chunk = rg_meta.column(col_idx);
+    if col_chunk.column_descr().sort_order() != parquet::basic::SortOrder::UNSIGNED {
+        return true;
+    }
+    let Some(stats) = col_chunk.statistics() else {
+        return true;
+    };
+    if stats.is_min_max_deprecated()
+        || !matches!(stats, parquet::file::statistics::Statistics::ByteArray(_))
+    {
+        return true;
+    }
+    let target = vector_id.as_bytes();
+    if let Some(min_bytes) = stats.min_bytes_opt()
+        && target < min_bytes
+    {
+        return false;
+    }
+    if let Some(max_bytes) = stats.max_bytes_opt()
+        && target > max_bytes
+    {
+        return false;
+    }
+    true
+}
+
+/// Build a [`parquet::arrow::arrow_reader::RowSelection`] spanning the selected
+/// row groups so Phase 2 decodes only the matching rows.
+fn build_row_selection(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    matched_by_rg: &[(usize, Vec<usize>)],
+) -> parquet::arrow::arrow_reader::RowSelection {
+    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    for (rg_idx, local_rows) in matched_by_rg {
+        let rg_num_rows = metadata.row_group(*rg_idx).num_rows().max(0) as usize;
+        let mut cursor = 0usize;
+        for &row in local_rows {
+            if row > cursor {
+                selectors.push(RowSelector::skip(row - cursor));
+            }
+            if row >= cursor && row < rg_num_rows {
+                selectors.push(RowSelector::select(1));
+                cursor = row + 1;
+            }
+        }
+        if rg_num_rows > cursor {
+            selectors.push(RowSelector::skip(rg_num_rows - cursor));
+        }
+    }
+    RowSelection::from(selectors)
+}
+
+/// Extract all rows matching `vector_id` from a decoded NOVA Arrow batch and
+/// fold them into `best_match` under the canonical MVCC newest-copy order.
+fn extract_matching_records_from_batch(
+    batch: &arrow_array::RecordBatch,
+    vector_id: &str,
+    best_match: &mut Option<(VectorRecord, proximadb_records::VersionKey)>,
+) -> Result<()> {
+    use arrow_array::{
+        Array, BooleanArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
+        StringArray, StructArray, UInt32Array,
+    };
+
+    let id_array = batch
+        .column_by_name(FIELD_ID)
+        .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
+
+    for row_idx in 0..batch.num_rows() {
+        if id_array.is_null(row_idx) || id_array.value(row_idx) != vector_id {
+            continue;
+        }
+        let timestamp = batch
+            .column_by_name(FIELD_TIMESTAMP)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .filter(|a| !a.is_null(row_idx))
+            .map_or(0, |a| a.value(row_idx));
+        // NOVA's schema (schema_builder.rs) declares FIELD_VERSION
+        // as UInt32, NOT Int64 — unlike VIPER's own factory schema,
+        // which declares it Int8 (yet another VIPER unit/type
+        // inconsistency, out of scope here per TD-DSEFF-2).
+        let version: i64 = batch
+            .column_by_name(FIELD_VERSION)
+            .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+            .filter(|a| !a.is_null(row_idx))
+            .map_or(0, |a| a.value(row_idx) as i64);
+        let expires_at = batch
+            .column_by_name(FIELD_EXPIRES_AT)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .and_then(|a| {
+                if a.is_null(row_idx) {
+                    None
+                } else {
+                    Some(a.value(row_idx))
+                }
+            });
+
+        let vector_values = batch
+            .column_by_name(FIELD_VECTOR_FP32)
+            .and_then(|col| list_row_values(col, row_idx))
+            .ok_or_else(|| anyhow!("Missing or invalid 'vector_fp32' column"))?;
+        let vector_float_array = vector_values
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| anyhow!("Invalid vector values type"))?;
+        let vector: Vec<f32> = (0..vector_float_array.len())
+            .map(|i| vector_float_array.value(i))
+            .collect();
+
+        let updated_at = batch
+            .column_by_name(FIELD_UPDATED_AT)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .filter(|a| !a.is_null(row_idx))
+            .map_or(0, |a| a.value(row_idx));
+
+        let source = batch
+            .column_by_name(FIELD_SOURCE)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .filter(|a| !a.is_null(row_idx))
+            .map(|a| a.value(row_idx).to_string());
+
+        let mut metadata_map: HashMap<String, crate::proto::proximadb_v1::SqlValue> =
+            HashMap::new();
+        if let Some(extra_meta_col) = batch.column_by_name(FIELD_EXTRA_META) {
+            let (struct_array, range) = if let Some(map_array) =
+                extra_meta_col.as_any().downcast_ref::<MapArray>()
+                && !map_array.is_null(row_idx)
+            {
+                let start = map_array.value_offsets()[row_idx] as usize;
+                let end = map_array.value_offsets()[row_idx + 1] as usize;
+                (Some(map_array.entries().clone()), start..end)
+            } else if let Some(list_array) = extra_meta_col.as_any().downcast_ref::<ListArray>()
+                && !list_array.is_null(row_idx)
+            {
+                let values = list_array.value(row_idx);
+                let len = values.len();
+                (
+                    values.as_any().downcast_ref::<StructArray>().cloned(),
+                    0..len,
+                )
+            } else {
+                (None, 0..0)
+            };
+
+            if let Some(struct_array) = struct_array
+                && let (Some(key_array), Some(value_array)) = (
+                    struct_array
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>(),
+                    struct_array
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<StringArray>(),
+                )
+            {
+                for kv_idx in range {
+                    if !struct_array.is_null(kv_idx)
+                        && !key_array.is_null(kv_idx)
+                        && !value_array.is_null(kv_idx)
+                    {
+                        metadata_map.insert(
+                            key_array.value(kv_idx).to_string(),
+                            crate::proto::proximadb_v1::SqlValue {
+                                value: Some(
+                                    crate::proto::proximadb_v1::sql_value::Value::StringValue(
+                                        value_array.value(kv_idx).to_string(),
+                                    ),
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for field in batch.schema().fields() {
+            let field_name = field.name();
+            let is_system_field = matches!(
+                field_name.as_str(),
+                FIELD_ID
+                    | FIELD_COLLECTION_ID
+                    | FIELD_ROW_GROUP_OFFSET
+                    | FIELD_ROW_INDEX
+                    | FIELD_VECTOR_FP32
+                    | FIELD_TIMESTAMP
+                    | "created_at"
+                    | FIELD_UPDATED_AT
+                    | FIELD_VERSION
+                    | FIELD_EXPIRES_AT
+                    | FIELD_SOURCE
+                    | FIELD_EXTRA_META
+                    | FIELD_IS_DELETED
+                    | FIELD_SCHEMA_VERSION
+            ) || QUANTIZATION_COLUMNS.contains(&field_name.as_str());
+            if !is_system_field
+                && let Some(column) = batch.column_by_name(field_name)
+                && !column.is_null(row_idx)
+            {
+                use crate::proto::proximadb_v1::sql_value::Value;
+                let value = match field.data_type() {
+                    arrow_schema::DataType::Utf8 => column
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .map(|a| Value::StringValue(a.value(row_idx).to_string())),
+                    arrow_schema::DataType::Int64 => column
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .map(|a| Value::Int64Value(a.value(row_idx))),
+                    arrow_schema::DataType::Float64 => column
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .map(|a| Value::NumberValue(a.value(row_idx))),
+                    arrow_schema::DataType::Boolean => column
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .map(|a| Value::BoolValue(a.value(row_idx))),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    metadata_map.insert(
+                        field_name.to_string(),
+                        crate::proto::proximadb_v1::SqlValue { value: Some(value) },
+                    );
+                }
+            }
+        }
+
+        let record = VectorRecord {
+            id: vector_id.to_string(),
+            vector,
+            metadata: metadata_map,
+            timestamp: Some(timestamp),
+            updated_at: Some(updated_at),
+            expires_at,
+            version: Some(version as u32),
+            source,
+        };
+
+        // The shared newest-copy order (TD-ENGINE-MVCC-1 /
+        // TD-MVCC-ORDER-1), the same one search uses. This was
+        // version-first, so a version-2 live copy beat a later
+        // version-0 tombstone, and get-by-id returned a record that
+        // search hides.
+        let key = proximadb_records::VersionKey {
+            updated_at_ns: if updated_at != 0 {
+                updated_at.saturating_mul(1_000_000)
+            } else {
+                timestamp.saturating_mul(1_000_000)
+            },
+            tombstone: expires_at == Some(0),
+            version: u64::try_from(version).unwrap_or(0),
+        };
+        let is_better = match &best_match {
+            Some((_, best_key)) => key.supersedes(best_key),
+            None => true,
+        };
+        if is_better {
+            *best_match = Some((record, key));
+        }
+    }
+
+    Ok(())
+}
+
+/// Footer-first, ranged point-read over a single NOVA Parquet file:
+///
+/// 1. Reads only the Parquet footer via [`FileSystemParquetReader`].
+/// 2. Prunes row groups whose `"id"` column statistics exclude `vector_id`.
+/// 3. Phase 1: reads only the projected `"id"` column of surviving row groups
+///    to locate matching `(row_group, local_row)` coordinates without decoding
+///    heavy `vector_fp32` buffers.
+/// 4. Phase 2: decodes only matching row groups and rows (via `RowSelection`)
+///    and folds them into `best_match` under the canonical MVCC order.
+async fn scan_nova_parquet_for_id(
+    file_fs: Arc<dyn proximadb_storage_filesystem_types::FileSystem>,
+    file_path: &str,
+    vector_id: &str,
+    best_match: &mut Option<(VectorRecord, proximadb_records::VersionKey)>,
+) -> Result<()> {
+    use arrow_array::{Array, StringArray};
+    use futures::StreamExt;
+    use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+
+    let mut reader =
+        crate::storage::persistence::filesystem::parquet_async_reader::FileSystemParquetReader::new(
+            file_fs, file_path,
+        );
+    let metadata = reader.load_metadata(None).await.map_err(|e| {
+        anyhow!(
+            "NOVA point read for '{}' could not read candidate file '{}': {}",
+            vector_id,
+            file_path,
+            e
+        )
+    })?;
+
+    if metadata.num_row_groups() == 0 {
+        return Ok(());
+    }
+
+    let id_col_idx = metadata
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|col| col.path().parts() == [FIELD_ID]);
+    if id_col_idx.is_none() {
+        return Err(anyhow!("Missing or invalid 'id' column"));
+    }
+
+    let file_metadata = metadata.file_metadata();
+    let candidate_row_groups: Vec<usize> = metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| row_group_may_contain_id(file_metadata, rg, id_col_idx, vector_id))
+        .map(|(rg_idx, _)| rg_idx)
+        .collect();
+    if candidate_row_groups.is_empty() {
+        return Ok(());
+    }
+
+    // Phase 1: project ONLY the "id" column over surviving row groups so heavy
+    // float vectors are never fetched for row groups that don't contain `vector_id`.
+    let id_builder = ParquetRecordBatchStreamBuilder::new(reader.clone())
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "NOVA point read for '{}' could not decode candidate file '{}': {}",
+                vector_id,
+                file_path,
+                e
+            )
+        })?;
+    let id_mask = ProjectionMask::columns(id_builder.parquet_schema(), [FIELD_ID]);
+    let mut id_stream = id_builder
+        .with_row_groups(candidate_row_groups.clone())
+        .with_projection(id_mask)
+        .build()?;
+
+    let mut rg_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(candidate_row_groups.len());
+    let mut offset = 0usize;
+    for &rg_idx in &candidate_row_groups {
+        let count = metadata.row_group(rg_idx).num_rows().max(0) as usize;
+        rg_ranges.push((rg_idx, offset, offset + count));
+        offset += count;
+    }
+
+    let mut matched_by_rg: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut global_row = 0usize;
+    let mut rg_cursor = 0usize;
+
+    while let Some(batch_res) = id_stream.next().await {
+        let batch = batch_res?;
+        let id_array = batch
+            .column_by_name(FIELD_ID)
+            .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
+        for row_idx in 0..batch.num_rows() {
+            let row_pos = global_row + row_idx;
+            if !id_array.is_null(row_idx) && id_array.value(row_idx) == vector_id {
+                while rg_cursor < rg_ranges.len() && row_pos >= rg_ranges[rg_cursor].2 {
+                    rg_cursor += 1;
+                }
+                if let Some(&(rg_idx, rg_start, _)) = rg_ranges.get(rg_cursor) {
+                    let local_row = row_pos - rg_start;
+                    if let Some((last_rg, rows)) = matched_by_rg.last_mut()
+                        && *last_rg == rg_idx
+                    {
+                        rows.push(local_row);
+                    } else {
+                        matched_by_rg.push((rg_idx, vec![local_row]));
+                    }
+                }
+            }
+        }
+        global_row += batch.num_rows();
+    }
+
+    if matched_by_rg.is_empty() {
+        return Ok(());
+    }
+
+    // Phase 2: fetch and decode ONLY the matching row groups and row indices.
+    let matched_row_groups: Vec<usize> = matched_by_rg.iter().map(|(rg_idx, _)| *rg_idx).collect();
+    let row_selection = build_row_selection(&metadata, &matched_by_rg);
+    let full_builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "NOVA point read for '{}' could not decode candidate file '{}': {}",
+                vector_id,
+                file_path,
+                e
+            )
+        })?;
+    let mut full_stream = full_builder
+        .with_row_groups(matched_row_groups)
+        .with_row_selection(row_selection)
+        .build()?;
+
+    while let Some(batch_res) = full_stream.next().await {
+        let batch = batch_res?;
+        extract_matching_records_from_batch(&batch, vector_id, best_match)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,5 +2447,408 @@ mod tests {
         assert!(engine.supports_feature("predicate_pushdown"));
         assert!(engine.supports_feature("projection"));
         assert!(!engine.supports_feature("unknown_feature"));
+    }
+
+    struct NovaTestRow {
+        id: String,
+        vector: Vec<f32>,
+        timestamp_ms: i64,
+        updated_at_ms: i64,
+        version: u32,
+        expires_at_ms: Option<i64>,
+    }
+
+    fn write_nova_parquet_with_row_groups(
+        path: &std::path::Path,
+        rows: &[NovaTestRow],
+        max_rows_per_group: usize,
+    ) -> u64 {
+        use arrow_array::builder::{Float32Builder, ListBuilder};
+        use arrow_array::{Int64Array, RecordBatch, StringArray, UInt32Array};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(FIELD_ID, DataType::Utf8, false),
+            Field::new(
+                FIELD_VECTOR_FP32,
+                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+                false,
+            ),
+            Field::new(FIELD_TIMESTAMP, DataType::Int64, false),
+            Field::new(FIELD_UPDATED_AT, DataType::Int64, false),
+            Field::new(FIELD_VERSION, DataType::UInt32, false),
+            Field::new(FIELD_EXPIRES_AT, DataType::Int64, true),
+        ]));
+
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(max_rows_per_group))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+
+        for chunk in rows.chunks(max_rows_per_group) {
+            let ids = StringArray::from_iter_values(chunk.iter().map(|r| r.id.as_str()));
+            let mut list_builder = ListBuilder::new(Float32Builder::new());
+            for row in chunk {
+                for &v in &row.vector {
+                    list_builder.values().append_value(v);
+                }
+                list_builder.append(true);
+            }
+            let vectors = list_builder.finish();
+            let timestamps = Int64Array::from_iter_values(chunk.iter().map(|r| r.timestamp_ms));
+            let updated_ats = Int64Array::from_iter_values(chunk.iter().map(|r| r.updated_at_ms));
+            let versions = UInt32Array::from_iter_values(chunk.iter().map(|r| r.version));
+            let expires_ats = Int64Array::from_iter(chunk.iter().map(|r| r.expires_at_ms));
+
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(ids),
+                    Arc::new(vectors),
+                    Arc::new(timestamps),
+                    Arc::new(updated_ats),
+                    Arc::new(versions),
+                    Arc::new(expires_ats),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn vector_by_id_ranged_read_prunes_row_groups_and_reads_far_less_than_file_size() {
+        use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+        use proximadb_storage_filesystem_types::FileSystem;
+        use proximadb_storage_filesystem_types::counting::{CountingFileSystem, GetCounters};
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parquet_path = tmp.path().join("multi_rg.parquet");
+        let path_str = parquet_path.to_string_lossy().to_string();
+
+        // 10 row groups x 20 rows each, 512-dim distinct float vectors (~400 KB uncompressed).
+        let dim = 512usize;
+        let mut rows = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let vector: Vec<f32> = (0..dim).map(|d| (i * dim + d) as f32 * 0.001).collect();
+            rows.push(NovaTestRow {
+                id: format!("vec_{i:04}"),
+                vector,
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: None,
+            });
+        }
+        let file_size = write_nova_parquet_with_row_groups(&parquet_path, &rows, 20);
+        assert!(file_size > 200_000, "test file should be multi-hundred-KB");
+
+        let local: Arc<dyn FileSystem> =
+            Arc::new(LocalFileSystem::new(LocalConfig::default()).await.unwrap());
+        let counters = Arc::new(GetCounters::default());
+        let counting_fs: Arc<dyn FileSystem> =
+            Arc::new(CountingFileSystem::new(local, counters.clone()));
+
+        // Case 1: target in row group 7 (vec_0145) — only footer + RG 7 should be read.
+        let mut best_match = None;
+        scan_nova_parquet_for_id(counting_fs.clone(), &path_str, "vec_0145", &mut best_match)
+            .await
+            .unwrap();
+        let (record, _) = best_match.expect("vec_0145 must be found");
+        assert_eq!(record.id, "vec_0145");
+        assert_eq!(record.vector.len(), dim);
+        assert!((record.vector[0] - (145 * dim) as f32 * 0.001).abs() < 1e-5);
+        assert_eq!(
+            counters.full_reads.load(Ordering::Relaxed),
+            0,
+            "ranged point read must never issue full-file reads"
+        );
+        let hit_bytes = counters.bytes_read.load(Ordering::Relaxed);
+        assert!(
+            hit_bytes < file_size / 3,
+            "expected bytes read ({hit_bytes}) << file size ({file_size}) when 9 of 10 row groups are pruned"
+        );
+
+        // Case 2: target outside every row group's [min, max] — zero column chunks read.
+        counters.reset();
+        let mut missing_match = None;
+        scan_nova_parquet_for_id(
+            counting_fs.clone(),
+            &path_str,
+            "vec_9999",
+            &mut missing_match,
+        )
+        .await
+        .unwrap();
+        assert!(missing_match.is_none());
+        assert_eq!(counters.full_reads.load(Ordering::Relaxed), 0);
+        let pruned_bytes = counters.bytes_read.load(Ordering::Relaxed);
+        assert!(
+            pruned_bytes < file_size / 5,
+            "fully pruned miss ({pruned_bytes}) should read only the footer, not row groups ({file_size})"
+        );
+
+        // Case 3: target inside RG 5's [min, max] ("vec_0105_absent") — Phase 1 reads
+        // only the "id" column and skips Phase 2 heavy vector decode completely.
+        counters.reset();
+        let mut in_range_miss = None;
+        scan_nova_parquet_for_id(
+            counting_fs,
+            &path_str,
+            "vec_0105_absent",
+            &mut in_range_miss,
+        )
+        .await
+        .unwrap();
+        assert!(in_range_miss.is_none());
+        assert_eq!(counters.full_reads.load(Ordering::Relaxed), 0);
+        let id_only_bytes = counters.bytes_read.load(Ordering::Relaxed);
+        assert!(
+            id_only_bytes < hit_bytes,
+            "in-range miss ({id_only_bytes}) must avoid decoding vector_fp32 (hit read {hit_bytes} bytes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_by_id_ranged_read_preserves_mvcc_tombstone_and_ttl() {
+        let _ = proximadb_hardware::hardware_capabilities();
+        let engine = NovaEngine::new().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let collection_id = "ranged_mvcc_coll";
+        let data_dir = tmp.path().join(collection_id).join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let past_ms = now_ms - 3_600_000;
+        let future_ms = now_ms + 3_600_000;
+
+        // File 1: older versions across multiple row groups.
+        let file1_rows = vec![
+            NovaTestRow {
+                id: "aaa_filler".into(),
+                vector: vec![0.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: None,
+            },
+            NovaTestRow {
+                id: "live_updated".into(),
+                vector: vec![1.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: None,
+            },
+            NovaTestRow {
+                id: "tombstoned_id".into(),
+                vector: vec![3.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: None,
+            },
+            NovaTestRow {
+                id: "ttl_expired".into(),
+                vector: vec![4.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: Some(past_ms),
+            },
+            NovaTestRow {
+                id: "ttl_live".into(),
+                vector: vec![5.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 1_000,
+                version: 1,
+                expires_at_ms: Some(future_ms),
+            },
+        ];
+        write_nova_parquet_with_row_groups(&data_dir.join("seg_0001.parquet"), &file1_rows, 2);
+
+        // File 2: newer update for live_updated + newer tombstone for tombstoned_id.
+        let file2_rows = vec![
+            NovaTestRow {
+                id: "bbb_filler".into(),
+                vector: vec![0.0; 8],
+                timestamp_ms: 2_000,
+                updated_at_ms: 2_000,
+                version: 1,
+                expires_at_ms: None,
+            },
+            NovaTestRow {
+                id: "live_updated".into(),
+                vector: vec![2.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 2_000,
+                version: 2,
+                expires_at_ms: None,
+            },
+            NovaTestRow {
+                id: "tombstoned_id".into(),
+                vector: vec![0.0; 8],
+                timestamp_ms: 1_000,
+                updated_at_ms: 2_000,
+                version: 0, // newer updated_at tombstone must still shadow v1 live copy
+                expires_at_ms: Some(0),
+            },
+        ];
+        write_nova_parquet_with_row_groups(&data_dir.join("seg_0002.parquet"), &file2_rows, 2);
+
+        let base = tmp.path().to_string_lossy().to_string();
+
+        // Updated record returns newer MVCC winner (v2, vector [2.0; 8]).
+        let updated = engine
+            .vector_by_id(collection_id, &base, "live_updated")
+            .await
+            .unwrap()
+            .expect("live_updated must be returned");
+        assert_eq!(updated.record_version, 2);
+        assert_eq!(updated.embeddings[0].values.to_fp32_owned(), vec![2.0; 8]);
+
+        // Newer tombstone shadows older live record across files.
+        assert!(
+            engine
+                .vector_by_id(collection_id, &base, "tombstoned_id")
+                .await
+                .unwrap()
+                .is_none(),
+            "tombstone must shadow older live record"
+        );
+
+        // TTL-expired record is filtered post-MVCC.
+        assert!(
+            engine
+                .vector_by_id(collection_id, &base, "ttl_expired")
+                .await
+                .unwrap()
+                .is_none(),
+            "expired record must be filtered"
+        );
+
+        // Future TTL record is returned.
+        let live = engine
+            .vector_by_id(collection_id, &base, "ttl_live")
+            .await
+            .unwrap()
+            .expect("future-TTL record must be returned");
+        assert_eq!(live.embeddings[0].values.to_fp32_owned(), vec![5.0; 8]);
+    }
+
+    #[test]
+    fn row_group_pruning_fails_safe_on_undefined_column_order_and_deprecated_stats() {
+        use parquet::basic::{
+            ColumnOrder, ConvertedType, Repetition, SortOrder, Type as PhysicalType,
+        };
+        use parquet::data_type::ByteArray;
+        use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+        use parquet::file::statistics::{Statistics, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let id_field = Arc::new(
+            Type::primitive_type_builder(FIELD_ID, PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .with_converted_type(ConvertedType::UTF8)
+                .build()
+                .unwrap(),
+        );
+        let root = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![id_field])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(root));
+
+        let build_rg = |stats: Statistics| -> RowGroupMetaData {
+            let col_chunk = ColumnChunkMetaData::builder(schema_descr.column(0))
+                .set_statistics(stats)
+                .build()
+                .unwrap();
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_column_metadata(vec![col_chunk])
+                .set_num_rows(10)
+                .set_total_byte_size(128)
+                .build()
+                .unwrap()
+        };
+
+        let modern_stats = Statistics::ByteArray(ValueStatistics::new(
+            Some(ByteArray::from("bbb")),
+            Some(ByteArray::from("ddd")),
+            None,
+            Some(0),
+            false,
+        ));
+        let deprecated_stats = Statistics::ByteArray(ValueStatistics::new(
+            Some(ByteArray::from("bbb")),
+            Some(ByteArray::from("ddd")),
+            None,
+            Some(0),
+            true,
+        ));
+
+        let modern_rg = build_rg(modern_stats);
+        let deprecated_rg = build_rg(deprecated_stats);
+
+        // Case 1: legacy file with no column_orders (ColumnOrder::UNDEFINED -> SIGNED).
+        // Must NEVER prune even when target is outside [min, max] (e.g. non-ASCII UTF-8).
+        let legacy_file_meta = FileMetaData::new(1, 10, None, None, schema_descr.clone(), None);
+        assert!(
+            row_group_may_contain_id(&legacy_file_meta, &modern_rg, Some(0), "é_utf8"),
+            "UNDEFINED column_order must fail-safe and keep row group"
+        );
+        assert!(
+            row_group_may_contain_id(&legacy_file_meta, &modern_rg, Some(0), "aaa"),
+            "UNDEFINED column_order must fail-safe and keep row group"
+        );
+
+        // Case 2: modern UNSIGNED column_order, but deprecated min/max statistics.
+        let unsigned_file_meta = FileMetaData::new(
+            2,
+            10,
+            None,
+            None,
+            schema_descr,
+            Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)]),
+        );
+        assert!(
+            row_group_may_contain_id(&unsigned_file_meta, &deprecated_rg, Some(0), "é_utf8"),
+            "deprecated min/max statistics must fail-safe and keep row group"
+        );
+        assert!(
+            row_group_may_contain_id(&unsigned_file_meta, &deprecated_rg, Some(0), "aaa"),
+            "deprecated min/max statistics must fail-safe and keep row group"
+        );
+
+        // Case 3: modern UNSIGNED column_order + non-deprecated stats prunes out-of-range IDs.
+        assert!(!row_group_may_contain_id(
+            &unsigned_file_meta,
+            &modern_rg,
+            Some(0),
+            "aaa"
+        ));
+        assert!(!row_group_may_contain_id(
+            &unsigned_file_meta,
+            &modern_rg,
+            Some(0),
+            "é_utf8"
+        ));
+        assert!(row_group_may_contain_id(
+            &unsigned_file_meta,
+            &modern_rg,
+            Some(0),
+            "ccc"
+        ));
     }
 }
