@@ -1802,6 +1802,22 @@ mod tests {
         }
     }
 
+    /// An integer literal is int4 when it fits, int8 when it fits that, and
+    /// numeric otherwise; a negative literal is typed by its negated value
+    /// (PostgreSQL 14.25, `make_const` and the grammar's `doNegate`).
+    #[test]
+    fn an_integer_literal_is_as_wide_as_its_value() {
+        check(&[
+            ("SELECT $1 + 2147483647", &[23]),
+            ("SELECT $1 + 2147483648", &[20]),
+            ("SELECT $1 + 5000000000", &[20]),
+            ("SELECT $1 + 99999999999999999999", &[1700]),
+            ("SELECT $1 = -2147483648", &[23]),
+            ("SELECT $1 + -5000000000", &[20]),
+            ("SELECT $1 IN (1, 5000000000)", &[20]),
+        ]);
+    }
+
     #[test]
     fn a_cast_and_a_bare_target_entry() {
         check(&[
