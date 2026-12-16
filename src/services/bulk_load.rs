@@ -158,7 +158,7 @@ impl BulkLoader {
 
         // Phase 2F-b activation: try the engine-specific LSM-bypass
         // path first. Engines that ship `ingest_sorted_segment`
-        // overrides (NOVA so far; SST/RAPTOR/CHRONO/SEQUOIA as
+        // overrides (NOVA so far; SST/RAPTOR as
         // they migrate) write a single SST/Parquet file directly,
         // skipping WAL+memtable for ~30% storage-layer savings on top
         // of the inference-layer batching. Engines without an override

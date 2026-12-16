@@ -6550,7 +6550,6 @@ dependencies = [
  "proximadb-distance-types",
  "proximadb-document",
  "proximadb-document-compression",
- "proximadb-document-geo-index",
  "proximadb-document-query",
  "proximadb-embedded-common",
  "proximadb-embedding",
@@ -6559,10 +6558,7 @@ dependencies = [
  "proximadb-filter-expression",
  "proximadb-filterable-metadata",
  "proximadb-functions",
- "proximadb-geo-queries",
- "proximadb-geo-spatial-index",
- "proximadb-geo-types",
- "proximadb-geohash",
+ "proximadb-geo",
  "proximadb-graph",
  "proximadb-graph-engine-traits",
  "proximadb-graph-model",
@@ -7161,13 +7157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-document-geo-index"
-version = "0.7.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
 name = "proximadb-document-query"
 version = "0.7.0"
 dependencies = [
@@ -7358,34 +7347,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-geo-queries"
+name = "proximadb-geo"
 version = "0.7.0"
 dependencies = [
- "proximadb-geo-types",
+ "anyhow",
  "serde",
-]
-
-[[package]]
-name = "proximadb-geo-spatial-index"
-version = "0.7.0"
-dependencies = [
- "proximadb-geo-queries",
- "proximadb-geo-types",
- "proximadb-geohash",
-]
-
-[[package]]
-name = "proximadb-geo-types"
-version = "0.7.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "proximadb-geohash"
-version = "0.7.0"
-dependencies = [
- "proximadb-geo-types",
 ]
 
 [[package]]

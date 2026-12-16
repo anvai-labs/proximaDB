@@ -1,18 +1,19 @@
 [package]
-name = "proximadb-geo-types"
+name = "proximadb-geo"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Geospatial type definitions (GeoPoint, GeoBoundingBox, GeoCircle, GeoPolygon, GeoDistanceUnit) — extracted from root index/geo (TD-DECOMP-59)"
+description = "Geospatial types, geohash encoding, query builders, spatial index, and document geo index"
 
 [lib]
-name = "proximadb_geo_types"
+name = "proximadb_geo"
 path = "src/lib.rs"
 
 [dependencies]
+anyhow = { workspace = true }
 serde = { workspace = true }
 
 [lints]

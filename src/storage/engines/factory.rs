@@ -1032,17 +1032,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_sequoia_engine() {
-        // Sequoia is not yet in the proto enum, so we create it directly
-        use super::super::sequoia::SequoiaEngine;
-        let engine = SequoiaEngine::new();
-        assert_eq!(
-            crate::storage::traits::UnifiedStorageFormat::engine_name(&engine),
-            "sequoia"
-        );
-    }
-
-    #[tokio::test]
     async fn test_create_tst_engine() {
         let engine = StorageEngineFactory::create_tst_async()
             .await
