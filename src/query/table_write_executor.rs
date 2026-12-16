@@ -430,7 +430,7 @@ impl TableWriteExecutor for NativeTableWriteExecutor {
                 ));
             }
             if !result.record_ids.is_empty() {
-                crate::services::dml::legacy_replay::record_applied_write();
+                crate::services::dml::legacy_replay::record_possible_durable_write();
             }
             rows_written += result.record_ids.len() as u64;
         }
@@ -895,6 +895,9 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
                 })?;
                 let tenant_id = request.tenant_context.map(|tc| tc.tenant_id.as_str());
                 crate::services::dml::legacy_replay::begin_write(&request.target_schema.name)?;
+                // An uploaded part can be adopted by a later first publish.
+                // The storage response can fail after the object was stored.
+                crate::services::dml::legacy_replay::record_possible_durable_write();
                 bridge
                     .write_records_to_parquet(&path, &batch, tenant_id)
                     .await
@@ -929,7 +932,7 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
                 ));
             }
             if !result.record_ids.is_empty() {
-                crate::services::dml::legacy_replay::record_applied_write();
+                crate::services::dml::legacy_replay::record_possible_durable_write();
             }
             rows_written += result.record_ids.len() as u64;
         }

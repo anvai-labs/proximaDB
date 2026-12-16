@@ -1,6 +1,7 @@
 //! Complete legacy replay once the statement can have durable effects.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,8 +49,35 @@ pub(crate) fn begin_write(table: &str) -> Result<()> {
         .unwrap_or(Ok(()))
 }
 
-pub(crate) fn record_applied_write() {
-    let _ = REPLAY_WRITES.try_with(|writes| writes.record_applied_write());
+pub(crate) fn record_possible_durable_write() {
+    let _ = REPLAY_WRITES.try_with(|writes| writes.record_possible_durable_write());
+}
+
+pub(super) fn active() -> bool {
+    REPLAY_WRITES.try_with(|_| ()).is_ok()
+}
+
+// Both the replay and a lease acquisition it might abandon must finish under
+// the caller's request attribution after handing ownership to another task.
+pub(super) fn spawn_in_request_scope<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let request_id = current_request_id();
+    let trace = io_trace::current_handle();
+    tokio::spawn(async move {
+        let execution = async {
+            match trace {
+                Some(trace) => io_trace::scope_with_handle(trace, future).await,
+                None => future.await,
+            }
+        };
+        match request_id {
+            Some(id) => REQUEST_ID.scope(id, execution).await,
+            None => execution.await,
+        }
+    })
 }
 
 impl ReplayWrites {
@@ -88,7 +116,7 @@ impl ReplayWrites {
         }
     }
 
-    fn record_applied_write(&self) {
+    fn record_possible_durable_write(&self) {
         if let ReplayState::Writing { applied, .. } = &mut *self.state.lock() {
             *applied = true;
         }
@@ -102,7 +130,7 @@ impl ReplayWrites {
         result.map_err(|error| {
             if applied_write && !crate::services::atomic_txn::is_commit_outcome_unknown(&error) {
                 CommitOutcomeUnknown(format!(
-                    "legacy replay failed after an earlier write in the statement applied: {error:#}"
+                    "legacy replay failed after a write in this statement may have applied: {error:#}"
                 )).into()
             } else {
                 error
@@ -128,24 +156,20 @@ fn statement_timeout() -> anyhow::Error {
     anyhow!("canceling statement due to statement timeout (transaction replay)")
 }
 
-async fn await_replay<T>(
-    mut task: JoinHandle<Result<T>>,
+async fn run_with_deadline<T>(
+    future: impl Future<Output = Result<T>>,
     writes: &ReplayWrites,
-    deadline: Option<Instant>,
 ) -> Result<T> {
-    let outcome = match deadline {
-        Some(deadline) => match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(outcome) => outcome,
-            Err(_) if writes.cancel_before_writing() => {
-                // Let preflight finish lease handoff and unwind under its
-                // guards. Its write gate is closed even if the client leaves.
-                return Err(statement_timeout());
-            }
-            Err(_) => task.await,
-        },
-        None => task.await,
-    };
-    outcome.map_err(|error| CommitOutcomeUnknown(error.to_string()))?
+    if let Some(deadline) = writes.deadline {
+        tokio::pin!(future);
+        match tokio::time::timeout_at(deadline, &mut future).await {
+            Ok(result) => result,
+            Err(_) if writes.cancel_before_writing() => Err(statement_timeout()),
+            Err(_) => future.await,
+        }
+    } else {
+        future.await
+    }
 }
 
 impl DmlService {
@@ -165,37 +189,31 @@ impl DmlService {
             ..ReplayWrites::default()
         });
         let service = self.clone();
-        let task_writes = writes.clone();
-        let request_id = current_request_id();
-        let trace = io_trace::current_handle();
-        let task = tokio::spawn(async move {
-            let execution = REPLAY_WRITES.scope(task_writes.clone(), async {
-                let result = AssertUnwindSafe(service.execute_scoped(statement, tenant.as_ref()))
-                    .catch_unwind()
-                    .await;
+        let task = spawn_in_request_scope(async move {
+            REPLAY_WRITES
+                .scope(writes.clone(), async {
+                    let run = run_with_deadline(
+                        service.execute_scoped(statement, tenant.as_ref()),
+                        &writes,
+                    );
+                    let result = AssertUnwindSafe(run).catch_unwind().await;
 
-                // Include cascade children even when a later mutation is
-                // refused or an earlier mutation may have landed.
-                if let Some(cache) = enabled_olap_cache_coordinator() {
-                    task_writes.invalidate(&cache, &cache_tenant).await;
-                }
-                let result = result.map_err(|_| {
-                    CommitOutcomeUnknown("the legacy transaction replay task panicked".to_owned())
-                })?;
-                task_writes.report_result(result)
-            });
-            let execution = async {
-                match trace {
-                    Some(trace) => io_trace::scope_with_handle(trace, execution).await,
-                    None => execution.await,
-                }
-            };
-            match request_id {
-                Some(id) => REQUEST_ID.scope(id, execution).await,
-                None => execution.await,
-            }
+                    // Include cascade children even when a later mutation is
+                    // refused or an earlier mutation may have landed.
+                    if let Some(cache) = enabled_olap_cache_coordinator() {
+                        writes.invalidate(&cache, &cache_tenant).await;
+                    }
+                    let result = result.map_err(|_| {
+                        CommitOutcomeUnknown(
+                            "the legacy transaction replay task panicked".to_owned(),
+                        )
+                    })?;
+                    writes.report_result(result)
+                })
+                .await
         });
-        await_replay(task, &writes, deadline).await
+        task.await
+            .map_err(|error| CommitOutcomeUnknown(error.to_string()))?
     }
 }
 
@@ -206,23 +224,15 @@ mod tests {
 
     #[tokio::test]
     async fn replay_timeout_cancels_preflight_before_any_write() {
-        let writes = Arc::new(ReplayWrites::default());
-        let release = Arc::new(Notify::new());
-        let task_release = release.clone();
-        let task_writes = writes.clone();
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let pending = tokio::spawn(async move {
-            task_release.notified().await;
-            let result = task_writes.begin("parent");
-            let _ = result_tx.send(result);
-            Ok(())
-        });
-        let error = await_replay(pending, &writes, Some(Instant::now()))
+        let writes = ReplayWrites {
+            deadline: Some(Instant::now()),
+            ..ReplayWrites::default()
+        };
+        let error = run_with_deadline(std::future::pending::<Result<()>>(), &writes)
             .await
             .expect_err("preflight should time out");
         assert!(error.to_string().contains("statement timeout"));
-        release.notify_one();
-        assert!(result_rx.await.expect("owned preflight completed").is_err());
+        assert!(writes.begin("parent").is_err());
         assert!(writes.attempted_tables().is_empty());
     }
 
@@ -247,7 +257,7 @@ mod tests {
                 .unwrap_err()
                 .is::<CommitOutcomeUnknown>()
         );
-        writes.record_applied_write();
+        writes.record_possible_durable_write();
         writes.begin("parent")?;
         assert!(
             writes
@@ -306,19 +316,16 @@ mod tests {
 
     #[tokio::test]
     async fn replay_timeout_joins_a_started_write_and_keeps_child_effects() {
-        let writes = Arc::new(ReplayWrites::default());
-        let finish_write = Arc::new(Notify::new());
-        let task_writes = writes.clone();
-        let task_finish = finish_write.clone();
-        let task = tokio::spawn(async move {
-            task_finish.notified().await;
-            task_writes.begin("child")?;
-            task_writes.begin("parent")?;
-            Err::<(), _>(CommitOutcomeUnknown("lost authority after apply".to_owned()).into())
-        });
-
+        let mut writes = ReplayWrites::default();
+        let finish_write = Notify::new();
         writes.begin("child").expect("child became durable");
-        let replay = await_replay(task, &writes, Some(Instant::now()));
+        writes.deadline = Some(Instant::now());
+        let work = async {
+            finish_write.notified().await;
+            writes.begin("parent")?;
+            Err::<(), _>(CommitOutcomeUnknown("lost authority after apply".to_owned()).into())
+        };
+        let replay = run_with_deadline(work, &writes);
         tokio::pin!(replay);
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut replay)

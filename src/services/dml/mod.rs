@@ -1919,7 +1919,7 @@ impl DmlService {
             .write_mutations(table_schema, mutations, tenant_context)
             .await?;
         if result.success && !result.record_ids.is_empty() {
-            legacy_replay::record_applied_write();
+            legacy_replay::record_possible_durable_write();
         }
         Ok(result)
     }
@@ -2021,15 +2021,35 @@ impl DmlService {
             table_name: table_id.name.clone(),
         };
 
-        let guard = lock_service
-            .acquire_dml_lock_guard_with_clock(
-                tenant_id,
-                Some(namespace_id.as_str()),
-                scope,
-                intent,
-                Self::now_unix_ms,
-            )
-            .await;
+        let guard = if legacy_replay::active() {
+            // A replay deadline can drop this wait. Keep the durable lease
+            // acquisition owned through registration and guard construction.
+            // A completed guard with no waiting caller releases on drop.
+            let lock_service = lock_service.clone();
+            let tenant_id = tenant_id.to_string();
+            legacy_replay::spawn_in_request_scope(async move {
+                lock_service
+                    .acquire_dml_lock_guard_with_clock(
+                        &tenant_id,
+                        Some(namespace_id.as_str()),
+                        scope,
+                        intent,
+                        Self::now_unix_ms,
+                    )
+                    .await
+            })
+            .await?
+        } else {
+            lock_service
+                .acquire_dml_lock_guard_with_clock(
+                    tenant_id,
+                    Some(namespace_id.as_str()),
+                    scope,
+                    intent,
+                    Self::now_unix_ms,
+                )
+                .await
+        };
         match guard {
             Ok(g) => Ok(Some(g)),
             Err(e) => {
