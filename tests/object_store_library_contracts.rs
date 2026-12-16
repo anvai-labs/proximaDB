@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use proximadb::services::record_spill::SPILL_MAX_RESIDENT_ENV;
 use proximadb::services::spill_placement::{
-    PLACEMENT_MARKER, SPILL_ADOPT_ENV, SPILL_URL_ENV, SpillTarget, canonical_spill_url,
-    resolve_spill_target,
+    PLACEMENT_MARKER, SPILL_ADOPT_ENV, SPILL_URL_ENV, SpillPlacementRefused, SpillTarget,
+    canonical_spill_url, resolve_spill_target,
 };
 use proximadb::services::{DirectWalTableRecordStore, MemoryTableWalAppender, TableRecordStore};
 use proximadb::storage::engines::sst::core::set_warm_tier_caches;
@@ -63,6 +63,10 @@ async fn warm_manifest_round_trips_on_object_store() -> Result<()> {
     );
     let manifest: serde_json::Value = serde_json::from_slice(&factory.read(&url).await?)?;
     assert_eq!(manifest["version"], 1);
+    assert!(
+        manifest["created_unix"].as_i64().is_some(),
+        "manifest age requires an integer timestamp"
+    );
     assert_eq!(
         manifest["entries"],
         serde_json::json!([{ "k": 0, "p": "seg1.pax", "o": 128, "l": 4096 }])
@@ -192,6 +196,7 @@ async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
         .await
         .err()
         .ok_or_else(|| anyhow!("another data directory must be refused"))?;
+    assert!(error.is::<SpillPlacementRefused>(), "{error:#}");
     assert!(
         format!("{error:#}").contains("belongs to another data directory"),
         "{error:#}"
@@ -201,6 +206,7 @@ async fn placement_is_claimed_and_fenced_on_object_store() -> Result<()> {
         .await
         .err()
         .ok_or_else(|| anyhow!("a nested object prefix must be refused"))?;
+    assert!(error.is::<SpillPlacementRefused>(), "{error:#}");
     assert!(format!("{error:#}").contains("must not nest"), "{error:#}");
     Ok(())
 }

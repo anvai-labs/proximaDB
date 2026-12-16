@@ -250,11 +250,13 @@ fn is_marker_temp(name: &str) -> bool {
 /// (retrying cannot fix it) and names what the server needs.
 fn fs_error(context: &str, error: FilesystemError) -> anyhow::Error {
     match error {
-        FilesystemError::PermissionDenied(_) | FilesystemError::Auth(_) => Refused(format!(
-            "{context}: {error}; the server's credentials need GET, HEAD, PUT and LIST on the \
+        FilesystemError::PermissionDenied(_) | FilesystemError::Auth(_) => {
+            SpillPlacementRefused(format!(
+                "{context}: {error}; the server's credentials need GET, HEAD, PUT and LIST on the \
              spill prefix, and GET on `{OWNER_MARKER}` at each ancestor prefix below the bucket"
-        ))
-        .into(),
+            ))
+            .into()
+        }
         other => anyhow!("{context}: {other}"),
     }
 }
@@ -278,9 +280,9 @@ fn parse_owner(path: &str, bytes: &[u8]) -> Result<Option<OwnerMarker>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    serde_json::from_slice(bytes)
-        .map(Some)
-        .map_err(|e| Refused(format!("spill owner marker {path} is unreadable: {e}")).into())
+    serde_json::from_slice(bytes).map(Some).map_err(|e| {
+        SpillPlacementRefused(format!("spill owner marker {path} is unreadable: {e}")).into()
+    })
 }
 
 /// Write the owner marker: create-only for a fresh prefix (two servers racing
@@ -620,20 +622,21 @@ pub struct DurableWitness {
     pub timestamp: u64,
 }
 
-/// A decisive refusal: retrying cannot change it.
+/// A permanent spill-placement refusal. The caller can distinguish it
+/// from a transient storage error that may succeed on retry.
 #[derive(Debug)]
-struct Refused(String);
+pub struct SpillPlacementRefused(String);
 
-impl std::fmt::Display for Refused {
+impl std::fmt::Display for SpillPlacementRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Refused {}
+impl std::error::Error for SpillPlacementRefused {}
 
 fn refuse<T>(message: String) -> Result<T> {
-    Err(Refused(message).into())
+    Err(SpillPlacementRefused(message).into())
 }
 
 fn read_placement(dir: &Path) -> Result<Option<PlacementMarker>> {
@@ -773,7 +776,9 @@ async fn resolve_spill_target_for(
     loop {
         match step.place(&mut state).await {
             Ok(()) => break,
-            Err(error) if error.is::<Refused>() || attempt == CLAIM_ATTEMPTS => return Err(error),
+            Err(error) if error.is::<SpillPlacementRefused>() || attempt == CLAIM_ATTEMPTS => {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(
                     target = %target.location(),
@@ -1132,7 +1137,7 @@ mod tests {
     ) -> String {
         match resolve(dir, factory, wal_truncated, url).await {
             Err(error) => {
-                assert!(error.is::<Refused>(), "decisive: {error:#}");
+                assert!(error.is::<SpillPlacementRefused>(), "decisive: {error:#}");
                 format!("{error:#}")
             }
             Ok(_) => panic!("expected a refusal"),
