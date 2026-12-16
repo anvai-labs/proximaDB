@@ -10,7 +10,7 @@ from uuid import UUID
 
 from psycopg import pq
 
-from active_origin import origin
+from active_origin import origin, publication_keys
 from attempts import events
 from concurrent_proof import check_grants, owner
 from controls import change_grant
@@ -25,11 +25,7 @@ from scan_proof import check_conversion, drained
 
 def check_requests(phases, held, meters, scale, files, chunk):
     """Compare every phase with the publisher's fragmented snapshot keys."""
-    prefix = f"/published-inventory/scale-{scale}a/"
-    data = {prefix + f"data/{i:06d}.parquet" for i in range(files)}
-    names = ["table.metadata.json", "list-001.avro",
-             *(f"m-001-{i:06d}.avro" for i in range(files))]
-    metadata = {prefix + "metadata/" + name for name in names}
+    data, metadata = publication_keys(scale, files)
     require(held is not None and held[0] in data and 0 < chunk[0] <= held[1]
             and held[1] + 2 <= held[2] <= chunk[1],
             "held range outside ticket column")

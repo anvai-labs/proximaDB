@@ -88,7 +88,20 @@ struct Spec {
     pin: i64,
     inventory: bool,
     ranges: bool,
+    #[serde(default)]
+    coalesce: bool,
 }
+
+impl Spec {
+    fn check_policy(&self, paired: bool, coverage: bool) -> Result<()> {
+        ensure!(
+            !self.coalesce || (self.inventory && self.ranges && paired && coverage),
+            "shared misses require paired grants, coverage and both caches"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Client {
     endpoint: String,
@@ -143,6 +156,7 @@ pub(super) fn load(
     capture: Option<&Arc<super::scan_proof::Capture>>,
 ) -> Result<BTreeMap<String, Enrollment>> {
     let spec: Spec = serde_json::from_slice(&read_input(path)?)?;
+    spec.check_policy(grant.peer.is_some(), capture.is_some())?;
     let client: Client = serde_json::from_slice(&read_input(&spec.client)?)?;
     let port = client
         .endpoint
@@ -212,9 +226,14 @@ pub(super) fn load(
                 std::num::NonZeroUsize::new(4).expect("positive concurrency"),
             )
         }),
-        ranges: spec
-            .ranges
-            .then(|| ReaderCache::new_with_probe(256 << 20, 0, probe)),
+        ranges: spec.ranges.then(|| {
+            let create = if spec.coalesce {
+                ReaderCache::new_with_coalescing
+            } else {
+                ReaderCache::new_with_probe
+            };
+            create(256 << 20, 0, probe)
+        }),
     });
     // Keep separate live grant checks. Both bindings use the same snapshot,
     // caches, run counter and meter sink, including on concurrent opens.
@@ -411,5 +430,31 @@ impl BoundInput for Input {
             source = capture.attach(source, scope, Some(seq))?;
         }
         Ok(Box::new(source))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharing_requires_explicit_observable_paired_reads() {
+        let mut input = json!({"fixture":"f","fixture_sha256":"h","client":"c","pin":1,
+                               "inventory":true,"ranges":true});
+        let original: Spec = serde_json::from_value(input.clone()).unwrap();
+        assert!(!original.coalesce);
+        assert!(original.check_policy(false, false).is_ok());
+        input["coalesce"] = json!(1);
+        assert!(serde_json::from_value::<Spec>(input.clone()).is_err());
+        input["coalesce"] = json!(true);
+        let mut spec: Spec = serde_json::from_value(input).unwrap();
+        assert!(spec.check_policy(true, true).is_ok());
+        assert!(spec.check_policy(false, true).is_err());
+        assert!(spec.check_policy(true, false).is_err());
+        spec.ranges = false;
+        assert!(spec.check_policy(true, true).is_err());
+        spec.ranges = true;
+        spec.inventory = false;
+        assert!(spec.check_policy(true, true).is_err());
     }
 }

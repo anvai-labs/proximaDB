@@ -74,7 +74,7 @@ repo=$PWD
 qualification=$repo/integrations/anvai-reader/qualification/native-sql
 run=$repo/target/native-qualification
 mkdir -p "$run"
-test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = e68d49bbdd518ca3fa5fa893feac9573771d479d
+test "$(git -C "$PGDATALAKE" rev-parse HEAD)" = d07c46bd88ad877d11c7aec868766608f97f4a33
 "$STOCK19/bin/postgres" --version
 python3.12 -m venv "$run/venv"
 py=$run/venv/bin/python
@@ -456,7 +456,7 @@ publication. They are separate from the inventory, range and Arrow budgets.
 Larger deployments must budget their own publications and concurrency.
 
 Start from the shell used above after preparing both DS scales. Use the
-[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/e68d49bbdd518ca3fa5fa893feac9573771d479d/scripts/perf/published_inventory)
+[reader publisher](https://github.com/anvai-labs/pgdatalake/tree/d07c46bd88ad877d11c7aec868766608f97f4a33/scripts/perf/published_inventory)
 at the locked revision. It requires Docker and a bridge outside
 `192.168.1.0/24`. Use a private directory and keep the credentials, raw
 host logs and server inputs local. Run inside a subshell so the disposable
@@ -666,3 +666,44 @@ requests to reconcile to the three private meters. The synthetic origin
 controls interruption timing only. Run the separate Garage control for
 real signed storage access. Neither control measures hosted performance,
 authentication, or fairness under load.
+
+## Compare two cold range readers
+
+Use the [interruption setup](#interrupt-an-active-range-miss) above, including
+the pinned publisher, stock PostgreSQL 19 client and both store sales inputs.
+
+```bash
+for sf in 1 10; do
+    PYTHONPATH="$tools" "$py" "$qualification/shared_miss.py" \
+        "$run/tpcds" "$run/shared-$sf" "$binary" "$STOCK19" "$sf"
+done
+```
+
+This control starts two fresh hosts in sequence against one frozen loopback
+publication. Each uses prefix validation, a 32 MiB inventory and a 256 MiB
+memory range cache with no disk tier. The first uses ordinary cache probes.
+Only the second sets `coalesce: true` in the private Garage input. The host
+rejects that setting without both caches, both local grants and scan coverage.
+Omit the field to restore the ordinary reader on the next host start.
+
+1. The `reader_peer` query opens cold. After reading the trailer and footer,
+   hold half the first 8 KiB ticket column response.
+2. Start the same SELECT as `postgres`. Observe a second complete set of
+   metadata requests and the conditional 2 KiB prefix for that file. Leave
+   the first transfer open for another 100 ms in both arms, then finish it.
+3. Require a second GET of the held range during that interval in the probe
+   arm and only one GET overall in the sharing arm. A scheduling delay or
+   a bounded fallback that defeats this contrast fails the experiment.
+   Keep the trace for diagnosis. Do not discard an unsuccessful trial.
+4. Check both CSV answers against the independent Parquet aggregate.
+   Reconcile journal owners, live grant checks, resolution, native receipts,
+   run IDs, full EOF coverage and both request meters after each host exits.
+
+`verified.json` lists GETs in launch order. Each arm's private
+`requests.json` separates the first client's requests, the follower's
+requests while the first is blocked, and traffic after release. Keep all
+raw artifacts local. The paired total must reconcile to the origin.
+Requests after release can interleave, so use the meters for per-opening
+totals. The observed GET contrast cannot distinguish an internal waiter
+from a later cache hit. It establishes neither a latency percentile nor a
+reduction in billed requests. These local identities share a tenant.

@@ -2,6 +2,7 @@
 """Run with python -m unittest discover -s scripts/bench -p test_sql_corpus.py."""
 
 import json
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,17 @@ import sql_corpus as c
 
 
 class CorpusTests(unittest.TestCase):
+    def test_inventory_and_both_native_builds_share_one_reader(self):
+        adapter = Path(__file__).resolve().parents[2] / "integrations/anvai-reader"
+        dependency = tomllib.loads((adapter / "Cargo.toml").read_text())["dependencies"]["pgdatalake-core"]
+        self.assertRegex(c.READER, r"^[0-9a-f]{40}\Z")
+        self.assertEqual(dependency["rev"], c.READER)
+        expected = f"git+{dependency['git']}?rev={c.READER}#{c.READER}"
+        for host in (adapter, adapter / "qualification/native-sql"):
+            packages = tomllib.loads((host / "Cargo.lock").read_text())["package"]
+            self.assertEqual([p.get("source") for p in packages if p["name"] == "pgdatalake-core"],
+                             [expected], host)
+
     def test_checked_in_lock_has_one_distinct_digest_per_statement(self):
         pins = json.loads(c.LOCK.read_bytes())
         self.assertEqual(set(pins), set(c.SETS))

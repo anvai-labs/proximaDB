@@ -183,6 +183,15 @@ owner to refetch that range and revalidate on a warm repeat. Keep worker
 retirement and release of reservations as separate proof obligations.
 HTTP success alone cannot establish a reusable fill.
 
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-two-cold-range-readers[cold pair control]
+also depends on https://github.com/anvai-labs/pgdatalake/pull/366[bounded reader waits].
+Compare the same range with two independent opens. Require the follower's own
+conditional file probe before counting a duplicate. Verify the two physical
+meters against the origin and the two answers against Parquet. Record a failed
+contrast on timeout or fallback. This does not close Gate C. Still needed are
+explicit waiter registration, producer loss with an authorized survivor,
+per-task attribution after release and progress under memory pressure.
+
 == Gate C controls and remaining proof
 
 The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-the-counters[binding counters]
@@ -192,7 +201,7 @@ previously valid hint, and a bound source that returns every row. The
 native residual must still preserve NULLs and duplicates. Compare the
 private conversion with its native receipt and PGWire actuals.
 
-The shared reader at `e68d49bbd` reports file selection and row group
+The shared reader at `d07c46bd8` reports file selection and row group
 decisions. The adapter in https://github.com/anvai-labs/proximaDB/pull/2677[#2677]
 exposes them on consumed EOF. The
 link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[local serial controls]

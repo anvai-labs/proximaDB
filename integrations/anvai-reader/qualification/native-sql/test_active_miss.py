@@ -122,10 +122,10 @@ class ActiveMissTest(unittest.TestCase):
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()
 
-                def request(url, tag):
+                def request(url, tag, span="bytes=2-7"):
                     client = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                     self.addCleanup(client.close)
-                    client.request("GET", url, headers={"If-Match": tag, "Range": "bytes=2-7"})
+                    client.request("GET", url, headers={"If-Match": tag, "Range": span})
                     return client.getresponse()
 
                 try:
@@ -146,6 +146,22 @@ class ActiveMissTest(unittest.TestCase):
                     with request("/one.parquet", '"test"') as response:
                         self.assertEqual(response.read(), b"cdefgh")
                     self.assertEqual(gate.take_requests(), [gate.held])
+                    for _ in range(2):
+                        gate.arm_pair()
+                        self.assertFalse(gate.probed.is_set() or gate.release.is_set())
+                        with request("/one.parquet", '"test"') as response:
+                            self.assertTrue(gate.partial.wait(5))
+                            self.assertEqual(response.read(3), b"cde")
+                            with request("/one.parquet", '"wrong"', "bytes=0-1") as denied:
+                                self.assertEqual(denied.status, 412)
+                                denied.read()
+                            self.assertFalse(gate.probed.is_set())
+                            with request("/one.parquet", '"test"', "bytes=0-1") as probe:
+                                self.assertEqual(probe.read(), b"ab")
+                            self.assertTrue(gate.probed.is_set())
+                            gate.release.set()
+                            self.assertEqual(response.read(), b"fgh")
+                        self.assertEqual(gate.take_requests(), [gate.held, ("/one.parquet", 0, 2)])
                 finally:
                     gate.release.set()
                     server.shutdown()

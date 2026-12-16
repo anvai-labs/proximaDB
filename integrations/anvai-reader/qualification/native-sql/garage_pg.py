@@ -117,6 +117,8 @@ class GarageServer(Server):
         ranges,
         scan_coverage=False,
         paired=False,
+        *,
+        coalesce=False,
     ):
         self.paired = paired
         self.scan_coverage = scan_coverage
@@ -142,6 +144,7 @@ class GarageServer(Server):
                 "pin": layout["pin"],
                 "inventory": inventory,
                 "ranges": ranges,
+                **({"coalesce": True} if coalesce else {}),
             },
         )
         self.meters = self.path / "meters.jsonl"

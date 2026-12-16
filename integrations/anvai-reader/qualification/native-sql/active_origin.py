@@ -1,4 +1,4 @@
-"""A synthetic, loopback-only S3 range fixture for a single cold-read interruption."""
+"""A synthetic, loopback-only S3 range fixture for controlled cold reads."""
 
 import json
 import os
@@ -14,17 +14,38 @@ from report import require
 from runner import fresh, write_json
 
 
+def publication_keys(scale, files):
+    prefix = f"/published-inventory/scale-{scale}a/"
+    data = {prefix + f"data/{i:06d}.parquet" for i in range(files)}
+    names = ["table.metadata.json", "list-001.avro",
+             *(f"m-001-{i:06d}.avro" for i in range(files))]
+    metadata = {prefix + "metadata/" + name for name in names}
+    return data, metadata
+
+
 class RangeGate:
-    """Hold half a column range until the active query has failed."""
+    """Hold half a column range. By default interrupt it on release."""
 
     def __init__(self, chunks):
         self.chunks = chunks
         self.lock = Lock()
+        self.requests = []
+        self.complete = False
+        self.probed = Event()
         self.partial = Event()
         self.release = Event()
         self.expired = Event()
         self.held = None
-        self.requests = []
+
+    def arm_pair(self):
+        # Only between hosts, when no handler is using the previous gate.
+        with self.lock:
+            require(not self.requests and not self.expired.is_set(), "unclean origin")
+            self.held = None
+            self.complete = True
+            self.partial.clear()
+            self.probed.clear()
+            self.release.clear()
 
     def take_requests(self):
         with self.lock:
@@ -34,6 +55,8 @@ class RangeGate:
     def claim(self, path, start, stop):
         with self.lock:
             self.requests.append((path, start, stop))
+            if self.held and path == self.held[0] and start == 0 and 0 < stop <= 2048:
+                self.probed.set()
             lower, upper = self.chunks.get(path, (0, 0))
             if not (lower <= start < stop <= upper) or stop - start < 2:
                 return False
@@ -101,7 +124,9 @@ def handler(objects, gate):
                 gate.partial.set()
                 if not gate.release.wait(45):
                     gate.expired.set()
-                # Terminate the interrupted transfer without completing the body.
+                elif gate.complete:
+                    self.wfile.write(data[len(data)//2:])
+                    return
                 self.close_connection = True
                 return
             self.wfile.write(data)
