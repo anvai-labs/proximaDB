@@ -76,3 +76,9 @@ from that Git revision reproduced all 16 answers, native receipt payloads
 and range counts at 131,072. Exclude those checks and instrumentation from
 the timings above. The subsequent upstream change at 686a67d9157 only
 expands a reader regression test.
+
+The current build pins 07c14299ef306deb608b25837ae29d41f5add910, which
+stores the validated target in a u32 to keep the embedded scan handle
+compact. The previously measured revision and the current pin have the
+same limits and public API. Keep verification runs on the compact build
+separate from the timing series.
