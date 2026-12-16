@@ -102,6 +102,41 @@ pub(crate) fn plan(query: &str) -> Option<ParameterPlan> {
     Some(ParameterPlan { statement, tables })
 }
 
+/// Whether a statement answers rows, for Describe: `Some(false)` for a
+/// statement PostgreSQL describes with NoData (a setting, DDL, a transaction
+/// command, an INSERT/UPDATE/DELETE without RETURNING, the empty statement),
+/// `Some(true)` for a query, and `None` for a statement this parser does not
+/// accept, where nothing changes.
+pub(crate) fn returns_rows(query: &str) -> Option<bool> {
+    let statements = Parser::parse_sql(&GenericDialect {}, query).ok()?;
+    let [statement] = statements.as_slice() else {
+        // No statement at all (empty text, a lone semicolon, a comment) is
+        // no result; several are refused by Parse before Describe.
+        return Some(statements.is_empty());
+    };
+    let returning = |returning: &Option<Vec<SelectItem>>| returning.as_ref().is_some_and(|items| !items.is_empty());
+    Some(match statement {
+        Statement::Query(_) => true,
+        Statement::Insert(insert) => returning(&insert.returning),
+        Statement::Update(update) => returning(&update.returning),
+        Statement::Delete(delete) => returning(&delete.returning),
+        Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::Explain { .. } => true,
+        // A statement whose result this server does not define keeps the
+        // description it had.
+        Statement::Copy { .. }
+        | Statement::Call(_)
+        | Statement::Execute { .. }
+        | Statement::Fetch { .. } => return None,
+        _ => false,
+    })
+}
+
 /// The catalog types of the tables a plan names, each column list in the
 /// catalog's order: table → (column, type OID).
 #[derive(Default)]
@@ -131,16 +166,12 @@ impl ColumnTypes {
             .map(|(_, oid)| *oid)
     }
 
-    fn column_at(&self, table: &str, index: usize) -> Option<i32> {
-        self.tables.get(table)?.get(index).map(|(_, oid)| oid)
-    }
-
     fn column_named(&self, table: &str, column: &str) -> Option<i32> {
         self.tables
             .get(table)?
             .iter()
-            .find(|(name, _)| name == column)
-            .map(|(_, oid)| oid)
+            .find(|(name, _)| name.as_str() == column)
+            .map(|(_, oid)| *oid)
     }
 }
 
@@ -1448,44 +1479,31 @@ fn category_rank(oid: i32) -> (i32, i32) {
 }
 
 /// The OID a cast names, for the types ParameterDescription can report.
+/// A type name outside this table (a custom type, `inet`, …) names no OID the
+/// server can report, and the parameter stays open.
 fn data_type_oid(data_type: &DataType) -> Option<i32> {
     use sqlparser::ast::TimezoneInfo;
     Some(match data_type {
-        DataType::Boolean | DataType::Bool => oid::BOOL,
-        DataType::TinyInt(_)
-        | DataType::UTinyInt(_)
-        | DataType::SmallInt(_)
-        | DataType::USmallInt(_)
+        DataType::Bool | DataType::Boolean => oid::BOOL,
+        DataType::TinyInt(_) | DataType::UTinyInt | DataType::SmallInt(_) | DataType::USmallInt
         | DataType::Int2(_) => oid::INT2,
-        DataType::Int(_)
-        | DataType::Integer(_)
-        | DataType::Int4(_)
-        | DataType::MediumInt(_)
-        | DataType::UInt8(_)
-        | DataType::UInt16(_) => oid::INT4,
-        DataType::BigInt(_)
-        | DataType::UBigInt(_)
-        | DataType::Int8(_)
-        | DataType::Int16(_)
-        | DataType::Int32(_) => oid::INT8,
-        DataType::Real | DataType::Float4(_) => oid::FLOAT4,
-        DataType::Double(_)
-        | DataType::DoublePrecision(_)
-        | DataType::Float8(_)
-        | DataType::Float64(_) => oid::FLOAT8,
-        DataType::Float(_) => oid::FLOAT8,
-        DataType::Numeric(_)
-        | DataType::Decimal(_)
-        | DataType::Dec(_)
-        | DataType::BigDecimal(_) => oid::NUMERIC,
-        DataType::Char(_) => oid::BPCHAR,
-        DataType::Character(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) => oid::VARCHAR,
-        DataType::Varchar(_) | DataType::Nvarchar(_) => oid::VARCHAR,
+        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) | DataType::MediumInt(_)
+        | DataType::UInt8 | DataType::UInt16 => oid::INT4,
+        DataType::BigInt(_) | DataType::UBigInt | DataType::Int8(_) | DataType::Int16
+        | DataType::Int32 => oid::INT8,
+        DataType::Real | DataType::Float4 => oid::FLOAT4,
+        DataType::Double(_) | DataType::DoublePrecision | DataType::Float8 | DataType::Float64
+        | DataType::Float(_) => oid::FLOAT8,
+        DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) | DataType::BigDecimal(_) => {
+            oid::NUMERIC
+        }
+        DataType::Char(_) | DataType::Character(_) => oid::BPCHAR,
+        DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Varchar(_)
+        | DataType::Nvarchar(_) => oid::VARCHAR,
         DataType::Text | DataType::String(_) => oid::TEXT,
         DataType::Uuid => oid::UUID,
-        DataType::Bytea | DataType::Bytes | DataType::Binary | DataType::Varbinary(_) | DataType::Blob(_) => {
-            oid::BYTEA
-        }
+        DataType::Bytea | DataType::Bytes(_) | DataType::Binary(_) | DataType::Varbinary(_)
+        | DataType::Blob(_) => oid::BYTEA,
         DataType::Date | DataType::Date32 => oid::DATE,
         DataType::Time(_, timezone) => match timezone {
             TimezoneInfo::Tz | TimezoneInfo::WithTimeZone => oid::TIMETZ,

@@ -1656,6 +1656,14 @@ struct PreparedStatement {
     translated: String,
     /// Parameter types
     param_types: Vec<PgType>,
+    /// The ParameterDescription OIDs, as the client declared them or as the
+    /// statement deduced them: a declared OID the server has no `PgType` for
+    /// is still reported as declared.
+    param_oids: Vec<i32>,
+    /// The statement answers no rows (a setting, DDL, a transaction command,
+    /// a write without RETURNING, an empty statement): Describe answers NoData
+    /// for it, as PostgreSQL does, never an empty RowDescription.
+    no_result: bool,
     /// A parse-time binding rule. Never reuse it for authorization.
     published: bool,
     /// Result columns resolved at Parse time (TD-PGEXT-1): Describe is the
@@ -1698,6 +1706,8 @@ struct Portal {
     result_fields: Vec<FieldDescription>,
     /// The statement's describe error, echoed by Describe(portal).
     describe_error: Option<String>,
+    /// The statement answers no rows: Describe(portal) answers NoData.
+    no_result: bool,
     /// Why Execute must refuse this portal, set at Bind.
     execute_refusal: Option<String>,
     /// Its fields carry the names of the statement's text, not the names the
@@ -2728,14 +2738,36 @@ impl PostgresProtocol {
         // Send authentication OK (trust auth)
         self.send_auth_ok().await?;
 
-        // Send parameter status messages
+        // Send parameter status messages. PostgreSQL 14 sends these thirteen
+        // at startup; drivers and ORMs read them to learn the session. Each
+        // value below is one the server applies: the startup packet's
+        // application_name, the session user, read-write transactions, no
+        // standby, postgres-style intervals, UTC times, strings whose
+        // backslashes are literal. `is_superuser` reads a role attribute the
+        // server has none of, so it is not sent.
         self.send_parameter_status("server_version", "16.0").await?;
         self.send_parameter_status("server_encoding", "UTF8")
             .await?;
         self.send_parameter_status("client_encoding", "UTF8")
             .await?;
+        let application_name = params
+            .get("application_name")
+            .cloned()
+            .unwrap_or_default();
+        self.send_parameter_status("application_name", &application_name)
+            .await?;
+        self.send_parameter_status("default_transaction_read_only", "off")
+            .await?;
+        self.send_parameter_status("in_hot_standby", "off").await?;
+        let session_user = self.session.read().await.user.clone();
+        self.send_parameter_status("session_authorization", &session_user)
+            .await?;
         self.send_parameter_status("DateStyle", "ISO, MDY").await?;
+        self.send_parameter_status("IntervalStyle", "postgres").await?;
+        self.send_parameter_status("TimeZone", "UTC").await?;
         self.send_parameter_status("integer_datetimes", "on")
+            .await?;
+        self.send_parameter_status("standard_conforming_strings", "on")
             .await?;
 
         // Send backend key data
@@ -3967,6 +3999,11 @@ impl PostgresProtocol {
         {
             let mut session = self.session.write().await;
             session.set_parameter(&name, &value);
+        }
+        // PostgreSQL reports a changed application_name to the client; the
+        // server keeps it for the session and reports it the same way.
+        if normalized_name == "application_name" {
+            self.send_parameter_status("application_name", &value).await?;
         }
         self.send_command_complete("SET").await
     }
@@ -8956,6 +8993,53 @@ impl PostgresProtocol {
         DescribedShape::Unknown
     }
 
+    /// The ParameterDescription OIDs of a statement's parameters: the OID the
+    /// client declared, else the type PostgreSQL deduces from the statement
+    /// and the catalog types of its columns ([`super::param_inference`]). A
+    /// statement the parser does not accept keeps the text rule of TD-102
+    /// (`pgvector_params::infer_param_types`): the engine reports its error.
+    async fn deduce_parameter_types(
+        &self,
+        query: &str,
+        declared: &[i32],
+    ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
+        use super::param_inference::{ColumnTypes, plan, resolve};
+        let Some(highest) = crate::network::postgres::pgvector_params::highest_parameter_index(query)
+        else {
+            return Ok(declared.to_vec());
+        };
+        let Some(plan) = plan(query) else {
+            let legacy = crate::network::postgres::pgvector_params::infer_param_types(query);
+            let mut oids = declared.to_vec();
+            oids.extend(legacy.into_iter().skip(oids.len()).map(|ty| ty.oid()));
+            return Ok(oids);
+        };
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
+        let mut columns = ColumnTypes::default();
+        if let Some(dml_service) = self.dml_service.clone() {
+            for table in &plan.tables {
+                let typed = dml_service
+                    .describe_select_columns(table, &[], tenant)
+                    .await
+                    .map(|list| {
+                        list.iter()
+                            .map(|column| {
+                                (
+                                    column.name.to_ascii_lowercase(),
+                                    super::relational_pipeline::pg_type_for(&column.data_type).oid(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Ok(typed) = typed {
+                    columns.add_table(table, typed);
+                }
+            }
+        }
+        resolve(&plan, declared, &columns)
+    }
+
     /// Handle Parse message (extended query)
     async fn handle_parse(&mut self, body: &[u8]) -> Result<()> {
         let mut cursor = Cursor::new(body);
@@ -8983,11 +9067,11 @@ impl PostgresProtocol {
                     .await;
             }
         };
-        let mut param_types = Vec::with_capacity(param_count);
+        let mut declared = Vec::with_capacity(param_count);
 
         for _ in 0..param_count {
             let oid = cursor.get_i32();
-            param_types.push(PgType::from_oid(oid));
+            declared.push(oid);
         }
 
         // Lex and count statements: tokenizer errors (unterminated string,
@@ -9037,14 +9121,25 @@ impl PostgresProtocol {
             return self.send_relational_error(&message).await;
         }
 
-        // TD-102: when the client supplies no explicit parameter OIDs (or
-        // fewer OIDs than `$N` placeholders in the statement), fill the missing
-        // tail from inferred placeholder types while preserving every
-        // client-supplied OID.
-        let inferred = crate::network::postgres::pgvector_params::infer_param_types(&query);
-        if param_types.len() < inferred.len() {
-            param_types.extend(inferred.into_iter().skip(param_types.len()));
-        }
+        // A parameter the client left open (no OID, or OID 0) is typed as
+        // PostgreSQL types it: from a cast on it, the expression it is
+        // compared or combined with, the column an INSERT writes into
+        // (`param_inference`). The OID is what asyncpg and pgx encode by, and
+        // what Bind decodes a binary value by. What nothing types, PostgreSQL
+        // refuses at Parse, and so does the server.
+        let param_oids = match self.deduce_parameter_types(&query, &declared).await {
+            Ok(oids) => oids,
+            Err(error) => {
+                return self
+                    .send_error("ERROR", error.sqlstate(), &error.message())
+                    .await;
+            }
+        };
+        let mut param_types: Vec<PgType> = param_oids
+            .iter()
+            .map(|oid| PgType::from_oid(*oid))
+            .collect();
+        let no_result = super::param_inference::returns_rows(&query) == Some(false);
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
@@ -9091,6 +9186,8 @@ impl PostgresProtocol {
                         query: query.clone(),
                         translated,
                         param_types,
+                        param_oids,
+                        no_result,
                         published,
                         fields: parsed_fields,
                         field_types: parsed_field_types,
@@ -9189,6 +9286,7 @@ impl PostgresProtocol {
                 s.query.clone(),
                 s.translated.clone(),
                 s.param_types.clone(),
+                s.no_result,
                 s.published,
                 (
                     s.fields.clone(),
@@ -9202,6 +9300,7 @@ impl PostgresProtocol {
             stmt_query,
             stmt_translated,
             stmt_param_types,
+            stmt_no_result,
             published,
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
@@ -9429,6 +9528,7 @@ impl PostgresProtocol {
             result_types: stmt_field_types,
             result_fields,
             describe_error: stmt_describe_error,
+            no_result: stmt_no_result,
             execute_refusal,
             names_from_text,
             statement_name: statement_name.clone(),
@@ -10038,23 +10138,28 @@ impl PostgresProtocol {
             'S' => {
                 // Describe statement - clone the query + param_types to avoid
                 // a borrow conflict with the &mut self sends below.
-                if let Some((param_types, fields, describe_error)) =
+                if let Some((param_oids, fields, no_result, describe_error)) =
                     self.prepared_statements.get(&name).map(|s| {
                         (
-                            s.param_types.clone(),
+                            s.param_oids.clone(),
                             s.fields.clone(),
+                            s.no_result,
                             s.describe_error.clone(),
                         )
                     })
                 {
-                    // ParameterDescription: the Parse-time arity and types
-                    // (TD-102).
-                    self.send_parameter_description(&param_types).await?;
-                    // RowDescription: the Parse-time shape (TD-PGEXT-1). Empty
-                    // means unknown — the pre-fix behavior. An unsupported
-                    // pgvector shape fails here, as before (TD-102).
+                    // ParameterDescription: the Parse-time arity and types, as
+                    // the client declared them or PostgreSQL's deduction
+                    // (`param_inference`); the OID drivers encode by.
+                    self.send_parameter_description(&param_oids).await?;
+                    // NoData for a statement without a result, as PostgreSQL
+                    // sends it: an empty RowDescription reads as a query with
+                    // no columns. Otherwise the Parse-time shape (TD-PGEXT-1);
+                    // empty means unknown — the pre-fix behavior. An
+                    // unsupported pgvector shape fails here, as before (TD-102).
                     match describe_error {
                         Some(error) => self.send_error("ERROR", "0A000", &error).await?,
+                        None if no_result => self.send_no_data().await?,
                         None => self.send_row_description(&fields).await?,
                     }
                 } else {
@@ -10067,13 +10172,17 @@ impl PostgresProtocol {
                 // result-format codes (TD-PGEXT-1). libpq (`PQsendQueryParams`,
                 // psql `\bind`, psycopg 3), pgjdbc unnamed statements and
                 // Npgsql describe the portal, not the statement.
-                let portal = self
-                    .portals
-                    .get(&name)
-                    .map(|p| (p.result_fields.clone(), p.describe_error.clone()));
+                let portal = self.portals.get(&name).map(|p| {
+                    (
+                        p.result_fields.clone(),
+                        p.no_result,
+                        p.describe_error.clone(),
+                    )
+                });
                 match portal {
-                    Some((_, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
-                    Some((fields, None)) => self.send_row_description(&fields).await?,
+                    Some((_, _, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
+                    Some((_, true, None)) => self.send_no_data().await?,
+                    Some((fields, false, None)) => self.send_row_description(&fields).await?,
                     None if name.is_empty() => self.send_row_description(&[]).await?,
                     None => {
                         self.send_error(
@@ -10332,14 +10441,21 @@ impl PostgresProtocol {
     }
 
     /// Send parameter description
-    async fn send_parameter_description(&mut self, types: &[PgType]) -> Result<()> {
-        let len = 4 + 2 + types.len() * 4;
+    async fn send_parameter_description(&mut self, oids: &[i32]) -> Result<()> {
+        let len = 4 + 2 + oids.len() * 4;
         self.write_buffer.put_u8(b't');
         self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_u16(types.len() as u16);
-        for t in types {
-            self.write_buffer.put_i32(t.oid());
+        self.write_buffer.put_u16(oids.len() as u16);
+        for oid in oids {
+            self.write_buffer.put_i32(*oid);
         }
+        self.flush_write_buffer().await
+    }
+
+    /// Send NoData: Describe's answer for a statement without a result.
+    async fn send_no_data(&mut self) -> Result<()> {
+        self.write_buffer.put_u8(b'n');
+        self.write_buffer.put_i32(4);
         self.flush_write_buffer().await
     }
 
@@ -10539,6 +10655,39 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
         }
         PgType::Vector => decode_binary_vector(bytes),
         PgType::Numeric => proximadb_pgwire_translator::numeric::decode(bytes),
+        // PostgreSQL's binary bytea is the raw bytes; its text form, which the
+        // SQL layer reads, is the hex-escaped `\x...`.
+        PgType::Bytea => Ok(format!(
+            "\\x{}",
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        )),
+        // Microseconds since 2000-01-01: the text form the engine reads, with
+        // the offset for timestamptz.
+        PgType::Timestamp | PgType::Timestamptz => {
+            use chrono::Timelike;
+
+            fixed(8)?;
+            let micros = i64::from_be_bytes(bytes.try_into().map_err(|_| {
+                "timestamp parameter expects 8 bytes".to_string()
+            })?);
+            let base = chrono::NaiveDateTime::from_timestamp_opt(946_684_800, 0)
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let stamp = base
+                .checked_add_signed(chrono::TimeDelta::microseconds(micros))
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let whole = stamp.format("%Y-%m-%d %H:%M:%S").to_string();
+            let fraction = stamp.nanosecond() / 1_000;
+            let mut text = whole;
+            if fraction != 0 {
+                let digits = format!("{fraction:06}");
+                text.push('.');
+                text.push_str(digits.trim_end_matches('0'));
+            }
+            if *ty == PgType::Timestamptz {
+                text.push_str("+00");
+            }
+            Ok(text)
+        }
         PgType::Date => {
             fixed(4)?;
             let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);

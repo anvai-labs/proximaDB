@@ -1,0 +1,92 @@
+pgx	select_param:integer	error:*errors.errorString	failed to encode args[0]: unable to encode 7 into text format for text (OID 25): cannot find encode plan
+pgx	select_cast:integer	ok	[7]
+pgx	select_one_plus_param:integer	ok	[8]
+pgx	select_one_plus_cast:integer	ok	[8]
+pgx	select_param_plus_one:integer	ok	[8]
+pgx	where_column_eq:integer	ok	[7]
+pgx	where_column_eq_cast:integer	ok	[7]
+pgx	where_id_eq:integer	ok	[7]
+pgx	where_id_eq_cast:integer	ok	[7]
+pgx	where_id_gt_order:integer	ok	[]
+pgx	where_id_gt_cast_order:integer	ok	[]
+pgx	select_param:bigint	error:*errors.errorString	failed to encode args[0]: unable to encode 5000000000 into text format for text (OID 25): cannot find encode plan
+pgx	select_cast:bigint	ok	[5000000000]
+pgx	select_one_plus_param:bigint	error:*errors.errorString	failed to encode args[0]: unable to encode 5000000000 into binary format for int4 (OID 23): 5000000000 is greater than maximum value for int4
+pgx	select_one_plus_cast:bigint	ok	[5000000001]
+pgx	select_param_plus_one:bigint	error:*errors.errorString	failed to encode args[0]: unable to encode 5000000000 into binary format for int4 (OID 23): 5000000000 is greater than maximum value for int4
+pgx	where_column_eq:bigint	ok	[]
+pgx	where_column_eq_cast:bigint	ok	[]
+pgx	where_id_eq:bigint	error:*errors.errorString	failed to encode args[0]: unable to encode 5000000000 into binary format for int4 (OID 23): 5000000000 is greater than maximum value for int4
+pgx	where_id_eq_cast:bigint	ok	[]
+pgx	where_id_gt_order:bigint	error:*errors.errorString	failed to encode args[0]: unable to encode 5000000000 into binary format for int4 (OID 23): 5000000000 is greater than maximum value for int4
+pgx	where_id_gt_cast_order:bigint	ok	[]
+pgx	select_param:float	error:*errors.errorString	failed to encode args[0]: unable to encode 2.5 into text format for text (OID 25): cannot find encode plan
+pgx	select_cast:float	ok	[2.5]
+pgx	select_one_plus_param:float	ok	[3]
+pgx	select_one_plus_cast:float	ok	[3.5]
+pgx	select_param_plus_one:float	ok	[3]
+pgx	where_column_eq:float	ok	[]
+pgx	where_column_eq_cast:float	ok	[]
+pgx	where_id_eq:float	ok	[]
+pgx	where_id_eq_cast:float	ok	[]
+pgx	where_id_gt_order:float	ok	[7]
+pgx	where_id_gt_cast_order:float	ok	[7]
+pgx	select_param:boolean	error:*errors.errorString	failed to encode args[0]: unable to encode true into text format for text (OID 25): cannot find encode plan
+pgx	select_cast:boolean	ok	[true]
+pgx	select_one_plus_param:boolean	error:*errors.errorString	failed to encode args[0]: unable to encode true into binary format for int4 (OID 23): cannot find encode plan
+pgx	select_one_plus_cast:boolean	error:42883	ERROR: operator does not exist: integer + boolean (SQLSTATE 42883)
+pgx	select_param_plus_one:boolean	error:*errors.errorString	failed to encode args[0]: unable to encode true into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_column_eq:boolean	ok	[7]
+pgx	where_column_eq_cast:boolean	ok	[7]
+pgx	where_id_eq:boolean	error:*errors.errorString	failed to encode args[0]: unable to encode true into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_id_eq_cast:boolean	error:42883	ERROR: operator does not exist: integer = boolean (SQLSTATE 42883)
+pgx	where_id_gt_order:boolean	error:*errors.errorString	failed to encode args[0]: unable to encode true into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_id_gt_cast_order:boolean	error:42883	ERROR: operator does not exist: integer > boolean (SQLSTATE 42883)
+pgx	select_param:text	ok	[héllo wörld 日本語]
+pgx	select_cast:text	ok	[héllo wörld 日本語]
+pgx	select_one_plus_param:text	error:22P02	ERROR: invalid input syntax for type integer: "héllo wörld 日本語" (SQLSTATE 22P02)
+pgx	select_one_plus_cast:text	error:42883	ERROR: operator does not exist: integer + text (SQLSTATE 42883)
+pgx	select_param_plus_one:text	error:22P02	ERROR: invalid input syntax for type integer: "héllo wörld 日本語" (SQLSTATE 22P02)
+pgx	where_column_eq:text	ok	[]
+pgx	where_column_eq_cast:text	ok	[]
+pgx	where_id_eq:text	error:22P02	ERROR: invalid input syntax for type integer: "héllo wörld 日本語" (SQLSTATE 22P02)
+pgx	where_id_eq_cast:text	error:42883	ERROR: operator does not exist: integer = text (SQLSTATE 42883)
+pgx	where_id_gt_order:text	error:22P02	ERROR: invalid input syntax for type integer: "héllo wörld 日本語" (SQLSTATE 22P02)
+pgx	where_id_gt_cast_order:text	error:42883	ERROR: operator does not exist: integer > text (SQLSTATE 42883)
+pgx	select_param:timestamp	error:*errors.errorString	failed to encode args[0]: unable to encode time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC) into text format for text (OID 25): cannot find encode plan
+pgx	select_cast:timestamp	ok	[2024-01-02 03:04:05 +0000 UTC]
+pgx	select_one_plus_param:timestamp	error:*errors.errorString	failed to encode args[0]: unable to encode time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC) into binary format for int4 (OID 23): cannot find encode plan
+pgx	select_one_plus_cast:timestamp	error:42883	ERROR: operator does not exist: integer + timestamp without time zone (SQLSTATE 42883)
+pgx	select_param_plus_one:timestamp	error:*errors.errorString	failed to encode args[0]: unable to encode time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC) into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_column_eq:timestamp	ok	[]
+pgx	where_column_eq_cast:timestamp	ok	[]
+pgx	where_id_eq:timestamp	error:*errors.errorString	failed to encode args[0]: unable to encode time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC) into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_id_eq_cast:timestamp	error:42883	ERROR: operator does not exist: integer = timestamp without time zone (SQLSTATE 42883)
+pgx	where_id_gt_order:timestamp	error:*errors.errorString	failed to encode args[0]: unable to encode time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC) into binary format for int4 (OID 23): cannot find encode plan
+pgx	where_id_gt_cast_order:timestamp	error:42883	ERROR: operator does not exist: integer > timestamp without time zone (SQLSTATE 42883)
+pgx	select_param:uuid	ok	[6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11]
+pgx	select_cast:uuid	ok	[[111 144 151 193 76 90 75 159 138 110 45 63 27 12 158 17]]
+pgx	select_one_plus_param:uuid	error:22P02	ERROR: invalid input syntax for type integer: "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11" (SQLSTATE 22P02)
+pgx	select_one_plus_cast:uuid	error:42883	ERROR: operator does not exist: integer + uuid (SQLSTATE 42883)
+pgx	select_param_plus_one:uuid	error:22P02	ERROR: invalid input syntax for type integer: "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11" (SQLSTATE 22P02)
+pgx	where_column_eq:uuid	ok	[7]
+pgx	where_column_eq_cast:uuid	ok	[7]
+pgx	where_id_eq:uuid	error:22P02	ERROR: invalid input syntax for type integer: "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11" (SQLSTATE 22P02)
+pgx	where_id_eq_cast:uuid	error:42883	ERROR: operator does not exist: integer = uuid (SQLSTATE 42883)
+pgx	where_id_gt_order:uuid	error:22P02	ERROR: invalid input syntax for type integer: "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11" (SQLSTATE 22P02)
+pgx	where_id_gt_cast_order:uuid	error:42883	ERROR: operator does not exist: integer > uuid (SQLSTATE 42883)
+pgx	select_param:bytes	error:22021	ERROR: invalid byte sequence for encoding "UTF8": 0x00 (SQLSTATE 22021)
+pgx	select_cast:bytes	ok	[[0 1 255 32 78 85 76 45 102 114 101 101]]
+pgx	select_one_plus_param:bytes	error:22021	ERROR: invalid byte sequence for encoding "UTF8": 0x00 (SQLSTATE 22021)
+pgx	select_one_plus_cast:bytes	error:42883	ERROR: operator does not exist: integer + bytea (SQLSTATE 42883)
+pgx	select_param_plus_one:bytes	error:22021	ERROR: invalid byte sequence for encoding "UTF8": 0x00 (SQLSTATE 22021)
+pgx	cast:quote	ok	[O'Reilly "x" \ it's]
+pgx	untyped:quote	ok	[O'Reilly "x" \ it's]
+pgx	cast:multibyte	ok	[héllo wörld 日本語 🙂]
+pgx	untyped:multibyte	ok	[héllo wörld 日本語 🙂]
+pgx	plus:two_params	error:42725	ERROR: operator is not unique: unknown + unknown (SQLSTATE 42725)
+pgx	insert:all_columns	ok	INSERT 0 1
+pgx	insert:two_columns	ok	INSERT 0 1
+pgx	insert:returning	ok	INSERT 0 1
+pgx	update:set_and_where	ok	UPDATE 1
+pgx	delete:where	ok	DELETE 0

@@ -59,11 +59,11 @@ OID_UNKNOWN = 0
 TABLE = "probe_types"
 CREATE_TABLE = (
     f"CREATE TABLE {TABLE} (id INT PRIMARY KEY, big BIGINT, fl DOUBLE PRECISION, "
-    "flag BOOLEAN, name TEXT, ts TIMESTAMP, u UUID, data BYTEA)"
+    "flag BOOLEAN, name TEXT, ts TIMESTAMP, u UUID)"
 )
 INSERT_ALL = (
-    f"INSERT INTO {TABLE} (id, big, fl, flag, name, ts, u, data) "
-    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    f"INSERT INTO {TABLE} (id, big, fl, flag, name, ts, u) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7)"
 )
 
 
@@ -350,7 +350,8 @@ COLUMN_OF: dict[str, str] = {
     "text": "name",
     "timestamp": "ts",
     "uuid": "u",
-    "bytes": "data",
+    # ProximaDB's CREATE TABLE refuses a BYTEA column: bytes are exercised
+    # through the SELECT shapes only.
 }
 
 
@@ -359,20 +360,23 @@ def type_cases() -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     for name, oid, binary_value, text_value in TYPES:
         cast = CASTS[name]
-        column = COLUMN_OF[name]
         shapes = [
             ("select_param", "SELECT $1"),
             ("select_cast", f"SELECT $1::{cast}"),
             ("select_one_plus_param", "SELECT 1 + $1"),
             ("select_one_plus_cast", f"SELECT 1 + $1::{cast}"),
             ("select_param_plus_one", "SELECT $1 + 1"),
-            ("where_column_eq", f"SELECT id FROM {TABLE} WHERE {column} = $1"),
-            ("where_column_eq_cast", f"SELECT id FROM {TABLE} WHERE {column} = $1::{cast}"),
-            ("where_id_eq", f"SELECT id FROM {TABLE} WHERE id = $1"),
-            ("where_id_eq_cast", f"SELECT id FROM {TABLE} WHERE id = $1::{cast}"),
-            ("where_id_gt_order", f"SELECT id FROM {TABLE} WHERE id > $1 ORDER BY id"),
-            ("where_id_gt_cast_order", f"SELECT id FROM {TABLE} WHERE id > $1::{cast} ORDER BY id"),
         ]
+        if name in COLUMN_OF:
+            column = COLUMN_OF[name]
+            shapes += [
+                ("where_column_eq", f"SELECT id FROM {TABLE} WHERE {column} = $1"),
+                ("where_column_eq_cast", f"SELECT id FROM {TABLE} WHERE {column} = $1::{cast}"),
+                ("where_id_eq", f"SELECT id FROM {TABLE} WHERE id = $1"),
+                ("where_id_eq_cast", f"SELECT id FROM {TABLE} WHERE id = $1::{cast}"),
+                ("where_id_gt_order", f"SELECT id FROM {TABLE} WHERE id > $1 ORDER BY id"),
+                ("where_id_gt_cast_order", f"SELECT id FROM {TABLE} WHERE id > $1::{cast} ORDER BY id"),
+            ]
         for shape, sql in shapes:
             cases.append(
                 {
@@ -594,7 +598,6 @@ def inference_cases() -> list[dict[str, Any]]:
         ("t_eq_name", f"SELECT id FROM {TABLE} WHERE name = $1"),
         ("t_eq_ts", f"SELECT id FROM {TABLE} WHERE ts = $1"),
         ("t_eq_u", f"SELECT id FROM {TABLE} WHERE u = $1"),
-        ("t_eq_data", f"SELECT id FROM {TABLE} WHERE data = $1"),
         ("t_id_gt_param_order", f"SELECT id FROM {TABLE} WHERE id > $1 ORDER BY id"),
         ("t_id_gt_bigcast_order", f"SELECT id FROM {TABLE} WHERE id > $1::bigint ORDER BY id"),
         ("t_param_eq_id", f"SELECT id FROM {TABLE} WHERE $1 = id"),
@@ -621,7 +624,7 @@ def inference_cases() -> list[dict[str, Any]]:
         ("t_exists", f"SELECT EXISTS (SELECT 1 FROM {TABLE} WHERE id = $1)"),
         ("ins_all", INSERT_ALL),
         ("ins_two", f"INSERT INTO {TABLE} (id, name) VALUES ($1, $2)"),
-        ("ins_no_columns", f"INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"),
+        ("ins_no_columns", f"INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, $6, $7)"),
         ("ins_returning", f"INSERT INTO {TABLE} (id, name) VALUES ($1, $2) RETURNING id, name"),
         ("ins_on_conflict", f"INSERT INTO {TABLE} (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"),
         ("ins_select", f"INSERT INTO {TABLE} (id, name) SELECT $1, $2"),

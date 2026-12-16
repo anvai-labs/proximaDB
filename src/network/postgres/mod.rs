@@ -11,6 +11,9 @@
 /// extended-protocol parameter inference + result-column description (TD-102).
 pub mod describe;
 pub mod pgvector_params;
+/// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
+/// parameter's type open (the ParameterDescription OIDs drivers encode by).
+mod param_inference;
 /// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;
 /// Bridge to the new relational pipeline (algebra → planner →

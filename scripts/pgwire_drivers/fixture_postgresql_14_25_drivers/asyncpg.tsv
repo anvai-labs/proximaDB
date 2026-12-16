@@ -1,0 +1,92 @@
+asyncpg	select_param:integer	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 7 (expected str, got int)
+asyncpg	select_cast:integer	ok	[(7,)]
+asyncpg	select_one_plus_param:integer	ok	[(8,)]
+asyncpg	select_one_plus_cast:integer	ok	[(8,)]
+asyncpg	select_param_plus_one:integer	ok	[(8,)]
+asyncpg	where_column_eq:integer	ok	[(7,)]
+asyncpg	where_column_eq_cast:integer	ok	[(7,)]
+asyncpg	where_id_eq:integer	ok	[(7,)]
+asyncpg	where_id_eq_cast:integer	ok	[(7,)]
+asyncpg	where_id_gt_order:integer	ok	[]
+asyncpg	where_id_gt_cast_order:integer	ok	[]
+asyncpg	select_param:bigint	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 5000000000 (expected str, got int)
+asyncpg	select_cast:bigint	ok	[(5000000000,)]
+asyncpg	select_one_plus_param:bigint	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 5000000000 (value out of int32 range)
+asyncpg	select_one_plus_cast:bigint	ok	[(5000000001,)]
+asyncpg	select_param_plus_one:bigint	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 5000000000 (value out of int32 range)
+asyncpg	where_column_eq:bigint	ok	[]
+asyncpg	where_column_eq_cast:bigint	ok	[]
+asyncpg	where_id_eq:bigint	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 5000000000 (value out of int32 range)
+asyncpg	where_id_eq_cast:bigint	ok	[]
+asyncpg	where_id_gt_order:bigint	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 5000000000 (value out of int32 range)
+asyncpg	where_id_gt_cast_order:bigint	ok	[]
+asyncpg	select_param:float	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 2.5 (expected str, got float)
+asyncpg	select_cast:float	ok	[(2.5,)]
+asyncpg	select_one_plus_param:float	ok	[(3,)]
+asyncpg	select_one_plus_cast:float	ok	[(3.5,)]
+asyncpg	select_param_plus_one:float	ok	[(3,)]
+asyncpg	where_column_eq:float	ok	[]
+asyncpg	where_column_eq_cast:float	ok	[]
+asyncpg	where_id_eq:float	ok	[]
+asyncpg	where_id_eq_cast:float	ok	[]
+asyncpg	where_id_gt_order:float	ok	[(7,)]
+asyncpg	where_id_gt_cast_order:float	ok	[(7,)]
+asyncpg	select_param:boolean	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: True (expected str, got bool)
+asyncpg	select_cast:boolean	ok	[(True,)]
+asyncpg	select_one_plus_param:boolean	ok	[(2,)]
+asyncpg	select_one_plus_cast:boolean	error:42883	UndefinedFunctionError: operator does not exist: integer + boolean HINT:  No operator matches the given name and argument types. You might need to add explicit 
+asyncpg	select_param_plus_one:boolean	ok	[(2,)]
+asyncpg	where_column_eq:boolean	ok	[(7,)]
+asyncpg	where_column_eq_cast:boolean	ok	[(7,)]
+asyncpg	where_id_eq:boolean	ok	[]
+asyncpg	where_id_eq_cast:boolean	error:42883	UndefinedFunctionError: operator does not exist: integer = boolean HINT:  No operator matches the given name and argument types. You might need to add explicit 
+asyncpg	where_id_gt_order:boolean	ok	[(7,)]
+asyncpg	where_id_gt_cast_order:boolean	error:42883	UndefinedFunctionError: operator does not exist: integer > boolean HINT:  No operator matches the given name and argument types. You might need to add explicit 
+asyncpg	select_param:text	ok	[('héllo wörld 日本語',)]
+asyncpg	select_cast:text	ok	[('héllo wörld 日本語',)]
+asyncpg	select_one_plus_param:text	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 'héllo wörld 日本語' ('str' object cannot be interpreted as an integer)
+asyncpg	select_one_plus_cast:text	error:42883	UndefinedFunctionError: operator does not exist: integer + text HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	select_param_plus_one:text	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 'héllo wörld 日本語' ('str' object cannot be interpreted as an integer)
+asyncpg	where_column_eq:text	ok	[]
+asyncpg	where_column_eq_cast:text	ok	[]
+asyncpg	where_id_eq:text	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 'héllo wörld 日本語' ('str' object cannot be interpreted as an integer)
+asyncpg	where_id_eq_cast:text	error:42883	UndefinedFunctionError: operator does not exist: integer = text HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	where_id_gt_order:text	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: 'héllo wörld 日本語' ('str' object cannot be interpreted as an integer)
+asyncpg	where_id_gt_cast_order:text	error:42883	UndefinedFunctionError: operator does not exist: integer > text HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	select_param:timestamp	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: datetime.datetime(2024, 1, 2, 3, 4, 5) (expected str, got datetime)
+asyncpg	select_cast:timestamp	ok	[(datetime.datetime(2024, 1, 2, 3, 4, 5),)]
+asyncpg	select_one_plus_param:timestamp	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: datetime.datetime(2024, 1, 2, 3, 4, 5) ('datetime.datetime' object cannot be interpreted as an integer)
+asyncpg	select_one_plus_cast:timestamp	error:42883	UndefinedFunctionError: operator does not exist: integer + timestamp without time zone HINT:  No operator matches the given name and argument types. You might n
+asyncpg	select_param_plus_one:timestamp	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: datetime.datetime(2024, 1, 2, 3, 4, 5) ('datetime.datetime' object cannot be interpreted as an integer)
+asyncpg	where_column_eq:timestamp	ok	[]
+asyncpg	where_column_eq_cast:timestamp	ok	[]
+asyncpg	where_id_eq:timestamp	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: datetime.datetime(2024, 1, 2, 3, 4, 5) ('datetime.datetime' object cannot be interpreted as an integer)
+asyncpg	where_id_eq_cast:timestamp	error:42883	UndefinedFunctionError: operator does not exist: integer = timestamp without time zone HINT:  No operator matches the given name and argument types. You might n
+asyncpg	where_id_gt_order:timestamp	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: datetime.datetime(2024, 1, 2, 3, 4, 5) ('datetime.datetime' object cannot be interpreted as an integer)
+asyncpg	where_id_gt_cast_order:timestamp	error:42883	UndefinedFunctionError: operator does not exist: integer > timestamp without time zone HINT:  No operator matches the given name and argument types. You might n
+asyncpg	select_param:uuid	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e... (expected str, got UUID)
+asyncpg	select_cast:uuid	ok	[(UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11'),)]
+asyncpg	select_one_plus_param:uuid	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e... (value out of int32 range)
+asyncpg	select_one_plus_cast:uuid	error:42883	UndefinedFunctionError: operator does not exist: integer + uuid HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	select_param_plus_one:uuid	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e... (value out of int32 range)
+asyncpg	where_column_eq:uuid	ok	[(7,)]
+asyncpg	where_column_eq_cast:uuid	ok	[(7,)]
+asyncpg	where_id_eq:uuid	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e... (value out of int32 range)
+asyncpg	where_id_eq_cast:uuid	error:42883	UndefinedFunctionError: operator does not exist: integer = uuid HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	where_id_gt_order:uuid	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: UUID('6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e... (value out of int32 range)
+asyncpg	where_id_gt_cast_order:uuid	error:42883	UndefinedFunctionError: operator does not exist: integer > uuid HINT:  No operator matches the given name and argument types. You might need to add explicit typ
+asyncpg	select_param:bytes	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: b'\x00\x01\xff NUL-free' (expected str, got bytes)
+asyncpg	select_cast:bytes	ok	[(b'\x00\x01\xff NUL-free',)]
+asyncpg	select_one_plus_param:bytes	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: b'\x00\x01\xff NUL-free' ('bytes' object cannot be interpreted as an integer)
+asyncpg	select_one_plus_cast:bytes	error:42883	UndefinedFunctionError: operator does not exist: integer + bytea HINT:  No operator matches the given name and argument types. You might need to add explicit ty
+asyncpg	select_param_plus_one:bytes	error:asyncpg.exceptions.DataError	DataError: invalid input for query argument $1: b'\x00\x01\xff NUL-free' ('bytes' object cannot be interpreted as an integer)
+asyncpg	cast:quote	ok	[('O\'Reilly "x" \\ it\'s',)]
+asyncpg	untyped:quote	ok	[('O\'Reilly "x" \\ it\'s',)]
+asyncpg	cast:multibyte	ok	[('héllo wörld 日本語 🙂',)]
+asyncpg	untyped:multibyte	ok	[('héllo wörld 日本語 🙂',)]
+asyncpg	plus:two_params	error:42725	AmbiguousFunctionError: operator is not unique: unknown + unknown HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+asyncpg	insert:all_columns	ok	INSERT 0 1
+asyncpg	insert:two_columns	ok	INSERT 0 1
+asyncpg	insert:returning	ok	INSERT 0 1
+asyncpg	update:set_and_where	ok	UPDATE 1
+asyncpg	delete:where	ok	DELETE 0

@@ -1,0 +1,93 @@
+name	kind	params	sql
+select_param:integer	select	integer	SELECT $1
+select_cast:integer	select	integer	SELECT $1::int4
+select_one_plus_param:integer	select	integer	SELECT 1 + $1
+select_one_plus_cast:integer	select	integer	SELECT 1 + $1::int4
+select_param_plus_one:integer	select	integer	SELECT $1 + 1
+where_column_eq:integer	select	integer	SELECT id FROM probe_types WHERE id = $1
+where_column_eq_cast:integer	select	integer	SELECT id FROM probe_types WHERE id = $1::int4
+where_id_eq:integer	select	integer	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:integer	select	integer	SELECT id FROM probe_types WHERE id = $1::int4
+where_id_gt_order:integer	select	integer	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:integer	select	integer	SELECT id FROM probe_types WHERE id > $1::int4 ORDER BY id
+select_param:bigint	select	bigint	SELECT $1
+select_cast:bigint	select	bigint	SELECT $1::bigint
+select_one_plus_param:bigint	select	bigint	SELECT 1 + $1
+select_one_plus_cast:bigint	select	bigint	SELECT 1 + $1::bigint
+select_param_plus_one:bigint	select	bigint	SELECT $1 + 1
+where_column_eq:bigint	select	bigint	SELECT id FROM probe_types WHERE big = $1
+where_column_eq_cast:bigint	select	bigint	SELECT id FROM probe_types WHERE big = $1::bigint
+where_id_eq:bigint	select	bigint	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:bigint	select	bigint	SELECT id FROM probe_types WHERE id = $1::bigint
+where_id_gt_order:bigint	select	bigint	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:bigint	select	bigint	SELECT id FROM probe_types WHERE id > $1::bigint ORDER BY id
+select_param:float	select	float	SELECT $1
+select_cast:float	select	float	SELECT $1::float8
+select_one_plus_param:float	select	float	SELECT 1 + $1
+select_one_plus_cast:float	select	float	SELECT 1 + $1::float8
+select_param_plus_one:float	select	float	SELECT $1 + 1
+where_column_eq:float	select	float	SELECT id FROM probe_types WHERE fl = $1
+where_column_eq_cast:float	select	float	SELECT id FROM probe_types WHERE fl = $1::float8
+where_id_eq:float	select	float	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:float	select	float	SELECT id FROM probe_types WHERE id = $1::float8
+where_id_gt_order:float	select	float	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:float	select	float	SELECT id FROM probe_types WHERE id > $1::float8 ORDER BY id
+select_param:boolean	select	boolean	SELECT $1
+select_cast:boolean	select	boolean	SELECT $1::boolean
+select_one_plus_param:boolean	select	boolean	SELECT 1 + $1
+select_one_plus_cast:boolean	select	boolean	SELECT 1 + $1::boolean
+select_param_plus_one:boolean	select	boolean	SELECT $1 + 1
+where_column_eq:boolean	select	boolean	SELECT id FROM probe_types WHERE flag = $1
+where_column_eq_cast:boolean	select	boolean	SELECT id FROM probe_types WHERE flag = $1::boolean
+where_id_eq:boolean	select	boolean	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:boolean	select	boolean	SELECT id FROM probe_types WHERE id = $1::boolean
+where_id_gt_order:boolean	select	boolean	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:boolean	select	boolean	SELECT id FROM probe_types WHERE id > $1::boolean ORDER BY id
+select_param:text	select	text	SELECT $1
+select_cast:text	select	text	SELECT $1::text
+select_one_plus_param:text	select	text	SELECT 1 + $1
+select_one_plus_cast:text	select	text	SELECT 1 + $1::text
+select_param_plus_one:text	select	text	SELECT $1 + 1
+where_column_eq:text	select	text	SELECT id FROM probe_types WHERE name = $1
+where_column_eq_cast:text	select	text	SELECT id FROM probe_types WHERE name = $1::text
+where_id_eq:text	select	text	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:text	select	text	SELECT id FROM probe_types WHERE id = $1::text
+where_id_gt_order:text	select	text	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:text	select	text	SELECT id FROM probe_types WHERE id > $1::text ORDER BY id
+select_param:timestamp	select	timestamp	SELECT $1
+select_cast:timestamp	select	timestamp	SELECT $1::timestamp
+select_one_plus_param:timestamp	select	timestamp	SELECT 1 + $1
+select_one_plus_cast:timestamp	select	timestamp	SELECT 1 + $1::timestamp
+select_param_plus_one:timestamp	select	timestamp	SELECT $1 + 1
+where_column_eq:timestamp	select	timestamp	SELECT id FROM probe_types WHERE ts = $1
+where_column_eq_cast:timestamp	select	timestamp	SELECT id FROM probe_types WHERE ts = $1::timestamp
+where_id_eq:timestamp	select	timestamp	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:timestamp	select	timestamp	SELECT id FROM probe_types WHERE id = $1::timestamp
+where_id_gt_order:timestamp	select	timestamp	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:timestamp	select	timestamp	SELECT id FROM probe_types WHERE id > $1::timestamp ORDER BY id
+select_param:uuid	select	uuid	SELECT $1
+select_cast:uuid	select	uuid	SELECT $1::uuid
+select_one_plus_param:uuid	select	uuid	SELECT 1 + $1
+select_one_plus_cast:uuid	select	uuid	SELECT 1 + $1::uuid
+select_param_plus_one:uuid	select	uuid	SELECT $1 + 1
+where_column_eq:uuid	select	uuid	SELECT id FROM probe_types WHERE u = $1
+where_column_eq_cast:uuid	select	uuid	SELECT id FROM probe_types WHERE u = $1::uuid
+where_id_eq:uuid	select	uuid	SELECT id FROM probe_types WHERE id = $1
+where_id_eq_cast:uuid	select	uuid	SELECT id FROM probe_types WHERE id = $1::uuid
+where_id_gt_order:uuid	select	uuid	SELECT id FROM probe_types WHERE id > $1 ORDER BY id
+where_id_gt_cast_order:uuid	select	uuid	SELECT id FROM probe_types WHERE id > $1::uuid ORDER BY id
+select_param:bytes	select	bytes	SELECT $1
+select_cast:bytes	select	bytes	SELECT $1::bytea
+select_one_plus_param:bytes	select	bytes	SELECT 1 + $1
+select_one_plus_cast:bytes	select	bytes	SELECT 1 + $1::bytea
+select_param_plus_one:bytes	select	bytes	SELECT $1 + 1
+cast:quote	select	text_quote	SELECT $1::text
+untyped:quote	select	text_quote	SELECT $1
+cast:multibyte	select	text_multibyte	SELECT $1::text
+untyped:multibyte	select	text_multibyte	SELECT $1
+plus:two_params	select	integer,integer	SELECT $1 + $2
+insert:all_columns	dml	integer_dml,bigint,float,boolean,text,timestamp,uuid	INSERT INTO probe_types (id, big, fl, flag, name, ts, u) VALUES ($1, $2, $3, $4, $5, $6, $7)
+insert:two_columns	dml	integer_dml,text_quote	INSERT INTO probe_types (id, name) VALUES ($1, $2)
+insert:returning	dml	integer_dml,text_multibyte	INSERT INTO probe_types (id, name) VALUES ($1, $2) RETURNING id, name
+update:set_and_where	dml	text_quote,bigint,integer	UPDATE probe_types SET name = $1, big = $2 WHERE id = $3
+delete:where	dml	integer_dml	DELETE FROM probe_types WHERE id = $1
