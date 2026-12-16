@@ -174,24 +174,37 @@ The frame checks above were replayed against a server built from unmodified
 develop `21de88b51` (`cargo build -p proximadb-server --bin proximadb-server`,
 the dev profile, the server's 32 MiB workers, on Apple silicon), on the night
 of 15–16 December 2026. Every figure in this subsection is from that build and
-that commit. A client written on the raw wire protocols sent each statement to
-a fresh server; the resident size (`ps -o rss`) was sampled every 4 ms while a
-statement was being handled and read 0.2 s after it.
+that commit, except the stack-overflow thresholds at its end, which come from
+another commit and other builds and say so there. The whole corpus ran against
+one server process, started fresh for the run; it was never restarted, because
+it never stopped. A client written on the raw wire protocols sent each statement
+over a new connection; the resident size (`ps -o rss`) was sampled every 4 ms
+while a statement was being handled, and read 0.5 s after a single probe and
+0.2 s after one of a series.
 
 [cols="1,5", options="header"]
 |===
 | | What was sent
 
-| Shapes | A sum `1 + 1 + …`, a concatenation `'a' \|\| 'a' \|\| …`, an `AND` chain `(1 = 1) AND (1 = 1) …` and a cast chain `1::int::int …`, each under `FROM`, in a `WHERE`, in `INSERT INTO t VALUES (…)` and under `EXPLAIN`; a `UNION ALL` of 10,000 operands and a `VALUES (1) UNION ALL VALUES (1) …` chain of 10,000; parentheses 200,000 deep; `CASE`, function calls and subqueries each nested 20,000 deep; an `IN` list of 100,000; a batch of 300 `SELECT 1;`; an `UPDATE` of 1,100 assignments; a `SELECT` followed by blanks to 2, 10, 30 and 50 MiB; one `COPY` frame of 2 MiB
+| Shapes | A sum `1 + 1 + …`, a concatenation `'a' \|\| 'a' \|\| …`, an `AND` chain `(1 = 1) AND (1 = 1) …` and a cast chain `1::int::int …`, each under `FROM`, in a `WHERE`, in `INSERT INTO t VALUES (…)` and under `EXPLAIN`; a `UNION ALL` of 10,000 operands and a `VALUES (1) UNION ALL VALUES (1) …` chain of 10,000; parentheses 200,000 deep; `CASE`, function calls and subqueries each nested 20,000 deep; an `IN` list of 100,000; a batch of 300 `SELECT 1;`; an `UPDATE` of 1,100 assignments; a `SELECT` followed by blanks to 2, 10 and 50 MiB; one `COPY` frame of 2 MiB. Afterwards, as targeted checks: 30 MiB of blanks over the three HTTP routes, and ten statements over gRPC
 | Sizes | Chains of 200,000 and 1,000,000 terms
 | Surfaces | The pgwire simple and extended protocols, `POST /api/v2/sql`, `POST /api/v2/query` (uql and federated), gRPC `ProximaRecordService.ExecuteQuery`
-| Series | 20 refused statements in a row on pgwire simple, on `/api/v2/sql` and on `/api/v2/query`; 50 on one pgwire connection, a second apart
+| Series | 20 refused statements in a row on pgwire simple, then on `/api/v2/sql`, then on `/api/v2/query`, the three on that same server process; then 50 on one pgwire connection, a second apart
 | Largest accepted | A 1 MiB literal; 1 MiB of blanks; an `IN` list of 16,000; an `INSERT` of 5,000 rows; a chain of 1,024 operators; a `UNION ALL` of 256 bodies
-| Probes | 345
+| Probes | 345 sent: 281 in the corpus, then 4 over HTTP, 10 over gRPC, and the series of 50. 32 of the corpus records are empty: those gRPC probes failed inside the probe client (a defect of the client, `'bytes' object has no attribute 'encode'`), and the statement never reached the server
 |===
 
-**No abort.** The server answered every statement, was still running at the
-end of each series, and answered `SELECT 1 + 1 AS two` after every refusal.
+**No abort.** No probe ended with a dead server, and the server was running at
+the end of each series. After every refusal that left the connection open,
+`SELECT 1 + 1 AS two` was answered. Of the 281 corpus records, 184 were
+answered by the server and 96 ended without an answer from it: 64 were oversize
+pgwire frames (52 on the simple protocol, 12 on the extended), which the server
+refuses by closing the connection — after each of the 24 among the shape probes
+the next statement, on a new connection, was served — and 32 were the gRPC
+probes that failed inside the client. gRPC was covered afterwards by ten
+targeted checks with the client fixed: the server answered eight of them with
+54001, served one that was within the bounds, and did not see the tenth, 50 MiB,
+which the client library's own 4 MiB message limit refused first.
 
 [cols="2,2,4", options="header"]
 |===
@@ -201,9 +214,9 @@ end of each series, and answered `SELECT 1 + 1 AS two` after every refusal.
 | Past the budget, within 1 MiB | `POST /api/v2/sql` | HTTP 400 `invalid_argument`, the same message with `(SQLSTATE 54001)`
 | Past the budget, within 1 MiB | `POST /api/v2/query` | HTTP 400 `Query rejected: … (SQLSTATE 54001)`
 | Past the budget, within 1 MiB | gRPC `ExecuteQuery` | `INVALID_ARGUMENT`, the same message with `(SQLSTATE 54001)`
-| More than 1 MiB of text | pgwire, both protocols | `FATAL` 54001 `PGWire message exceeds its size limit`, and the connection is closed; 2, 10 and 50 MiB were not read (5 to 32 ms, no growth)
+| More than 1 MiB of text | pgwire, both protocols | The connection is closed (the client saw it close in 4 to 32 ms, with no growth). The `FATAL` 54001 `PGWire message exceeds its size limit` that the source sends before closing was not observed by this client; 2, 10 and 50 MiB were not read
 | More than 1 MiB of text | `POST /api/v2/sql`, `POST /api/v2/query` | HTTP 400 `… exceeds the 1048576-byte limit (SQLSTATE 54001)`
-| More than 1 MiB of text | gRPC `ExecuteQuery` | `INVALID_ARGUMENT` `SQL text exceeds the 1048576-byte limit (SQLSTATE 54001)`
+| More than 1 MiB of text | gRPC `ExecuteQuery` | `INVALID_ARGUMENT` `SQL text exceeds the 1048576-byte limit (SQLSTATE 54001)`. At 50 MiB the client library's own 4 MiB message limit answered `OutOfRange` first, and the server was not reached
 | A body past 6 MiB + 64 KiB | `POST /api/v2/sql` | Refused at the body limit in 0.14 s for 30 MiB, with no growth. The connection was closed while the body was still arriving; the 413 the route answers is what #2680's own test pins, not something this probe observed
 | A `COPY` frame of 2 MiB | pgwire | `COPY` completes, and the session goes on
 |===
@@ -214,18 +227,26 @@ Memory, as measured:
 |===
 | | Growth of the resident size | How it was read
 
-| A refused statement of 800 KB (a 200,000-term sum under `FROM`) | +67 MB each | On pgwire simple, pgwire extended, `/api/v2/sql`, `/api/v2/query` and gRPC alike: +68 to +74 MB at its peak, still there 0.2 s after
-| 20 refused statements of 800 KB | +1,134 MB | pgwire simple, a new connection each: 297 MB to 1,431 MB. `/api/v2/sql`: +632 MB. `/api/v2/query`: +1,130 MB
-| 50 refused statements of 800 KB | +1,370 MB at the 20th, +992 MB at the 50th | One pgwire connection, a second apart: +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements. A plateau near 1.4 GB, not a leak
+| A refused 200,000-term statement of 800 KB (a sum under `FROM`) | +67 to +74 MB each | On pgwire simple, pgwire extended, `/api/v2/sql`, `/api/v2/query` (uql and federated) and, in the targeted checks, gRPC: at the peak of the statement, still there 0.5 s after. The other chain shapes of 200,000 terms cost about the same (`WHERE` +67 to +69 MB, `INSERT` +67, `EXPLAIN` +67 to +68); other refused shapes cost less — a cast chain +33 to +36 MB, 200,000 parentheses +33 to +34 MB, the `IN` list of 100,000 and 20,000 nested `CASE` +16 to +18 MB, the set operation +10 to +12 MB, the `VALUES` chain +8 to +9 MB, nested subqueries +2 to +7 MB, nested calls +0 to +5 MB. The concatenation and `AND` chains of 200,000 terms are over 1 MiB, so pgwire refused them unread and the HTTP routes by the byte cap
+| 20 refused statements of 800 KB | +1,134 MB | pgwire simple, a new connection each: 297 MB to 1,431 MB. Then on the same server `/api/v2/sql`: +632 MB (to 2,063 MB). Then `/api/v2/query`: +1,130 MB (to 3,193 MB)
+| 50 refused statements of 800 KB | +1,370 MB at the 20th; +992 MB at the 50th | One pgwire connection, a second apart: +67, +134, +335 and +693 MB after 1, 2, 5 and 10 statements, and +1,306, +1,193 and +992 MB at the 30th, 40th and 50th. This one run peaked at the 20th. The three 20-statement series above, run one after the other on the same server, went from 297 MB to 3,193 MB without plateauing; and the page compressor was active during the run, so a fall in the resident size does not show that memory was returned
 | A refused statement over 1 MiB | +0 MB | pgwire closes the connection before reading it
-| An accepted 1 MiB of blanks | +730 MB (extended), +782 MB (`/api/v2/sql`), +704 MB (gRPC), +62 MB (simple) | In 0.12 to 0.58 s
+| An accepted 1 MiB of blanks | +782 MB (`/api/v2/sql`), +730 MB (extended), +368 MB (`/api/v2/query`, federated), +92 MB (`/api/v2/query`, uql), +62 MB (simple); +704 MB over gRPC in the targeted checks | In 0.12 to 0.58 s
 | An accepted 1 MiB literal | +1 to +21 MB | In 0.13 to 0.38 s
-| A 30 MiB body to `/api/v2/query` | +89 MB, in 2.1 s | Read in full, then HTTP 400. `/api/v2/sql` refuses such a body at its limit; `/api/v2/query` has none
+| A 30 MiB body to `/api/v2/query` (a targeted check) | +89 MB, in 2.1 s | Read in full, then HTTP 400. `/api/v2/sql` refuses such a body at its limit; `/api/v2/query` has none
 |===
 
-The other accepted statements: an `IN` list of 16,000 in 0.09 to 0.18 s, an
-`INSERT` of 5,000 rows in 0.01 to 0.25 s, a `UNION ALL` of 256 bodies in
-0.05 s, and a chain of 1,024 operators in 0.72 to 0.84 s (it is evaluated).
+The other accepted statements, each admitted by the budget: an `IN` list of
+16,000 in 0.09 to 0.19 s; a chain of 1,024 operators in 0.72 to 0.84 s (it is
+evaluated); a `UNION ALL` of 256 bodies in 0.05 to 0.06 s; and an `INSERT` of
+5,000 rows in 0.01 to 0.25 s — admitted on pgwire simple, pgwire extended,
+`/api/v2/sql` and `/api/v2/query` (its gRPC probe failed inside the client) and
+executed on the first only, `INSERT 0 5000`. The repeats met a duplicate key on
+pgwire extended (23505: the rows were already there), an HTTP 500 on
+`/api/v2/sql`, and the query port's read-only 400. The 500's server log says
+`Table 't' does not exist`: a table created over pgwire is not visible to the
+authority over HTTP — a gap in table visibility between transports, not an
+admission defect.
 
 Wide statements are refused as the budget says: the `IN` list of 100,000 (16,000
 is accepted), the batch of 300, the `UPDATE` of 1,100 assignments. What this
@@ -234,10 +255,13 @@ link:TD-PGWIRE-PARITY-3-sql-admission-cost-and-coverage.adoc[TD-PGWIRE-PARITY-3]
 the cost of a refused statement, the peak of an accepted one, the two query
 routes without a body limit, the tests, and the budgets recorded as choices.
 
-For the margins of the numbers themselves: on the develop before #2680
-(`a6ab8c47c`), with no bound in the way, the same shapes overflowed a worker's
-stack at the smallest number of terms below (the server built the same way,
-with its worker stack patched to 2 MiB and to 8 MiB, and at its own 32 MiB).
+For the margins of the numbers themselves — not from the `21de88b51` build: on
+the develop before #2680 (`a6ab8c47c`), with no bound in the way, the same
+shapes overflowed a worker's stack. Measured on 2026-12-14 on other builds of
+that commit (the same build command, with the worker stack patched to 2 MiB and
+to 8 MiB, and at its own 32 MiB), over pgwire simple, except the two
+set-operation rows, which were sent over `POST /api/v2/sql`. Each cell is the
+smallest number of terms that aborted the server, where the bisection found it.
 
 [cols="3,1,1,1", options="header"]
 |===
@@ -245,9 +269,9 @@ with its worker stack patched to 2 MiB and to 8 MiB, and at its own 32 MiB).
 
 | `INSERT INTO t VALUES (1 + 1 + …)` | 1,109 terms | 6,473 | 27,436
 | `(1 = 1) AND (1 = 1) …` in a `WHERE` | 1,420 terms | 7,873 | 33,684
-| `SELECT 1 + 1 + … FROM t` | 3,442 terms | 20,000 (19,689 survived) | 86,015
-| `VALUES (1) UNION ALL VALUES (1) …` | 47 operands | 400 | 1,844
-| `SELECT 1 FROM t UNION ALL SELECT 1 FROM t …` | 236 operands | 1,590 | 7,038
+| `SELECT 1 + 1 + … FROM t` | 3,442 terms | at most 20,000 (19,689 survived; the bisection stopped there) | 86,015
+| `VALUES (1) UNION ALL VALUES (1) …` (over `POST /api/v2/sql`) | 47 operands | 400 | 1,844
+| `SELECT 1 FROM t UNION ALL SELECT 1 FROM t …` (over `POST /api/v2/sql`) | 236 operands | 1,590 | 7,038
 |===
 
 Against the budget (1,024 operators, 256 operands) the narrowest margin on an
