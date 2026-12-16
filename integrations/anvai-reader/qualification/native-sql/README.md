@@ -749,8 +749,10 @@ successful receipt for the producer before closing its incomplete response.
 Release the retry only after the failed meter is visible. Require the
 surviving query and its warm repeat to match the independent aggregate,
 including separate live grants, inventory validation, request meters and
-native EOF receipts. The origin must see exactly one complete refetch of
-the held range and no widened or split transfer overlapping those bytes.
+native EOF receipts. Require survivor requests for every published data file.
+The origin must write the complete body of exactly one retry of the held
+range. Reject widened or split transfers overlapping those bytes. A successful
+write alone cannot prove that the client consumed the data.
 
 The overlap trace has four phases in `arm/requests.json`. They cover the
 producer alone, traffic up to the sample, the rest of the survivor's scan

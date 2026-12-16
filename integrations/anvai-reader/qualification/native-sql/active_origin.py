@@ -34,11 +34,20 @@ class RangeGate:
         self.pause_retry = False
         self.retry = Event()
         self.resume_retry = Event()
+        self.retry_sent = Event()
         self.probed = Event()
         self.partial = Event()
         self.release = Event()
         self.expired = Event()
         self.held = None
+
+    def send_body(self, stream, key, data):
+        # A 2xx header does not prove a successful body write. Client-side
+        # completion is verified independently through the native EOF.
+        require(stream.write(data) == len(data), "short response write")
+        if self.pause_retry and key == self.held and self.retry.is_set():
+            stream.flush()
+            self.retry_sent.set()
 
     def arm_pair(self):
         # Only between hosts, when no handler is using the previous gate.
@@ -139,7 +148,7 @@ def handler(objects, gate):
                     return
                 self.close_connection = True
                 return
-            self.wfile.write(data)
+            gate.send_body(self.wfile, (self.path, start, stop), data)
 
     return Origin
 

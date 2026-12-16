@@ -252,3 +252,47 @@ class ActiveMissTest(unittest.TestCase):
                 gate.resume_retry.set()
             self.assertFalse(retry.result(timeout=2))
         self.assertFalse(gate.expired.is_set())
+
+    def test_survivor_must_read_every_file_even_when_totals_match(self):
+        from active_miss import check_overlap
+        from active_origin import publication_keys
+
+        paths, keys = publication_keys(1, 2)
+        a, b = sorted(paths)
+        meta = [(key, 0, 100) for key in sorted(keys)]
+        held = (a, 3000, 11192)
+        first = meta + [(a, 19000, 19008), (a, 18000, 19000), held]
+        probed = meta + [(a, 0, 2048)]
+        warm = probed + [(b, 0, 2048)]
+        meters = [dict(whole=0, ranges=n) for n in (7, 7, 6)]
+        for timing in ("probe", "retry"):
+            phases = [first, probed[:], [(b, 20000, 20008)], warm]
+            if timing == "probe":
+                phases[2].insert(0, held)
+            else:
+                phases[1].append(held)
+            check_overlap(phases, held, meters, 1, 2, (3000, 12000), timing)
+            phases[2][-1] = (a, 20000, 20008)
+            with self.assertRaisesRegex(ValueError, "survivor file coverage"):
+                check_overlap(phases, held, meters, 1, 2, (3000, 12000), timing)
+
+    def test_failed_retry_body_write_cannot_certify_delivery(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        from active_origin import RangeGate
+
+        gate = RangeGate({"/file": (2, 8)})
+        gate.pause_retry = True
+        held = ("/file", 2, 8)
+        self.assertTrue(gate.claim(*held))
+        gate.resume_retry.set()
+        self.assertFalse(gate.claim(*held))
+        broken = Mock()
+        broken.write.side_effect = BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            gate.send_body(broken, held, b"cdefgh")
+        self.assertFalse(gate.retry_sent.is_set())
+        gate.send_body(BytesIO(), ("/file", 0, 2), b"ab")
+        self.assertFalse(gate.retry_sent.is_set())
+        gate.send_body(BytesIO(), held, b"cdefgh")
+        self.assertTrue(gate.retry_sent.is_set())

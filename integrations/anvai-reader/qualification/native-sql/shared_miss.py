@@ -77,6 +77,7 @@ def trace(arm, gate):
         chunk = gate.chunks[gate.held[0]] if gate.held else None
         write_json(arm / "requests.json", dict(
             verified=verified, phases=phases, held=gate.held, chunk=chunk,
+            **({"retry_sent": gate.retry_sent.is_set()} if gate.pause_retry else {}),
             unassigned=[] if verified else gate.take_requests(), expired=gate.expired.is_set(),
         ))
 

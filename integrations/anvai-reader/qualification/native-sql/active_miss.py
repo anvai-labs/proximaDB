@@ -56,6 +56,9 @@ def check_overlap(phases, held, meters, scale, files, chunk, timing):
     boundary = after[:1] if timing == "probe" else blocked[-1:]
     require(len(blocked) == files + 3 + int(timing == "retry") and boundary == [held],
             "unexpected retry boundary")
+    data, _ = publication_keys(scale, files)
+    require({p for p, _, _ in blocked + after if p.endswith(".parquet")} == data,
+            "incomplete survivor file coverage")
     check_requests([first, blocked + after, warm], held, meters, scale, files, chunk)
     require(all(b == 2048 for p, _, b in warm if p.endswith(".parquet")),
             "wrong warm prefix size")
@@ -188,7 +191,8 @@ def exercise(host, child, gate, stock, sql, want, mode, timing, phases):
             finally:
                 gate.resume_retry.set()
             survivor.result()
-        require(gate.retry.is_set() and not gate.expired.is_set(), "missing live retry")
+        require(gate.retry.is_set() and gate.retry_sent.wait(2) and not gate.expired.is_set(),
+                "missing live retry or incomplete retry response")
     phases.append(gate.take_requests())
     primary("warm")
     phases.append(gate.take_requests())
