@@ -39,7 +39,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableFunctionImpl};
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
@@ -461,19 +461,20 @@ fn project_record_batch(
 }
 
 /// Shared planning, projection, limit, metrics, and single-batch streaming state
-/// for lazy cross-modal leaf [`ExecutionPlan`]s (`TimeseriesRangeExec` and
-/// `GraphTraverseExec`).
-struct LazySingleBatchState {
-    schema: SchemaRef,
-    projection: Option<Vec<usize>>,
-    has_filters: bool,
-    limit: Option<usize>,
-    properties: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
+/// for lazy cross-modal leaf [`ExecutionPlan`]s (`TimeseriesRangeExec`,
+/// `GraphTraverseExec`, `DocumentScanExec`, and `DocumentPaxScanExec`).
+pub(super) struct LazySingleBatchState {
+    pub(super) schema: SchemaRef,
+    pub(super) projection: Option<Vec<usize>>,
+    pub(super) has_filters: bool,
+    pub(super) limit: Option<usize>,
+    pub(super) properties: Arc<PlanProperties>,
+    pub(super) metrics: ExecutionPlanMetricsSet,
+    trace: Option<Arc<crate::observability::io_trace::IoTrace>>,
 }
 
 impl LazySingleBatchState {
-    fn try_new(
+    pub(super) fn try_new(
         full_schema: SchemaRef,
         projection: Option<&[usize]>,
         filters: &[Expr],
@@ -502,10 +503,11 @@ impl LazySingleBatchState {
             limit: safe_limit,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            trace: crate::observability::io_trace::current_handle(),
         })
     }
 
-    fn with_fetch(&self, limit: Option<usize>) -> Option<Self> {
+    pub(super) fn with_fetch(&self, limit: Option<usize>) -> Option<Self> {
         let next_limit = match limit {
             None => None,
             Some(new_limit) => {
@@ -525,10 +527,15 @@ impl LazySingleBatchState {
             limit: next_limit,
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
+            trace: self.trace.clone(),
         })
     }
 
-    fn statistics(&self, exec_name: &str, args: &StatisticsArgs) -> DFResult<Arc<Statistics>> {
+    pub(super) fn statistics(
+        &self,
+        exec_name: &str,
+        args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
         if let Some(partition) = args.partition()
             && partition != 0
         {
@@ -539,7 +546,9 @@ impl LazySingleBatchState {
         Ok(Arc::new(Statistics::new_unknown(&self.schema)))
     }
 
-    fn stream_single_batch<F>(
+    /// Stream a single lazily-produced [`RecordBatch`] whose schema already
+    /// matches `self.schema` (after caller-side projection pushdown).
+    pub(super) fn stream_projected_batch<F>(
         &self,
         partition: usize,
         exec_name: &str,
@@ -555,23 +564,27 @@ impl LazySingleBatchState {
             )));
         }
         let schema = self.schema.clone();
-        let projection = self.projection.clone();
         let limit = self.limit;
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let trace = crate::observability::io_trace::current_handle().or_else(|| self.trace.clone());
 
         let stream_schema = schema.clone();
         let stream = futures::stream::once(async move {
             let _timer = baseline_metrics.elapsed_compute().timer();
-            let mut batch = fetch_batch.await?;
+            let mut batch = match trace {
+                Some(t) => {
+                    crate::observability::io_trace::scope_with_handle(t, fetch_batch).await?
+                }
+                None => fetch_batch.await?,
+            };
             if let Some(lim) = limit
                 && batch.num_rows() > lim
             {
                 batch = batch.slice(0, lim);
             }
-            let projected = project_record_batch(batch, projection.as_deref(), &schema)?;
-            baseline_metrics.record_output(projected.num_rows());
+            baseline_metrics.record_output(batch.num_rows());
             baseline_metrics.done();
-            Ok(projected)
+            Ok(batch)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -579,7 +592,80 @@ impl LazySingleBatchState {
             stream,
         )))
     }
+
+    pub(super) fn stream_single_batch<F>(
+        &self,
+        partition: usize,
+        exec_name: &str,
+        target_label: &str,
+        fetch_batch: F,
+    ) -> DFResult<SendableRecordBatchStream>
+    where
+        F: std::future::Future<Output = DFResult<RecordBatch>> + Send + 'static,
+    {
+        let schema = self.schema.clone();
+        let projection = self.projection.clone();
+        self.stream_projected_batch(partition, exec_name, target_label, async move {
+            let batch = fetch_batch.await?;
+            project_record_batch(batch, projection.as_deref(), &schema)
+        })
+    }
 }
+
+/// Shared `ExecutionPlan` boilerplate for single-partition lazy leaf scans
+/// backed by [`LazySingleBatchState`].
+macro_rules! lazy_leaf_plan_methods {
+    ($exec_name:literal) => {
+        fn name(&self) -> &str {
+            $exec_name
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.state.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+        ) -> DFResult<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            if !children.is_empty() {
+                return Err(DataFusionError::Plan(
+                    concat!($exec_name, " is a leaf plan and takes no children").into(),
+                ));
+            }
+            Ok(self)
+        }
+
+        fn metrics(&self) -> Option<MetricsSet> {
+            Some(self.state.metrics.clone_inner())
+        }
+
+        fn fetch(&self) -> Option<usize> {
+            self.state.limit
+        }
+
+        fn statistics_from_inputs(
+            &self,
+            _input_stats: &[Arc<Statistics>],
+            args: &StatisticsArgs,
+        ) -> DFResult<Arc<Statistics>> {
+            self.state.statistics($exec_name, args)
+        }
+    };
+}
+
+pub(super) use lazy_leaf_plan_methods;
 
 /// Lazy DataFusion [`ExecutionPlan`] for `timeseries_range(collection, start_ms, end_ms)`.
 ///
@@ -662,36 +748,7 @@ impl DisplayAs for TimeseriesRangeExec {
 }
 
 impl ExecutionPlan for TimeseriesRangeExec {
-    fn name(&self) -> &str {
-        "TimeseriesRangeExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.state.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
-    ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Plan(
-                "TimeseriesRangeExec is a leaf plan and takes no children".into(),
-            ));
-        }
-        Ok(self)
-    }
+    lazy_leaf_plan_methods!("TimeseriesRangeExec");
 
     fn execute(
         &self,
@@ -723,14 +780,6 @@ impl ExecutionPlan for TimeseriesRangeExec {
         )
     }
 
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.state.metrics.clone_inner())
-    }
-
-    fn fetch(&self) -> Option<usize> {
-        self.state.limit
-    }
-
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let next_state = self.state.with_fetch(limit)?;
         Some(Arc::new(Self {
@@ -741,14 +790,6 @@ impl ExecutionPlan for TimeseriesRangeExec {
             end_ms: self.end_ms,
             state: next_state,
         }))
-    }
-
-    fn statistics_from_inputs(
-        &self,
-        _input_stats: &[Arc<Statistics>],
-        args: &StatisticsArgs,
-    ) -> DFResult<Arc<Statistics>> {
-        self.state.statistics("TimeseriesRangeExec", args)
     }
 }
 
@@ -1039,36 +1080,7 @@ impl DisplayAs for GraphTraverseExec {
 }
 
 impl ExecutionPlan for GraphTraverseExec {
-    fn name(&self) -> &str {
-        "GraphTraverseExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.state.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
-    ) -> DFResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Plan(
-                "GraphTraverseExec is a leaf plan and takes no children".into(),
-            ));
-        }
-        Ok(self)
-    }
+    lazy_leaf_plan_methods!("GraphTraverseExec");
 
     fn execute(
         &self,
@@ -1120,14 +1132,6 @@ impl ExecutionPlan for GraphTraverseExec {
             })
     }
 
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.state.metrics.clone_inner())
-    }
-
-    fn fetch(&self) -> Option<usize> {
-        self.state.limit
-    }
-
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let next_state = self.state.with_fetch(limit)?;
         Some(Arc::new(Self {
@@ -1139,14 +1143,6 @@ impl ExecutionPlan for GraphTraverseExec {
             tenant: self.tenant.clone(),
             state: next_state,
         }))
-    }
-
-    fn statistics_from_inputs(
-        &self,
-        _input_stats: &[Arc<Statistics>],
-        args: &StatisticsArgs,
-    ) -> DFResult<Arc<Statistics>> {
-        self.state.statistics("GraphTraverseExec", args)
     }
 }
 
@@ -1281,12 +1277,13 @@ impl TableFunctionImpl for GraphTraverseTableFunction {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Document slice (ADR-055 P-DFSource) — `documents(collection)` as a joinable SQL relation over
-// the converged document store. Phase 1 is correctness-first: it exposes `(id, props)` (props as a
-// lossless JSON string) via the same MemTable-delegation the other cross-modal sources use, so a
-// single SQL plan can join documents against relational / vector / timeseries / graph data. The
-// PAX-native pruning payoff (shredded-column pushdown) is a later phase (P-Pushdown); this ADDS a
-// SQL surface and does NOT reroute the existing REST/gRPC `query_documents` API.
+// Document slice (ADR-055 P-DFSource / ADR-097 P3) — `documents(collection)` as a joinable SQL
+// relation over the converged document store. Exposes `(id, props)` (props as a lossless JSON
+// string) via the lazy `DocumentScanExec` plan so a single SQL plan can join documents against
+// relational / vector / timeseries / graph data with zero plan-time I/O. Converged collections
+// with `.pax` segments use `DocumentPaxPushdownProvider` (`DocumentPaxScanExec`) for shredded
+// column projection + block pruning; this ADDS a SQL surface and does NOT reroute the existing
+// REST/gRPC `query_documents` API.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The Arrow schema a `documents(collection)` source exposes: `(id, props)` where `props` is the
@@ -1311,6 +1308,49 @@ pub fn document_rows_to_batch(rows: &[(String, String)]) -> Result<RecordBatch, 
     )
 }
 
+/// Convert `(id, props_json)` document rows into a projected [`RecordBatch`],
+/// building only the requested columns and preserving row counts for empty
+/// projections (`Some(&[])`, e.g. `SELECT COUNT(*)`).
+fn document_rows_to_projected_batch(
+    rows: &[(String, String)],
+    projection: Option<&[usize]>,
+    schema: &SchemaRef,
+) -> DFResult<RecordBatch> {
+    let indices: &[usize] = match projection {
+        Some([]) => {
+            return RecordBatch::try_new_with_options(
+                schema.clone(),
+                Vec::new(),
+                &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+            )
+            .map_err(DataFusionError::from);
+        }
+        Some(indices) => indices,
+        None => &[0, 1],
+    };
+
+    let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        match idx {
+            0 => {
+                let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+                columns.push(Arc::new(StringArray::from(ids)));
+            }
+            1 => {
+                let props: Vec<&str> = rows.iter().map(|(_, p)| p.as_str()).collect();
+                columns.push(Arc::new(StringArray::from(props)));
+            }
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "DocumentScanExec: invalid projection index {other} for documents schema"
+                )));
+            }
+        }
+    }
+
+    RecordBatch::try_new(schema.clone(), columns).map_err(DataFusionError::from)
+}
+
 /// Port yielding a collection's documents as `(id, props_json)` rows — the document analogue of
 /// [`TimeseriesScanPort`]. Kept as a trait so the table source is unit-testable with a fixed set of
 /// documents, independent of the process document service.
@@ -1320,6 +1360,19 @@ pub trait DocumentScanPort: Send + Sync {
     /// structurally; `collection` is tenant-clean. Dead/TTL-expired documents are already filtered
     /// by the underlying `query_documents`.
     async fn scan(&self, tenant: &str, collection: &str) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// Like [`scan`](Self::scan), but lets implementations skip `props` JSON
+    /// serialization when `include_props` is `false` (e.g. `SELECT id` or
+    /// `SELECT COUNT(*)`). Defaults to calling [`scan`](Self::scan).
+    async fn scan_projected(
+        &self,
+        tenant: &str,
+        collection: &str,
+        include_props: bool,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let _ = include_props;
+        self.scan(tenant, collection).await
+    }
 }
 
 /// Production adapter: the process [`DocumentService`] as a [`DocumentScanPort`].
@@ -1328,6 +1381,15 @@ struct DocumentServiceScan(Arc<crate::storage::document::DocumentService>);
 #[async_trait]
 impl DocumentScanPort for DocumentServiceScan {
     async fn scan(&self, tenant: &str, collection: &str) -> anyhow::Result<Vec<(String, String)>> {
+        self.scan_projected(tenant, collection, true).await
+    }
+
+    async fn scan_projected(
+        &self,
+        tenant: &str,
+        collection: &str,
+        include_props: bool,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         // Scope the collection key the way the REST/middleware path does: a named tenant reads
         // `{tenant}/{collection}`; the canonical `DEFAULT_TENANT` uses the bare key.
         let scoped = if tenant == proximadb_tenant::DEFAULT_TENANT {
@@ -1346,20 +1408,23 @@ impl DocumentScanPort for DocumentServiceScan {
             .documents
             .into_iter()
             .map(|doc| {
-                (
-                    doc.id,
+                let props = if include_props {
                     crate::core::search::sql_value_filter::proxima_tree_to_canonical_json_string(
                         &doc.props,
-                    ),
-                )
+                    )
+                } else {
+                    String::new()
+                };
+                (doc.id, props)
             })
             .collect())
     }
 }
 
-/// A DataFusion [`TableProvider`] whose `scan` reads a collection's documents through a
-/// [`DocumentScanPort`] and exposes `(id, props)` rows — so a single SQL plan can join documents
-/// against relational / vector / timeseries / graph data.
+/// A DataFusion [`TableProvider`] whose `scan` returns a lazy [`DocumentScanExec`]
+/// reading a collection's documents through a [`DocumentScanPort`] as `(id, props)`
+/// rows — so a single SQL plan can join documents against relational / vector /
+/// timeseries / graph data without eager plan-time I/O.
 pub struct DocumentTableProvider {
     scan: Arc<dyn DocumentScanPort>,
     tenant: String,
@@ -1390,6 +1455,133 @@ impl std::fmt::Debug for DocumentTableProvider {
     }
 }
 
+/// Lazy DataFusion [`ExecutionPlan`] for `documents(collection)` over [`DocumentScanPort`].
+///
+/// Defers storage reads until [`ExecutionPlan::execute`] is polled so `EXPLAIN`
+/// executes zero document scans, while honoring projection pushdown (skipping
+/// `props` JSON serialization when column 1 is unprojected), safe output row
+/// limits, and [`BaselineMetrics`].
+pub struct DocumentScanExec {
+    scan: Arc<dyn DocumentScanPort>,
+    tenant: String,
+    collection: String,
+    state: LazySingleBatchState,
+}
+
+impl DocumentScanExec {
+    /// Build a lazy [`DocumentScanExec`] from scan parameters without
+    /// performing storage I/O.
+    pub fn try_new(
+        scan: Arc<dyn DocumentScanPort>,
+        tenant: String,
+        collection: String,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Self> {
+        let state = LazySingleBatchState::try_new(documents_schema(), projection, filters, limit)?;
+        Ok(Self {
+            scan,
+            tenant,
+            collection,
+            state,
+        })
+    }
+
+    /// Target collection name.
+    pub fn collection(&self) -> &str {
+        &self.collection
+    }
+
+    /// Safe pushed output row limit, if any.
+    pub fn pushed_limit(&self) -> Option<usize> {
+        self.state.limit
+    }
+}
+
+impl Debug for DocumentScanExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentScanExec")
+            .field("tenant", &self.tenant)
+            .field("collection", &self.collection)
+            .field("projection", &self.state.projection)
+            .field("has_filters", &self.state.has_filters)
+            .field("pushed_limit", &self.state.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for DocumentScanExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match t {
+            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
+                write!(
+                    f,
+                    "DocumentScanExec: collection={}, pushed_limit={:?}",
+                    self.collection, self.state.limit
+                )
+            }
+            DisplayFormatType::Verbose => {
+                write!(
+                    f,
+                    "DocumentScanExec: collection={}, pushed_limit={:?}, projection={:?}",
+                    self.collection, self.state.limit, self.state.projection
+                )
+            }
+        }
+    }
+}
+
+impl ExecutionPlan for DocumentScanExec {
+    lazy_leaf_plan_methods!("DocumentScanExec");
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DFResult<SendableRecordBatchStream> {
+        let scan = self.scan.clone();
+        let tenant = self.tenant.clone();
+        let collection = self.collection.clone();
+        let limit = self.state.limit;
+        let projection = self.state.projection.clone();
+        let schema = self.state.schema.clone();
+        let target_label = format!("collection '{}'", self.collection);
+
+        self.state.stream_projected_batch(
+            partition,
+            "DocumentScanExec",
+            &target_label,
+            async move {
+                if limit == Some(0) {
+                    return document_rows_to_projected_batch(&[], projection.as_deref(), &schema);
+                }
+                let include_props = projection.as_ref().is_none_or(|p| p.contains(&1));
+                let mut rows = scan
+                    .scan_projected(&tenant, &collection, include_props)
+                    .await
+                    .map_err(|e| DataFusionError::Execution(format!("documents scan: {e}")))?;
+                if let Some(lim) = limit
+                    && rows.len() > lim
+                {
+                    rows.truncate(lim);
+                }
+                document_rows_to_projected_batch(&rows, projection.as_deref(), &schema)
+            },
+        )
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let next_state = self.state.with_fetch(limit)?;
+        Some(Arc::new(Self {
+            scan: self.scan.clone(),
+            tenant: self.tenant.clone(),
+            collection: self.collection.clone(),
+            state: next_state,
+        }))
+    }
+}
+
 #[async_trait]
 impl TableProvider for DocumentTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -1402,20 +1594,19 @@ impl TableProvider for DocumentTableProvider {
 
     async fn scan(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let rows = self
-            .scan
-            .scan(&self.tenant, &self.collection)
-            .await
-            .map_err(|e| DataFusionError::Execution(format!("documents scan: {e}")))?;
-        let batch = document_rows_to_batch(&rows).map_err(DataFusionError::from)?;
-        // Delegate to a `MemTable` so projection/filter/limit are honored uniformly.
-        let mem = MemTable::try_new(documents_schema(), vec![vec![batch]])?;
-        mem.scan(state, projection, filters, limit).await
+        Ok(Arc::new(DocumentScanExec::try_new(
+            self.scan.clone(),
+            self.tenant.clone(),
+            self.collection.clone(),
+            projection,
+            filters,
+            limit,
+        )?))
     }
 }
 
@@ -1433,7 +1624,7 @@ pub struct DocumentsTableFunction {
     /// The canonical record route (TD-DOC-PUSHDOWN-1): when present AND the collection resolves
     /// `pax_scan_inputs`, `documents()` serves a storage-inclusive PAX-pruned scan (flushed
     /// segments + unflushed WAL delta + dead-filter/dedup) that also exposes the shredded
-    /// promoted columns as typed columns. `None` ⇒ the `(id, props)` MemTable path only.
+    /// promoted columns as typed columns. `None` ⇒ the lazy `(id, props)` `DocumentScanExec` path.
     record_route: Option<Arc<dyn proximadb_runtime::RecordRoutePort>>,
     /// The process filesystem factory used to read `.pax` segments for the pushdown scan.
     filesystem_factory: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
@@ -1451,7 +1642,7 @@ impl DocumentsTableFunction {
     }
 
     /// Capture the scan port AND the connection tenant, so the read scopes the collection key the
-    /// same way the REST write path does (TD-XMODAL-6). No PAX pushdown (MemTable path only).
+    /// same way the REST write path does (TD-XMODAL-6). No PAX pushdown (`DocumentScanExec` only).
     pub fn with_tenant(scan: Arc<dyn DocumentScanPort>, tenant: Option<String>) -> Self {
         Self {
             scan,
@@ -1465,7 +1656,7 @@ impl DocumentsTableFunction {
     /// the pgwire OLAP route wiring that makes `documents` read REST/gRPC-written data. Also wires
     /// the record route + filesystem factory so a converged collection with `.pax` segments is
     /// served through the correct storage-inclusive PAX pushdown provider (TD-DOC-PUSHDOWN-1),
-    /// falling back to the `(id, props)` MemTable path when neither is available.
+    /// falling back to the lazy `(id, props)` `DocumentScanExec` path when neither is available.
     pub fn from_service_with_tenant(
         service: Arc<crate::storage::document::DocumentService>,
         tenant: Option<String>,
@@ -1480,7 +1671,7 @@ impl DocumentsTableFunction {
     }
 
     /// Try to build the storage-inclusive PAX pushdown provider for `collection`. Returns `None`
-    /// (⇒ MemTable fallback) when the record route / filesystem factory is unwired or the
+    /// (⇒ `DocumentScanExec` fallback) when the record route / filesystem factory is unwired or the
     /// collection isn't PAX-pushdown-eligible (`pax_scan_inputs` ⇒ `None`). Resolving the scan
     /// inputs is async but `call()` is sync, so it runs on the current multi-thread runtime via
     /// `block_in_place` (the server runtime is multi-thread; tests use `flavor = "multi_thread"`).
@@ -1547,7 +1738,7 @@ impl TableFunctionImpl for DocumentsTableFunction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use datafusion::datasource::MemTable;
     use datafusion::prelude::SessionContext;
@@ -2775,7 +2966,7 @@ mod tests {
         assert_eq!(default_rows, r3);
     }
 
-    fn explain_plan_text(batches: &[RecordBatch]) -> String {
+    pub(crate) fn explain_plan_text(batches: &[RecordBatch]) -> String {
         let mut out = String::new();
         for batch in batches {
             let plans = batch
@@ -2984,11 +3175,27 @@ mod tests {
             .value(0)
     }
 
+    pub(crate) fn assert_leaf_with_fetch_contract(
+        filtered: &dyn ExecutionPlan,
+        plain: Arc<dyn ExecutionPlan>,
+    ) {
+        assert_eq!(filtered.fetch(), None);
+        assert!(filtered.with_fetch(Some(2)).is_none());
+        assert_eq!(filtered.with_fetch(None).unwrap().fetch(), None);
+
+        assert_eq!(plain.with_fetch(Some(10)).unwrap().fetch(), Some(5));
+        assert_eq!(plain.with_fetch(Some(2)).unwrap().fetch(), Some(2));
+        assert_eq!(plain.with_fetch(None).unwrap().fetch(), None);
+        let opts = datafusion::physical_plan::ReplaceChildrenOptions::new(
+            datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+        );
+        assert!(plain.clone().replace_children(vec![plain], opts).is_err());
+    }
+
     #[test]
     fn timeseries_and_graph_exec_with_fetch_clears_none_and_refuses_when_filtered() {
         let ts_port: Arc<dyn TimeseriesScanPort> = Arc::new(FixedTimeseriesScan { points: vec![] });
         let ts_filter = datafusion::prelude::col("metric").eq(datafusion::prelude::lit("cpu"));
-
         let ts_filtered = TimeseriesRangeExec::try_new(
             ts_port.clone(),
             "default".into(),
@@ -3000,31 +3207,26 @@ mod tests {
             Some(5),
         )
         .unwrap();
-        assert_eq!(ts_filtered.fetch(), None);
-        assert!(ts_filtered.with_fetch(Some(2)).is_none());
-        assert_eq!(ts_filtered.with_fetch(None).unwrap().fetch(), None);
-
-        let ts_plain = TimeseriesRangeExec::try_new(
-            ts_port,
-            "default".into(),
-            "sensor".into(),
-            0,
-            1000,
-            None,
-            &[],
-            Some(5),
-        )
-        .unwrap();
-        assert_eq!(ts_plain.with_fetch(Some(10)).unwrap().fetch(), Some(5));
-        assert_eq!(ts_plain.with_fetch(Some(2)).unwrap().fetch(), Some(2));
-        assert_eq!(ts_plain.with_fetch(None).unwrap().fetch(), None);
+        let ts_plain: Arc<dyn ExecutionPlan> = Arc::new(
+            TimeseriesRangeExec::try_new(
+                ts_port,
+                "default".into(),
+                "sensor".into(),
+                0,
+                1000,
+                None,
+                &[],
+                Some(5),
+            )
+            .unwrap(),
+        );
+        assert_leaf_with_fetch_contract(&ts_filtered, ts_plain);
 
         let graph_ops: Arc<dyn GraphQueryReadService> = Arc::new(CountingGraphOps::new(
             &["n0", "n1"],
             &[("n0", "n1", "LINK")],
         ));
         let g_filter = datafusion::prelude::col("node_id").eq(datafusion::prelude::lit("n1"));
-
         let g_filtered = GraphTraverseExec::try_new(
             graph_ops.clone(),
             "g".into(),
@@ -3037,24 +3239,220 @@ mod tests {
             Some(5),
         )
         .unwrap();
-        assert_eq!(g_filtered.fetch(), None);
-        assert!(g_filtered.with_fetch(Some(2)).is_none());
-        assert_eq!(g_filtered.with_fetch(None).unwrap().fetch(), None);
+        let g_plain: Arc<dyn ExecutionPlan> = Arc::new(
+            GraphTraverseExec::try_new(
+                graph_ops,
+                "g".into(),
+                "n0".into(),
+                "LINK".into(),
+                3,
+                None,
+                None,
+                &[],
+                Some(5),
+            )
+            .unwrap(),
+        );
+        assert_leaf_with_fetch_contract(&g_filtered, g_plain);
 
-        let g_plain = GraphTraverseExec::try_new(
-            graph_ops,
-            "g".into(),
-            "n0".into(),
-            "LINK".into(),
-            3,
+        let doc_port: Arc<dyn DocumentScanPort> = Arc::new(FixedDocScan { rows: vec![] });
+        let d_filter = datafusion::prelude::col("id").eq(datafusion::prelude::lit("d1"));
+        let d_filtered = DocumentScanExec::try_new(
+            doc_port.clone(),
+            "default".into(),
+            "orders".into(),
             None,
-            None,
-            &[],
+            &[d_filter],
             Some(5),
         )
         .unwrap();
-        assert_eq!(g_plain.with_fetch(Some(10)).unwrap().fetch(), Some(5));
-        assert_eq!(g_plain.with_fetch(Some(2)).unwrap().fetch(), Some(2));
-        assert_eq!(g_plain.with_fetch(None).unwrap().fetch(), None);
+        let d_plain = Arc::new(
+            DocumentScanExec::try_new(
+                doc_port,
+                "default".into(),
+                "orders".into(),
+                None,
+                &[],
+                Some(5),
+            )
+            .unwrap(),
+        );
+        assert_eq!(d_plain.collection(), "orders");
+        assert_eq!(d_plain.pushed_limit(), Some(5));
+        assert_leaf_with_fetch_contract(&d_filtered, d_plain);
+    }
+
+    struct RecordingDocScan {
+        rows: Vec<(String, String)>,
+        seen: Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
+    }
+
+    #[async_trait]
+    impl DocumentScanPort for RecordingDocScan {
+        async fn scan(
+            &self,
+            tenant: &str,
+            collection: &str,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            self.scan_projected(tenant, collection, true).await
+        }
+
+        async fn scan_projected(
+            &self,
+            tenant: &str,
+            collection: &str,
+            include_props: bool,
+        ) -> anyhow::Result<Vec<(String, String)>> {
+            self.seen.lock().unwrap().push((
+                tenant.to_string(),
+                collection.to_string(),
+                include_props,
+            ));
+            Ok(self.rows.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_documents_is_lazy_and_honors_projection_limit_and_tenant() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port: Arc<dyn DocumentScanPort> = Arc::new(RecordingDocScan {
+            rows: doc_rows(),
+            seen: Arc::clone(&seen),
+        });
+        let ctx = SessionContext::new();
+        ctx.register_udtf(
+            "documents",
+            Arc::new(DocumentsTableFunction::with_tenant(
+                port.clone(),
+                Some("acme".into()),
+            )),
+        );
+
+        // EXPLAIN executes zero scans and displays DocumentScanExec.
+        let explain = ctx
+            .sql("EXPLAIN SELECT id FROM documents('orders') LIMIT 2")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "EXPLAIN must execute zero document scans"
+        );
+        let text = explain_plan_text(&explain);
+        assert!(
+            text.contains("DocumentScanExec: collection=orders, pushed_limit=Some(2)"),
+            "EXPLAIN must display DocumentScanExec; got:\n{text}"
+        );
+
+        // SQL LIMIT 0 + direct DocumentScanExec(limit=Some(0)) short-circuit with zero scans.
+        let zero = ctx
+            .sql("SELECT id FROM documents('orders') LIMIT 0")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(zero.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        let direct_zero = DocumentScanExec::try_new(
+            port.clone(),
+            "acme".into(),
+            "orders".into(),
+            Some(&[0]),
+            &[],
+            Some(0),
+        )
+        .unwrap();
+        let direct_batches =
+            datafusion::physical_plan::collect(Arc::new(direct_zero), ctx.task_ctx())
+                .await
+                .unwrap();
+        assert_eq!(
+            direct_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            0
+        );
+        assert_eq!(direct_batches[0].schema().fields().len(), 1);
+        assert_eq!(direct_batches[0].schema().field(0).name(), "id");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "LIMIT 0 must execute zero document scans"
+        );
+
+        // Projection pushdown: SELECT id skips props serialization (`include_props == false`).
+        let ids_only = ctx
+            .sql("SELECT id FROM documents('orders') ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&ids_only), vec!["d1", "d2", "d3"]);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("acme".to_string(), "orders".to_string(), false)]
+        );
+
+        // Empty projection `SELECT COUNT(*)` preserves row count and skips props.
+        seen.lock().unwrap().clear();
+        assert_eq!(
+            query_scalar_i64(&ctx, "SELECT COUNT(*) FROM documents('orders')").await,
+            3
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("acme".to_string(), "orders".to_string(), false)]
+        );
+
+        // Full projection requests props (`include_props == true`).
+        seen.lock().unwrap().clear();
+        let full = ctx
+            .sql("SELECT id, props FROM documents('orders') ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&full), vec!["d1", "d2", "d3"]);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("acme".to_string(), "orders".to_string(), true)]
+        );
+
+        // WHERE + LIMIT must NOT truncate before residual FilterExec.
+        let filtered = ctx
+            .sql("SELECT id FROM documents('orders') WHERE id = 'd3' LIMIT 1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&filtered), vec!["d3"]);
+
+        // Default tenant resolution when UDTF tenant is None.
+        let seen_default = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let default_ctx = SessionContext::new();
+        default_ctx.register_udtf(
+            "documents",
+            Arc::new(DocumentsTableFunction::new(Arc::new(RecordingDocScan {
+                rows: doc_rows(),
+                seen: Arc::clone(&seen_default),
+            }))),
+        );
+        let _ = default_ctx
+            .sql("SELECT id FROM documents('orders')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_default.lock().unwrap().as_slice(),
+            &[(
+                proximadb_tenant::DEFAULT_TENANT.to_string(),
+                "orders".to_string(),
+                false
+            )]
+        );
     }
 }
