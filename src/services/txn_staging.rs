@@ -75,11 +75,7 @@ pub struct CommitOutcomeUnknown(pub String);
 
 impl std::fmt::Display for CommitOutcomeUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "transaction commit outcome is unknown; restart to recover the WAL: {}",
-            self.0
-        )
+        write!(f, "transaction commit outcome is unknown: {}", self.0)
     }
 }
 

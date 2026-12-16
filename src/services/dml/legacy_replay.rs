@@ -269,6 +269,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_reports_a_durable_child_when_the_parent_append_is_refused() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+
+        use crate::query::sql_frontend::SqlFrontendParser;
+        use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
+        use crate::services::{
+            DdlService, DdlStatement, DirectWalTableRecordStore, FramedTableWalAppender,
+            MemtableRecordStorage, TableWalAppender,
+        };
+
+        struct FencedParentWal {
+            inner: FramedTableWalAppender,
+            attempts: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl TableWalAppender for FencedParentWal {
+            async fn append_operations(
+                &self,
+                operations: Vec<CanonicalOperation>,
+                tenant: Option<String>,
+            ) -> Result<Vec<CanonicalWalEntry>> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 3 {
+                    anyhow::bail!("writer fenced before parent append");
+                }
+                self.inner.append_operations(operations, tenant).await
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let manager = Arc::new(crate::catalog::CatalogManager::new());
+        manager
+            .create_native_catalog("native", dir.path().to_string_lossy().as_ref())
+            .await?;
+        let ddl = DdlService::new(manager.clone());
+        ddl.execute(DdlStatement::CreateNamespace {
+            namespace: vec!["default".to_owned()],
+            if_not_exists: true,
+            properties: Default::default(),
+        })
+        .await?;
+        let parser = SqlFrontendParser::new();
+        for sql in [
+            "CREATE TABLE parent (id TEXT PRIMARY KEY)",
+            "CREATE TABLE child (id TEXT PRIMARY KEY, pid TEXT, FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE)",
+        ] {
+            let statement = parser
+                .parse_ddl(sql)?
+                .ok_or_else(|| anyhow!("expected CREATE TABLE"))?;
+            ddl.execute(statement).await?;
+        }
+        let wal = Arc::new(FencedParentWal {
+            inner: FramedTableWalAppender::open(dir.path().join("legacy-replay.wal")).await?,
+            attempts: AtomicUsize::new(0),
+        });
+        let dml = Arc::new(DmlService::with_record_store_and_table_write_executor(
+            manager,
+            Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                wal.clone(),
+            )),
+            Arc::new(PlannedOnlyTableWriteExecutor::new()),
+        ));
+        let parse = |sql| {
+            parser
+                .parse_dml(sql)?
+                .ok_or_else(|| anyhow!("expected DML statement"))
+        };
+        dml.execute(parse("INSERT INTO parent (id) VALUES ('p1')")?)
+            .await?;
+        dml.execute(parse("INSERT INTO child (id, pid) VALUES ('c1', 'p1')")?)
+            .await?;
+        let error = dml
+            .replay_legacy_statement(
+                parse("DELETE FROM parent WHERE id = 'p1'")?,
+                None,
+                String::new(),
+                None,
+            )
+            .await
+            .expect_err("parent append must be refused");
+        assert!(error.is::<CommitOutcomeUnknown>(), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("writer fenced before parent append")
+        );
+        assert_eq!(wal.inner.read_entries().await?.len(), 3);
+        let parent = dml
+            .select_table_records_with_projection_where("parent", &[], None, None, None)
+            .await?;
+        let child = dml
+            .select_table_records_with_projection_where("child", &[], None, None, None)
+            .await?;
+        assert_eq!(parent.rows.len(), 1);
+        assert!(child.rows.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replay_eviction_covers_child_writes_in_the_same_tenant() -> Result<()> {
         use crate::core::search::VectorFreshnessMode;
         use crate::query::cache::query_result_cache::{

@@ -3156,7 +3156,10 @@ impl DirectWalTableRecordStore {
             error = %format!("{error:#}"),
             "WAL outcome or apply is incomplete; record store poisoned until replay"
         );
-        crate::services::txn_staging::CommitOutcomeUnknown(format!("{error:#}")).into()
+        crate::services::txn_staging::CommitOutcomeUnknown(format!(
+            "restart the server to recover the canonical WAL: {error:#}"
+        ))
+        .into()
     }
 
     fn classify_wal_append_error(&self, error: anyhow::Error) -> anyhow::Error {
