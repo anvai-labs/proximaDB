@@ -254,6 +254,16 @@ class RealWorkflowContractTest(unittest.TestCase):
         self.assertFalse(helper.changed(self.workflow, sdk_edit, job, output))
         self.assertTrue(helper.changed(self.workflow, build_edit, job, output))
 
+    def test_compile_and_dev_build_route_independently(self) -> None:
+        jobs = {"rust-build": "rust_build_changes", "rust-compile": "compile"}
+        for job, output in jobs.items():
+            self.assertIn((job, output), self.pairs())
+            self.assertTrue(helper.changed(None, self.workflow, job, output))
+            for edited in jobs:
+                marker = f"  {edited}:\n"
+                edit = self.workflow.replace(marker, marker + "    # changed\n", 1)
+                self.assertEqual(helper.changed(self.workflow, edit, job, output), job == edited)
+
     def test_dev_build_keeps_the_broad_rust_filter_at_full_tier(self) -> None:
         build = helper.job_block(self.workflow, "rust-build") or ""
         integration = helper.job_block(self.workflow, "integration-test") or ""
