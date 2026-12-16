@@ -56,6 +56,8 @@ func valueOf(parameter string, runID int) any {
 	case "bytes":
 		raw, _ := hex.DecodeString("0001FF204E554C2D66726565")
 		return raw
+	case "integer_negative":
+		return int32(-5)
 	case "integer_dml":
 		return int32(runID)
 	}
@@ -116,7 +118,7 @@ const (
 	seedID  = 7
 	seedSQL = "INSERT INTO probe_types (id, big, fl, flag, name, ts, u) VALUES " +
 		"(7, 10, 1.5, true, 'seed', '2024-01-01 00:00:00', '6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11')"
-	create  = "CREATE TABLE probe_types (id INT PRIMARY KEY, big BIGINT, fl DOUBLE PRECISION, " +
+	create = "CREATE TABLE probe_types (id INT PRIMARY KEY, big BIGINT, fl DOUBLE PRECISION, " +
 		"flag BOOLEAN, name TEXT, ts TIMESTAMP, u UUID)"
 )
 

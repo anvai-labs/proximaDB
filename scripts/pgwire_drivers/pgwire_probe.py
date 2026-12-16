@@ -408,6 +408,11 @@ def type_cases() -> list[dict[str, Any]]:
         {"name": "insert:returning", "sql": f"INSERT INTO {TABLE} (id, name) VALUES ($1, $2) RETURNING id, name"},
         {"name": "update:set_and_where", "sql": f"UPDATE {TABLE} SET name = $1, big = $2 WHERE id = $3"},
         {"name": "delete:where", "sql": f"DELETE FROM {TABLE} WHERE id = $1"},
+        # A negative parameter written after a minus: `0-(-5)` is 5, so the
+        # seed row (big 10) passes and the id picks nothing: `DELETE 0`. A
+        # server that writes the value as `0--5` opens a comment, drops the
+        # `AND id = $2`, and deletes the seed row.
+        {"name": "delete:after_minus", "sql": f"DELETE FROM {TABLE} WHERE big > 0-$1 AND id = $2"},
     ]
     return cases
 
@@ -634,6 +639,16 @@ def inference_cases() -> list[dict[str, Any]]:
         ("upd_returning", f"UPDATE {TABLE} SET name = $1 WHERE id = $2 RETURNING id"),
         ("del_where", f"DELETE FROM {TABLE} WHERE id = $1"),
         ("del_returning", f"DELETE FROM {TABLE} WHERE id = $1 RETURNING id"),
+        # An integer literal types a parameter by its width (make_const: int4,
+        # int8, numeric), a negative one by its negated value (doNegate).
+        ("plus_int4_max", "SELECT $1 + 2147483647"),
+        ("plus_int4_overflow", "SELECT $1 + 2147483648"),
+        ("plus_int8_overflow", "SELECT $1 + 99999999999999999999"),
+        ("eq_int4_min", "SELECT $1 = -2147483648"),
+        ("eq_neg_int8", "SELECT $1 = -2147483649"),
+        # A minus written against the parameter: the literal before it types it.
+        ("t_gt_minus_param", f"SELECT id FROM {TABLE} WHERE big > 0-$1"),
+        ("del_minus_param", f"DELETE FROM {TABLE} WHERE big > 0-$1 AND id = $2"),
     ]
     cases += [{"name": n, "sql": s} for n, s in plain]
     declared: list[tuple[str, str, list[int]]] = [

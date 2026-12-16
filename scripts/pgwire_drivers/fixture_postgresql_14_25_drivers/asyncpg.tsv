@@ -90,3 +90,4 @@ asyncpg	insert:two_columns	ok	INSERT 0 1
 asyncpg	insert:returning	ok	INSERT 0 1
 asyncpg	update:set_and_where	ok	UPDATE 1
 asyncpg	delete:where	ok	DELETE 0
+asyncpg	delete:after_minus	ok	DELETE 0

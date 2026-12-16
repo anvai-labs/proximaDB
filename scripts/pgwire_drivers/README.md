@@ -52,7 +52,8 @@ for d in asyncpg psycopg2 psycopg3; do
   /tmp/pgwire_drivers_venv/bin/python driver_matrix.py --driver $d --run-id 424242 \
       --dsn postgresql://postgres@127.0.0.1:55433/postgres > /tmp/prox_$d.tsv
 done
-(cd pgx && go run . -dsn postgres://postgres@127.0.0.1:55433/postgres -run-id 1424242 > /tmp/prox_pgx.tsv)
+(cd pgx && go run . -dsn postgres://postgres@127.0.0.1:55433/postgres -run-id 1424242 \
+    -matrix ../matrix.tsv > /tmp/prox_pgx.tsv)
 java -cp /tmp/pgwire_jdbc/postgresql-42.7.5.jar:/tmp/pgwire_jdbc/classes PgwireJdbcProbe \
     jdbc:postgresql://127.0.0.1:55433/postgres?user=postgres matrix.tsv 424242 > /tmp/prox_jdbc.tsv
 
@@ -69,8 +70,9 @@ system Python.
 ## What is compared
 
 * `pgwire_probe.py --compare`: the ParameterDescription OIDs of every statement
-  (195 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
-  column comparisons, INSERT/UPDATE/DELETE), the Describe kind for every
+  (204 inference cases: casts, operators, `IN`/`BETWEEN`/`CASE`, clauses,
+  an integer literal by its width, column comparisons, INSERT/UPDATE/DELETE),
+  the Describe kind for every
   no-result and result statement on both protocols, the SQLSTATE of every
   refusal (PostgreSQL refuses `1 + $1::text` at Parse with 42883; a server
   whose analyzer does not model operator existence refuses it at Execute with
@@ -82,7 +84,13 @@ system Python.
   raised on its own. A driver-side refusal is the expected outcome wherever
   PostgreSQL types a parameter differently from the value the case binds
   (`SELECT $1` with an `int`: PostgreSQL reports `text`, and asyncpg, pgx and
-  JDBC refuse the value before sending it).
+  JDBC refuse the value before sending it). A write case (`insert:`, `update:`,
+  `delete:`) also compares the command tag the driver reports — the rows the
+  statement touched: `delete:after_minus` binds -5 to
+  `DELETE … WHERE big > 0-$1 AND id = $2`, which PostgreSQL answers `DELETE 0`
+  (the seed row passes `big > 0-(-5)` and the fresh id matches nothing); a
+  server that writes the value as `0--5` opens a comment, drops the id
+  predicate, and answers `DELETE 1`.
 
 ## Known differences from PostgreSQL 14.25 on this server
 

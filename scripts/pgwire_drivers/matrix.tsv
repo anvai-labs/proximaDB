@@ -91,3 +91,4 @@ insert:two_columns	dml	integer_dml,text_quote	INSERT INTO probe_types (id, name)
 insert:returning	dml	integer_dml,text_multibyte	INSERT INTO probe_types (id, name) VALUES ($1, $2) RETURNING id, name
 update:set_and_where	dml	text_quote,bigint,integer	UPDATE probe_types SET name = $1, big = $2 WHERE id = $3
 delete:where	dml	integer_dml	DELETE FROM probe_types WHERE id = $1
+delete:after_minus	dml	integer_negative,integer_dml	DELETE FROM probe_types WHERE big > 0-$1 AND id = $2

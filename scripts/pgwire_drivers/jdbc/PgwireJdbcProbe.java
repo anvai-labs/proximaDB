@@ -66,6 +66,8 @@ public final class PgwireJdbcProbe {
                 return UUID.fromString("6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11");
             case "bytes":
                 return hex("0001FF204E554C2D66726565");
+            case "integer_negative":
+                return -5;
             case "integer_dml":
                 return runId;
             default:

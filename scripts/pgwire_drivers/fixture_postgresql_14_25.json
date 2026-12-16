@@ -3655,6 +3655,146 @@
    ]
   },
   {
+   "name": "plus_int4_max",
+   "sql": "SELECT $1 + 2147483647",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "plus_int4_overflow",
+   "sql": "SELECT $1 + 2147483648",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     20
+    ]
+   ]
+  },
+  {
+   "name": "plus_int8_overflow",
+   "sql": "SELECT $1 + 99999999999999999999",
+   "oids": [
+    1700
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     1700
+    ]
+   ]
+  },
+  {
+   "name": "eq_int4_min",
+   "sql": "SELECT $1 = -2147483648",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "eq_neg_int8",
+   "sql": "SELECT $1 = -2147483649",
+   "oids": [
+    20
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "?column?"
+    ]
+   ],
+   "column_oids": [
+    [
+     16
+    ]
+   ]
+  },
+  {
+   "name": "t_gt_minus_param",
+   "sql": "SELECT id FROM probe_types WHERE big > 0-$1",
+   "oids": [
+    23
+   ],
+   "describe": [
+    "T1"
+   ],
+   "error": null,
+   "columns": [
+    [
+     "id"
+    ]
+   ],
+   "column_oids": [
+    [
+     23
+    ]
+   ]
+  },
+  {
+   "name": "del_minus_param",
+   "sql": "DELETE FROM probe_types WHERE big > 0-$1 AND id = $2",
+   "oids": [
+    23,
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "error": null,
+   "columns": [],
+   "column_oids": []
+  },
+  {
    "name": "declared_int4_bare",
    "sql": "SELECT $1",
    "oids": [
@@ -6540,6 +6680,19 @@
    "name": "delete:where",
    "sql": "DELETE FROM probe_types WHERE id = $1",
    "oids": [
+    23
+   ],
+   "describe": [
+    "n"
+   ],
+   "parse_error": null,
+   "columns": []
+  },
+  {
+   "name": "delete:after_minus",
+   "sql": "DELETE FROM probe_types WHERE big > 0-$1 AND id = $2",
+   "oids": [
+    23,
     23
    ],
    "describe": [

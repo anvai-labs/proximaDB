@@ -90,3 +90,4 @@ pgx	insert:two_columns	ok	INSERT 0 1
 pgx	insert:returning	ok	INSERT 0 1
 pgx	update:set_and_where	ok	UPDATE 1
 pgx	delete:where	ok	DELETE 0
+pgx	delete:after_minus	ok	DELETE 0

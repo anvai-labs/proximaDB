@@ -90,3 +90,4 @@ psycopg3	insert:two_columns	ok	INSERT 0 1
 psycopg3	insert:returning	ok	[(424331, 'héllo wörld 日本語 🙂')]
 psycopg3	update:set_and_where	ok	UPDATE 1
 psycopg3	delete:where	ok	DELETE 0
+psycopg3	delete:after_minus	ok	DELETE 0

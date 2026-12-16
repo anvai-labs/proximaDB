@@ -62,6 +62,7 @@ VALUES: dict[str, Any] = {
     "timestamp": dt.datetime(2024, 1, 2, 3, 4, 5),
     "uuid": uuid.UUID("6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"),
     "bytes": base64.b16decode("0001FF204E554C2D66726565"),
+    "integer_negative": -5,
 }
 
 # DML cases: the parameters each takes, in order (the SELECT cases take one,
@@ -73,6 +74,8 @@ DML_PARAMS: dict[str, list[str]] = {
     "insert:returning": ["integer", "text_multibyte"],
     "update:set_and_where": ["text_quote", "bigint", "integer"],
     "delete:where": ["integer"],
+    # The seed row (big 10) passes `big > 0-(-5)`; the fresh id deletes nothing.
+    "delete:after_minus": ["integer_negative", "integer_dml"],
 }
 
 # The case name's suffix of a one-parameter SELECT names its value.
@@ -266,13 +269,18 @@ def run_psycopg3(dsn: str, run_id: int) -> int:
 
 
 def compare(paths: list[pathlib.Path]) -> int:
-    """The outcomes that differ from the first file's, per driver and case."""
+    """The outcomes that differ from the first file's, per driver and case.
+    A write case (`insert:`, `update:`, `delete:`) also compares its command
+    tag, the detail the driver reports: how many rows the statement touched."""
+
     def load(path: pathlib.Path) -> dict[tuple[str, str], str]:
         results = {}
         for line in path.read_text().splitlines():
             if not line.strip():
                 continue
-            driver, name, result, _ = line.split("\t", 3)
+            driver, name, result, detail = line.split("\t", 3)
+            if name.startswith(("insert:", "update:", "delete:")):
+                result = f"{result} {detail}"
             results[(driver, name)] = result
         return results
 

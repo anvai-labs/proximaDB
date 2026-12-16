@@ -75,8 +75,8 @@ psycopg2	where_id_eq:uuid	error:42883	UndefinedFunction: operator does not exist
 psycopg2	where_id_eq_cast:uuid	error:42883	UndefinedFunction: operator does not exist: integer = uuid LINE 1: SELECT id FROM probe_types WHERE id = '6f9097c1-4c5a-4b9f-8a...                              
 psycopg2	where_id_gt_order:uuid	error:42883	UndefinedFunction: operator does not exist: integer > uuid LINE 1: SELECT id FROM probe_types WHERE id > '6f9097c1-4c5a-4b9f-8a...                              
 psycopg2	where_id_gt_cast_order:uuid	error:42883	UndefinedFunction: operator does not exist: integer > uuid LINE 1: SELECT id FROM probe_types WHERE id > '6f9097c1-4c5a-4b9f-8a...                              
-psycopg2	select_param:bytes	ok	[(<memory at 0x1057a44c0>,)]
-psycopg2	select_cast:bytes	ok	[(<memory at 0x1057a44c0>,)]
+psycopg2	select_param:bytes	ok	[(<memory at 0x1058784c0>,)]
+psycopg2	select_cast:bytes	ok	[(<memory at 0x1058784c0>,)]
 psycopg2	select_one_plus_param:bytes	error:42883	UndefinedFunction: operator does not exist: integer + bytea LINE 1: SELECT 1 + '\x0001ff204e554c2d66726565'::bytea                  ^ HINT:  No operator matches
 psycopg2	select_one_plus_cast:bytes	error:42883	UndefinedFunction: operator does not exist: integer + bytea LINE 1: SELECT 1 + '\x0001ff204e554c2d66726565'::bytea::bytea                  ^ HINT:  No operator 
 psycopg2	select_param_plus_one:bytes	error:42883	UndefinedFunction: operator does not exist: bytea + integer LINE 1: SELECT '\x0001ff204e554c2d66726565'::bytea + 1                                              
@@ -90,3 +90,4 @@ psycopg2	insert:two_columns	ok	INSERT 0 1
 psycopg2	insert:returning	ok	[(424331, 'héllo wörld 日本語 🙂')]
 psycopg2	update:set_and_where	ok	UPDATE 1
 psycopg2	delete:where	ok	DELETE 0
+psycopg2	delete:after_minus	ok	DELETE 0
