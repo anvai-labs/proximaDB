@@ -6,14 +6,14 @@
 // - R-tree style spatial index for efficient queries
 // - Query operators: distance, within, intersects
 
-/// Geo-spatial query types and builders.
-pub use proximadb_geo_queries::queries;
-/// Geo-spatial index implementation (R-tree style).
-pub use proximadb_geo_spatial_index::index;
-/// Core geo-spatial types (points, bounding boxes, polygons).
-pub use proximadb_geo_types::types;
 /// Geohash encoding and decoding for spatial partitioning.
-pub use proximadb_geohash::geohash;
+pub use proximadb_geo::geohash;
+/// Geo-spatial query types and builders.
+pub use proximadb_geo::queries;
+/// Geo-spatial index implementation (R-tree style).
+pub use proximadb_geo::spatial_index as index;
+/// Core geo-spatial types (points, bounding boxes, polygons).
+pub use proximadb_geo::types;
 
 pub use geohash::{GeoHash, decode_geohash, encode_geohash, geohash_neighbors};
 pub use index::{GeoIndex, GeoIndexConfig, GeoIndexEntry};

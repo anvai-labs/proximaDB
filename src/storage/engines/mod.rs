@@ -116,7 +116,6 @@ pub mod swift; // Phase 1: Moved from impls/swift/
 // Phase 2: Moved remaining specialized engines from impls/
 pub mod cedar; // CEDAR: Columnar Extensible Document Archive
 pub mod eventlog; // Event Sourcing Engine
-pub mod sequoia; // SEQUOIA: Relational row-store with typed schema validation
 pub mod tst; // TST: Time-Series Storage
 
 // Keep these at the top level for now (will be moved/refactored later)
@@ -150,7 +149,6 @@ pub use swift::SwiftEngine; // Phase 1: Moved from impls/
 // Phase 2: Moved remaining specialized engines from impls/
 pub use cedar::CedarEngine;
 pub use eventlog::EventLogEngine;
-pub use sequoia::SequoiaEngine;
 pub use tst::TimeSeriesEngine;
 
 // Re-export constants

@@ -25,7 +25,7 @@
 //!     ├── Document     → DocumentService            → DocumentRecord
 //!     ├── Graph        → GraphOperationsService      → Node/Edge/Path
 //!     ├── Observability → ObservabilityService       → MetricSample/LogEntry/TraceData
-//!     └── Relational   → RelationalService (SEQUOIA) → TypedRow
+//!     └── Relational   → RelationalService          → RelationalRow
 //! ```
 
 pub use proximadb_data_model::DataModel;
@@ -255,7 +255,7 @@ pub enum MultiModelResult {
     Observability(ObservabilityResult),
     /// Relational query results
     Relational {
-        rows: Vec<crate::storage::engines::sequoia::TypedRow>,
+        rows: Vec<proximadb_relational_types::RelationalRow>,
         column_names: Vec<String>,
         total_count: Option<u64>,
     },

@@ -474,9 +474,9 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Infrastructure, not a selectable collection engine.
 
 | SEQUOIA
-| Internal
-| No enum variant; direct instantiation only (not factory-reachable). Relational row-store storing typed rows against catalog schema (Phase 1).
-| In development; becomes selectable only when it earns a variant + factory route + tier row.
+| Removed
+| No enum variant; dead in-memory relational stub directory removed (TD-ENGINE-1). Relational SQL executes via DataFusion / Volcano over canonical storage.
+| Do not reference in new code or docs except as removed.
 
 | UNIVERSAL
 | — (not an engine)

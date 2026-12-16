@@ -644,7 +644,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
     /// ## Per-engine optimization (Phase 2F-b follow-ups)
     ///
     /// Each engine that owns its own flush SST-writer (NOVA, SST,
-    /// NOVA, RAPTOR, CHRONO, SEQUOIA) overrides this method to call
+    /// RAPTOR) overrides this method to call
     /// its own writer directly with the provided sorted iterator,
     /// skipping the WAL+memtable cost. Those optimizations land as
     /// focused per-engine commits — the trait surface is stable so

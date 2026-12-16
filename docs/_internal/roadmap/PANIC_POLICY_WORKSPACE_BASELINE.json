@@ -199,12 +199,6 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-document-geo-index": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-document-geo-index",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-document-query": {
       "expect": 0,
       "path": "crates/query/proximadb-document-query",
@@ -259,27 +253,9 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-geo-queries": {
+    "proximadb-geo": {
       "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-queries",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geo-spatial-index": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-spatial-index",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geo-types": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-types",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geohash": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geohash",
+      "path": "crates/horizontal/proximadb-geo",
       "total": 0,
       "unwrap": 0
     },

@@ -8,7 +8,7 @@
 
 pub mod array_index;
 pub mod fulltext;
-pub use proximadb_document_geo_index::geo_index;
+pub use proximadb_geo::document_index as geo_index;
 pub mod path_index;
 
 use std::collections::HashMap;
