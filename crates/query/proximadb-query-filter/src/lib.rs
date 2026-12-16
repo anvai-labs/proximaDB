@@ -1,3 +1,6 @@
+pub mod clauses;
+pub use clauses::{Filter, OrderBy};
+
 /// Shared comparison operators used by cross-model query IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterOperator {

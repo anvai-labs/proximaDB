@@ -58,11 +58,13 @@
 // violate Rust orphan rules if the traits were foreign too. They live at
 // `src/storage/traits/{document,observability}.rs` in the root crate and are
 // re-exported from the root shim.
+pub mod kv;
 mod query;
 mod results;
 mod types;
 
 // Re-exports from decomposed submodules for backward compatibility
+pub use kv::{FsKV, StorageKV};
 pub use query::{
     ParsedQuantizationConfig, QuantizationLevel, QuantizationType, RlsRecordPredicate,
     StorageQueryContext, StorageQueryMetadata, collection_declares_axis_index,

@@ -2,7 +2,7 @@
 /// graph-subset execution adapters.
 ///
 /// This is a contract shape only. Parsing, validation, row shaping, and runtime
-/// execution stay in `proximadb-graph-subset`.
+/// execution stay in `proximadb-query`.
 #[derive(Debug, Clone)]
 pub struct SupportedGraphQueryDescriptor {
     pub graph_name: String,

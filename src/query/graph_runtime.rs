@@ -7,7 +7,7 @@ mod tests {
     use crate::graph::{Edge, Node as ProtoNode, property_value};
     use crate::proto::proximadb_v1::CreateGraphRequest;
     use proximadb_graph_query::declarative::LoweredGraphQuery as GraphQueryExpr;
-    use proximadb_graph_subset::{
+    use proximadb_query::graph_runtime::{
         graph_query_row_id, legacy_graph_row_to_node, shape_graph_query_row,
     };
     use std::collections::HashMap;

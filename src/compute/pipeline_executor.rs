@@ -55,7 +55,7 @@ use arrow::compute::{sort_to_indices, take};
 use arrow::record_batch::RecordBatch;
 use futures::stream::{Stream, StreamExt};
 use proximadb_filter_expression::FilterExpression;
-pub use proximadb_pipeline_operator::PipelineOperator;
+pub use proximadb_multimodel_plan::PipelineOperator;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};

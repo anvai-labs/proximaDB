@@ -266,10 +266,9 @@ pub use proximadb_storage_transaction as transaction;
 pub mod entity_store;
 pub mod relations;
 
-// Key-value storage interface — extracted to the `proximadb-storage-kv` crate
-// (root-crate decomposition Slice A); re-exported here for source compatibility
-// (`crate::storage::kv::{StorageKV, FsKV}`).
-pub use proximadb_storage_kv as kv;
+// Key-value storage interface — lives in `proximadb-storage-traits::kv`;
+// re-exported here for source compatibility (`crate::storage::kv::{StorageKV, FsKV}`).
+pub use proximadb_storage_traits::kv;
 
 // Unified operations coordination (flush, compaction, re-quantization)
 // Extracted to the `proximadb-storage-operations` crate; re-exported here for source

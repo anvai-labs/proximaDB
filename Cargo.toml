@@ -38,9 +38,7 @@ members = [
     "crates/foundation/proximadb-clustering-kernel",
     "crates/foundation/proximadb-memory-pool",
     "crates/foundation/proximadb-kernel",
-    "crates/foundation/proximadb-interner",
     "crates/foundation/proximadb-bloom",
-    "crates/foundation/proximadb-pipeline-operator",
     "crates/foundation/proximadb-proto",
     "crates/foundation/proximadb-quantization-types",
     "crates/foundation/proximadb-quantization-model",
@@ -76,7 +74,6 @@ members = [
     "crates/horizontal/proximadb-pushdown",
     "crates/horizontal/proximadb-mvcc-resolution",
     "crates/horizontal/proximadb-scan-cursor",
-    "crates/horizontal/proximadb-llm-config",
     "crates/horizontal/proximadb-subscription",
     "crates/horizontal/proximadb-implicit-id-generator",
     "crates/horizontal/proximadb-document-compression",
@@ -129,7 +126,6 @@ members = [
     "crates/storage/proximadb-record-buffer-pool",
     "crates/storage/proximadb-wal-segment-header",
     "crates/storage/proximadb-iceberg-engine",
-    "crates/storage/proximadb-storage-kv",
     "crates/storage/proximadb-storage-operations",
     "crates/storage/proximadb-storage-optimization",
     "crates/storage/proximadb-storage-filesystem-types",
@@ -139,7 +135,6 @@ members = [
     "crates/storage/proximadb-storage-transaction",
     "crates/query/proximadb-document-query",
     "crates/query/proximadb-graph-query",
-    "crates/query/proximadb-graph-subset",
     "crates/query/proximadb-multimodel-query",
     "crates/query/proximadb-multimodel-plan",
     "crates/query/proximadb-execution-contracts",
@@ -152,7 +147,6 @@ members = [
     "crates/query/proximadb-observability-query",
     "crates/query/proximadb-query",
     "crates/query/proximadb-query-capability",
-    "crates/query/proximadb-query-clauses",
     "crates/query/proximadb-query-fusion",
     "crates/query/proximadb-rl-reward",
     "crates/query/proximadb-batch-group-cache",
@@ -233,7 +227,6 @@ proximadb-distance-kernel = { path = "crates/foundation/proximadb-distance-kerne
 proximadb-clustering-kernel = { path = "crates/foundation/proximadb-clustering-kernel" }
 proximadb-memory-pool = { path = "crates/foundation/proximadb-memory-pool" }
 proximadb-kernel = { path = "crates/foundation/proximadb-kernel" }
-proximadb-interner = { path = "crates/foundation/proximadb-interner" }
 proximadb-bloom = { path = "crates/foundation/proximadb-bloom" }
 proximadb-search-types = { path = "crates/foundation/proximadb-search-types" }
 proximadb-tenant = { path = "crates/foundation/proximadb-tenant" }
@@ -318,7 +311,6 @@ proximadb-tcp-multiplexer = { path = "crates/horizontal/proximadb-tcp-multiplexe
 proximadb-pushdown = { path = "crates/horizontal/proximadb-pushdown" }
 proximadb-mvcc-resolution = { path = "crates/horizontal/proximadb-mvcc-resolution" }
 proximadb-scan-cursor = { path = "crates/horizontal/proximadb-scan-cursor" }
-proximadb-llm-config = { path = "crates/horizontal/proximadb-llm-config" }
 proximadb-subscription = { path = "crates/horizontal/proximadb-subscription" }
 proximadb-implicit-id-generator = { path = "crates/horizontal/proximadb-implicit-id-generator" }
 proximadb-document-compression = { path = "crates/horizontal/proximadb-document-compression" }
@@ -458,7 +450,6 @@ proximadb-tcp-multiplexer = { workspace = true }
 proximadb-pushdown = { workspace = true }
 proximadb-mvcc-resolution = { workspace = true }
 proximadb-scan-cursor = { workspace = true }
-proximadb-llm-config = { workspace = true }
 proximadb-subscription = { workspace = true }
 proximadb-implicit-id-generator = { workspace = true }
 proximadb-document-compression = { workspace = true }
@@ -483,7 +474,6 @@ proximadb-object-store = { path = "crates/storage/proximadb-object-store" }
 proximadb-record-buffer-pool = { path = "crates/storage/proximadb-record-buffer-pool" }
 proximadb-wal-segment-header = { path = "crates/storage/proximadb-wal-segment-header" }
 proximadb-iceberg-engine = { path = "crates/storage/proximadb-iceberg-engine" }
-proximadb-storage-kv = { path = "crates/storage/proximadb-storage-kv" }
 proximadb-storage-operations = { path = "crates/storage/proximadb-storage-operations" }
 proximadb-storage-optimization = { path = "crates/storage/proximadb-storage-optimization" }
 proximadb-storage-filesystem-types = { path = "crates/storage/proximadb-storage-filesystem-types" }
@@ -514,14 +504,11 @@ proximadb-rank-onnx = { path = "crates/modalities/proximadb-rank-onnx" }
 proximadb-vector = { path = "crates/modalities/proximadb-vector" }
 proximadb-quantization-kernel = { path = "crates/modalities/proximadb-quantization-kernel" }
 proximadb-graph-query = { path = "crates/query/proximadb-graph-query" }
-proximadb-graph-subset = { path = "crates/query/proximadb-graph-subset" }
 proximadb-multimodel-query = { path = "crates/query/proximadb-multimodel-query" }
 proximadb-multimodel-plan = { path = "crates/query/proximadb-multimodel-plan" }
 proximadb-observability-query = { path = "crates/query/proximadb-observability-query" }
 proximadb-query = { path = "crates/query/proximadb-query" }
-proximadb-pipeline-operator = { path = "crates/foundation/proximadb-pipeline-operator" }
 proximadb-query-capability = { path = "crates/query/proximadb-query-capability" }
-proximadb-query-clauses = { path = "crates/query/proximadb-query-clauses" }
 proximadb-query-fusion = { path = "crates/query/proximadb-query-fusion" }
 proximadb-rl-reward = { path = "crates/query/proximadb-rl-reward" }
 proximadb-batch-group-cache = { path = "crates/query/proximadb-batch-group-cache" }
@@ -703,7 +690,6 @@ toml = "1.1"
 anyhow = "1.0"
 thiserror = "2.0"
 proximadb-kernel = { path = "crates/foundation/proximadb-kernel" }
-proximadb-interner = { path = "crates/foundation/proximadb-interner" }
 proximadb-bloom = { path = "crates/foundation/proximadb-bloom" }
 proximadb-search-types = { path = "crates/foundation/proximadb-search-types" }
 proximadb-tenant = { path = "crates/foundation/proximadb-tenant" }

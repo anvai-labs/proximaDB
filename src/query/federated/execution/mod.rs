@@ -23,7 +23,7 @@ use arrow::array::{
 use arrow::compute::{concat, take};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_buffer::NullBuffer;
-use proximadb_graph_subset::{discover_default_graph_id, legacy_graph_row_to_node};
+use proximadb_query::graph_runtime::{discover_default_graph_id, legacy_graph_row_to_node};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

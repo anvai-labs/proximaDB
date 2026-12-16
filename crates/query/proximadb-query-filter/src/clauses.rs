@@ -1,4 +1,4 @@
-use proximadb_query_filter::{FilterOperator, FilterValue};
+use crate::{FilterOperator, FilterValue};
 
 /// Generic filter that can apply to any record-oriented query result.
 #[derive(Debug, Clone)]

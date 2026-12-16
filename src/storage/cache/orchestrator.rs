@@ -38,11 +38,11 @@ use crate::storage::cache::{
 /// String interner for metadata deduplication
 ///
 /// ## Purpose:
-/// String dedup interner — moved to the `proximadb-interner` foundation crate
-/// (root-crate decomposition). Re-exported here to preserve the
+/// String dedup interner — lives in the `proximadb-data-model` foundation crate
+/// (`proximadb_data_model::interner`). Re-exported here to preserve the
 /// `crate::storage::cache::orchestrator::StringInterner` path used by the
 /// metadata layer and `cache_coordinator`.
-pub use proximadb_interner::StringInterner;
+pub use proximadb_data_model::StringInterner;
 
 /// Event for async cache access tracking
 ///

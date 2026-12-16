@@ -10,7 +10,7 @@
 //! - **Parallel execution planning**: Identify parallelizable operations
 
 use anyhow::{Result, anyhow};
-use proximadb_graph_subset::describe_supported_graph_query;
+use proximadb_query::graph_lowering::describe_supported_graph_query;
 use std::collections::HashMap;
 
 use super::parser::{

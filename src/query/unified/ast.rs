@@ -12,6 +12,5 @@ pub use proximadb_multimodel_query::{
     QueryComponent, SemanticJoinMode,
 };
 pub use proximadb_observability_query::{LogQueryExpr, MetricAggregation, MetricQueryExpr};
-pub use proximadb_query_clauses::{Filter, OrderBy};
-pub use proximadb_query_filter::{FilterOperator, FilterValue};
+pub use proximadb_query_filter::{Filter, FilterOperator, FilterValue, OrderBy};
 pub use proximadb_vector_query::{DistanceMetric, VectorSearchExpr, VectorSearchParams};
