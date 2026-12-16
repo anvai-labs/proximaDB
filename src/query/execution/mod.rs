@@ -5,6 +5,7 @@
 //! Key architectural improvement: Uses HashMap metadata filtering for O(1) lookups
 //! instead of Vec<MetadataItem> linear scans, achieving 10x performance gain.
 
+pub(crate) mod arrow_rows;
 pub mod datafusion_bridge;
 pub mod datafusion_engine;
 #[cfg(feature = "duckdb")]

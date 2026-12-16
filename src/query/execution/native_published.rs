@@ -10,8 +10,8 @@ pub use attempt::{
     NativeAttemptLog,
 };
 
+use super::arrow_rows::{arrow_type_to_proxima, record_batches_to_pipeline_result};
 use super::datafusion_engine::constant_select::DataFusionSqlError;
-use super::datafusion_engine::{arrow_type_to_proxima, record_batches_to_pipeline_result};
 use super::engine::{ExecutionControls, ExecutionPipelineResult};
 use crate::datafusion::native_tiles::{BoundInput, Limits, NativeQuery, PlanProfile, Receipt};
 use crate::services::ddl::pinned_external::PinnedExternalFormat;
@@ -337,7 +337,7 @@ async fn run(
     let rows = if display.is_empty() {
         record_batches_to_pipeline_result(&schema, &output.batches)
     } else {
-        use super::datafusion_engine::{arrow_cell_to_proxima, arrow_schema_to_relational};
+        use super::arrow_rows::{arrow_cell_to_proxima, arrow_schema_to_relational};
         use crate::datafusion::native_tiles::wire_decimal;
         use proximadb_data_model::ProximaValue;
         // Only the public columns cross the result boundary. A private

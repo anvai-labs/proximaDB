@@ -835,7 +835,7 @@ fn proxima_to_key(v: &ProximaValue) -> KeyComponent {
 /// Extract one cell as a `ProximaValue` (reuses the Phase-1 conversion so the
 /// native engine has one Arrow→ProximaValue path).
 fn cell_value(array: &dyn arrow::array::Array, row: usize) -> Result<ProximaValue, ExecutionError> {
-    Ok(super::native_engine::arrow_cell_to_proxima(array, row))
+    Ok(super::arrow_rows::arrow_cell_to_proxima(array, row))
 }
 
 /// Numeric coercion to f64 for SUM/AVG.
@@ -1207,7 +1207,7 @@ fn join_input_fields(
         .zip(&planned.columns)
         .map(|(field, column)| {
             if field.data_type() != &proxima_type_to_arrow(&column.ty)
-                || super::native_engine::arrow_type_to_proxima(field.data_type()) != column.ty
+                || super::arrow_rows::arrow_type_to_proxima(field.data_type()) != column.ty
             {
                 return Err(ExecutionError::NotImplemented(
                     "native join input type differs from its planned type".into(),

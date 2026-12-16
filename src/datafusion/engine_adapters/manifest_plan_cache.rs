@@ -20,13 +20,18 @@
 //!   or more characters may be a `truncate(16)` artefact and is never used
 //!   (this writer drops truncated upper bounds, a foreign one may not); a
 //!   literal whose type is not the column's exact family keeps the file (no
-//!   cross-type comparison, no casts); float/double/timestamp/decimal/boolean
-//!   columns are never pruned here (NaN ordering and unit ambiguity).
+//!   cross-type comparison, no casts); `boolean`, `int`, `long`, `date`,
+//!   `timestamp`, `timestamptz`, and `string` are supported (with naive
+//!   `timestamp` and tz-aware `timestamptz` kept in distinct families so they
+//!   never cross-compare); `float`/`double`/`decimal` remain excluded from
+//!   file pruning (NaN ordering and precision hazards).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
+};
 use datafusion::common::{ColumnStatistics, ScalarValue as DfScalarValue, Statistics};
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion_common::stats::Precision;
@@ -64,10 +69,16 @@ pub(crate) fn manifest_prune_enabled() -> bool {
 /// The bound family a column prunes in; anything else is not decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
+    /// Iceberg `boolean`.
+    Boolean,
     /// Iceberg `int` / `long`.
     Integer,
     /// Iceberg `date` (days since epoch).
     Date,
+    /// Iceberg `timestamp` (naive microseconds since epoch, no timezone).
+    Timestamp,
+    /// Iceberg `timestamptz` (UTC microseconds since epoch, tz-aware).
+    TimestampTz,
     /// Iceberg `string`.
     Text,
 }
@@ -75,8 +86,11 @@ enum Family {
 impl Family {
     fn of(type_name: &str) -> Option<Self> {
         match type_name {
+            "boolean" => Some(Self::Boolean),
             "int" | "long" => Some(Self::Integer),
             "date" => Some(Self::Date),
+            "timestamp" => Some(Self::Timestamp),
+            "timestamptz" => Some(Self::TimestampTz),
             "string" => Some(Self::Text),
             _ => None,
         }
@@ -86,6 +100,7 @@ impl Family {
     /// exactly this family (no cross-type comparison).
     fn literal(self, value: &DfScalarValue) -> Option<ScalarValue> {
         match (self, value) {
+            (Self::Boolean, DfScalarValue::Boolean(Some(b))) => Some(ScalarValue::Bool(*b)),
             (Self::Integer, DfScalarValue::Int8(Some(v))) => Some(ScalarValue::Int64(*v as i64)),
             (Self::Integer, DfScalarValue::Int16(Some(v))) => Some(ScalarValue::Int64(*v as i64)),
             (Self::Integer, DfScalarValue::Int32(Some(v))) => Some(ScalarValue::Int64(*v as i64)),
@@ -98,6 +113,21 @@ impl Family {
             }
             (Self::Date, DfScalarValue::Date32(Some(days))) => {
                 Some(ScalarValue::Int64(*days as i64))
+            }
+            // Naive `timestamp` matches only `tz == None`; tz-aware `timestamptz`
+            // matches only `tz == Some(_)`. Nanosecond literals are rejected to
+            // avoid boundary rounding hazards on `<` / `<=` / `>` / `>=`.
+            (Self::Timestamp, DfScalarValue::TimestampMicrosecond(Some(us), None))
+            | (Self::TimestampTz, DfScalarValue::TimestampMicrosecond(Some(us), Some(_))) => {
+                Some(ScalarValue::Int64(*us))
+            }
+            (Self::Timestamp, DfScalarValue::TimestampMillisecond(Some(ms), None))
+            | (Self::TimestampTz, DfScalarValue::TimestampMillisecond(Some(ms), Some(_))) => {
+                ms.checked_mul(1_000).map(ScalarValue::Int64)
+            }
+            (Self::Timestamp, DfScalarValue::TimestampSecond(Some(s), None))
+            | (Self::TimestampTz, DfScalarValue::TimestampSecond(Some(s), Some(_))) => {
+                s.checked_mul(1_000_000).map(ScalarValue::Int64)
             }
             (
                 Self::Text,
@@ -112,11 +142,19 @@ impl Family {
     /// Decode an Iceberg single-value binary bound (Appendix D).
     fn decode(self, type_name: &str, bytes: &[u8], is_upper: bool) -> Option<serde_json::Value> {
         match (self, type_name) {
+            (Self::Boolean, "boolean") => {
+                if bytes.len() != 1 {
+                    return None;
+                }
+                Some(serde_json::json!(bytes[0] != 0))
+            }
             (Self::Integer, "int") | (Self::Date, "date") => {
                 let raw: [u8; 4] = bytes.try_into().ok()?;
                 Some(serde_json::json!(i32::from_le_bytes(raw) as i64))
             }
-            (Self::Integer, "long") => {
+            (Self::Integer, "long")
+            | (Self::Timestamp, "timestamp")
+            | (Self::TimestampTz, "timestamptz") => {
                 let raw: [u8; 8] = bytes.try_into().ok()?;
                 Some(serde_json::json!(i64::from_le_bytes(raw)))
             }
@@ -144,6 +182,8 @@ enum ManifestScalar {
     Float32(f32),
     Float64(f64),
     Date32(i32),
+    TimestampMicros(i64),
+    TimestampTzMicros(i64),
     Utf8(String),
 }
 
@@ -177,6 +217,14 @@ impl ManifestScalar {
             "date" => {
                 let raw: [u8; 4] = bytes.try_into().ok()?;
                 Some(Self::Date32(i32::from_le_bytes(raw)))
+            }
+            "timestamp" => {
+                let raw: [u8; 8] = bytes.try_into().ok()?;
+                Some(Self::TimestampMicros(i64::from_le_bytes(raw)))
+            }
+            "timestamptz" => {
+                let raw: [u8; 8] = bytes.try_into().ok()?;
+                Some(Self::TimestampTzMicros(i64::from_le_bytes(raw)))
             }
             "string" => {
                 let s = std::str::from_utf8(bytes).ok()?;
@@ -256,6 +304,17 @@ impl ManifestScalar {
                 (!v.is_nan()).then_some(DfScalarValue::Float64(Some(*v)))
             }
             (Self::Date32(v), ArrowDataType::Date32) => Some(DfScalarValue::Date32(Some(*v))),
+            (
+                Self::TimestampMicros(us),
+                ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+            ) => Some(DfScalarValue::TimestampMicrosecond(Some(*us), None)),
+            (
+                Self::TimestampTzMicros(us),
+                ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, Some(tz)),
+            ) => Some(DfScalarValue::TimestampMicrosecond(
+                Some(*us),
+                Some(tz.clone()),
+            )),
             (Self::Utf8(s), ArrowDataType::Utf8) => Some(DfScalarValue::Utf8(Some(s.clone()))),
             (Self::Utf8(s), ArrowDataType::LargeUtf8) => {
                 Some(DfScalarValue::LargeUtf8(Some(s.clone())))
@@ -278,7 +337,7 @@ struct ColumnManifestBounds {
 }
 
 /// One column's decoded manifest metrics for plan-time [`Statistics`]
-/// (covers all lossless primitive Iceberg types, including float/double/bool
+/// (covers all lossless primitive Iceberg types, including float/double
 /// that stay excluded from file pruning).
 #[derive(Debug, Clone)]
 struct ColumnManifestPlanStat {
@@ -413,6 +472,20 @@ impl FileManifestStats {
                     .is_some_and(|col| col.null_count == Some(0)),
                 _ => false,
             },
+            Expr::IsNotNull(inner) => match inner.as_ref() {
+                Expr::Column(c) => self.record_count.is_some_and(|rc| {
+                    self.columns
+                        .get(&c.name)
+                        .and_then(|col| col.null_count)
+                        .and_then(|nc| u64::try_from(nc).ok())
+                        == Some(rc)
+                }),
+                _ => false,
+            },
+            Expr::Between(between) if !between.negated => {
+                self.prunes_comparison(&between.expr, Operator::GtEq, &between.low)
+                    || self.prunes_comparison(&between.expr, Operator::LtEq, &between.high)
+            }
             Expr::InList(list) if !list.negated => {
                 let Expr::Column(c) = list.expr.as_ref() else {
                     return false;
@@ -454,6 +527,19 @@ impl FileManifestStats {
         };
         let predicate = match op {
             Operator::Eq => ScalarPredicate::Equal(value),
+            Operator::NotEq => {
+                // `col != value` matches no row when every non-null value in the
+                // file equals `value` (NULL rows evaluate `!=` to UNKNOWN).
+                let (Some(min), Some(max)) = (&col.bounds.min, &col.bounds.max) else {
+                    return false;
+                };
+                let (Some(min_val), Some(max_val)) =
+                    (ScalarValue::from_json(min), ScalarValue::from_json(max))
+                else {
+                    return false;
+                };
+                return min_val == value && max_val == value;
+            }
             Operator::Lt => ScalarPredicate::LessThan(value),
             Operator::LtEq => ScalarPredicate::LessThanOrEqual(value),
             Operator::Gt => ScalarPredicate::GreaterThan(value),
@@ -1143,6 +1229,498 @@ mod tests {
         assert_eq!(
             overflow_stats.column_statistics[0].max_value,
             Precision::Inexact(DfScalarValue::Int64(Some(4)))
+        );
+    }
+
+    fn ts_us(us: i64, tz: Option<&str>) -> Expr {
+        lit(DfScalarValue::TimestampMicrosecond(
+            Some(us),
+            tz.map(Arc::from),
+        ))
+    }
+
+    fn ts_ms(ms: i64, tz: Option<&str>) -> Expr {
+        lit(DfScalarValue::TimestampMillisecond(
+            Some(ms),
+            tz.map(Arc::from),
+        ))
+    }
+
+    fn ts_s(s: i64, tz: Option<&str>) -> Expr {
+        lit(DfScalarValue::TimestampSecond(Some(s), tz.map(Arc::from)))
+    }
+
+    fn ts_ns(ns: i64, tz: Option<&str>) -> Expr {
+        lit(DfScalarValue::TimestampNanosecond(
+            Some(ns),
+            tz.map(Arc::from),
+        ))
+    }
+
+    fn extended_fields() -> Vec<IcebergField> {
+        let f = |id, name: &str, ty: &str| IcebergField {
+            id,
+            name: name.into(),
+            type_name: ty.into(),
+            required: false,
+        };
+        vec![
+            f(1, "flag", "boolean"),
+            f(2, "ts", "timestamp"),
+            f(3, "tstz", "timestamptz"),
+            f(4, "fl", "float"),
+            f(5, "dec", "decimal(10, 2)"),
+        ]
+    }
+
+    #[test]
+    fn boolean_pruning_all_false_all_true_mixed_and_nulls() {
+        let schema_fields = extended_fields();
+
+        // All-false file with 0 nulls out of 10 rows.
+        let all_false = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[stat(1, Some(vec![0]), Some(vec![0]), Some(0))],
+            Some(10),
+            Some(128),
+        );
+        for prune in [
+            col("flag").eq(lit(true)),
+            lit(true).eq(col("flag")),
+            col("flag").not_eq(lit(false)),
+            lit(false).not_eq(col("flag")),
+            col("flag").gt(lit(false)),
+            col("flag").gt_eq(lit(true)),
+            col("flag").lt(lit(false)),
+            col("flag").is_null(),
+        ] {
+            assert!(
+                all_false.prunes(std::slice::from_ref(&prune)),
+                "all-false: {prune} must prune"
+            );
+        }
+        for keep in [
+            col("flag").eq(lit(false)),
+            col("flag").not_eq(lit(true)),
+            col("flag").lt_eq(lit(false)),
+            col("flag").lt(lit(true)),
+            col("flag").gt_eq(lit(false)),
+            col("flag").is_not_null(),
+        ] {
+            assert!(
+                !all_false.prunes(std::slice::from_ref(&keep)),
+                "all-false: {keep} must keep"
+            );
+        }
+
+        // All-true file (non-zero Appendix D byte `2` also decodes as true) with 2 nulls.
+        let all_true = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[stat(1, Some(vec![1]), Some(vec![2]), Some(2))],
+            Some(10),
+            Some(128),
+        );
+        for prune in [
+            col("flag").eq(lit(false)),
+            col("flag").not_eq(lit(true)),
+            col("flag").lt(lit(true)),
+            col("flag").lt_eq(lit(false)),
+            col("flag").gt(lit(true)),
+        ] {
+            assert!(
+                all_true.prunes(std::slice::from_ref(&prune)),
+                "all-true: {prune} must prune"
+            );
+        }
+        for keep in [
+            col("flag").eq(lit(true)),
+            col("flag").not_eq(lit(false)),
+            col("flag").gt_eq(lit(true)),
+            col("flag").gt(lit(false)),
+            col("flag").lt_eq(lit(true)),
+            col("flag").is_null(),
+            col("flag").is_not_null(),
+        ] {
+            assert!(
+                !all_true.prunes(std::slice::from_ref(&keep)),
+                "all-true: {keep} must keep"
+            );
+        }
+
+        // Mixed [false, true] file with 0 nulls.
+        let mixed = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[stat(1, Some(vec![0]), Some(vec![1]), Some(0))],
+            Some(10),
+            Some(128),
+        );
+        assert!(mixed.prunes(&[col("flag").is_null()]));
+        for keep in [
+            col("flag").eq(lit(true)),
+            col("flag").eq(lit(false)),
+            col("flag").not_eq(lit(true)),
+            col("flag").not_eq(lit(false)),
+            col("flag").is_not_null(),
+        ] {
+            assert!(
+                !mixed.prunes(std::slice::from_ref(&keep)),
+                "mixed: {keep} must keep"
+            );
+        }
+
+        // All-null boolean file: IS NOT NULL prunes only when record_count is known.
+        let all_null_known = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[stat(1, None, None, Some(10))],
+            Some(10),
+            Some(64),
+        );
+        assert!(all_null_known.prunes(&[col("flag").is_not_null()]));
+        assert!(!all_null_known.prunes(&[col("flag").is_null()]));
+        assert!(!all_null_known.prunes(&[col("flag").eq(lit(true))]));
+
+        let all_null_unknown =
+            FileManifestStats::from_manifest(&schema_fields, &[stat(1, None, None, Some(10))]);
+        assert!(!all_null_unknown.prunes(&[col("flag").is_not_null()]));
+    }
+
+    #[test]
+    fn timestamp_and_timestamptz_pruning_ranges_between_and_in() {
+        let schema_fields = extended_fields();
+        // ts in [1_000_000, 2_000_000] us (1s..2s), tstz in [10_000_000, 20_000_000] us (10s..20s).
+        let f = FileManifestStats::from_manifest(
+            &schema_fields,
+            &[
+                stat(
+                    2,
+                    Some(1_000_000i64.to_le_bytes().to_vec()),
+                    Some(2_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+                stat(
+                    3,
+                    Some(10_000_000i64.to_le_bytes().to_vec()),
+                    Some(20_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+            ],
+        );
+
+        // Out-of-range predicates MUST prune.
+        for prune in [
+            col("ts").eq(ts_us(999_999, None)),
+            col("ts").eq(ts_us(2_000_001, None)),
+            col("ts").lt(ts_us(1_000_000, None)),
+            col("ts").lt_eq(ts_us(999_999, None)),
+            col("ts").gt(ts_us(2_000_000, None)),
+            col("ts").gt_eq(ts_us(2_000_001, None)),
+            col("ts").between(ts_us(0, None), ts_us(999_999, None)),
+            col("ts").between(ts_us(2_000_001, None), ts_us(3_000_000, None)),
+            col("ts").in_list(vec![ts_us(500_000, None), ts_us(2_500_000, None)], false),
+            // Coarser exact units (ms, s) with matching tz-ness.
+            col("ts").lt(ts_ms(1_000, None)),
+            col("ts").gt(ts_s(2, None)),
+            // Tz-aware timestamptz (UTC or any display tz representing UTC epoch micros).
+            col("tstz").eq(ts_us(9_999_999, Some("UTC"))),
+            col("tstz").lt(ts_us(10_000_000, Some("UTC"))),
+            col("tstz").lt_eq(ts_us(9_999_999, Some("America/New_York"))),
+            col("tstz").gt(ts_us(20_000_000, Some("UTC"))),
+            col("tstz").gt_eq(ts_us(20_000_001, Some("+00:00"))),
+            col("tstz").between(
+                ts_us(20_000_001, Some("UTC")),
+                ts_us(30_000_000, Some("UTC")),
+            ),
+            col("tstz").in_list(
+                vec![ts_s(5, Some("UTC")), ts_ms(25_000, Some("UTC"))],
+                false,
+            ),
+            col("ts").is_null(),
+            col("tstz").is_null(),
+        ] {
+            assert!(f.prunes(std::slice::from_ref(&prune)), "{prune} must prune");
+        }
+
+        // Overlapping and exact-boundary predicates MUST keep.
+        for keep in [
+            col("ts").eq(ts_us(1_000_000, None)),
+            col("ts").eq(ts_us(2_000_000, None)),
+            col("ts").lt_eq(ts_us(1_000_000, None)),
+            col("ts").gt_eq(ts_us(2_000_000, None)),
+            col("ts").lt(ts_us(1_000_001, None)),
+            col("ts").gt(ts_us(1_999_999, None)),
+            col("ts").between(ts_us(500_000, None), ts_us(1_000_000, None)),
+            col("ts").between(ts_us(2_000_000, None), ts_us(2_500_000, None)),
+            col("ts").between(ts_us(1_200_000, None), ts_us(1_800_000, None)),
+            col("ts").in_list(vec![ts_us(500_000, None), ts_us(1_500_000, None)], false),
+            col("ts").gt_eq(ts_ms(2_000, None)),
+            col("ts").lt_eq(ts_s(1, None)),
+            col("tstz").eq(ts_us(10_000_000, Some("UTC"))),
+            col("tstz").eq(ts_us(20_000_000, Some("America/New_York"))),
+            col("tstz").between(
+                ts_us(5_000_000, Some("UTC")),
+                ts_us(10_000_000, Some("UTC")),
+            ),
+            col("tstz").in_list(
+                vec![ts_s(5, Some("UTC")), ts_ms(15_000, Some("UTC"))],
+                false,
+            ),
+        ] {
+            assert!(!f.prunes(std::slice::from_ref(&keep)), "{keep} must keep");
+        }
+    }
+
+    #[test]
+    fn timestamp_and_boolean_fail_safe_guards() {
+        let schema_fields = extended_fields();
+        let f = FileManifestStats::from_manifest(
+            &schema_fields,
+            &[
+                stat(1, Some(vec![0]), Some(vec![0]), Some(0)),
+                stat(
+                    2,
+                    Some(1_000_000i64.to_le_bytes().to_vec()),
+                    Some(2_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+                stat(
+                    3,
+                    Some(10_000_000i64.to_le_bytes().to_vec()),
+                    Some(20_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+                stat(
+                    4,
+                    Some(1.0f32.to_le_bytes().to_vec()),
+                    Some(2.0f32.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+                stat(5, Some(vec![0, 1]), Some(vec![0, 2]), Some(0)),
+            ],
+        );
+
+        for keep in [
+            // Naive timestamp column vs tz-aware literal: MUST NOT prune.
+            col("ts").gt(ts_us(99_000_000, Some("UTC"))),
+            col("ts").gt(ts_ms(99_000, Some("UTC"))),
+            col("ts").gt(ts_s(99, Some("UTC"))),
+            // Tz-aware timestamptz column vs naive literal: MUST NOT prune.
+            col("tstz").gt(ts_us(99_000_000, None)),
+            col("tstz").gt(ts_ms(99_000, None)),
+            col("tstz").gt(ts_s(99, None)),
+            // Nanosecond literal: never rounded/truncated -> MUST NOT prune.
+            col("ts").gt(ts_ns(99_000_000_000, None)),
+            col("tstz").gt(ts_ns(99_000_000_000, Some("UTC"))),
+            // Overflow on coarse unit scaling -> MUST NOT prune.
+            col("ts").gt(ts_s(i64::MAX, None)),
+            col("ts").lt(ts_s(i64::MIN, None)),
+            col("tstz").gt(ts_ms(i64::MAX, Some("UTC"))),
+            col("tstz").lt(ts_ms(i64::MIN, Some("UTC"))),
+            // Cross-family mismatches -> MUST NOT prune.
+            col("flag").eq(lit(1i64)),
+            col("ts").eq(lit(99_000_000i64)),
+            col("tstz").eq(lit(99_000_000i64)),
+            // Float and decimal stay excluded from file pruning.
+            col("fl").gt(lit(99.0f32)),
+            col("dec").gt(lit(99i64)),
+        ] {
+            assert!(
+                !f.prunes(std::slice::from_ref(&keep)),
+                "fail-safe: {keep} must NOT prune"
+            );
+        }
+
+        // Malformed bound byte lengths must be dropped (fail-safe: never prune).
+        let malformed = FileManifestStats::from_manifest(
+            &schema_fields,
+            &[
+                stat(1, Some(vec![]), Some(vec![0, 1]), None),
+                stat(2, Some(vec![1, 2, 3, 4]), Some(vec![5, 6, 7, 8]), None),
+                stat(3, Some(vec![1, 2, 3]), Some(vec![4, 5, 6]), None),
+            ],
+        );
+        assert!(!malformed.prunes(&[col("flag").eq(lit(true))]));
+        assert!(!malformed.prunes(&[col("ts").gt(ts_us(99_000_000, None))]));
+        assert!(!malformed.prunes(&[col("tstz").gt(ts_us(99_000_000, Some("UTC")))]));
+    }
+
+    #[test]
+    fn manifest_statistics_timestamps_and_fail_closed_on_tz_or_unit_mismatch() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use object_store::path::Path;
+
+        let schema_fields = extended_fields();
+        let f1 = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[
+                stat(1, Some(vec![0]), Some(vec![0]), Some(1)),
+                stat(
+                    2,
+                    Some(1_000_000i64.to_le_bytes().to_vec()),
+                    Some(2_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+                stat(
+                    3,
+                    Some(10_000_000i64.to_le_bytes().to_vec()),
+                    Some(15_000_000i64.to_le_bytes().to_vec()),
+                    Some(2),
+                ),
+            ],
+            Some(50),
+            Some(1024),
+        );
+        let f2 = FileManifestStats::from_manifest_with_totals(
+            &schema_fields,
+            &[
+                stat(1, Some(vec![1]), Some(vec![1]), Some(0)),
+                stat(
+                    2,
+                    Some(500_000i64.to_le_bytes().to_vec()),
+                    Some(3_000_000i64.to_le_bytes().to_vec()),
+                    Some(1),
+                ),
+                stat(
+                    3,
+                    Some(12_000_000i64.to_le_bytes().to_vec()),
+                    Some(25_000_000i64.to_le_bytes().to_vec()),
+                    Some(0),
+                ),
+            ],
+            Some(75),
+            Some(2048),
+        );
+        let p1 = Path::from("data/ts_a.parquet");
+        let p2 = Path::from("data/ts_b.parquet");
+        let map = HashMap::from([
+            (p1.as_ref().to_string(), Arc::new(f1)),
+            (p2.as_ref().to_string(), Arc::new(f2)),
+        ]);
+        let empty_deletions = HashMap::new();
+
+        // Matching Arrow types -> merged min/max populated with matching tz.
+        let matching_schema = Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new(
+                "tstz",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+        ]);
+        let stats = statistics_from_manifest_files(
+            &[p1.clone(), p2.clone()],
+            &map,
+            &empty_deletions,
+            &matching_schema,
+            None,
+            proximadb_data_model::StatsTrust::Trusted,
+        )
+        .expect("timestamp manifest stats");
+        assert_eq!(stats.num_rows, Precision::Exact(125));
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Inexact(DfScalarValue::Boolean(Some(false)))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Inexact(DfScalarValue::Boolean(Some(true)))
+        );
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Inexact(DfScalarValue::TimestampMicrosecond(Some(500_000), None))
+        );
+        assert_eq!(
+            stats.column_statistics[1].max_value,
+            Precision::Inexact(DfScalarValue::TimestampMicrosecond(Some(3_000_000), None))
+        );
+        assert_eq!(
+            stats.column_statistics[2].min_value,
+            Precision::Inexact(DfScalarValue::TimestampMicrosecond(
+                Some(10_000_000),
+                Some(Arc::from("UTC"))
+            ))
+        );
+        assert_eq!(
+            stats.column_statistics[2].max_value,
+            Precision::Inexact(DfScalarValue::TimestampMicrosecond(
+                Some(25_000_000),
+                Some(Arc::from("UTC"))
+            ))
+        );
+
+        // Mismatched tz-ness or unit -> fail closed to Precision::Absent.
+        let mismatched_schema = Schema::new(vec![
+            // Naive Iceberg `timestamp` paired with tz-aware Arrow schema.
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+            // Tz-aware Iceberg `timestamptz` paired with naive Arrow schema.
+            Field::new(
+                "tstz",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+        ]);
+        let mismatched_stats = statistics_from_manifest_files(
+            &[p1.clone(), p2.clone()],
+            &map,
+            &empty_deletions,
+            &mismatched_schema,
+            None,
+            proximadb_data_model::StatsTrust::Trusted,
+        )
+        .expect("table totals still present");
+        assert_eq!(
+            mismatched_stats.column_statistics[0].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            mismatched_stats.column_statistics[0].max_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            mismatched_stats.column_statistics[1].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            mismatched_stats.column_statistics[1].max_value,
+            Precision::Absent
+        );
+
+        let wrong_unit_schema = Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new(
+                "tstz",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+                true,
+            ),
+        ]);
+        let wrong_unit_stats = statistics_from_manifest_files(
+            &[p1, p2],
+            &map,
+            &empty_deletions,
+            &wrong_unit_schema,
+            None,
+            proximadb_data_model::StatsTrust::Trusted,
+        )
+        .expect("table totals still present");
+        assert_eq!(
+            wrong_unit_stats.column_statistics[0].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            wrong_unit_stats.column_statistics[0].max_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            wrong_unit_stats.column_statistics[1].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            wrong_unit_stats.column_statistics[1].max_value,
+            Precision::Absent
         );
     }
 }

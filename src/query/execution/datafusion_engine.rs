@@ -1,6 +1,11 @@
 #[cfg(feature = "datafusion-integration")]
 use crate::datafusion::logical_lowering::engine_sql;
 #[cfg(feature = "datafusion-integration")]
+use crate::query::execution::arrow_rows::{
+    arrow_schema_to_relational, arrow_type_to_proxima, record_batch_to_rows,
+    record_batches_to_pipeline_result,
+};
+#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::normalize_table_key;
 #[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
@@ -11,8 +16,6 @@ use crate::query::execution::engine::{
 use async_trait::async_trait;
 #[cfg(feature = "datafusion-integration")]
 use futures::{StreamExt, stream};
-#[cfg(feature = "datafusion-integration")]
-use proximadb_data_model::TimeUnit;
 #[cfg(feature = "datafusion-integration")]
 use proximadb_relational_frontend::lower_sql;
 #[cfg(feature = "datafusion-integration")]
@@ -1729,37 +1732,6 @@ async fn register_merged_olap_table(
     Ok(())
 }
 
-#[cfg(feature = "datafusion-integration")]
-pub(crate) fn arrow_type_to_proxima(
-    dt: &arrow_schema::DataType,
-) -> proximadb_data_model::ProximaType {
-    use arrow_schema::DataType as D;
-    use proximadb_data_model::ProximaType;
-    match dt {
-        D::Boolean => ProximaType::Boolean,
-        D::Int8 => ProximaType::Int8,
-        D::Int16 => ProximaType::Int16,
-        D::Int32 => ProximaType::Int32,
-        D::Int64 => ProximaType::Int64,
-        D::UInt8 => ProximaType::UInt8,
-        D::UInt16 => ProximaType::UInt16,
-        D::UInt32 => ProximaType::UInt32,
-        D::UInt64 => ProximaType::UInt64,
-        D::Float16 | D::Float32 => ProximaType::Float32,
-        D::Float64 => ProximaType::Float64,
-        D::Decimal128(precision, scale) if *scale >= 0 => ProximaType::Decimal {
-            precision: *precision,
-            scale: *scale as u8,
-        },
-        D::Utf8 | D::LargeUtf8 => ProximaType::String,
-        D::Binary | D::LargeBinary => ProximaType::Binary,
-        D::Date32 => ProximaType::Date,
-        D::Date64 => ProximaType::Timestamp(TimeUnit::Millisecond),
-        D::Timestamp(_, _) => ProximaType::Timestamp(TimeUnit::Microsecond),
-        _ => ProximaType::String,
-    }
-}
-
 /// A failure of the engine's own planning and collection, typed for the one
 /// caller that classifies it by its kind: the `FROM`-less `SELECT`
 /// ([`constant_select`]), which answers a PostgreSQL wire.
@@ -2880,139 +2852,6 @@ pub(crate) mod constant_select {
                 .collect()
         }
     }
-}
-
-#[cfg(feature = "datafusion-integration")]
-pub(super) fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
-    let columns: Vec<ColumnInfo> = arrow_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            ColumnInfo::new(
-                f.name().clone(),
-                arrow_type_to_proxima(f.data_type()),
-                f.is_nullable(),
-            )
-        })
-        .collect();
-    RelationalSchema::new(columns)
-}
-
-#[cfg(feature = "datafusion-integration")]
-pub(super) fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<RelationalRow> {
-    let ncols = batch.num_columns();
-    let mut rows: Vec<RelationalRow> = Vec::with_capacity(batch.num_rows());
-    for r in 0..batch.num_rows() {
-        let mut row: RelationalRow = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            row.push(arrow_cell_to_proxima(batch.column(c).as_ref(), r));
-        }
-        rows.push(row);
-    }
-    rows
-}
-
-#[cfg(feature = "datafusion-integration")]
-pub(super) fn record_batches_to_pipeline_result(
-    arrow_schema: &arrow_schema::Schema,
-    batches: &[arrow_array::RecordBatch],
-) -> ExecutionPipelineResult {
-    let schema = arrow_schema_to_relational(arrow_schema);
-    let mut rows: Vec<RelationalRow> = Vec::new();
-    for batch in batches {
-        rows.extend(record_batch_to_rows(batch));
-    }
-    ExecutionPipelineResult { schema, rows }
-}
-
-#[cfg(feature = "datafusion-integration")]
-pub(super) fn arrow_cell_to_proxima(
-    array: &dyn arrow_array::Array,
-    row: usize,
-) -> proximadb_data_model::ProximaValue {
-    use arrow_array::*;
-    use arrow_schema::DataType as D;
-    use proximadb_data_model::ProximaValue;
-    if array.is_null(row) {
-        return ProximaValue::Null;
-    }
-    macro_rules! v {
-        ($t:ty, $ctor:path) => {
-            array
-                .as_any()
-                .downcast_ref::<$t>()
-                .map(|a| $ctor(a.value(row)))
-        };
-    }
-    match array.data_type() {
-        // A NULL-typed column (`SELECT NULL`) is null in every row, but carries
-        // no validity buffer, so `is_null` above does not see it.
-        D::Null => Some(ProximaValue::Null),
-        D::Boolean => v!(BooleanArray, ProximaValue::Boolean),
-        D::Int8 => v!(Int8Array, ProximaValue::Int8),
-        D::Int16 => v!(Int16Array, ProximaValue::Int16),
-        D::Int32 => v!(Int32Array, ProximaValue::Int32),
-        D::Int64 => v!(Int64Array, ProximaValue::Int64),
-        D::UInt8 => v!(UInt8Array, ProximaValue::UInt8),
-        D::UInt16 => v!(UInt16Array, ProximaValue::UInt16),
-        D::UInt32 => v!(UInt32Array, ProximaValue::UInt32),
-        D::UInt64 => v!(UInt64Array, ProximaValue::UInt64),
-        D::Float32 => v!(Float32Array, ProximaValue::Float32),
-        D::Float64 => v!(Float64Array, ProximaValue::Float64),
-        D::Decimal128(_, scale) if *scale >= 0 => array
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .map(|a| ProximaValue::Decimal(a.value_as_string(row))),
-        D::Utf8 => array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::LargeUtf8 => array
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::Binary => array
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::LargeBinary => array
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::Date32 => v!(Date32Array, ProximaValue::Date),
-        D::Date64 => array
-            .as_any()
-            .downcast_ref::<Date64Array>()
-            .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-        D::Timestamp(unit, _) => match unit {
-            arrow_schema::TimeUnit::Second => array
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Second)),
-            arrow_schema::TimeUnit::Millisecond => array
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-            arrow_schema::TimeUnit::Microsecond => array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Microsecond)),
-            arrow_schema::TimeUnit::Nanosecond => array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Nanosecond)),
-        },
-        _ => None,
-    }
-    .unwrap_or_else(|| {
-        match arrow::util::display::ArrayFormatter::try_new(
-            array,
-            &arrow::util::display::FormatOptions::default(),
-        ) {
-            Ok(f) => ProximaValue::String(f.value(row).to_string()),
-            Err(_) => ProximaValue::Null,
-        }
-    })
 }
 
 #[cfg(all(test, feature = "datafusion-integration"))]
