@@ -672,16 +672,16 @@ impl WALBehaviorWrapper {
         );
 
         // Single point of deserialization - leverage this for ALL strategies.
+        // Per ADR-098 D4 (TD-WAL-6), legacy "avro" and "proto" payload format
+        // labels decode through the single canonical WAL bincode serializer.
         let vector_records: Vec<ProximaRecord> = match operation.payload_format.as_str() {
-            "avro" => {
+            "bincode" | "avro" | "proto" => {
                 use crate::storage::persistence::write_ahead_log::serialization::{
-                    AvroSerializer, VectorBatchSerializer,
+                    BincodeSerializer, VectorBatchSerializer,
                 };
-                let serializer = AvroSerializer::new();
+                let serializer = BincodeSerializer::new();
                 serializer.deserialize_batch(&operation.payload_data)?
             }
-            "bincode" => bincode::deserialize::<Vec<ProximaRecord>>(&operation.payload_data)
-                .map_err(|e| anyhow::anyhow!("Failed to deserialize Bincode payload: {}", e))?,
             format => {
                 anyhow::bail!("Unsupported payload format: {}", format);
             }

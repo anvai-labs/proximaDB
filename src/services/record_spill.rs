@@ -1158,17 +1158,27 @@ impl SpillRecordStorage {
         let key_filter = SegmentKeyFilter::from_oids(written.iter().map(|r| r.oid.as_str()));
         let batch = proxima_records_to_record_batch_with_residual(&written, &schema)
             .context("spill: encode resident records and tombstones to Arrow")?;
+        // Stamp Iceberg top-level `PARQUET:field_id` metadata on every column
+        // (1..=N for user columns, `SYSTEM_FIELD_ID_BASE + idx` for hidden
+        // `__proxima_*` system columns) so spill Parquet segments carry
+        // Iceberg-compatible field IDs while keeping system columns out of the
+        // user column ID space.
+        let file_schema =
+            proximadb_storage_common::parquet_multipart::iceberg_field_id_schema(&batch.schema());
+        let batch = batch
+            .with_schema(file_schema.clone())
+            .context("spill: attach Iceberg field ids to Arrow batch")?;
         let writer_properties = self.write_policy.writer_properties(
             &batch,
             &ParquetLayoutHints {
                 sort_columns: vec![SYS_COL_OID.to_string()],
             },
         );
-        // The file schema MUST be the batch's own schema, not `schema`: the batch
-        // carries the reserved system columns on top of the user columns, and
-        // writing it under the bare user schema silently drops them — which is
-        // exactly the identity/tombstone loss this store depends on not happening.
-        let file_schema = batch.schema();
+        // The file schema MUST be the stamped batch schema, not `schema`: it
+        // carries both the reserved system columns and the Iceberg field IDs,
+        // and writing under the bare user schema would silently drop them —
+        // which is exactly the identity/tombstone loss this store depends on
+        // not happening.
         let bytes = record_batches_to_parquet_bytes(&[batch], file_schema, Some(writer_properties))
             .context("spill: encode Arrow batch to parquet bytes")?;
 
@@ -5879,5 +5889,224 @@ mod tests {
         assert!(!filter.may_contain("a"));
         // An empty segment holds nothing.
         assert!(!SegmentKeyFilter::from_oids(std::iter::empty()).may_contain("x"));
+    }
+
+    #[tokio::test]
+    async fn spill_parquet_stamps_iceberg_field_ids_and_is_mixed_read_safe() -> Result<()> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use proximadb_storage_common::parquet_multipart::SYSTEM_FIELD_ID_BASE;
+        use proximadb_storage_common::proxima_arrow::{
+            SYS_COL_RESIDUAL, SYS_COL_VALID_TO_NS, SYSTEM_COLUMNS,
+        };
+
+        let (fs, base) = fs_and_base().await;
+        let store = SpillRecordStorage::with_flush_threshold(fs.clone(), base.clone(), None)
+            .with_tenant("tenant-a");
+
+        // Segment 0: live rows including one with a nested residual prop.
+        let mut with_residual = record("r_res", "open");
+        let mut nested = proximadb_records::ProximaTree::new();
+        nested.insert(
+            "inner".to_string(),
+            ProximaTreeNode::Value(proximadb_data_model::ProximaValue::String(
+                "kept".to_string(),
+            )),
+        );
+        with_residual
+            .props
+            .insert("meta".to_string(), ProximaTreeNode::Object(nested));
+
+        store.upsert_record(record("r_del", "open")).await?;
+        store.upsert_record(record("r_upd", "v1")).await?;
+        store.upsert_record(with_residual).await?;
+        let seg0_path = store.flush().await?.expect("segment 0 flushed");
+
+        // Segment 1: update r_upd and persist a tombstone for r_del.
+        store.upsert_record(record("r_upd", "v2")).await?;
+        assert!(
+            store
+                .delete_record(&RecordKey::new("r_del".to_string()))
+                .await?
+        );
+        let seg1_path = store.flush().await?.expect("segment 1 flushed");
+
+        // Inspect both flushed Parquet files: every column (user + system) must
+        // carry PARQUET:field_id in both the Arrow schema and Parquet metadata.
+        for (idx, seg_path) in [&seg0_path, &seg1_path].iter().enumerate() {
+            let raw = std::fs::read(seg_path)?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(raw))?;
+            let arrow_schema = builder.schema().clone();
+            let parquet_cols = builder.metadata().file_metadata().schema_descr().columns();
+
+            assert_eq!(
+                arrow_schema.fields().len(),
+                parquet_cols.len(),
+                "segment {idx}: top-level flat Parquet schema expected"
+            );
+
+            let mut saw_oid = false;
+            let mut saw_valid_to = false;
+            let mut saw_residual = false;
+            for (col_idx, (field, pq_col)) in arrow_schema
+                .fields()
+                .iter()
+                .zip(parquet_cols.iter())
+                .enumerate()
+            {
+                let expected_id = match SYSTEM_COLUMNS.iter().position(|c| c == field.name()) {
+                    Some(sys_idx) => SYSTEM_FIELD_ID_BASE + sys_idx as i64,
+                    None => (col_idx + 1) as i64,
+                };
+                if field.name() == SYS_COL_OID {
+                    saw_oid = true;
+                }
+                if field.name() == SYS_COL_VALID_TO_NS {
+                    saw_valid_to = true;
+                }
+                if field.name() == SYS_COL_RESIDUAL {
+                    saw_residual = true;
+                }
+                let md_id = field.metadata().get("PARQUET:field_id").unwrap_or_else(|| {
+                    panic!(
+                        "segment {idx}: missing PARQUET:field_id on {}",
+                        field.name()
+                    )
+                });
+                assert_eq!(
+                    md_id,
+                    &expected_id.to_string(),
+                    "segment {idx}: Arrow PARQUET:field_id mismatch on {}",
+                    field.name()
+                );
+                let basic = pq_col.self_type().get_basic_info();
+                assert!(
+                    basic.has_id(),
+                    "segment {idx}: Parquet physical column {} missing field_id",
+                    field.name()
+                );
+                assert_eq!(
+                    basic.id() as i64,
+                    expected_id,
+                    "segment {idx}: Parquet physical field_id mismatch on {}",
+                    field.name()
+                );
+            }
+            assert!(saw_oid, "segment {idx}: must carry {SYS_COL_OID}");
+            assert!(
+                saw_valid_to,
+                "segment {idx}: must carry {SYS_COL_VALID_TO_NS}"
+            );
+            if idx == 0 {
+                assert!(
+                    saw_residual,
+                    "segment 0 must carry {SYS_COL_RESIDUAL} for nested prop"
+                );
+            }
+        }
+
+        // Fresh store round-trip: live rows, updates, tombstones, and residual props.
+        drop(store);
+        let reopened =
+            SpillRecordStorage::with_flush_threshold(fs, base, None).with_tenant("tenant-a");
+        assert!(
+            reopened
+                .get_record(&RecordKey::new("r_del".to_string()))
+                .await?
+                .is_none(),
+            "tombstoned row must stay suppressed after reopen"
+        );
+        let upd = reopened
+            .get_record(&RecordKey::new("r_upd".to_string()))
+            .await?
+            .expect("updated row present");
+        assert!(status_is(&upd, "v2"), "updated value must win");
+        let res = reopened
+            .get_record(&RecordKey::new("r_res".to_string()))
+            .await?
+            .expect("residual row present");
+        assert!(status_is(&res, "open"));
+        assert!(
+            matches!(
+                res.props.get("meta"),
+                Some(ProximaTreeNode::Object(map))
+                    if matches!(
+                        map.get("inner"),
+                        Some(ProximaTreeNode::Value(proximadb_data_model::ProximaValue::String(s)))
+                            if s == "kept"
+                    )
+            ),
+            "residual nested prop must round-trip intact"
+        );
+
+        // Mixed-read-safe: a legacy spill Parquet segment written WITHOUT
+        // PARQUET:field_id must still read back cleanly alongside newly stamped segments.
+        let (legacy_fs, legacy_base) = fs_and_base().await;
+        let legacy_records = vec![record("leg_keep", "old"), record("leg_del", "old")];
+        let legacy_schema = infer_proxima_schema(&legacy_records);
+        let legacy_batch =
+            proxima_records_to_record_batch_with_residual(&legacy_records, &legacy_schema)?;
+        let legacy_arrow_schema = legacy_batch.schema();
+        assert!(
+            legacy_arrow_schema
+                .fields()
+                .iter()
+                .all(|f| !f.metadata().contains_key("PARQUET:field_id")),
+            "precondition: legacy batch has no PARQUET:field_id"
+        );
+        let legacy_bytes =
+            record_batches_to_parquet_bytes(&[legacy_batch], legacy_arrow_schema, None)?;
+        let legacy_seg_path = format!(
+            "{}/{}",
+            legacy_base.trim_end_matches('/'),
+            spill_segment_name(0)
+        );
+        std::fs::write(&legacy_seg_path, &legacy_bytes)?;
+
+        let mixed = SpillRecordStorage::with_flush_threshold(legacy_fs, legacy_base, None)
+            .with_tenant("tenant-a");
+        let keep = mixed
+            .get_record(&RecordKey::new("leg_keep".to_string()))
+            .await?
+            .expect("legacy segment row must read back cleanly");
+        assert!(status_is(&keep, "old"));
+
+        // Delete one legacy row and add a new row, then flush a stamped segment.
+        assert!(
+            mixed
+                .delete_record(&RecordKey::new("leg_del".to_string()))
+                .await?
+        );
+        mixed.upsert_record(record("new_row", "fresh")).await?;
+        let new_seg_path = mixed.flush().await?.expect("new stamped segment flushed");
+        let new_raw = std::fs::read(&new_seg_path)?;
+        let new_builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_raw))?;
+        assert!(
+            new_builder
+                .schema()
+                .fields()
+                .iter()
+                .all(|f| f.metadata().contains_key("PARQUET:field_id")),
+            "newly flushed segment alongside legacy segment must carry PARQUET:field_id"
+        );
+        assert!(
+            mixed
+                .get_record(&RecordKey::new("leg_del".to_string()))
+                .await?
+                .is_none(),
+            "tombstone in stamped segment must suppress row in legacy segment"
+        );
+        assert!(
+            mixed
+                .get_record(&RecordKey::new("leg_keep".to_string()))
+                .await?
+                .is_some_and(|r| status_is(&r, "old"))
+        );
+        assert!(
+            mixed
+                .get_record(&RecordKey::new("new_row".to_string()))
+                .await?
+                .is_some_and(|r| status_is(&r, "fresh"))
+        );
+        Ok(())
     }
 }

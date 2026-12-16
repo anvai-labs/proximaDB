@@ -29,12 +29,10 @@ pub trait VectorBatchSerializer: Send + Sync {
     /// Get the serialization format identifier.
     fn format(&self) -> SerializationFormat;
 
-    /// v2 wire path serialize. Default delegates to v1 so serializers
-    /// that haven't migrated keep working — but they'll re-trigger the
-    /// v1 fp32-only refuse-error on non-Fp32 records. Bincode (and any
-    /// other format that wants fp16 ingest) overrides this with a
-    /// natural enum-aware encoding via
-    /// `proximadb_records::wire_v2::ProximaRecordV2`.
+    /// v2 wire path serialize. Default delegates to v1; the canonical
+    /// [`BincodeSerializer`] overrides this with a natural enum-aware encoding
+    /// via `proximadb_records::wire_v2::ProximaRecordV2` so fp16 / bf16 / int8
+    /// embeddings round-trip losslessly.
     fn serialize_batch_v2(&self, records: &[ProximaRecord]) -> Result<Vec<u8>> {
         self.serialize_batch(records)
     }
@@ -154,76 +152,24 @@ pub trait VectorBatchSerializer: Send + Sync {
     }
 }
 
-/// Serialize a batch with the shared v1 bincode encoding (TD-WAL-6).
+/// Supported serialization formats.
 ///
-/// `ProtocolBuffersSerializer` and `AvroSerializer` both encode WAL slots
-/// with plain `bincode` — neither emits protobuf nor Avro bytes. This helper
-/// is the ONE copy of that v1 encoding so the two named formats cannot drift
-/// apart. `what` names the slot for the error context. The bincode cause is
-/// INLINED in the message (not chained behind `.source()`) so recovery-side
-/// `{}` Display keeps the corruption detail — e.g. flush_coordinator wraps
-/// this with its own context and only the outermost message shows.
-pub(super) fn serialize_bincode_batch(
-    records: &[ProximaRecord],
-    what: &'static str,
-) -> Result<Vec<u8>> {
-    ::bincode::serialize(records)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize ProximaRecords for {what}: {e}"))
-}
-
-/// Deserialize a batch with the shared v1 bincode encoding (TD-WAL-6).
-///
-/// See [`serialize_bincode_batch`]; same one-copy and cause-inlining
-/// rationale.
-pub(super) fn deserialize_bincode_batch(
-    data: &[u8],
-    what: &'static str,
-) -> Result<Vec<ProximaRecord>> {
-    ::bincode::deserialize(data)
-        .map_err(|e| anyhow::anyhow!("Failed to deserialize ProximaRecords from {what}: {e}"))
-}
-
-/// Shared test fixture: a minimal Fp32 `ProximaRecord` used by the proto and
-/// avro slot round-trip tests (was copy-pasted per serializer; the bincode
-/// serializer keeps its own richer fixture with an origin field).
-#[cfg(test)]
-pub(super) mod test_util {
-    use proximadb_data_model::ProximaValue;
-    use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTree, ProximaTreeNode};
-
-    pub fn create_test_vector() -> ProximaRecord {
-        let mut props = ProximaTree::new();
-        props.insert(
-            "category".to_string(),
-            ProximaTreeNode::Value(ProximaValue::String("test".to_string())),
-        );
-
-        ProximaRecord {
-            oid: "test_vector_1".to_string(),
-            embeddings: vec![EmbeddingCell::new_fp32(
-                "default",
-                "vector",
-                4,
-                vec![0.1, 0.2, 0.3, 0.4],
-            )],
-            props,
-            record_version: 1,
-            ..Default::default()
-        }
-    }
-}
-
-/// Supported serialization formats
+/// Per ADR-098 D4 (TD-WAL-6), `Bincode` is the single canonical WAL wire
+/// format. `ProtocolBuffers` and `Avro` are retained as parse-only legacy
+/// aliases for existing configs and `.pbwal`/`.avwal` recovery files; both
+/// resolve to [`BincodeSerializer`] via [`SerializerFactory::create`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SerializationFormat {
-    /// Named "proto" for the canonical WAL slot; the bytes are the shared v1
-    /// bincode encoding (TD-WAL-6) — no protobuf encoding exists.
+    /// Legacy parse-only alias for [`Self::Bincode`] (ADR-098 D4 / TD-WAL-6).
+    /// Retained for backwards-compatible config parsing and `.pbwal` recovery;
+    /// no protobuf WAL encoding exists.
     ProtocolBuffers,
-    /// Bincode - optimized for performance (the only format with a v2
-    /// precision-aware wire override)
+    /// Bincode — the single canonical WAL wire format (v1 legacy + v2
+    /// precision-aware wire path).
     Bincode,
-    /// Named "avro" for the WAL slot; the bytes are the shared v1 bincode
-    /// encoding (TD-WAL-6) — no Avro encoding or schema evolution exists.
+    /// Legacy parse-only alias for [`Self::Bincode`] (ADR-098 D4 / TD-WAL-6).
+    /// Retained for backwards-compatible config parsing and `.avwal` recovery;
+    /// no Avro WAL encoding exists (Avro is used only at the Iceberg export seam).
     Avro,
 }
 
@@ -249,23 +195,34 @@ impl SerializationFormat {
 }
 
 // Module exports
-mod avro;
 mod bincode;
-mod proto;
-pub use avro::AvroSerializer;
 pub use bincode::BincodeSerializer;
-pub use proto::ProtocolBuffersSerializer;
+
+/// Legacy type alias for [`BincodeSerializer`] (ADR-098 D4 / TD-WAL-6).
+///
+/// Retained so existing call sites continue to compile without a duplicate
+/// facade struct; no protobuf WAL encoding exists.
+pub type ProtocolBuffersSerializer = BincodeSerializer;
+
+/// Legacy type alias for [`BincodeSerializer`] (ADR-098 D4 / TD-WAL-6).
+///
+/// Retained so existing call sites continue to compile without a duplicate
+/// facade struct; no Avro WAL encoding exists.
+pub type AvroSerializer = BincodeSerializer;
 
 /// Factory to create serializers by format
 pub struct SerializerFactory;
 
 impl SerializerFactory {
-    /// Create a new serializer for the specified format
+    /// Create a serializer for the specified format.
+    ///
+    /// Per ADR-098 D4 (TD-WAL-6), all WAL format slots resolve to the single
+    /// canonical [`BincodeSerializer`].
     pub fn create(format: SerializationFormat) -> Box<dyn VectorBatchSerializer> {
         match format {
-            SerializationFormat::ProtocolBuffers => Box::new(ProtocolBuffersSerializer::new()),
-            SerializationFormat::Bincode => Box::new(BincodeSerializer::new()),
-            SerializationFormat::Avro => Box::new(AvroSerializer::new()),
+            SerializationFormat::ProtocolBuffers
+            | SerializationFormat::Bincode
+            | SerializationFormat::Avro => Box::new(BincodeSerializer::new()),
         }
     }
 
@@ -279,6 +236,29 @@ impl SerializerFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb_data_model::ProximaValue;
+    use proximadb_records::{EmbeddingCell, EmbeddingValues, ProximaTree, ProximaTreeNode};
+
+    fn create_test_vector() -> ProximaRecord {
+        let mut props = ProximaTree::new();
+        props.insert(
+            "category".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("test".to_string())),
+        );
+
+        ProximaRecord {
+            oid: "test_vector_1".to_string(),
+            embeddings: vec![EmbeddingCell::new_fp32(
+                "default",
+                "vector",
+                4,
+                vec![0.1, 0.2, 0.3, 0.4],
+            )],
+            props,
+            record_version: 1,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn test_serialization_format_conversion() {
@@ -305,63 +285,130 @@ mod tests {
     }
 
     #[test]
-    fn test_serializer_factory() {
-        let proto_serializer = SerializerFactory::create(SerializationFormat::ProtocolBuffers);
-        assert_eq!(
-            proto_serializer.format(),
-            SerializationFormat::ProtocolBuffers
-        );
+    fn test_serializer_factory_collapses_all_formats_to_bincode() {
+        for format in [
+            SerializationFormat::ProtocolBuffers,
+            SerializationFormat::Bincode,
+            SerializationFormat::Avro,
+        ] {
+            let serializer = SerializerFactory::create(format);
+            assert_eq!(
+                serializer.format(),
+                SerializationFormat::Bincode,
+                "{format:?} must resolve to the canonical BincodeSerializer"
+            );
+        }
 
-        let bincode_serializer = SerializerFactory::from_string("bincode").unwrap();
-        assert_eq!(bincode_serializer.format(), SerializationFormat::Bincode);
+        for name in ["proto", "bincode", "avro"] {
+            let serializer = SerializerFactory::from_string(name).unwrap();
+            assert_eq!(
+                serializer.format(),
+                SerializationFormat::Bincode,
+                "config string '{name}' must resolve to the canonical BincodeSerializer"
+            );
+        }
     }
 
-    // TD-WAL-6 pin: the two named-slot serializers must stay byte-identical
-    // with the honest Bincode v1 encoding — they share ONE copy of it.
+    // ADR-098 D4 / TD-WAL-6: legacy "proto" and "avro" slots resolve directly
+    // to BincodeSerializer and emit byte-identical v1 AND v2 bytes, while
+    // keeping legacy raw bincode v1 bytes 100% readable.
     #[test]
-    fn test_named_slots_are_bincode_v1_bytes() {
-        let vectors = vec![test_util::create_test_vector()];
-        let proto_bytes = SerializerFactory::create(SerializationFormat::ProtocolBuffers)
-            .serialize_batch(&vectors)
-            .expect("proto slot serialize");
-        let avro_bytes = SerializerFactory::create(SerializationFormat::Avro)
-            .serialize_batch(&vectors)
-            .expect("avro slot serialize");
-        let bincode_bytes = ::bincode::serialize(&vectors).expect("raw bincode");
-        assert_eq!(proto_bytes, bincode_bytes);
-        assert_eq!(avro_bytes, bincode_bytes);
-    }
+    fn test_legacy_aliases_emit_canonical_bincode_v1_and_v2_bytes() {
+        let v1_records = vec![create_test_vector()];
+        let canonical = BincodeSerializer::new();
+        let raw_bincode = ::bincode::serialize(&v1_records).expect("raw bincode");
+        let canonical_v1 = canonical
+            .serialize_batch(&v1_records)
+            .expect("canonical v1");
+        assert_eq!(canonical_v1, raw_bincode);
 
-    // TD-WAL-6: the named slots inherit the trait's v2 default, which
-    // delegates to the v1 encoding — pin that equality so a future
-    // precision-conditional divergence in either slot is caught here, not
-    // in a durability incident.
-    #[test]
-    fn test_named_slots_v2_default_equals_v1_bytes() {
-        let vectors = vec![test_util::create_test_vector()];
+        let mut int8_record = create_test_vector();
+        int8_record.oid = "int8_vector_1".to_string();
+        int8_record.embeddings = vec![EmbeddingCell::new_typed(
+            "default",
+            "vector",
+            4,
+            EmbeddingValues::Int8Scalar {
+                values: vec![1, -2, 3, -4],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        )];
+        let v2_records = vec![int8_record];
+        let canonical_v2 = canonical
+            .serialize_batch_v2(&v2_records)
+            .expect("canonical v2");
+
         for format in [
             SerializationFormat::ProtocolBuffers,
             SerializationFormat::Avro,
         ] {
             let serializer = SerializerFactory::create(format);
-            let v1 = serializer.serialize_batch(&vectors).expect("v1");
-            let v2 = serializer.serialize_batch_v2(&vectors).expect("v2 default");
-            assert_eq!(v1, v2, "{format:?} v2 default must delegate to v1");
+
+            let v1 = serializer.serialize_batch(&v1_records).expect("v1");
+            assert_eq!(v1, raw_bincode, "{format:?} v1 must match raw bincode");
+
+            // Mixed-read-safe: raw legacy bincode bytes decode cleanly.
+            let decoded_v1 = serializer
+                .deserialize_batch(&raw_bincode)
+                .expect("legacy v1 decode");
+            assert_eq!(decoded_v1.len(), 1);
+            assert_eq!(decoded_v1[0].oid, v1_records[0].oid);
+            assert_eq!(decoded_v1[0].props, v1_records[0].props);
+
+            // v2 precision-aware wire path works cleanly on legacy aliases too.
+            let v2 = serializer.serialize_batch_v2(&v2_records).expect("v2");
+            assert_eq!(
+                v2, canonical_v2,
+                "{format:?} v2 must match BincodeSerializer"
+            );
+            let decoded_v2 = serializer.deserialize_batch_v2(&v2).expect("v2 decode");
+            assert_eq!(decoded_v2.len(), 1);
+            assert_eq!(decoded_v2[0].oid, v2_records[0].oid);
+            assert_eq!(decoded_v2[0].embeddings, v2_records[0].embeddings);
         }
+
+        // Legacy type aliases resolve to BincodeSerializer with zero facade.
+        assert_eq!(
+            ProtocolBuffersSerializer::new()
+                .serialize_batch(&v1_records)
+                .expect("proto alias v1"),
+            raw_bincode
+        );
+        assert_eq!(
+            AvroSerializer::new()
+                .serialize_batch(&v1_records)
+                .expect("avro alias v1"),
+            raw_bincode
+        );
     }
 
-    // TD-WAL-6: the shared helper's error path must inline both the slot
-    // context and the bincode cause in the Display message — recovery-side
-    // `{}` shows only the outermost message.
     #[test]
-    fn test_shared_helper_error_inlines_cause() {
-        let garbage: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF];
-        let err = deserialize_bincode_batch(garbage, "Avro WAL slot")
-            .expect_err("garbage bytes must not decode");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("Failed to deserialize ProximaRecords from Avro WAL slot"),
-            "message missing slot context: {msg}"
+    fn test_empty_batch_and_metadata_round_trip() {
+        let serializer = BincodeSerializer::new();
+
+        let empty_bytes = serializer.serialize_batch(&[]).expect("empty serialize");
+        let empty_decoded = serializer
+            .deserialize_batch(&empty_bytes)
+            .expect("empty deserialize");
+        assert!(empty_decoded.is_empty());
+
+        let mut vector = create_test_vector();
+        vector.props.insert(
+            "key1".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("value1".to_string())),
         );
+        vector.props.insert(
+            "key2".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("value2".to_string())),
+        );
+        let bytes = serializer
+            .serialize_batch(std::slice::from_ref(&vector))
+            .expect("serialize with props");
+        let decoded = serializer
+            .deserialize_batch(&bytes)
+            .expect("deserialize with props");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].props, vector.props);
     }
 }
