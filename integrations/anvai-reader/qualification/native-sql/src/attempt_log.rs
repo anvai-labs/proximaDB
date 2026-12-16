@@ -94,6 +94,11 @@ impl Journal {
         self
     }
 
+    pub(super) fn with_pressure(mut self) -> Self {
+        self.1 = Some(Arc::new(super::scan_proof::Capture::for_pressure()));
+        self
+    }
+
     pub(super) fn with_waiters(mut self) -> Self {
         self.1 = Some(Arc::new(super::scan_proof::Capture::for_waiters()));
         self

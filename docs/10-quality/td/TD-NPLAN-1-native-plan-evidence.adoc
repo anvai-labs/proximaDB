@@ -173,6 +173,16 @@ and verify a fully revalidated warm read for the survivor. This is a
 prerequisite for D. Authenticated tenancy, queue fairness, concurrent
 transport attribution and incomplete cache fills remain open.
 
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-single-stream-admission-through-pgwire[single-stream PGWire control]
+keeps the journal open for two attempts while setting the reader's stream
+limit to one. Hold a partial origin response. Require an independent grant
+check, the pinned reader's refusal, one occupied permit, no resolution
+and zero GETs from the contending attempt. Retry on its original connection
+after the holder drains. Verify a new opening, validation and released
+resources. A sampled occupancy count cannot prove a peak or fair scheduling.
+Stream pressure and the separate adapter byte-retention tests do not
+establish shared host memory admission.
+
 The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-an-active-range-miss[active miss control]
 depends on paired identities, attempt recovery, the fixed snapshot and
 per-opening request meters. Hold back half of a cold range inside the

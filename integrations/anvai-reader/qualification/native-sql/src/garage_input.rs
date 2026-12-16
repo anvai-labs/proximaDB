@@ -353,7 +353,7 @@ impl BoundInput for Input {
             .filter(|_| self.capture.as_ref().is_some_and(|c| c.wait_group))
             .cloned();
         let open = move |sink: &mut proximadb_anvai_reader::NativeRun| {
-            if let Some(capture) = capture {
+            if let Some(capture) = &capture {
                 capture
                     .wait_for_release()
                     .map_err(|_| VisibleReadError::Unavailable("reader handoff timeout".into()))?;
@@ -418,6 +418,17 @@ impl BoundInput for Input {
                 "open_ranges":before.range_get.http_2xx,
                 "ranges":ranges,"bad":bad,"range_4xx":stats.range_get.http_4xx,
                 "hit":retained.hits,"fill":retained.fills,"ok":result.is_ok()});
+            // Keep the pinned reader diagnostic private. Never classify
+            // arbitrary SQL text or change the public PGWire error here.
+            if let Some(sample) = capture.as_ref().and_then(|probe| {
+                probe.pressure_sample(matches!(
+                    &result,
+                    Err(VisibleReadError::Unavailable(reason))
+                        if reason == "recorded reader stream limit reached"
+                ))
+            }) {
+                row["pressure"] = sample;
+            }
             if let Some(waits) = waits {
                 let w = waits.stats();
                 row["range_waits"] = json!({

@@ -597,10 +597,10 @@ host for each scale. Run SF1 first and stop on any failed check.
     "$binary" "$STOCK19" "$sf" "$trial/principals-$sf" --paired
 ```
 
-Both `--garage-pair` and `--garage-waiters` enroll a second subject and
+`--garage-pair`, `--garage-waiters` and `--garage-pressure` enroll a second subject and
 require `--scan-coverage DB`. On this disposable loopback host the two
-startup names are trust assertions in the same default tenant. Neither
-mode establishes authentication.
+startup names are trust assertions in the same default tenant. They do
+not establish authentication.
 The reader shares immutable inputs and cache handles. Each binding checks
 its own live grant at bind, scan and each reader callback. A private slot
 in each meter identifies the bound source. Join it to the journal by
@@ -977,3 +977,45 @@ cold metadata from 789,972 to 106,203 bytes. A single manifest used
 100,549 bytes. These observations cover a fixed publication without
 deletes. Measure rewrite cost and cache pressure before choosing a width.
 They establish no cloud latency or billing rate.
+
+## Verify single-stream admission through PGWire
+
+Use the same pinned publisher, prepared Iceberg fixtures and PostgreSQL
+19 tools as the selective manifest sweep. Give each scale a new output
+directory. Keep attempt IDs, owner digests and storage configuration private.
+
+```bash
+tools=$PGDATALAKE/scripts/perf/published_inventory
+for sf in 1 10; do
+    PYTHONPATH="$tools" "$py" "$qualification/stream_pressure.py" \
+        "$run/tpcds" "$run/pressure-$sf" "$binary" "$STOCK19" "$sf" || exit 1
+done
+```
+
+The loopback-only `--garage-pressure` mode shares one AnvaiReader stream
+permit between two local subjects. It requires `--scan-coverage DB` and
+keeps two journal slots so the second attempt can reach the reader. The
+normal eight-batch and 64 MiB retention ceilings stay in place. Only this
+control bypasses the test host's prior-worker handoff wait. The reader
+still checks grants and owns the admission decision.
+
+For each pinned manifest list, use a fresh host and the same ticket-range
+aggregate for all three attempts.
+
+1. Start `reader_peer` through psql. Hold the first 8 KiB column response
+   after sending half its bytes.
+2. Submit the same query on a live `postgres` connection. Before releasing
+   the response, require the failed attempt to own no receipt, metadata
+   resolution or provider request. Check the private reader refusal,
+   independent grant checks and one occupied stream. A generic wire
+   error alone cannot establish admission pressure.
+3. Release the response, require the peer's correct aggregate and retry
+   on the same libpq connection. Require a fresh grant, snapshot resolution,
+   inventory validation and one warm Parquet probe. Both successful
+   openings must reach EOF and report zero retained batches, bytes and
+   active streams after the reader returns.
+
+These are observations at controlled pauses. They do not track peaks,
+establish fairness or measure total server memory. The local names are
+trust assertions within a single tenant. Other qualification profiles
+and production limits stay unchanged.
